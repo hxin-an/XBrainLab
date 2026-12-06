@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import mne
@@ -88,10 +87,7 @@ def test_import_preflight_closes_raw_when_header_metadata_read_fails(
     source = tmp_path / "recording.edf"
     source.write_bytes(b"header")
     raw = _FailingHeaderRaw()
-    fake_mne = SimpleNamespace(
-        io=SimpleNamespace(read_raw_edf=lambda *_args, **_kwargs: raw),
-    )
-    monkeypatch.setattr(resource_guard, "import_module", lambda _name: fake_mne)
+    monkeypatch.setattr(mne.io, "read_raw_edf", lambda *_args, **_kwargs: raw)
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
         "get_system_ram_status",

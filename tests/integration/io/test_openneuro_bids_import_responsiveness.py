@@ -15,7 +15,7 @@ from XBrainLab.backend.application import (
     ReviewInterpretationCommand,
     ScanSourceCommand,
     data_interpretation_content_identity,
-    resource_guard,
+    import_resource_estimation,
 )
 from XBrainLab.backend.study import Study
 
@@ -114,7 +114,7 @@ def test_openneuro_subject_review_never_materializes_unselected_subjects(
 
     inspected_headers: list[Path] = []
     fingerprinted_files: list[Path] = []
-    original_inspect = resource_guard.inspect_eeglab_set_header
+    original_inspect = import_resource_estimation.inspect_eeglab_set_header
     original_fingerprint = data_interpretation_content_identity._stable_stream_sha256
 
     def _assert_selected(path: str | Path) -> Path:
@@ -134,7 +134,9 @@ def test_openneuro_subject_review_never_materializes_unselected_subjects(
         fingerprinted_files.append(resolved)
         return original_fingerprint(path)
 
-    monkeypatch.setattr(resource_guard, "inspect_eeglab_set_header", _inspect_selected)
+    monkeypatch.setattr(
+        import_resource_estimation, "inspect_eeglab_set_header", _inspect_selected
+    )
     monkeypatch.setattr(
         data_interpretation_content_identity,
         "_stable_stream_sha256",

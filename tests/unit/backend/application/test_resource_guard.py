@@ -326,14 +326,14 @@ def test_embedded_eeglab_set_preflight_never_invokes_mne_reader(
 
     monkeypatch.setattr(mne.io, "read_raw_eeglab", _materializing_reader)
 
-    real_import_module = resource_guard.import_module
+    real_import_module = import_resource_estimation.import_module
 
     def _reject_mne_import(name: str):
         if name == "mne":
             pytest.fail("EEGLAB RAM preflight attempted to invoke the MNE reader")
         return real_import_module(name)
 
-    monkeypatch.setattr(resource_guard, "import_module", _reject_mne_import)
+    monkeypatch.setattr(import_resource_estimation, "import_module", _reject_mne_import)
 
     estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
 
