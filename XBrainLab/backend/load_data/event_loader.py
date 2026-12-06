@@ -360,6 +360,37 @@ def _finite_timestamp_number(value: Any, *, field: str, row: int) -> float:
     return result
 
 
+def timestamp_row_duration(value: Any, *, row: int) -> float:
+    """Require a finite non-negative duration before placing a timestamp row."""
+    duration = _finite_timestamp_number(value, field="duration", row=row)
+    if duration < 0:
+        raise ValueError(f"Timestamp label row {row} is outside the stored EEG range.")
+    return duration
+
+
+def timestamp_row_timing(
+    item: dict[str, Any], *, row: int, sfreq: float, n_times: int
+) -> tuple[float, float]:
+    """Normalize one point or interval against the recording's stored samples."""
+    onset = _finite_timestamp_number(
+        item.get("onset"),
+        field="onset",
+        row=row,
+    )
+    duration = timestamp_row_duration(item.get("duration", 0.0), row=row)
+    if (
+        onset < 0
+        or timestamp_onset_exceeds_recording(onset, sfreq=sfreq, n_times=n_times)
+        or timestamp_interval_exceeds_recording(
+            onset, duration, sfreq=sfreq, n_times=n_times
+        )
+    ):
+        raise ValueError(
+            f"Timestamp label row {row} is outside the stored EEG range.",
+        )
+    return onset, duration
+
+
 def _normalize_timestamp_rows(
     label_list: list[Any],
     *,
@@ -377,27 +408,9 @@ def _normalize_timestamp_rows(
         if not isinstance(raw_item, dict):
             raise ValueError(f"Timestamp label row {source_index} is not a row record.")
         item = dict(raw_item)
-        onset = _finite_timestamp_number(
-            item.get("onset"),
-            field="onset",
-            row=source_index,
+        onset, duration = timestamp_row_timing(
+            item, row=source_index, sfreq=sfreq, n_times=n_times
         )
-        duration = _finite_timestamp_number(
-            item.get("duration", 0.0),
-            field="duration",
-            row=source_index,
-        )
-        if (
-            onset < 0
-            or duration < 0
-            or timestamp_onset_exceeds_recording(onset, sfreq=sfreq, n_times=n_times)
-            or timestamp_interval_exceeds_recording(
-                onset, duration, sfreq=sfreq, n_times=n_times
-            )
-        ):
-            raise ValueError(
-                f"Timestamp label row {source_index} is outside the stored EEG range.",
-            )
         raw_label_value = _normalize_label_value(item.get("label"))
         raw_label = str(raw_label_value).strip()
         if not raw_label:

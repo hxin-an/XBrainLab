@@ -20,11 +20,9 @@ from .data_interpretation_bids_resources import (
 from .data_interpretation_content_identity import build_review_content_identity
 from .data_interpretation_event_values import derive_class_views
 from .data_interpretation_label_carriers import (
-    build_label_carrier_plan as _build_label_carrier_plan,
-)
-from .data_interpretation_label_carriers import (
     normalize_label_carrier_choices as _normalize_label_carrier_choices,
 )
+from .data_interpretation_label_carriers import review_label_carriers
 from .data_interpretation_metadata import (
     FileMetadataResolution,
     MetadataFieldResolution,
@@ -349,7 +347,8 @@ def build_interpretation_candidate(
     }
     # Keep missing recipe choices in candidate.choices for explicit repair.
     # They remain blocked below, but cannot bind to or admit a phantom carrier.
-    label_carrier_plan = _build_label_carrier_plan(
+    formal_bids = scan.source_kind == "bids" and bool(bids.get("is_bids"))
+    label_carrier_plan, pairing, timing_errors = review_label_carriers(
         active_label_carriers,
         {
             path: choice
@@ -360,8 +359,9 @@ def build_interpretation_candidate(
         carrier_sources=scan.label_carrier_sources,
         sidecar_reader=sidecar_reader,
         resource_reader=resource_reader,
-        recommend_bids_label_field=(
-            scan.source_kind == "bids" and bool(bids.get("is_bids"))
+        recommend_bids_label_field=formal_bids,
+        selected_recordings=(
+            selected_files if use_external_label_carriers and not formal_bids else None
         ),
     )
     warnings.extend(_label_carrier_plan_warnings(label_carrier_plan))
@@ -498,11 +498,10 @@ def build_interpretation_candidate(
         label_carrier_plan,
         internal_event_preview,
     )
-    if (
-        scan.source_kind == "bids"
-        and bids.get("is_bids")
-        and use_external_label_carriers
-    ):
+    for plan in label_carrier_plan:
+        if error := timing_errors.get(plan["path"]):
+            plan["placement_review"].update(status="blocked", summary=error)
+    if formal_bids and use_external_label_carriers:
         bids_review = review_strict_bids_event_runs(
             bids=bids,
             selected_eeg_files=selected_files,
@@ -510,12 +509,14 @@ def build_interpretation_candidate(
             resource_reader=resource_reader,
         )
         label_carrier_plan = bids_review.label_carrier_plan
+        if label_carrier_plan and selected_files:
+            pairing = resolve_label_file_pairing(label_carrier_plan, selected_files)
         if bids_review.evidence:
             bids["event_validation"] = bids_review.evidence
         blocked_reasons.extend(bids_review.blocked_reasons)
         confirmation_items.extend(bids_review.confirmation_items)
         warnings.extend(bids_review.warnings)
-    if scan.source_kind == "bids" and bids.get("is_bids"):
+    if formal_bids:
         channel_review = review_bids_channel_sidecars(
             bids=bids,
             selected_eeg_files=selected_files,
@@ -562,15 +563,8 @@ def build_interpretation_candidate(
             + ", ".join(missing_label_carriers)
             + "."
         )
-    if (
-        not missing_selected_files
-        and use_external_label_carriers
-        and label_carrier_plan
-        and selected_files
-    ):
-        pairing = resolve_label_file_pairing(label_carrier_plan, selected_files)
-        if not pairing.complete:
-            blocked_reasons.append(pairing.blocking_reason())
+    if not missing_selected_files and pairing and not pairing.complete:
+        blocked_reasons.append(pairing.blocking_reason())
 
     identity_eeg_files = [
         path for path in resource_scope.materializable_eeg_files if Path(path).is_file()

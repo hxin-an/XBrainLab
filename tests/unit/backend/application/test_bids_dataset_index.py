@@ -715,3 +715,20 @@ def test_catalog_and_scan_do_not_own_additional_bids_tree_walkers() -> None:
         assert dataset_id not in "\n".join(
             (index_source, catalog_source, scan_source, montage_source)
         )
+
+
+def test_index_registry_keeps_sibling_datasets_separate(tmp_path: Path) -> None:
+    first = tmp_path / "P300"
+    other = tmp_path / "p300"
+    _write_bids_dataset(first)
+    if other.exists():
+        other = tmp_path / "P300-other"
+    second = _write_bids_dataset(other)
+    index = build_bids_dataset_index(first)
+    assert not index.matches_root(other)
+    assert index_module.current_bids_dataset_index_for_path(second["01_eeg"]) is None
+    second_index = build_bids_dataset_index(other)
+    assert (
+        index_module.current_bids_dataset_index_for_path(second["01_eeg"])
+        is second_index
+    )

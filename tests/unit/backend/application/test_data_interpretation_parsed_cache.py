@@ -177,7 +177,8 @@ def test_stable_descriptor_with_different_metadata_is_accepted(
 
     assert payload == b'{"Name":"Example"}'
     assert identity.file_bytes == len(payload)
-    assert probe_identity.content_probe_sha256
+    assert identity.inode == path.stat().st_ino + 1
+    assert probe_identity == identity
 
 
 def test_parsed_cache_rejects_actual_growth_beyond_bounded_read(

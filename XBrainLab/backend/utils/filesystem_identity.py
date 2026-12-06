@@ -434,8 +434,24 @@ def _absolute_directory(path: str | os.PathLike[str]) -> str:
     return os.path.normpath(os.path.abspath(os.fspath(path)))
 
 
+def windows_path_comparison_key(path: str, *, casefold: bool = False) -> str:
+    """Windows drive/share names ignore case. WSL filenames retain it."""
+    drive, tail = ntpath.splitdrive(path)
+    if _is_wsl_share_drive(drive):
+        return drive.casefold() + tail
+    return path.casefold() if casefold else ntpath.normcase(path)
+
+
+def _is_wsl_share_drive(drive: str) -> bool:
+    authority = drive.casefold().removeprefix("\\\\?\\unc\\").lstrip("\\")
+    return authority.partition("\\")[0] in {"wsl.localhost", "wsl$"}
+
+
 def _path_key(path: str) -> str:
-    return os.path.normcase(os.path.normpath(path))
+    path = os.path.normpath(path)
+    return (
+        windows_path_comparison_key(path) if _is_windows() else os.path.normcase(path)
+    )
 
 
 def _windows_extended_path(path: str | os.PathLike[str]) -> str:
@@ -590,14 +606,24 @@ def _windows_handle_identity(
         ctypes.byref(file_id_information),
         ctypes.sizeof(file_id_information),
     ):
-        raise _windows_error(_get_windows_last_error())
+        error_code = _get_windows_last_error()
+        # The WSL redirector exposes its Linux inode in the 64-bit file
+        # index on this same retained handle, but lacks FileIdInfo.
+        if error_code != 50 or not _is_wsl_share_drive(path.drive):
+            raise _windows_error(error_code)
+        file_id = (int(information.nFileIndexHigh) << 32) | int(
+            information.nFileIndexLow
+        )
+        if not file_id:
+            raise FilesystemIdentityError(f"Directory has no stable file ID: {path}.")
+        device = int(information.dwVolumeSerialNumber)
+    else:
+        file_id = int.from_bytes(
+            bytes(file_id_information.file_id.identifier), "little"
+        )
+        device = int(file_id_information.volume_serial_number)
     return FilesystemEntryIdentity(
-        path=_path_key(str(path)),
-        device=int(file_id_information.volume_serial_number),
-        file_id=int.from_bytes(
-            bytes(file_id_information.file_id.identifier),
-            byteorder="little",
-        ),
+        path=_path_key(str(path)), device=device, file_id=file_id
     )
 
 
@@ -1135,9 +1161,8 @@ def _create_fallback_output_directory(
 
 
 def _require_contained(candidate: Path, authorized_root: Path) -> None:
-    try:
-        candidate.relative_to(authorized_root)
-    except ValueError as exc:
-        raise ValueError(
-            "Resolved training output path escapes the authorized root."
-        ) from exc
+    root_key = _path_key(str(authorized_root))
+    if not any(
+        _path_key(str(parent)) == root_key for parent in (candidate, *candidate.parents)
+    ):
+        raise ValueError("Resolved training output path escapes the authorized root.")

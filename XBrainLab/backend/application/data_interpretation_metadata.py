@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import json
-import os
 import re
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
@@ -18,7 +17,10 @@ from .data_interpretation_parsed_cache import (
     parsed_delimited_table,
     parsed_json_value,
 )
-from .data_interpretation_path_identity import normalized_path_identity
+from .data_interpretation_path_identity import (
+    normalized_path_identity,
+    resolved_path_identity,
+)
 
 SAFE = "safe"
 NEEDS_CONFIRMATION = "needs_confirmation"
@@ -536,7 +538,7 @@ def _channel_status_summary(
 
 
 def _canonical_path_key(path: Path) -> str:
-    return os.path.normcase(str(path.expanduser().resolve(strict=False)))
+    return resolved_path_identity(path)
 
 
 def _canonical_path_keys(

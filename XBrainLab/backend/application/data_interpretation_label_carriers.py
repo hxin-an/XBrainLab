@@ -17,15 +17,27 @@ from typing import Any
 import numpy as np
 from scipy.io import loadmat
 
+from XBrainLab.backend.load_data.event_loader import (
+    timestamp_row_duration,
+    timestamp_row_timing,
+    timestamp_rows_from_sample_index,
+)
+from XBrainLab.backend.load_data.label_loader import (
+    resolve_label_column,
+    timestamp_duration_value,
+)
+
 from .data_interpretation_bids_resources import (
     BidsEventsJsonReader,
     bids_events_json_candidates,
     bids_events_json_resource_paths,
 )
 from .data_interpretation_event_values import (
+    RESOLVED,
     class_map_from_value_decisions,
     review_event_values,
 )
+from .data_interpretation_pairing import LabelPairingResult, resolve_label_file_pairing
 from .data_interpretation_parsed_cache import (
     ParsedContentTooLargeError,
     parsed_delimited_table,
@@ -38,7 +50,10 @@ from .data_interpretation_path_identity import (
 from .data_interpretation_public_projection import (
     PUBLIC_BIDS_RECOMMENDATION_RUN_SAMPLE_LIMIT,
 )
-from .data_interpretation_resource_reader import AdmittedResourceReader
+from .data_interpretation_resource_reader import (
+    AdmittedRecordingBounds,
+    AdmittedResourceReader,
+)
 from .errors import PreconditionError
 
 NEEDS_CONFIRMATION = "needs_confirmation"
@@ -77,13 +92,57 @@ def build_label_carrier_plan(
     resource_reader: AdmittedResourceReader | None = None,
     recommend_bids_label_field: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build reviewable label-carrier rows for interpretation preview."""
+    """Build reviewable carrier rows without a selected recording scope."""
+    plans, _, _ = review_label_carriers(
+        label_carriers,
+        choices_payload,
+        known_carriers=known_carriers,
+        carrier_sources=carrier_sources,
+        sidecar_reader=sidecar_reader,
+        resource_reader=resource_reader,
+        recommend_bids_label_field=recommend_bids_label_field,
+    )
+    return plans
+
+
+def review_label_carriers(
+    label_carriers: list[str],
+    choices_payload: Any,
+    *,
+    known_carriers: list[str] | None = None,
+    carrier_sources: dict[str, str] | None = None,
+    sidecar_reader: BidsEventsJsonReader | None = None,
+    resource_reader: AdmittedResourceReader | None = None,
+    recommend_bids_label_field: bool = False,
+    selected_recordings: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], LabelPairingResult | None, dict[str, str]]:
+    """Pair reviewed targets and inspect each admitted carrier under one guard."""
     if not label_carriers:
-        return []
+        return [], None, {}
     choices = _bind_label_carrier_choices(
         normalize_label_carrier_choices(choices_payload),
         known_carriers if known_carriers is not None else label_carriers,
     )
+    targets = {
+        carrier: {
+            "path": carrier,
+            "selected_target_file": choices.get(carrier, {}).get("target_file", ""),
+            "selected_target_files": choices.get(carrier, {}).get("target_files", []),
+        }
+        for carrier in label_carriers
+    }
+    pairing = (
+        resolve_label_file_pairing(list(targets.values()), selected_recordings)
+        if selected_recordings
+        else None
+    )
+    timing_errors: dict[str, str] = {}
+    paired_bounds: dict[str, set[AdmittedRecordingBounds]] = {}
+    if pairing is not None and resource_reader is not None:
+        for recording, carrier in pairing.file_mapping.items():
+            bounds = resource_reader.recording_bounds_for(recording)
+            if bounds is not None:
+                paired_bounds.setdefault(carrier, set()).add(bounds)
     carrier_sources = dict(carrier_sources or {})
     label_field_recommendation: dict[str, Any] = {}
     recommendation_carriers = [
@@ -123,7 +182,11 @@ def build_label_carrier_plan(
                 _label_carrier_plan_for_path(
                     path,
                     choices,
-                    raw_path=str(carrier),
+                    target_plan=targets[carrier],
+                    bounds=paired_bounds.get(carrier, set())
+                    if pairing is not None
+                    else None,
+                    timing_errors=timing_errors,
                     source_location=carrier_sources.get(str(carrier), ""),
                     sidecar_reader=sidecar_reader,
                     label_field_recommendation=carrier_recommendation,
@@ -139,7 +202,7 @@ def build_label_carrier_plan(
             ):
                 row["label_field_recommendation_details"] = details
                 break
-    return rows
+    return rows, pairing, timing_errors
 
 
 def normalize_label_carrier_choices(payload: Any) -> dict[str, dict[str, Any]]:
@@ -240,12 +303,14 @@ def _label_carrier_plan_for_path(
     path: Path,
     choices: dict[str, dict[str, Any]],
     *,
-    raw_path: str | None = None,
+    target_plan: dict[str, Any],
+    bounds: set[AdmittedRecordingBounds] | None,
+    timing_errors: dict[str, str],
     source_location: str = "",
     sidecar_reader: BidsEventsJsonReader | None = None,
     label_field_recommendation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    source_path = raw_path or str(path)
+    source_path = target_plan["path"]
     carrier_choice = choices.get(source_path, {})
     label_candidates = _label_candidates_for_carrier(path)
     anchor_candidates = _anchor_candidates_for_carrier(path, label_candidates)
@@ -329,12 +394,6 @@ def _label_carrier_plan_for_path(
         selected_anchor,
         selected_label,
     )
-    time_label_preview = _time_label_preview(
-        path,
-        selected_anchor,
-        selected_label,
-        limit=3,
-    )
     bids_event_columns = _bids_event_columns(path)
     events_json_sidecar_present = bool(
         _existing_bids_events_json_candidates(path, sidecar_reader=sidecar_reader)
@@ -351,7 +410,7 @@ def _label_carrier_plan_for_path(
     )
     warnings.extend(value_review.warnings)
     plan = {
-        "path": source_path,
+        **target_plan,
         "name": path.name,
         "format": _label_carrier_format(path),
         "source_kind": "auto_discovered"
@@ -376,7 +435,6 @@ def _label_carrier_plan_for_path(
         "selected_anchor_stats": anchor_stats,
         "selected_duration_stats": duration_stats,
         "event_code_label_counts": event_code_label_counts,
-        "time_label_preview": time_label_preview,
         "bids_event_columns": bids_event_columns,
         "events_json_sidecar_present": events_json_sidecar_present,
         "selected_label_field_levels_available": (
@@ -389,11 +447,12 @@ def _label_carrier_plan_for_path(
         "granularity": granularity,
         "placement_method": placement_method,
         "role": carrier_choice.get("role") or "external labels",
-        "selected_target_file": carrier_choice.get("target_file", ""),
-        "selected_target_files": carrier_choice.get("target_files", []),
         "decision": NEEDS_CONFIRMATION,
         "reason": _label_carrier_reason(path, label_candidates, anchor_candidates),
     }
+    plan["time_label_preview"] = _time_label_preview(
+        path, plan, bounds=bounds, timing_errors=timing_errors, limit=3
+    )
     if recommendation and _is_bids_events_file(path):
         plan["label_field_recommendation"] = recommendation
     if run_class_map:
@@ -1158,23 +1217,21 @@ def _observed_field_stats(path: Path, field_name: str) -> dict[str, Any]:
 
 def _time_label_preview(
     path: Path,
-    time_field: str,
-    label_field: str,
+    plan: dict[str, Any],
     *,
+    bounds: set[AdmittedRecordingBounds] | None,
+    timing_errors: dict[str, str],
     limit: int,
 ) -> list[dict[str, str]]:
-    time_field = str(time_field or "").strip()
-    label_field = str(label_field or "").strip()
+    time_field = str(plan["selected_anchor"] or "").strip()
+    label_field = str(plan["selected_label_field"] or "").strip()
+    suffix = path.suffix.lower()
+    if suffix in {".csv", ".tsv"}:
+        return _tabular_time_label_preview(
+            path, plan, bounds=bounds, timing_errors=timing_errors, limit=limit
+        )
     if not time_field or not label_field or time_field == "trial order" or limit <= 0:
         return []
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
-        return _tabular_time_label_preview(
-            path,
-            time_field,
-            label_field,
-            limit=limit,
-        )
     if suffix == ".mat":
         return _mat_time_label_preview(
             path,
@@ -1317,74 +1374,68 @@ def _nested_counter_dict(counts: dict[str, Counter[str]]) -> dict[str, dict[str,
 
 def _tabular_time_label_preview(
     path: Path,
-    time_field: str,
-    label_field: str,
+    plan: dict[str, Any],
     *,
+    bounds: set[AdmittedRecordingBounds] | None,
+    timing_errors: dict[str, str],
     limit: int,
 ) -> list[dict[str, str]]:
-    delimiter = (
-        "\t" if path.suffix.lower() == ".tsv" or _is_bids_events_file(path) else ","
+    time_field = plan["selected_anchor"]
+    label_field = plan["selected_label_field"]
+    duration = plan["selected_duration_field"]
+    kept = {
+        key
+        for key, decision in plan["value_decisions"].items()
+        if decision.get("decision") == RESOLVED and decision.get("keep_event") is True
+    }
+    review_bounds = (
+        bounds
+        if plan["placement_method"] in {"time_field", "interval"}
+        and (duration or bounds)
+        and kept
+        else None
     )
-    rows: list[dict[str, str]] = []
-    try:
-        table = parsed_delimited_table(path, delimiter=delimiter)
-        if (
-            not table.fieldnames
-            or time_field not in table.fieldnames
-            or label_field not in table.fieldnames
-        ):
-            return []
-        source_rows = table.dict_rows()
-    except ParsedContentTooLargeError:
-        return _legacy_tabular_time_label_preview(
-            path,
-            time_field,
-            label_field,
-            limit=limit,
-            delimiter=delimiter,
-        )
-    except (OSError, UnicodeDecodeError, csv.Error):
+    if review_bounds is None and (
+        not time_field or not label_field or time_field == "trial order"
+    ):
         return []
-    for row in source_rows:
-        time_value = _clean_label_value(row.get(time_field))
-        label_value = _clean_label_value(row.get(label_field))
-        if not time_value or not label_value:
-            continue
-        rows.append({"time": time_value, "label": label_value})
-        if len(rows) >= limit:
-            break
-    return rows
-
-
-def _legacy_tabular_time_label_preview(
-    path: Path,
-    time_field: str,
-    label_field: str,
-    *,
-    limit: int,
-    delimiter: str,
-) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            if (
-                not reader.fieldnames
-                or time_field not in reader.fieldnames
-                or label_field not in reader.fieldnames
-            ):
+        with _tabular_rows(path) as (fields, rows):
+            if review_bounds is not None:
+                try:
+                    duration = resolve_label_column(fields, duration)
+                    anchor = resolve_label_column(fields, time_field)
+                    label = resolve_label_column(fields, label_field)
+                    if anchor and label:
+                        for index, row in enumerate(rows(), start=1):
+                            if _clean_label_value(row.get(label)) in kept:
+                                value = timestamp_duration_value(
+                                    row, onset_field=anchor, duration_field=duration
+                                )
+                                _review_external_timestamp(
+                                    row[anchor],
+                                    value,
+                                    index=index,
+                                    plan=plan,
+                                    targets=review_bounds,
+                                )
+                except ValueError as exc:
+                    timing_errors[plan["path"]] = str(exc)
+            if time_field not in fields or label_field not in fields:
                 return []
-            for row in reader:
+            preview = []
+            for row in rows():
                 time_value = _clean_label_value(row.get(time_field))
                 label_value = _clean_label_value(row.get(label_field))
-                if not time_value or not label_value:
-                    continue
-                rows.append({"time": time_value, "label": label_value})
-                if len(rows) >= limit:
-                    break
+                if time_value and label_value:
+                    preview.append({"time": time_value, "label": label_value})
+                    if len(preview) >= limit:
+                        break
+            return preview
     except (OSError, UnicodeDecodeError, csv.Error):
+        if review_bounds is not None:
+            raise
         return []
-    return rows
 
 
 def _mat_time_label_preview(
@@ -1438,28 +1489,61 @@ def _empty_field_stats() -> dict[str, Any]:
     }
 
 
-def _tabular_field_stats(path: Path, field_name: str) -> dict[str, Any]:
-    delimiter = (
-        "\t" if path.suffix.lower() == ".tsv" or _is_bids_events_file(path) else ","
-    )
-    values: list[Any] = []
+@contextlib.contextmanager
+def _tabular_rows(path: Path):
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     try:
         table = parsed_delimited_table(path, delimiter=delimiter)
-        if not table.fieldnames or field_name not in table.fieldnames:
-            return _empty_field_stats()
-        values = [row.get(field_name) for row in table.dict_rows()]
     except ParsedContentTooLargeError:
-        try:
-            with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle, delimiter=delimiter)
-                if not reader.fieldnames or field_name not in reader.fieldnames:
-                    return _empty_field_stats()
-                values = [row.get(field_name) for row in reader]
-        except (OSError, UnicodeDecodeError, csv.Error):
-            return _empty_field_stats()
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+
+            def rows():
+                handle.seek(0)
+                return csv.DictReader(handle, delimiter=delimiter)
+
+            yield rows().fieldnames or (), rows
+    else:
+        yield table.fieldnames, lambda: (dict(row) for row in table.rows)
+
+
+def _tabular_field_stats(path: Path, field_name: str) -> dict[str, Any]:
+    try:
+        with _tabular_rows(path) as (fields, rows):
+            if field_name in fields:
+                return _field_stats_from_values(row.get(field_name) for row in rows())
     except (OSError, UnicodeDecodeError, csv.Error):
-        return _empty_field_stats()
-    return _field_stats_from_values(values)
+        pass
+    return _empty_field_stats()
+
+
+def _review_external_timestamp(
+    onset: Any,
+    duration: Any,
+    *,
+    index: int,
+    plan: dict[str, Any],
+    targets: set[AdmittedRecordingBounds],
+) -> None:
+    timing = {"onset": onset, "duration": timestamp_row_duration(duration, row=index)}
+    for target in targets:
+        seconds = timing
+        if plan["time_model"] == "sample_index":
+            origin = plan.get("sample_index_origin", "")
+            if origin == "absolute" and target.first_sample is None:
+                continue
+            (seconds,) = timestamp_rows_from_sample_index(
+                [timing],
+                sfreq=target.sampling_frequency_hz,
+                first_samp=target.first_sample or 0,
+                sample_index_base=plan.get("sample_index_base", ""),
+                sample_index_origin=origin,
+            )
+        timestamp_row_timing(
+            seconds,
+            row=index,
+            sfreq=target.sampling_frequency_hz,
+            n_times=target.sample_count,
+        )
 
 
 def _mat_field_stats(path: Path, field_name: str) -> dict[str, Any]:

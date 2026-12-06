@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import os
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -14,7 +13,11 @@ from typing import Any
 from XBrainLab.backend.event_semantics import gdf_event_semantic
 
 from .data_interpretation_metadata import FileMetadataResolution
-from .data_interpretation_path_identity import normalized_path_identity, path_basename
+from .data_interpretation_path_identity import (
+    normalized_path_identity,
+    path_basename,
+    resolved_path_identity,
+)
 from .data_interpretation_resource_reader import AdmittedResourceReader
 from .errors import PreconditionError
 
@@ -738,7 +741,7 @@ def _file_suffix(path: str) -> str:
 
 
 def _file_identity(path: str) -> str:
-    return os.path.normcase(str(Path(path).expanduser().resolve()))
+    return resolved_path_identity(path)
 
 
 def _event_sort_key(item: dict[str, Any]) -> tuple[int, int | str]:

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import inspect
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -132,3 +133,52 @@ def test_windows_native_leaf_opener_keeps_reparse_and_hardlink_guards() -> None:
     assert "_WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT" in source
     assert "nNumberOfLinks" in source
     assert "open_osfhandle" in source
+
+
+@pytest.mark.parametrize(
+    ("root", "error_code", "inode", "expected_error"),
+    [
+        (r"\\wsl.localhost\Ubuntu", 50, 2**34 + 19, None),
+        (r"\\wsl$\Ubuntu", 50, 0, FilesystemIdentityError),
+        (r"\\wsl.localhost\Ubuntu", 5, 18, OSError),
+        (r"\\backup\share", 50, 18, OSError),
+        (r"C:\\", 50, 18, OSError),
+    ],
+)
+def test_directory_handle_identity_requires_a_supported_provider_and_file_id(
+    monkeypatch, root, error_code, inode, expected_error
+) -> None:
+    def get_legacy_information(handle, result):
+        assert handle == 27
+        info = result._obj
+        info.dwFileAttributes = 0x10
+        info.dwVolumeSerialNumber = 41
+        info.nFileIndexHigh = inode >> 32
+        info.nFileIndexLow = inode & 0xFFFFFFFF
+        return True
+
+    def get_extended_information(handle, _kind, _result, _size):
+        assert handle == 27
+        return False
+
+    kernel = SimpleNamespace(
+        GetFileInformationByHandle=get_legacy_information,
+        GetFileInformationByHandleEx=get_extended_information,
+    )
+    monkeypatch.setattr(filesystem_identity, "_load_windows_dll", lambda _name: kernel)
+    monkeypatch.setattr(
+        filesystem_identity, "_get_windows_last_error", lambda: error_code
+    )
+    monkeypatch.setattr(
+        filesystem_identity,
+        "_windows_error",
+        lambda code: OSError(code, "native directory query failed"),
+    )
+    path = PureWindowsPath(root, "Study")
+    handle = filesystem_identity._WindowsDirectoryHandle(27)
+    if expected_error:
+        with pytest.raises(expected_error):
+            filesystem_identity._windows_handle_identity(path, handle)
+    else:
+        identity = filesystem_identity._windows_handle_identity(path, handle)
+        assert (identity.device, identity.file_id) == (41, inode)

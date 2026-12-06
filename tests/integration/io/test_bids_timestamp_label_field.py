@@ -130,6 +130,9 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
     tmp_path: Path,
 ) -> None:
     root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    eeg.with_suffix(".json").write_text(
+        '{"RecordingType": "continuous"}', encoding="utf-8"
+    )
     recipe = tmp_path / "trial-id-recipe.json"
     writer = ApplicationService()
     try:
@@ -159,6 +162,8 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
             "Target 1",
         }
         assert writer.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
+        identity = json.loads(recipe.read_text(encoding="utf-8"))["content_identity"]
+        assert "bids_eeg_json" in {item["role"] for item in identity["files"]}
     finally:
         writer.close()
 

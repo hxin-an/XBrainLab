@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .data_interpretation_path_identity import CanonicalPathIdentityScope
+from .data_interpretation_path_identity import (
+    CanonicalPathIdentityScope,
+    lexical_path_identity,
+    resolved_path_identity,
+)
 from .errors import PreconditionError
 
 if TYPE_CHECKING:
@@ -68,7 +72,7 @@ class AdmittedResourceReader:
     def canonical_key(self, path: str | Path) -> str:
         """Return an admitted canonical path without redundant filesystem walks."""
         resource_path = Path(path)
-        lexical_key = _lexical_path_key(resource_path)
+        lexical_key = lexical_path_identity(resource_path)
         return self.canonical_path_aliases.get(
             lexical_key
         ) or self.path_identity_scope.identity(resource_path)
@@ -96,7 +100,7 @@ class AdmittedResourceReader:
                 path_identity_scope.identity(path)
                 if path_identity_scope is not None
                 and path_identity_scope.contains(path)
-                else _path_key(path)
+                else resolved_path_identity(path)
             )
             for path in requested_paths
         ]
@@ -675,15 +679,6 @@ def _resource_error(
     return PreconditionError(message, diagnostics=diagnostics)
 
 
-def _path_key(path: Path) -> str:
-    return os.path.normcase(str(path.expanduser().resolve()))
-
-
-def _lexical_path_key(path: Path) -> str:
-    """Normalize path text without querying filesystem metadata."""
-    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
-
-
 def _canonical_aliases(
     requested_paths: Iterable[Path],
     canonical_paths: Iterable[str],
@@ -695,7 +690,7 @@ def _canonical_aliases(
         canonical_paths,
         strict=True,
     ):
-        lexical_path = _lexical_path_key(requested_path)
+        lexical_path = lexical_path_identity(requested_path)
         if lexical_path == canonical_path:
             aliases[lexical_path] = canonical_path
     return aliases

@@ -21,6 +21,7 @@ from .data_interpretation_bids_resources import (
 )
 from .data_interpretation_formats import SUPPORTED_EEG_EXTENSIONS
 from .data_interpretation_metadata import extract_bids_entity, relative_text
+from .data_interpretation_path_identity import lexical_path_identity
 from .owned_work import owned_work_checkpoint
 
 _INDEX_REGISTRY_LIMIT = 4
@@ -194,7 +195,7 @@ class BidsDatasetIndex:
     warnings: tuple[str, ...]
     completeness: BidsDatasetCompleteness
     _identities: tuple[_IndexedPathIdentity, ...]
-    _directory_members: Mapping[Path, frozenset[str]]
+    _directory_members: Mapping[str, frozenset[str]]
 
     @property
     def looks_like_bids(self) -> bool:
@@ -219,10 +220,16 @@ class BidsDatasetIndex:
         directories = (
             self._directory_members.keys()
             if recording_path is None
-            else (p for p in recording_path.parents if p in self._directory_members)
+            else (
+                _path_key(p)
+                for p in recording_path.parents
+                if _path_key(p) in self._directory_members
+            )
         )
         return all(
-            _directory_members_match(directory, self._directory_members[directory])
+            _directory_members_match(
+                Path(directory), self._directory_members[directory]
+            )
             for directory in directories
         )
 
@@ -593,7 +600,7 @@ def build_bids_dataset_index(
         budget.directory_memberships() if budget.traversal_complete else {}
     )
     if budget.revalidate_traversed_directories() or not all(
-        _directory_members_match(directory, names)
+        _directory_members_match(Path(directory), names)
         for directory, names in directory_members.items()
     ):
         completeness = BidsDatasetCompleteness(
@@ -661,22 +668,22 @@ def current_bids_dataset_index_for_path(
         candidate = Path(source_path).expanduser().resolve(strict=True)
     except (OSError, RuntimeError):
         return None
+    candidate_key = _path_key(candidate)
+    ancestors = {candidate_key, *(_path_key(parent) for parent in candidate.parents)}
     with _INDEX_REGISTRY_LOCK:
         matches = sorted(
             (
                 index
                 for index in _INDEX_REGISTRY.values()
-                if candidate == Path(index.root)
-                or candidate.is_relative_to(Path(index.root))
-                or candidate == Path(index.selection_root)
+                if _path_key(Path(index.root)) in ancestors
+                or candidate_key == _path_key(Path(index.selection_root))
             ),
             key=lambda index: len(Path(index.root).parts),
             reverse=True,
         )
         for index in matches:
             if any(
-                candidate == Path(nested_root)
-                or candidate.is_relative_to(Path(nested_root))
+                _path_key(Path(nested_root)) in ancestors
                 for nested_root in index.skipped_nested_bids_roots
             ):
                 continue
@@ -931,7 +938,7 @@ def _is_projected_bids_eeg_resource(path: Path, root: Path) -> bool:
 def _path_key(path: Path) -> str:
     # Indexed paths and inheritance candidates are already anchored below the
     # canonical selected root. Avoid another NTFS lstat chain for every lookup.
-    return os.path.normcase(os.path.abspath(os.fspath(path.expanduser())))
+    return lexical_path_identity(path)
 
 
 def _unique_sorted(values: Iterable[str | Path]) -> tuple[str, ...]:
