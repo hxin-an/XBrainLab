@@ -46,9 +46,9 @@ _PARAMETERIZED_TOOLS = tuple(
 
 
 def _verify_product_envelope(tool_name: str, params: dict) -> VerificationResult:
-    from XBrainLab.llm.tools import get_all_tools
+    from XBrainLab.llm.tools import tool_catalog
 
-    schemas = {tool.name: tool.parameters for tool in get_all_tools()}
+    schemas = {tool.name: tool.parameters for tool in tool_catalog().values()}
     assert set(schemas) == set(_CURRENT_TOOL_PARAMETERS)
     response = json.dumps({"tool_name": tool_name, "parameters": params})
     envelope = CommandParser.parse_product(response)
@@ -114,10 +114,16 @@ def test_schema_valid_tool_inside_non_product_envelope_is_rejected(
 
 
 def test_missing_direct_preprocess_parameters_are_typed_schema_failures() -> None:
-    from XBrainLab.llm.tools.definitions.preprocess_def import BaseBandPassFilterTool
+    from XBrainLab.llm.tools import tool_catalog
 
     validator = ToolSchemaValidator(
-        {"apply_bandpass_filter": BaseBandPassFilterTool().parameters},
+        {
+            "apply_bandpass_filter": next(
+                t.parameters
+                for t in tool_catalog().values()
+                if t.name == "apply_bandpass_filter"
+            )
+        },
     )
 
     result = validator.validate("apply_bandpass_filter", {"low_freq": 4.0})
@@ -127,9 +133,9 @@ def test_missing_direct_preprocess_parameters_are_typed_schema_failures() -> Non
 
 
 def test_zero_parameter_gui_handoff_rejects_model_choices() -> None:
-    from XBrainLab.llm.tools import get_all_tools
+    from XBrainLab.llm.tools import tool_catalog
 
-    tool = next(tool for tool in get_all_tools() if tool.name == "select_model")
+    tool = tool_catalog()["select_model"]
     validator = ToolSchemaValidator({tool.name: tool.parameters})
 
     result = validator.validate("select_model", {"model_name": "EEGNet"})
@@ -139,10 +145,16 @@ def test_zero_parameter_gui_handoff_rejects_model_choices() -> None:
 
 
 def test_normalize_method_is_limited_by_the_target_schema() -> None:
-    from XBrainLab.llm.tools.definitions.preprocess_def import BaseNormalizeTool
+    from XBrainLab.llm.tools import tool_catalog
 
     validator = ToolSchemaValidator(
-        {"normalize_data": BaseNormalizeTool().parameters},
+        {
+            "normalize_data": next(
+                t.parameters
+                for t in tool_catalog().values()
+                if t.name == "normalize_data"
+            )
+        },
     )
 
     result = validator.validate("normalize_data", {"method": "robust"})
@@ -596,10 +608,12 @@ class TestVerificationLayerWithValidators:
         assert "Missing required" in _error_message(r)
 
     def test_published_training_wizard_schema_rejects_placeholder_paths(self):
-        from XBrainLab.llm.tools import get_all_tools
+        from XBrainLab.llm.tools import tool_catalog
 
         v = VerificationLayer(
-            tool_schemas={tool.name: tool.parameters for tool in get_all_tools()}
+            tool_schemas={
+                tool.name: tool.parameters for tool in tool_catalog().values()
+            }
         )
         r = v.verify_tool_call(
             ("configure_training", {"output_dir": "/path/to/output"})

@@ -22,7 +22,7 @@ from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
 )
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
-from XBrainLab.llm.tools import AVAILABLE_TOOLS
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     APPLICATION_COMMAND_TOOLS,
     ToolAvailabilityContext,
@@ -34,7 +34,6 @@ from XBrainLab.llm.tools.result_contract import (
     redact_public_text,
     safe_unexpected_failure,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 from XBrainLab.product_language import ASSISTANT_CANCELLED_MESSAGE
 
 from .assembler import ContextAssembler, PromptToolPublication
@@ -273,15 +272,11 @@ class LLMController(QObject):
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._tool_attempt_session = AssistantToolAttemptSession()
 
-        # Initialize Tool Registry & Assembler
-        self.registry = ToolRegistry()
-        for tool in AVAILABLE_TOOLS:
-            self.registry.register(tool)
-
+        self.registry = tool_catalog()
         self.assembler = ContextAssembler(self.registry, self.study)
         self.verifier = VerificationLayer(
             tool_schemas={
-                tool.name: tool.parameters for tool in self.registry.get_all_tools()
+                tool.name: tool.parameters for tool in self.registry.values()
             },
         )
 

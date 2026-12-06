@@ -36,7 +36,7 @@ class _Registry:
     def __init__(self, tool: _Tool | None = None) -> None:
         self.tool = tool or _Tool()
 
-    def get_tool(self, name: str) -> Any:
+    def get(self, name: str) -> Any:
         del name
         return self.tool
 

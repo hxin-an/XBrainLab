@@ -26,7 +26,6 @@ from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
     ToolAvailabilityContext,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
 EXPECTED_CONTROLLER_TOOL_NAMES = (
     "import_eeg_data",
@@ -153,7 +152,6 @@ def controller(qtbot) -> Iterator[LLMController]:
 
 
 def test_controller_initialization(controller: LLMController) -> None:
-    assert isinstance(controller.registry, ToolRegistry)
     assert isinstance(controller.assembler, ContextAssembler)
     assert isinstance(controller.verifier, VerificationLayer)
     assert controller.assembler.registry is controller.registry
@@ -161,7 +159,7 @@ def test_controller_initialization(controller: LLMController) -> None:
     assert isinstance(controller.worker, AgentWorker)
     assert controller.worker.thread() is controller.worker_thread
 
-    tools = controller.registry.get_all_tools()
+    tools = controller.registry.values()
     tool_names = tuple(tool.name for tool in tools)
     assert tool_names == EXPECTED_CONTROLLER_TOOL_NAMES
     schema_validator = controller.verifier.validators[0]

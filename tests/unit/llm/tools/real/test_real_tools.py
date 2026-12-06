@@ -2,7 +2,7 @@
 
 import pytest
 
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import normalize_tool_result
 from XBrainLab.llm.tools.result_contract import (
     ToolCommandResult,
@@ -12,7 +12,7 @@ from XBrainLab.llm.tools.result_contract import (
 
 
 def _tool(name: str):
-    return next(tool for tool in get_all_tools() if tool.name == name)
+    return tool_catalog()[name]
 
 
 @pytest.mark.parametrize(
@@ -69,7 +69,7 @@ def test_gui_decision_tools_are_parameter_free_handoffs(tool_name: str) -> None:
 
 
 def test_switch_panel_preserves_requested_visualization_subview() -> None:
-    tool = next(tool for tool in get_all_tools() if tool.name == "switch_panel")
+    tool = tool_catalog()["switch_panel"]
     result = tool.execute(
         object(),
         panel_name="visualization",
@@ -85,7 +85,7 @@ def test_switch_panel_preserves_requested_visualization_subview() -> None:
 
 
 def test_switch_panel_without_a_panel_returns_input_failure() -> None:
-    tool = next(tool for tool in get_all_tools() if tool.name == "switch_panel")
+    tool = tool_catalog()["switch_panel"]
 
     result = tool.execute(object())
 

@@ -17,33 +17,6 @@ from XBrainLab.llm.agent.prompt_policy import (
 )
 from XBrainLab.llm.pipeline_state import PipelineStage
 from XBrainLab.llm.tools.base import BaseTool
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
-
-# ---------------------------------------------------------------------------
-# Test tools
-# ---------------------------------------------------------------------------
-
-
-class _FakeTool(BaseTool):
-    """Configurable fake tool for testing."""
-
-    def __init__(self, tool_name: str):
-        self._name = tool_name
-
-    @property
-    def name(self):
-        return self._name
-
-    @property
-    def description(self):
-        return f"desc-{self._name}"
-
-    @property
-    def parameters(self):
-        return {"type": "object", "properties": {}}
-
-    def execute(self, study, **kwargs):
-        return ""
 
 
 def _prompt_policy_read(
@@ -71,9 +44,9 @@ class TestStageBasedFiltering:
     """ContextAssembler only includes tools allowed by the current stage."""
 
     def _build(self, stage: PipelineStage, tool_names: list[str]):
-        registry = ToolRegistry()
+        registry = {}
         for n in tool_names:
-            registry.register(_FakeTool(n))
+            registry[n] = BaseTool(n, f"desc-{n}", {"type": "object", "properties": {}})
 
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
@@ -189,9 +162,11 @@ class TestStageBasedFiltering:
             "save_interpretation_recipe",
             "reload_interpretation_recipe",
         }
-        registry = ToolRegistry()
+        registry = {}
         for name in (*retired, "import_eeg_data", "switch_panel"):
-            registry.register(_FakeTool(name))
+            registry[name] = BaseTool(
+                name, f"desc-{name}", {"type": "object", "properties": {}}
+            )
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
             return_value=_prompt_policy_read(
@@ -213,7 +188,7 @@ class TestPromptContent:
     """Host policy/stage stay separate from untrusted runtime context."""
 
     def test_backend_stage_fact_is_present_without_workflow_instructions(self):
-        registry = ToolRegistry()
+        registry = {}
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
             return_value=_prompt_policy_read(PipelineStage.PREPROCESSED),
@@ -225,7 +200,7 @@ class TestPromptContent:
         assert "Help the user operate EEG software in English" in prompt
 
     def test_stage_guidance_is_not_in_system_policy(self):
-        registry = ToolRegistry()
+        registry = {}
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
             return_value=_prompt_policy_read(PipelineStage.EMPTY),
@@ -237,7 +212,7 @@ class TestPromptContent:
         assert "Optional references arrive separately" in prompt
 
     def test_rag_context_is_in_separate_untrusted_message(self):
-        registry = ToolRegistry()
+        registry = {}
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
             return_value=_prompt_policy_read(PipelineStage.EMPTY),
@@ -259,7 +234,7 @@ class TestPromptContent:
     def test_each_backend_stage_remains_in_context_not_model_output(self):
         """The host supplies state; the model does not echo it in its decision."""
         for stage in PipelineStage:
-            registry = ToolRegistry()
+            registry = {}
             with patch(
                 "XBrainLab.llm.agent.assembler.read_prompt_policy",
                 return_value=_prompt_policy_read(stage),
@@ -279,7 +254,7 @@ class TestPromptContent:
 
     def test_rule_6_only_listed_tools(self):
         """Prompt instructs LLM not to call unlisted tools."""
-        registry = ToolRegistry()
+        registry = {}
         with patch(
             "XBrainLab.llm.agent.assembler.read_prompt_policy",
             return_value=_prompt_policy_read(PipelineStage.EMPTY),

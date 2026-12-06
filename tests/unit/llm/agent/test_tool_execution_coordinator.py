@@ -29,7 +29,7 @@ class _Registry:
     def __init__(self, execute: MagicMock) -> None:
         self.execute = execute
 
-    def get_tool(self, command_name: str) -> object:
+    def get(self, command_name: str) -> object:
         return SimpleNamespace(name=command_name, execute=self.execute)
 
 
@@ -66,7 +66,7 @@ def _enabled_context(tool_name: str) -> ToolAvailabilityContext:
 
 def test_unknown_tool_name_is_redacted_from_status_metrics_and_payload() -> None:
     private_tool_name = "/srv/private/patient-Jane/session.edf"
-    registry = MagicMock(get_tool=MagicMock(return_value=None))
+    registry = {}
     metrics = AgentMetricsTracker()
     current_turn = metrics.start_turn()
     statuses: list[str] = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +14,7 @@ from XBrainLab.chat_contract import (
     LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE,
     MAX_CHAT_MODEL_REQUEST_UTF8_BYTES,
 )
+from XBrainLab.llm.tools.base import BaseTool
 
 from ..action_contracts import AGENT_ACTION_CONTRACTS
 from ..pipeline_state import STAGE_CONFIG, PipelineStage, compute_pipeline_stage
@@ -21,7 +23,6 @@ from ..tools.application_surface import (
     application_tool_runtime,
 )
 from ..tools.schema_contract import tool_contract_for_llm
-from ..tools.tool_registry import ToolRegistry
 from .confirmation import running_training_identity
 from .context_encoding import (
     MAX_UNTRUSTED_CONTEXT_BYTES,
@@ -110,7 +111,7 @@ Each parameters schema describes the complete arguments needed to execute an act
 
     def __init__(
         self,
-        tool_registry: ToolRegistry,
+        tool_registry: Mapping[str, BaseTool],
         study_state: Any,
         *,
         application_runtime: ApplicationToolRuntime | None = None,
@@ -176,9 +177,7 @@ Each parameters schema describes the complete arguments needed to execute an act
 
         """
         allowed_set = set(allowed_names)
-        active_tools = [
-            t for t in self.registry.get_all_tools() if t.name in allowed_set
-        ]
+        active_tools = [t for t in self.registry.values() if t.name in allowed_set]
 
         reply_parameters = model_proposal_schema()["allOf"][0]["then"]["properties"][
             "parameters"
@@ -246,29 +245,13 @@ Each parameters schema describes the complete arguments needed to execute an act
         policy_read: PromptPolicyReadResult,
     ) -> list[str]:
         """Return tool names allowed by ApplicationService capability policy."""
-        registered_names = {tool.name for tool in self.registry.get_all_tools()}
-        model_tool_names = AGENT_ACTION_CONTRACTS.model_tool_names()
-        if not policy_read.policy_applies:
-            return sorted(
-                name
-                for name in fallback
-                if name in registered_names and name in model_tool_names
-            )
-        if policy_read.publication_error is not None:
-            return sorted(
-                name
-                for name in fallback
-                if name == "switch_panel"
-                and name in registered_names
-                and name in model_tool_names
-            )
-        return sorted(
-            name
-            for name in fallback
-            if name in registered_names
-            and name in model_tool_names
-            and name in policy_read.published_tools
-        )
+        allowed = AGENT_ACTION_CONTRACTS.tool_names().intersection(self.registry)
+        if policy_read.policy_applies:
+            if policy_read.publication_error is not None:
+                allowed = allowed.intersection({"switch_panel"})
+            else:
+                allowed = allowed.intersection(policy_read.published_tools)
+        return sorted(name for name in fallback if name in allowed)
 
     def rag_allowed_tool_names(self) -> frozenset[str]:
         """Return backend-stage-published tools whose examples may enter RAG."""
@@ -302,8 +285,8 @@ Each parameters schema describes the complete arguments needed to execute an act
             return {}
         registered_targets = {
             tool.name
-            for tool in self.registry.get_all_tools()
-            if tool.name in AGENT_ACTION_CONTRACTS.model_tool_names()
+            for tool in self.registry.values()
+            if tool.name in AGENT_ACTION_CONTRACTS.tool_names()
         }
         backend_reasons = policy_read.blocked_reason_map()
         unavailable: dict[str, str] = {}

@@ -191,25 +191,6 @@ def _begin_confirmation(
     return _pending_session(ctrl).begin_confirmation(decision, paired_request)
 
 
-def _assert_intent_boundary_result(
-    result: object,
-    *,
-    tool_name: str,
-    command_name: CommandName,
-    blocked_reason: str,
-    message: str,
-) -> ToolCommandResult:
-    assert isinstance(result, ToolCommandResult), result
-    assert result.ok is False
-    assert result.tool_name == tool_name
-    assert result.command_name == command_name.value
-    assert result.error_type == "precondition"
-    assert result.recoverable is True
-    assert result.blocked_reason == blocked_reason
-    assert result.message == message
-    return result
-
-
 def _assert_confirmation_prompt(
     ctrl: Any,
     *,
@@ -262,7 +243,6 @@ def _resolve_confirmation(ctrl: Any, *, approved: bool) -> AgentConfirmationRequ
 def _allow_prompt_tools(ctrl: Any) -> None:
     from XBrainLab.llm.agent.assembler import PromptToolPublication
     from XBrainLab.llm.tools.application_surface import (
-        READ_ONLY_TOOLS,
         TOOL_TO_COMMAND,
         ToolAvailability,
         ToolAvailabilityContext,
@@ -279,7 +259,6 @@ def _allow_prompt_tools(ctrl: Any) -> None:
     ctrl._turn_orchestrator.active_publication = PromptToolPublication(
         tool_names=frozenset(
             set(TOOL_TO_COMMAND)
-            | set(READ_ONLY_TOOLS)
             | {
                 "cmd",
                 "first",
@@ -540,12 +519,11 @@ def _make_real_signal_controller(
     from PyQt6.QtCore import QObject
 
     with (
-        patch("XBrainLab.llm.agent.controller.ToolRegistry"),
         patch("XBrainLab.llm.agent.controller.ContextAssembler"),
         patch("XBrainLab.llm.agent.controller.VerificationLayer"),
         patch("XBrainLab.llm.agent.controller.QThread"),
         patch("XBrainLab.llm.agent.controller.AgentWorker"),
-        patch("XBrainLab.llm.agent.controller.AVAILABLE_TOOLS", []),
+        patch("XBrainLab.llm.agent.controller.tool_catalog"),
     ):
         from XBrainLab.llm.agent.controller import LLMController
 
@@ -576,12 +554,11 @@ def ctrl():
     product constructor.
     """
     with (
-        patch("XBrainLab.llm.agent.controller.ToolRegistry"),
         patch("XBrainLab.llm.agent.controller.ContextAssembler"),
         patch("XBrainLab.llm.agent.controller.VerificationLayer"),
         patch("XBrainLab.llm.agent.controller.QThread"),
         patch("XBrainLab.llm.agent.controller.AgentWorker"),
-        patch("XBrainLab.llm.agent.controller.AVAILABLE_TOOLS", []),
+        patch("XBrainLab.llm.agent.controller.tool_catalog"),
     ):
         from XBrainLab.llm.agent.controller import LLMController
 
@@ -1453,7 +1430,7 @@ class TestRuntimeErrors:
 # --- _execute_tool_no_loop ---
 class TestExecuteToolNoLoop:
     def test_unknown_tool(self, ctrl):
-        ctrl.registry.get_tool.return_value = None
+        ctrl.registry.get.return_value = None
         outcome = ctrl._execute_tool_no_loop("bogus", {})
         assert not outcome.success
         assert "unavailable" in outcome.result.message
@@ -1461,7 +1438,7 @@ class TestExecuteToolNoLoop:
     def test_success(self, ctrl):
         mock_tool = MagicMock()
         mock_tool.execute.return_value = ToolCommandResult(True, "switch_panel", "ok")
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
         _allow_prompt_tools(ctrl)
         outcome = ctrl._execute_tool_no_loop("switch_panel", {"panel_name": "dataset"})
         assert outcome.success
@@ -1470,7 +1447,7 @@ class TestExecuteToolNoLoop:
     def test_exception(self, ctrl):
         mock_tool = MagicMock()
         mock_tool.execute.side_effect = RuntimeError("fail")
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
         _allow_prompt_tools(ctrl)
         outcome = ctrl._execute_tool_no_loop("switch_panel", {"panel_name": "dataset"})
         assert not outcome.success
@@ -1773,7 +1750,7 @@ class TestProcessToolCalls:
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl._handle_tool_success = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
 
         ctrl._process_tool_call(
             ("set_montage", {}),
@@ -1796,7 +1773,7 @@ class TestProcessToolCalls:
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl._generate_response = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
         ctrl._refresh_execution_snapshot = MagicMock()
 
         ctrl._process_tool_call(
@@ -1829,7 +1806,7 @@ class TestProcessToolCalls:
         ctrl._generate_response = MagicMock()
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
 
         ctrl._process_tool_call(("cmd", {}), '{"tool_name":"cmd"}')
 
@@ -1852,7 +1829,7 @@ class TestProcessToolCalls:
         ctrl._handle_tool_result_logic = MagicMock(return_value=False)
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
 
         ctrl._process_tool_call(("cmd", {"a": 1}), '{"cmd": "cmd"}')
         ctrl._finalize_turn_after_tool.assert_called_once()
@@ -1866,7 +1843,7 @@ class TestProcessToolCalls:
         ctrl._generate_response = MagicMock()
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
 
         ctrl._process_tool_call(("cmd", {}), "json")
 
@@ -1894,7 +1871,7 @@ class TestProcessToolCalls:
         ctrl._generate_response = MagicMock()
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
 
         ctrl._process_tool_call(("cmd", {}), "json")
 
@@ -2486,7 +2463,7 @@ class TestExecuteDebugTool:
         context = _enabled_tool_context("compute_saliency", generation=52)
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="compute_saliency",
             description="Compute saliency for the selected completed run.",
             requires_confirmation=True,
@@ -2590,7 +2567,7 @@ class TestExecuteDebugTool:
         ctrl.panel_navigation_requested.emit.assert_not_called()
 
     def test_unprovided_reference_method_never_executes(self, ctrl):
-        from XBrainLab.llm.tools import get_all_tools
+        from XBrainLab.llm.tools import tool_catalog
 
         ctrl._append_history("user", "Set the EEG reference.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
@@ -2598,8 +2575,8 @@ class TestExecuteDebugTool:
             workflow_stage="data_loaded",
             backend_generation=17,
         )
-        ctrl.registry.get_tool.return_value = next(
-            tool for tool in get_all_tools() if tool.name == "set_reference"
+        ctrl.registry.get.return_value = next(
+            tool for tool in tool_catalog().values() if tool.name == "set_reference"
         )
         _set_context_reader(
             ctrl, return_value=_enabled_tool_context("set_reference", generation=17)
@@ -2689,7 +2666,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="start_training",
             description="Start the configured training run.",
             requires_confirmation=False,
@@ -2733,7 +2710,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="start_training",
             description="Start the configured training run.",
             requires_confirmation=False,
@@ -2764,7 +2741,7 @@ class TestExecuteDebugTool:
             return_value=_enabled_tool_context("apply_bandpass_filter"),
         )
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="apply_bandpass_filter",
             requires_confirmation=False,
         )
@@ -2807,7 +2784,7 @@ class TestExecuteDebugTool:
             side_effect=lambda tool_name: _enabled_tool_context(tool_name),
         )
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.side_effect = lambda tool_name: MagicMock(
+        ctrl.registry.get.side_effect = lambda tool_name: MagicMock(
             name=tool_name,
             requires_confirmation=False,
         )
@@ -2855,7 +2832,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="start_training",
             requires_confirmation=True,
         )
@@ -2909,14 +2886,11 @@ class TestExecuteDebugTool:
     def test_debug_params_cannot_smuggle_host_confirmation(self, ctrl):
         from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import get_all_tools
-        from XBrainLab.llm.tools.tool_registry import ToolRegistry
+        from XBrainLab.llm.tools import tool_catalog
 
         study = Study()
         service = get_application_service(study)
-        registry = ToolRegistry()
-        for tool in get_all_tools():
-            registry.register(tool)
+        registry = tool_catalog()
         _use_execution_study(ctrl, study)
         ctrl.registry = registry
         ctrl._turn_orchestrator.host_turn_generation = None
@@ -2966,14 +2940,11 @@ class TestExecuteDebugTool:
     ):
         from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import get_all_tools
-        from XBrainLab.llm.tools.tool_registry import ToolRegistry
+        from XBrainLab.llm.tools import tool_catalog
 
         study = Study()
         service = get_application_service(study)
-        registry = ToolRegistry()
-        for tool in get_all_tools():
-            registry.register(tool)
+        registry = tool_catalog()
         _use_execution_study(ctrl, study)
         ctrl.registry = registry
         ctrl._turn_orchestrator.host_turn_generation = None
@@ -3002,15 +2973,12 @@ class TestExecuteDebugTool:
         caplog,
     ):
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import get_all_tools
-        from XBrainLab.llm.tools.tool_registry import ToolRegistry
+        from XBrainLab.llm.tools import tool_catalog
 
         private_path = tmp_path / "private-subject-17"
         private_path.mkdir()
         (private_path / "events.tsv").write_text("fixture", encoding="utf-8")
-        registry = ToolRegistry()
-        for tool in get_all_tools():
-            registry.register(tool)
+        registry = tool_catalog()
         _use_execution_study(ctrl, Study())
         ctrl.registry = registry
         ctrl._turn_orchestrator.host_turn_generation = None
@@ -3328,7 +3296,7 @@ class TestOnUserConfirmed:
             _pending_decision("start_training", {}, context=prompt_context),
         )
         _set_context_reader(ctrl, return_value=prompt_context)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             description="Start training",
             requires_confirmation=True,
         )
@@ -4116,7 +4084,7 @@ class TestProcessToolCallsConfirmation:
 
         _allow_prompt_tools(ctrl)
         tool = MagicMock(requires_confirmation=False, description="Review choice")
-        ctrl.registry.get_tool.return_value = tool
+        ctrl.registry.get.return_value = tool
         _set_context_reader(
             ctrl,
             return_value=_tool_context(
@@ -4155,7 +4123,7 @@ class TestProcessToolCallsConfirmation:
         mock_tool = MagicMock()
         mock_tool.requires_confirmation = True
         mock_tool.description = "Clear data"
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._process_tool_call(
@@ -4182,7 +4150,7 @@ class TestProcessToolCallsConfirmation:
             side_effect=[prompt_context, current_context],
         )
         tool = MagicMock(requires_confirmation=True, description="Clear data")
-        ctrl.registry.get_tool.return_value = tool
+        ctrl.registry.get.return_value = tool
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._execute_tool_no_loop = MagicMock(
             return_value=_tool_outcome("Preprocessing reset.")
@@ -4230,7 +4198,7 @@ class TestProcessToolCallsConfirmation:
             side_effect=[attempt_context, current_context],
         )
         tool = MagicMock(requires_confirmation=True, description="Start training")
-        ctrl.registry.get_tool.return_value = tool
+        ctrl.registry.get.return_value = tool
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._generate_response = MagicMock()
 
@@ -4307,7 +4275,7 @@ class TestProcessToolCallsConfirmation:
         mock_tool = MagicMock()
         mock_tool.requires_confirmation = False
         mock_tool.description = "Start training"
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         availability = ToolAvailability(
             tool_name="start_training",
@@ -4343,7 +4311,7 @@ class TestProcessToolCallsConfirmation:
         context_reader = _set_context_reader(ctrl, return_value=context)
         mock_tool = MagicMock()
         mock_tool.requires_confirmation = False
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         mock_tool.execute.return_value = ToolCommandResult(
             True, "apply_bandpass_filter", "done"
@@ -4484,7 +4452,7 @@ class TestPipelineGate:
 
         _use_execution_study(ctrl, Study())
         mock_tool = MagicMock()
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop(
             "apply_bandpass_filter",
@@ -4512,7 +4480,7 @@ class TestPipelineGate:
         mock_tool.execute.side_effect = AssertionError(
             "unregistered path should not run"
         )
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop(
             "unregistered_tool",
@@ -4539,7 +4507,7 @@ class TestPipelineGate:
         ctrl.study.data_manager.preprocessed_data_list = []
         mock_tool = MagicMock()
         mock_tool.execute.side_effect = AssertionError("legacy path should not run")
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop(
             "apply_bandpass_filter",
@@ -4560,7 +4528,7 @@ class TestPipelineGate:
 
         _use_execution_study(ctrl, Study())
         mock_tool = MagicMock()
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop("start_training", {})
         result = outcome.result

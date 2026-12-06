@@ -21,10 +21,9 @@ from XBrainLab.llm.action_contracts import (
     AgentExecutionKind,
 )
 from XBrainLab.llm.agent.tool_feedback import summarize_tool_result
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     APPLICATION_COMMAND_TOOLS,
-    READ_ONLY_TOOLS,
     TOOL_TO_COMMAND,
     UI_REQUEST_TOOLS,
     ToolAvailability,
@@ -62,8 +61,7 @@ def test_registry_is_the_complete_runtime_and_prompt_boundary() -> None:
     )
 
     assert AGENT_ACTION_CONTRACTS.tool_names() == expected
-    assert {tool.name for tool in get_all_tools()} == expected
-    assert frozenset() == READ_ONLY_TOOLS
+    assert {tool.name for tool in tool_catalog().values()} == expected
     assert expected == APPLICATION_COMMAND_TOOLS | UI_REQUEST_TOOLS
     assert frozenset() == APPLICATION_COMMAND_TOOLS & UI_REQUEST_TOOLS
 

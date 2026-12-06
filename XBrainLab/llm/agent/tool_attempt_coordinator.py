@@ -8,6 +8,7 @@ verification, backend capability, confirmation, and one-action admission.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
@@ -19,7 +20,6 @@ from XBrainLab.backend.application.resource_preflight import (
 )
 from XBrainLab.backend.training_state_contract import TrainingRunIdentity
 from XBrainLab.llm.tools.application_surface import (
-    READ_ONLY_TOOLS,
     TOOL_TO_COMMAND,
     CapabilityPolicyUnavailableError,
     ToolAvailability,
@@ -126,12 +126,6 @@ class ApplicationToolContextSource:
         return get_application_context(self.study, tool_name)
 
 
-class ToolRegistryView(Protocol):
-    """Registry surface needed by tool-attempt policy."""
-
-    def get_tool(self, name: str) -> BaseTool | None: ...
-
-
 class ToolCallVerifier(Protocol):
     """Schema/semantic verifier surface needed by tool-attempt policy."""
 
@@ -152,7 +146,7 @@ class ToolAttemptCoordinator:
     def __init__(
         self,
         *,
-        registry: ToolRegistryView,
+        registry: Mapping[str, BaseTool],
         verifier: ToolCallVerifier,
         context_source: ToolContextSource,
         execution_policy: HostExecutionPolicy | None = None,
@@ -339,7 +333,7 @@ class ToolAttemptCoordinator:
                 result=self.blocked_result(command_name, context),
             )
 
-        tool = self._registry.get_tool(command_name)
+        tool = self._registry.get(command_name)
         params = dict(params)
         if self._execution_policy.needs_confirmation(
             context.availability,
@@ -405,7 +399,6 @@ class ToolAttemptCoordinator:
                 command_name=(
                     mapped_command.value if mapped_command is not None else None
                 ),
-                read_only=command_name in READ_ONLY_TOOLS,
                 can_auto_execute=False,
             ),
             state=None,

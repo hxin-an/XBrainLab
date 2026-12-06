@@ -1,8 +1,4 @@
-"""Abstract base tool definitions for UI control operations.
-
-Defines the interface for tools that switch the main application
-window between different panels and sub-views.
-"""
+"""GUI requests and lifecycle command adapters for the Assistant."""
 
 from typing import Any
 
@@ -19,7 +15,9 @@ from ..result_contract import ToolCommandResult, UiRequest, UiRequestKind
 class WorkflowHandoffTool(BaseTool):
     """Zero-parameter request for one existing product-owned GUI decision."""
 
-    def __init__(self, tool_name: str, description: str) -> None:
+    def __init__(
+        self, tool_name: str, description: str, *, requires_confirmation: bool = False
+    ) -> None:
         contract = AGENT_ACTION_CONTRACTS.contract_for(tool_name)
         if (
             contract is None
@@ -29,26 +27,11 @@ class WorkflowHandoffTool(BaseTool):
             raise ValueError(
                 f"Workflow handoff tool is not registered as a UI request: {tool_name}"
             )
-        self._name = tool_name
-        self._description = description
+        super().__init__(
+            tool_name, description, requires_confirmation=requires_confirmation
+        )
         self._command = contract.action
         self._decision_fields = contract.ui_decision_fields
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def description(self) -> str:
-        return self._description
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        }
 
     def execute(self, study: Any, **kwargs: Any) -> UiRequest:
         del study, kwargs
@@ -73,25 +56,8 @@ class ApplicationCommandTool(BaseTool):
             or not isinstance(contract.action, CommandName)
         ):
             raise ValueError(f"Mapped application tool is not registered: {tool_name}")
-        self._name = tool_name
-        self._description = description
+        super().__init__(tool_name, description)
         self._command_name = contract.action.value
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def description(self) -> str:
-        return self._description
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        }
 
     def execute(self, study: Any, **kwargs: Any) -> ToolCommandResult:
         del study, kwargs
@@ -108,57 +74,44 @@ class ApplicationCommandTool(BaseTool):
 
 
 class BaseSwitchPanelTool(BaseTool):
-    """Switch the main window view to a specific panel.
-
-    Panels include dataset, preprocess, training, visualization, and
-    evaluation. An optional *view_mode* selects a supported visualization.
-    """
-
-    @property
-    def name(self) -> str:
-        return "switch_panel"
-
-    @property
-    def description(self) -> str:
-        return (
+    def __init__(self) -> None:
+        super().__init__(
+            "switch_panel",
             "Switch the main window view to a specific panel (e.g., to show results or "
-            "training status)."
-        )
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "panel_name": {
-                    "type": "string",
-                    "enum": [
-                        "dataset",
-                        "preprocess",
-                        "training",
-                        "visualization",
-                        "evaluation",
-                    ],
-                    "description": "The name of the panel to switch to.",
+            "training status).",
+            {
+                "type": "object",
+                "properties": {
+                    "panel_name": {
+                        "type": "string",
+                        "enum": [
+                            "dataset",
+                            "preprocess",
+                            "training",
+                            "visualization",
+                            "evaluation",
+                        ],
+                        "description": "The name of the panel to switch to.",
+                    },
+                    "view_mode": {
+                        "type": "string",
+                        "enum": [
+                            "saliency_map",
+                            "spectrogram",
+                            "topographic_map",
+                            "3d_plot",
+                        ],
+                        "description": (
+                            "Optional sub-view to display. "
+                            "For 'visualization': ['saliency_map', 'spectrogram', "
+                            "'topographic_map', '3d_plot']."
+                        ),
+                    },
                 },
-                "view_mode": {
-                    "type": "string",
-                    "enum": [
-                        "saliency_map",
-                        "spectrogram",
-                        "topographic_map",
-                        "3d_plot",
-                    ],
-                    "description": (
-                        "Optional sub-view to display. "
-                        "For 'visualization': ['saliency_map', 'spectrogram', "
-                        "'topographic_map', '3d_plot']."
-                    ),
-                },
+                "required": ["panel_name"],
+                "additionalProperties": False,
             },
-            "required": ["panel_name"],
-            "additionalProperties": False,
-        }
+        )
 
     def execute(
         self,

@@ -34,7 +34,7 @@ class _Registry:
         self.tool = tool or _Tool()
         self.reads = 0
 
-    def get_tool(self, name: str) -> Any:
+    def get(self, name: str) -> Any:
         del name
         self.reads += 1
         return self.tool

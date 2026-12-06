@@ -150,9 +150,6 @@ TOOL_TO_COMMAND: dict[str, CommandName] = AGENT_ACTION_CONTRACTS.tool_to_command
 APPLICATION_COMMAND_TOOLS = AGENT_ACTION_CONTRACTS.tool_names_for_kind(
     AgentExecutionKind.APPLICATION_COMMAND
 )
-READ_ONLY_TOOLS = AGENT_ACTION_CONTRACTS.tool_names_for_kind(
-    AgentExecutionKind.READ_ONLY
-)
 UI_REQUEST_TOOLS = AGENT_ACTION_CONTRACTS.tool_names_for_kind(
     AgentExecutionKind.UI_REQUEST
 )

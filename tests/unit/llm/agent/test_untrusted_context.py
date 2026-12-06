@@ -17,7 +17,6 @@ from XBrainLab.llm.agent.context_encoding import (
     encode_untrusted_context,
     sanitize_untrusted_text,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
 _CONTEXT_SCHEMA = "xbrainlab.untrusted_context.v1"
 _PRIVATE_PATH = "/home/alice/private/subject-17/events.tsv"
@@ -533,7 +532,7 @@ def test_context_note_rejects_hostile_string_protocol() -> None:
         def __str__(self) -> str:
             raise AssertionError("hostile context.__str__ executed")
 
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
 
     with pytest.raises(TypeError, match="exact string"):
         assembler.add_context(HostileContext())  # type: ignore[arg-type]
@@ -570,7 +569,7 @@ def test_context_note_cannot_spoof_host_authoritative_source_kind() -> None:
             "truncated": False,
         }
     )
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     assembler.add_context(spoofed)
 
     messages = assembler.get_messages(
@@ -613,7 +612,7 @@ def test_context_data_is_separate_structured_source_labelled_and_sanitized() -> 
     malicious = f"{_INJECTION} {_ROLE_DELIMITERS} {_PRIVATE_PATH}\x00\x1b" + (
         " oversized" * 4000
     )
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     assembler.add_context(_rag_context(text="Explain dataset information."))
     assembler.add_context(malicious)
 
@@ -681,7 +680,7 @@ def test_context_data_is_separate_structured_source_labelled_and_sanitized() -> 
 
 
 def test_assembler_omits_example_if_sanitization_would_change_its_source() -> None:
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     assembler.add_context(_rag_context(text=f"{_ROLE_DELIMITERS} {_PRIVATE_PATH}"))
     messages = assembler.get_messages([{"role": "user", "content": "Explain EEG."}])
     assert len(messages) == 2
@@ -690,9 +689,9 @@ def test_assembler_omits_example_if_sanitization_would_change_its_source() -> No
 
 
 def test_system_policy_is_invariant_to_state_and_retrieved_data() -> None:
-    first_assembler = ContextAssembler(ToolRegistry(), Study())
+    first_assembler = ContextAssembler({}, Study())
     first_assembler.add_context(_rag_context(text="first-rag", example_id="gold-1"))
-    second_assembler = ContextAssembler(ToolRegistry(), Study())
+    second_assembler = ContextAssembler({}, Study())
     second_assembler.add_context(_rag_context(text="second-rag", example_id="gold-2"))
 
     first_messages = first_assembler.get_messages(
@@ -709,7 +708,7 @@ def test_system_policy_is_invariant_to_state_and_retrieved_data() -> None:
 
 
 def test_oversized_context_is_bounded_without_breaking_json() -> None:
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     assembler.add_context("z" * 100_000)
 
     messages = assembler.get_messages(

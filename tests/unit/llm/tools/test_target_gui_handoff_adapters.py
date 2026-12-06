@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
 
 _TARGET_GUI_HANDOFFS = {
@@ -23,7 +23,7 @@ _TARGET_GUI_HANDOFFS = {
 
 
 def test_target_gui_tools_are_zero_parameter_typed_handoffs() -> None:
-    tools = {tool.name: tool for tool in get_all_tools()}
+    tools = tool_catalog()
 
     for tool_name, (command, decision_fields) in _TARGET_GUI_HANDOFFS.items():
         tool = tools[tool_name]
@@ -61,5 +61,4 @@ def test_target_runtime_and_model_projection_are_the_approved_eighteen() -> None
     )
 
     assert AGENT_ACTION_CONTRACTS.tool_names() == approved
-    assert AGENT_ACTION_CONTRACTS.model_tool_names() == approved
-    assert {tool.name for tool in get_all_tools()} == approved
+    assert {tool.name for tool in tool_catalog().values()} == approved

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, NoReturn, Protocol
 
@@ -28,6 +28,7 @@ from XBrainLab.llm.tools.application_surface import (
     execute_application_tool_command,
     normalize_tool_result,
 )
+from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import (
     SafeUnexpectedFailure,
     ToolCommandResult,
@@ -36,7 +37,6 @@ from XBrainLab.llm.tools.result_contract import (
     redact_public_text,
     safe_unexpected_failure,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
 from .confirmation import running_training_identity
 from .metrics import AgentMetricsTracker
@@ -120,7 +120,7 @@ class ToolExecutionCoordinator:
     def __init__(
         self,
         study: Any,
-        registry: ToolRegistry,
+        registry: Mapping[str, BaseTool],
         metrics: AgentMetricsTracker,
         *,
         block_policy: ToolBlockPolicy,
@@ -156,7 +156,7 @@ class ToolExecutionCoordinator:
             if expected_publication_generation is not None
             else None
         )
-        tool = self.registry.get_tool(command_name)
+        tool = self.registry.get(command_name)
         if tool is None:
             self._record(command_name, False, 0, "unknown tool")
             self._emit_status(f"Unknown tool: {command_name}")

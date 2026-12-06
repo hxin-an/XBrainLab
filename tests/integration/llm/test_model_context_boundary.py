@@ -26,7 +26,6 @@ from XBrainLab.llm.core.model_catalog import (
     PRIMARY_LOCAL_MODEL_ID,
     local_model_spec,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
 _INPUT_TOO_LONG_ERROR = (
     "The current request is too long for the local model input limit. "
@@ -137,7 +136,7 @@ def _template_token_ids(tokenizer, messages: list[dict[str, str]]) -> list[int]:
 
 def test_host_template_messages_keep_policy_then_one_user_generation_turn() -> None:
     latest_request = "Why is that useful? " + "😀" * 8_000
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     for index in range(4):
         assembler.add_context(f"context-{index} " + ("z" * 5_000))
     messages = assembler.get_messages(
@@ -195,7 +194,7 @@ def test_host_template_boundary_keeps_untrusted_context_non_authoritative() -> N
     )
     backend = LocalBackend(LLMConfig())
 
-    policy = ContextAssembler(ToolRegistry(), Study()).build_system_prompt()
+    policy = ContextAssembler({}, Study()).build_system_prompt()
     processed = backend._process_messages_for_template(
         [
             {"role": "system", "content": policy},
@@ -220,7 +219,7 @@ def test_host_template_boundary_keeps_untrusted_context_non_authoritative() -> N
 def test_optional_context_trim_keeps_entire_current_request_and_state(
     context_boundary_tokenizer,
 ):
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     assembler.add_context("OPTIONAL_REFERENCE " + "z" * 1500)
     messages = assembler.get_messages(
         [{"role": "user", "content": "Apply a bandpass from 8 to 30 Hz."}],
@@ -257,7 +256,7 @@ def test_optional_context_trim_keeps_entire_current_request_and_state(
 def test_required_request_overflow_never_infers(
     context_boundary_tokenizer,
 ):
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     messages = assembler.get_messages(
         [{"role": "user", "content": "Explain " + "龘" * 10_000}],
     )
@@ -361,7 +360,7 @@ def test_assembler_byte_budget_keeps_only_unchanged_whole_examples(monkeypatch):
     ]
     # Use the actual sanitized records as retrieval would supply them.
     examples = list(decode_untrusted_context(encode_untrusted_context(examples)))
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     history = [{"role": "user", "content": "What is a bandpass?"}]
     required = assembler.get_messages(history)
     one_example = {"role": "user", "content": encode_untrusted_context(examples[:1])}
@@ -453,7 +452,7 @@ def test_generate_stream_rejects_oversized_current_request_before_model_generate
     current_request: str,
 ) -> None:
     _ = request_id
-    assembler = ContextAssembler(ToolRegistry(), Study())
+    assembler = ContextAssembler({}, Study())
     for index in range(4):
         assembler.add_context(f"context-{index} " + ("z" * 5_000))
     messages = assembler.get_messages([{"role": "user", "content": current_request}])
