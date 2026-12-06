@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 from unittest.mock import patch
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtTest import QSignalSpy, QTest
+from PyQt6.QtWidgets import QWidget
 
 from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_BLOCKED_REQUEST,
@@ -623,8 +625,25 @@ def click_assistant_control(control: QWidget) -> None:
     cast(Any, QTest.mouseClick)(control, Qt.MouseButton.LeftButton)
 
 
+@contextmanager
+def observe_assistant_turn_completion(manager: Any) -> Iterator[None]:
+    """Require the runtime terminal and visible response for this action."""
+    runtime = manager.assistant_runtime
+    chat = manager.chat_controller
+    previous_count = len(chat.messages)
+    terminals = QSignalSpy(runtime.turn_finished)
+    yield
+    if len(terminals) == 0:
+        terminals.wait(1000)
+    if len(terminals) != 1 or runtime.turn_in_flight:
+        raise RuntimeError("Expected one completed Assistant turn from the runtime.")
+    if chat.is_processing or not any(
+        row["role"] == "assistant" for row in chat.messages[previous_count:]
+    ):
+        raise RuntimeError("The completed Assistant turn has no terminal UI response.")
+
+
 def drive_assistant_request(
-    app: QApplication,
     manager: Any,
     text: str,
     *,
@@ -634,33 +653,25 @@ def drive_assistant_request(
     panel = manager.chat_panel
     if panel is None:
         raise RuntimeError("Assistant panel is unavailable.")
-    previous_count = len(manager.chat_controller.messages)
     panel.input_field.setText(text)
+    if not expect_processing:
+        with observe_assistant_turn_completion(manager):
+            click_assistant_control(cast(QWidget, panel.send_btn))
+        return
+
     click_assistant_control(cast(QWidget, panel.send_btn))
-    app.processEvents()
-    if expect_processing:
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            QTest.qWait(5)
-            controller = manager.agent_controller
-            if (
-                controller is not None
-                and controller.events[-1:] == ["processing:pending"]
-                and manager.chat_controller.is_processing
-                and panel.send_btn.text() == "Stop"
-            ):
-                return
-        raise RuntimeError("Assistant did not enter the expected processing state.")
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline:
-        app.processEvents()
+        QTest.qWait(5)
+        controller = manager.agent_controller
         if (
-            len(manager.chat_controller.messages) > previous_count
-            and not manager.chat_controller.is_processing
+            controller is not None
+            and controller.events[-1:] == ["processing:pending"]
+            and manager.chat_controller.is_processing
+            and panel.send_btn.text() == "Stop"
         ):
             return
-        time.sleep(0.005)
-    raise RuntimeError(f"Assistant request did not finish through Qt signals: {text}")
+    raise RuntimeError("Assistant did not enter the expected processing state.")
 
 
 def append_chat_transcript(

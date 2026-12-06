@@ -37,6 +37,7 @@ from scripts.validation.human_like_walkthrough.driver import (
     click_assistant_control,
     drive_assistant_request,
     install_walkthrough_assistant,
+    observe_assistant_turn_completion,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
     assistant_dock_evidence,
@@ -614,7 +615,7 @@ def _capture_request_states(
     tool_transcript: list[dict[str, Any]],
     dependencies: AssistantCaptureDependencies,
 ) -> None:
-    drive_assistant_request(app, manager, ASSISTANT_NORMAL_REQUEST)
+    drive_assistant_request(manager, ASSISTANT_NORMAL_REQUEST)
     app.processEvents()
     _capture_phase(
         "assistant_normal_message",
@@ -631,7 +632,6 @@ def _capture_request_states(
     )
 
     drive_assistant_request(
-        app,
         manager,
         ASSISTANT_PROCESSING_REQUEST,
         expect_processing=True,
@@ -671,8 +671,8 @@ def _capture_request_states(
         panel,
         controller_processing=manager.chat_controller.is_processing,
     )
-    controller.complete_stop()
-    app.processEvents()
+    with observe_assistant_turn_completion(manager):
+        controller.complete_stop()
     stop_terminal_messages = [
         str(message.get("content") or "")
         for message in manager.chat_controller.messages[stop_message_start:]
@@ -702,7 +702,7 @@ def _capture_request_states(
         dependencies=dependencies,
     )
 
-    drive_assistant_request(app, manager, ASSISTANT_CLARIFICATION_REQUEST)
+    drive_assistant_request(manager, ASSISTANT_CLARIFICATION_REQUEST)
     app.processEvents()
     _capture_phase(
         "assistant_missing_input_clarification",
@@ -720,7 +720,7 @@ def _capture_request_states(
 
     blocked_result = service.execute(NewSessionCommand())
     tool_transcript.append(dependencies.command_summary(blocked_result))
-    drive_assistant_request(app, manager, ASSISTANT_BLOCKED_REQUEST)
+    drive_assistant_request(manager, ASSISTANT_BLOCKED_REQUEST)
     app.processEvents()
     _capture_phase(
         "assistant_blocked_command",
@@ -745,7 +745,7 @@ def _capture_request_states(
         query_state,
         dependencies.compact_state(service.get_state()),
     )
-    drive_assistant_request(app, manager, ASSISTANT_SUCCESS_REQUEST)
+    drive_assistant_request(manager, ASSISTANT_SUCCESS_REQUEST)
     app.processEvents()
     _capture_phase(
         "assistant_successful_tool_result",
@@ -768,7 +768,7 @@ def _capture_request_states(
         dependencies=dependencies,
     )
 
-    drive_assistant_request(app, manager, ASSISTANT_ERROR_REQUEST)
+    drive_assistant_request(manager, ASSISTANT_ERROR_REQUEST)
     app.processEvents()
     _capture_phase(
         "assistant_sanitized_error",
@@ -932,21 +932,11 @@ def _capture_confirmation_interactions(
             card_state["screenshot"] = screenshot
 
         decision_button = card.primary_button if approved else card.secondary_button
-        click_assistant_control(cast(QWidget, decision_button))
-
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            app.processEvents()
-            if (
-                len(manager.chat_controller.messages) > start_index
-                and not manager.chat_controller.is_processing
-                and not card.isVisible()
-            ):
-                break
-            time.sleep(0.005)
-        if manager.chat_controller.is_processing or card.isVisible():
+        with observe_assistant_turn_completion(manager):
+            click_assistant_control(cast(QWidget, decision_button))
+        if card.isVisible():
             raise RuntimeError(
-                "Assistant confirmation did not reach one terminal UI state."
+                "Assistant confirmation card remained open after completion."
             )
         terminal = terminal_messages(start_index)
         normalized = [" ".join(item.split()).lower() for item in terminal]
@@ -1023,7 +1013,7 @@ def _capture_confirmation_interactions(
     start_index = len(manager.chat_controller.messages)
     execution_before = controller.confirmed_execution_count
     navigation_terminals_before = controller.navigation_terminal_count
-    drive_assistant_request(app, manager, ASSISTANT_EXISTING_UI_REQUEST)
+    drive_assistant_request(manager, ASSISTANT_EXISTING_UI_REQUEST)
     app.processEvents()
     terminal = terminal_messages(start_index)
     normalized = [" ".join(item.split()).lower() for item in terminal]

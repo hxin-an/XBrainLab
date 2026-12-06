@@ -1545,7 +1545,6 @@ def _run_walkthrough_steps(
     )
     window.agent_manager.refresh_backend_status()
     drive_assistant_request(
-        app,
         window.agent_manager,
         ASSISTANT_RECOVERY_REQUEST,
     )

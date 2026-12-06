@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PyQt6.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractSlider,
@@ -774,54 +774,58 @@ def test_assistant_main_window_evidence_measures_visible_product_geometry(
     assert evidence["overlapping_widgets"] == []
 
 
-def test_assistant_source_fingerprint_covers_every_chat_presentation_source() -> None:
-    relative_paths = {
-        path.relative_to(Path(__file__).resolve().parents[3]).as_posix()
+def test_walkthrough_fingerprint_includes_product_and_evidence_sources() -> None:
+    expected = {
+        "XBrainLab/backend/application/application_publication_lifecycle.py",
+        "XBrainLab/backend/application/service.py",
+        "XBrainLab/backend/application/view_event_publisher.py",
+        "XBrainLab/backend/application/view_publication.py",
+        "XBrainLab/backend/visualization/saliency_map.py",
+        "XBrainLab/chat_contract.py",
+        "XBrainLab/llm/agent/assistant_activity.py",
+        "XBrainLab/llm/agent/confirmation.py",
+        "XBrainLab/llm/agent/execution_policy.py",
+        "XBrainLab/llm/agent/response_presentation.py",
+        "XBrainLab/llm/agent/tool_feedback.py",
+        "XBrainLab/llm/agent/turn.py",
+        "XBrainLab/llm/core/model_download_lifecycle.py",
+        "XBrainLab/ui/chat/action_card.py",
+        "XBrainLab/ui/chat/composer.py",
+        "XBrainLab/ui/chat/controller.py",
+        "XBrainLab/ui/chat/presentation.py",
+        "XBrainLab/ui/chat/segmented_control.py",
+        "XBrainLab/ui/chat/status_presenter.py",
+        "XBrainLab/ui/chat/suggestion_card.py",
+        "XBrainLab/ui/chat/transcript_view.py",
+        "XBrainLab/ui/chat/turn_state.py",
+        "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
+        "XBrainLab/ui/components/assistant_runtime_coordinator.py",
+        "XBrainLab/ui/components/assistant_runtime_lifecycle.py",
+        "XBrainLab/ui/components/assistant_status_projection.py",
+        "XBrainLab/ui/components/workflow_ui_handoff_host.py",
+        "XBrainLab/ui/core/observer_bridge.py",
+        "XBrainLab/ui/dialogs/dataset/data_interpretation_preview_dialog.py",
+        "XBrainLab/ui/dialogs/model_settings_dialog.py",
+        "XBrainLab/ui/dialogs/training/model_selection_dialog.py",
+        "XBrainLab/ui/dialogs/visualization/saliency_setting_dialog.py",
+        "XBrainLab/ui/panels/evaluation/confusion_matrix.py",
+        "XBrainLab/ui/panels/evaluation/metrics_table.py",
+        "XBrainLab/ui/panels/evaluation/panel.py",
+        "XBrainLab/ui/panels/training/components.py",
+        "XBrainLab/ui/panels/training/history_table.py",
+        "XBrainLab/ui/panels/visualization/panel.py",
+        "XBrainLab/ui/panels/visualization/saliency_views/plot_3d_view.py",
+        "XBrainLab/ui/styles/stylesheets.py",
+        "poetry.lock",
+        "pyproject.toml",
+        "scripts/validation/active_checkout.py",
+        "scripts/validation/human_like_walkthrough/readiness.py",
+    }
+    observed = {
+        path.relative_to(walkthrough_contract.ROOT).as_posix()
         for path in ASSISTANT_FINGERPRINT_PATHS
     }
-
-    assert "XBrainLab/ui/chat/composer.py" in relative_paths
-    assert "XBrainLab/ui/chat/transcript_view.py" in relative_paths
-    assert "scripts/validation/active_checkout.py" in relative_paths
-    assert "pyproject.toml" in relative_paths
-    assert "poetry.lock" in relative_paths
-    assert "XBrainLab/ui/chat/action_card.py" in relative_paths
-    assert "XBrainLab/ui/chat/segmented_control.py" in relative_paths
-    assert "XBrainLab/ui/chat/status_presenter.py" in relative_paths
-    assert "XBrainLab/ui/chat/suggestion_card.py" in relative_paths
-    assert "XBrainLab/ui/styles/stylesheets.py" in relative_paths
-    assert "XBrainLab/ui/components/workflow_ui_handoff_host.py" in relative_paths
-    assert "XBrainLab/ui/components/assistant_status_projection.py" in relative_paths
-    assert (
-        "XBrainLab/ui/components/assistant_application_publication_coordinator.py"
-        in relative_paths
-    )
-    assert "XBrainLab/ui/components/assistant_runtime_coordinator.py" in relative_paths
-    assert "XBrainLab/ui/panels/training/components.py" in relative_paths
-    assert "XBrainLab/llm/agent/execution_policy.py" in relative_paths
-    assert "XBrainLab/ui/panels/evaluation/panel.py" in relative_paths
-    assert "XBrainLab/ui/panels/visualization/panel.py" in relative_paths
-    assert (
-        "XBrainLab/ui/panels/visualization/saliency_views/plot_3d_view.py"
-        in relative_paths
-    )
-    assert "XBrainLab/backend/visualization/saliency_map.py" in relative_paths
-    assert "XBrainLab/ui/dialogs/model_settings_dialog.py" in relative_paths
-    assert (
-        "XBrainLab/ui/dialogs/dataset/data_interpretation_preview_dialog.py"
-        in relative_paths
-    )
-    assert "XBrainLab/ui/dialogs/training/model_selection_dialog.py" in relative_paths
-    assert (
-        "XBrainLab/ui/dialogs/visualization/saliency_setting_dialog.py"
-        in relative_paths
-    )
-    assert "XBrainLab/ui/panels/training/history_table.py" in relative_paths
-    assert "XBrainLab/ui/panels/evaluation/confusion_matrix.py" in relative_paths
-    assert "XBrainLab/ui/panels/evaluation/metrics_table.py" in relative_paths
-    assert "XBrainLab/llm/agent/response_presentation.py" in relative_paths
-    assert "XBrainLab/llm/agent/confirmation.py" in relative_paths
-    assert "XBrainLab/llm/agent/tool_feedback.py" in relative_paths
+    assert expected <= observed
 
 
 @pytest.mark.parametrize(
@@ -848,25 +852,9 @@ def test_assistant_fingerprint_changes_when_owner_source_changes(
     assert walkthrough_contract.walkthrough_source_fingerprint() != before
 
 
-def test_assistant_source_fingerprint_covers_capture_evidence_lifecycle_sources(
+def test_fingerprint_discovers_publication_owner_in_selected_root(
     tmp_path: Path,
 ) -> None:
-    root = Path(__file__).resolve().parents[3]
-    relative_paths = {
-        path.relative_to(root).as_posix() for path in ASSISTANT_FINGERPRINT_PATHS
-    }
-    required_sources = {
-        "scripts/validation/human_like_walkthrough/readiness.py",
-        "XBrainLab/backend/application/service.py",
-        "XBrainLab/backend/application/view_publication.py",
-        "XBrainLab/backend/application/application_publication_lifecycle.py",
-        "XBrainLab/backend/application/view_event_publisher.py",
-        "XBrainLab/ui/core/observer_bridge.py",
-        "XBrainLab/llm/core/model_download_lifecycle.py",
-    }
-
-    assert required_sources <= relative_paths
-
     publisher = (
         tmp_path / "XBrainLab" / "backend" / "application" / "view_event_publisher.py"
     )
@@ -874,27 +862,6 @@ def test_assistant_source_fingerprint_covers_capture_evidence_lifecycle_sources(
     publisher.write_text("# future publication publisher\n", encoding="utf-8")
 
     assert publisher in walkthrough_contract.assistant_fingerprint_paths(tmp_path)
-
-
-def test_assistant_source_fingerprint_covers_turn_history_and_action_contracts() -> (
-    None
-):
-    root = Path(__file__).resolve().parents[3]
-    relative_paths = {
-        path.relative_to(root).as_posix() for path in ASSISTANT_FINGERPRINT_PATHS
-    }
-    required_contract_sources = {
-        "XBrainLab/chat_contract.py",
-        "XBrainLab/ui/chat/controller.py",
-        "XBrainLab/llm/agent/assistant_activity.py",
-        "XBrainLab/llm/agent/response_presentation.py",
-        "XBrainLab/llm/agent/turn.py",
-        "XBrainLab/ui/chat/presentation.py",
-        "XBrainLab/ui/chat/turn_state.py",
-        "XBrainLab/ui/components/assistant_runtime_lifecycle.py",
-    }
-
-    assert required_contract_sources <= relative_paths
 
 
 def test_narrow_walkthrough_uses_the_product_minimum_window_size() -> None:
@@ -1053,11 +1020,8 @@ def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(qtbot) 
     try:
         controller = install_walkthrough_assistant(manager)
         controller.publish_runtime("ready")
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
 
         drive_assistant_request(
-            app,
             manager,
             ASSISTANT_NORMAL_REQUEST,
         )
@@ -1093,7 +1057,7 @@ def test_walkthrough_navigation_reaches_real_main_window_once(qtbot, test_app):
         manager.chat_dock.show()
         app = QApplication.instance()
         assert isinstance(app, QApplication)
-        drive_assistant_request(app, manager, ASSISTANT_EXISTING_UI_REQUEST)
+        drive_assistant_request(manager, ASSISTANT_EXISTING_UI_REQUEST)
         qtbot.waitUntil(lambda: len(terminals) == 1)
 
         request = controller.last_panel_navigation
@@ -1124,6 +1088,25 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
     manager = test_app.agent_manager
     assert manager is not None
     controller = install_walkthrough_assistant(manager)
+
+    # Deliver the typed acknowledgement on a later GUI event than the idle
+    # presentation. Both normally arrive over the real controller transport.
+    class DelayedTerminal(QObject):
+        received = pyqtSignal(object)
+
+    relay = DelayedTerminal()
+    release_turn = controller.turn_finished.emit
+    idle_before_release = []
+
+    def queue_release(terminal):
+        idle_before_release.append(
+            not manager.chat_controller.is_processing
+            and manager.assistant_runtime.turn_in_flight
+        )
+        QTimer.singleShot(0, lambda: release_turn(terminal))
+
+    relay.received.connect(queue_release, Qt.ConnectionType.QueuedConnection)
+    monkeypatch.setattr(controller, "turn_finished", relay.received)
     captured = {}
 
     def record_phase(name, _key, notes, **_kwargs):
@@ -1159,6 +1142,7 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
             assert confirmation["command_name"] == "reset_preprocessing"
             assert confirmation["execution_evidence"] == "scripted_presentation_only"
             assert len(confirmation["terminal_messages"]) == 1
+        assert idle_before_release == [True, True, True]
         navigation = captured["assistant_existing_ui_handoff"]
         assert navigation["request_kind"] == "correlated_panel_navigation"
         assert navigation["correlation"] == navigation["resolution_correlation"]
@@ -1236,11 +1220,8 @@ def test_walkthrough_processing_request_shows_workflow_feedback(qtbot) -> None:
         controller.publish_runtime("ready")
         panel = manager.chat_panel
         assert panel is not None
-        app = QApplication.instance()
-        assert isinstance(app, QApplication)
 
         drive_assistant_request(
-            app,
             manager,
             ASSISTANT_PROCESSING_REQUEST,
             expect_processing=True,
