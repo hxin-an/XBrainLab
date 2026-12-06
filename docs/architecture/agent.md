@@ -313,7 +313,7 @@ assembler 的七個 stage tool publications，不以預期工具單獨過濾候�
 dense候選未觀測須明示，不能以最後三例倒推整個候選池。固定fixture／corpus hash與index
 schema一併識別目前配置；v5保留v4全部query／原有標註，只補新語料的同主題示範ID。
 v4只從v3原24題移除4個跨輪案例；舊fixture不覆寫，主題相關不代表當輪應採同一決策。
-v1／v2／v3原fixture及失敗報告不改寫。
+v1、v2 的原始案例可從固定版本查閱，既有失敗報告保留歷史判讀。[v1 案例](https://github.com/hxin-an/XBrainLab/blob/f20ed706129a3cbd956d88c559e446aa82add399/tests/unit/llm/rag/retrieval_admission_cases.json) · [v2 案例](https://github.com/hxin-an/XBrainLab/blob/f20ed706129a3cbd956d88c559e446aa82add399/tests/unit/llm/rag/retrieval_admission_cases_v2.json)
 `--ranking hybrid|dense`使用同一產品retriever比較排序；`--baseline-report`
 可比對同一探針／設定的舊報告，並核對逐題資料與摘要一致。這些探針已用於開發修訂，
 不是 holdout／正式 Validation 或 Test；檢索命中也不等於模型判斷或工具執行成功。
