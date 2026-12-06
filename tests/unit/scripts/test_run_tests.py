@@ -51,10 +51,10 @@ def test_headless_runner_uses_one_wsl_safe_temp_namespace(monkeypatch) -> None:
 @pytest.mark.parametrize("passes", [True, False])
 def test_attested_runner_cleans_only_successful_owned_fake_weight_temp(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    child_test_project: Path,
     passes: bool,
 ) -> None:
-    test_file = tmp_path / "test_fake_weight.py"
+    test_file = child_test_project / "test_fake_weight.py"
     test_file.write_text(
         "from pathlib import Path\n"
         "def test_fake_weight(tmp_path):\n"
@@ -62,7 +62,7 @@ def test_attested_runner_cleans_only_successful_owned_fake_weight_temp(
         f"    assert {passes!r}\n",
         encoding="utf-8",
     )
-    temp_root = tmp_path / "owned-temp"
+    temp_root = child_test_project / "owned-temp"
     unrelated = temp_root / "unrelated.bin"
     temp_root.mkdir()
     unrelated.write_bytes(b"keep")
@@ -79,11 +79,11 @@ def test_attested_runner_cleans_only_successful_owned_fake_weight_temp(
 
 
 def test_attested_runner_never_deletes_explicit_basetemp(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, child_test_project: Path
 ) -> None:
-    test_file = tmp_path / "test_fake_weight.py"
+    test_file = child_test_project / "test_fake_weight.py"
     test_file.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
-    explicit = tmp_path / "explicit-basetemp"
+    explicit = child_test_project / "explicit-basetemp"
     explicit.mkdir()
     marker = explicit / "keep"
     marker.write_text("keep", encoding="utf-8")
@@ -255,10 +255,10 @@ def test_generic_runner_explicitly_allows_only_optional_public_fixture_skips() -
 
 
 def test_successful_shard_attests_logical_args_not_diagnostic_options(
-    tmp_path: Path,
+    child_test_project: Path,
 ) -> None:
     """Runner-only pytest diagnostics cannot alter completion identity."""
-    test_file = tmp_path / "test_success.py"
+    test_file = child_test_project / "test_success.py"
     test_file.write_text(
         "def test_passes():\n    assert True\n",
         encoding="utf-8",
@@ -274,12 +274,12 @@ def test_successful_shard_attests_logical_args_not_diagnostic_options(
 
 def test_shard_timeout_emits_pre_timeout_python_stack(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+    child_test_project: Path,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     """A hung shard leaves a useful Python stack before owned termination."""
-    test_file = tmp_path / "test_stalled_shard.py"
-    descendant_pid_path = tmp_path / "descendant.pid"
+    test_file = child_test_project / "test_stalled_shard.py"
+    descendant_pid_path = child_test_project / "descendant.pid"
     test_file.write_text(
         "import subprocess\nimport sys\nimport time\nfrom pathlib import Path\n\n\n"
         "def test_stalls():\n"
@@ -308,11 +308,11 @@ def test_shard_timeout_emits_pre_timeout_python_stack(
 
 
 def test_native_shard_exit_reports_signal_and_rejects_completion(
-    tmp_path: Path,
+    child_test_project: Path,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     """A native abort cannot look like a completed pytest shard."""
-    test_file = tmp_path / "test_native_abort.py"
+    test_file = child_test_project / "test_native_abort.py"
     test_file.write_text(
         "import os\n\n\ndef test_aborts():\n    os.abort()\n",
         encoding="utf-8",

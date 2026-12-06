@@ -17,6 +17,9 @@ from XBrainLab.backend.application.data_interpretation_content_identity import (
     assert_review_content_unchanged,
     build_review_content_identity,
 )
+from XBrainLab.backend.application.data_interpretation_path_identity import (
+    resolve_scan_path,
+)
 from XBrainLab.backend.application.errors import PreconditionError
 
 
@@ -522,3 +525,25 @@ def test_review_identity_rejects_size_change_before_hashing_expanded_file(
         [events],
     )
     assert raised.value.diagnostics["reason"] == "reviewed_content_size_changed"
+
+
+@pytest.mark.parametrize(
+    "authority",
+    [r"\\WSL.LOCALHOST\Ubuntu", r"\\wsl$\Ubuntu", r"\\?\UNC\wsl.localhost\Ubuntu"],
+)
+def test_saved_wsl_recording_matches_its_exact_case_below_the_share(
+    authority: str,
+) -> None:
+    wanted = authority + r"\EEG\Run.set"
+    other = authority + r"\EEG\run.set"
+    match = resolve_scan_path(authority.lower() + r"\EEG\Run.set", [other, wanted])
+    assert match.status == "exact"
+    assert match.resolved == wanted
+
+
+@pytest.mark.parametrize("root", [r"D:\Study", r"\\NAS\Share"])
+def test_saved_windows_recordings_keep_case_insensitive_matching(root: str) -> None:
+    stored = root + r"\EEG\Straße.set"
+    match = resolve_scan_path(root.upper() + r"\eeg\STRASSE.SET", [stored])
+    assert match.status == "exact"
+    assert match.resolved == stored

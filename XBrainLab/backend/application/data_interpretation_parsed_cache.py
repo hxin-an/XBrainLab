@@ -23,6 +23,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Protocol, TypeAlias, cast
 
+from .data_interpretation_path_identity import lexical_path_identity
+
 DEFAULT_PARSED_CACHE_MAX_ENTRIES = 128
 DEFAULT_PARSED_CACHE_MAX_RETAINED_BYTES = 32 * 1024 * 1024
 DEFAULT_PARSED_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
@@ -336,7 +338,7 @@ class ParsedContentCache:
         verified_identity = dict(_VERIFIED_PARSED_CONTENT_IDENTITIES.get()).get(
             canonical_path
         )
-        binding_key = (_canonical_path(path), parser_id, schema_version)
+        binding_key = (canonical_path, parser_id, schema_version)
         with self._lock:
             binding = self._path_bindings.get(binding_key)
             if binding is None or binding.value_kind != value_kind:
@@ -504,7 +506,7 @@ def _stable_file_bytes(
             f"parsed content source exceeds {max_file_bytes} bytes: {expanded}"
         )
     return payload, _identity_with_probe(
-        _identity_from_stat(entry_stat, file_bytes=len(payload)),
+        _identity_from_stat(opened_stat, file_bytes=len(payload)),
         _content_probe_for_payload(payload),
     )
 
@@ -517,7 +519,6 @@ def _path_identity(path: Path) -> _FileIdentity:
     file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
     if file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
         raise OSError(f"parsed content source is a reparse point: {path}")
-    entry_identity = _identity_from_stat(entry_stat)
     descriptor = os.open(
         expanded,
         os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -528,11 +529,12 @@ def _path_identity(path: Path) -> _FileIdentity:
             opened_stat = os.fstat(handle.fileno())
             if not stat.S_ISREG(opened_stat.st_mode):
                 raise OSError(f"parsed content source is not a regular file: {path}")
-            probe = _content_probe_for_handle(handle, entry_identity.file_bytes)
+            identity = _identity_from_stat(opened_stat)
+            probe = _content_probe_for_handle(handle, identity.file_bytes)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    return _identity_with_probe(entry_identity, probe)
+    return _identity_with_probe(identity, probe)
 
 
 def _identity_from_stat(
@@ -589,7 +591,7 @@ def _content_probe_for_handle(handle: Any, file_bytes: int) -> str:
 
 
 def _canonical_path(path: Path) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(path.expanduser())))
+    return lexical_path_identity(path)
 
 
 def _parser_contract(parser_id: str, schema_version: int) -> tuple[str, int]:

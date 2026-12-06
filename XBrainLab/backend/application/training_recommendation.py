@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from threading import RLock
@@ -285,6 +286,33 @@ class TrainingRecommendationService:
             if self._context_key != context_key:
                 return None
             return self._current
+
+    @contextmanager
+    def adopt_for_new_session(
+        self, source: TrainingRecommendationService
+    ) -> Iterator[None]:
+        """Preserve submitted settings provenance across a study transfer."""
+        with self._lock, source._lock:
+            previous = (
+                self._current,
+                self._context_key,
+                self._configuration_submission_pending,
+                self._configuration_submission_refinements,
+            )
+            self.clear()
+            self._current = source._current
+            self._context_key = source._context_key
+            try:
+                yield
+            except BaseException:
+                (
+                    self._current,
+                    self._context_key,
+                    self._configuration_submission_pending,
+                    self._configuration_submission_refinements,
+                ) = previous
+                raise
+            source.clear()
 
     def clear(self) -> None:
         """Clear provenance when the application training configuration resets."""

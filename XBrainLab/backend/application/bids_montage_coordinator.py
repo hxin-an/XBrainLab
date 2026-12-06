@@ -97,6 +97,18 @@ class BidsMontagePreparationCoordinator:
             return scheduling_failure
         return pending
 
+    def exchange_completed_layout(
+        self, other: BidsMontagePreparationCoordinator
+    ) -> None:
+        """Transfer completed geometry and preserve each publication callback."""
+        with self._idle, other._idle:
+            if not all(
+                owner.wait_for_idle(timeout=0) and not owner.has_pending_promotion
+                for owner in (self, other)
+            ):
+                raise RuntimeError("Electrode layout preparation is still active.")
+            self._lifecycle, other._lifecycle = other._lifecycle, self._lifecycle
+
     def reset(self) -> MontagePreparationSnapshot:
         """Invalidate outstanding work and clear automatic/manual geometry."""
         with self._idle:
@@ -110,10 +122,14 @@ class BidsMontagePreparationCoordinator:
     def select_manual(
         self,
         override: ManualMontageOverride,
+        *,
+        keep_bids_layout: bool | None = None,
     ) -> MontagePreparationSnapshot:
         """Make an explicit user montage authoritative over background work."""
         with self._idle:
-            snapshot = self._lifecycle.select_manual(override)
+            snapshot = self._lifecycle.select_manual(
+                override, keep_bids_layout=keep_bids_layout
+            )
             self._pending_work = None
             self._validation_candidate = None
             self._retry_candidate = None

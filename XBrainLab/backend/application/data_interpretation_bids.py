@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import csv
 import math
-import os
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -28,6 +27,7 @@ from .data_interpretation_parsed_cache import (
     parsed_delimited_table,
     parsed_json_value,
 )
+from .data_interpretation_path_identity import lexical_path_identity
 from .data_interpretation_placement import timestamp_placement_contract_review
 from .data_interpretation_public_projection import PUBLIC_EVIDENCE_PREVIEW_LIMIT
 from .data_interpretation_resource_reader import AdmittedResourceReader
@@ -1218,4 +1218,4 @@ def _path_key(path: str) -> str:
     # Scan and admission already anchor BIDS paths below the canonical dataset
     # root. Keep equivalent lexical spellings comparable without another
     # filesystem walk for every selected/layout/plan lookup.
-    return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+    return lexical_path_identity(path)

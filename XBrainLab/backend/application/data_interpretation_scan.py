@@ -41,6 +41,7 @@ from .data_interpretation_metadata import (
     metadata_for_file as _metadata_for_file,
 )
 from .data_interpretation_pairing import label_mapping_key
+from .data_interpretation_path_identity import lexical_path_identity
 from .data_interpretation_resource_reader import AdmittedResourceReader
 from .owned_work import owned_work_checkpoint
 
@@ -147,10 +148,10 @@ class _ScanBudget:
         """Return directory identities already visited by this bounded walk."""
         return tuple(sorted(self._directory_cache))
 
-    def directory_memberships(self) -> dict[Path, frozenset[str]]:
+    def directory_memberships(self) -> dict[str, frozenset[str]]:
         """Keep names from the actual discovery pass for later freshness checks."""
         return {
-            Path(directory): frozenset(entry.name for entry in entries)
+            directory: frozenset(entry.name for entry in entries)
             for directory, entries in self._directory_cache.items()
         }
 
@@ -170,7 +171,7 @@ class _ScanBudget:
 
     def claim_file(self, path: Path) -> bool:
         """Count one unique file against the shared discovery budget."""
-        resolved = os.path.normcase(os.path.abspath(os.fspath(path.expanduser())))
+        resolved = lexical_path_identity(path)
         if resolved in self._counted_files:
             return True
         if self.files_collected >= self.max_files:
@@ -189,7 +190,7 @@ class _ScanBudget:
 
     def directory_entries(self, path: Path) -> list[Path]:
         """Return a sorted, bounded slice of one directory iterator."""
-        cache_key = os.path.normcase(os.path.abspath(os.fspath(path.expanduser())))
+        cache_key = lexical_path_identity(path)
         if not self.retains_directory_identity(path):
             return []
         cached = self._directory_cache.get(cache_key)
@@ -230,7 +231,7 @@ class _ScanBudget:
 
     def retains_directory_identity(self, path: Path) -> bool:
         """Retain one directory identity so children need no repeated realpath."""
-        key = os.path.normcase(os.path.abspath(os.fspath(path.expanduser())))
+        key = lexical_path_identity(path)
         try:
             status = path.lstat()
         except OSError:
@@ -253,7 +254,7 @@ class _ScanBudget:
 
     def retained_directory_identity_is_current(self, path: Path) -> bool:
         """Recheck a retained directory without silently retaining a new one."""
-        key = os.path.normcase(os.path.abspath(os.fspath(path.expanduser())))
+        key = lexical_path_identity(path)
         retained = self._directory_identities.get(key)
         if retained is None:
             return False

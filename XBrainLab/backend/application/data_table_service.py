@@ -32,7 +32,7 @@ class DataTableCommandService:
         if not isinstance(command, UpdateMetadataCommand):
             raise TypeError("Invalid command for update_metadata")
 
-        updates = self._metadata_updates(command)
+        updates = self.metadata_updates(command)
         if not updates:
             raise PreconditionError("At least one metadata update is required.")
         if all(update.subject is None and update.session is None for update in updates):
@@ -62,7 +62,7 @@ class DataTableCommandService:
             raise TypeError("Invalid command for apply_smart_parse")
         if not command.results:
             raise PreconditionError("smart parse results cannot be empty.")
-        normalized = self._normalize_smart_parse_results(command.results)
+        normalized = self.normalize_smart_parse_results(command.results)
         count = self.dataset.apply_smart_parse(normalized)
         return (
             f"Smart parse updated {count} file(s).",
@@ -86,7 +86,7 @@ class DataTableCommandService:
         )
 
     @staticmethod
-    def _metadata_updates(command: UpdateMetadataCommand) -> list[MetadataUpdate]:
+    def metadata_updates(command: UpdateMetadataCommand) -> list[MetadataUpdate]:
         if command.updates:
             return command.updates
         if command.index is None:
@@ -100,7 +100,7 @@ class DataTableCommandService:
         ]
 
     @staticmethod
-    def _normalize_smart_parse_results(
+    def normalize_smart_parse_results(
         results: dict[str, tuple[str, str] | list[str] | Any],
     ) -> dict[str, tuple[str, str]]:
         normalized: dict[str, tuple[str, str]] = {}

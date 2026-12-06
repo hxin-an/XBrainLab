@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from threading import Event, Lock, RLock, Thread, Timer, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
@@ -199,6 +199,17 @@ class _TrainingStartAdmission:
     trainer: object
     stop_requested: Event = field(default_factory=Event)
     complete: Event = field(default_factory=Event)
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedStudyTraining:
+    """Quiescent result references that can move without copying EEG or weights."""
+
+    model: ModelHolder | None
+    option: TrainingOption | None
+    trainer: Trainer | None
+    saliency_params: dict | None
+    saliency_status: PostTrainingSaliencyStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +414,48 @@ class TrainingManager:
         validate_type(model_holder, ModelHolder, "model_holder")
         # Do not clean trainer here to allow multi-experiment history
         self._model_holder = deepcopy(model_holder)
+
+    @contextmanager
+    def replace_study_training(
+        self,
+        expected: TrainingPipelineMutationBoundary,
+        replacement: CompletedStudyTraining | None,
+    ) -> Iterator[CompletedStudyTraining]:
+        """Detach or adopt a completed study under the existing lifecycle locks."""
+        with self._training_pipeline_lock, self._saliency_job_lock:
+            if self._capture_pipeline_mutation_boundary_locked() != expected:
+                raise StaleTrainingPipelineMutationError
+            previous = CompletedStudyTraining(
+                self._model_holder,
+                self._training_option,
+                self.trainer,
+                self.saliency_params,
+                self._post_training_saliency_status,
+            )
+            generation = self._saliency_request_sequence + 1
+            status = (
+                replace(replacement.saliency_status, generation=generation)
+                if replacement
+                else PostTrainingSaliencyStatus.idle(generation=generation)
+            )
+            self._model_holder = replacement.model if replacement else None
+            self._training_option = replacement.option if replacement else None
+            self.trainer = replacement.trainer if replacement else None
+            self.saliency_params = replacement.saliency_params if replacement else None
+            self._post_training_saliency_status = status
+            try:
+                yield previous
+            except BaseException:
+                self._model_holder = previous.model
+                self._training_option = previous.option
+                self.trainer = previous.trainer
+                self.saliency_params = previous.saliency_params
+                self._post_training_saliency_status = previous.saliency_status
+                raise
+            # Each service keeps its own observers and monotonic notification ledger.
+            self._saliency_request_sequence = self._saliency_job_sequence = generation
+            self._saliency_cancellation_epoch += 1
+            self._saliency_job_owner = None
 
     def apply_configuration(
         self,

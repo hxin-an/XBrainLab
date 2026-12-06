@@ -487,3 +487,151 @@ def test_invalid_carrier_choice_identity_is_rejected_before_publication_and_can_
         _assert_applied_labels(service)
     finally:
         service.close()
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["adjacent", "explicit"])
+def test_single_recording_reads_its_reviewed_bids_table(
+    tmp_path: Path, explicit: bool
+) -> None:
+    _root, eeg, events = _fixture(tmp_path / "PublicEEG")
+    events.write_text(
+        "onset\tduration\ttrial_id\n1.0\t0\t0\n3.0\t0\t1\n", encoding="utf-8"
+    )
+    choices = _choices(eeg, events)
+    choices["label_carrier_choices"][str(events)]["selected_target_file"] = str(eeg)
+    service = ApplicationService()
+    try:
+        scan = service.execute(
+            ScanSourceCommand(
+                str(eeg),
+                source_hint="file",
+                label_sources=[str(events)] if explicit else [],
+            )
+        )
+        assert scan.ok, scan.message
+        preview = service.execute(PreviewInterpretationCommand(choices=choices))
+        assert preview.ok, preview.message
+        _assert_applied_labels(service)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("keep_unknown", [True, False], ids=["retained", "omitted"])
+def test_generic_preview_checks_duration_for_retained_events(
+    tmp_path: Path, keep_unknown: bool
+) -> None:
+    _root, eeg, events = _fixture(tmp_path)
+    events.write_text(
+        "onset\tDuration\ttrial_id\n1.0\t0\t0\n2.0\tn/a\tother\n3.0\t0\t1\n",
+        encoding="utf-8",
+    )
+    choices = _choices(eeg, events)
+    carrier = choices["label_carrier_choices"][str(events)]
+    carrier["selected_target_file"] = str(eeg)
+    carrier["value_decisions"]["other"] = {
+        "role": "stimulus",
+        "keep_event": keep_unknown,
+        "use_as_class": False,
+    }
+    service = ApplicationService()
+    try:
+        scan = service.execute(
+            ScanSourceCommand(str(eeg), source_hint="file", label_sources=[str(events)])
+        )
+        assert scan.ok, scan.message
+        preview = service.execute(PreviewInterpretationCommand(choices=choices))
+        assert preview.ok, preview.message
+        blocked = preview.diagnostics["candidate"]["blocked_reasons"]
+        validated = service.execute(ValidateInterpretationCommand())
+        assert validated.ok, validated.message
+        assert (
+            validated.diagnostics["validation_decision"]["blocked_reasons"] == blocked
+        )
+        if keep_unknown:
+            assert any("non-numeric duration" in reason for reason in blocked), blocked
+            assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+            assert not service.study.loaded_data_list
+        else:
+            assert not blocked, blocked
+            _assert_applied_labels(service)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    "request_duration", [False, True], ids=["points", "missing-column"]
+)
+def test_generic_onsets_without_duration_column(
+    tmp_path: Path, request_duration: bool
+) -> None:
+    _root, eeg, events = _fixture(tmp_path)
+    events.write_text("onset\ttrial_id\n1.0\t0\n3.0\t1\n", encoding="utf-8")
+    choices = _choices(eeg, events)
+    carrier = choices["label_carrier_choices"][str(events)]
+    carrier["selected_target_file"] = str(eeg)
+    if not request_duration:
+        carrier.pop("duration_field")
+    service = ApplicationService()
+    try:
+        assert service.execute(ScanSourceCommand(str(eeg), source_hint="file")).ok
+        preview = service.execute(PreviewInterpretationCommand(choices=choices))
+        assert preview.ok, preview.message
+        reasons = preview.diagnostics["candidate"]["blocked_reasons"]
+        if request_duration:
+            assert any("Column not found: duration" in reason for reason in reasons), (
+                reasons
+            )
+            assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+        else:
+            assert not reasons, reasons
+            _assert_applied_labels(service)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    ("onset", "duration", "keep", "blocked"),
+    [
+        ("1", "99", True, True),
+        ("10", None, True, True),
+        ("9.99", None, True, False),
+        ("1", "99", False, False),
+    ],
+    ids=["interval-overrun", "past-last-sample", "last-sample", "omitted-overrun"],
+)
+def test_generic_placement_uses_the_paired_recording_bounds(
+    tmp_path: Path, onset, duration, keep, blocked
+) -> None:
+    _root, eeg, events = _fixture(tmp_path)
+    choices = _choices(eeg, events)
+    carrier = choices["label_carrier_choices"][str(events)]
+    carrier["value_decisions"]["other"] = {
+        "role": "stimulus",
+        "keep_event": keep,
+        "use_as_class": False,
+    }
+    if duration is None:
+        carrier.pop("duration_field")
+        table = f"onset\ttrial_id\n1\t0\n3\t1\n{onset}\tother\n"
+    else:
+        table = (
+            f"onset\tduration\ttrial_id\n1\t0\t0\n3\t0\t1\n{onset}\t{duration}\tother\n"
+        )
+    events.write_text(table, encoding="utf-8")
+    service = ApplicationService()
+    try:
+        assert service.execute(ScanSourceCommand(str(eeg), source_hint="file")).ok
+        preview = service.execute(PreviewInterpretationCommand(choices=choices))
+        assert preview.ok, preview.message
+        reasons = preview.diagnostics["candidate"]["blocked_reasons"]
+        if blocked:
+            assert any(
+                "outside the stored EEG range" in reason for reason in reasons
+            ), reasons
+            assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+            assert not service.study.loaded_data_list
+        else:
+            assert not reasons, reasons
+            _assert_applied_labels(service)
+    finally:
+        service.close()

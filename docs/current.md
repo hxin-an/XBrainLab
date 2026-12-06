@@ -39,6 +39,7 @@ DPI 或下游流程都經此次真人驗收。後續純文件收尾不改該產�
 | 區域 | 目前能相信 | 邊界 |
 | --- | --- | --- |
 | Command spine | `ApplicationService / Command API` 是 GUI、Assistant 與 scripts 共用的產品命令入口。 | Lower-level domain tests 仍可直接使用 Study/managers；不得把它們接回產品 UI mutation。 |
+| Python scripting | `from XBrainLab import Session` 支援已審查的 EEG／BIDS 匯入、recipe、資料表與電極設定、前處理、epoch、比例／數量／K-fold 切分、訓練設定與執行、指定 Fold／Run 的 Evaluation 指標與測試資料 Saliency。頂部 **Python Script** 可編輯目前 Study 的 Python 或開啟本機 .py。按 Run 從來源重建，成功後更新同一視窗；可另存腳本。 | 匯出依賴原始檔與路徑。遇到無法重播的處理或分析狀態會顯示原因並停用匯出。使用方式見 `user_docs/python-scripting.md`。 |
 | Data import | Formal BIDS subject selection、reviewed import、external/internal label mapping、recipe與多格式 loader存在；loading以穩定 phase/activity 呈現，不把各 command 的局部計數當整體百分比。 | 不是 full BIDS validator，也不能外推到所有資料集與 proprietary formats。 |
 | Desktop presentation | Blocking alert／confirmation 使用共用 XBrainLab modal；confirmation 的 Cancel 是 Enter／Escape 安全預設，raw `QMessageBox` 不再是 production UI surface。Detached Evaluation render 不呈現 user-owned Cancel action。 | Inline validation、loading、operation status 與 canvas error 仍留在 workflow context；自動 artifact 不取代 Windows native keyboard、DPI 與 OpenGL 驗收。 |
 | Preprocess / Epoch | Filtering、resample、rereference、normalize、channel selection與reviewed epoch flow存在，長工作有 owned lifecycle。 | Protocol choice與科學正確性仍由使用者負責。 |

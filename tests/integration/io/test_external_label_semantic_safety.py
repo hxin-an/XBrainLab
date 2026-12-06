@@ -24,6 +24,9 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.data_interpretation_resource_reader import (
+    AdmittedResourceReader,
+)
 
 
 @pytest.mark.parametrize("suffix", [".fif", ".fif.gz"])
@@ -374,7 +377,11 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
 def test_generic_timestamp_apply_rolls_back_when_any_row_is_out_of_range(
     tmp_path: Path,
     request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Model a preflight with unknown header bounds. Apply must still check the
+    # actual stored samples and publish no partial data when placement fails.
+    monkeypatch.setattr(AdmittedResourceReader, "recording_bounds_for", lambda *_: None)
     root = tmp_path / "rollback"
     eeg_path = root / "rollback_raw.fif"
     _write_raw(eeg_path)

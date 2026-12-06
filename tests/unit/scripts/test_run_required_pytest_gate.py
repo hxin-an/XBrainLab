@@ -328,15 +328,17 @@ def test_required_gate_fails_when_collected_case_has_no_terminal_outcome(
     assert payload["counts"]["executed"] == 1
 
 
-def test_early_process_exit_cannot_forge_completion_attestation(tmp_path) -> None:
-    test_file = tmp_path / "test_early_exit.py"
+def test_early_process_exit_cannot_forge_completion_attestation(
+    child_test_project,
+) -> None:
+    test_file = child_test_project / "test_early_exit.py"
     test_file.write_text(
         "import os\n\ndef test_early_exit():\n"
         "    print('================ 1 passed in 0.01s ================', flush=True)\n"
         "    os._exit(0)\n",
         encoding="utf-8",
     )
-    result_path = tmp_path / "must-not-exist.json"
+    result_path = child_test_project / "must-not-exist.json"
     runner = Path(gate.__file__).resolve()
 
     completed = subprocess.run(  # noqa: S603 - exact test-owned interpreter and file.
@@ -362,9 +364,9 @@ def test_early_process_exit_cannot_forge_completion_attestation(tmp_path) -> Non
 
 
 def test_optional_public_fixture_policy_uses_real_pytest_marker_semantics(
-    tmp_path,
+    child_test_project,
 ) -> None:
-    marked_test = tmp_path / "test_optional_public.py"
+    marked_test = child_test_project / "test_optional_public.py"
     marked_test.write_text(
         "import pytest\n\n"
         "@pytest.mark.optional_public_fixture\n"
@@ -372,7 +374,7 @@ def test_optional_public_fixture_policy_uses_real_pytest_marker_semantics(
         "    pytest.skip('downloaded fixture is absent')\n",
         encoding="utf-8",
     )
-    unmarked_test = tmp_path / "test_unexpected_skip.py"
+    unmarked_test = child_test_project / "test_unexpected_skip.py"
     unmarked_test.write_text(
         "import pytest\n\n"
         "def test_unexpected_skip():\n"
@@ -382,7 +384,7 @@ def test_optional_public_fixture_policy_uses_real_pytest_marker_semantics(
     runner = Path(gate.__file__).resolve()
 
     def run(test_file: Path, *, allow_optional: bool) -> subprocess.CompletedProcess:
-        result_path = tmp_path / f"{test_file.stem}-{allow_optional}.json"
+        result_path = child_test_project / f"{test_file.stem}-{allow_optional}.json"
         command = [
             sys.executable,
             str(runner),

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .data_interpretation_path_identity import resolved_path_identity
 
 
 @dataclass(frozen=True)
@@ -907,7 +908,7 @@ def _target_file_count(
 
 
 def _path_identity(path: Any) -> str:
-    return os.path.normcase(str(Path(str(path)).expanduser().resolve()))
+    return resolved_path_identity(path)
 
 
 def _committed_positive_int(value: Any) -> int | None:

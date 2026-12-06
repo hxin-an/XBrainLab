@@ -12,6 +12,8 @@ gate的ID、順序、argv、timeout與artifact contract仍只以`scripts/dev/han
 同一證據只執行一次：已有成功的同版本CI artifact時，不在本機重跑等價全套，也不因新增一筆
 不相關修改反覆讀取全部圖片。CI未涵蓋的必要證據才補本機執行，命令沿用既有runner。
 
+新增或修改可由桌面套用的分析操作／設定時，以實際桌面命令建立 study，從 Current study 匯出，在獨立 Session 執行，依該操作核對訊號、標籤、切分成員、設定或結果。對需要當次確認的操作另測缺少確認時會被擋下。前處理回歸逐一枚舉 `PreprocessOperation`，新增操作時需補上可重播的案例。
+
 ### Feedback tiers and escalation
 
 | Tier | Trigger | Work |

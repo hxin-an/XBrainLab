@@ -19,6 +19,7 @@ from XBrainLab.backend.utils.filesystem_identity import (
 )
 
 from .data_interpretation_parsed_cache import default_parsed_content_cache
+from .data_interpretation_path_identity import lexical_path_identity
 from .errors import PreconditionError
 
 if TYPE_CHECKING:
@@ -856,11 +857,7 @@ def _canonical_bids_resource_path(
         with retain_directory_identity(resolved_path.parent) as parent_identity:
             root_identity.assert_matches()
             root_entry = root_identity.entries[-1]
-            is_within_root = any(
-                entry.device == root_entry.device
-                and entry.file_id == root_entry.file_id
-                for entry in parent_identity.entries
-            )
+            is_within_root = root_entry in parent_identity.entries
     except (FilesystemIdentityError, OSError, RuntimeError) as exc:
         raise _resource_error(
             code="bids_resource_identity_unavailable",
@@ -953,7 +950,7 @@ def _path_key(path: Path) -> str:
 
 
 def _lexical_path_key(path: Path) -> str:
-    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+    return lexical_path_identity(path)
 
 
 def _canonical_path_aliases(paths: Iterable[str]) -> dict[str, str]:

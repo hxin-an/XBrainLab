@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
+from XBrainLab.backend.utils.filesystem_identity import windows_path_comparison_key
+
 PathMatchStatus = Literal["exact", "unique_basename", "missing", "ambiguous"]
 
 
@@ -45,18 +47,18 @@ class CanonicalPathIdentityScope:
             canonical = os.path.normpath(
                 os.path.abspath(os.path.expanduser(text)),
             )
-            values[_lexical_path_identity(canonical)] = canonical
+            values[lexical_path_identity(canonical)] = canonical
         return cls(values_by_lexical_path=values)
 
     def contains(self, value: Any) -> bool:
-        return _lexical_path_identity(value) in self.values_by_lexical_path
+        return lexical_path_identity(value) in self.values_by_lexical_path
 
     def value(self, value: Any) -> str:
-        lexical = _lexical_path_identity(value)
+        lexical = lexical_path_identity(value)
         return self.values_by_lexical_path.get(lexical) or resolved_path_value(value)
 
     def identity(self, value: Any) -> str:
-        return os.path.normcase(self.value(value))
+        return _native_path_key(self.value(value))
 
 
 def path_basename(value: str) -> str:
@@ -77,12 +79,21 @@ def normalized_path_identity(value: str) -> str:
         return ""
     windows_path = PureWindowsPath(text)
     if windows_path.drive or "\\" in text:
-        return windows_path.as_posix().casefold()
+        return windows_path_comparison_key(str(windows_path), casefold=True).replace(
+            "\\", "/"
+        )
     return Path(text).expanduser().as_posix()
 
 
-def _lexical_path_identity(value: Any) -> str:
-    return os.path.normcase(
+def _native_path_key(path: str) -> str:
+    if os.name == "nt":
+        return windows_path_comparison_key(path)
+    return os.path.normcase(path)
+
+
+def lexical_path_identity(value: Any) -> str:
+    """Compare a native path without walking the filesystem."""
+    return _native_path_key(
         os.path.normpath(
             os.path.abspath(os.path.expanduser(str(value))),
         )
@@ -96,7 +107,7 @@ def resolved_path_value(value: Any) -> str:
 
 def resolved_path_identity(value: Any) -> str:
     """Return a native filesystem comparison key for a resolved path value."""
-    return os.path.normcase(resolved_path_value(value))
+    return _native_path_key(resolved_path_value(value))
 
 
 def deduplicate_resolved_paths(values: Iterable[Any]) -> list[str]:
@@ -107,7 +118,7 @@ def deduplicate_resolved_paths(values: Iterable[Any]) -> list[str]:
         path = resolved_path_value(value)
         # ``path`` is already canonical. Resolving it again is particularly costly
         # on WSL-mounted drives and adds no identity information.
-        identity = os.path.normcase(path)
+        identity = _native_path_key(path)
         if identity in seen:
             continue
         seen.add(identity)

@@ -417,15 +417,15 @@ def _load_csv_tsv(
         label_cols = ["label", "trial_type", "type"]
         duration_cols = ["duration"]
 
-        found_time = _resolve_column(df.columns, anchor) or next(
+        found_time = resolve_label_column(df.columns, anchor) or next(
             (c for c in time_cols if c in df.columns),
             None,
         )
-        found_label = _resolve_column(df.columns, label_field) or next(
+        found_label = resolve_label_column(df.columns, label_field) or next(
             (c for c in label_cols if c in df.columns),
             None,
         )
-        found_duration = _resolve_column(df.columns, duration_field) or next(
+        found_duration = resolve_label_column(df.columns, duration_field) or next(
             (c for c in duration_cols if c in df.columns),
             None,
         )
@@ -463,13 +463,14 @@ def _load_csv_tsv(
         raise ValueError(f"Failed to load csv/tsv file: {e}") from e
 
 
-def _resolve_column(columns: Any, requested: str | None) -> str | None:
-    """Return a normalized DataFrame column selected by the wizard."""
+def resolve_label_column(columns: Any, requested: str | None) -> str | None:
+    """Return the actual table column matching a reviewed field name."""
     if requested is None or not str(requested).strip():
         return None
     normalized = str(requested).strip().lower()
-    if normalized in columns:
-        return normalized
+    for column in columns:
+        if column.lower().strip() == normalized:
+            return column
     raise ValueError(f"Column not found: {requested}")
 
 
@@ -488,7 +489,13 @@ def timestamp_duration_value(
     if not duration_field:
         return 0.0
     value = row[duration_field]
-    if duration_field.lower() in {"end", "end_time", "stop", "stop_time", "offset"}:
+    if duration_field.lower().strip() in {
+        "end",
+        "end_time",
+        "stop",
+        "stop_time",
+        "offset",
+    }:
         try:
             return round(float(value) - float(row[onset_field]), 10)
         except (TypeError, ValueError):

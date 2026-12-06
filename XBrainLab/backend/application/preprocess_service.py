@@ -9,6 +9,7 @@ from math import isfinite
 from typing import Any
 
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
+from XBrainLab.backend.load_data import Raw
 from XBrainLab.backend.preprocessor.normalize import (
     NORMALIZATION_RUNTIME_KEY,
     NORMALIZATION_SCOPE,
@@ -136,6 +137,19 @@ class PreprocessCommandService:
                 state=plan.application.state,
                 source_data=plan.pipeline_snapshot.preprocessed_data,
             )
+        if isinstance(prepared_data, PreparedChannelSelection):
+            inputs = plan.pipeline_snapshot.loaded_data
+            outputs = prepared_data.selected_data
+        else:
+            inputs = plan.pipeline_snapshot.preprocessed_data
+            outputs = prepared_data.data
+        # A compound command or deferred normalization can add several history rows.
+        for source, recording in zip(inputs, outputs, strict=True):
+            if isinstance(recording, Raw) and isinstance(source, Raw):
+                recording.preprocess_commands += (plan.command,)
+                recording.command_history_length += len(
+                    recording.get_preprocess_history()
+                ) - len(source.get_preprocess_history())
         message, diagnostics = self._normalize_handler_result(handler_result)
         return PreparedPreprocessCommand.create(
             plan=plan,
@@ -270,6 +284,7 @@ class PreprocessCommandService:
         if operation == PreprocessOperation.BANDPASS:
             low_freq = self._require(command.low_freq, "low_freq")
             high_freq = self._require(command.high_freq, "high_freq")
+            self._validate_bandpass(low_freq, high_freq)
             self._require_frequency_below_nyquist(
                 source_data=source_data,
                 operation=operation,
@@ -303,6 +318,7 @@ class PreprocessCommandService:
             )
         if operation == PreprocessOperation.RESAMPLE:
             rate = self._require(command.rate, "rate")
+            self._validate_resampling_rate(rate)
             return (
                 self.preprocess.prepare_resample(rate, source_data=source_data),
                 f"Resampled data to {rate} Hz.",
@@ -335,6 +351,9 @@ class PreprocessCommandService:
         if operation == PreprocessOperation.STANDARD:
             low_freq = command.low_freq if command.low_freq is not None else 4
             high_freq = command.high_freq if command.high_freq is not None else 40
+            self._validate_bandpass(low_freq, high_freq)
+            if command.rate is not None:
+                self._validate_resampling_rate(command.rate)
             reference: str | list[str] | None = None
             if command.channels:
                 is_average = (
@@ -378,6 +397,24 @@ class PreprocessCommandService:
         except (TypeError, ValueError, OverflowError):
             return None
         return converted if isfinite(converted) else None
+
+    @classmethod
+    def _validate_bandpass(cls, low_freq: float, high_freq: float) -> None:
+        low = cls._finite_float(low_freq)
+        high = cls._finite_float(high_freq)
+        if low is None or high is None or not 0 <= low < high:
+            raise PreconditionError(
+                "Band-pass cutoffs must be finite and satisfy "
+                "0 <= low_freq < high_freq."
+            )
+
+    @classmethod
+    def _validate_resampling_rate(cls, rate: float) -> None:
+        frequency = cls._finite_float(rate)
+        if frequency is None or frequency <= 0:
+            raise PreconditionError(
+                "Resampling requires a finite rate greater than zero."
+            )
 
     @classmethod
     def _lowest_reliable_sampling_rate(cls, source_data: Sequence[Any]) -> float | None:

@@ -194,9 +194,17 @@ class MontagePreparationLifecycle:
     def select_manual(
         self,
         override: ManualMontageOverride,
+        *,
+        keep_bids_layout: bool | None = None,
     ) -> MontagePreparationSnapshot:
         """Invalidate automatic work before making manual geometry authoritative."""
         with self._lock:
+            if keep_bids_layout is True and self._bids_restore_snapshot is None:
+                raise ValueError(
+                    "The BIDS electrode layout required for replay is unavailable."
+                )
+            if keep_bids_layout is False:
+                self._bids_restore_snapshot = None
             self._generation += 1
             self._manual_override = override
             self._active_work = None
