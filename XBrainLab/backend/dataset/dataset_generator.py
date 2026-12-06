@@ -18,6 +18,7 @@ from .option import (
     TrainingType,
     ValSplitByType,
 )
+from .splitting.cross_validation import allocate_group_folds, repair_group_folds
 
 MAX_CV_LOCAL_REPAIR_ATTEMPTS = 256
 MAX_PAIRED_LOCAL_REPAIR_ATTEMPTS = 256
@@ -291,108 +292,32 @@ class DatasetGenerator:
         if fold_count == 1:
             selected = self._select_with_retries(splitter, scope, None, "test")
             return [self._mask_for_keys(splitter, scope, selected)]
-        # Keep exact group capacities while minimizing deviation from the
-        # source class proportions. Seeded group order settles remaining ties.
-        # Feasibility repair below remains bounded; this is not a solver.
-        base, remainder = divmod(len(keys), fold_count)
-        capacities = [base + int(index < remainder) for index in range(fold_count)]
-        partitions: list[list[int]] = [[] for _ in range(fold_count)]
-        label_counts: list[dict[int, int]] = [{} for _ in range(fold_count)]
         labels = self.epoch_data.get_label_list()
-        source_labels, source_counts = np.unique(labels[scope], return_counts=True)
-        proportions = source_counts / source_counts.sum()
-        for key in keys:
+        scope_labels = labels[scope]
+        all_labels = set(scope_labels.tolist())
+
+        def group_labels(key: int) -> np.ndarray:
             self._raise_if_interrupted()
-            group_labels = labels[self._mask_for_keys(splitter, scope, [key])]
-            choices = [
-                index
-                for index in range(fold_count)
-                if len(partitions[index]) < capacities[index]
-            ]
-            group_counts = np.asarray(
-                [np.count_nonzero(group_labels == label) for label in source_labels]
-            )
+            return labels[self._mask_for_keys(splitter, scope, [key])]
 
-            scores = []
-            for index in choices:
-                proposed = group_counts + np.asarray(
-                    [label_counts[index].get(int(label), 0) for label in source_labels]
-                )
-                deviation = float(np.abs(proposed - proposed.sum() * proportions).sum())
-                scores.append((deviation, len(partitions[index]), index))
+        def train_classes_complete(fold_keys: list[int]) -> bool:
+            test_mask = self._mask_for_keys(splitter, scope, fold_keys)
+            remainder = scope & ~test_mask
+            if set(labels[remainder].tolist()) != all_labels:
+                return False
+            try:
+                validation = self._validation_mask(scope, test_mask)
+            except ValueError:
+                return False
+            return set(labels[remainder & ~validation].tolist()) == all_labels
 
-            fold_index = min(scores)[2]
-            partitions[fold_index].append(key)
-            for label in group_labels:
-                label_counts[fold_index][int(label)] = (
-                    label_counts[fold_index].get(int(label), 0) + 1
-                )
-        all_labels = set(labels[scope].tolist())
-
-        def complete_fold_count(candidate: list[list[int]]) -> int:
-            complete = 0
-            for fold_keys in candidate:
-                test_mask = self._mask_for_keys(splitter, scope, fold_keys)
-                if set(labels[scope & ~test_mask].tolist()) != all_labels:
-                    continue
-                try:
-                    validation_mask = self._validation_mask(scope, test_mask)
-                except ValueError:
-                    continue
-                if (
-                    set(labels[scope & ~test_mask & ~validation_mask].tolist())
-                    == all_labels
-                ):
-                    complete += 1
-            return complete
-
-        # A bounded stable swap repairs greedy placements that preserve local
-        # label balance yet leave a fold's train complement class-incomplete.
-        # It is intentionally a local alternative, not a combinatorial solver.
-        current_complete = complete_fold_count(partitions)
-        attempts = 0
-        while current_complete < fold_count and attempts < MAX_CV_LOCAL_REPAIR_ATTEMPTS:
-            self._raise_if_interrupted()
-            repaired = False
-            incomplete = []
-            for index, fold_keys in enumerate(partitions):
-                test_mask = self._mask_for_keys(splitter, scope, fold_keys)
-                try:
-                    validation_mask = self._validation_mask(scope, test_mask)
-                except ValueError:
-                    incomplete.append(index)
-                    continue
-                if (
-                    set(labels[scope & ~test_mask & ~validation_mask].tolist())
-                    != all_labels
-                ):
-                    incomplete.append(index)
-            for left in incomplete:
-                for right in range(fold_count):
-                    if left == right:
-                        continue
-                    for left_index, left_key in enumerate(partitions[left]):
-                        for right_index, right_key in enumerate(partitions[right]):
-                            if attempts >= MAX_CV_LOCAL_REPAIR_ATTEMPTS:
-                                break
-                            attempts += 1
-                            candidate = [list(item) for item in partitions]
-                            candidate[left][left_index] = right_key
-                            candidate[right][right_index] = left_key
-                            candidate_complete = complete_fold_count(candidate)
-                            if candidate_complete > current_complete:
-                                partitions = candidate
-                                current_complete = candidate_complete
-                                repaired = True
-                                break
-                        if repaired or attempts >= MAX_CV_LOCAL_REPAIR_ATTEMPTS:
-                            break
-                    if repaired or attempts >= MAX_CV_LOCAL_REPAIR_ATTEMPTS:
-                        break
-                if repaired or attempts >= MAX_CV_LOCAL_REPAIR_ATTEMPTS:
-                    break
-            if not repaired:
-                break
+        partitions = allocate_group_folds(keys, fold_count, scope_labels, group_labels)
+        repair_group_folds(
+            partitions,
+            is_complete=train_classes_complete,
+            check_interrupted=self._raise_if_interrupted,
+            max_attempts=MAX_CV_LOCAL_REPAIR_ATTEMPTS,
+        )
         return [self._mask_for_keys(splitter, scope, group) for group in partitions]
 
     def _requested_count(self, splitter, scope: np.ndarray) -> int:
