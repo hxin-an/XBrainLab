@@ -812,6 +812,13 @@ class ApplicationService(Observable):
                 raise PreconditionError(
                     "The current study has no verified publication."
                 )
+            review = publication.state.interpretation
+            if review.has_pending_candidate or (
+                review.has_scan_result and not review.has_candidate
+            ):
+                raise PreconditionError(
+                    "Apply or discard the pending import review before running."
+                )
             yield publication
         finally:
             self._command_lock.release()
@@ -871,7 +878,6 @@ class ApplicationService(Observable):
                 expected_publication_generation=expected_publication_generation,
                 confirmed=confirmed,
             )
-            state = source.get_state()
             _, blocker = source.get_python_script_preview()
             if blocker:
                 raise PreconditionError(blocker)
@@ -886,20 +892,6 @@ class ApplicationService(Observable):
                         "Open a new study to run this settings-only script without "
                         "removing the current recordings."
                     )
-                pending = state.interpretation.latest_scan_id is not None
-            elif origin.table_edits:
-                # Table edits retire all active review IDs. A later review is pending.
-                pending = state.interpretation.latest_scan_id is not None
-            else:
-                pending = (
-                    state.interpretation.latest_candidate_id
-                    != origin.candidate.candidate_id
-                    or state.interpretation.latest_scan_id != origin.candidate.scan_id
-                )
-            if pending:
-                raise PreconditionError(
-                    "Apply or discard the pending import review before running."
-                )
             self._commit_python_study(source)
         self._publish_committed_view()
 
