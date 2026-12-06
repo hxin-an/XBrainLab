@@ -344,18 +344,10 @@ class ChatController(QObject):
         """Commit one append before publishing UI signals."""
         self._require_record_appendable(record)
         self._history_records.append(record)
-        self._emit_record_added(record)
-
-    def _emit_record_added(self, record: ChatMessageRecord) -> None:
-        """Publish one committed record to typed UI consumers."""
         if self._history_replacement_depth:
             self._deferred_history_notifications.append(record)
-            return
-        self._publish_record_added(record)
-
-    def _publish_record_added(self, record: ChatMessageRecord) -> None:
-        """Emit one record immediately after replay ordering has been resolved."""
-        self.message_record_added.emit(record)
+        else:
+            self.message_record_added.emit(record)
 
     def _publish_history_replacement(
         self,
@@ -373,7 +365,7 @@ class ChatController(QObject):
             while notification_index < len(self._deferred_history_notifications):
                 record = self._deferred_history_notifications[notification_index]
                 notification_index += 1
-                self._publish_record_added(record)
+                self.message_record_added.emit(record)
         finally:
             self._deferred_history_notifications.clear()
             self._history_replacement_depth = 0
