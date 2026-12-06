@@ -8,7 +8,6 @@ from XBrainLab.backend.application.saliency_render import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.visualization import VisualizerType
-from XBrainLab.ui.styles.theme import Theme
 
 from .base_saliency_view import (
     SALIENCY_PREPARATION_FAILED_TEXT,
@@ -24,23 +23,6 @@ class SaliencyMapWidget(BaseSaliencyView):
 
     class_selected = pyqtSignal(object)
     _scrollable_canvas = True
-
-    def init_ui(self):
-        super().init_ui()
-        # Add initial text to the default canvas
-        if self.fig is None:
-            raise RuntimeError("Base saliency view figure was not initialized")
-        axis = self.fig.add_subplot(111)
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=axis)
-        axis.text(
-            0.5,
-            0.5,
-            "Select a fold and method to visualize",
-            color=Theme.WARNING,
-            ha="center",
-            va="center",
-        )
-        axis.axis("off")
 
     def update_plot(
         self,

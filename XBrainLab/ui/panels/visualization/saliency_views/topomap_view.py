@@ -20,23 +20,6 @@ class SaliencyTopographicMapWidget(BaseSaliencyView):
     Requires channel locations (montage) to be set.
     """
 
-    def init_ui(self):
-        super().init_ui()
-        # Add initial text to the default canvas
-        if self.fig is None:
-            raise RuntimeError("Base saliency view figure was not initialized")
-        axis = self.fig.add_subplot(111)
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=axis)
-        axis.text(
-            0.5,
-            0.5,
-            "Select a fold and method to visualize",
-            color=Theme.WARNING,
-            ha="center",
-            va="center",
-        )
-        axis.axis("off")
-
     def show_warning(self, msg):
         """Show a warning message (yellow/orange)."""
         self._cancel_pending_render()

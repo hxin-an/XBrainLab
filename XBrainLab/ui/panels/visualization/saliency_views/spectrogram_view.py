@@ -10,7 +10,6 @@ from XBrainLab.backend.visualization import VisualizerType
 from XBrainLab.backend.visualization.saliency_spectrogram_map import (
     SaliencySpectrogramPreparationCache,
 )
-from XBrainLab.ui.styles.theme import Theme
 
 from .base_saliency_view import (
     SALIENCY_PREPARATION_FAILED_TEXT,
@@ -29,20 +28,6 @@ class SaliencySpectrogramWidget(BaseSaliencyView):
     def init_ui(self):
         self._preparation_cache = SaliencySpectrogramPreparationCache()
         super().init_ui()
-        # Add initial text to the default canvas
-        if self.fig is None:
-            raise RuntimeError("Base saliency view figure was not initialized")
-        axis = self.fig.add_subplot(111)
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=axis)
-        axis.text(
-            0.5,
-            0.5,
-            "Select a fold and method to visualize",
-            color=Theme.WARNING,
-            ha="center",
-            va="center",
-        )
-        axis.axis("off")
 
     def update_plot(
         self,

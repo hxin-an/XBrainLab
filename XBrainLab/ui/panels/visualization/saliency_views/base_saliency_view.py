@@ -853,6 +853,17 @@ class BaseSaliencyView(QWidget):
 
         # Apply Theme
         Theme.apply_matplotlib_dark_theme(self.fig)
+        axis = self.fig.add_subplot(111)
+        Theme.apply_matplotlib_dark_theme(self.fig, ax=axis)
+        axis.text(
+            0.5,
+            0.5,
+            "Select a fold and method to visualize",
+            color=Theme.WARNING,
+            ha="center",
+            va="center",
+        )
+        axis.axis("off")
 
         if getattr(self, "_scrollable_canvas", False):
             scroll_area = QScrollArea(self)
