@@ -5333,7 +5333,7 @@ class NewBoundaryPanel:
     ]
 
 
-def test_ui_storage_guard_distinguishes_frozen_display_rows_from_live_records(tmp_path):
+def test_ui_storage_guard_rejects_backend_record_rebound_from_result(tmp_path):
     _write_product_file(
         tmp_path,
         "XBrainLab/ui/rows.py",
@@ -5342,39 +5342,19 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class DisplayRow:
-    label: str
-
-@dataclass(frozen=True)
-class TrainingRow:
-    payload: list
+    title: str
 
 class Panel:
-    def prune(self):
-        self._history_records = self._history_records[1:]
-        self._history_records = self.study.records[1:]
-
-    def display(self, record: DisplayRow):
-        self.rows.append(record)
-
-    def change_source(self, record: DisplayRow):
-        record = self.study.record
-        self.rows.append(record)
-
-    def train(self, record: TrainingRow):
-        self.rows.append(record)
-
-    def unknown(self, record):
-        self.rows.append(record)
+    def update(self, record: DisplayRow, result):
+        match result:
+            case {"record": record}:
+                self.current_record = record
 """,
     )
 
     violations = architecture_compliance.check_mutable_object_boundaries(tmp_path)
-    assert len(violations) == 4
-    assert any(
-        "self._history_records = self.study.records[1:]" in item for item in violations
-    )
-    for method in ("change_source", "train", "unknown"):
-        assert any(f"[Panel.{method}]" in item for item in violations)
+    assert len(violations) == 1
+    assert "self.current_record = record" in violations[0]
 
 
 def test_mutable_object_boundary_guard_rejects_retired_dataset_read_debt(

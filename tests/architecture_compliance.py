@@ -4883,13 +4883,6 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
         self._symbol_stack: list[str] = []
         self._handled_token_nodes: set[int] = set()
         self._is_ui = relative_path.startswith("XBrainLab/ui/")
-        self._scalar_row_types: set[str] = set()
-        self._scalar_row_parameters: set[str] = set()
-
-    def visit_Module(self, node: ast.Module) -> None:
-        if self._is_ui:
-            self._scalar_row_types = _local_frozen_scalar_rows(node)
-        self.generic_visit(node)
 
     @property
     def _symbol(self) -> str:
@@ -4951,24 +4944,9 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
                 "defined local_result_payload",
                 symbol=symbol,
             )
-        previous_parameters = self._scalar_row_parameters
-        self._scalar_row_parameters = {
-            arg.arg
-            for arg in _function_arguments(node)
-            if isinstance(arg.annotation, ast.Name)
-            and arg.annotation.id in self._scalar_row_types
-        }
-        if self._scalar_row_parameters:
-            self._scalar_row_parameters.difference_update(
-                name.id
-                for name in ast.walk(node)
-                if isinstance(name, ast.Name)
-                and isinstance(name.ctx, (ast.Store, ast.Del))
-            )
         self._symbol_stack.append(node.name)
         self.generic_visit(node)
         self._symbol_stack.pop()
-        self._scalar_row_parameters = previous_parameters
 
     def visit_Import(self, node: ast.Import) -> None:
         self._record_boundary_imports(node)
@@ -5030,9 +5008,7 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
                 )
                 self._record(node, boundary, "getattr", ast.unparse(node))
 
-        if self._is_ui and _is_ui_backend_domain_storage_call(
-            node, self._scalar_row_parameters
-        ):
+        if self._is_ui and _is_ui_backend_domain_storage_call(node):
             self._record(
                 node,
                 MUTABLE_BOUNDARY_UI_DOMAIN_STORAGE,
@@ -5131,8 +5107,6 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
     ) -> None:
         if not self._is_ui or value is None:
             return
-        if isinstance(value, ast.Name) and value.id in self._scalar_row_parameters:
-            return
         if any(
             _is_ui_backend_domain_storage_assignment(target, value)
             for target in targets
@@ -5161,55 +5135,12 @@ def _string_constant(node: ast.AST) -> str | None:
     return None
 
 
-def _local_frozen_scalar_rows(tree: ast.Module) -> set[str]:
-    """Recognize UI-owned value rows whose declared fields hold only scalars."""
-    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    scalar_types = {"bool", "bytes", "float", "int", "str"}
-    scalar_types.update(
-        cls.name
-        for cls in classes
-        if {_call_name(base) for base in cls.bases} == {"str", "Enum"}
-    )
-    rows = set()
-    for cls in classes:
-        if cls.bases or not any(
-            isinstance(decorator, ast.Call)
-            and _call_name(decorator.func) == "dataclass"
-            and any(
-                kw.arg == "frozen"
-                and isinstance(kw.value, ast.Constant)
-                and kw.value.value is True
-                for kw in decorator.keywords
-            )
-            for decorator in cls.decorator_list
-        ):
-            continue
-        fields = [
-            stmt.annotation for stmt in cls.body if isinstance(stmt, ast.AnnAssign)
-        ]
-        if fields and all(
-            isinstance(annotation, ast.Name) and annotation.id in scalar_types
-            for annotation in fields
-        ):
-            rows.add(cls.name)
-    return rows
-
-
 def _is_ui_backend_domain_storage_assignment(
     target: ast.expr,
     value: ast.expr,
 ) -> bool:
     target_attribute = _self_owned_attribute_name(target)
     if target_attribute is None:
-        return False
-    # Pruning the same UI collection introduces no new object across the boundary.
-    if (
-        isinstance(target, ast.Attribute)
-        and isinstance(value, ast.Subscript)
-        and isinstance(value.slice, ast.Slice)
-        and isinstance(value.value, ast.Attribute)
-        and _self_owned_attribute_name(value.value) == target_attribute
-    ):
         return False
     if (
         target_attribute.endswith(("application_query", "command_result"))
@@ -5232,25 +5163,21 @@ def _self_owned_attribute_name(node: ast.AST) -> str | None:
     return None
 
 
-def _is_ui_backend_domain_storage_call(node: ast.Call, scalar_rows: set[str]) -> bool:
+def _is_ui_backend_domain_storage_call(node: ast.Call) -> bool:
     if not isinstance(node.func, ast.Attribute):
         return False
     call_name = node.func.attr
-    if call_name == "addItem":
-        values = node.args[1:2]
-    elif call_name in {"setData", "setItemData"}:
-        values = node.args[1:]
-    elif call_name in {"append", "extend", "insert", "update"} and (
-        _self_owned_attribute_name(node.func.value) is not None
-    ):
-        values = node.args
-    else:
-        return False
-    return any(
-        _expression_is_backend_domain_object(value)
-        for value in values
-        if not (isinstance(value, ast.Name) and value.id in scalar_rows)
-    )
+    if call_name == "addItem" and len(node.args) >= 2:
+        return _expression_is_backend_domain_object(node.args[1])
+    if call_name in {"setData", "setItemData"} and len(node.args) >= 2:
+        return any(
+            _expression_is_backend_domain_object(argument) for argument in node.args[1:]
+        )
+    if call_name in {"append", "extend", "insert", "update"}:
+        if _self_owned_attribute_name(node.func.value) is None:
+            return False
+        return any(_expression_is_backend_domain_object(arg) for arg in node.args)
+    return False
 
 
 def _expression_is_backend_domain_object(node: ast.AST) -> bool:

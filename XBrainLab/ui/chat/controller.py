@@ -205,7 +205,7 @@ class ChatController(QObject):
 
     def __init__(self):
         super().__init__()
-        self._history_records: list[ChatMessageRecord] = []
+        self._messages: list[ChatMessageRecord] = []
         self._pruned_row_count = 0
         self._remaining_prepared_presentation_rows: int | None = None
         self._history_replacement_depth = 0
@@ -217,7 +217,7 @@ class ChatController(QObject):
         """Return a detached role/content view for transcript evidence readers."""
         return [
             {"role": record.role.value, "content": record.content}
-            for record in self._history_records
+            for record in self._messages
         ]
 
     def add_user_message(self, text: str) -> ChatMessageRecord:
@@ -254,13 +254,13 @@ class ChatController(QObject):
         try:
             self._append_record_transaction(record)
         except Exception:
-            if reserved and not any(item is record for item in self._history_records):
+            if reserved and not any(item is record for item in self._messages):
                 self._rollback_prepared_presentation_reservation()
             raise
         return record
 
     def _require_history_capacity(self) -> None:
-        if len(self._history_records) >= MAX_CHAT_HISTORY_ROWS:
+        if len(self._messages) >= MAX_CHAT_HISTORY_ROWS:
             raise ValueError(
                 f"Chat history may contain at most {MAX_CHAT_HISTORY_ROWS} rows."
             )
@@ -288,10 +288,7 @@ class ChatController(QObject):
 
     def can_accept_turn(self) -> bool:
         """Return whether one full admitted turn can be stored without pruning."""
-        return (
-            len(self._history_records) + MIN_CHAT_TURN_HISTORY_ROWS
-            <= MAX_CHAT_HISTORY_ROWS
-        )
+        return len(self._messages) + MIN_CHAT_TURN_HISTORY_ROWS <= MAX_CHAT_HISTORY_ROWS
 
     def prepare_for_turn(self) -> int:
         """Prune the oldest live rows at a user-turn boundary when needed.
@@ -310,21 +307,21 @@ class ChatController(QObject):
 
         prune_count = max(
             1,
-            len(self._history_records) - CHAT_HISTORY_LIVE_WINDOW_ROWS,
+            len(self._messages) - CHAT_HISTORY_LIVE_WINDOW_ROWS,
         )
         while (
-            prune_count < len(self._history_records)
-            and self._history_records[prune_count].role is ChatMessageRole.ASSISTANT
+            prune_count < len(self._messages)
+            and self._messages[prune_count].role is ChatMessageRole.ASSISTANT
         ):
             prune_count += 1
 
-        self._history_records = self._history_records[prune_count:]
+        self._messages = self._messages[prune_count:]
         self._pruned_row_count += prune_count
         self._remaining_prepared_presentation_rows = MAX_CHAT_PRESENTATION_ROWS_PER_TURN
         self._publish_history_replacement(
             ChatHistoryReplacement(
                 kind=ChatHistoryReplacementKind.PRUNE,
-                records=tuple(self._history_records),
+                records=tuple(self._messages),
             )
         )
         return prune_count
@@ -337,17 +334,17 @@ class ChatController(QObject):
     def _require_record_appendable(self, record: ChatMessageRecord) -> None:
         """Validate an append before canonical history is mutated."""
         self._require_history_capacity()
-        if any(item.message_id == record.message_id for item in self._history_records):
+        if any(item.message_id == record.message_id for item in self._messages):
             raise ValueError("Chat message ids must be unique.")
 
-    def _append_record_transaction(self, record: ChatMessageRecord) -> None:
+    def _append_record_transaction(self, message: ChatMessageRecord) -> None:
         """Commit one append before publishing UI signals."""
-        self._require_record_appendable(record)
-        self._history_records.append(record)
+        self._require_record_appendable(message)
+        self._messages.append(message)
         if self._history_replacement_depth:
-            self._deferred_history_notifications.append(record)
+            self._deferred_history_notifications.append(message)
         else:
-            self.message_record_added.emit(record)
+            self.message_record_added.emit(message)
 
     def _publish_history_replacement(
         self,
@@ -378,7 +375,7 @@ class ChatController(QObject):
     def clear_conversation(self) -> None:
         """Clear the entire conversation history and notify the UI."""
         self._require_history_replacement_idle()
-        self._history_records.clear()
+        self._messages.clear()
         self._pruned_row_count = 0
         self._remaining_prepared_presentation_rows = None
         self._publish_history_replacement(
@@ -395,11 +392,11 @@ class ChatController(QObject):
 
     def get_typed_history(self) -> tuple[ChatMessageRecord, ...]:
         """Return immutable typed records for UI restore."""
-        return tuple(self._history_records)
+        return tuple(self._messages)
 
     def get_history(self) -> list[dict[str, Any]]:
         """Return versioned JSON-safe history for persistence."""
-        return [record.to_history_dict() for record in self._history_records]
+        return [record.to_history_dict() for record in self._messages]
 
     def restore_history(self, history: Iterable[object]) -> int:
         """Atomically replace history only when every persisted row is valid."""
@@ -422,7 +419,7 @@ class ChatController(QObject):
         except Exception:
             return 0
 
-        self._history_records = parsed
+        self._messages = parsed
         self._pruned_row_count = 0
         self._remaining_prepared_presentation_rows = None
         restored_records = tuple(parsed)
