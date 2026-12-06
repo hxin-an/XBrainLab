@@ -16,8 +16,7 @@
 Checked-in v5 corpus 有三個案例、六份合成觀察：No-call、backend Action、
 GUI-opening Action 各有一正一反例。另有 focused tests 變更觀察欄位以檢查誤判。
 退役跨輪草稿的一題／兩份觀察不計入新分母；其餘 input／oracle 不變。
-舊完整 v4 fixture 留在 `assistant_benchmark_calibration_cases_v4.json` 作歷史資料，
-現行 runner 拒絕舊 schema，不用新 parser 重評舊輸出。
+現行 runner 拒絕 v4 schema。原始輸入、輸出與觀察可按固定版本查閱。[完整 v4 fixture](https://github.com/hxin-an/XBrainLab/blob/14ddc4ca644cdbd70c591b4f24a0514a762df5d9/scripts/dev/assistant_benchmark_calibration_cases_v4.json)
 案例的 `source` 必須是 `agent_authored_calibration`，不能標成人寫的 seed。
 這些案例不是完整工具覆蓋、真實 EEG 操作或真模型軌跡。
 

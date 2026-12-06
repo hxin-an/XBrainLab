@@ -33,19 +33,23 @@ poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py \
 老師試用前另有較大的 local-only profile。它不進一般 CI，也不會進 Git：
 
 ```bash
-poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py \
+poetry run -- python -m scripts.dev.fetch_public_eeg_fixtures \
   --profile teacher-preflight
-poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py \
+poetry run -- python -m scripts.dev.fetch_public_eeg_fixtures \
   --profile teacher-preflight --verify-only
 timeout 600s prlimit --core=0 -- poetry run -- python \
-  scripts/dev/report_teacher_dataset_preflight.py \
+  -m scripts.dev.report_teacher_dataset_preflight \
   --strict --write-artifacts
 
-# Final gate from a committed product-source checkpoint. This also runs the
-# real five-step Qt workflows with missing fixtures treated as failures and
-# writes current OpenNeuro screenshots.
-timeout 1800s prlimit --core=0 -- poetry run -- python \
-  scripts/dev/run_teacher_handoff_gate.py --require-clean-source
+# 從目前 checkout 逐一驗證五步精靈，並保留本次的 GUI 截圖與 pytest 結果。
+mkdir -p build/dev-artifacts/teacher-data-preflight
+ui_run=$(mktemp -d build/dev-artifacts/teacher-data-preflight/ui.XXXXXX)
+timeout 900s prlimit --core=0 -- env QT_QPA_PLATFORM=offscreen \
+  MNE_DONTWRITE_HOME=true XBRAINLAB_REQUIRE_REAL_FIXTURES=1 \
+  XBRAINLAB_TEACHER_UI_ARTIFACT_DIR="$ui_run" \
+  poetry run -- python -m scripts.dev.run_required_pytest_gate \
+  --result-json "$ui_run/pytest.json" -- --capture=sys \
+  tests/integration/ui/test_data_import_wizard_real_fixture_acceptance.py -q
 ```
 
 - pinned manifest 共 `277,106,963 bytes`，程式內硬上限為 `320 MiB`
@@ -57,8 +61,8 @@ timeout 1800s prlimit --core=0 -- poetry run -- python \
   OpenNeuro epoch handoff，並逐 run 比對來源與匯入後的 `(sample, class label)` digest；
   artifact 預設寫到
   `build/dev-artifacts/teacher-data-preflight/teacher-dataset-preflight.{json,md}`
-- final gate 會先驗證 exact manifest，再跑 backend runner 與不可 skip 的真 Qt wizard，
-  screenshot / evidence 預設寫到 `build/dev-artifacts/teacher-data-preflight/ui/`
+- 上述 Qt 測試從真實 fixture 操作精靈，缺件或跳過測試會失敗。每次執行的截圖與
+  `pytest.json` 保存在本次的 `ui_run` 目錄。
 - OpenNeuro case 是 reviewed class-label placement evidence；CHB-MIT 與 Sleep-EDF
   目前只宣稱 raw import 與 sidecar 分類正確
 - CHB-MIT seizure sidecar 與 Sleep-EDF hypnogram 尚不會自動轉成 supervised labels；這是

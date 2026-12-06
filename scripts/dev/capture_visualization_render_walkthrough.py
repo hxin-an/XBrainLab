@@ -34,14 +34,15 @@ from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QScrollArea, QWid
 
 from scripts.dev.capture_chatpanel_local_walkthrough import (
     _set_baseline_window_geometry,
-    is_nearly_black,
 )
 from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
     collect_source_identity,
+    is_nearly_black,
     validate_source_identity,
 )
 from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
+from scripts.dev.run_native_platform_product_smoke import shutdown_snapshot_is_clean
 from scripts.dev.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
 )
@@ -427,19 +428,6 @@ def run_visualization_render_walkthrough(
                 sys.excepthook = original_hook
 
 
-def _shutdown_snapshot_is_clean(snapshot: object) -> bool:
-    if not isinstance(snapshot, dict):
-        return False
-    return (
-        snapshot.get("application_closed") is True
-        and snapshot.get("pre_close_application_idle") is True
-        and snapshot.get("pre_close_remaining_workers") == 0
-        and snapshot.get("pre_close_remaining_subprocesses") == 0
-        and isinstance(snapshot.get("close_attempt_id"), str)
-        and bool(str(snapshot["close_attempt_id"]).strip())
-    )
-
-
 def _close_window_for_capture(app: QApplication, window: Any) -> dict[str, Any]:
     """Observe clean MainWindow shutdown before native wrappers are finalized."""
     snapshots: list[dict[str, Any]] = []
@@ -468,7 +456,7 @@ def _close_window_for_capture(app: QApplication, window: Any) -> dict[str, Any]:
         window_visible = bool(window.isVisible())
     except RuntimeError:
         window_visible = False
-    clean = _shutdown_snapshot_is_clean(snapshot) and not window_visible
+    clean = shutdown_snapshot_is_clean(snapshot) and not window_visible
     if clean:
         with suppress(RuntimeError):
             window.deleteLater()
@@ -1646,7 +1634,7 @@ def validate_visualization_render_payload(
         shutdown.get("ok") is not True
         or shutdown.get("timed_out") is not False
         or shutdown.get("window_visible") is not False
-        or not _shutdown_snapshot_is_clean(shutdown.get("snapshot"))
+        or not shutdown_snapshot_is_clean(shutdown.get("snapshot"))
     ):
         return False, "MainWindow did not publish a clean terminal shutdown."
 

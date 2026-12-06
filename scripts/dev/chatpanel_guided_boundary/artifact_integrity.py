@@ -65,6 +65,17 @@ def collect_screenshot_artifacts(
     }
 
 
+def is_nearly_black(path: Path) -> bool:
+    """Check for visible RGB channel values in captured screenshots."""
+    with Image.open(path) as image:
+        histogram = image.convert("RGB").histogram()
+    pixel_count = sum(histogram[:256])
+    bright_channels = sum(
+        sum(histogram[offset + 16 : offset + 256]) for offset in (0, 256, 512)
+    )
+    return pixel_count == 0 or bright_channels < pixel_count * 0.01
+
+
 def inspect_screenshot_artifact(value: object) -> dict[str, Any]:
     """Return fail-closed metadata without raising on a missing/corrupt image."""
     path_text = str(value or "")

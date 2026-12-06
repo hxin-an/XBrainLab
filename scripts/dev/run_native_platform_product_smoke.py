@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -59,8 +60,8 @@ def validate_isolated_environment(expected_root: str | Path) -> dict[str, str]:
     return resolved
 
 
-def _shutdown_snapshot_is_clean(snapshot: object) -> bool:
-    if not isinstance(snapshot, dict):
+def shutdown_snapshot_is_clean(snapshot: object) -> bool:
+    if not isinstance(snapshot, Mapping):
         return False
     return (
         snapshot.get("application_closed") is True
@@ -187,7 +188,7 @@ def run_native_product_smoke(
                     window.shutdown_completed.disconnect(_finish_shutdown)
                 app.processEvents()
                 snapshot = shutdown_snapshots[-1] if shutdown_snapshots else None
-                if not _shutdown_snapshot_is_clean(snapshot):
+                if not shutdown_snapshot_is_clean(snapshot):
                     raise RuntimeError(  # noqa: TRY301 - preserve primary failure
                         "MainWindow did not publish a clean terminal shutdown snapshot."
                     )

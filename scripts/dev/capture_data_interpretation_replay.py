@@ -30,7 +30,6 @@ from typing import Any, cast
 
 import mne
 import numpy as np
-from PIL import Image
 from PyQt6.QtCore import QPoint, QSize, Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
@@ -44,6 +43,7 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.dev.capture_config import isolated_capture_config
+from scripts.dev.chatpanel_guided_boundary.artifact_integrity import is_nearly_black
 from scripts.dev.ui_navigation import open_workflow_panel
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -62,6 +62,7 @@ GENERATOR = "scripts/dev/capture_data_interpretation_replay.py"
 SCHEMA_VERSION = 1
 FINGERPRINT_PATTERNS = (
     GENERATOR,
+    "scripts/dev/chatpanel_guided_boundary/artifact_integrity.py",
     "pyproject.toml",
     "poetry.lock",
     "XBrainLab/backend/application/data_interpretation_*.py",
@@ -304,21 +305,6 @@ def settle_widget_for_capture(widget: QWidget, *, wait_ms: int = 500) -> None:
         app.processEvents()
         time.sleep(0.005)
     app.processEvents()
-
-
-def is_nearly_black(path: Path) -> bool:
-    """Return True when a screenshot contains almost no visible content."""
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        histogram = rgb.histogram()
-
-    total_pixels = sum(histogram[:256])
-    bright_pixels = 0
-    for value in range(16, 256):
-        bright_pixels += histogram[value]
-        bright_pixels += histogram[256 + value]
-        bright_pixels += histogram[512 + value]
-    return total_pixels == 0 or bright_pixels < total_pixels * 0.01
 
 
 def visible_texts(widget: QWidget) -> list[str]:

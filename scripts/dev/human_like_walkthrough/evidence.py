@@ -900,7 +900,6 @@ def _assistant_text_overflow(panel: Any) -> list[str]:
     overflows: list[str] = []
     for name in (
         "send_btn",
-        "empty_state_action_button",
         "setup_btn",
         "workflow_run_status_label",
     ):

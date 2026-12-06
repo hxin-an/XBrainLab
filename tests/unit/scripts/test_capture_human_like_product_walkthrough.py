@@ -3860,59 +3860,40 @@ def test_right_panel_guard_accepts_compact_main_window_layout(
     _assert_right_panels_rendered(window, screenshot)
 
 
+@pytest.mark.usefixtures("capture_cli_style")
 def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
     qtbot,
     tmp_path,
 ) -> None:
-    root = QWidget()
-    qtbot.addWidget(root)
-    root.resize(420, 240)
-    root_layout = QVBoxLayout(root)
-    panel = QWidget(root)
-    panel.setObjectName("AssistantPanel")
-    panel_layout = QVBoxLayout(panel)
-    control_panel = QWidget(panel)
-    control_panel.setObjectName("ControlPanel")
-    control_layout = QVBoxLayout(control_panel)
-    input_field = QLineEdit(control_panel)
-    input_field.setPlaceholderText("Ask about the current workflow")
-    control_layout.addWidget(input_field)
-    send = QPushButton("Send", control_panel)
-    control_layout.addWidget(send)
-    empty_action = QPushButton("Scan data source", panel)
-    empty_action.setAccessibleName("Scan data source")
-    panel_layout.addWidget(empty_action)
-    panel_layout.addStretch()
-    panel_layout.addWidget(control_panel)
-    root_layout.addWidget(panel)
-    panel_state = cast(Any, panel)
-    panel_state.input_field = input_field
-    panel_state.send_btn = send
-    panel_state.empty_state_action_button = empty_action
-    panel_state.is_processing = False
-    root.show()
+    from XBrainLab.ui.chat.panel import ChatPanel
+
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    panel.set_runtime_state("ready")
+    panel.resize(440, 680)
+    panel.show()
     qtbot.wait(20)
 
-    complete = tmp_path / "assistant-loading-controls.png"
-    assert root.grab().save(str(complete))
-    _assert_assistant_dock_rendered(root, complete)
+    complete = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
+    assert panel.grab().save(str(complete))
+    _assert_assistant_dock_rendered(panel, complete)
 
     blank = tmp_path / "assistant-loading-controls-blank.png"
-    Image.new("RGB", (420, 240), "#1e1e1e").save(blank)
+    Image.new("RGB", (panel.width(), panel.height()), "#1e1e1e").save(blank)
     with pytest.raises(
         RuntimeError,
         match=r"foreground coverage|text width painted",
     ):
-        _assert_assistant_dock_rendered(root, blank)
+        _assert_assistant_dock_rendered(panel, blank)
 
-    input_field.hide()
+    panel.input_field.hide()
     with pytest.raises(RuntimeError, match="visible composer input"):
-        _assert_assistant_dock_rendered(root, complete)
+        _assert_assistant_dock_rendered(panel, complete)
 
-    input_field.show()
-    empty_action.setAccessibleName("stale action")
+    panel.input_field.show()
+    panel.suggestion_prompt_buttons[0].setAccessibleName("stale action")
     with pytest.raises(RuntimeError, match="current action copy"):
-        _assert_assistant_dock_rendered(root, complete)
+        _assert_assistant_dock_rendered(panel, complete)
 
 
 @pytest.mark.usefixtures("capture_cli_style")
@@ -3980,7 +3961,7 @@ def test_assistant_processing_guard_accepts_typed_waiting_action(
 
 
 @pytest.mark.usefixtures("capture_cli_style")
-def test_assistant_empty_capture_requires_current_action_button(
+def test_assistant_empty_capture_requires_visible_suggestions(
     qtbot,
     tmp_path,
 ) -> None:
@@ -4003,7 +3984,7 @@ def test_assistant_empty_capture_requires_current_action_button(
     screenshot = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
     assert dock.grab().save(str(screenshot))
 
-    with pytest.raises(RuntimeError, match="visible action button"):
+    with pytest.raises(RuntimeError, match="visible suggestion cards"):
         _assert_assistant_dock_rendered(dock, screenshot)
 
 

@@ -53,6 +53,7 @@ from scripts.dev.app_polish_capture_contract import (
 from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
     collect_source_identity,
+    is_nearly_black,
 )
 from scripts.dev.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
@@ -962,7 +963,7 @@ def _save_widget_grab(widget: QWidget, output_path: Path) -> None:
         normalized = captured.convert("RGB")
         normalized.load()
     normalized.save(output_path, format="PNG")
-    if _is_nearly_black(output_path):
+    if is_nearly_black(output_path):
         raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
 
 
@@ -2127,19 +2128,6 @@ def _write_readme(output_dir: Path = DEFAULT_OUTPUT_DIR) -> None:
         "- `training-history-many-rows.png` (active run; Stop enabled)\n",
         encoding="utf-8",
     )
-
-
-def _is_nearly_black(path: Path) -> bool:
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        histogram = rgb.histogram()
-    total_pixels = sum(histogram[:256])
-    bright_pixels = 0
-    for value in range(16, 256):
-        bright_pixels += histogram[value]
-        bright_pixels += histogram[256 + value]
-        bright_pixels += histogram[512 + value]
-    return total_pixels == 0 or bright_pixels < total_pixels * 0.01
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ from scripts.dev.capture_data_interpretation_replay import (
     SOURCE_DIR,
     SOURCE_PATH,
     apply_replay_review_choices,
+    geometry_int_list,
     pairing_rows,
     review_summary_rows,
     show_dialog_step,
@@ -2786,45 +2787,28 @@ def _assert_assistant_dock_rendered(
             f"{cast(QAbstractButton, send_button).text()!r}."
         )
     paint_controls = [cast(QWidget, send_button)]
-    empty_action = getattr(panel, "empty_state_action_button", None)
-    legacy_empty_action = (
-        cast(QAbstractButton, empty_action)
-        if isinstance(empty_action, QAbstractButton)
-        else None
-    )
     suggestion_cards = [
         card
         for card in getattr(panel, "suggestion_prompt_buttons", ())
         if isinstance(card, AssistantSuggestionCard) and card.isVisibleTo(widget)
     ]
-    empty_action_visible = bool(suggestion_cards) or (
-        legacy_empty_action is not None and legacy_empty_action.isVisibleTo(widget)
-    )
     if (logical_name or screenshot.name) == SCREENSHOT_NAMES[
         "assistant_empty"
-    ] and not empty_action_visible:
+    ] and not suggestion_cards:
         raise RuntimeError(
-            "Assistant empty-state capture is missing its visible action button."
+            "Assistant empty-state capture is missing its visible suggestion cards."
         )
-    if suggestion_cards:
-        for card in suggestion_cards:
-            action_text = " ".join(card.text().split())
-            if (
-                not action_text
-                or card.accessibleName() != action_text
-                or not card.subtitle().strip()
-            ):
-                raise RuntimeError(
-                    "Assistant suggestion is visible without current action copy."
-                )
-            paint_controls.extend((card.title_label, card.subtitle_label))
-    elif legacy_empty_action is not None and empty_action_visible:
-        action_text = " ".join(legacy_empty_action.text().split())
-        if not action_text or legacy_empty_action.accessibleName() != action_text:
+    for card in suggestion_cards:
+        action_text = " ".join(card.text().split())
+        if (
+            not action_text
+            or card.accessibleName() != action_text
+            or not card.subtitle().strip()
+        ):
             raise RuntimeError(
-                "Assistant empty-state action is visible without current action copy."
+                "Assistant suggestion is visible without current action copy."
             )
-        paint_controls.append(legacy_empty_action)
+        paint_controls.extend((card.title_label, card.subtitle_label))
     _assert_text_controls_rendered(
         widget,
         screenshot,
@@ -4138,20 +4122,6 @@ def geometry_int(state: dict[str, Any], key: str) -> int:
         return int(state.get(key, 0))
     except (TypeError, ValueError):
         return 0
-
-
-def geometry_int_list(state: dict[str, Any], key: str) -> list[int]:
-    """Read a list of integer geometry fields from an artifact row."""
-    value = state.get(key, [])
-    if not isinstance(value, list):
-        return []
-    rows: list[int] = []
-    for item in value:
-        try:
-            rows.append(int(item))
-        except (TypeError, ValueError):
-            continue
-    return rows
 
 
 def forbidden_visible_text(texts: list[str]) -> list[str]:

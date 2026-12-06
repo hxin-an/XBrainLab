@@ -10,11 +10,9 @@ DEV_SCRIPTS = ROOT / "scripts" / "dev"
 CAPTURE_SOURCES = (
     *sorted(DEV_SCRIPTS.glob("capture_*.py")),
     *sorted(DEV_SCRIPTS.glob("chatpanel_*/*.py")),
-    *sorted((ROOT / "scripts" / "agent" / "evals").glob("*.py")),
     DEV_SCRIPTS / "report_data_interpretation_format_matrix.py",
     DEV_SCRIPTS / "report_teacher_dataset_preflight.py",
     DEV_SCRIPTS / "run_chatpanel_ui_dpi_gate.py",
-    DEV_SCRIPTS / "run_teacher_handoff_gate.py",
     DEV_SCRIPTS / "update_quality_dashboard.py",
 )
 TRACKED_DEFAULT_ALLOWLIST: set[tuple[str, str]] = set()

@@ -10,10 +10,10 @@ from scripts.dev.capture_ui_baseline import (
     AI_DOCK_STEP,
     EXPECTED_UI_ARTIFACTS,
     _prepare_capture_step,
-    _shutdown_snapshot_is_clean,
     _validate_consecutive_frames,
     build_ui_baseline_evidence,
     is_nearly_black,
+    shutdown_snapshot_is_clean,
     validate_ui_baseline_evidence,
 )
 from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
@@ -209,7 +209,7 @@ def test_baseline_evidence_rejects_missing_clean_shutdown(tmp_path):
 
 
 def test_shutdown_snapshot_requires_owned_work_to_be_idle():
-    assert _shutdown_snapshot_is_clean(
+    assert shutdown_snapshot_is_clean(
         {
             "application_closed": True,
             "pre_close_application_idle": True,
@@ -218,7 +218,7 @@ def test_shutdown_snapshot_requires_owned_work_to_be_idle():
             "close_attempt_id": "ui-baseline-close-attempt",
         }
     )
-    assert not _shutdown_snapshot_is_clean(
+    assert not shutdown_snapshot_is_clean(
         {
             "application_closed": True,
             "pre_close_application_idle": True,

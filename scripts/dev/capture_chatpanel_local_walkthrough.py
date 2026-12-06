@@ -19,11 +19,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
 from PyQt6.QtCore import QPoint, QSize, QTimer
 from PyQt6.QtWidgets import QApplication
 
 from scripts.dev.capture_config import isolated_capture_config
+from scripts.dev.chatpanel_guided_boundary.artifact_integrity import is_nearly_black
 from scripts.dev.inspect_local_assistant_runtime import classify_runtime
 from XBrainLab.llm.agent.response_presentation import (
     AssistantResponseKind,
@@ -456,22 +456,6 @@ def render_markdown(payload: dict[str, Any]) -> str:
         ]
     )
     return "\n".join(lines).rstrip() + "\n"
-
-
-def is_nearly_black(path: Path) -> bool:
-    """Return True when the captured image contains almost no visible content."""
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        histogram = rgb.histogram()
-
-    bright_pixels = 0
-    total_pixels = sum(histogram[:256])
-    for value in range(16, 256):
-        bright_pixels += histogram[value]
-        bright_pixels += histogram[256 + value]
-        bright_pixels += histogram[512 + value]
-
-    return total_pixels == 0 or bright_pixels < total_pixels * 0.01
 
 
 def _capture_current_window(window: Any, output_path: Path) -> int:

@@ -89,7 +89,7 @@ def test_shutdown_snapshot_rejects_incomplete_or_leaked_state(change, value) -> 
     }
     snapshot[change] = value
 
-    assert smoke._shutdown_snapshot_is_clean(snapshot) is False
+    assert smoke.shutdown_snapshot_is_clean(snapshot) is False
 
 
 def test_native_smoke_artifact_is_atomic_json(tmp_path) -> None:

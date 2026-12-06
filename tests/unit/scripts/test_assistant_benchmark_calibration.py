@@ -48,6 +48,8 @@ def test_checked_in_calibration_has_three_decisions_and_no_product_claim(corpus)
     assert report["model_executed"] is False
     assert report["product_benchmark_score"] is None
     assert report["human_agreement"] is None
+    assert report["clarification_semantics"] == "not_evaluated"
+    assert report["retired_observation_ids"] == ["clarify.pass", "clarify.fail"]
     assert {case["decision"] for case in corpus["cases"]} == {
         "no_call",
         "action",
@@ -326,16 +328,7 @@ def test_cli_rejects_malformed_manifest(text, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["calibration"]["passed"] is False
 
 
-def test_v4_draft_evidence_is_preserved_but_not_reinterpreted_as_current(corpus):
-    historical = load_calibration(
-        DEFAULT_CASES.with_name("assistant_benchmark_calibration_cases_v4.json")
-    )
-    assert historical["schema"].endswith(".v4")
-    assert len(historical["observations"]) == 8
+def test_retired_schema_cannot_be_scored_as_current(corpus):
+    corpus["schema"] = "xbrainlab.assistant_benchmark_calibration.v4"
     with pytest.raises(ValueError, match="schema"):
-        calibrate(historical)
-    report = calibrate(corpus)
-    assert report["clarification_semantics"] == "not_evaluated"
-    assert report["retired_observation_ids"] == ["clarify.pass", "clarify.fail"]
-    old_cases = {case["id"]: case for case in historical["cases"]}
-    assert all(case == old_cases[case["id"]] for case in corpus["cases"])
+        calibrate(corpus)

@@ -15,19 +15,20 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PyQt6.QtCore import QPoint, QSize, QTimer
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
 from scripts.dev.capture_chatpanel_local_walkthrough import (
     ASSISTANT_SETUP_REQUIRED_MESSAGE,
     _assistant_setup_required,
+    _set_baseline_window_geometry,
     collect_executed_tools,
     collect_visible_messages,
     completed_turn_response,
     has_raw_debug_text,
-    is_nearly_black,
 )
 from scripts.dev.capture_config import isolated_capture_config
+from scripts.dev.chatpanel_guided_boundary.artifact_integrity import is_nearly_black
 from scripts.dev.inspect_local_assistant_runtime import classify_runtime
 from XBrainLab.llm.agent.response_presentation import AssistantResponsePresentation
 from XBrainLab.llm.agent.turn import AssistantTurnRequest, AssistantTurnTerminal
@@ -38,7 +39,6 @@ DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "chatpanel-local-workflo
 READY_SCREENSHOT = "chatpanel-workflow-ready.png"
 JSON_ARTIFACT = "chatpanel-local-workflow-walkthrough.json"
 MD_ARTIFACT = "chatpanel-local-workflow-walkthrough.md"
-BASELINE_WINDOW_SIZE = QSize(1280, 800)
 DEFAULT_PROMPTS = [
     (
         "In one short sentence, describe what is ready in the current XBrainLab workflow."
@@ -760,15 +760,6 @@ def _has_unpainted_main_surface(path: Path) -> bool:
 def _load_capture_config() -> LLMConfig:
     config = LLMConfig.load_from_file() or LLMConfig()
     return config
-
-
-def _set_baseline_window_geometry(window: Any) -> None:
-    screen = window.screen() or QApplication.primaryScreen()
-    if screen is not None:
-        window.move(screen.availableGeometry().topLeft())
-    else:
-        window.move(QPoint(0, 0))
-    window.resize(BASELINE_WINDOW_SIZE)
 
 
 def _assistant_is_ready(manager: Any) -> bool:

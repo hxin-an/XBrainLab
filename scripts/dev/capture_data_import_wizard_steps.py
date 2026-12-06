@@ -46,6 +46,7 @@ from scripts.dev.capture_data_import_match_label_placement_modes import (
 from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
     collect_source_identity,
     inspect_screenshot_artifact,
+    is_nearly_black,
 )
 from scripts.dev.data_import_capture_contract import (
     MANIFEST_NAME,
@@ -850,7 +851,7 @@ def _save_window_capture(pixmap: QPixmap, output_path: Path) -> None:
     if not pixmap.save(str(output_path)):
         raise RuntimeError(f"Could not save {output_path}.")
     _normalize_png_for_artifact(output_path)
-    if _is_nearly_black(output_path):
+    if is_nearly_black(output_path):
         raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
 
 
@@ -1348,19 +1349,6 @@ def _assert_no_clipped_inline_actions(widget: QWidget, output_path: Path) -> Non
                 f"{output_path.name}: {button.text()} width={button.width()} "
                 f"needed={text_width}"
             )
-
-
-def _is_nearly_black(path: Path) -> bool:
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        histogram = rgb.histogram()
-    total_pixels = sum(histogram[:256])
-    bright_pixels = 0
-    for value in range(16, 256):
-        bright_pixels += histogram[value]
-        bright_pixels += histogram[256 + value]
-        bright_pixels += histogram[512 + value]
-    return total_pixels == 0 or bright_pixels < total_pixels * 0.01
 
 
 def _base_scan() -> dict[str, Any]:

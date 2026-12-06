@@ -39,11 +39,13 @@ from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
     collect_source_identity,
     inspect_screenshot_artifact,
+    is_nearly_black,
     validate_source_identity,
 )
 from scripts.dev.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
 )
+from scripts.dev.run_native_platform_product_smoke import shutdown_snapshot_is_clean
 from scripts.dev.ui_navigation import open_workflow_panel
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -295,19 +297,6 @@ def validate_ui_baseline_evidence(
     return True, summary
 
 
-def _shutdown_snapshot_is_clean(snapshot: object) -> bool:
-    if not isinstance(snapshot, Mapping):
-        return False
-    return (
-        snapshot.get("application_closed") is True
-        and snapshot.get("pre_close_application_idle") is True
-        and snapshot.get("pre_close_remaining_workers") == 0
-        and snapshot.get("pre_close_remaining_subprocesses") == 0
-        and isinstance(snapshot.get("close_attempt_id"), str)
-        and bool(str(snapshot["close_attempt_id"]).strip())
-    )
-
-
 def _shutdown_evidence_is_clean(shutdown: object) -> bool:
     if not isinstance(shutdown, Mapping):
         return False
@@ -315,7 +304,7 @@ def _shutdown_evidence_is_clean(shutdown: object) -> bool:
         shutdown.get("ok") is True
         and shutdown.get("timed_out") is False
         and shutdown.get("window_visible") is False
-        and _shutdown_snapshot_is_clean(shutdown.get("snapshot"))
+        and shutdown_snapshot_is_clean(shutdown.get("snapshot"))
     )
 
 
@@ -330,22 +319,6 @@ def _set_baseline_window_geometry(window) -> None:
     else:
         window.move(QPoint(0, 0))
     window.resize(target)
-
-
-def is_nearly_black(path: Path) -> bool:
-    """Return True when the captured image contains almost no visible content."""
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        histogram = rgb.histogram()
-
-    bright_pixels = 0
-    total_pixels = sum(histogram[:256])
-    for value in range(16, 256):
-        bright_pixels += histogram[value]
-        bright_pixels += histogram[256 + value]
-        bright_pixels += histogram[512 + value]
-
-    return total_pixels == 0 or bright_pixels < total_pixels * 0.01
 
 
 def _capture_window_frame(
@@ -571,7 +544,7 @@ def capture_window(
         window_visible = bool(window.isVisible())
     except RuntimeError:
         window_visible = False
-    clean = _shutdown_snapshot_is_clean(snapshot) and not window_visible
+    clean = shutdown_snapshot_is_clean(snapshot) and not window_visible
     if clean:
         window.deleteLater()
     drain_qt_runtime_after_event_loop(app)
