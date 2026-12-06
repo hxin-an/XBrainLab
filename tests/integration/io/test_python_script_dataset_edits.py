@@ -15,7 +15,7 @@ from XBrainLab.backend.application.commands import (
 )
 from XBrainLab.backend.application.python_script import preview_python_script
 from XBrainLab.backend.application.runtime import get_application_service
-from XBrainLab.script_execution import build_script_session
+from XBrainLab.scripting.execution import build_script_session
 
 
 def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):

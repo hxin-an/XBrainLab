@@ -287,7 +287,7 @@ def test_configured_study_before_import_roundtrips_and_cannot_silently_clear_eeg
 ):
     from contextlib import closing
 
-    from XBrainLab.script_execution import build_script_session
+    from XBrainLab.scripting.execution import build_script_session
 
     with closing(Session()) as configured:
         configured.configure_training(

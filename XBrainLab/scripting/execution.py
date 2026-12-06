@@ -8,7 +8,7 @@ from pathlib import Path
 from types import FunctionType, ModuleType
 from uuid import uuid4
 
-from .session import Session, _script_sessions
+from XBrainLab.session import Session, _script_sessions
 
 
 class ScriptExecutionError(RuntimeError):

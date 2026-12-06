@@ -8,7 +8,7 @@ import pytest
 
 from XBrainLab import Session
 from XBrainLab.backend.application.runtime import get_initialized_application_service
-from XBrainLab.script_execution import ScriptExecutionError, build_script_session
+from XBrainLab.scripting.execution import ScriptExecutionError, build_script_session
 
 
 def test_builder_runs_helpers_in_fresh_module_and_returns_only_owned_session(tmp_path):

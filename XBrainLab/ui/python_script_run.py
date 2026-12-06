@@ -13,7 +13,7 @@ from XBrainLab.backend.application.errors import (
 )
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.script_execution import ScriptExecutionError, build_script_session
+from XBrainLab.scripting.execution import ScriptExecutionError, build_script_session
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ask_confirmation
 from XBrainLab.ui.core.worker import PythonThreadWorker
 

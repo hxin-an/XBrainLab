@@ -155,7 +155,7 @@ def test_desktop_split_script_recreates_verified_membership(
         DatasetSplitRule,
         DatasetSplitSpecification,
     )
-    from XBrainLab.script_execution import build_script_session
+    from XBrainLab.scripting.execution import build_script_session
 
     session = labeled_session
     session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1)
@@ -204,7 +204,7 @@ def test_desktop_split_script_recreates_verified_membership(
 @pytest.mark.parametrize("operation", list(PreprocessOperation))
 def test_every_preprocess_operation_has_a_replay_path(labeled_session, operation):
     """Exercise each backend operation, including the desktop's montage approval path."""
-    from XBrainLab.script_execution import build_script_session
+    from XBrainLab.scripting.execution import build_script_session
 
     service = get_application_service(labeled_session.study)
     if operation is PreprocessOperation.SET_MONTAGE:

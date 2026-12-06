@@ -15,7 +15,7 @@ from XBrainLab.backend.application.commands import (
 )
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_snapshot import training_option_snapshot
-from XBrainLab.script_execution import build_script_session
+from XBrainLab.scripting.execution import build_script_session
 
 
 def _export(service):

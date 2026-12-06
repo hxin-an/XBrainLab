@@ -38,7 +38,7 @@ from XBrainLab.backend.application.python_script import preview_python_script
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_snapshot import training_option_snapshot
 from XBrainLab.backend.study import Study
-from XBrainLab.script_execution import ScriptExecutionError, build_script_session
+from XBrainLab.scripting.execution import ScriptExecutionError, build_script_session
 
 
 def _exported_source_path(script: str) -> Path:

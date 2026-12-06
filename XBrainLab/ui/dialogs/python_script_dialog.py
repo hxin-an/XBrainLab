@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.python_script import EMPTY_SESSION_SCRIPT
+from XBrainLab.scripting.render import EMPTY_SESSION_SCRIPT
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ask_confirmation
 from XBrainLab.ui.dialogs.common import (
     dark_dialog_stylesheet,

@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import json
-import math
-import os
 from pathlib import Path
-from pprint import pformat
-from textwrap import indent
 from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.dataset.data_splitter import DEFAULT_SPLIT_SEED
 from XBrainLab.backend.dataset.option import SplitUnit
 from XBrainLab.backend.services.dataset_state_service import retained_recordings
 from XBrainLab.backend.training_state_contract import PostTrainingSaliencyPhase
+from XBrainLab.scripting.render import (
+    render_import_call,
+    render_session,
+    session_call,
+    source_assignment,
+)
 
 from .commands import (
     ApplySmartParseCommand,
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
     from XBrainLab.backend.training.model_holder import ModelHolder
     from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
-    from .data_interpretation_candidate import InterpretationCandidate
     from .data_interpretation_state import (
         DataInterpretationSessionState,
         ImportReplaySource,
@@ -85,7 +85,7 @@ def project_python_script(
         steps: list[str] = []
         try:
             blocker = _project_training(state, training_runtime, steps)
-            return _render_session(steps), blocker
+            return render_session(steps), blocker
         except (TypeError, ValueError, OverflowError, RecursionError):
             return (
                 "",
@@ -153,13 +153,13 @@ def project_python_script(
             RecursionError,
         ):
             return "", "The recipe used for the active recordings cannot be read."
-        assignment = _source_assignment("IMPORT_RECIPE", path)
+        assignment = source_assignment("IMPORT_RECIPE", path)
         approval = ", confirmed=True" if applied.confirmations else ""
         import_call = f"session.load_recipe(IMPORT_RECIPE{approval})"
         import_details = ""
     else:
         try:
-            import_call, import_details = _import_call(
+            import_call, import_details = render_import_call(
                 candidate,
                 origin.source_kind,
                 origin.source_hint,
@@ -167,7 +167,7 @@ def project_python_script(
             )
         except (TypeError, ValueError):
             return "", "The applied review contains choices that cannot be serialized."
-        assignment = _source_assignment("EEG_SOURCE", candidate.source_path)
+        assignment = source_assignment("EEG_SOURCE", candidate.source_path)
     steps = [import_call, *table_calls]
     automatic_layout = state.electrode_layout.source == "bids"
     retained_layout = state.electrode_layout.bids_restore_available
@@ -192,27 +192,7 @@ def project_python_script(
         blocker = (
             "Some settings in this study cannot be represented in a Python script."
         )
-    return _render_session(steps, assignment, import_details), blocker
-
-
-def _render_session(
-    steps: list[str], assignment: str = "", import_details: str = ""
-) -> str:
-    workflow = indent(
-        "\n".join(["session = Session()", *steps, "return session"]), "    "
-    )
-    preamble = "from XBrainLab import Session"
-    if assignment:
-        preamble += f"\n\n{assignment}"
-    return (
-        f"{preamble}\n\n\ndef build_session():\n{workflow}\n\n\n"
-        f"{import_details}"
-        'if __name__ == "__main__":\n'
-        "    build_session().show_ui()\n"
-    )
-
-
-EMPTY_SESSION_SCRIPT = _render_session([])
+    return render_session(steps, assignment, import_details), blocker
 
 
 def _project_recording_table(origin: ImportReplaySource) -> tuple[list[str], list[str]]:
@@ -223,11 +203,11 @@ def _project_recording_table(origin: ImportReplaySource) -> tuple[list[str], lis
         if isinstance(edit, RemoveFilesCommand):
             indices = [int(i) for i in edit.indices]
             retained = retained_recordings(retained, indices)
-            table_calls.append(_session_call("remove_recordings", {"indices": indices}))
+            table_calls.append(session_call("remove_recordings", {"indices": indices}))
         elif isinstance(edit, ApplySmartParseCommand):
             result = DataTableCommandService.normalize_smart_parse_results(edit.results)
             table_calls.append(
-                _session_call(
+                session_call(
                     "apply_filename_metadata",
                     {"results": {path: list(pair) for path, pair in result.items()}},
                 )
@@ -238,101 +218,10 @@ def _project_recording_table(origin: ImportReplaySource) -> tuple[list[str], lis
                 for row in DataTableCommandService.metadata_updates(edit)
             ]
             table_calls.append(
-                _session_call("set_recording_metadata", {"updates": updates})
+                session_call("set_recording_metadata", {"updates": updates})
             )
 
     return retained, table_calls
-
-
-def _file_list_literal(paths: list[str]) -> str:
-    if len(paths) < 3:
-        return pformat(paths)
-    return "[\n" + "".join(f"    {path!r},\n" for path in paths) + "]"
-
-
-def _import_call(
-    candidate: InterpretationCandidate,
-    source_kind: str,
-    source_hint: str,
-    confirmed: bool,
-) -> tuple[str, str]:
-    single_file = source_kind == "file" and candidate.selected_eeg_files == [
-        candidate.source_path
-    ]
-    choices = dict(candidate.choices)
-    if single_file:
-        choices.pop("selected_eeg_files", None)
-    else:
-        choices["selected_eeg_files"] = candidate.selected_eeg_files
-    # Only plain review inputs may appear as Python literals in executable output.
-    choices = json.loads(json.dumps(choices, allow_nan=False))
-
-    arguments = ["EEG_SOURCE"]
-    if source_hint != "auto" and not (single_file and source_hint == "file"):
-        arguments.append(f"source_hint={source_hint!r}")
-    if candidate.label_sources:
-        arguments.append(f"label_sources={_file_list_literal(candidate.label_sources)}")
-    simple_import = (
-        single_file
-        and not candidate.label_sources
-        and choices.keys() <= {"skip_labels"}
-    )
-    if choices:
-        if simple_import:
-            arguments.append(f"choices={choices!r}")
-        else:
-            fields = []
-            for key, value in choices.items():
-                if (
-                    key == "label_carrier_choices"
-                    and isinstance(value, dict)
-                    and len(value) >= 3
-                ):
-                    entries = [
-                        f"{path!r}: {pformat(settings, sort_dicts=False, width=72)},"
-                        for path, settings in value.items()
-                    ]
-                    literal = "{\n" + indent("\n".join(entries), "    ") + "\n}"
-                elif (
-                    key
-                    in (
-                        "selected_eeg_files",
-                        "eeg_files",
-                        "label_sources",
-                        "required_label_carriers",
-                        "excluded_label_carriers",
-                    )
-                    and isinstance(value, list)
-                    and all(isinstance(item, str) for item in value)
-                ):
-                    literal = _file_list_literal(value)
-                else:
-                    literal = pformat(value, sort_dicts=False, width=72)
-                fields.append(f"{key!r}: {literal},")
-            arguments.append("choices={\n" + indent("\n".join(fields), "    ") + "\n}")
-    if confirmed:
-        arguments.append("confirmed=True")
-
-    import_details = ""
-    if simple_import:
-        step = f"session.import_data({', '.join(arguments)})"
-    else:
-        step = "load_reviewed_recordings(session)"
-        import_arguments = indent(",\n".join(arguments), "        ")
-        import_details = (
-            "def load_reviewed_recordings(session):\n"
-            f"    session.import_data(\n{import_arguments},\n    )\n\n\n"
-        )
-    return step, import_details
-
-
-def _source_assignment(name: str, path: str) -> str:
-    """Keep a long source filename visible without changing the path literal."""
-    assignment = f"{name} = {path!r}"
-    directory, separator, filename = path.rpartition(os.sep)
-    if len(assignment) <= 79 or not (separator and filename):
-        return assignment
-    return f"{name} = (\n    {directory + separator!r}\n    {filename!r}\n)"
 
 
 def _project_preprocessing(study: Study, calls: list[str]) -> str:
@@ -372,7 +261,7 @@ def _project_preprocessing(study: Study, calls: list[str]) -> str:
             if command.baseline is not None:
                 # Preserve endpoint None values and expose a Python tuple.
                 arguments["baseline"] = tuple(command.baseline)
-            calls.append(_session_call("create_epochs", arguments))
+            calls.append(session_call("create_epochs", arguments))
             continue
         call = _preprocess_call(command)
         if not call:
@@ -395,58 +284,30 @@ def _preprocess_call(command: PreprocessCommand) -> str:
             "channels": command.channels,
             "normalization": command.method,
         }
-        return _session_call(
+        return session_call(
             "standard_preprocess", {k: v for k, v in options.items() if v is not None}
         )
     if operation == PreprocessOperation.BANDPASS:
         args = {"low_freq": command.low_freq, "high_freq": command.high_freq}
         if command.notch_freq is not None:
             args["notch_freq"] = command.notch_freq
-        return _session_call("filter", args)
+        return session_call("filter", args)
     if operation == PreprocessOperation.NOTCH:
-        return _session_call("notch", {"frequency": command.notch_freq})
+        return session_call("notch", {"frequency": command.notch_freq})
     if operation == PreprocessOperation.RESAMPLE:
-        return _session_call("resample", {"rate": command.rate})
+        return session_call("resample", {"rate": command.rate})
     if operation == PreprocessOperation.NORMALIZE:
-        return _session_call("normalize", {"method": command.method})
+        return session_call("normalize", {"method": command.method})
     if operation == PreprocessOperation.REREFERENCE:
-        return _session_call(
+        return session_call(
             "rereference", {"reference": command.channels or command.method}
         )
     if operation in {
         PreprocessOperation.SELECT_CHANNELS,
         PreprocessOperation.CHANNEL_SELECTION,
     }:
-        return _session_call("select_channels", {"channels": command.channels})
+        return session_call("select_channels", {"channels": command.channels})
     return ""
-
-
-def _validate_script_literal(value: Any) -> None:
-    """Reject objects with custom repr and preserve native tuple and key types."""
-    kind = type(value)
-    if value is None or kind in {str, int, bool}:
-        return
-    if kind is float and math.isfinite(value):
-        return
-    if kind in {tuple, list}:
-        for item in value:
-            _validate_script_literal(item)
-        return
-    if kind is dict:
-        for key, item in value.items():
-            _validate_script_literal(key)
-            _validate_script_literal(item)
-        return
-    raise ValueError("A setting is not a finite Python literal.")
-
-
-def _session_call(method: str, arguments: dict[str, Any]) -> str:
-    _validate_script_literal(arguments)
-    fields = [f"{key}={value!r}" for key, value in arguments.items()]
-    compact = f"session.{method}({', '.join(fields)})"
-    if len(compact) <= 78:
-        return compact
-    return f"session.{method}(\n" + "".join(f"    {field},\n" for field in fields) + ")"
 
 
 def _project_analysis(
@@ -472,7 +333,7 @@ def _project_analysis(
         }
         if imported_bids:
             layout["keep_bids_layout"] = state.electrode_layout.bids_restore_available
-        calls.append(_session_call("set_electrode_layout", layout))
+        calls.append(session_call("set_electrode_layout", layout))
     if state.dataset.split_spec_saved or state.dataset.count:
         if state.dataset.split_lifecycle not in {
             DatasetSplitLifecycle.SAVED,
@@ -485,7 +346,7 @@ def _project_analysis(
             )
         spec = DatasetSplitSpecification.from_payload(state.dataset.split_specification)
         split = _split_arguments(spec)
-        calls.append(_session_call("split_data", split))
+        calls.append(session_call("split_data", split))
 
     return _project_training(state, training_runtime, calls)
 
@@ -507,10 +368,10 @@ def _project_training(
         return "The configured model is unavailable in the Python model catalog."
     if not training.has_trainer:
         if current:
-            calls.append(_session_call("configure_training", current))
+            calls.append(session_call("configure_training", current))
         if state.visualization.saliency_configured:
             calls.append(
-                _session_call(
+                session_call(
                     "configure_saliency",
                     _saliency_arguments(state.visualization.saliency_params),
                 )
@@ -559,11 +420,11 @@ def _project_training(
         if args is None:
             return "The current settings cannot replay the completed training run."
         round_args.append(args)
-        round_calls.append(_session_call("train", args))
+        round_calls.append(session_call("train", args))
     blocker = _project_saliency(state, plans, width, round_calls, round_args[0])
     calls.extend(round_calls)
     if not blocker and current != round_args[-1]:
-        calls.append(_session_call("configure_training", current))
+        calls.append(session_call("configure_training", current))
     return blocker
 
 
@@ -646,8 +507,8 @@ def _project_saliency(
         if any(plan.saliency_params != view.saliency_params for plan in plans):
             return blocker
         round_calls[:1] = [
-            _session_call("configure_training", first_training),
-            _session_call("configure_saliency", latest),
+            session_call("configure_training", first_training),
+            session_call("configure_saliency", latest),
             "session.start_training()",
         ]
         return ""
@@ -689,10 +550,10 @@ def _project_saliency(
                 **{m: parameters[m] for m in retained},
             }
             steps.append(
-                _session_call("compute_saliency", _saliency_arguments(retained_params))
+                session_call("compute_saliency", _saliency_arguments(retained_params))
             )
         if rounds == last:
-            steps.append(_session_call("compute_saliency", latest))
+            steps.append(session_call("compute_saliency", latest))
         round_calls[rounds:rounds] = steps
     return ""
 
