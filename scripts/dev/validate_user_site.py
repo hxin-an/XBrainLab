@@ -1541,8 +1541,11 @@ class _PublicationFileTransaction:
                 entries.append(entry)
                 _write_bytes_durable(staged, encoded, mode=mode)
                 if backup is not None:
-                    shutil.copy2(target, backup)
-                    _fsync_file(backup)
+                    with target.open("rb") as source, backup.open("xb") as copy:
+                        shutil.copyfileobj(source, copy)
+                        copy.flush()
+                        os.fsync(copy.fileno())
+                    shutil.copystat(target, backup)
         except Exception:
             cls._cleanup_paths(
                 [entry.staged for entry in entries]
@@ -1656,11 +1659,6 @@ def _write_bytes_durable(path: Path, content: bytes, *, mode: int | None) -> Non
         os.fsync(handle.fileno())
     if mode is not None:
         path.chmod(mode)
-
-
-def _fsync_file(path: Path) -> None:
-    with path.open("rb") as handle:
-        os.fsync(handle.fileno())
 
 
 def _publish_moabb_cases(
