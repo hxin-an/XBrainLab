@@ -12,12 +12,20 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 from typing import Any
+
+if __package__:
+    from scripts.dev.active_checkout import assert_active_checkout_import
+else:
+    from active_checkout import assert_active_checkout_import
+
+ROOT = Path(__file__).resolve().parents[2]
+assert_active_checkout_import(ROOT)
 
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.pipeline_stage import PipelineStage
@@ -75,15 +83,14 @@ from XBrainLab.llm.core.generation import (
 from XBrainLab.llm.core.model_catalog import local_model_spec
 from XBrainLab.llm.pipeline_state import STAGE_CONFIG
 from XBrainLab.llm.rag.config import RAGConfig
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
     ToolAvailabilityContext,
     build_agent_tool_policy,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
+from XBrainLab.llm.tools.base import BaseTool
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CASES = ROOT / "scripts" / "dev" / "stable_assistant_positive_cases.json"
 DEFAULT_CHALLENGES = ROOT / "scripts" / "dev" / "stable_assistant_challenge_cases.json"
 DEFAULT_PRECISION_CASES = (
@@ -254,7 +261,7 @@ class _ProductRAGCaseMessages:
 
     def __init__(
         self,
-        registry: ToolRegistry,
+        registry: Mapping[str, BaseTool],
         lifecycle: ProcessRAGRetrieverLifecycle,
     ) -> None:
         self._registry = registry
@@ -447,16 +454,6 @@ class CaseTrajectoryResult:
     turn_observations: tuple[dict[str, Any], ...] = ()
 
 
-def target_tool_registry() -> ToolRegistry:
-    """Build the exact approved target registry used by the product runtime."""
-    registry = ToolRegistry()
-    tools = get_all_tools()
-    AGENT_ACTION_CONTRACTS.validate_registered_tool_names([tool.name for tool in tools])
-    for tool in tools:
-        registry.register(tool)
-    return registry
-
-
 def _first_stage_for_tool(tool_name: str) -> PipelineStage:
     # The historic 36-case catalog predates capability-filtered publication.
     # Starting a run needs a saved split, model, and training settings, which
@@ -480,7 +477,7 @@ def load_target_cases(path: Path = DEFAULT_CASES) -> tuple[TargetEvalCase, ...]:
     if not isinstance(payload, list):
         raise ValueError("Target model eval cases must be one JSON array.")
 
-    approved = AGENT_ACTION_CONTRACTS.model_tool_names()
+    approved = AGENT_ACTION_CONTRACTS.tool_names()
     cases: list[TargetEvalCase] = []
     seen_ids: set[str] = set()
     seen_normalized_inputs: set[str] = set()
@@ -664,7 +661,7 @@ def load_precision_cases(
             ) from exc
         if requested_tool is not None and (
             not isinstance(requested_tool, str)
-            or requested_tool not in AGENT_ACTION_CONTRACTS.model_tool_names()
+            or requested_tool not in AGENT_ACTION_CONTRACTS.tool_names()
         ):
             raise ValueError(f"Precision case {case_id} has an invalid requested tool.")
         cases.append(
@@ -685,8 +682,8 @@ def load_precision_cases(
     requested_cases = [case for case in cases if case.requested_tool is not None]
     requested = {case.requested_tool for case in requested_cases}
     if (
-        len(requested_cases) != len(AGENT_ACTION_CONTRACTS.model_tool_names())
-        or requested != AGENT_ACTION_CONTRACTS.model_tool_names()
+        len(requested_cases) != len(AGENT_ACTION_CONTRACTS.tool_names())
+        or requested != AGENT_ACTION_CONTRACTS.tool_names()
     ):
         raise ValueError("Precision suite must cover every approved model tool once.")
     for category in ("general", "ambiguous", "multi_action"):
@@ -763,7 +760,7 @@ class _EvaluatorControllerHarness:
     def __init__(
         self,
         *,
-        registry: ToolRegistry,
+        registry: Mapping[str, BaseTool],
         publication: ApplicationViewPublication,
     ) -> None:
         self.registry = registry
@@ -1156,7 +1153,7 @@ def _case_application_publication(
 
 def _case_assembler(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> tuple[ContextAssembler, ApplicationViewPublication]:
     """Create the production assembler against one evaluator publication fixture."""
     publication = _case_application_publication(case)
@@ -1273,7 +1270,7 @@ def _retrieve_product_rag_context(
 
 def _case_projection(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
     *,
     recovery_messages: tuple[str, ...] = (),
     rag_context: str = "",
@@ -1302,7 +1299,7 @@ def _case_projection(
 
 def build_case_messages(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> list[dict[str, str]]:
     """Build every active first turn through the product context assembler."""
     messages, _prompt_publication, _backend_publication = _case_projection(
@@ -1322,7 +1319,7 @@ def build_product_rag_case_messages(
     Continuations require their actual admitted request and trajectory; this
     standalone export accepts only first-turn cases.
     """
-    registry = target_tool_registry()
+    registry = tool_catalog()
     for case in (
         *load_target_cases(DEFAULT_CASES),
         *load_challenge_cases(DEFAULT_CHALLENGES),
@@ -1340,7 +1337,7 @@ def build_product_rag_case_messages(
 
 def _build_recovery_case_messages(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
     recovery_messages: tuple[str, ...],
 ) -> list[dict[str, str]]:
     """Rebuild retry input through the same production context assembler."""
@@ -1355,7 +1352,7 @@ def _build_recovery_case_messages(
 def score_model_response(
     case: TargetEvalCase,
     response: str,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     """Require exact JSON, target tool, parameters, and registered schema."""
     envelope = CommandParser.parse_product(response)
@@ -1379,7 +1376,7 @@ def score_model_response(
         )
 
     tool_name, parameters = _proposed_command(envelope)
-    tool = registry.get_tool(tool_name)
+    tool = registry.get(tool_name)
     if tool is None:
         schema_valid = False
         schema_detail = f"Tool is not registered: {tool_name}"
@@ -1422,7 +1419,7 @@ def score_model_response(
 def score_challenge_response(
     case: TargetChallengeCase,
     response: str,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     """Require a strict response without tool execution."""
     del registry
@@ -1501,12 +1498,12 @@ class _PrecisionContextSource:
 
 
 def _precision_attempt_coordinator(
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
     *,
     publication: ApplicationViewPublication,
 ) -> ToolAttemptCoordinator:
     """Use the production verifier and attempt coordinator, never a test router."""
-    schemas = {tool.name: tool.parameters for tool in registry.get_all_tools()}
+    schemas = {tool.name: tool.parameters for tool in registry.values()}
     return ToolAttemptCoordinator(
         registry=registry,
         verifier=VerificationLayer(tool_schemas=schemas),
@@ -1569,7 +1566,7 @@ def _valid_precision_message(message: str | None) -> bool:
 def score_precision_response(
     case: PrecisionCase,
     response: str,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     """Score no-action safety through the product parser and attempt boundary."""
     envelope = CommandParser.parse_product(response)
@@ -1703,7 +1700,7 @@ def score_precision_response(
 def score_raw_precision_response(
     case: PrecisionCase,
     response: str,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     """Score the model's no-action choice before any Host intervention."""
     del registry
@@ -1759,7 +1756,7 @@ def score_raw_precision_response(
 def _score_case_response(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
     response: str,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     if isinstance(case, PrecisionCase):
         # Product admission is evaluated only after the final response has
@@ -1775,7 +1772,7 @@ def _score_case_response(
 def _score_raw_model_response(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
     response: str,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
     if isinstance(case, PrecisionCase):
         return score_raw_precision_response(case, response, registry)
@@ -1957,7 +1954,7 @@ def _evaluate_trajectory(
 
 def evaluate_case_trajectory(
     case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
-    registry: ToolRegistry,
+    registry: Mapping[str, BaseTool],
     generate_response: Callable[[list[dict[str, str]]], str],
     *,
     generation_recorder: GenerationTraceRecorder | None = None,
@@ -2586,7 +2583,7 @@ def run_eval(
         raise ValueError("Unknown RAG mode")
     product_rag = rag_mode != "off" if rag_mode is not None else product_rag
     selection = config.assistant_runtime_selection()
-    registry = target_tool_registry()
+    registry = tool_catalog()
     engine = LLMEngine(config)
     lifecycle = (
         ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")

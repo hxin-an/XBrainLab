@@ -57,12 +57,10 @@ def test_known_query_oracles_only_reference_approved_target_tools() -> None:
     positives = probes["positive_cases"]
     assert len(positives) == 36
     assert len(probes["boundary_cases"]) == 12
-    assert {case["tool"] for case in positives} == (
-        AGENT_ACTION_CONTRACTS.model_tool_names()
-    )
+    assert {case["tool"] for case in positives} == AGENT_ACTION_CONTRACTS.tool_names()
     assert all(
         sum(case["tool"] == tool for case in positives) == 2
-        for tool in AGENT_ACTION_CONTRACTS.model_tool_names()
+        for tool in AGENT_ACTION_CONTRACTS.tool_names()
     )
 
 

@@ -349,7 +349,7 @@ def run_structured_output_smoke(config: LLMConfig) -> dict[str, Any]:
             "parse_error": envelope.error,
         }
 
-    model_tools = AGENT_ACTION_CONTRACTS.model_tool_names()
+    model_tools = AGENT_ACTION_CONTRACTS.tool_names()
     switch_tool = BaseSwitchPanelTool()
     if envelope.command is None:
         raise RuntimeError("Valid execute proposal lacks its required action")

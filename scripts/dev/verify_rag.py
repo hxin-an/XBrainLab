@@ -17,6 +17,14 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+if __package__:
+    from scripts.dev.active_checkout import assert_active_checkout_import
+else:
+    from active_checkout import assert_active_checkout_import
+
+ROOT = Path(__file__).resolve().parents[2]
+assert_active_checkout_import(ROOT)
+
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
 from XBrainLab.llm.rag import RAGConfig, RAGRetriever
@@ -26,8 +34,8 @@ from XBrainLab.llm.rag.example_policy import (
     prompt_proposal_from_metadata,
 )
 from XBrainLab.llm.rag.indexer import RAGIndexer
+from XBrainLab.llm.tools import tool_catalog
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ARTIFACT = ROOT / "build" / "dev-artifacts" / "rag-offline.json"
 PROBE_PATH = Path(__file__).with_name("rag_verification_probes.json")
 PROBE_SHA256 = "d4222a3e1595db23d45622ec0b29348e65482c0cb7eb3c3cb4bf880ad2d96822"  # pragma: allowlist secret
@@ -72,7 +80,7 @@ def load_probes() -> dict[str, Any]:
     counts = Counter(case["tool"] for case in positives)
     cases = positives + boundaries
     if (
-        counts != dict.fromkeys(AGENT_ACTION_CONTRACTS.model_tool_names(), 2)
+        counts != dict.fromkeys(AGENT_ACTION_CONTRACTS.tool_names(), 2)
         or len(boundaries) != 12
         or len({case["id"] for case in cases}) != 48
         or len({case["query"].casefold() for case in cases}) != 48
@@ -88,11 +96,10 @@ def stage_tool_publications() -> dict[str, Any]:
     from scripts.dev.run_stable_assistant_model_eval import (
         TargetEvalCase,
         _case_assembler,
-        target_tool_registry,
     )
     from XBrainLab.llm.pipeline_state import PipelineStage
 
-    registry = target_tool_registry()
+    registry = tool_catalog()
     publications = {}
     for stage in PipelineStage:
         # Only the stage is consumed by the fixture; no oracle/question is loaded.
@@ -317,7 +324,7 @@ def summarize_positive_cases(cases: list[dict[str, Any]]) -> dict[str, Any]:
     hits = Counter(case["expected_tool"] for case in cases if case["top3_hit"])
     top3 = sum(bool(case["top3_hit"]) for case in cases)
     coverage = {
-        tool: hits[tool] for tool in sorted(AGENT_ACTION_CONTRACTS.model_tool_names())
+        tool: hits[tool] for tool in sorted(AGENT_ACTION_CONTRACTS.tool_names())
     }
     return {
         "positive_count": len(cases),

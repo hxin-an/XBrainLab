@@ -232,14 +232,36 @@ def test_schema_number_equivalence_is_not_python_boolean_equivalence(corpus):
     assert score_observation(case, observation)["raw"]["passed"] is False
 
 
-def test_case_cannot_omit_product_required_confirmation(corpus):
+@pytest.mark.parametrize(
+    ("tool", "stage", "field", "before", "after"),
+    [
+        ("start_training", "dataset_ready", "is_running", False, True),
+        ("reset_preprocessing", "data_loaded", "preprocess_steps", ["filter"], []),
+        ("clear_training_history", "trained", "run_count", 1, 0),
+        ("stop_training", "training", "is_running", True, False),
+    ],
+)
+def test_case_cannot_credit_execution_without_product_confirmation(
+    corpus, tool, stage, field, before, after
+):
     case, observation = example(corpus, "resample")
-    case["tool"] = "start_training"
-    case["parameters"] = {}
-    for effect in case["effects"]:
-        effect["tool"] = case["tool"]
+    case.update(tool=tool, parameters={}, stage=stage, input=tool.replace("_", " "))
+    case["before"] = observation["before"] = {field: before}
+    case["after"] = observation["after"] = {field: after}
+    for effect in case["effects"] + observation["effects"]:
+        effect["tool"] = tool
+    observation["raw_response"] = observation["agent_response"] = response(tool, {})
+    observation["execution"].update(tool=tool, parameters={})
     with pytest.raises(ValueError, match="confirmation"):
         score_observation(case, observation)
+    case["requires_confirmation"] = True
+    approval = {"kind": "confirmation_approved", "tool": tool}
+    case["effects"].insert(1, approval)
+    score = score_observation(case, observation)
+    assert score["raw"]["passed"] and score["agent"]["passed"]
+    assert score["outcome"]["failed_checks"] == ["effects"]
+    observation["effects"].insert(1, approval)
+    assert score_observation(case, observation)["outcome"]["passed"]
 
 
 def test_successful_action_requires_an_explicit_execution_record(corpus):

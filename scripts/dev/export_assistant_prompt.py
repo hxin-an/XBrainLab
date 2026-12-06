@@ -12,6 +12,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from scripts.dev.active_checkout import assert_active_checkout_import
+else:
+    from active_checkout import assert_active_checkout_import
+
+ROOT = Path(__file__).resolve().parents[2]
+assert_active_checkout_import(ROOT)
+
 from scripts.dev.run_stable_assistant_model_eval import (
     DEFAULT_CASES,
     DEFAULT_CHALLENGES,
@@ -21,15 +29,13 @@ from scripts.dev.run_stable_assistant_model_eval import (
     load_challenge_cases,
     load_precision_cases,
     load_target_cases,
-    target_tool_registry,
 )
 from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.generation import GenerationProfile, resolve_generation_options
 from XBrainLab.llm.core.model_catalog import local_model_spec
-
-ROOT = Path(__file__).resolve().parents[2]
+from XBrainLab.llm.tools import tool_catalog
 
 
 def _load_pinned_tokenizer(config: LLMConfig) -> Any:
@@ -84,7 +90,7 @@ def _require_first_turn_case(case_id: str) -> None:
 def _resolve_case_messages(case_id: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Resolve one checked-in synthetic case through the product assembler."""
     _require_first_turn_case(case_id)
-    registry = target_tool_registry()
+    registry = tool_catalog()
     precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     for case in (
         *load_target_cases(DEFAULT_CASES),

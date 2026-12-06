@@ -10,7 +10,7 @@
 
 入口是 `scripts/dev/assistant_benchmark_calibration.py`，預設案例為同目錄的
 `assistant_benchmark_calibration_cases.json`。使用產品 `CommandParser.parse_product`、
-`ToolSchemaValidator` 與 `get_all_tools()`；不執行工具、不建立 ApplicationService，也不載入模型。
+`ToolSchemaValidator` 與 `tool_catalog()`；不執行工具、不建立 ApplicationService，也不載入模型。
 它是讀取觀察資料的純判分器，不是新的執行、admission 或 capability owner。
 
 Checked-in v5 corpus 有三個案例、六份合成觀察：No-call、backend Action、

@@ -18,9 +18,13 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from XBrainLab.backend.application.capabilities import build_capability_policy
+from XBrainLab.backend.application.state import ApplicationStateSnapshot
+from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
+from XBrainLab.llm.agent.execution_policy import HostExecutionPolicy
 from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
 from XBrainLab.llm.agent.verifier import ToolSchemaValidator
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 
 SCHEMA = "xbrainlab.assistant_benchmark_calibration.v5"
 DEFAULT_CASES = Path(__file__).with_name("assistant_benchmark_calibration_cases.json")
@@ -104,6 +108,17 @@ def _equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _requires_product_confirmation(tool_name: str) -> bool:
+    # Cases project selected state fields. An empty snapshot supplies the
+    # unconditional backend flags, while the case can require additional approval.
+    command = AGENT_ACTION_CONTRACTS.tool_to_command().get(tool_name)
+    policy = build_capability_policy(ApplicationStateSnapshot.empty())
+    return HostExecutionPolicy.needs_confirmation(
+        policy.get(command) if command is not None else None,
+        tool_requires_confirmation=tool_catalog()[tool_name].requires_confirmation,
+    )
+
+
 def _validate_case(case: dict[str, Any], schemas: dict[str, Any]) -> None:
     if not isinstance(case, dict) or set(case) != _CASE_FIELDS:
         raise ValueError("Calibration case fields do not match the v1 contract")
@@ -154,9 +169,8 @@ def _validate_case(case: dict[str, Any], schemas: dict[str, Any]) -> None:
     elif case["tool"] not in schemas:
         raise ValueError("Expected tool is not in the current product surface")
     else:
-        if not case["requires_confirmation"] and any(
-            tool.name == case["tool"] and tool.requires_confirmation
-            for tool in get_all_tools()
+        if not case["requires_confirmation"] and _requires_product_confirmation(
+            case["tool"]
         ):
             raise ValueError("Oracle omits product-required confirmation")
         if (
@@ -221,7 +235,7 @@ def score_observation(
     case: dict[str, Any], observation: dict[str, Any]
 ) -> dict[str, Any]:
     """Score one synthetic observation, never infer missing execution evidence."""
-    schemas = {tool.name: tool.parameters for tool in get_all_tools()}
+    schemas = {tool.name: tool.parameters for tool in tool_catalog().values()}
     _validate_case(case, schemas)
     raw = _decision_score(case, observation.get("raw_response"), schemas)
     agent = _decision_score(case, observation.get("agent_response"), schemas)
@@ -289,7 +303,7 @@ def calibrate(payload: dict[str, Any]) -> dict[str, Any]:
         or not isinstance(labels, dict)
     ):
         raise ValueError("Calibration inventory must be nonempty")
-    schemas = {tool.name: tool.parameters for tool in get_all_tools()}
+    schemas = {tool.name: tool.parameters for tool in tool_catalog().values()}
     for case in cases:
         _validate_case(case, schemas)
     by_id = {case["id"]: case for case in cases}

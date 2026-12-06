@@ -7,6 +7,7 @@ import pytest
 
 from scripts.dev import run_stable_assistant_model_eval as runner
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.tools import tool_catalog
 
 
 def test_manifest_fixed_twenty_preserves_reused_inputs_and_oracles():
@@ -38,7 +39,7 @@ def test_manifest_corruption_fails_closed(tmp_path):
     "case", runner.load_single_turn_cases(), ids=lambda case: case.case_id
 )
 def test_all_twenty_publish_current_complete_input(case):
-    messages = runner.build_case_messages(case, runner.target_tool_registry())
+    messages = runner.build_case_messages(case, tool_catalog())
     assert case.user_input in messages[-1]["content"]
     assert "pending_request" not in messages[-1]["content"]
     assert "tool_name" in messages[0]["content"]
@@ -56,9 +57,7 @@ def test_valid_wrong_decision_never_retries_or_gets_host_rescued():
         calls.append(messages)
         return '{"tool_name":"apply_bandpass_filter","parameters":{"low_freq":7,"high_freq":30}}'
 
-    result = runner.evaluate_case_trajectory(
-        case, runner.target_tool_registry(), generate
-    )
+    result = runner.evaluate_case_trajectory(case, tool_catalog(), generate)
     assert len(calls) == 1
     assert not result.raw_score.passed
     assert not result.post_recovery_score.passed
@@ -80,7 +79,7 @@ def test_one_format_repair_keeps_wrong_raw_separate_from_correct_final():
         ]
     )
     result = runner.evaluate_case_trajectory(
-        case, runner.target_tool_registry(), lambda _messages: next(outputs)
+        case, tool_catalog(), lambda _messages: next(outputs)
     )
     assert len(result.attempts) == 2
     assert not result.raw_score.passed
