@@ -11,7 +11,6 @@ from XBrainLab.backend.utils.observer import Observable
 class VisualizationManagerPort(Protocol):
     """Training-manager state required by Visualization product commands."""
 
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]: ...
     def set_saliency_params(self, saliency_params: dict[str, Any]) -> Any: ...
     def get_saliency_params(self) -> dict[str, Any] | None: ...
 
@@ -25,7 +24,6 @@ class VisualizationProductPort(Protocol):
     @property
     def notification_batch_generation(self) -> int | None: ...
 
-    def get_trainers(self) -> list[Any]: ...
     def set_saliency_params(self, params: dict[str, Any]) -> Any: ...
     def get_saliency_params(self) -> dict[str, Any] | None: ...
     def subscribe(self, event_name: str, callback: Any) -> None: ...
@@ -46,10 +44,6 @@ class VisualizationStateService(Observable):
     def __init__(self, training_manager: VisualizationManagerPort) -> None:
         super().__init__()
         self._training_manager = training_manager
-
-    def get_trainers(self) -> list[Any]:
-        """Return one stable manager snapshot in the controller-compatible shape."""
-        return list(self._training_manager.get_training_plan_holders_snapshot())
 
     def set_saliency_params(self, params: dict[str, Any]) -> Any:
         """Apply saliency parameters and preserve accepted-change notification."""

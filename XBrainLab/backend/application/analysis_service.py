@@ -31,7 +31,7 @@ from .evaluation_render import (
 from .owned_work import owned_work_checkpoint
 from .resource_guard import ResourcePreflightResult
 from .saliency_policy import normalize_saliency_params
-from .saliency_render import build_saliency_cross_fold_choices
+from .saliency_render import visualization_cross_fold_choices
 from .saliency_resource import (
     SaliencyResourceAdmission,
     check_saliency_resource_preflight,
@@ -189,8 +189,10 @@ class AnalysisCommandService:
                 completed=plan_idx,
                 total=len(plans),
             )
-            runs = self._safe_plan_runs(plan)
-            finished = []
+            plan_identity = EvaluationPlanIdentity(plan_index=plan_idx)
+            runs = list(plan.get_plans())
+            completed_splits: set[str] = set()
+            finished_count = 0
             run_summaries: list[_EvaluationRunSummary] = []
             for run_index, run in enumerate(runs):
                 owned_work_checkpoint(
@@ -198,13 +200,15 @@ class AnalysisCommandService:
                     completed=run_index,
                     total=len(runs),
                 )
-                run_finished = self._run_finished(run)
+                run_finished = bool(run.is_finished())
+                run_splits = list(run.get_available_evaluation_splits())
                 if run_finished:
-                    finished.append(run)
+                    finished_count += 1
+                    completed_splits.update(run_splits)
                 run_summaries.append(
                     {
                         "identity": EvaluationRunIdentity(
-                            plan=EvaluationPlanIdentity(plan_index=plan_idx),
+                            plan=plan_identity,
                             run_index=run_index,
                         ).to_dict(),
                         "name": self._safe_run_name(run, run_index),
@@ -217,19 +221,17 @@ class AnalysisCommandService:
                             )
                             or "unknown"
                         ),
-                        "evaluation_splits": self._run_evaluation_splits(run),
+                        "evaluation_splits": run_splits,
                     }
                 )
-            plan_evaluation_splits = self._evaluation_splits(finished)
-            evaluation_splits.update(plan_evaluation_splits)
-            plan_identity = EvaluationPlanIdentity(plan_index=plan_idx)
+            evaluation_splits.update(completed_splits)
             summaries.append(
                 {
                     "identity": plan_identity.to_dict(),
                     "name": self._safe_plan_name(plan, plan_idx),
                     "run_count": len(runs),
-                    "finished_run_count": len(finished),
-                    "evaluation_splits": plan_evaluation_splits,
+                    "finished_run_count": finished_count,
+                    "evaluation_splits": sorted(completed_splits),
                     "runs": run_summaries,
                 }
             )
@@ -271,7 +273,6 @@ class AnalysisCommandService:
         if not isinstance(command, VisualizeCommand):
             raise TypeError("Invalid command for visualize")
         state = self._get_state()
-        trainers = self._call_list(self.visualization.get_trainers)
         available_views = []
         blocked_views: dict[str, list[str]] = {}
         if state.epoch.available:
@@ -315,23 +316,14 @@ class AnalysisCommandService:
             if available_views
             else "No visualization views are ready yet."
         )
-        holders = tuple(self.training_runtime.training_plan_holders())
-        saliency_cross_fold_choices = build_saliency_cross_fold_choices(holders)
-        saliency_choice_members = {
-            tuple(
-                (member.plan.plan_index, member.run_index)
-                for member in choice.identity.members
-            )
-            for choice in saliency_cross_fold_choices
-        }
+        holders = self.training_runtime.training_plan_holders()
+        saliency_cross_fold_choices = []
         evaluation_cross_fold_choices = []
-        for choice in build_evaluation_cross_fold_choices(holders):
-            payload = choice.to_dict()
-            members = tuple(
-                (member.plan.plan_index, member.run_index)
-                for member in choice.identity.members
-            )
-            available = members in saliency_choice_members
+        for evaluation, saliency in visualization_cross_fold_choices(holders):
+            if saliency is not None:
+                saliency_cross_fold_choices.append(saliency.to_dict())
+            available = saliency is not None
+            payload = evaluation.to_dict()
             payload["saliency_available"] = available
             payload["saliency_reason"] = (
                 ""
@@ -347,7 +339,7 @@ class AnalysisCommandService:
             "available_views": available_views,
             "blocked_views": blocked_views,
             "plot_views_available": plot_views_available,
-            "trainer_count": len(trainers),
+            "trainer_count": len(holders),
             "channel_count": state.visualization.channel_count,
             "montage_available": state.visualization.montage_available,
             "montage_source": state.visualization.montage_source,
@@ -359,9 +351,7 @@ class AnalysisCommandService:
             ),
             "saliency_configured": state.visualization.saliency_configured,
             "saliency_available": state.visualization.saliency_available,
-            "saliency_cross_fold_choices": [
-                choice.to_dict() for choice in saliency_cross_fold_choices
-            ],
+            "saliency_cross_fold_choices": saliency_cross_fold_choices,
             "evaluation_cross_fold_choices": evaluation_cross_fold_choices,
         }
         return (
@@ -565,15 +555,6 @@ class AnalysisCommandService:
         return tuple(datasets)
 
     @staticmethod
-    def _call_list(call: Callable[[], Any]) -> list[Any]:
-        value = call()
-        return list(value) if value is not None else []
-
-    @staticmethod
-    def _safe_plan_runs(plan: Any) -> list[Any]:
-        return list(plan.get_plans())
-
-    @staticmethod
     def _safe_plan_name(plan: Any, idx: int) -> str:
         try:
             return str(plan.get_name())
@@ -586,24 +567,6 @@ class AnalysisCommandService:
             return str(run.get_name())
         except Exception:
             return f"Repeat-{idx}"
-
-    @staticmethod
-    def _run_finished(run: Any) -> bool:
-        return bool(run.is_finished())
-
-    @staticmethod
-    def _evaluation_splits(runs: list[Any]) -> list[str]:
-        """Return every saved prediction split across completed runs."""
-        splits = {
-            split
-            for run in runs
-            for split in AnalysisCommandService._run_evaluation_splits(run)
-        }
-        return sorted(splits)
-
-    @staticmethod
-    def _run_evaluation_splits(run: Any) -> list[str]:
-        return list(run.get_available_evaluation_splits())
 
     @classmethod
     def _json_safe(cls, value: Any) -> Any:

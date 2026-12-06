@@ -15,12 +15,8 @@ from XBrainLab.backend.study import Study
 
 class _TrainingManager:
     def __init__(self) -> None:
-        self.holders = (object(), object())
         self.params: dict[str, Any] | None = None
         self.schedule: Any = None
-
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]:
-        return self.holders
 
     def set_saliency_params(self, params: dict[str, Any]) -> Any:
         self.params = params
@@ -38,7 +34,6 @@ def test_visualization_state_service_delegates_only_to_training_manager() -> Non
     schedule = service.set_saliency_params(params)
 
     assert schedule is None
-    assert service.get_trainers() == list(manager.holders)
     assert service.get_saliency_params() is params
 
 

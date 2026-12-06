@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import InitVar, dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -17,7 +17,10 @@ if TYPE_CHECKING:
         SaliencyProducerIdentity,
     )
 from .errors import PreconditionError
-from .evaluation_render import build_evaluation_cross_fold_choices
+from .evaluation_render import (
+    EvaluationCrossFoldChoice,
+    build_evaluation_cross_fold_choices,
+)
 from .montage_capability import (
     MontageCoordinateDimension,
     project_montage_geometry,
@@ -594,18 +597,25 @@ def build_saliency_cross_fold_choices(
     plans: Iterable[Any],
 ) -> tuple[SaliencyCrossFoldChoice, ...]:
     """Publish pooled out-of-fold summaries admitted by Evaluation evidence."""
+    return tuple(
+        saliency
+        for _, saliency in visualization_cross_fold_choices(plans)
+        if saliency is not None
+    )
+
+
+def visualization_cross_fold_choices(
+    plans: Iterable[Any],
+) -> Iterator[tuple[EvaluationCrossFoldChoice, SaliencyCrossFoldChoice | None]]:
+    """Pair each admitted evaluation fold set with its available saliency."""
     indexed_plans = list(plans)
-    choices: list[SaliencyCrossFoldChoice] = []
-    for evaluation_choice in build_evaluation_cross_fold_choices(indexed_plans):
+    for evaluation in build_evaluation_cross_fold_choices(indexed_plans):
         try:
-            validated = _validate_saliency_cross_fold_choice(
-                indexed_plans,
-                evaluation_choice,
-            )
+            saliency = _validate_saliency_cross_fold_choice(indexed_plans, evaluation)
         except (AssertionError, TypeError, ValueError):
-            continue
-        choices.append(validated.choice)
-    return tuple(choices)
+            yield evaluation, None
+        else:
+            yield evaluation, saliency.choice
 
 
 def _saliency_members(evaluation_choice: Any) -> tuple[SaliencyRunIdentity, ...]:
@@ -1560,4 +1570,5 @@ __all__ = [
     "SaliencySelectionIdentity",
     "build_saliency_cross_fold_choices",
     "normalized_saliency_render_publication",
+    "visualization_cross_fold_choices",
 ]
