@@ -12,8 +12,8 @@ from XBrainLab.backend.application.data_interpretation_event_values import (
 from XBrainLab.backend.application.data_interpretation_label_carriers import (
     _bids_label_field_profile,
     _bids_label_field_recommendation,
-    build_label_carrier_plan,
     normalize_label_carrier_choices,
+    review_label_carriers,
 )
 
 
@@ -21,7 +21,7 @@ def test_label_carrier_plan_uses_user_choices_for_bids_events(tmp_path):
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text("onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8")
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {
             events.name: {
@@ -64,7 +64,7 @@ def test_label_carrier_plan_accepts_bids_events_with_utf8_bom(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {
             events.name: {
@@ -100,7 +100,7 @@ def test_label_carrier_plan_flags_bids_events_missing_sidecar_and_duration(tmp_p
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan([str(events)], {})
+    plan, _, _ = review_label_carriers([str(events)], {})
 
     row = plan[0]
     assert row["format"] == "BIDS events"
@@ -120,7 +120,7 @@ def test_label_carrier_plan_blocks_bids_events_without_onset(tmp_path):
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text("trial_type\tvalue\nleft\t1\n", encoding="utf-8")
 
-    plan = build_label_carrier_plan([str(events)], {})
+    plan, _, _ = review_label_carriers([str(events)], {})
 
     row = plan[0]
     assert any("onset column is missing" in item for item in row["warnings"])
@@ -184,7 +184,7 @@ def test_label_carrier_plan_counts_label_rows_and_values(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(labels)],
         {
             labels.name: {
@@ -206,7 +206,7 @@ def test_label_carrier_plan_exposes_time_label_preview(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(labels)],
         {labels.name: {"label_field": "trial_type", "anchor": "onset"}},
     )
@@ -225,7 +225,7 @@ def test_label_carrier_plan_exposes_event_code_candidates_and_stats(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(labels)],
         {
             labels.name: {
@@ -251,7 +251,7 @@ def test_label_carrier_plan_defaults_marker_table_to_event_code_placement(tmp_pa
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan([str(labels)], {})
+    plan, _, _ = review_label_carriers([str(labels)], {})
 
     row = plan[0]
     assert row["selected_label_field"] == "label"
@@ -268,7 +268,7 @@ def test_label_carrier_plan_does_not_treat_trial_column_as_eeg_event(tmp_path):
     labels = tmp_path / "labels.tsv"
     labels.write_text("trial\tclass\n1\tleft\n2\tright\n", encoding="utf-8")
 
-    plan = build_label_carrier_plan([str(labels)], {})
+    plan, _, _ = review_label_carriers([str(labels)], {})
 
     row = plan[0]
     assert row["selected_label_field"] == "class"
@@ -292,7 +292,7 @@ def test_label_carrier_plan_exposes_mat_interval_fields(tmp_path):
         },
     )
 
-    plan = build_label_carrier_plan([str(labels)], {})
+    plan, _, _ = review_label_carriers([str(labels)], {})
 
     row = plan[0]
     assert "onset" in row["time_field_candidates"]
@@ -309,7 +309,7 @@ def test_infer_class_map_from_tabular_label_carrier_plan(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(labels)],
         {
             labels.name: {
@@ -338,7 +338,7 @@ def test_bids_events_json_levels_are_suggestions_not_classes(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type", "anchor": "onset"}},
     )
@@ -372,7 +372,7 @@ def test_bids_multi_run_recommendation_prefers_described_value_refinement(tmp_pa
         )
         events_files.append(str(events))
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         events_files,
         {},
         recommend_bids_label_field=True,
@@ -410,7 +410,7 @@ def test_bids_recommendation_requires_observed_rows_for_described_value(tmp_path
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {},
         recommend_bids_label_field=True,
@@ -441,7 +441,7 @@ def test_bids_recommendation_accepts_numeric_codes_with_semantic_descriptions(
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {},
         recommend_bids_label_field=True,
@@ -470,7 +470,7 @@ def test_bids_recommendation_keeps_complete_trial_type_over_sparse_value(tmp_pat
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {},
         recommend_bids_label_field=True,
@@ -501,7 +501,7 @@ def test_bids_recommendation_rejects_sidecar_levels_that_do_not_match_rows(tmp_p
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {},
         recommend_bids_label_field=True,
@@ -534,7 +534,7 @@ def test_bids_multi_run_recommendation_keeps_meaningful_trial_type(tmp_path):
         )
         events_files.append(str(events))
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         events_files,
         {},
         recommend_bids_label_field=True,
@@ -577,7 +577,7 @@ def test_bids_explicit_label_field_precedes_multi_run_recommendation(tmp_path):
         events_files.append(str(events))
         choices[events.name] = {"label_field": "trial_type"}
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         events_files,
         choices,
         recommend_bids_label_field=True,
@@ -612,7 +612,7 @@ def test_bids_partial_explicit_label_field_does_not_leak_to_other_runs(tmp_path)
         )
         events_files.append(str(events))
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         events_files,
         {Path(events_files[0]).name: {"label_field": "trial_type"}},
         recommend_bids_label_field=True,
@@ -662,7 +662,7 @@ def test_bids_explicit_heterogeneous_run_is_excluded_from_automatic_evidence(
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(explicit_events), str(automatic_events)],
         {explicit_events.name: {"label_field": "trial_type"}},
         recommend_bids_label_field=True,
@@ -697,7 +697,7 @@ def test_bids_recommendation_keeps_target_nontarget_trial_type_over_stimulus_ids
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {},
         recommend_bids_label_field=True,
@@ -738,7 +738,7 @@ def test_bids_recommendation_requires_review_when_row_sample_is_truncated(tmp_pa
             "}",
             encoding="utf-8",
         )
-        plan = build_label_carrier_plan(
+        plan, _, _ = review_label_carriers(
             [str(events)],
             {},
             recommend_bids_label_field=True,
@@ -763,7 +763,7 @@ def test_bids_selected_field_levels_are_distinct_from_sidecar_presence(tmp_path)
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type"}},
     )
@@ -847,7 +847,7 @@ def test_bids_multi_run_recommendation_is_computed_once_per_preview(
         recommend_once,
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         events_files,
         {},
         recommend_bids_label_field=True,
@@ -879,7 +879,7 @@ def test_bids_recommendation_tsv_reads_enter_admitted_resource_guard(tmp_path):
 
     reader = RecordingResourceReader()
 
-    build_label_carrier_plan(
+    review_label_carriers(
         events_files,
         {},
         resource_reader=reader,
@@ -936,7 +936,7 @@ def test_bids_recommendation_publication_is_linear_and_run_samples_are_bounded(
         )
         events_files.append(str(events))
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         events_files,
         {},
         recommend_bids_label_field=True,
@@ -981,7 +981,7 @@ def test_inherited_bids_levels_are_suggestions_not_classes(tmp_path):
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type", "anchor": "onset"}},
     )
@@ -1004,7 +1004,7 @@ def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
         },
     )
 
-    plan = build_label_carrier_plan(
+    plan, _, _ = review_label_carriers(
         [str(labels)],
         {labels.name: {"label_field": "classlabel", "anchor": "cue_onset"}},
     )

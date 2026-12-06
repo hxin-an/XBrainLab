@@ -457,8 +457,7 @@ def discover_model_specs(
             )
         else:
             specs.extend(
-                _braindecode_specs(
-                    BRAINCDECODE_CATALOG_ENTRIES,
+                discover_braindecode_model_specs(
                     provider_status=provider_status,
                     signal_context=signal_context,
                 )

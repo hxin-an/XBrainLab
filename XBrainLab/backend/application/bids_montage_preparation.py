@@ -303,10 +303,6 @@ class _MontageResourceError(Exception):
     pass
 
 
-class _StaleBidsIndexError(_MontageResourceError):
-    pass
-
-
 def prepare_bids_montage(
     recordings: Iterable[BidsMontageRecordingRequest],
     *,
@@ -437,22 +433,6 @@ def admit_bids_montage_resources(
         resource_sha256=resource_sha256,
         resource_reader=resource_reader,
     )
-
-
-def resolve_bids_montage_resource_paths(
-    recording_path: str | Path,
-    *,
-    bids_index: BidsDatasetIndex | None = None,
-) -> tuple[str, ...]:
-    """Discover the exact inherited pair for preflight before content reads."""
-    try:
-        resolved = _resolve_resources(
-            Path(recording_path),
-            bids_index=bids_index,
-        )
-    except _StaleBidsIndexError as exc:
-        raise PreconditionError(str(exc)) from exc
-    return _resolved_resource_paths(resolved)
 
 
 def _resolved_resource_paths(resolved: _ResolvedResources) -> tuple[str, ...]:
@@ -936,7 +916,7 @@ def _resolve_resources(
                 "Selected recording is outside the supplied BIDS dataset index."
             ) from exc
         if not active_index.is_current(recording_path=recording):
-            raise _StaleBidsIndexError(
+            raise _MontageResourceError(
                 "BIDS dataset index changed before montage inheritance resolution."
             )
         if not active_index.contains_recording(recording):
@@ -958,7 +938,7 @@ def _resolve_resources(
             active_index = build_bids_dataset_index(dataset_root)
         dataset_root = Path(active_index.root)
     if not active_index.completeness.complete:
-        raise _StaleBidsIndexError(
+        raise _MontageResourceError(
             "BIDS dataset index is incomplete; review the dataset again before "
             "resolving montage inheritance."
         )

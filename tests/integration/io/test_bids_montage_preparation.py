@@ -10,8 +10,8 @@ import pytest
 from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from XBrainLab.backend.application.bids_montage_preparation import (
     BidsMontageRecordingRequest,
+    admit_bids_montage_resources,
     prepare_bids_montage,
-    resolve_bids_montage_resource_paths,
 )
 
 pytestmark = pytest.mark.optional_public_fixture
@@ -51,17 +51,12 @@ def test_mne_bids_tiny_resolves_captrak_geometry_and_explicit_na_rows() -> None:
     channels = _require_fixture(eeg_dir / "sub-01_ses-eeg_task-rest_channels.tsv")
     channel_names, channel_types = _channel_info(channels)
 
-    resources = resolve_bids_montage_resource_paths(recording)
-    snapshot = prepare_bids_montage(
-        (
-            BidsMontageRecordingRequest(
-                str(recording),
-                channel_names,
-                channel_types,
-            ),
-        ),
-        generation=11,
+    requests = (
+        BidsMontageRecordingRequest(str(recording), channel_names, channel_types),
     )
+    receipt = admit_bids_montage_resources(requests)
+    resources = receipt.resources_for(recording)
+    snapshot = prepare_bids_montage(requests, generation=11, resource_receipt=receipt)
 
     assert len(resources) == 2
     assert resources[0].endswith("sub-01_ses-eeg_electrodes.tsv")

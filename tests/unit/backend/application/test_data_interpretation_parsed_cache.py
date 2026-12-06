@@ -264,12 +264,12 @@ def test_match_labels_reuses_one_complete_events_table(
         True,
     )
 
-    first = data_interpretation_label_carriers.build_label_carrier_plan(
+    first, _, _ = data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
         {},
         recommend_bids_label_field=True,
     )
-    repeated = data_interpretation_label_carriers.build_label_carrier_plan(
+    repeated, _, _ = data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type"}},
         recommend_bids_label_field=True,
@@ -287,7 +287,7 @@ def test_changed_events_table_invalidates_match_labels_projection(
         "onset\tduration\ttrial_type\n0\t1\tleft\n",
         encoding="utf-8",
     )
-    first = data_interpretation_label_carriers.build_label_carrier_plan(
+    first, _, _ = data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type"}},
     )
@@ -296,7 +296,7 @@ def test_changed_events_table_invalidates_match_labels_projection(
         "onset\tduration\ttrial_type\n0\t1\tfoot\n",
         encoding="utf-8",
     )
-    changed = data_interpretation_label_carriers.build_label_carrier_plan(
+    changed, _, _ = data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type"}},
     )
@@ -406,7 +406,7 @@ def test_label_plan_and_strict_bids_review_share_one_table_parse(
         True,
     )
 
-    data_interpretation_label_carriers.build_label_carrier_plan(
+    data_interpretation_label_carriers.review_label_carriers(
         [str(events)],
         {events.name: {"label_field": "trial_type"}},
     )
@@ -481,13 +481,13 @@ def test_admitted_review_groups_avoid_per_projection_file_reopens(
         True,
     )
 
-    data_interpretation_label_carriers.build_label_carrier_plan(
+    data_interpretation_label_carriers.review_label_carriers(
         [resolved],
         {},
         resource_reader=reader,
         recommend_bids_label_field=True,
     )
-    data_interpretation_label_carriers.build_label_carrier_plan(
+    data_interpretation_label_carriers.review_label_carriers(
         [resolved],
         {events.name: {"label_field": "trial_type"}},
         resource_reader=reader,

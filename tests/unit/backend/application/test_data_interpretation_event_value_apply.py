@@ -10,7 +10,7 @@ from XBrainLab.backend.application.data_interpretation_candidate import (
     InterpretationCandidate,
 )
 from XBrainLab.backend.application.data_interpretation_label_carriers import (
-    build_label_carrier_plan,
+    review_label_carriers,
 )
 from XBrainLab.backend.application.label_resource_admission import (
     LabelResourceSpec,
@@ -147,13 +147,13 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         "granularity": "event",
         "target_file": str(eeg),
     }
-    preview_plan = build_label_carrier_plan(
+    (preview_plan,), _, _ = review_label_carriers(
         [str(events)],
         {str(events): carrier_choices},
-    )[0]
+    )
     observed_values = list(preview_plan["value_decisions"])
     assert observed_values == ["0.0", "1.0"]
-    reviewed_plan = build_label_carrier_plan(
+    (reviewed_plan,), _, _ = review_label_carriers(
         [str(events)],
         {
             str(events): {
@@ -164,7 +164,7 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
                 },
             }
         },
-    )[0]
+    )
     assert reviewed_plan["run_class_map"] == {
         "0.0": "Class 0.0",
         "1.0": "Class 1.0",
@@ -229,12 +229,12 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
         "granularity": "event",
         "target_file": str(eeg),
     }
-    preview_plan = build_label_carrier_plan(
+    (preview_plan,), _, _ = review_label_carriers(
         [str(events)],
         {str(events): carrier_choices},
-    )[0]
+    )
     assert set(preview_plan["value_decisions"]) == {"None", "#N/A"}
-    reviewed_plan = build_label_carrier_plan(
+    (reviewed_plan,), _, _ = review_label_carriers(
         [str(events)],
         {
             str(events): {
@@ -245,7 +245,7 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
                 },
             }
         },
-    )[0]
+    )
     reviewed_plan["placement_review"] = {"status": "ready"}
     candidate = InterpretationCandidate(
         candidate_id="candidate-na-like",

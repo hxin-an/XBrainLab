@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Protocol
 
 
 class TrainingOutcomeState(str, Enum):
@@ -473,15 +472,3 @@ class TrainingPipelineMutationBoundary:
             raise TypeError("saliency_work_active must be a boolean")
         if not isinstance(self.training_work_active, bool):
             raise TypeError("training_work_active must be a boolean")
-
-
-class TrainingStateTokenProvider(Protocol):
-    """Runtime objects visible to state snapshots must implement this contract."""
-
-    def get_state_snapshot_token(self) -> TrainingStateToken:
-        """Return the current training-state generation and stability."""
-        ...
-
-    def get_state_snapshot_identity(self) -> str:
-        """Return the stable identity shared by every token from this trainer."""
-        ...

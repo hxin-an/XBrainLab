@@ -82,29 +82,6 @@ _IDENTIFIER_DESCRIPTION_PATTERN = re.compile(
 )
 
 
-def build_label_carrier_plan(
-    label_carriers: list[str],
-    choices_payload: Any,
-    *,
-    known_carriers: list[str] | None = None,
-    carrier_sources: dict[str, str] | None = None,
-    sidecar_reader: BidsEventsJsonReader | None = None,
-    resource_reader: AdmittedResourceReader | None = None,
-    recommend_bids_label_field: bool = False,
-) -> list[dict[str, Any]]:
-    """Build reviewable carrier rows without a selected recording scope."""
-    plans, _, _ = review_label_carriers(
-        label_carriers,
-        choices_payload,
-        known_carriers=known_carriers,
-        carrier_sources=carrier_sources,
-        sidecar_reader=sidecar_reader,
-        resource_reader=resource_reader,
-        recommend_bids_label_field=recommend_bids_label_field,
-    )
-    return plans
-
-
 def review_label_carriers(
     label_carriers: list[str],
     choices_payload: Any,

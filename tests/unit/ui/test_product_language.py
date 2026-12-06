@@ -44,7 +44,6 @@ def test_eeg_epoch_product_copy_does_not_regress_to_ambiguous_epoch_language() -
     product_sources = (
         root / "XBrainLab/backend/application/capabilities.py",
         root / "XBrainLab/backend/application/dataset_split_preview.py",
-        root / "XBrainLab/backend/application/data_interpretation_choice_schema.py",
         root / "XBrainLab/backend/application/data_interpretation_label_carriers.py",
         root / "XBrainLab/backend/application/data_interpretation_placement.py",
         root / "XBrainLab/backend/application/data_interpretation_review.py",

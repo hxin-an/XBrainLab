@@ -11,36 +11,13 @@ import numpy as np
 from XBrainLab.backend.application.data_interpretation_candidate import (
     build_interpretation_candidate,
 )
-from XBrainLab.backend.application.data_interpretation_choice_schema import (
-    data_interpretation_choices_schema,
-)
 from XBrainLab.backend.application.data_interpretation_label_carriers import (
-    build_label_carrier_plan,
+    review_label_carriers,
 )
 from XBrainLab.backend.application.data_interpretation_review import (
     validate_interpretation_candidate,
 )
 from XBrainLab.backend.application.data_interpretation_scan import scan_source_path
-
-
-def test_choice_schema_exposes_per_carrier_value_decisions() -> None:
-    schema = data_interpretation_choices_schema()
-    carrier = schema["properties"]["label_carrier_choices"]["additionalProperties"]
-    decisions = carrier["properties"]["value_decisions"]
-    decision = decisions["additionalProperties"]
-
-    assert decisions["type"] == "object"
-    assert decision["additionalProperties"] is False
-    assert decision["properties"]["role"]["enum"] == [
-        "stimulus",
-        "response",
-        "artifact",
-        "boundary",
-        "system",
-        "annotation",
-        "unknown",
-    ]
-    assert {"keep_event", "use_as_class", "class_name"} <= set(decision["properties"])
 
 
 def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
@@ -52,7 +29,7 @@ def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
         encoding="utf-8",
     )
 
-    plan = build_label_carrier_plan(
+    (plan,), _, _ = review_label_carriers(
         [str(labels)],
         {
             str(labels): {
@@ -62,7 +39,7 @@ def test_label_carrier_plan_auto_resolves_generic_classlabel_series(
                 "granularity": "trial",
             }
         },
-    )[0]
+    )
 
     assert plan["value_decisions"]["left"]["count"] == 2
     assert plan["value_decisions"]["left"]["decision_source"] == ("format_domain_rule")

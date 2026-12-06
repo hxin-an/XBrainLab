@@ -19,7 +19,7 @@ from .data_interpretation_bids_resources import (
     bids_eeg_json_resources_by_recording,
     bids_events_json_resource_paths,
 )
-from .data_interpretation_choice_schema import nested_string_mapping, string_mapping
+from .data_interpretation_choices import nested_string_mapping, string_mapping
 from .data_interpretation_content_identity import build_review_content_identity
 from .data_interpretation_event_values import derive_class_views
 from .data_interpretation_label_carriers import (

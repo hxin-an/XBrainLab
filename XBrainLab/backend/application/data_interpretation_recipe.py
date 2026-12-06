@@ -10,7 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
-from .data_interpretation_choice_schema import nested_string_mapping, string_mapping
+from .data_interpretation_choices import nested_string_mapping, string_mapping
 from .data_interpretation_metadata import (
     FileMetadataResolution,
     file_metadata_from_dict,

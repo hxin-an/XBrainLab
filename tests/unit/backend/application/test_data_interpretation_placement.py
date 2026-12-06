@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from XBrainLab.backend.application.data_interpretation_label_carriers import (
-    build_label_carrier_plan,
+    review_label_carriers,
 )
 from XBrainLab.backend.application.data_interpretation_placement import (
     annotate_label_carrier_placements,
@@ -32,10 +32,11 @@ def _sample_plan(
         carrier_choice["sample_index_base"] = sample_index_base
     if sample_index_origin is not None:
         carrier_choice["sample_index_origin"] = sample_index_origin
-    return build_label_carrier_plan(
+    (plan,), _, _ = review_label_carriers(
         [str(labels)],
         {str(labels): carrier_choice},
-    )[0]
+    )
+    return plan
 
 
 def test_sample_index_placement_blocks_without_explicit_base_and_origin(
@@ -78,7 +79,7 @@ def test_timestamp_placement_blocks_mne_excluded_class_description(
 ) -> None:
     labels = tmp_path / "events.csv"
     labels.write_text("onset,label\n1.0,left\n", encoding="utf-8")
-    plan = build_label_carrier_plan(
+    (plan,), _, _ = review_label_carriers(
         [str(labels)],
         {
             str(labels): {
@@ -97,7 +98,7 @@ def test_timestamp_placement_blocks_mne_excluded_class_description(
                 },
             }
         },
-    )[0]
+    )
 
     reviewed = annotate_label_carrier_placements([plan], {})[0]
 
