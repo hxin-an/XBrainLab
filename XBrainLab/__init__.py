@@ -4,8 +4,9 @@ This package provides the core modules for EEG data loading, preprocessing,
 model training, evaluation, and visualization through a PyQt6-based GUI.
 """
 
+from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .backend.study import Study
@@ -21,14 +22,15 @@ except PackageNotFoundError:
 __all__ = ["Session", "Study", "__version__"]
 
 
-def __getattr__(name: str):
-    """Load heavy public exports only when callers request them."""
-    if name == "Session":
-        from .session import Session  # noqa: PLC0415
+def _load_export(name: str, package: str, modules: dict[str, str]) -> Any:
+    """Resolve a public package name from its defining module on first access."""
+    module = modules.get(name)
+    if module is None:
+        raise AttributeError(f"module {package!r} has no attribute {name!r}")
+    return getattr(import_module(module, package), name)
 
-        return Session
-    if name == "Study":
-        from .backend.study import Study  # noqa: PLC0415
 
-        return Study
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def __getattr__(name: str) -> Any:
+    return _load_export(
+        name, __name__, {"Session": ".session", "Study": ".backend.study"}
+    )

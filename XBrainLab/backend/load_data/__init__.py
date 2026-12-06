@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from XBrainLab.backend import _load_export
+from XBrainLab import _load_export
 
 _EXPORT_MODULES = {
     "EventLoader": ".event_loader",
