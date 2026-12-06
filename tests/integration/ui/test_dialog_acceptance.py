@@ -397,11 +397,11 @@ def test_epoching_baseline_boundaries_match_live_and_accept_validation(
 
     if expected_error is not None:
         warning.assert_called_once_with(dialog, "Invalid Input", expected_error)
-        assert dialog.get_params() is None
+        assert dialog.get_result() is None
     else:
         warning.assert_not_called()
         assert dialog.result() == QDialog.DialogCode.Accepted
-        assert dialog.get_params() == (
+        assert dialog.get_result() == (
             (baseline_min, baseline_max),
             ["left"],
             -0.2,
@@ -449,7 +449,7 @@ def test_epoching_dialog_unknown_window_mode_needs_review_and_blocks_submit(qtbo
     warning.assert_called_once()
     assert warning.call_args.args[1] == "Review epoch window"
     assert "window mode needs review" in warning.call_args.args[2]
-    assert dialog.get_params() is None
+    assert dialog.get_result() is None
 
 
 def test_epoch_submission_validator_includes_confirmation_requirement():
@@ -539,7 +539,7 @@ def test_epoching_live_and_accept_share_event_and_window_validation(
         dialog.accept()
 
     warning.assert_called_once_with(dialog, expected_title, expected_message)
-    assert dialog.get_params() is None
+    assert dialog.get_result() is None
 
 
 def test_epoching_dialog_rejects_handoff_from_another_context(qtbot):
@@ -670,7 +670,7 @@ def test_epoching_dialog_displays_and_returns_backend_duration_requirement(
         requirement["title"],
         requirement["message"],
     )
-    assert dialog.get_params() is None
+    assert dialog.get_result() is None
     assert dialog.get_confirmation_receipt() is None
 
     dialog.confirmation_check.setChecked(True)

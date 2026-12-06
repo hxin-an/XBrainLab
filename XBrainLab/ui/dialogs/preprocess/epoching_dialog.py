@@ -1343,15 +1343,6 @@ class EpochingDialog(BaseDialog):
                 checked_events.append(event_item.text())
         return checked_events
 
-    def get_params(self):
-        """Return the configured epoching parameters.
-
-        Returns:
-            Tuple of (baseline, selected_events, tmin, tmax) or None.
-
-        """
-        return self.params
-
     def get_result(self):
         """Return the configured epoching parameters.
 
@@ -1359,7 +1350,7 @@ class EpochingDialog(BaseDialog):
             Tuple of (baseline, selected_events, tmin, tmax) or None.
 
         """
-        return self.get_params()
+        return self.params
 
     def get_confirmation_receipt(self) -> str | None:
         """Return the backend-issued receipt accepted for the current parameters."""

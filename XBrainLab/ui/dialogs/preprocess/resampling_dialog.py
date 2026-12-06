@@ -78,15 +78,6 @@ class ResampleDialog(BaseDialog):
             self.sfreq = self.sfreq_spin.value()
         super().accept()
 
-    def get_params(self):
-        """Return the selected sampling frequency.
-
-        Returns:
-            Target sampling frequency in Hz as a float, or None.
-
-        """
-        return self.sfreq
-
     def get_result(self):
         """Return the selected sampling frequency.
 
@@ -94,4 +85,4 @@ class ResampleDialog(BaseDialog):
             Target sampling frequency in Hz as a float, or None.
 
         """
-        return self.get_params()
+        return self.sfreq

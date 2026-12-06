@@ -44,6 +44,16 @@ SALIENCY_PREPARATION_FAILED_TEXT = (
 )
 
 
+def _checked_saliency_coverage(
+    coverage: SaliencyMethodCoverageSnapshot | None,
+) -> SaliencyMethodCoverageSnapshot | None:
+    if coverage is not None and not isinstance(
+        coverage, SaliencyMethodCoverageSnapshot
+    ):
+        raise TypeError("saliency coverage publication is invalid")
+    return coverage
+
+
 class SaliencyViewUnavailableError(ValueError):
     """Controlled, user-facing saliency readiness message."""
 
@@ -959,12 +969,7 @@ class BaseSaliencyView(QWidget):
         coverage: SaliencyMethodCoverageSnapshot | None,
     ) -> None:
         """Receive coverage from the parent Application publication."""
-        if coverage is not None and not isinstance(
-            coverage,
-            SaliencyMethodCoverageSnapshot,
-        ):
-            raise TypeError("saliency coverage publication is invalid")
-        self._saliency_coverage = coverage
+        self._saliency_coverage = _checked_saliency_coverage(coverage)
 
     def require_complete_saliency_coverage(
         self,

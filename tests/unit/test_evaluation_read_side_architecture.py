@@ -111,7 +111,7 @@ class EvaluationPanel:
         *,
         query_port: EvaluationQueryPort | None = None,
         publication_port: ApplicationPublicationSubscriptionPort | None = None,
-        action_port: EvaluationActionPort | None = None,
+        action_port: ApplicationCommandPort | None = None,
     ):
         self._query_port = query_port
         self._publication_port = publication_port

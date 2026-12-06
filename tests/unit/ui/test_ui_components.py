@@ -350,8 +350,8 @@ class TestFilteringDialog:
 
         d = FilteringDialog(None)
         qtbot.addWidget(d)
-        # get_params returns None before the dialog returns a confirmed result.
-        result = d.get_params()
+        # get_result returns None before the dialog returns a confirmed result.
+        result = d.get_result()
         assert result is None or isinstance(result, tuple)
 
 

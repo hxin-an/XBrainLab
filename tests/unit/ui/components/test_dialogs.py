@@ -145,12 +145,12 @@ def test_epoching_dialog_init(qtbot):
         # Accept
         dialog.accept()
 
-        # Verify get_params
-        params = dialog.get_params()
+        # Verify get_result
+        params = dialog.get_result()
         # (baseline, selected_events, tmin, tmax)
         # Default baseline check is False ? Let's Assume default config or
         # check UI state
-        # But we just verified get_params returns what accepts sets.
+        # But we just verified get_result returns what accepts sets.
 
         assert params is not None
         assert params[1] == ["Event1"]
@@ -196,7 +196,7 @@ def test_resample_dialog_init(qtbot):
     dialog.sfreq_spin.setValue(250)
     dialog.accept()
 
-    assert dialog.get_params() == 250
+    assert dialog.get_result() == 250
 
 
 def test_resample_dialog_hides_empty_native_stepper_strip(qtbot):
@@ -222,7 +222,7 @@ def test_filtering_dialog_init(qtbot):
 
     dialog.accept()
     # (l_freq, h_freq, notch_freqs)
-    params = dialog.get_params()
+    params = dialog.get_result()
     assert params == (1.0, 40.0, 60.0)
 
 
@@ -334,7 +334,7 @@ def test_rereference_dialog_default(qtbot):
         "Cz",
     ]
     dialog.accept()
-    assert dialog.get_params() == "average"
+    assert dialog.get_result() == "average"
 
 
 def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
@@ -369,7 +369,7 @@ def test_rereference_dialog_custom(qtbot):
     item.setSelected(True)
 
     dialog.accept()
-    assert dialog.get_params() == ["C3"]
+    assert dialog.get_result() == ["C3"]
 
 
 def test_normalize_dialog_init(qtbot):
@@ -381,7 +381,7 @@ def test_normalize_dialog_init(qtbot):
     dialog.zscore_radio.setChecked(True)
     dialog.accept()
 
-    assert dialog.get_params() == "z score"
+    assert dialog.get_result() == "z score"
     assert dialog.section_title.text() == "Normalization method"
     assert dialog.zscore_radio.isEnabled()
     assert dialog.minmax_radio.isEnabled()

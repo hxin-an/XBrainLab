@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any
+
+from PyQt6 import QtWidgets
 
 from XBrainLab.backend.application.commands import (
     CommandName,
@@ -12,9 +13,11 @@ from XBrainLab.backend.application.commands import (
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
+from XBrainLab.ui import application_capabilities as capabilities
 from XBrainLab.ui.application_capabilities import (
     ControllerCompatibilityUnavailableError,
 )
+from XBrainLab.ui.components import modal_presentation
 from XBrainLab.ui.components.user_error_presentation import UnexpectedErrorContext
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
@@ -24,110 +27,21 @@ from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
     optional_payload_id,
 )
 
+if TYPE_CHECKING:
+    from .data_interpretation_action_coordinator import (
+        DataInterpretationActionCoordinator,
+    )
+
 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE = (
     "Data interpretation availability is unavailable right now."
 )
 
 
-class DataInterpretationRecipeReloadBindings(Protocol):
-    """Application and Qt ports shared with the parent interpretation flow."""
-
-    @property
-    def show_warning(self) -> Callable[[Any, str, str], None]: ...
-
-    @property
-    def show_error(self) -> Callable[[Any, str, str], None]: ...
-
-    @property
-    def file_dialog(self) -> Callable[[], Any]: ...
-
-    @property
-    def blocked_reason(self) -> Callable[..., str]: ...
-
-    @property
-    def get_command_review_context(self) -> Callable[..., Any]: ...
-
-    @property
-    def has_real_application_context(self) -> Callable[..., bool]: ...
-
-    @property
-    def is_stale_publication_result(self) -> Callable[[Any], bool]: ...
-
-
-class DataInterpretationRecipeReloadHost(Protocol):
-    """Narrow continuation ports supplied by the parent import workflow."""
-
-    panel: Any
-
-    def _can_start_interpretation(
-        self,
-        command_name: CommandName,
-        *,
-        blocked_title: str,
-        fallback_reason: str,
-    ) -> bool: ...
-
-    def _execute_interpretation_command_async(
-        self,
-        command: Any,
-        *,
-        on_result: Callable[[Any], InteractionOutcome | None],
-        error_title: str,
-        expected_publication_generation: int | None = None,
-        blocked_title: str = "Interpretation Blocked",
-        unexpected_error_context: UnexpectedErrorContext = (
-            UnexpectedErrorContext.DATA_INTERPRETATION_REVIEW
-        ),
-    ) -> InteractionOutcome | None: ...
-
-    def _preview_resource_preflight_outcome(
-        self,
-        result: Any,
-        *,
-        retry: Callable[[str], Any],
-    ) -> InteractionOutcome | None: ...
-
-    def _review_state_from_parts(
-        self,
-        *,
-        scan: dict[str, Any],
-        preview: dict[str, Any],
-        candidate: dict[str, Any],
-        decision: dict[str, Any],
-    ) -> Any: ...
-
-    def _resume_interpretation_review_async(
-        self,
-        *,
-        source_path: str,
-        source_hint: str,
-        choices: dict[str, Any],
-        label_sources: list[str],
-        review_state: Any,
-        dialog_result: dict[str, Any],
-    ) -> InteractionOutcome | None: ...
-
-    def _apply_interpretation_async(
-        self,
-        review_state: Any,
-        dialog_result: dict[str, Any],
-    ) -> InteractionOutcome: ...
-
-
 class DataInterpretationRecipeReloadCoordinator:
     """Own recipe selection, review, re-preview, validation, and continuation."""
 
-    def __init__(
-        self,
-        host: DataInterpretationRecipeReloadHost,
-        *,
-        preview_dialog_class: Callable[[], type[Any]],
-        bindings: DataInterpretationRecipeReloadBindings,
-    ) -> None:
+    def __init__(self, host: DataInterpretationActionCoordinator) -> None:
         self._host = host
-        self.panel = host.panel
-        self._preview_dialog_class = preview_dialog_class
-        self._bindings = bindings
 
     def reload_interpretation_recipe(self) -> None:
         """Reload a saved import recipe, preview it, and apply after review."""
@@ -137,15 +51,15 @@ class DataInterpretationRecipeReloadCoordinator:
             fallback_reason="Recipe reload is not available right now.",
         ):
             return
-        review_context = self._bindings.get_command_review_context(
-            self.panel,
+        review_context = capabilities.get_command_review_context(
+            self._host.panel,
             CommandName.RELOAD_INTERPRETATION_RECIPE,
         )
-        if review_context is None and self._bindings.has_real_application_context(
-            self.panel
+        if review_context is None and capabilities.has_real_application_context(
+            self._host.panel
         ):
-            self._bindings.show_warning(
-                self.panel,
+            modal_presentation.show_warning(
+                self._host.panel,
                 "Recipe Reload Blocked",
                 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
             )
@@ -156,24 +70,24 @@ class DataInterpretationRecipeReloadCoordinator:
             else None
         )
         if review_context is not None and reload_capability is None:
-            self._bindings.show_warning(
-                self.panel,
+            modal_presentation.show_warning(
+                self._host.panel,
                 "Recipe Reload Blocked",
                 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
             )
             return
         if reload_capability is not None and not reload_capability.enabled:
-            self._bindings.show_warning(
-                self.panel,
+            modal_presentation.show_warning(
+                self._host.panel,
                 "Recipe Reload Blocked",
-                self._bindings.blocked_reason(
+                capabilities.blocked_reason(
                     reload_capability,
                     "Recipe reload is not available right now.",
                 ),
             )
             return
-        recipe_path, _ = self._bindings.file_dialog().getOpenFileName(
-            self.panel,
+        recipe_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self._host.panel,
             "Choose Import Recipe",
             "",
             "Import Recipe (*.json);;JSON (*.json)",
@@ -218,8 +132,8 @@ class DataInterpretationRecipeReloadCoordinator:
 
         started = _dispatch()
         if not started:
-            self._bindings.show_error(
-                self.panel,
+            modal_presentation.show_error(
+                self._host.panel,
                 "Recipe reload unavailable",
                 "Data Interpretation command service is unavailable.",
             )
@@ -228,7 +142,7 @@ class DataInterpretationRecipeReloadCoordinator:
         self, reload_result: Any
     ) -> InteractionOutcome | None:
         """Open the recipe review after its backend state is ready."""
-        if self._result_failed(reload_result, "Recipe reload failed"):
+        if self._host._result_failed(reload_result, "Recipe reload failed"):
             return
 
         scan = diagnostic_payload(reload_result, "scan_result")
@@ -249,14 +163,14 @@ class DataInterpretationRecipeReloadCoordinator:
                 decision=decision,
             )
         except (ApplicationError, ControllerCompatibilityUnavailableError) as exc:
-            self._bindings.show_warning(
-                self.panel,
+            modal_presentation.show_warning(
+                self._host.panel,
                 "Import review changed",
                 str(exc),
             )
             return
-        dialog = self._preview_dialog_class()(
-            self.panel,
+        dialog = self._host._preview_dialog_class()(
+            self._host.panel,
             scan_result=scan,
             preview=preview,
             validation_decision=decision,
@@ -294,8 +208,8 @@ class DataInterpretationRecipeReloadCoordinator:
             str(decision.get("decision")) == "blocked"
             and dialog_choices == base_choices
         ):
-            self._bindings.show_error(
-                self.panel,
+            modal_presentation.show_error(
+                self._host.panel,
                 "Interpretation blocked",
                 decision_reason(decision),
             )
@@ -343,8 +257,8 @@ class DataInterpretationRecipeReloadCoordinator:
 
             started = _dispatch_preview()
             if not started:
-                self._bindings.show_error(
-                    self.panel,
+                modal_presentation.show_error(
+                    self._host.panel,
                     "Interpretation preview unavailable",
                     "Data Interpretation command service is unavailable.",
                 )
@@ -360,7 +274,7 @@ class DataInterpretationRecipeReloadCoordinator:
         dialog_result: dict[str, Any],
     ) -> None:
         """Validate a re-previewed recipe candidate without blocking the GUI."""
-        if self._result_failed(preview_result, "Interpretation preview failed"):
+        if self._host._result_failed(preview_result, "Interpretation preview failed"):
             return
         preview = diagnostic_payload(preview_result, "preview")
         candidate = diagnostic_payload(preview_result, "candidate")
@@ -373,8 +287,8 @@ class DataInterpretationRecipeReloadCoordinator:
                 decision={},
             )
         except (ApplicationError, ControllerCompatibilityUnavailableError) as exc:
-            self._bindings.show_warning(
-                self.panel,
+            modal_presentation.show_warning(
+                self._host.panel,
                 "Import review changed",
                 str(exc),
             )
@@ -395,8 +309,8 @@ class DataInterpretationRecipeReloadCoordinator:
             ),
         )
         if not started:
-            self._bindings.show_error(
-                self.panel,
+            modal_presentation.show_error(
+                self._host.panel,
                 "Interpretation validation unavailable",
                 "Data Interpretation command service is unavailable.",
             )
@@ -411,15 +325,15 @@ class DataInterpretationRecipeReloadCoordinator:
         dialog_result: dict[str, Any],
     ) -> None:
         """Apply a validated reloaded recipe through the shared async path."""
-        if self._result_failed(
+        if self._host._result_failed(
             validation_result,
             "Interpretation validation failed",
         ):
             return
         decision = diagnostic_payload(validation_result, "validation_decision")
         if str(decision.get("decision")) == "blocked":
-            self._bindings.show_error(
-                self.panel,
+            modal_presentation.show_error(
+                self._host.panel,
                 "Interpretation blocked",
                 decision_reason(decision),
             )
@@ -432,23 +346,10 @@ class DataInterpretationRecipeReloadCoordinator:
                 decision=decision,
             )
         except (ApplicationError, ControllerCompatibilityUnavailableError) as exc:
-            self._bindings.show_warning(
-                self.panel,
+            modal_presentation.show_warning(
+                self._host.panel,
                 "Import review changed",
                 str(exc),
             )
             return
         self._host._apply_interpretation_async(review_state, dialog_result)
-
-    def _result_failed(self, result: Any, title: str) -> bool:
-        if not result.failed:
-            return False
-        if self._bindings.is_stale_publication_result(result):
-            self._bindings.show_warning(
-                self.panel,
-                "Review Data Import Again",
-                result.message,
-            )
-        else:
-            self._bindings.show_error(self.panel, title, result.message)
-        return True

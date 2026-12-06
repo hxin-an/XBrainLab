@@ -579,7 +579,7 @@ class PreprocessSidebar(QWidget):
             sampling_rate_hz=self._current_sampling_rate_hz(),
         )
         if dialog.exec():
-            params = dialog.get_params()
+            params = dialog.get_result()
             if params:
                 l_freq, h_freq, notch_freqs = params
                 command = (
@@ -646,7 +646,7 @@ class PreprocessSidebar(QWidget):
 
         dialog = ResampleDialog(self)
         if dialog.exec():
-            sfreq = dialog.get_params()
+            sfreq = dialog.get_result()
             if sfreq:
                 rate = int(sfreq)
                 self._execute_preprocess_command(
@@ -683,7 +683,7 @@ class PreprocessSidebar(QWidget):
             return
         dialog = RereferenceDialog(self, channel_names)
         if dialog.exec():
-            ref_channels = dialog.get_params()
+            ref_channels = dialog.get_result()
             if ref_channels:
                 self._execute_preprocess_command(
                     PreprocessCommand(
@@ -717,7 +717,7 @@ class PreprocessSidebar(QWidget):
 
         dialog = NormalizeDialog(self)
         if dialog.exec():
-            method = dialog.get_params()
+            method = dialog.get_result()
             if method:
                 self._execute_preprocess_command(
                     PreprocessCommand(
@@ -785,7 +785,7 @@ class PreprocessSidebar(QWidget):
         dialog = EpochingDialog(self, **dialog_kwargs)
         if not dialog.exec():
             return InteractionOutcome.cancelled("Creating EEG epochs was cancelled.")
-        params = dialog.get_params()
+        params = dialog.get_result()
         if not params:
             return InteractionOutcome.accepted(
                 "The EEG epoch dialog was accepted without an applicable change."

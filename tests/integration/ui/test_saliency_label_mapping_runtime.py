@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -27,35 +28,6 @@ from XBrainLab.ui.main_window import MainWindow
 FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "data"
 GDF_PATH = FIXTURE_ROOT / "A01T.gdf"
 LABEL_PATH = FIXTURE_ROOT / "label" / "A01T.mat"
-
-
-def _class_value_decisions() -> dict[str, dict[str, object]]:
-    return {
-        "1": {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "left hand",
-        },
-        "2": {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "right hand",
-        },
-        "3": {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "feet",
-        },
-        "4": {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "tongue",
-        },
-    }
 
 
 def _render_evidence(widget: Any) -> dict[str, Any]:
@@ -116,7 +88,9 @@ def test_data_import_label_mapping_renders_saliency_maps(
                 "label_field": "classlabel",
                 "placement_method": "eeg_event",
                 "target_event_codes": ["768"],
-                "value_decisions": _class_value_decisions(),
+                "value_decisions": class_value_decisions(
+                    {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"}
+                ),
             }
         },
     }
@@ -253,7 +227,9 @@ def test_training_is_metric_only_until_explicit_saliency_command(
                 "label_field": "classlabel",
                 "placement_method": "eeg_event",
                 "target_event_codes": ["768"],
-                "value_decisions": _class_value_decisions(),
+                "value_decisions": class_value_decisions(
+                    {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"}
+                ),
             }
         },
     }

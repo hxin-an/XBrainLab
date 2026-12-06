@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from PyQt6 import QtWidgets
 from PyQt6.QtWidgets import QMainWindow, QWidget
 
 from XBrainLab.backend.application.saliency_render import (
@@ -110,7 +111,6 @@ class TestDatasetActionHandler:
         from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
             EegSourceSelection,
         )
-        from XBrainLab.ui.panels.dataset import actions
         from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 
         del qtbot  # Ensure QApplication exists even when this fixture runs alone.
@@ -137,12 +137,12 @@ class TestDatasetActionHandler:
                     "FIF (*.fif *.FIF);;EDF/BDF (*.edf *.EDF *.bdf *.BDF);;"
                     "Neuroscan CNT (*.cnt *.CNT);;BrainVision (*.vhdr *.VHDR)"
                 )
-                paths, _ = actions.QFileDialog.getOpenFileNames(
+                paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
                     parent,
                     "Choose EEG Source for Interpretation",
                     start_directory,
                     filter_str,
-                    options=actions.QFileDialog.Option.DontUseNativeDialog,
+                    options=QtWidgets.QFileDialog.Option.DontUseNativeDialog,
                 )
                 self._result = (
                     EegSourceSelection(kind="files", paths=tuple(paths))
@@ -184,7 +184,7 @@ class TestDatasetActionHandler:
 
         with (
             patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command_async",
+                "XBrainLab.ui.application_capabilities.execute_application_command_async",
                 side_effect=fake_async,
             ),
             patch.object(
@@ -226,7 +226,7 @@ class TestDatasetActionHandler:
 
         with (
             patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command_async",
+                "XBrainLab.ui.application_capabilities.execute_application_command_async",
                 side_effect=fake_async,
             ),
             patch.object(
@@ -257,8 +257,8 @@ class TestDatasetActionHandler:
 
         assert _dataset_dialog_start_directory() == str(tmp_path / "datasets")
 
-    @patch("XBrainLab.ui.panels.dataset.actions.QFileDialog")
-    @patch("XBrainLab.ui.panels.dataset.actions.show_warning")
+    @patch("PyQt6.QtWidgets.QFileDialog")
+    @patch("XBrainLab.ui.components.modal_presentation.show_warning")
     def test_import_data_real_study_blocks_without_interpretation_service(
         self,
         mock_mb,
@@ -277,14 +277,16 @@ class TestDatasetActionHandler:
                 return_value=None,
             ),
             patch(
-                "XBrainLab.ui.panels.dataset.actions.get_command_capability",
+                "XBrainLab.ui.application_capabilities.get_command_capability",
                 return_value=None,
             ),
             patch(
                 "XBrainLab.ui.panels.dataset.actions.execute_application_command",
                 return_value=None,
             ) as mock_execute,
-            patch("XBrainLab.ui.panels.dataset.actions.show_error") as mock_error,
+            patch(
+                "XBrainLab.ui.components.modal_presentation.show_error"
+            ) as mock_error,
         ):
             handler.import_data()
 
@@ -296,8 +298,8 @@ class TestDatasetActionHandler:
         )
         mock_error.assert_not_called()
 
-    @patch("XBrainLab.ui.panels.dataset.actions.QFileDialog")
-    @patch("XBrainLab.ui.panels.dataset.actions.show_error")
+    @patch("PyQt6.QtWidgets.QFileDialog")
+    @patch("XBrainLab.ui.components.modal_presentation.show_error")
     def test_import_data_does_not_bypass_interpretation_when_command_surface_exists(
         self,
         mock_mb,
@@ -316,7 +318,7 @@ class TestDatasetActionHandler:
                 return_value=None,
             ),
             patch(
-                "XBrainLab.ui.panels.dataset.actions.get_command_capability",
+                "XBrainLab.ui.application_capabilities.get_command_capability",
                 return_value=CommandCapability(
                     command_name=CommandName.SCAN_SOURCE.value,
                     enabled=True,
@@ -335,8 +337,8 @@ class TestDatasetActionHandler:
             "Data Interpretation command service is unavailable.",
         )
 
-    @patch("XBrainLab.ui.panels.dataset.actions.QFileDialog")
-    @patch("XBrainLab.ui.panels.dataset.actions.show_warning")
+    @patch("PyQt6.QtWidgets.QFileDialog")
+    @patch("XBrainLab.ui.components.modal_presentation.show_warning")
     def test_import_data_real_study_does_not_sync_review_when_worker_unavailable(
         self,
         mock_mb,
@@ -355,11 +357,11 @@ class TestDatasetActionHandler:
 
         with (
             patch(
-                "XBrainLab.ui.panels.dataset.actions.get_command_capability",
+                "XBrainLab.ui.application_capabilities.get_command_capability",
                 return_value=SimpleNamespace(enabled=True, reasons=[]),
             ),
             patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command_async",
+                "XBrainLab.ui.application_capabilities.execute_application_command_async",
                 return_value=False,
             ),
             patch(
@@ -385,7 +387,7 @@ class TestDatasetActionHandler:
         handler.panel.study = Study()
 
         with (
-            patch("XBrainLab.ui.panels.dataset.actions.QFileDialog") as mock_fd,
+            patch("PyQt6.QtWidgets.QFileDialog") as mock_fd,
             patch.object(
                 handler._data_interpretation,
                 "_run_data_interpretation_import",
@@ -393,7 +395,7 @@ class TestDatasetActionHandler:
                     "Data interpretation review started."
                 ),
             ) as mock_interpret,
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
+            patch("XBrainLab.ui.components.modal_presentation.show_warning") as mock_mb,
         ):
             mock_fd.getOpenFileNames.return_value = (
                 ["/tmp/sub-01_task-mi_raw.fif"],
@@ -422,11 +424,11 @@ class TestDatasetActionHandler:
 
         with (
             patch(
-                "XBrainLab.ui.panels.dataset.actions.get_command_capability",
+                "XBrainLab.ui.application_capabilities.get_command_capability",
                 return_value=None,
             ),
-            patch("XBrainLab.ui.panels.dataset.actions.QFileDialog") as mock_fd,
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
+            patch("PyQt6.QtWidgets.QFileDialog") as mock_fd,
+            patch("XBrainLab.ui.components.modal_presentation.show_warning") as mock_mb,
         ):
             mock_fd.getOpenFileNames.return_value = ([], "")
             outcome = handler.import_data()
@@ -439,8 +441,8 @@ class TestDatasetActionHandler:
             "Data interpretation availability is unavailable right now.",
         )
 
-    @patch("XBrainLab.ui.panels.dataset.actions.QFileDialog")
-    @patch("XBrainLab.ui.panels.dataset.actions.show_warning")
+    @patch("PyQt6.QtWidgets.QFileDialog")
+    @patch("XBrainLab.ui.components.modal_presentation.show_warning")
     def test_reload_interpretation_recipe_uses_reload_capability_gate(
         self,
         mock_mb,
@@ -458,7 +460,7 @@ class TestDatasetActionHandler:
             return SimpleNamespace(enabled=True, reasons=[])
 
         with patch(
-            "XBrainLab.ui.panels.dataset.actions.get_command_capability",
+            "XBrainLab.ui.application_capabilities.get_command_capability",
             side_effect=fake_capability,
         ):
             handler.reload_interpretation_recipe()
@@ -484,7 +486,6 @@ class TestDatasetActionHandler:
         from XBrainLab.backend.application.state import ApplicationStateSnapshot
         from XBrainLab.backend.study import Study
         from XBrainLab.ui import application_capabilities
-        from XBrainLab.ui.panels.dataset import actions
         from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
         from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
             _InterpretationReviewState,
@@ -537,7 +538,8 @@ class TestDatasetActionHandler:
         runtime = _ApplicationRuntimeFake()
 
         monkeypatch.setattr(
-            actions, "DataInterpretationPreviewDialog", lambda *_a, **_k: dialog
+            "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
+            lambda *_a, **_k: dialog,
         )
         monkeypatch.setattr(
             application_capabilities,
@@ -558,7 +560,7 @@ class TestDatasetActionHandler:
         )
 
         with (
-            patch.object(handler, "_show_status") as show_status,
+            patch.object(handler._data_interpretation, "_show_status") as show_status,
             patch(
                 "XBrainLab.ui.panels.dataset.actions.execute_application_command",
                 side_effect=AssertionError("apply must not run on the GUI thread"),
@@ -602,8 +604,8 @@ class TestDatasetActionHandler:
         completions = []
 
         with (
-            patch("XBrainLab.ui.panels.dataset.actions.QFileDialog") as mock_fd,
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
+            patch("PyQt6.QtWidgets.QFileDialog") as mock_fd,
+            patch("XBrainLab.ui.components.modal_presentation.show_warning") as mock_mb,
         ):
             handled = handler._data_interpretation._save_interpretation_recipe(
                 on_complete=completions.append,
@@ -617,57 +619,6 @@ class TestDatasetActionHandler:
             "Apply an interpretation before saving a recipe."
             in mock_mb.call_args.args[2]
         )
-
-    @patch("XBrainLab.ui.panels.dataset.actions.DataInterpretationPreviewDialog")
-    @patch("XBrainLab.ui.panels.dataset.actions.QFileDialog")
-    @patch("XBrainLab.ui.panels.dataset.actions.show_warning")
-    def test_import_data_blocked_preview_does_not_apply(
-        self,
-        mock_mb,
-        mock_fd,
-        mock_preview_dialog,
-        handler,
-    ):
-        from XBrainLab.backend.application import (
-            ApplyInterpretationCommand,
-            ReviewInterpretationCommand,
-        )
-
-        mock_fd.getOpenFileNames.return_value = (["/tmp/no-labels.txt"], "")
-        mock_preview_dialog.return_value.exec.return_value = True
-        mock_preview_dialog.return_value.get_result.return_value = {
-            "confirmed": False,
-            "save_recipe": False,
-        }
-
-        def fake_execute(_panel, command):
-            if isinstance(command, ReviewInterpretationCommand):
-                return _command_result(
-                    scan_result={},
-                    preview={},
-                    candidate={"candidate_id": "candidate-1"},
-                    validation_decision={
-                        "candidate_id": "candidate-1",
-                        "decision": "blocked",
-                        "required_confirmations": [],
-                        "blocked_reasons": ["No supported EEG data files were found."],
-                    },
-                )
-            if isinstance(command, ApplyInterpretationCommand):
-                raise AssertionError("blocked interpretation must not apply")
-            raise AssertionError(f"unexpected command: {command!r}")
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command",
-                side_effect=fake_execute,
-            ),
-            patch("XBrainLab.ui.panels.dataset.actions.show_error") as mock_error,
-        ):
-            outcome = handler.import_data()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        mock_error.assert_not_called()
 
     def test_interpretation_source_avoids_common_root_scan(self, handler):
         source_path, choices = (

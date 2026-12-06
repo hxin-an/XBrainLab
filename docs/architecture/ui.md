@@ -70,7 +70,7 @@ Product materialization 的順序就是 navigation index：
 | 0 | `DatasetPanel` | `parent` + `ApplicationViewPublicationPort` |
 | 1 | `PreprocessPanel` | `parent` + `ApplicationViewPublicationPort`；render query 從 real Study parent 解析 `ApplicationUiRuntime` |
 | 2 | `TrainingPanel` | explicit query/publication/action ports + `TrainingTransientProgressPort` |
-| 3 | `EvaluationPanel` | explicit `EvaluationQueryPort` + publication subscription port + `EvaluationActionPort` |
+| 3 | `EvaluationPanel` | explicit `EvaluationQueryPort` + publication subscription port + `ApplicationCommandPort` |
 | 4 | `VisualizationPanel` | explicit query/publication/action ports |
 
 所有 workflow panel 與 BasePanel/BaseDialog constructor 不再接受 workflow controller。

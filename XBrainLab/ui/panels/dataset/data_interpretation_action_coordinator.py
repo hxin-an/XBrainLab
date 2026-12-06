@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
+from PyQt6 import QtWidgets
 from PyQt6.QtCore import QObject, QTimer
-from PyQt6.QtWidgets import QFileDialog, QWidget
+from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
@@ -31,27 +32,16 @@ from XBrainLab.backend.application.view_publication import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.platform_paths import dataset_storage_layout
+from XBrainLab.ui import application_capabilities as capabilities
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     CommandReviewContext,
     ControllerCompatibilityUnavailableError,
-    application_ui_runtime,
-    blocked_reason,
-    cancel_application_operation,
-    execute_application_command_async,
-    get_application_operation,
-    get_application_view_publication,
-    get_command_capability,
-    get_command_review_context,
-    has_real_application_context,
-    is_stale_publication_result,
 )
 from XBrainLab.ui.async_command_runner import qt_object_deleted
+from XBrainLab.ui.components import modal_presentation
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
-    ask_confirmation,
-    show_error,
-    show_warning,
 )
 from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
@@ -71,6 +61,7 @@ from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
     merge_interpretation_choices,
     optional_payload_id,
 )
+from XBrainLab.ui.status import show_status_message
 
 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE = (
     "Data interpretation availability is unavailable right now."
@@ -89,14 +80,6 @@ def _default_loading_dialog_class() -> type[Any]:
     )
 
     return DataInterpretationLoadingDialog
-
-
-def _default_source_chooser_dialog_class() -> type[Any]:
-    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (  # noqa: PLC0415
-        EegSourceChooserDialog,
-    )
-
-    return EegSourceChooserDialog
 
 
 @dataclass(frozen=True)
@@ -129,99 +112,43 @@ class _LoadingSession:
     cancel_operation_id: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class DataInterpretationActionBindings:
-    """Replaceable UI/application ports resolved by the composition root."""
-
-    show_warning: Callable[[Any, str, str], None]
-    show_error: Callable[[Any, str, str], None]
-    ask_confirmation: Callable[..., bool]
-    file_dialog: Callable[[], Any]
-    single_shot: Callable[..., Any]
-    application_ui_runtime: Callable[..., Any]
-    blocked_reason: Callable[..., str]
-    cancel_application_operation: Callable[..., bool]
-    execute_application_command_async: Callable[..., Any]
-    get_application_operation: Callable[..., Any]
-    get_application_view_publication: Callable[..., Any]
-    get_command_capability: Callable[..., Any]
-    get_command_review_context: Callable[..., Any]
-    has_real_application_context: Callable[..., bool]
-    is_stale_publication_result: Callable[[Any], bool]
-    present_unexpected_error: Callable[..., Any]
-    qt_object_deleted: Callable[[Any], bool]
-    reserve_interaction_continuation: Callable[[], Any]
-
-
-def default_data_interpretation_action_bindings() -> DataInterpretationActionBindings:
-    """Build production bindings for direct coordinator use."""
-    return DataInterpretationActionBindings(
-        show_warning=show_warning,
-        show_error=show_error,
-        ask_confirmation=ask_confirmation,
-        file_dialog=lambda: QFileDialog,
-        single_shot=QTimer.singleShot,
-        application_ui_runtime=application_ui_runtime,
-        blocked_reason=blocked_reason,
-        cancel_application_operation=cancel_application_operation,
-        execute_application_command_async=execute_application_command_async,
-        get_application_operation=get_application_operation,
-        get_application_view_publication=get_application_view_publication,
-        get_command_capability=get_command_capability,
-        get_command_review_context=get_command_review_context,
-        has_real_application_context=has_real_application_context,
-        is_stale_publication_result=is_stale_publication_result,
-        present_unexpected_error=present_unexpected_error,
-        qt_object_deleted=qt_object_deleted,
-        reserve_interaction_continuation=reserve_interaction_continuation,
-    )
-
-
-class DataInterpretationActionHost(Protocol):
-    """Narrow adapter contract retained by DatasetActionHandler."""
-
-    panel: Any
-
-    @property
-    def main_window(self) -> Any: ...
-
-    def _show_status(self, message: str, timeout_ms: int = 7000) -> None: ...
-
-
 class DataInterpretationActionCoordinator:
     """Own scan, review, preview, validate, apply, and recipe UI flow."""
 
-    def __init__(
-        self,
-        host: DataInterpretationActionHost,
-        *,
-        preview_dialog_class: Callable[[], type[Any]],
-        bids_subject_dialog_class: Callable[[], type[Any]],
-        source_chooser_dialog_class: Callable[[], type[Any]] | None = None,
-        loading_dialog_class: Callable[[], type[Any]] | None = None,
-        bindings: DataInterpretationActionBindings | None = None,
-    ) -> None:
-        self._host = host
-        self.panel = host.panel
-        self._source_chooser_dialog_class = (
-            source_chooser_dialog_class or _default_source_chooser_dialog_class
-        )
-        self._preview_dialog_class = preview_dialog_class
-        self._bids_subject_dialog_class = bids_subject_dialog_class
-        self._loading_dialog_class = (
-            loading_dialog_class or _default_loading_dialog_class
-        )
+    def __init__(self, panel: Any) -> None:
+        self.panel = panel
         self._loading_session: _LoadingSession | None = None
         self._closing_review_dialogs: set[QObject] = set()
         self._operation_presenter: OwnedOperationPresenter | None = None
         self._busy_control_states: list[tuple[Any, bool]] = []
         self._is_busy = False
-        self._bindings = bindings or default_data_interpretation_action_bindings()
-        self._recipe_reload = DataInterpretationRecipeReloadCoordinator(
-            self,
-            preview_dialog_class=self._preview_dialog_class,
-            bindings=self._bindings,
+        self._recipe_reload = DataInterpretationRecipeReloadCoordinator(self)
+
+    _loading_dialog_class = staticmethod(_default_loading_dialog_class)
+
+    @staticmethod
+    def _preview_dialog_class() -> type[Any]:
+        from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (  # noqa: PLC0415
+            DataInterpretationPreviewDialog,
         )
+
+        return DataInterpretationPreviewDialog
+
+    @staticmethod
+    def _bids_subject_dialog_class() -> type[Any]:
+        from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (  # noqa: PLC0415
+            BidsSubjectSelectionDialog,
+        )
+
+        return BidsSubjectSelectionDialog
+
+    @staticmethod
+    def _source_chooser_dialog_class() -> type[Any]:
+        from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (  # noqa: PLC0415
+            EegSourceChooserDialog,
+        )
+
+        return EegSourceChooserDialog
 
     def _open_loading_dialog(
         self,
@@ -276,7 +203,7 @@ class DataInterpretationActionCoordinator:
             if presenter is not None and presenter.active_operation_id == operation_id:
                 cancel_requested = presenter.request_cancel()
             else:
-                cancel_requested = self._bindings.cancel_application_operation(
+                cancel_requested = capabilities.cancel_application_operation(
                     self.panel,
                     operation_id,
                 )
@@ -339,12 +266,12 @@ class DataInterpretationActionCoordinator:
                 if callable(set_busy):
                     set_busy(False)
                 continue
-            if self._bindings.qt_object_deleted(control):
+            if qt_object_deleted(control):
                 continue
             set_enabled = getattr(control, "setEnabled", None)
             if callable(set_enabled):
                 set_enabled(was_enabled)
-        if sidebar is not None and not self._bindings.qt_object_deleted(sidebar):
+        if sidebar is not None and not qt_object_deleted(sidebar):
             # Capabilities may have changed while the command was running. The
             # existing renderer, not saved button booleans, owns availability.
             sidebar.update_sidebar()
@@ -360,12 +287,12 @@ class DataInterpretationActionCoordinator:
             self.panel,
             cancel_button=cancel_button,
             snapshot_getter=lambda operation_id: (
-                self._bindings.get_application_operation(
+                capabilities.get_application_operation(
                     self.panel,
                     operation_id,
                 )
             ),
-            canceller=lambda operation_id: self._bindings.cancel_application_operation(
+            canceller=lambda operation_id: capabilities.cancel_application_operation(
                 self.panel,
                 operation_id,
             ),
@@ -423,29 +350,26 @@ class DataInterpretationActionCoordinator:
         )
 
     def _show_status(self, message: str, timeout_ms: int = 7000) -> None:
-        if timeout_ms == 7000:
-            self._host._show_status(message)
-            return
-        self._host._show_status(message, timeout_ms)
+        show_status_message(self.panel, message, timeout_ms)
 
     def import_data(self) -> InteractionOutcome:
         """Scan, preview, validate, and apply an EEG data interpretation."""
-        scan_capability = self._bindings.get_command_capability(
+        scan_capability = capabilities.get_command_capability(
             self.panel, CommandName.SCAN_SOURCE
         )
         if scan_capability is not None and not scan_capability.enabled:
-            message = self._bindings.blocked_reason(
+            message = capabilities.blocked_reason(
                 scan_capability,
                 "Data interpretation is not available right now.",
             )
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "Interpretation Blocked",
                 message,
             )
             return InteractionOutcome.blocked(message)
         if scan_capability is None:
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "Interpretation Blocked",
                 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
@@ -471,14 +395,14 @@ class DataInterpretationActionCoordinator:
                 if outcome is not None:
                     return outcome
                 message = "Data Interpretation command service is unavailable."
-                self._bindings.show_error(
+                modal_presentation.show_error(
                     self.panel,
                     "Interpretation unavailable",
                     message,
                 )
                 return InteractionOutcome.failed(message)
             except Exception:
-                message = self._bindings.present_unexpected_error(
+                message = present_unexpected_error(
                     self.panel,
                     UnexpectedErrorContext.DATA_IMPORT,
                 )
@@ -494,14 +418,14 @@ class DataInterpretationActionCoordinator:
             if outcome is not None:
                 return outcome
             message = "Data Interpretation command service is unavailable."
-            self._bindings.show_error(
+            modal_presentation.show_error(
                 self.panel,
                 "Interpretation unavailable",
                 message,
             )
             return InteractionOutcome.failed(message)
         except Exception:
-            message = self._bindings.present_unexpected_error(
+            message = present_unexpected_error(
                 self.panel,
                 UnexpectedErrorContext.DATA_IMPORT,
             )
@@ -523,7 +447,7 @@ class DataInterpretationActionCoordinator:
             published_review = self._read_interpretation_review(expected_identity)
         except (ApplicationError, ControllerCompatibilityUnavailableError) as exc:
             message = str(exc)
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "Import review unavailable",
                 message,
@@ -545,7 +469,7 @@ class DataInterpretationActionCoordinator:
             source_path = str(publication["source_path"])
             source_hint = str(publication.get("source_hint") or "auto")
         except (KeyError, TypeError, ValueError):
-            message = self._bindings.present_unexpected_error(
+            message = present_unexpected_error(
                 self.panel,
                 UnexpectedErrorContext.DATA_IMPORT_REVIEW,
             )
@@ -572,7 +496,7 @@ class DataInterpretationActionCoordinator:
         self,
         expected_identity: InterpretationReviewIdentity | None,
     ) -> _PublishedInterpretationReview:
-        runtime = self._bindings.application_ui_runtime(self.panel)
+        runtime = capabilities.application_ui_runtime(self.panel)
         if runtime is None:
             raise ControllerCompatibilityUnavailableError(
                 "The Data Import review runtime is unavailable."
@@ -734,7 +658,7 @@ class DataInterpretationActionCoordinator:
             or int(catalog.get("eeg_file_count") or 0) <= 0
         ):
             message = "No importable BIDS subjects were found in this folder."
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "No BIDS subjects found",
                 message,
@@ -774,12 +698,12 @@ class DataInterpretationActionCoordinator:
         fallback_reason: str = "Data interpretation is not available right now.",
     ) -> bool:
         """Return whether the UI can start a Data Interpretation source flow."""
-        capability = self._bindings.get_command_capability(self.panel, command_name)
+        capability = capabilities.get_command_capability(self.panel, command_name)
         if capability is not None and not capability.enabled:
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 blocked_title,
-                self._bindings.blocked_reason(
+                capabilities.blocked_reason(
                     capability,
                     fallback_reason,
                 ),
@@ -787,7 +711,7 @@ class DataInterpretationActionCoordinator:
             return False
 
         if capability is None:
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 blocked_title,
                 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
@@ -854,11 +778,8 @@ class DataInterpretationActionCoordinator:
             message = "The import review could not be displayed. Try again."
             self._show_loading_error(loading_token, message)
             return InteractionOutcome.failed(message)
-        if (
-            self._bindings.qt_object_deleted(dialog)
-            or not self._preview_context_is_available()
-        ):
-            if not self._bindings.qt_object_deleted(dialog):
+        if qt_object_deleted(dialog) or not self._preview_context_is_available():
+            if not qt_object_deleted(dialog):
                 dialog.deleteLater()
             if loading_token is not None:
                 self._close_loading_dialog(loading_token)
@@ -879,11 +800,11 @@ class DataInterpretationActionCoordinator:
             # releasing that surface so there is no blank transition.
             dialog.show()
             if (
-                self._bindings.qt_object_deleted(dialog)
+                qt_object_deleted(dialog)
                 or not self._preview_context_is_available()
                 or not self._loading_dialog_is_active(loading_token)
             ):
-                if not self._bindings.qt_object_deleted(dialog):
+                if not qt_object_deleted(dialog):
                     dialog.deleteLater()
                 self._close_loading_dialog(loading_token)
                 return InteractionOutcome.cancelled(
@@ -976,7 +897,7 @@ class DataInterpretationActionCoordinator:
         if not isinstance(dialog, QObject):
             return _continue_after_review()
 
-        continuation = self._bindings.reserve_interaction_continuation()
+        continuation = reserve_interaction_continuation()
         continuation_scheduled = False
 
         def _start_review_continuation() -> None:
@@ -992,7 +913,7 @@ class DataInterpretationActionCoordinator:
                 return
             continuation_scheduled = True
             try:
-                self._bindings.single_shot(0, _start_review_continuation)
+                QTimer.singleShot(0, _start_review_continuation)
             except Exception:
                 logger.exception("Could not continue the accepted dataset review")
                 message = "The accepted dataset review could not continue."
@@ -1072,7 +993,7 @@ class DataInterpretationActionCoordinator:
 
     def _preview_context_is_available(self) -> bool:
         """Return whether a newly built preview may still enter its modal loop."""
-        if self._bindings.qt_object_deleted(self.panel):
+        if qt_object_deleted(self.panel):
             return False
         window_getter = getattr(self.panel, "window", None)
         if not callable(window_getter):
@@ -1084,7 +1005,7 @@ class DataInterpretationActionCoordinator:
         return bool(
             window is None
             or (
-                not self._bindings.qt_object_deleted(window)
+                not qt_object_deleted(window)
                 and getattr(window, "_closing_in_progress", False) is not True
             )
         )
@@ -1108,7 +1029,7 @@ class DataInterpretationActionCoordinator:
             if on_error is not None:
                 on_error(error)
                 return
-            self._bindings.present_unexpected_error(
+            present_unexpected_error(
                 self.panel,
                 unexpected_error_context,
                 error_info=error,
@@ -1139,7 +1060,7 @@ class DataInterpretationActionCoordinator:
                     progress_bar.setProperty("indeterminate", True)
                     progress_bar.setProperty("operationPhase", "pending")
 
-        if self._bindings.execute_application_command_async(
+        if capabilities.execute_application_command_async(
             self.panel,
             command,
             on_result=_deliver_result,
@@ -1155,7 +1076,7 @@ class DataInterpretationActionCoordinator:
             return InteractionOutcome.accepted(
                 "Data interpretation command was scheduled."
             )
-        self._bindings.show_warning(
+        modal_presentation.show_warning(
             self.panel,
             blocked_title,
             CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
@@ -1371,7 +1292,7 @@ class DataInterpretationActionCoordinator:
             if loading_token is not None:
                 self._show_loading_error(loading_token, message)
                 return
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 error_title,
                 "The import settings could not be revalidated.\n\n"
@@ -1389,7 +1310,7 @@ class DataInterpretationActionCoordinator:
             if loading_token is not None:
                 self._show_loading_error(loading_token, message)
             else:
-                self._bindings.show_warning(
+                modal_presentation.show_warning(
                     self.panel, "Import review changed", message
                 )
             return _terminal(InteractionOutcome.blocked(message))
@@ -1438,7 +1359,7 @@ class DataInterpretationActionCoordinator:
                 if loading_token is not None:
                     self._show_loading_error(loading_token, str(exc))
                 else:
-                    self._bindings.show_warning(
+                    modal_presentation.show_warning(
                         self.panel,
                         "Import review changed",
                         str(exc),
@@ -1497,7 +1418,7 @@ class DataInterpretationActionCoordinator:
                 if loading_token is not None:
                     self._show_loading_error(loading_token, str(exc))
                 else:
-                    self._bindings.show_warning(
+                    modal_presentation.show_warning(
                         self.panel,
                         "Import review changed",
                         str(exc),
@@ -1524,7 +1445,7 @@ class DataInterpretationActionCoordinator:
             if started is not None:
                 return _terminal(started)
             message = "Data Interpretation validation service is unavailable."
-            self._bindings.show_error(
+            modal_presentation.show_error(
                 self.panel,
                 "Interpretation validation unavailable",
                 message,
@@ -1753,11 +1674,11 @@ class DataInterpretationActionCoordinator:
         if retry is None:
             return InteractionOutcome.cancelled(cancelled_message)
 
-        continuation = self._bindings.reserve_interaction_continuation()
+        continuation = reserve_interaction_continuation()
 
         def _resume_cancelled_review() -> None:
-            main_window = getattr(self._host, "main_window", None)
-            if self._bindings.qt_object_deleted(self.panel) or (
+            main_window = getattr(self.panel, "main_window", None)
+            if qt_object_deleted(self.panel) or (
                 getattr(main_window, "_closing_in_progress", False) is True
             ):
                 if continuation is not None:
@@ -1772,7 +1693,7 @@ class DataInterpretationActionCoordinator:
                 retry()
 
         try:
-            self._bindings.single_shot(0, _resume_cancelled_review)
+            QTimer.singleShot(0, _resume_cancelled_review)
         except Exception:
             logger.exception("Could not reopen cancelled dataset review")
             message = "The preserved dataset review could not be reopened."
@@ -1823,13 +1744,13 @@ class DataInterpretationActionCoordinator:
                             "Retry the import to run a fresh check."
                         )
                         self._show_status("Dataset import blocked · Retry the import")
-                        self._bindings.show_error(
+                        modal_presentation.show_error(
                             self.panel,
                             "Dataset Resource Check",
                             message,
                         )
                         return InteractionOutcome.blocked(message)
-                    if not self._bindings.ask_confirmation(
+                    if not modal_presentation.ask_confirmation(
                         self.panel,
                         severity=AlertSeverity.WARNING,
                         title="Dataset Resource Check",
@@ -1843,10 +1764,10 @@ class DataInterpretationActionCoordinator:
                             "Dataset import was cancelled during the resource check."
                         )
 
-                    continuation = self._bindings.reserve_interaction_continuation()
+                    continuation = reserve_interaction_continuation()
 
                     def _resume_confirmed_apply() -> None:
-                        if self._bindings.qt_object_deleted(self.panel):
+                        if qt_object_deleted(self.panel):
                             if continuation is not None:
                                 continuation.fail(
                                     "The dataset surface closed before the confirmed "
@@ -1866,7 +1787,7 @@ class DataInterpretationActionCoordinator:
                             _start_confirmed_apply()
 
                     try:
-                        self._bindings.single_shot(0, _resume_confirmed_apply)
+                        QTimer.singleShot(0, _resume_confirmed_apply)
                     except Exception:
                         logger.exception("Could not schedule confirmed dataset import")
                         message = (
@@ -1883,7 +1804,7 @@ class DataInterpretationActionCoordinator:
                     )
                 if risk_level == "blocking":
                     self._show_status("Dataset import blocked · Check available memory")
-                    self._bindings.show_error(
+                    modal_presentation.show_error(
                         self.panel,
                         "Dataset Resource Check",
                         resource_preflight.message or apply_result.message,
@@ -1897,9 +1818,9 @@ class DataInterpretationActionCoordinator:
             if (
                 apply_result.failed
                 and state_preserved
-                and not self._bindings.is_stale_publication_result(apply_result)
+                and not capabilities.is_stale_publication_result(apply_result)
             ):
-                self._bindings.show_error(
+                modal_presentation.show_error(
                     self.panel,
                     "Interpretation apply failed",
                     apply_result.message + "\n\nExisting data was preserved.",
@@ -1956,7 +1877,7 @@ class DataInterpretationActionCoordinator:
 
             def _handle_apply_error(error: tuple) -> None:
                 self._show_status("Dataset import failed · Review the import settings")
-                self._bindings.present_unexpected_error(
+                present_unexpected_error(
                     self.panel,
                     UnexpectedErrorContext.DATA_INTERPRETATION_APPLY,
                     error_info=error,
@@ -2029,7 +1950,7 @@ class DataInterpretationActionCoordinator:
         risk_level = preflight.risk_level
         if risk_level == "blocking":
             message = preflight.message or result.message
-            self._bindings.show_error(self.panel, "Dataset Resource Check", message)
+            modal_presentation.show_error(self.panel, "Dataset Resource Check", message)
             return InteractionOutcome.blocked(message)
         error_type = getattr(
             getattr(result, "error_type", None),
@@ -2047,7 +1968,7 @@ class DataInterpretationActionCoordinator:
                 "The resource check could not be confirmed safely. "
                 "Retry the import to run a fresh check."
             )
-            self._bindings.show_error(self.panel, "Dataset Resource Check", message)
+            modal_presentation.show_error(self.panel, "Dataset Resource Check", message)
             return InteractionOutcome.blocked(message)
         result_command = str(getattr(result, "command_name", "") or "").strip().lower()
         if challenge.command_name.strip().lower() != result_command:
@@ -2055,9 +1976,9 @@ class DataInterpretationActionCoordinator:
                 "The resource confirmation did not match this import action. "
                 "Retry the import to run a fresh check."
             )
-            self._bindings.show_error(self.panel, "Dataset Resource Check", message)
+            modal_presentation.show_error(self.panel, "Dataset Resource Check", message)
             return InteractionOutcome.blocked(message)
-        if not self._bindings.ask_confirmation(
+        if not modal_presentation.ask_confirmation(
             self.panel,
             severity=AlertSeverity.WARNING,
             title="Dataset Resource Check",
@@ -2104,7 +2025,7 @@ class DataInterpretationActionCoordinator:
                 "review and try again.",
                 diagnostics={"stale_interpretation_review": True},
             )
-        publication = self._bindings.get_application_view_publication(self.panel)
+        publication = capabilities.get_application_view_publication(self.panel)
         if publication is None:
             raise ControllerCompatibilityUnavailableError(
                 "The Data Import review runtime is unavailable."
@@ -2129,14 +2050,14 @@ class DataInterpretationActionCoordinator:
             return False
         if not present:
             return True
-        if self._bindings.is_stale_publication_result(result):
-            self._bindings.show_warning(
+        if capabilities.is_stale_publication_result(result):
+            modal_presentation.show_warning(
                 self.panel,
                 "Review Data Import Again",
                 result.message,
             )
         else:
-            self._bindings.show_error(self.panel, title, result.message)
+            modal_presentation.show_error(self.panel, title, result.message)
         return True
 
     @staticmethod
@@ -2175,14 +2096,14 @@ class DataInterpretationActionCoordinator:
         """Persist the current recipe and report completion asynchronously."""
         complete = on_complete or (lambda _message: None)
         if not review_context_resolved:
-            review_context = self._bindings.get_command_review_context(
+            review_context = capabilities.get_command_review_context(
                 self.panel,
                 CommandName.SAVE_INTERPRETATION_RECIPE,
             )
-        if review_context is None and self._bindings.has_real_application_context(
+        if review_context is None and capabilities.has_real_application_context(
             self.panel
         ):
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "Recipe Save Blocked",
                 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
@@ -2195,7 +2116,7 @@ class DataInterpretationActionCoordinator:
             else None
         )
         if review_context is not None and save_capability is None:
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "Recipe Save Blocked",
                 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
@@ -2203,7 +2124,7 @@ class DataInterpretationActionCoordinator:
             complete("")
             return True
         recipe_block_reason = (
-            self._bindings.blocked_reason(
+            capabilities.blocked_reason(
                 save_capability,
                 "Apply an interpretation before saving a recipe.",
             )
@@ -2213,7 +2134,7 @@ class DataInterpretationActionCoordinator:
             else None
         )
         if recipe_block_reason is not None:
-            self._bindings.show_warning(
+            modal_presentation.show_warning(
                 self.panel,
                 "Recipe Save Blocked",
                 recipe_block_reason,
@@ -2221,7 +2142,7 @@ class DataInterpretationActionCoordinator:
             complete("")
             return True
 
-        recipe_path, _ = self._bindings.file_dialog().getSaveFileName(
+        recipe_path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self.panel,
             "Save Interpretation Recipe",
             "import_recipe.json",
@@ -2235,7 +2156,7 @@ class DataInterpretationActionCoordinator:
                 (expected_scan_id, expected_candidate_id, expected_interpretation_id)
             ):
                 return None
-            publication = self._bindings.get_application_view_publication(self.panel)
+            publication = capabilities.get_application_view_publication(self.panel)
             if not isinstance(publication, ApplicationViewPublication):
                 return None
             interpretation = publication.state.interpretation
@@ -2258,9 +2179,8 @@ class DataInterpretationActionCoordinator:
             def _handle_result(result) -> InteractionOutcome | None:
                 nonlocal retry_attempted
                 if result.failed:
-                    if (
-                        not retry_attempted
-                        and self._bindings.is_stale_publication_result(result)
+                    if not retry_attempted and capabilities.is_stale_publication_result(
+                        result
                     ):
                         retry_context = _retry_context_after_stale()
                         if retry_context is not None:
@@ -2270,10 +2190,10 @@ class DataInterpretationActionCoordinator:
                                 return InteractionOutcome.accepted()
                     title = (
                         "Review Recipe Save Again"
-                        if self._bindings.is_stale_publication_result(result)
+                        if capabilities.is_stale_publication_result(result)
                         else "Recipe not saved"
                     )
-                    self._bindings.show_warning(self.panel, title, result.message)
+                    modal_presentation.show_warning(self.panel, title, result.message)
                     complete("")
                     return
                 complete(
@@ -2296,12 +2216,12 @@ class DataInterpretationActionCoordinator:
         return _dispatch_save(review_context)
 
     def _recipe_save_block_reason(self) -> str | None:
-        save_capability = self._bindings.get_command_capability(
+        save_capability = capabilities.get_command_capability(
             self.panel,
             CommandName.SAVE_INTERPRETATION_RECIPE,
         )
         if save_capability is not None and not save_capability.enabled:
-            return self._bindings.blocked_reason(
+            return capabilities.blocked_reason(
                 save_capability,
                 "Apply an interpretation before saving a recipe.",
             )

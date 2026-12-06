@@ -36,8 +36,8 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     TRAINING_PROGRESS_UPDATED_EVENT,
-    TrainingActionPort,
-    TrainingPublicationPort,
+    ApplicationCommandPort,
+    ApplicationViewPublicationPort,
     TrainingQueryPort,
     TrainingTransientProgressPort,
     application_ui_runtime,
@@ -105,8 +105,8 @@ class TrainingPanel(BasePanel):
         parent=None,
         *,
         query_port: TrainingQueryPort | None = None,
-        publication_port: TrainingPublicationPort | None = None,
-        action_port: TrainingActionPort | None = None,
+        publication_port: ApplicationViewPublicationPort | None = None,
+        action_port: ApplicationCommandPort | None = None,
         transient_port: TrainingTransientProgressPort | None = None,
     ):
         """Initialize the training panel.
@@ -172,18 +172,16 @@ class TrainingPanel(BasePanel):
 
     def _setup_bridges(self):
         """Register Qt observer bridges for training and dataset events."""
-        if self._publication_port is not None:
-            self._create_bridge(
-                cast(Observable, self._publication_port),
-                APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                self._on_application_view_publication_changed,
-            )
-        if self._transient_port is not None:
-            self._create_bridge(
-                cast(Observable, self._transient_port),
-                TRAINING_PROGRESS_UPDATED_EVENT,
-                self._on_training_updated,
-            )
+        self._create_bridge(
+            cast("Observable | None", self._publication_port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
+        self._create_bridge(
+            cast("Observable | None", self._transient_port),
+            TRAINING_PROGRESS_UPDATED_EVENT,
+            self._on_training_updated,
+        )
 
     def _on_application_view_publication_changed(
         self,
@@ -291,31 +289,6 @@ class TrainingPanel(BasePanel):
                 )
             )
         return tuple(signatures)
-
-    def _read_application_publication(self) -> ApplicationViewPublication | None:
-        pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision > self._last_application_revision:
-            self._application_view_publication = pending
-            return pending
-        port = self._publication_port
-        if port is None:
-            return None
-        try:
-            publication = port.get_view_publication()
-        except Exception:
-            logger.error(
-                "Training application publication is unavailable.",
-                exc_info=True,
-            )
-            self._application_view_publication = None
-            return None
-        if not is_valid_application_view_publication(publication):
-            self._application_view_publication = None
-            return None
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision >= self._last_application_revision:
-            self._application_view_publication = typed_publication
-        return self._application_view_publication
 
     def _render_training_publication(
         self,
@@ -665,7 +638,7 @@ class TrainingPanel(BasePanel):
         self,
     ) -> tuple[TrainingOutcomeState | None, str | None]:
         """Read the backend's typed terminal outcome without inferring from copy."""
-        publication = self._read_application_publication()
+        publication = self._read_panel_publication(self._publication_port)
         if publication is None or not publication.usable:
             return None, None
         outcome = publication.state.training.terminal_outcome
@@ -686,7 +659,7 @@ class TrainingPanel(BasePanel):
 
     def _update_panel_content(self, *args):
         """Update state-changing content from committed application truth."""
-        publication = self._read_application_publication()
+        publication = self._read_panel_publication(self._publication_port)
         if self._publication_port is not None and (
             publication is None or not publication.usable
         ):
@@ -1066,7 +1039,7 @@ class TrainingPanel(BasePanel):
 
     def _history_for_render(self):
         result: CommandResult | None
-        publication = self._read_application_publication()
+        publication = self._read_panel_publication(self._publication_port)
         if publication is None or not publication.usable:
             self._has_verified_history_render = False
             return None

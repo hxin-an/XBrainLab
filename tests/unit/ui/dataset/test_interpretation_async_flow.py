@@ -17,7 +17,7 @@ from weakref import ref
 import mne
 import numpy as np
 import pytest
-from PyQt6 import sip
+from PyQt6 import QtCore, QtWidgets, sip
 from PyQt6.QtCore import QTimer, pyqtSignal
 from PyQt6.QtWidgets import QDialog, QMainWindow, QPushButton, QWidget
 
@@ -59,6 +59,8 @@ from XBrainLab.backend.study import Study
 from XBrainLab.ui import application_capabilities, async_command_runner
 from XBrainLab.ui.application_capabilities import CommandReviewContext
 from XBrainLab.ui.async_command_runner import application_command_registry
+from XBrainLab.ui.components import modal_presentation
+from XBrainLab.ui.dialogs.dataset import data_interpretation_preview_dialog
 from XBrainLab.ui.interaction_outcome import (
     InteractionCompletionSession,
     InteractionCompletionStatus,
@@ -66,7 +68,9 @@ from XBrainLab.ui.interaction_outcome import (
     InteractionStatus,
     bind_interaction_completion,
 )
-from XBrainLab.ui.panels.dataset import actions
+from XBrainLab.ui.panels.dataset import (
+    data_interpretation_action_coordinator as import_flow,
+)
 from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     DataInterpretationActionCoordinator,
@@ -75,6 +79,20 @@ from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
 from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
     merge_interpretation_choices,
 )
+
+
+def _use_runtime_factory(monkeypatch, factory):
+    monkeypatch.setattr(
+        application_capabilities, "application_ui_runtime", lambda _widget: factory()
+    )
+
+
+def _use_preview_dialog(monkeypatch, dialog_type):
+    monkeypatch.setattr(
+        data_interpretation_preview_dialog,
+        "DataInterpretationPreviewDialog",
+        dialog_type,
+    )
 
 
 class _InterpretationReviewRuntime:
@@ -260,13 +278,14 @@ def test_cancelled_catalog_scan_closes_without_failure_dialog(monkeypatch) -> No
     statuses: list[str] = []
     scheduled = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
     subjects = MagicMock()
-    coordinator._bindings = replace(
-        coordinator._bindings,
-        show_warning=message_box.warning,
-        show_error=message_box.critical,
-        ask_confirmation=lambda *_args, **_kwargs: False,
+    monkeypatch.setattr(modal_presentation, "show_warning", message_box.warning)
+    monkeypatch.setattr(modal_presentation, "show_error", message_box.critical)
+    monkeypatch.setattr(
+        modal_presentation,
+        "ask_confirmation",
+        lambda *_args, **_kwargs: False,
     )
-    monkeypatch.setattr(handler, "_show_status", statuses.append)
+    monkeypatch.setattr(handler._data_interpretation, "_show_status", statuses.append)
     monkeypatch.setattr(
         coordinator,
         "_execute_interpretation_command_async",
@@ -537,7 +556,11 @@ def test_review_current_import_reopens_published_candidate_at_requested_step(
         },
     }
     runtime = _InterpretationReviewRuntime(_review_publication(), publication)
-    monkeypatch.setattr(actions, "application_ui_runtime", lambda _panel: runtime)
+    monkeypatch.setattr(
+        application_capabilities,
+        "application_ui_runtime",
+        lambda _panel: runtime,
+    )
     continue_review = MagicMock(return_value=InteractionOutcome.completed("Applied."))
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -584,7 +607,11 @@ def test_review_current_import_opens_identity_checked_runtime_publication(
         },
     }
     runtime = _InterpretationReviewRuntime(_review_publication(), publication)
-    monkeypatch.setattr(actions, "application_ui_runtime", lambda _panel: runtime)
+    monkeypatch.setattr(
+        application_capabilities,
+        "application_ui_runtime",
+        lambda _panel: runtime,
+    )
     continue_review = MagicMock(return_value=InteractionOutcome.completed("Applied."))
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -624,9 +651,13 @@ def test_review_current_import_identity_mismatch_fails_closed(
             "candidate": {"candidate_id": "candidate-new"},
         },
     )
-    monkeypatch.setattr(actions, "application_ui_runtime", lambda _panel: runtime)
+    monkeypatch.setattr(
+        application_capabilities,
+        "application_ui_runtime",
+        lambda _panel: runtime,
+    )
     warning = MagicMock()
-    monkeypatch.setattr(actions, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
     continue_review = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -670,8 +701,12 @@ def test_review_current_import_rejects_identity_change_during_read(
             return matching if self.view_reads == 1 else changed
 
     runtime = _ChangingRuntime(matching, review)
-    monkeypatch.setattr(actions, "application_ui_runtime", lambda _panel: runtime)
-    monkeypatch.setattr(actions, "show_warning", MagicMock())
+    monkeypatch.setattr(
+        application_capabilities,
+        "application_ui_runtime",
+        lambda _panel: runtime,
+    )
+    monkeypatch.setattr(modal_presentation, "show_warning", MagicMock())
     continue_review = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -696,9 +731,13 @@ def test_review_current_import_rejects_identity_change_during_read(
 def test_review_current_import_without_runtime_fails_closed(monkeypatch) -> None:
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
-    monkeypatch.setattr(actions, "application_ui_runtime", lambda _panel: None)
+    monkeypatch.setattr(
+        application_capabilities,
+        "application_ui_runtime",
+        lambda _panel: None,
+    )
     warning = MagicMock()
-    monkeypatch.setattr(actions, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
     continue_review = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -1114,7 +1153,11 @@ def test_confirmed_direct_apply_immediately_publishes_owned_status(
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": {}, "save_recipe": False}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _ConfirmedDialog)
+    monkeypatch.setattr(
+        data_interpretation_preview_dialog,
+        "DataInterpretationPreviewDialog",
+        _ConfirmedDialog,
+    )
     monkeypatch.setattr(
         application_capabilities,
         "application_ui_runtime",
@@ -1164,7 +1207,11 @@ def test_confirmed_revalidation_reopens_fresh_review_before_owned_apply(
             _review_state(publication_generation=17),
         )
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _ConfirmedDialog)
+    monkeypatch.setattr(
+        data_interpretation_preview_dialog,
+        "DataInterpretationPreviewDialog",
+        _ConfirmedDialog,
+    )
     monkeypatch.setattr(
         handler._data_interpretation,
         "_preview_and_validate_interpretation_async",
@@ -1303,7 +1350,11 @@ def test_real_async_revalidation_handoff_keeps_apply_as_visible_owner(
                 "save_recipe": False,
             }
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _FreshReviewDialog)
+    monkeypatch.setattr(
+        data_interpretation_preview_dialog,
+        "DataInterpretationPreviewDialog",
+        _FreshReviewDialog,
+    )
     terminal = []
     completion = InteractionCompletionSession(
         request_id="revalidation-apply",
@@ -1397,7 +1448,7 @@ def test_label_field_repreview_reopens_match_labels_instead_of_applying(
                 "resume_step": "Match Labels",
             }
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     repreview = MagicMock(
         return_value=InteractionOutcome.accepted("Preview refresh scheduled.")
     )
@@ -1468,7 +1519,7 @@ def test_complete_match_draft_repreviews_before_first_final_review(monkeypatch) 
                 "resume_step": "Review and Import",
             }
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     repreview = MagicMock(return_value=InteractionOutcome.accepted("refresh"))
     apply_review = MagicMock()
     monkeypatch.setattr(coordinator, "_repreview_interpretation_async", repreview)
@@ -1523,9 +1574,9 @@ def test_confirm_import_does_not_mask_owned_status_before_async_revalidation(
                 "choices": revised_choices,
             }
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -1576,7 +1627,7 @@ def test_confirm_import_waits_for_review_dialog_destruction_before_apply(
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": {}}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     apply_started: list[bool] = []
 
     def _apply(*_args, **_kwargs) -> InteractionOutcome:
@@ -1632,7 +1683,7 @@ def test_review_continuation_survives_gc_before_deferred_delete(
                 "resume_step": resume_step,
             }
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
 
     def _continued(kind: str) -> InteractionOutcome:
         events.append(kind)
@@ -1680,7 +1731,7 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
     revised_choices = {"class_map": {"1": "Target"}}
     statuses: list[tuple[str, int]] = []
     warning = MagicMock()
-    monkeypatch.setattr(actions, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
     handler = DatasetActionHandler(panel)
 
     class _Dialog:
@@ -1695,9 +1746,9 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": revised_choices}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -1749,9 +1800,9 @@ def test_confirm_import_resource_check_cancel_replaces_preparing_status(
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": revised_choices}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -1816,9 +1867,9 @@ def test_confirm_import_revalidation_cancel_reopens_edited_review_without_failur
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": revised_choices}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -1830,15 +1881,32 @@ def test_confirm_import_revalidation_cancel_reopens_edited_review_without_failur
     execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
     warning = MagicMock()
     critical = MagicMock()
-    coordinator._bindings = replace(
-        coordinator._bindings,
-        execute_application_command_async=execute,
-        single_shot=lambda _delay, callback: callback(),
-        qt_object_deleted=lambda _owner: False,
-        reserve_interaction_continuation=lambda: None,
-        show_warning=warning,
-        show_error=critical,
-        ask_confirmation=lambda *_args, **_kwargs: False,
+    monkeypatch.setattr(
+        application_capabilities,
+        "execute_application_command_async",
+        execute,
+    )
+    monkeypatch.setattr(
+        QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callback(),
+    )
+    monkeypatch.setattr(
+        import_flow,
+        "qt_object_deleted",
+        lambda _owner: False,
+    )
+    monkeypatch.setattr(
+        import_flow,
+        "reserve_interaction_continuation",
+        lambda: None,
+    )
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
+    monkeypatch.setattr(
+        modal_presentation,
+        "ask_confirmation",
+        lambda *_args, **_kwargs: False,
     )
 
     outcome = coordinator._continue_data_interpretation_import(
@@ -1911,7 +1979,7 @@ def test_reopened_revalidation_cancel_cannot_apply_unvalidated_edited_choices(
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": revised_choices}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     revalidate = MagicMock(
         return_value=InteractionOutcome.accepted("revalidation scheduled")
     )
@@ -1981,15 +2049,32 @@ def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
         assert initial.ok, initial.message
         handler = DatasetActionHandler(MagicMock())
         coordinator = handler._data_interpretation
-        coordinator._bindings = replace(
-            coordinator._bindings,
-            get_application_view_publication=lambda _panel: service.get_view_publication(),
-            qt_object_deleted=lambda _owner: False,
-            single_shot=lambda _delay, callback: callback(),
-            reserve_interaction_continuation=lambda: None,
-            show_warning=lambda *_args: None,
-            show_error=lambda *_args: None,
+        monkeypatch.setattr(
+            application_capabilities,
+            "get_application_view_publication",
+            lambda _panel: service.get_view_publication(),
         )
+        monkeypatch.setattr(
+            import_flow,
+            "qt_object_deleted",
+            lambda _owner: False,
+        )
+        monkeypatch.setattr(
+            QtCore.QTimer,
+            "singleShot",
+            lambda _delay, callback: callback(),
+        )
+        monkeypatch.setattr(
+            import_flow,
+            "reserve_interaction_continuation",
+            lambda: None,
+        )
+        monkeypatch.setattr(
+            modal_presentation,
+            "show_warning",
+            lambda *_args: None,
+        )
+        monkeypatch.setattr(modal_presentation, "show_error", lambda *_args: None)
         monkeypatch.setattr(coordinator, "_show_status", lambda *_args: None)
         monkeypatch.setattr(coordinator, "_preview_context_is_available", lambda: True)
         loading = MagicMock()
@@ -2011,7 +2096,11 @@ def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
             def get_result():
                 return {"confirmed": True, "choices": revised}
 
-        monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _ConfirmDraft)
+        monkeypatch.setattr(
+            data_interpretation_preview_dialog,
+            "DataInterpretationPreviewDialog",
+            _ConfirmDraft,
+        )
         phase_method = f"_prepare_{cancelled_phase if cancelled_phase == 'preview' else 'validate'}_interpretation"
         prepare = getattr(DataInterpretationCommandService, phase_method)
         cancelled = False
@@ -2196,16 +2285,17 @@ def test_blocked_review_closes_without_a_second_error_dialog(monkeypatch) -> Non
         def get_result() -> dict[str, Any]:
             return {"confirmed": False, "choices": {}}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     present_error = MagicMock(
         return_value=(
             "XBrainLab could not prepare the Data Import review. "
             "Reopen the source and try again."
         )
     )
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        present_unexpected_error=present_error,
+    monkeypatch.setattr(
+        import_flow,
+        "present_unexpected_error",
+        present_error,
     )
     review_state = replace(
         _review_state(),
@@ -2399,12 +2489,13 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
-    coordinator._bindings = replace(
-        coordinator._bindings,
-        execute_application_command_async=execute,
-        show_warning=MagicMock(),
-        show_error=MagicMock(),
+    monkeypatch.setattr(
+        application_capabilities,
+        "execute_application_command_async",
+        execute,
     )
+    monkeypatch.setattr(modal_presentation, "show_warning", MagicMock())
+    monkeypatch.setattr(modal_presentation, "show_error", MagicMock())
 
     outcome = coordinator._repreview_interpretation_async(
         source_path="/data/ssvep.bdf",
@@ -2669,11 +2760,7 @@ def test_apply_uses_the_generation_reviewed_by_the_user(qtbot, monkeypatch):
                 applied_interpretation={},
             )
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(publication_generation=17),
@@ -2777,13 +2864,18 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
                 on_result(_success_result("save_interpretation_recipe"))
         return InteractionOutcome.accepted("scheduled")
 
-    coordinator._bindings = replace(
-        coordinator._bindings,
-        get_command_review_context=_review_context,
-        get_application_view_publication=lambda _panel: current["publication"],
-        file_dialog=lambda: SimpleNamespace(getSaveFileName=_choose_recipe_path),
-        show_warning=warning,
+    monkeypatch.setattr(
+        application_capabilities,
+        "get_command_review_context",
+        _review_context,
     )
+    monkeypatch.setattr(
+        application_capabilities,
+        "get_application_view_publication",
+        lambda _panel: current["publication"],
+    )
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", _choose_recipe_path)
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
     monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", _execute)
 
     outcome = coordinator._apply_interpretation_async(
@@ -2870,20 +2962,23 @@ def test_chained_recipe_save_stale_retry_keeps_interaction_session_open(
             publication_generation=publication.generation,
         )
 
-    coordinator._bindings = replace(
-        coordinator._bindings,
-        get_command_review_context=_review_context,
-        get_application_view_publication=lambda _panel: current["publication"],
-        file_dialog=lambda: SimpleNamespace(
-            getSaveFileName=lambda *_args, **_kwargs: ("/tmp/import_recipe.json", "")
-        ),
-        show_warning=warning,
+    monkeypatch.setattr(
+        application_capabilities,
+        "get_command_review_context",
+        _review_context,
     )
     monkeypatch.setattr(
         application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
+        "get_application_view_publication",
+        lambda _panel: current["publication"],
     )
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getSaveFileName",
+        lambda *_args, **_kwargs: ("/tmp/import_recipe.json", ""),
+    )
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
+    _use_runtime_factory(monkeypatch, _Service)
     completion = InteractionCompletionSession(
         request_id="bids-recipe-save-retry",
         command_name="apply_interpretation",
@@ -2908,7 +3003,7 @@ def test_apply_leaves_in_flight_status_to_owned_operation_presenter(monkeypatch)
     handler = DatasetActionHandler(panel)
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -2946,7 +3041,7 @@ def test_apply_failure_explains_that_existing_data_was_preserved(
     handler = DatasetActionHandler(panel)
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -2957,10 +3052,7 @@ def test_apply_failure_explains_that_existing_data_was_preserved(
         execute,
     )
     critical = MagicMock()
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        show_error=critical,
-    )
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(publication_generation=17),
@@ -2987,7 +3079,7 @@ def test_apply_replaces_loading_status_when_the_worker_fails(monkeypatch):
     handler = DatasetActionHandler(panel)
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -2998,9 +3090,10 @@ def test_apply_replaces_loading_status_when_the_worker_fails(monkeypatch):
         execute,
     )
     present_error = MagicMock()
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        present_unexpected_error=present_error,
+    monkeypatch.setattr(
+        import_flow,
+        "present_unexpected_error",
+        present_error,
     )
 
     outcome = handler._data_interpretation._apply_interpretation_async(
@@ -3022,7 +3115,7 @@ def test_apply_replaces_loading_status_when_dispatch_cannot_start(monkeypatch):
     handler = DatasetActionHandler(panel)
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
@@ -3050,21 +3143,34 @@ def test_apply_owned_cancel_reopens_review_without_presenting_a_failure(
     handler = DatasetActionHandler(panel)
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        handler,
+        handler._data_interpretation,
         "_show_status",
         lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
     )
     execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
     retry = MagicMock(return_value=InteractionOutcome.accepted("retry scheduled"))
     critical = MagicMock()
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        execute_application_command_async=execute,
-        single_shot=lambda _delay, callback: callback(),
-        qt_object_deleted=lambda _owner: False,
-        reserve_interaction_continuation=lambda: None,
-        show_error=critical,
+    monkeypatch.setattr(
+        application_capabilities,
+        "execute_application_command_async",
+        execute,
     )
+    monkeypatch.setattr(
+        QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: callback(),
+    )
+    monkeypatch.setattr(
+        import_flow,
+        "qt_object_deleted",
+        lambda _owner: False,
+    )
+    monkeypatch.setattr(
+        import_flow,
+        "reserve_interaction_continuation",
+        lambda: None,
+    )
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(publication_generation=17),
@@ -3090,12 +3196,25 @@ def test_apply_owned_cancel_does_not_reopen_after_close_starts(monkeypatch) -> N
     execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
     retry = MagicMock(return_value=InteractionOutcome.accepted("retry scheduled"))
     continuation = MagicMock()
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        execute_application_command_async=execute,
-        single_shot=lambda _delay, callback: scheduled.append(callback),
-        qt_object_deleted=lambda _owner: False,
-        reserve_interaction_continuation=lambda: continuation,
+    monkeypatch.setattr(
+        application_capabilities,
+        "execute_application_command_async",
+        execute,
+    )
+    monkeypatch.setattr(
+        QtCore.QTimer,
+        "singleShot",
+        lambda _delay, callback: scheduled.append(callback),
+    )
+    monkeypatch.setattr(
+        import_flow,
+        "qt_object_deleted",
+        lambda _owner: False,
+    )
+    monkeypatch.setattr(
+        import_flow,
+        "reserve_interaction_continuation",
+        lambda: continuation,
     )
 
     handler._data_interpretation._apply_interpretation_async(
@@ -3132,7 +3251,7 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
         def get_result() -> dict[str, Any]:
             return {"confirmed": True, "choices": {}, "save_recipe": False}
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
+    _use_preview_dialog(monkeypatch, _Dialog)
     apply_review = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -3193,11 +3312,7 @@ def test_real_study_command_returns_immediately_and_continues_on_result(
             assert worker_release.wait(timeout=2.0)
             return expected
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
 
     started_at = time.monotonic()
     started = handler._data_interpretation._execute_interpretation_command_async(
@@ -3223,17 +3338,20 @@ def test_real_study_command_returns_immediately_and_continues_on_result(
     assert application_command_registry().active_count(panel) == 0
 
 
-def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(qtbot) -> None:
+def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
+    qtbot, monkeypatch
+) -> None:
     panel = QWidget()
     qtbot.addWidget(panel)
     handler = DatasetActionHandler(panel)
     warning = MagicMock()
     delivered = MagicMock()
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        execute_application_command_async=lambda *_args, **_kwargs: False,
-        show_warning=warning,
+    monkeypatch.setattr(
+        application_capabilities,
+        "execute_application_command_async",
+        lambda *_args, **_kwargs: False,
     )
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
 
     outcome = handler._data_interpretation._execute_interpretation_command_async(
         QueryStateCommand(),
@@ -3262,20 +3380,17 @@ def test_worker_exception_cleans_up_and_reports_without_nested_wait(
         def execute(self, _command):
             raise RuntimeError("scan failed")
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
     present_error = MagicMock(
         return_value=(
             "XBrainLab could not prepare the Data Import review. "
             "Reopen the source and try again."
         )
     )
-    handler._data_interpretation._bindings = replace(
-        handler._data_interpretation._bindings,
-        present_unexpected_error=present_error,
+    monkeypatch.setattr(
+        import_flow,
+        "present_unexpected_error",
+        present_error,
     )
 
     outcome = handler._data_interpretation._execute_interpretation_command_async(
@@ -3327,13 +3442,9 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
             assert worker_release.wait(timeout=2.0)
             return expected
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
         application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
         "get_command_review_context",
         lambda *_args, **_kwargs: CommandReviewContext(
             capability=CommandCapability(
@@ -3347,7 +3458,7 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
         handler._data_interpretation, "_recipe_save_block_reason", lambda: None
     )
     monkeypatch.setattr(
-        actions.QFileDialog,
+        QtWidgets.QFileDialog,
         "getSaveFileName",
         lambda *_args: ("/tmp/import_recipe.json", ""),
     )
@@ -3409,7 +3520,7 @@ def test_review_flow_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
     handler = DatasetActionHandler(panel)
     handler._data_interpretation._loading_dialog_class = lambda: _LoadingDialog
     statuses: list[str] = []
-    monkeypatch.setattr(handler, "_show_status", statuses.append)
+    monkeypatch.setattr(handler._data_interpretation, "_show_status", statuses.append)
     continue_flow = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -3437,11 +3548,7 @@ def test_review_flow_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
         def get_view_publication(self):
             return _review_publication(candidate_id="candidate-1")
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
 
     started_at = time.monotonic()
     started = handler._data_interpretation._start_interpretation_review_async(
@@ -3575,11 +3682,7 @@ def test_review_keeps_atomic_loading_ownership_across_slow_preview_construction(
             return _review_publication(candidate_id="candidate-1")
 
     handler._data_interpretation._preview_dialog_class = lambda: _SlowPreviewDialog
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
 
     outcome = handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
@@ -3609,21 +3712,9 @@ def test_loading_dialog_projects_owned_operation_kind(qtbot) -> None:
     )
     assert coordinator._loading_session is not None
     coordinator._loading_session.operation_id = "apply-operation-1"
-    coordinator._bindings = replace(
-        coordinator._bindings,
-        get_application_operation=lambda _owner, _operation_id: SimpleNamespace(
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            phase=SimpleNamespace(value="running"),
-            stage="Loading reviewed EEG recordings",
-            completed=1,
-            total=3,
-            cancel_requested=False,
-        ),
-    )
-
     coordinator._present_loading_operation_snapshot(
         "apply-operation-1",
-        coordinator._bindings.get_application_operation(panel, "apply-operation-1"),
+        SimpleNamespace(kind=OwnedWorkKind.IMPORT_APPLY, phase="running"),
     )
 
     assert coordinator._loading_session is not None
@@ -3844,11 +3935,7 @@ def test_cancelled_review_loading_does_not_reopen_wizard(qtbot, monkeypatch):
             return None
 
     handler._data_interpretation._loading_dialog_class = lambda: _LoadingDialog
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
 
     outcome = handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
@@ -3913,18 +4000,14 @@ def test_review_warning_confirmation_retries_before_opening_preview(
         def get_view_publication(self):
             return _review_publication(candidate_id="candidate-1")
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: True,
     )
     single_shot = MagicMock(side_effect=lambda _delay, callback: callback())
-    monkeypatch.setattr(actions.QTimer, "singleShot", single_shot)
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", single_shot)
 
     outcome = handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
@@ -3971,15 +4054,11 @@ def test_review_warning_without_typed_challenge_never_resubmits(
                 "review_interpretation"
             )
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
     question = MagicMock()
     critical = MagicMock()
-    monkeypatch.setattr(actions, "ask_confirmation", question)
-    monkeypatch.setattr(actions, "show_error", critical)
+    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
 
     outcome = handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
@@ -4021,15 +4100,11 @@ def test_review_warning_with_mismatched_challenge_command_never_resubmits(
                 challenge_command_name="preview_interpretation",
             )
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
     question = MagicMock()
     critical = MagicMock()
-    monkeypatch.setattr(actions, "ask_confirmation", question)
-    monkeypatch.setattr(actions, "show_error", critical)
+    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
 
     outcome = handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
@@ -4069,15 +4144,11 @@ def test_review_blocking_resource_result_never_resubmits(
             commands.append(command)
             return _resource_blocking_result("review_interpretation")
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
     question = MagicMock()
     critical = MagicMock()
-    monkeypatch.setattr(actions, "ask_confirmation", question)
-    monkeypatch.setattr(actions, "show_error", critical)
+    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
 
     handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
@@ -4113,7 +4184,7 @@ def test_reload_warning_confirmation_retries_with_receipt_and_same_continuation(
         lambda *_args, **_kw: True,
     )
     monkeypatch.setattr(
-        actions.QFileDialog,
+        QtWidgets.QFileDialog,
         "getOpenFileName",
         lambda *_args: ("/tmp/import_recipe.json", ""),
     )
@@ -4140,13 +4211,9 @@ def test_reload_warning_confirmation_retries_with_receipt_and_same_continuation(
                 else success
             )
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
         application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
         "get_command_review_context",
         lambda *_args, **_kwargs: CommandReviewContext(
             capability=CommandCapability(
@@ -4157,12 +4224,12 @@ def test_reload_warning_confirmation_retries_with_receipt_and_same_continuation(
         ),
     )
     monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: True,
     )
     single_shot = MagicMock(side_effect=lambda _delay, callback: callback())
-    monkeypatch.setattr(actions.QTimer, "singleShot", single_shot)
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", single_shot)
 
     handler.reload_interpretation_recipe()
 
@@ -4221,9 +4288,13 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
             return self.result()
 
     host, panel, runtime = build_dataset_panel(qtbot)
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Review)
     monkeypatch.setattr(
-        actions.QFileDialog, "getOpenFileName", lambda *_args: (str(recipe_path), "")
+        data_interpretation_preview_dialog,
+        "DataInterpretationPreviewDialog",
+        _Review,
+    )
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getOpenFileName", lambda *_args: (str(recipe_path), "")
     )
     try:
         panel.action_handler.reload_interpretation_recipe()
@@ -4303,24 +4374,20 @@ def test_reloaded_preview_warning_retries_with_receipt_and_same_continuation(
                 else success
             )
 
-    monkeypatch.setattr(actions, "DataInterpretationPreviewDialog", _Dialog)
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_preview_dialog(monkeypatch, _Dialog)
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
         handler._data_interpretation,
         "_review_state_from_parts",
         lambda **_kwargs: _review_state(publication_generation=22),
     )
     monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: True,
     )
     single_shot = MagicMock(side_effect=lambda _delay, callback: callback())
-    monkeypatch.setattr(actions.QTimer, "singleShot", single_shot)
+    monkeypatch.setattr(QtCore.QTimer, "singleShot", single_shot)
     reload_result = _success_result(
         "reload_interpretation_recipe",
         scan_result={"scan_id": "scan-1"},
@@ -4359,7 +4426,7 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch)
         lambda *_args, **_kw: True,
     )
     monkeypatch.setattr(
-        actions.QFileDialog,
+        QtWidgets.QFileDialog,
         "getOpenFileName",
         lambda *_args: ("/tmp/import_recipe.json", ""),
     )
@@ -4381,13 +4448,9 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch)
             assert worker_release.wait(timeout=2.0)
             return result
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
         application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
         "get_command_review_context",
         lambda *_args, **_kwargs: CommandReviewContext(
             capability=CommandCapability(
@@ -4432,18 +4495,14 @@ def test_apply_warning_confirmation_resubmits_trusted_receipt_async(
                 return _resource_confirmation_result(expected_receipt)
             return applied
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: True,
     )
     status = MagicMock()
-    monkeypatch.setattr(handler, "_show_status", status)
+    monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(),
@@ -4483,18 +4542,14 @@ def test_apply_warning_handoff_ack_completes_without_result_refresh(
                 return _resource_confirmation_result("handoff-receipt")
             return applied
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: True,
     )
     status = MagicMock()
-    monkeypatch.setattr(handler, "_show_status", status)
+    monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
     completion = InteractionCompletionSession(
         request_id="handoff-apply",
         command_name="scan_source",
@@ -4536,18 +4591,14 @@ def test_apply_warning_handoff_refusal_reports_only_cancelled(
             commands.append(command)
             return _resource_confirmation_result("declined-receipt")
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: False,
     )
     status = MagicMock()
-    monkeypatch.setattr(handler, "_show_status", status)
+    monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
     completion = InteractionCompletionSession(
         request_id="handoff-declined",
         command_name="scan_source",
@@ -4589,19 +4640,15 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
             commands.append(command)
             return _resource_confirmation_result("start-failure-receipt")
 
+    _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(
-        actions,
+        modal_presentation,
         "ask_confirmation",
         lambda *_args, **_kwargs: True,
     )
     warning = MagicMock()
-    monkeypatch.setattr(actions, "show_warning", warning)
-    real_execute_async = actions.execute_application_command_async
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
+    real_execute_async = application_capabilities.execute_application_command_async
 
     def _execute_or_reject_retry(context, command, **kwargs):
         if getattr(command, "resource_preflight_confirmed", False):
@@ -4609,7 +4656,7 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
         return real_execute_async(context, command, **kwargs)
 
     monkeypatch.setattr(
-        actions,
+        application_capabilities,
         "execute_application_command_async",
         _execute_or_reject_retry,
     )
@@ -4650,12 +4697,8 @@ def test_apply_resource_callback_is_dropped_after_owner_deletion(qtbot, monkeypa
             assert worker_release.wait(timeout=2.0)
             return _resource_confirmation_result("receipt-deleted")
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
-    monkeypatch.setattr(actions, "ask_confirmation", question)
+    _use_runtime_factory(monkeypatch, _Service)
+    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(),
@@ -4691,15 +4734,11 @@ def test_apply_blocking_resource_result_is_presented_without_resubmit(
             commands.append(command)
             return _resource_blocking_result()
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _study: _Service(),
-    )
+    _use_runtime_factory(monkeypatch, _Service)
     critical = MagicMock()
     question = MagicMock()
-    monkeypatch.setattr(actions, "show_error", critical)
-    monkeypatch.setattr(actions, "ask_confirmation", question)
+    monkeypatch.setattr(modal_presentation, "show_error", critical)
+    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
 
     outcome = handler._data_interpretation._apply_interpretation_async(
         _review_state(),
@@ -4737,15 +4776,15 @@ def test_recipe_save_fails_before_chooser_when_review_capability_is_missing(
     execute = MagicMock()
     warning = MagicMock()
     monkeypatch.setattr(
-        actions,
+        application_capabilities,
         "get_command_review_context",
         lambda *_args: _missing_capability_review(),
     )
-    monkeypatch.setattr(actions.QFileDialog, "getSaveFileName", chooser)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", chooser)
     monkeypatch.setattr(
         handler._data_interpretation, "_execute_interpretation_command_async", execute
     )
-    monkeypatch.setattr(actions, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
 
     started = handler._data_interpretation._save_interpretation_recipe()
 
@@ -4767,9 +4806,13 @@ def test_recipe_reload_fails_before_chooser_when_product_review_disappears(
         "_can_start_interpretation",
         lambda *_args, **_kwargs: True,
     )
-    monkeypatch.setattr(actions, "get_command_review_context", lambda *_args: None)
-    monkeypatch.setattr(actions.QFileDialog, "getOpenFileName", chooser)
-    monkeypatch.setattr(actions, "show_warning", warning)
+    monkeypatch.setattr(
+        application_capabilities,
+        "get_command_review_context",
+        lambda *_args: None,
+    )
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", chooser)
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
 
     handler.reload_interpretation_recipe()
 

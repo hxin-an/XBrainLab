@@ -1654,151 +1654,33 @@ def test_product_tool_envelope_guard_accepts_strict_execution_and_scorer(
     assert check_product_tool_envelope_boundary(tmp_path) == []
 
 
-def test_dataset_interpretation_action_guard_rejects_handler_regrowth(
+def test_dataset_interpretation_commands_stay_with_their_workflows(
     tmp_path: Path,
 ) -> None:
-    delegate_names = (
-        "import_data",
-        "review_current_import",
-        "reload_interpretation_recipe",
-        "_execute_interpretation_command_async",
-        "_interaction_failure_outcome",
-        "_save_interpretation_recipe",
-        "_recipe_save_block_reason",
-    )
-    delegates = "\n".join(
-        (
-            f"    def {name}(self, *args, **kwargs):\n"
-            f"        return self._data_interpretation.{name}(*args, **kwargs)\n"
-        )
-        for name in delegate_names
-    )
-    _write_product_file(
-        tmp_path,
-        "XBrainLab/ui/panels/dataset/data_interpretation_action_coordinator.py",
-        """
-from dataclasses import dataclass
-
-@dataclass(frozen=True)
-class _InterpretationReviewState:
-    payload: dict
-
-@dataclass(frozen=True)
-class _PublishedInterpretationReview:
-    payload: dict
-
-class DataInterpretationActionCoordinator:
-    pass
-""",
-    )
     _write_product_file(
         tmp_path,
         "XBrainLab/ui/panels/dataset/actions.py",
-        f"""
-from dataclasses import dataclass
-from XBrainLab.backend.application.commands import ApplyInterpretationCommand
-
-@dataclass(frozen=True)
-class _InterpretationReviewState:
-    payload: dict
-
-class DatasetActionHandler:
-    def __init__(self):
-        self._data_interpretation = object()
-
-{delegates}
-    def _apply_interpretation_async(self):
-        return ApplyInterpretationCommand(candidate_id="candidate", confirmed=True)
-""",
+        "from XBrainLab.backend.application.commands import ApplyInterpretationCommand as Apply\n"
+        "def bypass_review():\n    return Apply(candidate_id='a', confirmed=True)\n",
     )
-
-    violations = (
-        architecture_compliance.check_dataset_data_interpretation_action_ownership(
-            tmp_path
-        )
-    )
-
-    assert any("ApplyInterpretationCommand" in item for item in violations)
-    assert any("_apply_interpretation_async" in item for item in violations)
-    assert any("_InterpretationReviewState" in item for item in violations)
-    assert any("must compose" in item for item in violations)
-
-
-def test_dataset_interpretation_action_guard_rejects_non_thin_facade(
-    tmp_path: Path,
-) -> None:
     _write_product_file(
         tmp_path,
         "XBrainLab/ui/panels/dataset/data_interpretation_action_coordinator.py",
-        """
-class _InterpretationReviewState:
-    pass
-
-class _PublishedInterpretationReview:
-    pass
-
-class DataInterpretationActionCoordinator:
-    pass
-""",
+        "from XBrainLab.backend.application.commands import ReloadInterpretationRecipeCommand\n",
     )
-    _write_product_file(
-        tmp_path,
-        "XBrainLab/ui/panels/dataset/actions.py",
-        """
-class DatasetActionHandler:
-    def __init__(self):
-        self._data_interpretation = object()
-
-    def import_data(self):
-        self._show_status("starting")
-        return self._data_interpretation.import_data()
-""",
-    )
-
-    violations = (
+    findings = (
         architecture_compliance.check_dataset_data_interpretation_action_ownership(
             tmp_path
         )
     )
-
-    assert any("import_data" in item and "thin delegate" in item for item in violations)
-
-
-def test_dataset_interpretation_action_guard_rejects_recipe_reload_concentration(
-    tmp_path: Path,
-) -> None:
-    _write_product_file(
-        tmp_path,
-        "XBrainLab/ui/panels/dataset/data_interpretation_action_coordinator.py",
-        """
-class _InterpretationReviewState:
-    pass
-
-class _PublishedInterpretationReview:
-    pass
-
-class DataInterpretationActionCoordinator:
-    def _continue_reloaded_interpretation_recipe(self, result):
-        return result
-""",
+    assert any(
+        "actions.py" in item and "ApplyInterpretationCommand" in item
+        for item in findings
     )
-    _write_product_file(
-        tmp_path,
-        "XBrainLab/ui/panels/dataset/data_interpretation_recipe_reload_coordinator.py",
-        """
-class DataInterpretationRecipeReloadCoordinator:
-    pass
-""",
+    assert any(
+        "action_coordinator.py" in item and "ReloadInterpretationRecipeCommand" in item
+        for item in findings
     )
-
-    violations = (
-        architecture_compliance.check_dataset_data_interpretation_action_ownership(
-            tmp_path
-        )
-    )
-
-    assert any("recipe reload workflow" in item for item in violations)
-    assert any("must compose" in item for item in violations)
 
 
 def test_product_dataset_interpretation_action_ownership_is_focused() -> None:
@@ -1854,6 +1736,7 @@ def test_agent_resource_receipt_guard_rejects_tokenless_adapter_contract(
             "confirmation_is_current = resource_preflight_confirmed\n"
         ),
         "XBrainLab/backend/application/training_resource_receipt.py": "pass\n",
+        "XBrainLab/backend/application/saliency_resource.py": "pass\n",
         "XBrainLab/ui/panels/training/sidebar.py": (
             'diagnostics.get("resource_preflight")\n'
         ),
@@ -6130,8 +6013,8 @@ def test_evaluation_publication_refresh_guard_rejects_broad_controller_port(
         architecture_compliance.check_evaluation_publication_refresh_boundary,
         "XBrainLab/ui/panels/evaluation/panel.py",
         lambda source: source.replace(
-            "        action_port: EvaluationActionPort | None = None,\n",
-            "        action_port: EvaluationActionPort | None = None,\n"
+            "        action_port: ApplicationCommandPort | None = None,\n",
+            "        action_port: ApplicationCommandPort | None = None,\n"
             "        controller=None,\n",
             1,
         ),

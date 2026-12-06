@@ -129,8 +129,8 @@ class EvaluationQueryPort(Protocol):
         ...
 
 
-class EvaluationActionPort(Protocol):
-    """Narrow command port used by the Evaluation panel."""
+class ApplicationCommandPort(Protocol):
+    """Narrow command dispatch port for desktop panels."""
 
     def execute(
         self,
@@ -138,7 +138,7 @@ class EvaluationActionPort(Protocol):
         *,
         expected_publication_generation: int | None = None,
     ) -> CommandResult:
-        """Execute one Evaluation query through ApplicationService."""
+        """Execute one generation-bound command through ApplicationService."""
         ...
 
 
@@ -247,23 +247,6 @@ class TrainingQueryPort(Protocol):
         ...
 
 
-class TrainingPublicationPort(ApplicationViewPublicationPort, Protocol):
-    """Committed state/capability publication port used by Training."""
-
-
-class TrainingActionPort(Protocol):
-    """Narrow command port used by Training actions."""
-
-    def execute(
-        self,
-        command: Command,
-        *,
-        expected_publication_generation: int | None = None,
-    ) -> CommandResult:
-        """Execute one Training action through ApplicationService."""
-        ...
-
-
 class TrainingTransientProgressPort(Protocol):
     """Notification-only port for non-authoritative live Training progress."""
 
@@ -322,26 +305,6 @@ class VisualizationQueryPort(Protocol):
         ...
 
 
-class VisualizationPublicationPort(
-    ApplicationViewPublicationPort,
-    Protocol,
-):
-    """Narrow application publication port used by Visualization."""
-
-
-class VisualizationActionPort(Protocol):
-    """Narrow command port used by the Visualization panel."""
-
-    def execute(
-        self,
-        command: Command,
-        *,
-        expected_publication_generation: int | None = None,
-    ) -> CommandResult:
-        """Execute one Visualization query or action through ApplicationService."""
-        ...
-
-
 @dataclass(frozen=True)
 class CommandReviewContext:
     """One command capability and the publication generation it came from."""
@@ -367,14 +330,10 @@ class DatasetSplitDialogBinding:
 class ApplicationUiRuntime(
     DatasetSplitQueryPort,
     EvaluationQueryPort,
-    EvaluationActionPort,
     PreprocessQueryPort,
     TrainingQueryPort,
-    TrainingPublicationPort,
-    TrainingActionPort,
+    ApplicationViewPublicationPort,
     VisualizationQueryPort,
-    VisualizationPublicationPort,
-    VisualizationActionPort,
     Protocol,
 ):
     """Application command boundary used by UI capability helpers."""
@@ -429,36 +388,6 @@ class ApplicationUiRuntime(
     def get_epoch_dialog_context(self) -> EpochDialogContext:
         """Return one detached epoch setup bound to application truth."""
         ...
-
-    def get_saliency_render(
-        self,
-        request: SaliencyRenderRequest,
-    ) -> SaliencyRenderPublication:
-        """Return a detached saliency render publication."""
-        ...
-
-    def begin_saliency_render(
-        self,
-        request: SaliencyRenderRequest,
-    ) -> OwnedOperationSnapshot: ...
-
-    def prepare_saliency_render_variants(
-        self,
-        operation_id: str,
-        request: SaliencyRenderRequest,
-        *,
-        include_normalized: bool,
-    ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]: ...
-
-    def finish_saliency_render(
-        self,
-        operation_id: str,
-        phase: str,
-        *,
-        message: str = "",
-    ) -> None: ...
-
-    def enter_saliency_render_commit(self, operation_id: str) -> bool: ...
 
     def request_shutdown_fence(self) -> None:
         """Close command admission before application shutdown."""
@@ -524,23 +453,6 @@ class _StudyApplicationUiRuntime:
         reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
-        if operation_id is None:
-            if reviewed_preprocess_boundary is None:
-                return self._service().execute(
-                    command,
-                    expected_publication_generation=expected_publication_generation,
-                )
-            return self._service().execute(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-            )
-        if reviewed_preprocess_boundary is None:
-            return self._service().execute(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                operation_id=operation_id,
-            )
         return self._service().execute(
             command,
             expected_publication_generation=expected_publication_generation,

@@ -17,7 +17,7 @@ from XBrainLab.llm.agent.ui_handoff import (
     build_tool_workflow_handoff,
     workflow_ui_handoff_routes,
 )
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
 from XBrainLab.ui.components.workflow_surface_router import WorkflowPanel
 from XBrainLab.ui.components.workflow_ui_handoff_host import WorkflowUiHandoffHost
@@ -166,7 +166,7 @@ def test_registered_gui_tools_reach_their_existing_surface(
     expected_method,
 ) -> None:
     """Use real tool producers, not hand-authored legacy handoff payloads."""
-    tool = next(tool for tool in get_all_tools() if tool.name == tool_name)
+    tool = tool_catalog()[tool_name]
     effect = tool.execute(None)
     assert isinstance(effect, UiRequest)
     assert effect.kind is UiRequestKind.WORKFLOW_HANDOFF
@@ -303,7 +303,7 @@ def test_training_handoff_stops_when_model_selection_is_cancelled() -> None:
         InteractionOutcome.cancelled("Model selection was cancelled.")
     )
     host = WorkflowUiHandoffHost(window)
-    tool = next(tool for tool in get_all_tools() if tool.name == "select_model")
+    tool = tool_catalog()["select_model"]
     effect = tool.execute(None)
     assert isinstance(effect, UiRequest)
     request = build_tool_workflow_handoff(effect.params)
@@ -324,7 +324,7 @@ def test_training_options_handoff_preserves_cancelled_outcome() -> None:
         InteractionOutcome.cancelled("Training settings were cancelled.")
     )
     host = WorkflowUiHandoffHost(window)
-    tool = next(tool for tool in get_all_tools() if tool.name == "configure_training")
+    tool = tool_catalog()["configure_training"]
     effect = tool.execute(None)
     assert isinstance(effect, UiRequest)
     request = build_tool_workflow_handoff(effect.params)

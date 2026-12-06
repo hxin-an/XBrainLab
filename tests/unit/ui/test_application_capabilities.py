@@ -551,10 +551,9 @@ def test_execute_application_command_forwards_expected_publication_generation(
     )
 
     assert observed is result
-    service.execute.assert_called_once_with(
-        command,
-        expected_publication_generation=37,
-    )
+    service.execute.assert_called_once()
+    assert service.execute.call_args.args == (command,)
+    assert service.execute.call_args.kwargs["expected_publication_generation"] == 37
 
 
 def test_execute_application_command_preserves_reviewed_preprocess_boundary(qtbot):

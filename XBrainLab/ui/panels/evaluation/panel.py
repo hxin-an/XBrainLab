@@ -46,9 +46,9 @@ from XBrainLab.backend.training_state_contract import (
 )
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
+    ApplicationCommandPort,
     ApplicationPublicationSubscriptionPort,
     ApplicationUiRuntime,
-    EvaluationActionPort,
     EvaluationQueryPort,
     application_ui_runtime,
     begin_evaluation_render_operation,
@@ -196,7 +196,7 @@ class EvaluationPanel(BasePanel):
         *,
         query_port: EvaluationQueryPort | None = None,
         publication_port: ApplicationPublicationSubscriptionPort | None = None,
-        action_port: EvaluationActionPort | None = None,
+        action_port: ApplicationCommandPort | None = None,
     ):
         """Initialize the evaluation panel.
 
@@ -246,19 +246,12 @@ class EvaluationPanel(BasePanel):
             publication_port if publication_port is not None else runtime
         )
         self._action_port = action_port if action_port is not None else runtime
-        self._subscribe_to_application_publications()
-        self.init_ui()
-
-    def _subscribe_to_application_publications(self) -> None:
-        """Refresh state-changing content from the sole application truth."""
-        publication_port = self._publication_port
-        if publication_port is None:
-            return
         self._create_bridge(
-            cast(Observable, publication_port),
+            cast("Observable | None", self._publication_port),
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
             self._on_application_view_publication_changed,
         )
+        self.init_ui()
 
     def _on_application_view_publication_changed(
         self,
@@ -309,9 +302,6 @@ class EvaluationPanel(BasePanel):
 
     def _update_panel_content(self):
         """Update panel content when switched to."""
-        if hasattr(self, "info_panel"):
-            pass  # Handled by InfoPanelService
-
         previous_generation = self._application_generation
         previous_signature = self._last_evaluation_publication_signature
         previous_trainer_identity = (

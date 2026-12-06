@@ -116,8 +116,5 @@ class RereferenceDialog(BaseDialog):
         self.reref_params = selected
         super().accept()
 
-    def get_params(self):
-        return self.reref_params
-
     def get_result(self):
-        return self.get_params()
+        return self.reref_params

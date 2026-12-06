@@ -71,8 +71,8 @@ from XBrainLab.backend.visualization.saliency_semantics import (
     NONNEGATIVE_SALIENCY_METHODS,
 )
 from XBrainLab.ui.application_capabilities import (
-    VisualizationActionPort,
-    VisualizationPublicationPort,
+    ApplicationCommandPort,
+    ApplicationViewPublicationPort,
     VisualizationQueryPort,
     application_ui_runtime,
     begin_saliency_render_operation,
@@ -275,8 +275,8 @@ class VisualizationPanel(BasePanel):
         parent=None,
         *,
         query_port: VisualizationQueryPort | None = None,
-        publication_port: VisualizationPublicationPort | None = None,
-        action_port: VisualizationActionPort | None = None,
+        publication_port: ApplicationViewPublicationPort | None = None,
+        action_port: ApplicationCommandPort | None = None,
     ):
         """Initialize the visualization panel.
 
@@ -363,19 +363,12 @@ class VisualizationPanel(BasePanel):
             publication_port if publication_port is not None else runtime
         )
         self._action_port = action_port if action_port is not None else runtime
-        self._subscribe_to_application_publications()
-        self.init_ui()
-
-    def _subscribe_to_application_publications(self) -> None:
-        """Subscribe once to Visualization's sole state-changing refresh truth."""
-        publication_port = self._publication_port
-        if publication_port is None:
-            return
         self._create_bridge(
-            cast(Observable, publication_port),
+            cast("Observable | None", self._publication_port),
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
             self._on_application_view_publication_changed,
         )
+        self.init_ui()
 
     def _on_application_view_publication_changed(
         self,

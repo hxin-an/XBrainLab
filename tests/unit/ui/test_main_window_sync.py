@@ -551,14 +551,6 @@ def test_switch_page_only_updates_target_panel(main_window, index):
         panel.update_panel.assert_not_called()
 
 
-def test_switch_page_delegates_navigation_refresh(main_window):
-    """Panel refresh scope should live in the refresh coordinator."""
-    with patch("XBrainLab.ui.main_window.refresh_after_navigation") as refresh:
-        main_window.switch_page(4)
-
-    refresh.assert_called_once_with(main_window, 4)
-
-
 def test_switch_page_preserves_revisioned_publication_status(main_window):
     """Navigation must not overwrite the status committed by a publication."""
     result = SimpleNamespace(

@@ -432,7 +432,7 @@ def test_preprocess_async_schedule_failure_never_uses_sync_command(qtbot) -> Non
         patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
     ):
         dialog.return_value.exec.return_value = True
-        dialog.return_value.get_params.return_value = (1.0, 40.0, [50.0])
+        dialog.return_value.get_result.return_value = (1.0, 40.0, [50.0])
         panel.sidebar.open_filtering()
     sync_command.assert_not_called()
     assert warning.call_args.args[2] == CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE

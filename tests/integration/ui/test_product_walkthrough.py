@@ -798,7 +798,7 @@ def test_model_import_action_opens_typed_product_surface_directly(
             return None
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.actions.EegSourceChooserDialog",
+        "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
         _CancelledSourceChooser,
     )
 
@@ -941,10 +941,10 @@ def test_import_command_success_refreshes_dataset_table_without_stale_controller
 
     with (
         patch(
-            "XBrainLab.ui.panels.dataset.actions.EegSourceChooserDialog",
+            "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
         ) as SourceChooser,
         patch(
-            "XBrainLab.ui.panels.dataset.actions.DataInterpretationPreviewDialog",
+            "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
         ) as PreviewDialog,
     ):
         SourceChooser.return_value.exec.return_value = True
@@ -1098,10 +1098,10 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
 
     with (
         patch(
-            "XBrainLab.ui.panels.dataset.actions.EegSourceChooserDialog",
+            "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
         ) as SourceChooser,
         patch(
-            "XBrainLab.ui.panels.dataset.actions.DataInterpretationPreviewDialog",
+            "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
         ) as PreviewDialog,
     ):
         SourceChooser.return_value.exec.return_value = True
@@ -1142,7 +1142,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         def exec(self):
             return True
 
-        def get_params(self):
+        def get_result(self):
             return (1.0, 40.0, None)
 
     class FakeEpochingDialog:
@@ -1156,7 +1156,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         def exec(self):
             return True
 
-        def get_params(self):
+        def get_result(self):
             return (None, ["left", "right"], 0.0, 1.3)
 
         def get_confirmation_receipt(self):

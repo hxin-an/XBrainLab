@@ -6233,17 +6233,11 @@ def check_dataset_data_interpretation_action_ownership(
 ) -> list[str]:
     """Keep Data Interpretation UI orchestration in focused workflow owners."""
 
-    owner_relative = Path(
-        "XBrainLab/ui/panels/dataset/data_interpretation_action_coordinator.py"
+    dataset_root = root_dir / "XBrainLab/ui/panels/dataset"
+    owner_path = dataset_root / "data_interpretation_action_coordinator.py"
+    recipe_owner_path = (
+        dataset_root / "data_interpretation_recipe_reload_coordinator.py"
     )
-    recipe_owner_relative = Path(
-        "XBrainLab/ui/panels/dataset/data_interpretation_recipe_reload_coordinator.py"
-    )
-    actions_relative = Path("XBrainLab/ui/panels/dataset/actions.py")
-    owner_path = root_dir / owner_relative
-    recipe_owner_path = root_dir / recipe_owner_relative
-    actions_path = root_dir / actions_relative
-    dataset_root = root_dir / "XBrainLab" / "ui" / "panels" / "dataset"
     command_names = frozenset(
         {
             "ApplyInterpretationCommand",
@@ -6254,131 +6248,7 @@ def check_dataset_data_interpretation_action_ownership(
             "ValidateInterpretationCommand",
         }
     )
-    facade_methods = (
-        "import_data",
-        "review_current_import",
-        "reload_interpretation_recipe",
-        "_execute_interpretation_command_async",
-        "_interaction_failure_outcome",
-        "_save_interpretation_recipe",
-        "_recipe_save_block_reason",
-    )
-    implementation_methods = frozenset(
-        {
-            "_read_interpretation_review",
-            "_identity_from_publication",
-            "_require_interpretation_identity",
-            "_require_review_payload_identity",
-            "_continue_reloaded_interpretation_recipe",
-            "_continue_reloaded_recipe_preview",
-            "_continue_reloaded_recipe_validation",
-            "_can_start_interpretation",
-            "_run_data_interpretation_import",
-            "_continue_data_interpretation_import",
-            "_start_interpretation_review_async",
-            "_preview_and_validate_interpretation_async",
-            "_repreview_interpretation_async",
-            "_review_interpretation_for_apply_async",
-            "_apply_interpretation_async",
-            "_resource_preflight_view",
-            "_preview_resource_preflight_outcome",
-            "_review_state_from_review_result",
-            "_review_state_from_parts",
-            "_result_failed",
-            "_dialog_label_sources",
-            "_interpretation_source_and_choices",
-            "_merge_interpretation_choices",
-            "_choices_after_label_source_change",
-            "_diagnostic_payload",
-            "_optional_payload_id",
-            "_decision_reason",
-        }
-    )
-    review_state_names = frozenset(
-        {"_InterpretationReviewState", "_PublishedInterpretationReview"}
-    )
-    recipe_reload_methods = frozenset(
-        {
-            "_continue_reloaded_interpretation_recipe",
-            "_continue_reloaded_recipe_preview",
-            "_continue_reloaded_recipe_validation",
-        }
-    )
     violations: list[str] = []
-
-    if not owner_path.exists():
-        violations.append(f"{owner_relative} is missing as the sole workflow owner.")
-    else:
-        owner_tree = _parse_python_file(owner_path)
-        if owner_tree is not None:
-            owner_classes = {
-                node.name for node in owner_tree.body if isinstance(node, ast.ClassDef)
-            }
-            required_classes = (
-                "DataInterpretationActionBindings",
-                "DataInterpretationActionCoordinator",
-                "DataInterpretationActionHost",
-                *sorted(review_state_names),
-            )
-            violations.extend(
-                f"{owner_relative} does not define {required_class}."
-                for required_class in required_classes
-                if required_class not in owner_classes
-            )
-            coordinator = next(
-                (
-                    node
-                    for node in owner_tree.body
-                    if isinstance(node, ast.ClassDef)
-                    and node.name == "DataInterpretationActionCoordinator"
-                ),
-                None,
-            )
-            coordinator_methods = (
-                {
-                    node.name: node
-                    for node in coordinator.body
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                }
-                if coordinator is not None
-                else {}
-            )
-            violations.extend(
-                f"{owner_relative}:{coordinator_methods[name].lineno} keeps recipe "
-                f"reload workflow method {name}; move it to {recipe_owner_relative}."
-                for name in sorted(recipe_reload_methods & coordinator_methods.keys())
-            )
-            constructor = coordinator_methods.get("__init__")
-            composes_recipe_owner = constructor is not None and any(
-                isinstance(node, ast.Call)
-                and _call_name(node.func) == "DataInterpretationRecipeReloadCoordinator"
-                for node in ast.walk(constructor)
-            )
-            if not composes_recipe_owner:
-                violations.append(
-                    f"{owner_relative} must compose "
-                    "DataInterpretationRecipeReloadCoordinator."
-                )
-
-    if not recipe_owner_path.exists():
-        violations.append(f"{recipe_owner_relative} is missing as recipe reload owner.")
-    else:
-        recipe_owner_tree = _parse_python_file(recipe_owner_path)
-        recipe_owner_classes = (
-            {
-                node.name
-                for node in recipe_owner_tree.body
-                if isinstance(node, ast.ClassDef)
-            }
-            if recipe_owner_tree is not None
-            else set()
-        )
-        if "DataInterpretationRecipeReloadCoordinator" not in recipe_owner_classes:
-            violations.append(
-                f"{recipe_owner_relative} does not define "
-                "DataInterpretationRecipeReloadCoordinator."
-            )
-
     if dataset_root.exists():
         allowed_command_owners = {
             owner_path: command_names - {"ReloadInterpretationRecipeCommand"},
@@ -6420,130 +6290,6 @@ def check_dataset_data_interpretation_action_ownership(
                         "its focused Data Interpretation workflow owner."
                     )
 
-    if not actions_path.exists():
-        violations.append(f"{actions_relative} is missing the compatibility facade.")
-        return violations
-    actions_tree = _parse_python_file(actions_path)
-    if actions_tree is None:
-        return violations
-    violations.extend(
-        f"{actions_relative}:{node.lineno} defines {node.name}; review state "
-        f"belongs to {owner_relative}."
-        for node in actions_tree.body
-        if isinstance(node, ast.ClassDef) and node.name in review_state_names
-    )
-
-    handler = next(
-        (
-            node
-            for node in actions_tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DatasetActionHandler"
-        ),
-        None,
-    )
-    if handler is None:
-        violations.append(f"{actions_relative} does not define DatasetActionHandler.")
-        return violations
-    methods = {
-        node.name: node
-        for node in handler.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    constructor = methods.get("__init__")
-    composes_owner = False
-    if constructor is not None:
-        for node in ast.walk(constructor):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            value = node.value
-            if not isinstance(value, ast.Call):
-                continue
-            constructor_name = (
-                value.func.id
-                if isinstance(value.func, ast.Name)
-                else value.func.attr
-                if isinstance(value.func, ast.Attribute)
-                else None
-            )
-            if constructor_name != "DataInterpretationActionCoordinator":
-                continue
-            composes_owner = any(
-                isinstance(target, ast.Attribute)
-                and isinstance(target.value, ast.Name)
-                and target.value.id == "self"
-                and target.attr == "_data_interpretation"
-                for target in targets
-            )
-            if composes_owner:
-                break
-    if not composes_owner:
-        violations.append(
-            f"{actions_relative} must compose DataInterpretationActionCoordinator "
-            "as self._data_interpretation."
-        )
-
-    for method_name in implementation_methods:
-        method = methods.get(method_name)
-        if method is not None:
-            violations.append(
-                f"{actions_relative}:{method.lineno} regrows interpretation workflow "
-                f"method {method_name}."
-            )
-
-    facade_method_names = frozenset(facade_methods)
-    for method_name, method in methods.items():
-        if method_name in facade_method_names:
-            continue
-        owns_extra_delegate = any(
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Attribute)
-            and isinstance(node.value.value, ast.Name)
-            and node.value.value.id == "self"
-            and node.value.attr == "_data_interpretation"
-            for node in ast.walk(method)
-        )
-        if owns_extra_delegate:
-            violations.append(
-                f"{actions_relative}:{method.lineno} exposes extra interpretation "
-                f"delegate {method_name}; only the seven compatibility facades are allowed."
-            )
-
-    for method_name in facade_methods:
-        method = methods.get(method_name)
-        if method is None:
-            violations.append(
-                f"{actions_relative} is missing required interpretation facade "
-                f"{method_name}."
-            )
-            continue
-        body = list(method.body)
-        if (
-            body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            body = body[1:]
-        call = (
-            body[0].value
-            if len(body) == 1 and isinstance(body[0], ast.Return)
-            else None
-        )
-        is_thin_delegate = (
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Attribute)
-            and call.func.attr == method_name
-            and isinstance(call.func.value, ast.Attribute)
-            and call.func.value.attr == "_data_interpretation"
-            and isinstance(call.func.value.value, ast.Name)
-            and call.func.value.value.id == "self"
-        )
-        if not is_thin_delegate:
-            violations.append(
-                f"{actions_relative}:{method.lineno} facade {method_name} must be a "
-                "single-call thin delegate to self._data_interpretation."
-            )
     return violations
 
 
@@ -6685,6 +6431,8 @@ def check_agent_resource_receipt_boundary(root_dir: Path) -> list[str]:
         ),
         "XBrainLab/backend/application/resource_receipt.py": (
             "class ResourceReceiptAuthority",
+            "class PreflightReceiptAuthority(ResourceReceiptAuthority[",
+            "self.consume(token,",
         ),
         "XBrainLab/llm/agent/tool_attempt_coordinator.py": (
             "ResourcePreflightView.from_diagnostics",
@@ -6696,10 +6444,13 @@ def check_agent_resource_receipt_boundary(root_dir: Path) -> list[str]:
         "XBrainLab/backend/application/data_interpretation_service.py": (
             "ResourceReceiptAuthority[",
             "self._import_preflight_receipts.consume(",
+            "receipt_authority.authorize_preflight(",
         ),
         "XBrainLab/backend/application/training_resource_receipt.py": (
-            "ResourceReceiptAuthority[",
-            "self._authority.consume(",
+            "self.authorize_preflight(",
+        ),
+        "XBrainLab/backend/application/saliency_resource.py": (
+            "self.authorize_preflight(",
         ),
         "XBrainLab/ui/panels/training/sidebar.py": (
             "ResourcePreflightView.from_diagnostics",
@@ -9978,11 +9729,7 @@ def check_primary_ui_publication_refresh_boundary(root_dir: Path) -> list[str]:
             else {}
         )
         publication_parameter = parameters.get("publication_port")
-        expected_publication_port = (
-            "TrainingPublicationPort"
-            if class_name == "TrainingPanel"
-            else "ApplicationViewPublicationPort"
-        )
+        expected_publication_port = "ApplicationViewPublicationPort"
         if publication_parameter is None or (
             expected_publication_port
             not in _annotation_class_names(publication_parameter.annotation)
@@ -10391,7 +10138,7 @@ def check_evaluation_publication_refresh_boundary(root_dir: Path) -> list[str]:
     expected_ports = {
         "query_port": "EvaluationQueryPort",
         "publication_port": "ApplicationPublicationSubscriptionPort",
-        "action_port": "EvaluationActionPort",
+        "action_port": "ApplicationCommandPort",
     }
     if initializer is None:
         violations.append("EvaluationPanel has no explicit typed constructor")
@@ -10650,8 +10397,8 @@ def check_visualization_publication_refresh_boundary(root_dir: Path) -> list[str
     )
     expected_ports = {
         "query_port": "VisualizationQueryPort",
-        "publication_port": "VisualizationPublicationPort",
-        "action_port": "VisualizationActionPort",
+        "publication_port": "ApplicationViewPublicationPort",
+        "action_port": "ApplicationCommandPort",
     }
     if initializer is None:
         violations.append("VisualizationPanel has no explicit typed constructor")

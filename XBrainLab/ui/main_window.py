@@ -1159,12 +1159,10 @@ class MainWindow(QMainWindow):
             raise RuntimeError("Workflow panels must be created on the GUI thread")
 
         spec = _PANEL_SPECS[index]
+        materialized = self._materialized_panel(index)
+        if materialized is not None or index in self._loaded_panel_indices:
+            return materialized
         existing = getattr(self, spec.attr, None)
-        if index in self._loaded_panel_indices:
-            return existing
-        if existing is not None and not isinstance(existing, _LazyPanelPlaceholder):
-            self._loaded_panel_indices.add(index)
-            return existing
         if self.stack.count() <= index:
             return existing
 

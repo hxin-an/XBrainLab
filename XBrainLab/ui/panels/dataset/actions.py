@@ -4,13 +4,9 @@ Provides logic for importing EEG data files, applying labels, and managing
 event filtering.
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
-from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
-    QFileDialog,
     QInputDialog,
     QMenu,
 )
@@ -24,46 +20,23 @@ from XBrainLab.backend.application.commands import (
 from XBrainLab.backend.application.view_publication import InterpretationReviewIdentity
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-    CommandReviewContext,
-    application_ui_runtime,
     blocked_reason,
-    cancel_application_operation,
     execute_application_command,
-    execute_application_command_async,
-    get_application_operation,
-    get_application_view_publication,
-    get_command_capability,
     get_command_review_context,
     has_real_application_context,
     is_stale_publication_result,
 )
-from XBrainLab.ui.async_command_runner import qt_object_deleted
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
     show_error,
     show_warning,
 )
-from XBrainLab.ui.components.user_error_presentation import (
-    UnexpectedErrorContext,
-    present_unexpected_error,
-)
 from XBrainLab.ui.interaction_outcome import (
     InteractionOutcome,
-    reserve_interaction_continuation,
 )
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
-    DataInterpretationActionBindings,
     DataInterpretationActionCoordinator,
-)
-from XBrainLab.ui.status import show_status_message
-
-DataInterpretationPreviewDialog: Any | None = None
-BidsSubjectSelectionDialog: Any | None = None
-EegSourceChooserDialog: Any | None = None
-
-_DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE = (
-    "Data interpretation availability is unavailable right now."
 )
 
 
@@ -81,39 +54,6 @@ class DatasetTableSelection:
 
     publication_generation: int
     rows: tuple[DatasetTableRowIdentity, ...]
-
-
-def _data_interpretation_preview_dialog_class():
-    patched = globals()["DataInterpretationPreviewDialog"]
-    if patched is not None:
-        return patched
-    from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (  # noqa: PLC0415
-        DataInterpretationPreviewDialog,
-    )
-
-    return DataInterpretationPreviewDialog
-
-
-def _bids_subject_selection_dialog_class():
-    patched = globals()["BidsSubjectSelectionDialog"]
-    if patched is not None:
-        return patched
-    from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (  # noqa: PLC0415
-        BidsSubjectSelectionDialog,
-    )
-
-    return BidsSubjectSelectionDialog
-
-
-def _eeg_source_chooser_dialog_class():
-    patched = globals()["EegSourceChooserDialog"]
-    if patched is not None:
-        return patched
-    from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (  # noqa: PLC0415
-        EegSourceChooserDialog,
-    )
-
-    return EegSourceChooserDialog
 
 
 class DatasetActionHandler:
@@ -135,70 +75,7 @@ class DatasetActionHandler:
 
         """
         self.panel = panel
-        self._data_interpretation = DataInterpretationActionCoordinator(
-            self,
-            source_chooser_dialog_class=_eeg_source_chooser_dialog_class,
-            preview_dialog_class=_data_interpretation_preview_dialog_class,
-            bids_subject_dialog_class=_bids_subject_selection_dialog_class,
-            bindings=DataInterpretationActionBindings(
-                show_warning=lambda *args, **kwargs: show_warning(*args, **kwargs),
-                show_error=lambda *args, **kwargs: show_error(*args, **kwargs),
-                ask_confirmation=lambda *args, **kwargs: ask_confirmation(
-                    *args, **kwargs
-                ),
-                file_dialog=lambda: QFileDialog,
-                single_shot=lambda *args, **kwargs: QTimer.singleShot(
-                    *args,
-                    **kwargs,
-                ),
-                application_ui_runtime=lambda *args, **kwargs: (
-                    application_ui_runtime(*args, **kwargs)
-                ),
-                blocked_reason=lambda *args, **kwargs: blocked_reason(
-                    *args,
-                    **kwargs,
-                ),
-                cancel_application_operation=lambda *args, **kwargs: (
-                    cancel_application_operation(*args, **kwargs)
-                ),
-                execute_application_command_async=lambda *args, **kwargs: (
-                    execute_application_command_async(*args, **kwargs)
-                ),
-                get_application_operation=lambda *args, **kwargs: (
-                    get_application_operation(*args, **kwargs)
-                ),
-                get_application_view_publication=lambda *args, **kwargs: (
-                    get_application_view_publication(*args, **kwargs)
-                ),
-                get_command_capability=lambda *args, **kwargs: (
-                    get_command_capability(*args, **kwargs)
-                ),
-                get_command_review_context=lambda *args, **kwargs: (
-                    get_command_review_context(*args, **kwargs)
-                ),
-                has_real_application_context=lambda *args, **kwargs: (
-                    has_real_application_context(*args, **kwargs)
-                ),
-                is_stale_publication_result=lambda result: (
-                    is_stale_publication_result(result)
-                ),
-                present_unexpected_error=lambda *args, **kwargs: (
-                    present_unexpected_error(*args, **kwargs)
-                ),
-                qt_object_deleted=lambda obj: qt_object_deleted(obj),
-                reserve_interaction_continuation=lambda: (
-                    reserve_interaction_continuation()
-                ),
-            ),
-        )
-
-    def _show_status(self, message: str, timeout_ms: int = 7000) -> None:
-        show_status_message(self.panel, message, timeout_ms)
-
-    @property
-    def main_window(self):
-        """Top-level window for lifecycle-only UI continuation checks."""
-        return getattr(self.panel, "main_window", None)
+        self._data_interpretation = DataInterpretationActionCoordinator(panel)
 
     def import_data(self) -> InteractionOutcome:
         return self._data_interpretation.import_data()
@@ -216,50 +93,6 @@ class DatasetActionHandler:
 
     def reload_interpretation_recipe(self):
         return self._data_interpretation.reload_interpretation_recipe()
-
-    def _execute_interpretation_command_async(
-        self,
-        command,
-        *,
-        on_result: Callable[[Any], InteractionOutcome | None],
-        error_title: str,
-        expected_publication_generation: int | None = None,
-        blocked_title: str = "Interpretation Blocked",
-        unexpected_error_context: UnexpectedErrorContext = (
-            UnexpectedErrorContext.DATA_INTERPRETATION_REVIEW
-        ),
-    ) -> InteractionOutcome | None:
-        return self._data_interpretation._execute_interpretation_command_async(
-            command,
-            on_result=on_result,
-            error_title=error_title,
-            expected_publication_generation=expected_publication_generation,
-            blocked_title=blocked_title,
-            unexpected_error_context=unexpected_error_context,
-        )
-
-    def _interaction_failure_outcome(
-        self,
-        result,
-        message: str,
-    ) -> InteractionOutcome:
-        return self._data_interpretation._interaction_failure_outcome(result, message)
-
-    def _save_interpretation_recipe(
-        self,
-        *,
-        on_complete: Callable[[str], None] | None = None,
-        review_context: CommandReviewContext | None = None,
-        review_context_resolved: bool = False,
-    ) -> bool:
-        return self._data_interpretation._save_interpretation_recipe(
-            on_complete=on_complete,
-            review_context=review_context,
-            review_context_resolved=review_context_resolved,
-        )
-
-    def _recipe_save_block_reason(self) -> str | None:
-        return self._data_interpretation._recipe_save_block_reason()
 
     def show_context_menu(self, pos):
         menu = QMenu(self.panel)

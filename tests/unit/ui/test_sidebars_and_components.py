@@ -241,7 +241,7 @@ class TestPreprocessSidebar:
             ) as sync_execute,
         ):
             MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (1.0, 40.0, [50.0])
+            MockDlg.return_value.get_result.return_value = (1.0, 40.0, [50.0])
             sidebar.open_filtering()
 
         assert len(async_calls) == 1
@@ -274,7 +274,7 @@ class TestPreprocessSidebar:
             ) as execute_async,
         ):
             dialog.return_value.exec.return_value = True
-            dialog.return_value.get_params.return_value = (1.0, 40.0, [50.0])
+            dialog.return_value.get_result.return_value = (1.0, 40.0, [50.0])
 
             sidebar.open_filtering()
 
@@ -332,7 +332,7 @@ class TestPreprocessSidebar:
             ),
         ):
             dialog.return_value.exec.return_value = True
-            dialog.return_value.get_params.return_value = ["Cz"]
+            dialog.return_value.get_result.return_value = ["Cz"]
 
             sidebar.open_rereference()
 
@@ -356,7 +356,7 @@ class TestPreprocessSidebar:
             ) as mock_warning,
         ):
             MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (
+            MockDlg.return_value.get_result.return_value = (
                 (None, 0),
                 ["left", "right"],
                 -0.5,
@@ -406,7 +406,7 @@ class TestPreprocessSidebar:
             ),
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_params.return_value = (
+            dialog.return_value.get_result.return_value = (
                 None,
                 ["left"],
                 -0.5,
@@ -464,7 +464,7 @@ class TestPreprocessSidebar:
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_error"),
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_params.return_value = (
+            dialog.return_value.get_result.return_value = (
                 None,
                 ["left"],
                 -0.5,
@@ -491,7 +491,7 @@ class TestPreprocessSidebar:
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning"),
         ):
             MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (
+            MockDlg.return_value.get_result.return_value = (
                 (None, 0),
                 ["left", "right"],
                 -0.5,
@@ -527,7 +527,7 @@ class TestPreprocessSidebar:
             ) as mock_warning,
         ):
             MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (
+            MockDlg.return_value.get_result.return_value = (
                 (None, 0),
                 ["left", "right"],
                 -0.5,
@@ -644,7 +644,7 @@ class TestPreprocessSidebar:
             patch.object(sidebar, "_handle_epoch_command_success") as success,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_params.return_value = (
+            dialog.return_value.get_result.return_value = (
                 None,
                 ["left"],
                 -0.5,

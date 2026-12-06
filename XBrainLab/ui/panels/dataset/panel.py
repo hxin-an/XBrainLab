@@ -149,13 +149,11 @@ class DatasetPanel(BasePanel):
 
     def _setup_bridges(self):
         """Register the application-publication render bridge."""
-        if self._publication_port is not None:
-            self._create_bridge(
-                cast(Any, self._publication_port),
-                APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                self._on_application_view_publication_changed,
-            )
-            return
+        self._create_bridge(
+            cast(Any, self._publication_port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
 
     def rebind_application_publication_port(
         self,
@@ -208,29 +206,10 @@ class DatasetPanel(BasePanel):
         self._last_application_revision = publication.revision
 
     def _read_application_publication(self) -> ApplicationViewPublication | None:
-        pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision > self._last_application_revision:
-            self._application_view_publication = pending
-            return pending
-        port = self._publication_port
-        if port is None:
-            return get_application_view_publication(self)
-        try:
-            publication = port.get_view_publication()
-        except Exception:
-            logger.error(
-                "Dataset application publication is unavailable.",
-                exc_info=True,
-            )
-            self._application_view_publication = None
-            return None
-        if not is_valid_application_view_publication(publication):
-            self._application_view_publication = None
-            return None
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision >= self._last_application_revision:
-            self._application_view_publication = typed_publication
-        return self._application_view_publication
+        return self._read_panel_publication(
+            self._publication_port,
+            fallback=lambda: get_application_view_publication(self),
+        )
 
     def cleanup(self) -> None:
         """Cancel queued publication work before releasing observer bridges."""

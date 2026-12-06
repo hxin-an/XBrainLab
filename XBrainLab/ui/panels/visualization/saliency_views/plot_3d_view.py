@@ -42,12 +42,14 @@ from XBrainLab.backend.application.state import (
     SaliencyMethodCoverageSnapshot,
 )
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.ui.async_command_runner import qt_object_deleted
 from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.styles.theme import Theme
 
 from .base_saliency_view import (
     SALIENCY_PREPARATION_FAILED_TEXT,
     SALIENCY_RENDER_FAILED_TEXT,
+    _checked_saliency_coverage,
     _start_worker_atomically,
     _worker_start_failure_message,
 )
@@ -245,12 +247,7 @@ class Saliency3DPlotWidget(QWidget):
         coverage: SaliencyMethodCoverageSnapshot | None,
     ) -> None:
         """Receive coverage from the parent Application publication."""
-        if coverage is not None and not isinstance(
-            coverage,
-            SaliencyMethodCoverageSnapshot,
-        ):
-            raise TypeError("saliency coverage publication is invalid")
-        self._saliency_coverage = coverage
+        self._saliency_coverage = _checked_saliency_coverage(coverage)
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -560,7 +557,7 @@ class Saliency3DPlotWidget(QWidget):
                 publication_generation is None
                 or publication_generation == self._current_publication_generation
             )
-            and not self._qt_object_deleted(self)
+            and not qt_object_deleted(self)
         )
 
     def update_plot(
@@ -575,7 +572,7 @@ class Saliency3DPlotWidget(QWidget):
         if not isinstance(publication, SaliencyRenderPublication):
             message = "saliency render publication is invalid"
             logger.error("Error initializing 3D plot: %s", message)
-            if not self._qt_object_deleted(self):
+            if not qt_object_deleted(self):
                 self.show_error(message)
             return
         reserved_scene_key = None
@@ -668,7 +665,7 @@ class Saliency3DPlotWidget(QWidget):
             if self._active_scene_key == reserved_scene_key:
                 self._active_scene_key = None
             logger.error("Error initializing 3D plot: %s", e, exc_info=True)
-            if not self._qt_object_deleted(self):
+            if not qt_object_deleted(self):
                 self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
 
     def _sync_class_coverage(
@@ -713,7 +710,7 @@ class Saliency3DPlotWidget(QWidget):
             request_id = self._invalidate_async_requests()
         elif not self._is_current_request(request_id, publication_generation):
             return
-        if self.plotter_widget is None or self._qt_object_deleted(self.plotter_widget):
+        if self.plotter_widget is None or qt_object_deleted(self.plotter_widget):
             self._display_message("Preparing 3D view...")
         if self._has_active_background_worker():
             self._pending_worker_start = lambda: self._start_3d_engine_worker(
@@ -869,9 +866,7 @@ class Saliency3DPlotWidget(QWidget):
                     publication,
                     (prepared_engine, prepared_channel_count),
                 )
-            if self.plotter_widget is None or self._qt_object_deleted(
-                self.plotter_widget
-            ):
+            if self.plotter_widget is None or qt_object_deleted(self.plotter_widget):
                 if not self._clear_plot_widgets():
                     return
                 self.plotter_widget = cast(
@@ -896,7 +891,7 @@ class Saliency3DPlotWidget(QWidget):
             logger.exception("Could not initialize the 3D saliency geometry.")
             if self._is_current_request(request_id, publication_generation):
                 self._active_scene_key = None
-            if not self._qt_object_deleted(self):
+            if not qt_object_deleted(self):
                 self.show_error(
                     _worker_start_failure_message(
                         "3D geometry renderer",
@@ -945,7 +940,7 @@ class Saliency3DPlotWidget(QWidget):
         if (
             not self._is_current_request(request_id, publication_generation)
             or self.plotter_widget is not plotter_widget
-            or self._qt_object_deleted(plotter_widget)
+            or qt_object_deleted(plotter_widget)
         ):
             return
         self._do_3d_plot(
@@ -964,7 +959,7 @@ class Saliency3DPlotWidget(QWidget):
         publication_generation: int | None = None,
     ):
         try:
-            if self._qt_object_deleted(self) or self._qt_object_deleted(
+            if qt_object_deleted(self) or qt_object_deleted(
                 self.plotter_widget,
             ):
                 return
@@ -989,7 +984,7 @@ class Saliency3DPlotWidget(QWidget):
                 request_id,
                 publication_generation,
             )
-            if not self._qt_object_deleted(self):
+            if not qt_object_deleted(self):
                 self.show_error(SALIENCY_RENDER_FAILED_TEXT)
 
     def _clear_active_scene_key_for_current_render(
@@ -1074,22 +1069,22 @@ class Saliency3DPlotWidget(QWidget):
             self._orientation_refresh_timer.isActive()
             or self._closed
             or self._shutdown_requested
-            or self._qt_object_deleted(self)
+            or qt_object_deleted(self)
         ):
             return
         scene = self._saliency_scene
         plotter = self.plotter_widget
-        if scene is None or plotter is None or self._qt_object_deleted(plotter):
+        if scene is None or plotter is None or qt_object_deleted(plotter):
             return
         self._orientation_refresh_timer.start(0)
 
     def _refresh_orientation_widget_after_layout(self) -> None:
         """Refresh only the current, live scene after the queued Qt layout pass."""
-        if self._closed or self._shutdown_requested or self._qt_object_deleted(self):
+        if self._closed or self._shutdown_requested or qt_object_deleted(self):
             return
         scene = self._saliency_scene
         plotter = self.plotter_widget
-        if scene is None or plotter is None or self._qt_object_deleted(plotter):
+        if scene is None or plotter is None or qt_object_deleted(plotter):
             return
         refresh = getattr(scene, "refresh_orientation_widget", None)
         if callable(refresh):
@@ -1102,15 +1097,6 @@ class Saliency3DPlotWidget(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._queue_orientation_refresh()
-
-    @staticmethod
-    def _qt_object_deleted(obj) -> bool:
-        if obj is None:
-            return False
-        try:
-            return bool(sip.isdeleted(obj))
-        except (AttributeError, TypeError, RuntimeError):
-            return False
 
     @staticmethod
     def _interactive_3d_runtime_available() -> tuple[bool | None, str]:
@@ -1392,7 +1378,7 @@ class Saliency3DPlotWidget(QWidget):
         if (
             not self._deferred_delete_blocked
             or self._handling_deferred_delete
-            or self._qt_object_deleted(self)
+            or qt_object_deleted(self)
         ):
             return
         self._deferred_delete_blocked = False

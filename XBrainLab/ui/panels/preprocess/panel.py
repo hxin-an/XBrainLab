@@ -81,12 +81,11 @@ class PreprocessPanel(BasePanel):
 
     def _setup_bridges(self):
         """Register the revisioned application-publication bridge."""
-        if self._publication_port is not None:
-            self._create_bridge(
-                cast(Observable, self._publication_port),
-                APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                self._on_application_view_publication_changed,
-            )
+        self._create_bridge(
+            cast("Observable | None", self._publication_port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
 
     def _on_application_view_publication_changed(
         self,
@@ -111,31 +110,6 @@ class PreprocessPanel(BasePanel):
         publication: ApplicationViewPublication,
     ) -> None:
         self._last_application_revision = publication.revision
-
-    def _read_application_publication(self) -> ApplicationViewPublication | None:
-        pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision > self._last_application_revision:
-            self._application_view_publication = pending
-            return pending
-        port = self._publication_port
-        if port is None:
-            return None
-        try:
-            publication = port.get_view_publication()
-        except Exception:
-            logger.error(
-                "Preprocess application publication is unavailable.",
-                exc_info=True,
-            )
-            self._application_view_publication = None
-            return None
-        if not is_valid_application_view_publication(publication):
-            self._application_view_publication = None
-            return None
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision >= self._last_application_revision:
-            self._application_view_publication = typed_publication
-        return self._application_view_publication
 
     def _application_publication_for_controls(
         self,
@@ -209,7 +183,7 @@ class PreprocessPanel(BasePanel):
 
     def _update_panel_content(self, *args):
         """Refresh the sidebar, history, and preview from application truth."""
-        application_publication = self._read_application_publication()
+        application_publication = self._read_panel_publication(self._publication_port)
         # Update Sidebar
         if hasattr(self, "sidebar"):
             self.sidebar.update_sidebar(publication=application_publication)
