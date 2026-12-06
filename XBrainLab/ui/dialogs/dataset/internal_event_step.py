@@ -16,6 +16,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.event_semantics import internal_event_code_from_row
+
 if TYPE_CHECKING:
     from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
         DataImportWizardStepHostProtocol,
@@ -39,7 +41,6 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         self._event_detail_widgets.append(group_title)
 
         candidate_rows = self._internal_candidate_label_event_rows()
-        not_used_rows = self._internal_not_used_event_rows()
 
         summary = QLabel(self._internal_event_summary_text())
         summary.setObjectName("DataImportInternalSummaryLine")
@@ -514,7 +515,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             for raw in raw_rows:
                 if not isinstance(raw, dict):
                     continue
-                code = self._internal_event_code_from_row(raw)
+                code = internal_event_code_from_row(raw)
                 if not code:
                     continue
                 if self._internal_event_user_roles.get(code) == "not a label":
@@ -600,7 +601,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         for raw in raw_rows:
             if not isinstance(raw, dict):
                 continue
-            code = self._internal_event_code_from_row(raw)
+            code = internal_event_code_from_row(raw)
             if not code:
                 continue
             rows.append(
@@ -625,7 +626,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         for raw in raw_rows:
             if not isinstance(raw, dict):
                 continue
-            code = self._internal_event_code_from_row(raw)
+            code = internal_event_code_from_row(raw)
             if not code:
                 continue
             rows.append(
@@ -643,24 +644,6 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             "inside_eeg_events"
         )
         return dict(payload) if isinstance(payload, dict) else {}
-
-    @staticmethod
-    def _internal_event_code_from_row(row: dict[str, Any]) -> str:
-        for key in (
-            "event_code",
-            "original_event_code",
-            "original_code",
-            "original_label",
-            "value",
-            "raw_value",
-            "code",
-            "label",
-            "event_label",
-        ):
-            value = str(row.get(key) or "").strip()
-            if value:
-                return value
-        return ""
 
     def _event_coverage_text(self, row: dict[str, Any]) -> str:
         coverage = str(row.get("coverage") or "").strip()
@@ -715,7 +698,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         rows = self._target_eeg_event_rows()
         choices: list[tuple[str, str]] = []
         for row in sorted(rows, key=self._target_event_sort_key):
-            code = self._internal_event_code_from_row(row)
+            code = internal_event_code_from_row(row)
             if not code:
                 continue
             count = self._event_count_text(row)
@@ -739,7 +722,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         if not target:
             return {}
         for row in self._target_eeg_event_rows():
-            if self._internal_event_code_from_row(row) == target:
+            if internal_event_code_from_row(row) == target:
                 return row
         return {}
 
@@ -756,7 +739,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             rank = 3
         else:
             rank = 2
-        return (rank, self._internal_event_code_from_row(row).casefold())
+        return (rank, internal_event_code_from_row(row).casefold())
 
     def _default_event_coverage_text(self) -> str:
         file_count = len(self._selected_eeg_file_names())
@@ -767,7 +750,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         row: dict[str, Any],
         payload: dict[str, Any],
     ) -> str:
-        code = self._internal_event_code_from_row(row)
+        code = internal_event_code_from_row(row)
         if code in self._internal_class_name_edits:
             return self._internal_class_name_edits[code]
         if payload.get("names_reliable") is False:

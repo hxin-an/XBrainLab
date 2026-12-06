@@ -8,6 +8,8 @@ from dataclasses import fields as dc_fields
 from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.event_semantics import internal_event_code_from_row
+
 from . import data_interpretation_internal_events as _internal_events
 from .brainvision_preflight import brainvision_parser_dependencies
 from .data_interpretation_bids import review_strict_bids_event_runs
@@ -17,6 +19,7 @@ from .data_interpretation_bids_resources import (
     bids_eeg_json_resources_by_recording,
     bids_events_json_resource_paths,
 )
+from .data_interpretation_choice_schema import nested_string_mapping, string_mapping
 from .data_interpretation_content_identity import build_review_content_identity
 from .data_interpretation_event_values import derive_class_views
 from .data_interpretation_label_carriers import (
@@ -133,7 +136,7 @@ def resolve_interpretation_resource_scope(
 ) -> InterpretationResourceScope:
     """Resolve preview paths without reading EEG or label payloads."""
     choices = dict(choices or {})
-    eeg_file_remap = _string_mapping(choices.get("eeg_file_remap"))
+    eeg_file_remap = string_mapping(choices.get("eeg_file_remap"))
     raw_selected_files = [
         str(item)
         for item in choices.get("eeg_files", choices.get("selected_eeg_files", []))
@@ -251,7 +254,7 @@ def build_interpretation_candidate(
     sidecar_reader = bids_events_json_reader or BidsEventsJsonReader.from_paths(
         resource_scope.bids_events_json_files,
     )
-    eeg_file_remap = _string_mapping(choices.get("eeg_file_remap"))
+    eeg_file_remap = string_mapping(choices.get("eeg_file_remap"))
     raw_selected_files = [
         str(item)
         for item in choices.get("eeg_files", choices.get("selected_eeg_files", []))
@@ -263,17 +266,17 @@ def build_interpretation_candidate(
     confirmation_items: list[str] = []
     event_roles: dict[str, str] = {}
     skip_labels = bool(choices.get("skip_labels"))
-    legacy_class_map = {} if skip_labels else _string_mapping(choices.get("class_map"))
+    legacy_class_map = {} if skip_labels else string_mapping(choices.get("class_map"))
     class_map: dict[str, str] = {}
     run_event_mappings = (
         {}
         if skip_labels
-        else _nested_string_mapping(
+        else nested_string_mapping(
             _remapped_per_file_choices(
                 choices.get("run_event_mappings"),
                 {
                     **eeg_file_remap,
-                    **_string_mapping(choices.get("label_carrier_remap")),
+                    **string_mapping(choices.get("label_carrier_remap")),
                 },
                 known_paths=[
                     *(raw_selected_files or scan.eeg_files),
@@ -340,7 +343,7 @@ def build_interpretation_candidate(
         path
         for path in _remapped_required_label_carriers(
             _string_list(choices.get("required_label_carriers")),
-            _string_mapping(choices.get("label_carrier_remap")),
+            string_mapping(choices.get("label_carrier_remap")),
         )
         if use_external_label_carriers
         and resolve_scan_path(path, known_label_carriers).status == "missing"
@@ -405,7 +408,7 @@ def build_interpretation_candidate(
                 "trial_type": "class label candidate",
             },
         )
-        event_roles.update(_string_mapping(choices.get("event_roles")))
+        event_roles.update(string_mapping(choices.get("event_roles")))
         internal_event_selection = {}
     else:
         extensions = {Path(item).suffix.lower() for item in materializable_files}
@@ -426,7 +429,7 @@ def build_interpretation_candidate(
         )
         if internal_event_review_context:
             event_roles["internal_events"] = "event role candidates"
-        event_roles.update(_string_mapping(choices.get("event_roles")))
+        event_roles.update(string_mapping(choices.get("event_roles")))
         explicit_internal_event_selection = isinstance(
             choices.get("internal_event_selection"),
             dict,
@@ -455,7 +458,7 @@ def build_interpretation_candidate(
                 "artifacts, or boundaries.",
             )
     if label_carrier_source == "embedded_events" and not class_map:
-        selection_class_map = _string_mapping(internal_event_selection.get("class_map"))
+        selection_class_map = string_mapping(internal_event_selection.get("class_map"))
         if selection_class_map:
             class_map = selection_class_map
             class_map_source = "internal_events"
@@ -474,7 +477,7 @@ def build_interpretation_candidate(
             or not internal_event_selection.get("label_event_codes")
             or set(class_map)
             != set(internal_event_selection.get("label_event_codes", []))
-            or class_map != _string_mapping(internal_event_selection.get("class_map"))
+            or class_map != string_mapping(internal_event_selection.get("class_map"))
         ):
             blocked_reasons.append(
                 "Review all observed internal events and provide a class name "
@@ -798,29 +801,6 @@ def _metadata_for_selected_files(
     ]
 
 
-def _string_mapping(payload: Any) -> dict[str, str]:
-    """Return a cleaned string mapping from a user-choice payload."""
-    if not isinstance(payload, dict):
-        return {}
-    return {
-        str(key): str(value).strip()
-        for key, value in payload.items()
-        if str(value).strip()
-    }
-
-
-def _nested_string_mapping(payload: Any) -> dict[str, dict[str, str]]:
-    """Return cleaned nested string mappings from review choices."""
-    if not isinstance(payload, dict):
-        return {}
-    result: dict[str, dict[str, str]] = {}
-    for outer_key, inner_payload in payload.items():
-        inner = _string_mapping(inner_payload)
-        if inner:
-            result[str(outer_key)] = inner
-    return result
-
-
 def _internal_event_selection(
     internal_event_preview: dict[str, Any],
     payload: Any,
@@ -835,7 +815,7 @@ def _internal_event_selection(
     has_explicit_class_map = "class_map" in explicit
     selected = _string_list(explicit.get("label_event_codes"))
     not_label = _string_list(explicit.get("not_label_event_codes"))
-    class_map = _string_mapping(explicit.get("class_map"))
+    class_map = string_mapping(explicit.get("class_map"))
     if not selected and not has_explicit_selected:
         selected = _internal_event_codes(
             internal_event_preview.get("candidate_label_events")
@@ -907,7 +887,7 @@ def _internal_event_selection_is_complete(
         or selected | not_selected != observed
     ):
         return False
-    class_map = _string_mapping(explicit_selection.get("class_map"))
+    class_map = string_mapping(explicit_selection.get("class_map"))
     if not all(str(class_map.get(code) or "").strip() for code in selected):
         return False
     if not isinstance(explicit_roles, dict):
@@ -938,7 +918,7 @@ def _internal_event_counts(internal_event_preview: dict[str, Any]) -> dict[str, 
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            code = _internal_event_code_from_row(row)
+            code = internal_event_code_from_row(row)
             if not code:
                 continue
             raw_count: Any = row.get(
@@ -960,7 +940,7 @@ def _internal_event_codes(rows: Any) -> list[str]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        code = _internal_event_code_from_row(row)
+        code = internal_event_code_from_row(row)
         if code and code not in codes:
             codes.append(code)
     return codes
@@ -986,7 +966,7 @@ def _not_label_event_sort_key(row: dict[str, Any]) -> tuple[int, tuple[int, int 
         rank = 2
     else:
         rank = 3
-    return (rank, _event_code_sort_key(_internal_event_code_from_row(row)))
+    return (rank, _event_code_sort_key(internal_event_code_from_row(row)))
 
 
 def _class_map_from_internal_event_rows(rows: Any) -> dict[str, str]:
@@ -996,29 +976,11 @@ def _class_map_from_internal_event_rows(rows: Any) -> dict[str, str]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        code = _internal_event_code_from_row(row)
+        code = internal_event_code_from_row(row)
         label = str(row.get("class_name") or row.get("name") or "").strip()
         if code and label:
             result[code] = label
     return result
-
-
-def _internal_event_code_from_row(row: dict[str, Any]) -> str:
-    for key in (
-        "event_code",
-        "original_event_code",
-        "original_code",
-        "original_label",
-        "value",
-        "raw_value",
-        "code",
-        "label",
-        "event_label",
-    ):
-        value = str(row.get(key) or "").strip()
-        if value:
-            return value
-    return ""
 
 
 def _sorted_event_codes(values: Any) -> list[str]:
@@ -1097,7 +1059,7 @@ def _required_label_carriers_missing_from_scan(
         choices.get("skip_labels")
     ):
         return []
-    remap = _string_mapping(choices.get("label_carrier_remap"))
+    remap = string_mapping(choices.get("label_carrier_remap"))
     required = _remapped_required_label_carriers(
         _string_list(choices.get("required_label_carriers")),
         remap,
@@ -1161,7 +1123,7 @@ def _remapped_label_carrier_choices(
     remap_payload: Any,
 ) -> dict[str, dict[str, str]]:
     choices = _normalize_label_carrier_choices(payload)
-    remap = _string_mapping(remap_payload)
+    remap = string_mapping(remap_payload)
     if not choices or not remap:
         return choices
     result: dict[str, dict[str, str]] = {}
@@ -1216,9 +1178,9 @@ def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:
     metadata_overrides = choices.get("metadata_overrides")
     if isinstance(metadata_overrides, dict) and metadata_overrides:
         traces.append("choices:metadata_overrides")
-    if not skip_labels and _string_mapping(choices.get("class_map")):
+    if not skip_labels and string_mapping(choices.get("class_map")):
         traces.append("choices:class_map")
-    if not skip_labels and _string_mapping(choices.get("event_roles")):
+    if not skip_labels and string_mapping(choices.get("event_roles")):
         traces.append("choices:event_roles")
     use_external_label_carriers = (
         _label_carrier_source_choice(choices) != "embedded_events" and not skip_labels
@@ -1236,11 +1198,11 @@ def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:
         traces.append("choices:excluded_label_carriers")
     if skip_labels:
         traces.append("choices:skip_labels")
-    if _string_mapping(choices.get("eeg_file_remap")):
+    if string_mapping(choices.get("eeg_file_remap")):
         traces.append("choices:eeg_file_remap")
-    if not skip_labels and _string_mapping(choices.get("label_carrier_remap")):
+    if not skip_labels and string_mapping(choices.get("label_carrier_remap")):
         traces.append("choices:label_carrier_remap")
-    if not skip_labels and _nested_string_mapping(choices.get("run_event_mappings")):
+    if not skip_labels and nested_string_mapping(choices.get("run_event_mappings")):
         traces.append("choices:run_event_mappings")
     if not skip_labels and isinstance(choices.get("internal_event_selection"), dict):
         traces.append("choices:internal_event_selection")

@@ -21,6 +21,25 @@ _GDF_EVENT_SEMANTICS: dict[str, dict[str, str]] = {
 }
 
 
+def internal_event_code_from_row(row: dict[str, Any]) -> str:
+    """Read a preview row using the import format's event-code field precedence."""
+    for key in (
+        "event_code",
+        "original_event_code",
+        "original_code",
+        "original_label",
+        "value",
+        "raw_value",
+        "code",
+        "label",
+        "event_label",
+    ):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def gdf_event_semantic(code: str, suffixes: set[str]) -> dict[str, str] | None:
     """Return a standard GDF event role when every source is a GDF file."""
     normalized_suffixes = {str(suffix).casefold() for suffix in suffixes}

@@ -23,6 +23,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.event_semantics import internal_event_code_from_row
+
 if TYPE_CHECKING:
     from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
         DataImportWizardStepHostProtocol,
@@ -1310,7 +1312,7 @@ class LabelPlacementStepMixin(DataImportWizardStepHostProtocol):
         }
         result: list[tuple[str, ...]] = []
         for event in self._target_eeg_event_rows():
-            code = self._internal_event_code_from_row(event)
+            code = internal_event_code_from_row(event)
             if not code or code in used:
                 continue
             result.append(
@@ -2081,9 +2083,9 @@ class LabelPlacementStepMixin(DataImportWizardStepHostProtocol):
             if "class label" in str(row.get("use_as") or "").lower()
         ]
         candidate_codes = [
-            self._internal_event_code_from_row(row)
+            internal_event_code_from_row(row)
             for row in sorted(candidate_rows, key=self._target_event_sort_key)
-            if self._internal_event_code_from_row(row)
+            if internal_event_code_from_row(row)
         ]
         candidate_total = sum(
             self._event_count_value(row) or 0 for row in candidate_rows
@@ -2095,7 +2097,7 @@ class LabelPlacementStepMixin(DataImportWizardStepHostProtocol):
         ):
             if self._event_row_is_excluded(row):
                 continue
-            code = self._internal_event_code_from_row(row)
+            code = internal_event_code_from_row(row)
             if code and self._event_count_value(row) == label_rows:
                 return [code]
         return []

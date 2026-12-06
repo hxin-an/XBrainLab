@@ -10,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
+from .data_interpretation_choice_schema import nested_string_mapping, string_mapping
 from .data_interpretation_metadata import (
     FileMetadataResolution,
     file_metadata_from_dict,
@@ -192,8 +193,8 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         else [str(item) for item in payload.get("excluded_label_carriers", [])],
         validation_decision=str(payload.get("validation_decision", "safe")),
         confirmations=[str(item) for item in payload.get("confirmations", [])],
-        event_roles={} if skip_labels else _string_mapping(payload.get("event_roles")),
-        class_map={} if skip_labels else _string_mapping(payload.get("class_map")),
+        event_roles={} if skip_labels else string_mapping(payload.get("event_roles")),
+        class_map={} if skip_labels else string_mapping(payload.get("class_map")),
         internal_event_selection={}
         if skip_labels
         else dict(payload.get("internal_event_selection") or {})
@@ -201,7 +202,7 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         else {},
         run_event_mappings={}
         if skip_labels
-        else _nested_string_mapping(payload.get("run_event_mappings")),
+        else nested_string_mapping(payload.get("run_event_mappings")),
         label_imports=[]
         if skip_labels
         else [
@@ -530,27 +531,6 @@ def _merge_label_import_audit_choices(
                         else {}
                     ),
                 }
-
-
-def _string_mapping(payload: Any) -> dict[str, str]:
-    if not isinstance(payload, dict):
-        return {}
-    return {
-        str(key): str(value).strip()
-        for key, value in payload.items()
-        if str(value).strip()
-    }
-
-
-def _nested_string_mapping(payload: Any) -> dict[str, dict[str, str]]:
-    if not isinstance(payload, dict):
-        return {}
-    result: dict[str, dict[str, str]] = {}
-    for outer_key, inner_payload in payload.items():
-        inner = _string_mapping(inner_payload)
-        if inner:
-            result[str(outer_key)] = inner
-    return result
 
 
 def _serialize(value: Any) -> Any:
