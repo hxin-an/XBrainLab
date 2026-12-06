@@ -24,7 +24,6 @@ from XBrainLab.backend.dataset.split_audit import (
     split_preview_rows,
     split_protocols_for_config,
 )
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
 from XBrainLab.backend.utils.logger import logger
 
@@ -44,6 +43,7 @@ from .pipeline_transaction import (
 )
 from .results import ErrorType
 from .state import DatasetSplitLifecycle
+from .training_runtime import is_stale_pipeline_boundary_error
 
 HandlerResult = str | tuple[str, dict[str, Any]]
 _UNOBSERVED_EPOCH = object()
@@ -428,7 +428,7 @@ class DatasetGenerationCommandService:
             )
         except Exception as exc:
             rollback_errors: list[str] = []
-            stale_boundary = self._is_stale_pipeline_boundary_error(exc)
+            stale_boundary = is_stale_pipeline_boundary_error(exc)
             if not stale_boundary:
                 try:
                     self._pipeline_transaction.restore_training_startup_snapshot(
@@ -489,15 +489,6 @@ class DatasetGenerationCommandService:
             materialized=True,
             cache_reused=False,
             trainer_retired=trainer_retired,
-        )
-
-    @staticmethod
-    def _is_stale_pipeline_boundary_error(exc: Exception) -> bool:
-        if isinstance(exc, StaleTrainingPipelineMutationError):
-            return True
-        return bool(
-            isinstance(exc, PreconditionError)
-            and exc.diagnostics.get("code") == "training_pipeline_boundary_changed"
         )
 
     def discard_prepared_split(self) -> bool:

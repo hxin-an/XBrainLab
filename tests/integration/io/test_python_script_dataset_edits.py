@@ -19,7 +19,7 @@ from XBrainLab.script_execution import build_script_session
 
 
 def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
-    paths = [tmp_path / f"{name}-raw.fif" for name in ("first", "second", "third")]
+    paths = [tmp_path / f"{number}-raw.fif" for number in range(4)]
     for path in paths:
         _write_eeg(path)
     with closing(Session()) as original:
@@ -27,7 +27,11 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
         service = get_application_service(original.study)
         first = original.study.loaded_data_list[0].get_filepath()
         assert service.execute(ApplySmartParseCommand({first: ("Parsed", "-")})).ok
-        assert service.execute(RemoveFilesCommand(indices=[1])).ok
+        assert service.execute(RemoveFilesCommand(indices=[1, 3, 1, -1, 99])).ok
+        assert [r.get_filepath() for r in original.study.loaded_data_list] == [
+            str(paths[0]),
+            str(paths[2]),
+        ]
         assert service.execute(
             UpdateMetadataCommand(index=1, subject="P.02", session="Visit B")
         ).ok

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.dataset.data_splitter import DEFAULT_SPLIT_SEED
 from XBrainLab.backend.dataset.option import SplitUnit
+from XBrainLab.backend.services.dataset_state_service import retained_recordings
 from XBrainLab.backend.training_state_contract import PostTrainingSaliencyPhase
 
 from .commands import (
@@ -221,9 +222,7 @@ def _project_recording_table(origin: ImportReplaySource) -> tuple[list[str], lis
     for edit in origin.table_edits:
         if isinstance(edit, RemoveFilesCommand):
             indices = [int(i) for i in edit.indices]
-            for index in sorted(set(indices), reverse=True):
-                if 0 <= index < len(retained):
-                    del retained[index]
+            retained = retained_recordings(retained, indices)
             table_calls.append(_session_call("remove_recordings", {"indices": indices}))
         elif isinstance(edit, ApplySmartParseCommand):
             result = DataTableCommandService.normalize_smart_parse_results(edit.results)

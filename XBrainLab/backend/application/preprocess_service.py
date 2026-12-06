@@ -8,7 +8,6 @@ from contextlib import suppress
 from math import isfinite
 from typing import Any
 
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.load_data import Raw
 from XBrainLab.backend.preprocessor.normalize import (
     NORMALIZATION_RUNTIME_KEY,
@@ -51,6 +50,7 @@ from .preprocess_preparation import (
 )
 from .resource_guard import RISK_UNKNOWN, ResourceChecker
 from .state import ApplicationStateSnapshot, InterpretationStateSnapshot
+from .training_runtime import is_stale_pipeline_boundary_error
 
 HandlerResult = str | tuple[str, dict[str, Any]]
 
@@ -212,9 +212,7 @@ class PreprocessCommandService:
                 publish=publish,
             )
         except BaseException as exc:
-            if isinstance(exc, Exception) and self._is_stale_pipeline_boundary_error(
-                exc
-            ):
+            if is_stale_pipeline_boundary_error(exc):
                 raise
             if not isinstance(exc, Exception):
                 with suppress(BaseException):
@@ -251,15 +249,6 @@ class PreprocessCommandService:
             raise
         message, diagnostics = self._normalize_handler_result(prepared.handler_result())
         return message, {**diagnostics, "trainer_cleared": trainer_retired}
-
-    @staticmethod
-    def _is_stale_pipeline_boundary_error(exc: Exception) -> bool:
-        if isinstance(exc, StaleTrainingPipelineMutationError):
-            return True
-        return bool(
-            isinstance(exc, PreconditionError)
-            and exc.diagnostics.get("code") == "training_pipeline_boundary_changed"
-        )
 
     def handle_preprocess(self, command: Command) -> HandlerResult:
         if not isinstance(command, PreprocessCommand):

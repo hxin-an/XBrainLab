@@ -17,7 +17,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.services.dataset_state_service import DatasetInterpretationPort
 
 from . import bids_dataset_index as bids_index_module
@@ -127,6 +126,7 @@ from .resource_receipt import (
 )
 from .results import ErrorType
 from .state import InterpretationStateSnapshot
+from .training_runtime import is_stale_pipeline_boundary_error
 
 HandlerResult = str | tuple[str, dict[str, Any]]
 
@@ -995,9 +995,7 @@ class DataInterpretationCommandService:
                 publish=publish,
             )
         except BaseException as exc:
-            if isinstance(exc, Exception) and self._is_stale_pipeline_boundary_error(
-                exc
-            ):
+            if is_stale_pipeline_boundary_error(exc):
                 raise
             if not isinstance(exc, Exception):
 
@@ -1091,15 +1089,6 @@ class DataInterpretationCommandService:
                     ),
                 },
             },
-        )
-
-    @staticmethod
-    def _is_stale_pipeline_boundary_error(exc: Exception) -> bool:
-        if isinstance(exc, StaleTrainingPipelineMutationError):
-            return True
-        return bool(
-            isinstance(exc, PreconditionError)
-            and exc.diagnostics.get("code") == "training_pipeline_boundary_changed"
         )
 
     def _ensure_apply_session_is_current(

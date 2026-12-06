@@ -7,7 +7,7 @@ from copy import copy
 from dataclasses import dataclass
 from math import isfinite
 from threading import RLock
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from XBrainLab.backend.application.owned_work import (
     owned_work_checkpoint,
@@ -16,6 +16,16 @@ from XBrainLab.backend.application.owned_work import (
 from XBrainLab.backend.exceptions import FileCorruptedError, UnsupportedFormatError
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.runtime_diagnostics import collect_runtime_diagnostics
+
+_Row = TypeVar("_Row")
+
+
+def retained_recordings(
+    rows: Sequence[_Row], removed_indices: Sequence[int]
+) -> list[_Row]:
+    """Keep the original order, ignoring duplicate and out-of-range row indices."""
+    removed = {int(index) for index in removed_indices}
+    return [row for index, row in enumerate(rows) if index not in removed]
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,15 +509,11 @@ class DatasetStateService:
     def remove_files(self, indices: Sequence[int]) -> bool:
         with self._mutation_lock:
             current = self.get_loaded_data_list()
-            retained = list(current)
-            changed = False
-            for index in sorted({int(item) for item in indices}, reverse=True):
-                if 0 <= index < len(retained):
-                    del retained[index]
-                    changed = True
-            if changed:
-                self.study.set_loaded_data_list(retained, force_update=True)
-            return changed
+            retained = retained_recordings(current, indices)
+            if len(retained) == len(current):
+                return False
+            self.study.set_loaded_data_list(retained, force_update=True)
+            return True
 
     def update_metadata_batch(
         self,

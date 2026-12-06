@@ -27,6 +27,29 @@ from .errors import PreconditionError
 
 SaliencyTerminalCallback = Callable[[PostTrainingSaliencyStatus], object]
 
+_STALE_PIPELINE_CODE = "training_pipeline_boundary_changed"
+
+
+def is_stale_pipeline_boundary_error(error: BaseException) -> bool:
+    """A stale commit must preserve the newer training and EEG state."""
+    return isinstance(error, StaleTrainingPipelineMutationError) or (
+        isinstance(error, PreconditionError)
+        and error.diagnostics.get("code") == _STALE_PIPELINE_CODE
+    )
+
+
+def _stale_pipeline_boundary_error() -> PreconditionError:
+    return PreconditionError(
+        "Training or saliency state changed before the data update could "
+        "commit. The previous training state was preserved; retry when "
+        "background work is idle.",
+        diagnostics={
+            "code": _STALE_PIPELINE_CODE,
+            "state_preserved": True,
+            "retryable": True,
+        },
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class TrainingRuntimeContext:
@@ -427,16 +450,7 @@ class StudyTrainingRuntime:
         try:
             return bool(self._manager.retire_trainer_if_current(expected))
         except StaleTrainingPipelineMutationError as exc:
-            raise PreconditionError(
-                "Training or saliency state changed before the data update could "
-                "commit. The previous training state was preserved; retry when "
-                "background work is idle.",
-                diagnostics={
-                    "code": "training_pipeline_boundary_changed",
-                    "state_preserved": True,
-                    "retryable": True,
-                },
-            ) from exc
+            raise _stale_pipeline_boundary_error() from exc
 
     def commit_pipeline_replacement(
         self,
@@ -457,16 +471,7 @@ class StudyTrainingRuntime:
                 )
             )
         except StaleTrainingPipelineMutationError as exc:
-            raise PreconditionError(
-                "Training or saliency state changed before the data update could "
-                "commit. The previous training state was preserved; retry when "
-                "background work is idle.",
-                diagnostics={
-                    "code": "training_pipeline_boundary_changed",
-                    "state_preserved": True,
-                    "retryable": True,
-                },
-            ) from exc
+            raise _stale_pipeline_boundary_error() from exc
 
     def capture_startup_rollback_snapshot(self) -> Any:
         """Capture trainer, results, and saliency truth under the manager lock."""
