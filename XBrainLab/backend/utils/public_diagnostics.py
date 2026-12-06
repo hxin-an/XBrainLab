@@ -1360,11 +1360,6 @@ def _looks_like_private_path(value: str) -> bool:
     )
 
 
-def _looks_like_relative_file_path(value: str) -> bool:
-    candidate = value.strip()
-    return bool(_RELATIVE_FILE_PATH_PATTERN.fullmatch(candidate))
-
-
 def _looks_like_file_basename(value: str) -> bool:
     return bool(_PRIVATE_FILE_BASENAME_PATTERN.fullmatch(value))
 
@@ -1841,7 +1836,7 @@ def _safe_primitive_text(
 ) -> str | None:
     if max_bytes <= 0:
         return None
-    if type(value) is int and _estimated_int_text_bytes(value) > max_bytes:
+    if type(value) is int and estimated_int_text_bytes(value) > max_bytes:
         return None
     try:
         rendered = str(value)
@@ -1852,7 +1847,8 @@ def _safe_primitive_text(
     return rendered
 
 
-def _estimated_int_text_bytes(value: int) -> int:
+def estimated_int_text_bytes(value: int) -> int:
+    """Bound decimal rendering size before converting a diagnostic integer to text."""
     if value == 0:
         return 1
     digits = (abs(value).bit_length() * 30_103) // 100_000 + 1

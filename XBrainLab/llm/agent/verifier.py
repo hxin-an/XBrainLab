@@ -15,10 +15,6 @@ from abc import ABC, abstractmethod
 from decimal import Decimal, InvalidOperation
 from typing import Any, NamedTuple
 
-from XBrainLab.llm.tools.application_surface import (
-    AuthoritativeConfirmationParameter,
-    start_training_confirmation_truth,
-)
 from XBrainLab.llm.tools.result_contract import redact_public_text
 
 logger = logging.getLogger(__name__)
@@ -281,11 +277,16 @@ class ToolSchemaValidator(ValidatorStrategy):
         param_name: str,
         value: Any,
     ) -> bool:
-        return bool(
-            tool_name == "start_training"
-            and param_name in {"output_directory", "checkpoint_policy"}
-            and isinstance(value, AuthoritativeConfirmationParameter)
+        if tool_name != "start_training" or param_name not in {
+            "output_directory",
+            "checkpoint_policy",
+        }:
+            return False
+        from XBrainLab.llm.tools.application_surface import (  # noqa: PLC0415
+            AuthoritativeConfirmationParameter,
         )
+
+        return isinstance(value, AuthoritativeConfirmationParameter)
 
     @staticmethod
     def _validate_required(
@@ -496,6 +497,10 @@ def add_start_training_confirmation_details(
     state: dict[str, Any] | None,
 ) -> None:
     """Replace model-proposed display values with authoritative training state."""
+    from XBrainLab.llm.tools.application_surface import (  # noqa: PLC0415
+        start_training_confirmation_truth,
+    )
+
     truth = start_training_confirmation_truth(state)
     if truth is None:
         return
