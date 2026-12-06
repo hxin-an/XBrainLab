@@ -1,18 +1,4 @@
-"""Static architecture compliance checker for the XBrainLab UI layer.
-
-Scans all Python source files under ``XBrainLab/ui`` and reports
-violations of the following rules:
-
-1. UI panels must not import from other panels (cross-panel imports).
-2. UI panels must inherit from ``BasePanel``.
-3. UI panels must not access ``self.main_window.study`` directly;
-   interactions with the backend should go through the Controller.
-4. Dialogs must inherit from ``BaseDialog``.
-
-Run as a standalone script::
-
-    python tests/architecture_compliance.py
-"""
+"""Check repository architecture boundaries. Run with python tests/architecture_compliance.py."""
 
 import ast
 import contextlib
@@ -385,10 +371,6 @@ UI_READ_ONLY_COMMANDS = (
     "QueryStateCommand",
     "VisualizeCommand",
 )
-PRODUCT_RUNTIME_BACKEND_FACADE_DIRS = (
-    Path("XBrainLab/ui"),
-    Path("XBrainLab/llm"),
-)
 MAPPED_REAL_TOOL_FILES = (
     Path("XBrainLab/llm/tools/__init__.py"),
     Path("XBrainLab/llm/tools/real/preprocess_real.py"),
@@ -532,7 +514,7 @@ SALIENCY_COVERAGE_SNAPSHOT_TYPES = frozenset(
         "SaliencyRunCoverageSnapshot",
     }
 )
-PRODUCT_SUCCESS_BACKEND_FACADE_TEST_DIRS = (
+PRODUCT_SUCCESS_INTEGRATION_TEST_DIRS = (
     Path("tests/integration/backend"),
     Path("tests/integration/io"),
     Path("tests/integration/pipeline"),
@@ -771,18 +753,7 @@ def _architecture_guard_sequence():
             check_llm_direct_study_state_reads,
             "\nLLM Direct Study State Read Violations Found:",
         ),
-        (
-            check_product_runtime_backend_facade_usage,
-            "\nProduct Runtime BackendFacade Usage Violations Found:",
-        ),
-        (
-            check_product_success_backend_facade_tests,
-            "\nProduct Success BackendFacade Test Violations Found:",
-        ),
-        (
-            check_backend_facade_test_usage,
-            "\nBackendFacade Test Usage Violations Found:",
-        ),
+        (check_backend_facade_usage, "\nBackendFacade Usage Violations Found:"),
         (
             check_product_success_direct_study_state_tests,
             "\nProduct Success Direct Study State Test Violations Found:",
@@ -1473,7 +1444,7 @@ def check_raw_mutation_atomicity_boundaries(root_dir: Path) -> list[str]:
             "mutation through one lifecycle coordinator; expected "
             f"{sorted(expected_commands)}, found {sorted(actual_commands)}."
         )
-    execute_method = _class_method_node(
+    execute_method = _find_class_method(
         service_tree,
         "ApplicationService",
         "_execute_verified_command",
@@ -1488,7 +1459,7 @@ def check_raw_mutation_atomicity_boundaries(root_dir: Path) -> list[str]:
     )
 
     label_tree = _parse_python_file(label_service_path)
-    method = _class_method_node(
+    method = _find_class_method(
         label_tree,
         "LabelImportService",
         "apply_labels_batch_checked",
@@ -1701,7 +1672,7 @@ def check_label_resource_admission_boundary(root_dir: Path) -> list[str]:
     )
     interpretation_tree = _parse_python_file(interpretation_service)
     if interpretation_tree is not None:
-        prepare_apply = _class_method_node(
+        prepare_apply = _find_class_method(
             interpretation_tree,
             "DataInterpretationCommandService",
             "prepare_apply_interpretation",
@@ -2319,7 +2290,7 @@ def _class_node(tree: ast.AST | None, class_name: str) -> ast.ClassDef | None:
     )
 
 
-def _class_method_node(
+def _find_class_method(
     tree: ast.AST | None,
     class_name: str,
     method_name: str,
@@ -2953,7 +2924,7 @@ def check_application_state_module_boundaries(root_dir: Path) -> list[str]:
         for node in ast.walk(state_service_tree):
             if not isinstance(node, ast.Call):
                 continue
-            called_name = _called_symbol_name(node.func)
+            called_name = _call_name(node.func)
             if called_name in SALIENCY_COVERAGE_SNAPSHOT_TYPES:
                 violations.append(
                     f"{APPLICATION_STATE_SERVICE_MODULE}:{node.lineno} constructs "
@@ -3046,7 +3017,7 @@ def check_application_state_module_boundaries(root_dir: Path) -> list[str]:
                     )
                 )
             elif is_ui and isinstance(node, ast.Call):
-                called_name = _called_symbol_name(node.func)
+                called_name = _call_name(node.func)
                 if called_name in SALIENCY_COVERAGE_UI_CALL_NAMES:
                     violations.append(
                         f"{relative_path}:{node.lineno} calls {called_name}; UI must "
@@ -3062,19 +3033,8 @@ def _application_module_matches(module: str | None, leaf: str) -> bool:
     return module_name == leaf or module_name.endswith(f".{leaf}")
 
 
-def _called_symbol_name(node: ast.AST) -> str | None:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return None
-
-
 def _constructs_application_service(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and _called_symbol_name(node.func) == "ApplicationService"
-    )
+    return isinstance(node, ast.Call) and _call_name(node.func) == "ApplicationService"
 
 
 def _imported_module_names(node: ast.AST) -> set[str]:
@@ -3316,10 +3276,7 @@ def check_application_controller_boundary(root_dir: Path) -> list[str]:
                     (relative, getattr(node, "lineno", 0), symbol_name)
                 )
 
-            if (
-                isinstance(node, ast.Call)
-                and _called_symbol_name(node.func) == "get_controller"
-            ):
+            if isinstance(node, ast.Call) and _call_name(node.func) == "get_controller":
                 violations.append(
                     f"{relative}:{node.lineno} calls get_controller; application "
                     "composition must use an explicit Study-owned port."
@@ -3378,7 +3335,7 @@ def check_dataset_product_port_boundary(root_dir: Path) -> list[str]:
             if not isinstance(node, ast.Call):
                 continue
             if (
-                _called_symbol_name(node.func) == "get_controller"
+                _call_name(node.func) == "get_controller"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and node.args[0].value == "dataset"
@@ -3465,7 +3422,7 @@ def check_preprocess_product_port_boundary(root_dir: Path) -> list[str]:
             if not isinstance(node, ast.Call):
                 continue
             if (
-                _called_symbol_name(node.func) == "get_controller"
+                _call_name(node.func) == "get_controller"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and node.args[0].value == "preprocess"
@@ -3576,7 +3533,7 @@ def check_visualization_product_port_boundary(root_dir: Path) -> list[str]:
             if not isinstance(node, ast.Call):
                 continue
             if (
-                _called_symbol_name(node.func) == "get_controller"
+                _call_name(node.func) == "get_controller"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and node.args[0].value == "visualization"
@@ -3688,7 +3645,7 @@ def check_application_publication_lifecycle_port_boundary(
             node
             for node in ast.walk(service_tree)
             if isinstance(node, ast.Call)
-            and _called_symbol_name(node.func) == "ApplicationPublicationLifecycle"
+            and _call_name(node.func) == "ApplicationPublicationLifecycle"
         ]
         if not lifecycle_constructions or any(
             not any(
@@ -4186,7 +4143,7 @@ def check_training_history_projection_boundary(root_dir: Path) -> list[str]:
             for call in (
                 node for node in ast.walk(query_method) if isinstance(node, ast.Call)
             ):
-                if _mutable_boundary_call_name(call.func) != "training_history":
+                if _call_name(call.func) != "training_history":
                     continue
                 include_objects = any(
                     keyword.arg == "include_objects" for keyword in call.keywords
@@ -4223,8 +4180,7 @@ def check_training_history_projection_boundary(root_dir: Path) -> list[str]:
                 )
             if not any(
                 isinstance(node, ast.Call)
-                and _mutable_boundary_call_name(node.func)
-                == "project_training_history_rows"
+                and _call_name(node.func) == "project_training_history_rows"
                 for node in ast.walk(state_method)
             ):
                 violations.append(
@@ -4279,7 +4235,7 @@ def check_training_history_projection_boundary(root_dir: Path) -> list[str]:
         for node in ast.walk(ui_tree):
             if (
                 isinstance(node, ast.Call)
-                and _mutable_boundary_call_name(node.func) == "QueryStateCommand"
+                and _call_name(node.func) == "QueryStateCommand"
                 and _query_state_call_name(node) == "training_history"
                 and any(keyword.arg == "include_objects" for keyword in node.keywords)
             ):
@@ -4326,7 +4282,7 @@ def check_training_history_projection_boundary(root_dir: Path) -> list[str]:
             for node in ast.walk(consumer_tree)
             if (
                 isinstance(node, ast.Call)
-                and _mutable_boundary_call_name(node.func) == "QueryStateCommand"
+                and _call_name(node.func) == "QueryStateCommand"
                 and _query_state_call_name(node) == "training_history"
                 and any(keyword.arg == "include_objects" for keyword in node.keywords)
             )
@@ -4363,7 +4319,7 @@ def check_dataset_detached_read_boundary(root_dir: Path) -> list[str]:
             )
         else:
             branch_calls = {
-                _mutable_boundary_call_name(node.func)
+                _call_name(node.func)
                 for node in ast.walk(data_branch)
                 if isinstance(node, ast.Call)
             }
@@ -4400,7 +4356,7 @@ def check_dataset_detached_read_boundary(root_dir: Path) -> list[str]:
             )
         elif not any(
             isinstance(node, ast.Call)
-            and _mutable_boundary_call_name(node.func) == "get_label_import_target_rows"
+            and _call_name(node.func) == "get_label_import_target_rows"
             for node in ast.walk(label_target_branch)
         ):
             violations.append(
@@ -4421,7 +4377,7 @@ def check_dataset_detached_read_boundary(root_dir: Path) -> list[str]:
         for node in ast.walk(ui_tree):
             if not (
                 isinstance(node, ast.Call)
-                and _mutable_boundary_call_name(node.func) == "QueryStateCommand"
+                and _call_name(node.func) == "QueryStateCommand"
                 and _query_state_call_name(node) == "data_lists"
             ):
                 continue
@@ -4446,7 +4402,7 @@ def check_dataset_detached_read_boundary(root_dir: Path) -> list[str]:
             for node in ast.walk(panel_class):
                 if not (
                     isinstance(node, ast.Call)
-                    and _mutable_boundary_call_name(node.func) == "setData"
+                    and _call_name(node.func) == "setData"
                     and node.args
                     and isinstance(node.args[0], (ast.Name, ast.Attribute))
                     and _ast_identifier(node.args[0]) == "UserRole"
@@ -4534,7 +4490,7 @@ def check_dataset_detached_read_boundary(root_dir: Path) -> list[str]:
         for node in ast.walk(render_tree):
             if not isinstance(node, ast.Call):
                 continue
-            call_name = _mutable_boundary_call_name(node.func)
+            call_name = _call_name(node.func)
             if call_name in forbidden_render_calls:
                 violations.append(
                     f"{relative_path}:{node.lineno} Preprocess rendering must not "
@@ -4567,26 +4523,6 @@ def _find_query_branch(
         }
         if query_name in values:
             return node
-    return None
-
-
-def _find_class_method(
-    tree: ast.AST,
-    class_name: str,
-    method_name: str,
-) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-    for node in getattr(tree, "body", []):
-        if not isinstance(node, ast.ClassDef) or node.name != class_name:
-            continue
-        return next(
-            (
-                child
-                for child in node.body
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and child.name == method_name
-            ),
-            None,
-        )
     return None
 
 
@@ -4947,6 +4883,13 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
         self._symbol_stack: list[str] = []
         self._handled_token_nodes: set[int] = set()
         self._is_ui = relative_path.startswith("XBrainLab/ui/")
+        self._scalar_row_types: set[str] = set()
+        self._scalar_row_parameters: set[str] = set()
+
+    def visit_Module(self, node: ast.Module) -> None:
+        if self._is_ui:
+            self._scalar_row_types = _local_frozen_scalar_rows(node)
+        self.generic_visit(node)
 
     @property
     def _symbol(self) -> str:
@@ -5008,9 +4951,24 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
                 "defined local_result_payload",
                 symbol=symbol,
             )
+        previous_parameters = self._scalar_row_parameters
+        self._scalar_row_parameters = {
+            arg.arg
+            for arg in _function_arguments(node)
+            if isinstance(arg.annotation, ast.Name)
+            and arg.annotation.id in self._scalar_row_types
+        }
+        if self._scalar_row_parameters:
+            self._scalar_row_parameters.difference_update(
+                name.id
+                for name in ast.walk(node)
+                if isinstance(name, ast.Name)
+                and isinstance(name.ctx, (ast.Store, ast.Del))
+            )
         self._symbol_stack.append(node.name)
         self.generic_visit(node)
         self._symbol_stack.pop()
+        self._scalar_row_parameters = previous_parameters
 
     def visit_Import(self, node: ast.Import) -> None:
         self._record_boundary_imports(node)
@@ -5046,7 +5004,7 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
                     ast.unparse(node),
                 )
 
-        called_name = _mutable_boundary_call_name(node.func)
+        called_name = _call_name(node.func)
         if called_name in {"local_payload", "local_result_payload"}:
             boundary = (
                 MUTABLE_BOUNDARY_LOCAL_PAYLOAD
@@ -5072,7 +5030,9 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
                 )
                 self._record(node, boundary, "getattr", ast.unparse(node))
 
-        if self._is_ui and _is_ui_backend_domain_storage_call(node):
+        if self._is_ui and _is_ui_backend_domain_storage_call(
+            node, self._scalar_row_parameters
+        ):
             self._record(
                 node,
                 MUTABLE_BOUNDARY_UI_DOMAIN_STORAGE,
@@ -5171,6 +5131,8 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
     ) -> None:
         if not self._is_ui or value is None:
             return
+        if isinstance(value, ast.Name) and value.id in self._scalar_row_parameters:
+            return
         if any(
             _is_ui_backend_domain_storage_assignment(target, value)
             for target in targets
@@ -5193,18 +5155,44 @@ class _MutableObjectBoundaryVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _mutable_boundary_call_name(node: ast.expr) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        return node.attr
-    return ""
-
-
 def _string_constant(node: ast.AST) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
+
+
+def _local_frozen_scalar_rows(tree: ast.Module) -> set[str]:
+    """Recognize UI-owned value rows whose declared fields hold only scalars."""
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    scalar_types = {"bool", "bytes", "float", "int", "str"}
+    scalar_types.update(
+        cls.name
+        for cls in classes
+        if {_call_name(base) for base in cls.bases} == {"str", "Enum"}
+    )
+    rows = set()
+    for cls in classes:
+        if cls.bases or not any(
+            isinstance(decorator, ast.Call)
+            and _call_name(decorator.func) == "dataclass"
+            and any(
+                kw.arg == "frozen"
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True
+                for kw in decorator.keywords
+            )
+            for decorator in cls.decorator_list
+        ):
+            continue
+        fields = [
+            stmt.annotation for stmt in cls.body if isinstance(stmt, ast.AnnAssign)
+        ]
+        if fields and all(
+            isinstance(annotation, ast.Name) and annotation.id in scalar_types
+            for annotation in fields
+        ):
+            rows.add(cls.name)
+    return rows
 
 
 def _is_ui_backend_domain_storage_assignment(
@@ -5213,6 +5201,15 @@ def _is_ui_backend_domain_storage_assignment(
 ) -> bool:
     target_attribute = _self_owned_attribute_name(target)
     if target_attribute is None:
+        return False
+    # Pruning the same UI collection introduces no new object across the boundary.
+    if (
+        isinstance(target, ast.Attribute)
+        and isinstance(value, ast.Subscript)
+        and isinstance(value.slice, ast.Slice)
+        and isinstance(value.value, ast.Attribute)
+        and _self_owned_attribute_name(value.value) == target_attribute
+    ):
         return False
     if (
         target_attribute.endswith(("application_query", "command_result"))
@@ -5235,21 +5232,25 @@ def _self_owned_attribute_name(node: ast.AST) -> str | None:
     return None
 
 
-def _is_ui_backend_domain_storage_call(node: ast.Call) -> bool:
+def _is_ui_backend_domain_storage_call(node: ast.Call, scalar_rows: set[str]) -> bool:
     if not isinstance(node.func, ast.Attribute):
         return False
     call_name = node.func.attr
-    if call_name == "addItem" and len(node.args) >= 2:
-        return _expression_is_backend_domain_object(node.args[1])
-    if call_name in {"setData", "setItemData"} and len(node.args) >= 2:
-        return any(
-            _expression_is_backend_domain_object(argument) for argument in node.args[1:]
-        )
-    if call_name in {"append", "extend", "insert", "update"}:
-        if _self_owned_attribute_name(node.func.value) is None:
-            return False
-        return any(_expression_is_backend_domain_object(arg) for arg in node.args)
-    return False
+    if call_name == "addItem":
+        values = node.args[1:2]
+    elif call_name in {"setData", "setItemData"}:
+        values = node.args[1:]
+    elif call_name in {"append", "extend", "insert", "update"} and (
+        _self_owned_attribute_name(node.func.value) is not None
+    ):
+        values = node.args
+    else:
+        return False
+    return any(
+        _expression_is_backend_domain_object(value)
+        for value in values
+        if not (isinstance(value, ast.Name) and value.id in scalar_rows)
+    )
 
 
 def _expression_is_backend_domain_object(node: ast.AST) -> bool:
@@ -5285,7 +5286,7 @@ def _expression_is_backend_domain_object(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
 
-    call_name = _mutable_boundary_call_name(node.func)
+    call_name = _call_name(node.func)
     if call_name in _BACKEND_DOMAIN_RETURNING_CALLS:
         return True
     if call_name in {"dict", "list", "set", "tuple"}:
@@ -6113,29 +6114,19 @@ def _is_contract_classmethod_call(
     )
 
 
-def check_product_runtime_backend_facade_usage(root_dir: Path) -> list[str]:
-    """Return product runtime code that still enters backend through BackendFacade."""
+def check_backend_facade_usage(root_dir: Path) -> list[str]:
+    """Reject the removed facade in product UI, Assistant and test code."""
     violations: list[str] = []
-
-    for relative_dir in PRODUCT_RUNTIME_BACKEND_FACADE_DIRS:
-        product_dir = root_dir / relative_dir
-        if not product_dir.exists():
-            continue
-        for py_file in product_dir.rglob("*.py"):
-            if py_file.name == "__init__.py":
+    for directory in ("XBrainLab/ui", "XBrainLab/llm", "tests"):
+        for path in (root_dir / directory).rglob("*.py"):
+            tree = _parse_python_file(path)
+            if tree is None:
                 continue
-            source = py_file.read_text(encoding="utf-8")
-            try:
-                tree = ast.parse(source, filename=str(py_file))
-            except SyntaxError:
-                continue
-            visitor = _BackendFacadeRuntimeUsageVisitor()
+            visitor = _BackendFacadeUsageVisitor()
             visitor.visit(tree)
             violations.extend(
-                f"{_repo_relative_posix(py_file, root_dir)}:"
-                f"{getattr(node, 'lineno', 0)} uses "
-                "BackendFacade in product runtime; route through "
-                "ApplicationService / Command API directly."
+                f"{_repo_relative_posix(path, root_dir)}:{node.lineno} uses "
+                "the removed BackendFacade. Use ApplicationService / Command API."
                 for node in visitor.violations
             )
     return violations
@@ -6167,64 +6158,6 @@ def check_llm_direct_study_state_reads(root_dir: Path) -> list[str]:
                 "from the ApplicationService state snapshot."
                 for attr in visitor.violations
             )
-    return violations
-
-
-def check_product_success_backend_facade_tests(root_dir: Path) -> list[str]:
-    """Return product-success tests that still use BackendFacade as workflow truth."""
-    violations: list[str] = []
-
-    for relative_dir in PRODUCT_SUCCESS_BACKEND_FACADE_TEST_DIRS:
-        test_dir = root_dir / relative_dir
-        if not test_dir.exists():
-            continue
-        for py_file in test_dir.rglob("*.py"):
-            source = py_file.read_text(encoding="utf-8")
-            try:
-                tree = ast.parse(source, filename=str(py_file))
-            except SyntaxError:
-                continue
-            visitor = _BackendFacadeRuntimeUsageVisitor()
-            visitor.visit(tree)
-            violations.extend(
-                f"{_repo_relative_posix(py_file, root_dir)}:"
-                f"{getattr(node, 'lineno', 0)} uses "
-                "BackendFacade in product-success evidence; rewrite the test to "
-                "exercise ApplicationService / Command API, or move compatibility "
-                "coverage into explicit facade-only unit tests."
-                for node in visitor.violations
-            )
-    return violations
-
-
-def check_backend_facade_test_usage(root_dir: Path) -> list[str]:
-    """Return tests that still use the removed BackendFacade compatibility API."""
-    violations: list[str] = []
-    tests_dir = root_dir / "tests"
-    if not tests_dir.exists():
-        return violations
-
-    for py_file in tests_dir.rglob("*.py"):
-        if py_file.name == "__init__.py":
-            continue
-        relative_path = _repo_relative_posix(py_file, root_dir)
-
-        source = py_file.read_text(encoding="utf-8")
-        try:
-            tree = ast.parse(source, filename=str(py_file))
-        except SyntaxError:
-            continue
-        visitor = _BackendFacadeRuntimeUsageVisitor()
-        visitor.visit(tree)
-        if not visitor.violations:
-            continue
-        violations.extend(
-            f"{relative_path}:{getattr(node, 'lineno', 0)} uses BackendFacade "
-            "after physical facade removal; keep replacement coverage in "
-            "ApplicationService / Command API, focused service, helper, or guard "
-            "tests instead."
-            for node in visitor.violations
-        )
     return violations
 
 
@@ -6299,7 +6232,7 @@ def check_product_success_controller_lookup_assertions(root_dir: Path) -> list[s
     """Return integration tests that bless direct Study controller lookup."""
     violations: list[str] = []
 
-    for relative_dir in PRODUCT_SUCCESS_BACKEND_FACADE_TEST_DIRS:
+    for relative_dir in PRODUCT_SUCCESS_INTEGRATION_TEST_DIRS:
         test_dir = root_dir / relative_dir
         if not test_dir.exists():
             continue
@@ -6491,8 +6424,7 @@ def check_dataset_data_interpretation_action_ownership(
             constructor = coordinator_methods.get("__init__")
             composes_recipe_owner = constructor is not None and any(
                 isinstance(node, ast.Call)
-                and _mutable_boundary_call_name(node.func)
-                == "DataInterpretationRecipeReloadCoordinator"
+                and _call_name(node.func) == "DataInterpretationRecipeReloadCoordinator"
                 for node in ast.walk(constructor)
             )
             if not composes_recipe_owner:
@@ -6924,9 +6856,9 @@ def check_agent_resource_receipt_boundary(root_dir: Path) -> list[str]:
     return violations
 
 
-class _BackendFacadeRuntimeUsageVisitor(ast.NodeVisitor):
+class _BackendFacadeUsageVisitor(ast.NodeVisitor):
     def __init__(self) -> None:
-        self.violations: list[ast.AST] = []
+        self.violations: list[ast.ImportFrom | ast.Call] = []
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.module == "XBrainLab.backend.facade":

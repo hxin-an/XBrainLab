@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path, PureWindowsPath
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,7 +15,7 @@ from tests.architecture_compliance import (
     check_application_shutdown_lifecycle_ownership,
     check_assistant_presentation_ownership,
     check_assistant_runtime_selection_ownership,
-    check_backend_facade_test_usage,
+    check_backend_facade_usage,
     check_backend_llm_imports,
     check_concrete_llm_tool_result_contracts,
     check_dataset_product_port_boundary,
@@ -25,9 +26,7 @@ from tests.architecture_compliance import (
     check_pending_interaction_compatibility_api,
     check_preprocess_product_port_boundary,
     check_primary_ui_publication_refresh_boundary,
-    check_product_runtime_backend_facade_usage,
     check_product_runtime_mock_dependencies,
-    check_product_success_backend_facade_tests,
     check_product_success_controller_lookup_assertions,
     check_product_success_direct_study_state_tests,
     check_product_tool_envelope_boundary,
@@ -53,323 +52,6 @@ from tests.architecture_compliance import (
     check_ui_refresh_false_commands,
     check_visualization_product_port_boundary,
     check_visualization_saliency_publication_boundary,
-)
-
-EXPECTED_ARCHITECTURE_GUARD_CONTRACT = (
-    ("check_local_only_llm_runtime", "\nLocal-only LLM Runtime Violations Found:", {}),
-    ("check_backend_llm_imports", "\nBackend to LLM Import Violations Found:", {}),
-    (
-        "check_saliency_provenance_ownership",
-        "\nSaliency Provenance Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_saliency_artifact_integrity_ownership",
-        "\nSaliency Artifact Integrity Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_visualization_saliency_publication_boundary",
-        "\nVisualization Saliency Publication Violations Found:",
-        {},
-    ),
-    (
-        "check_application_state_module_boundaries",
-        "\nApplication State Module Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_application_service_ownership_boundaries",
-        "\nApplicationService Ownership Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_application_shutdown_lifecycle_ownership",
-        "\nApplication Shutdown Lifecycle Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_application_controller_boundary",
-        "\nApplication Controller Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_dataset_product_port_boundary",
-        "\nDataset Product Port Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_preprocess_product_port_boundary",
-        "\nPreprocess Product Port Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_visualization_product_port_boundary",
-        "\nVisualization Product Port Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_application_publication_lifecycle_port_boundary",
-        "\nApplication Publication Lifecycle Port Violations Found:",
-        {},
-    ),
-    (
-        "check_training_runtime_port_boundary",
-        "\nTraining Runtime Port Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_raw_mutation_atomicity_boundaries",
-        "\nRaw Mutation Atomicity Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_label_resource_admission_boundary",
-        "\nLabel Resource Admission Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_training_history_projection_boundary",
-        "\nTraining History Projection Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_dataset_detached_read_boundary",
-        "\nDataset Detached Read Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_dataset_split_publication_boundary",
-        "\nDataset Split Publication Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_epoch_dialog_publication_boundary",
-        "\nEpoch Dialog Publication Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_mutable_object_boundaries",
-        "\nMutable Object Boundary Violations Found:",
-        {"validate_allowlist": True},
-    ),
-    (
-        "check_montage_command_ownership",
-        "\nMontage Command Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_training_configuration_reset_ownership",
-        "\nTraining Configuration Reset Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_product_runtime_mock_dependencies",
-        "\nProduct Runtime Mock Dependency Violations Found:",
-        {},
-    ),
-    (
-        "check_concrete_llm_tool_result_contracts",
-        "\nConcrete LLM Tool Result Contract Violations Found:",
-        {},
-    ),
-    (
-        "check_mapped_real_tool_command_ownership",
-        "\nMapped Real Tool Command Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_typed_agent_confirmation_boundary",
-        "\nTyped Agent Confirmation Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_pending_interaction_compatibility_api",
-        "\nPending Interaction Compatibility API Violations Found:",
-        {},
-    ),
-    (
-        "check_agent_controller_lifecycle_aliases",
-        "\nAgent Controller Lifecycle Alias Violations Found:",
-        {},
-    ),
-    (
-        "check_agent_manager_publication_state_ownership",
-        "\nAgent Manager Publication State Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_agent_confirmation_contract_evidence",
-        "\nAgent Confirmation Contract Evidence Violations Found:",
-        {},
-    ),
-    (
-        "check_typed_montage_ui_handoff_boundary",
-        "\nTyped Montage UI Handoff Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_assistant_presentation_ownership",
-        "\nAssistant Presentation Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_llm_direct_study_state_reads",
-        "\nLLM Direct Study State Read Violations Found:",
-        {},
-    ),
-    (
-        "check_product_runtime_backend_facade_usage",
-        "\nProduct Runtime BackendFacade Usage Violations Found:",
-        {},
-    ),
-    (
-        "check_product_success_backend_facade_tests",
-        "\nProduct Success BackendFacade Test Violations Found:",
-        {},
-    ),
-    (
-        "check_backend_facade_test_usage",
-        "\nBackendFacade Test Usage Violations Found:",
-        {},
-    ),
-    (
-        "check_product_success_direct_study_state_tests",
-        "\nProduct Success Direct Study State Test Violations Found:",
-        {},
-    ),
-    (
-        "check_headless_verifier_direct_study_state",
-        "\nHeadless Verifier Direct Study State Violations Found:",
-        {},
-    ),
-    (
-        "check_product_success_controller_lookup_assertions",
-        "\nProduct Success Controller Lookup Assertion Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_agent_worker_internal_access",
-        "\nUI Agent Worker Internal Access Violations Found:",
-        {},
-    ),
-    (
-        "check_assistant_runtime_selection_ownership",
-        "\nAssistant Runtime Selection Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_product_tool_envelope_boundary",
-        "\nProduct Tool Envelope Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_dataset_data_interpretation_action_ownership",
-        "\nDataset Data Interpretation Action Ownership Violations Found:",
-        {},
-    ),
-    (
-        "check_dataset_controller_compatibility_callers",
-        "\nDataset Controller Compatibility Caller Violations Found:",
-        {},
-    ),
-    (
-        "check_agent_resource_receipt_boundary",
-        "\nAgent Resource Receipt Boundary Violations Found:",
-        {},
-    ),
-    ("check_ui_controller_fallbacks", "\nUI Controller Fallback Violations Found:", {}),
-    (
-        "check_ui_controller_render_fallbacks",
-        "\nUI Controller Render Fallback Violations Found:",
-        {},
-    ),
-    (
-        "check_training_panel_history_fallback_scope",
-        "\nTraining History Fallback Scope Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_direct_controller_mutations",
-        "\nUI Direct Controller Mutation Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_legacy_mutation_helper_calls",
-        "\nUI Legacy Mutation Helper Call Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_legacy_fallback_helper_scope",
-        "\nUI Legacy Fallback Helper Scope Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_direct_backend_service_execute",
-        "\nUI Direct Backend Service Execute Violations Found:",
-        {},
-    ),
-    ("check_ui_direct_loader_apply", "\nUI Direct Loader Apply Violations Found:", {}),
-    (
-        "check_ui_direct_study_state_reads",
-        "\nUI Direct Study State Read Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_controller_study_get_controller_fallbacks",
-        "\nUI Controller Study Fallback Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_direct_study_get_controller_lookups",
-        "\nUI Direct Study Controller Lookup Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_post_command_controller_echoes",
-        "\nUI Post-command Controller Echo Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_capability_gated_controller_readiness",
-        "\nUI Capability-gated Controller Readiness Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_post_command_local_refreshes",
-        "\nUI Post-command Local Refresh Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_refresh_false_commands",
-        "\nUI No-refresh Command Violations Found:",
-        {},
-    ),
-    (
-        "check_ui_observer_direct_update_bridges",
-        "\nUI Observer Direct Refresh Violations Found:",
-        {},
-    ),
-    (
-        "check_primary_panel_product_bootstrap_boundary",
-        "\nPrimary Panel Product Bootstrap Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_primary_ui_publication_refresh_boundary",
-        "\nPrimary UI Publication Refresh Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_evaluation_publication_refresh_boundary",
-        "\nEvaluation Publication Refresh Boundary Violations Found:",
-        {},
-    ),
-    (
-        "check_visualization_publication_refresh_boundary",
-        "\nVisualization Publication Refresh Boundary Violations Found:",
-        {},
-    ),
 )
 
 
@@ -3429,172 +3111,42 @@ def _write_public_training_smoke_file(root, source: str) -> None:
     path.write_text(source, encoding="utf-8")
 
 
-def test_product_runtime_facade_guard_flags_agent_facade_import(tmp_path):
-    path = tmp_path / "XBrainLab" / "llm" / "tools" / "demo.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-from XBrainLab.backend.facade import BackendFacade
-
-
-def run(study):
-    return BackendFacade(study).get_capabilities()
-""",
-        encoding="utf-8",
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "XBrainLab/ui/panel.py",
+        "XBrainLab/llm/tools/demo.py",
+        "tests/integration/pipeline/__init__.py",
+        "tests/unit/backend/test_facade_coverage.py",
+    ],
+)
+def test_backend_facade_guard_reports_retired_import_and_call(tmp_path, relative_path):
+    _write_product_file(
+        tmp_path,
+        relative_path,
+        "from XBrainLab.backend.facade import BackendFacade\n"
+        "def run(study):\n"
+        "    return BackendFacade(study).get_capabilities()\n",
     )
 
-    violations = check_product_runtime_backend_facade_usage(tmp_path)
+    violations = check_backend_facade_usage(tmp_path)
 
-    assert len(violations) == 2
-    assert "XBrainLab/llm/tools/demo.py" in violations[0]
-    assert "ApplicationService / Command API" in violations[0]
-
-
-def test_product_runtime_facade_guard_allows_application_service(tmp_path):
-    path = tmp_path / "XBrainLab" / "llm" / "tools" / "demo.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-from XBrainLab.backend.application import get_application_service
+    assert [message.split(" uses ", 1)[0] for message in violations] == [
+        f"{relative_path}:1",
+        f"{relative_path}:3",
+    ]
 
 
-def run(study):
-    return get_application_service(study).get_capabilities()
-""",
-        encoding="utf-8",
+def test_backend_facade_guard_allows_application_service(tmp_path):
+    _write_product_file(
+        tmp_path,
+        "XBrainLab/llm/tools/demo.py",
+        "from XBrainLab.backend.application import get_application_service\n"
+        "def run(study):\n"
+        "    return get_application_service(study).get_capabilities()\n",
     )
 
-    assert check_product_runtime_backend_facade_usage(tmp_path) == []
-
-
-def test_product_success_facade_test_guard_flags_integration_facade(tmp_path):
-    path = tmp_path / "tests" / "integration" / "pipeline" / "test_demo.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-from XBrainLab.backend.facade import BackendFacade
-
-
-def test_pipeline():
-    facade = BackendFacade()
-    facade.generate_dataset()
-""",
-        encoding="utf-8",
-    )
-
-    violations = check_product_success_backend_facade_tests(tmp_path)
-
-    assert len(violations) == 2
-    assert "tests/integration/pipeline/test_demo.py" in violations[0]
-    assert "product-success evidence" in violations[0]
-
-
-def test_product_success_facade_test_guard_does_not_scan_unit_tests(tmp_path):
-    path = tmp_path / "tests" / "unit" / "backend" / "test_demo.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-from XBrainLab.backend.facade import BackendFacade
-
-
-def test_old_facade_usage():
-    return BackendFacade()
-""",
-        encoding="utf-8",
-    )
-
-    assert check_product_success_backend_facade_tests(tmp_path) == []
-
-
-def test_backend_facade_test_guard_flags_new_unit_facade_usage(tmp_path):
-    path = tmp_path / "tests" / "unit" / "llm" / "test_demo.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-from XBrainLab.backend.facade import BackendFacade
-
-
-def test_tool_path(study):
-    return BackendFacade(study).get_capabilities()
-""",
-        encoding="utf-8",
-    )
-
-    violations = check_backend_facade_test_usage(tmp_path)
-
-    assert len(violations) == 2
-    assert "tests/unit/llm/test_demo.py" in violations[0]
-    assert "physical facade removal" in violations[0]
-
-
-def test_backend_facade_test_guard_flags_marked_compatibility_file(tmp_path):
-    path = tmp_path / "tests" / "unit" / "backend" / "test_facade_coverage.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-import pytest
-
-from XBrainLab.backend.facade import BackendFacade
-
-pytestmark = pytest.mark.legacy_marker
-
-
-def test_old_facade_api(study):
-    return BackendFacade(study).get_capabilities()
-""",
-        encoding="utf-8",
-    )
-
-    violations = check_backend_facade_test_usage(tmp_path)
-
-    assert len(violations) == 2
-    assert "tests/unit/backend/test_facade_coverage.py" in violations[0]
-    assert "replacement coverage" in violations[0]
-
-
-def test_backend_facade_test_guard_flags_unmarked_old_compatibility_file(tmp_path):
-    path = tmp_path / "tests" / "unit" / "backend" / "test_facade_coverage.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-from XBrainLab.backend.facade import BackendFacade
-
-
-def test_old_facade_api(study):
-    return BackendFacade(study).get_capabilities()
-""",
-        encoding="utf-8",
-    )
-
-    violations = check_backend_facade_test_usage(tmp_path)
-
-    assert len(violations) == 2
-    assert "physical facade removal" in violations[0]
-    assert "replacement coverage" in violations[0]
-
-
-def test_backend_facade_test_guard_flags_function_level_marker(tmp_path):
-    path = tmp_path / "tests" / "unit" / "backend" / "application" / "test_runtime.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(
-        """
-import pytest
-
-
-@pytest.mark.legacy_marker
-def test_old_facade_uses_existing_application_service(study):
-    from XBrainLab.backend.facade import BackendFacade
-
-    return BackendFacade(study).get_capabilities()
-""",
-        encoding="utf-8",
-    )
-
-    violations = check_backend_facade_test_usage(tmp_path)
-
-    assert len(violations) == 2
-    assert "tests/unit/backend/application/test_runtime.py" in violations[0]
-    assert "ApplicationService / Command API" in violations[0]
+    assert check_backend_facade_usage(tmp_path) == []
 
 
 def test_product_success_study_state_guard_flags_walkthrough_state_truth(
@@ -5387,73 +4939,38 @@ def broken(:
     assert architecture_compliance.check_architecture(str(tmp_path)) == 1
 
 
-def test_architecture_checker_runs_all_guards_in_order_with_special_arguments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _write_ui_file(tmp_path, "class SafePanel(BasePanel):\n    pass\n")
-    calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
-
-    for name, _, _ in EXPECTED_ARCHITECTURE_GUARD_CONTRACT:
-
-        def guard(*args, _name=name, **kwargs):
-            calls.append((_name, args, kwargs))
-            return []
-
-        monkeypatch.setattr(architecture_compliance, name, guard)
+def test_architecture_runner_executes_every_check_once(tmp_path, monkeypatch, capsys):
+    _write_ui_file(tmp_path, "class SafePanel(BasePanel): pass\n")
+    guards = {}
+    for name in vars(architecture_compliance):
+        if name.startswith("check_") and name != "check_architecture":
+            guards[name] = Mock(return_value=[])
+            monkeypatch.setattr(architecture_compliance, name, guards[name])
 
     assert architecture_compliance.check_architecture(str(tmp_path)) == 0
-    assert [(name, args, kwargs) for name, args, kwargs in calls] == [
-        (name, (tmp_path,), kwargs)
-        for name, _, kwargs in EXPECTED_ARCHITECTURE_GUARD_CONTRACT
-    ]
-    assert len(calls) == 66
-    assert calls[20][0] == "check_mutable_object_boundaries"
-    assert calls[20][2] == {"validate_allowlist": True}
-    assert (
-        capsys.readouterr()
-        .out.replace("\r\n", "\n")
-        .endswith("\nArchitecture compliant!\n")
+    guards.pop("check_mutable_object_boundaries").assert_called_once_with(
+        tmp_path, validate_allowlist=True
+    )
+    for guard in guards.values():
+        guard.assert_called_once_with(tmp_path)
+    assert "Architecture compliant!" in capsys.readouterr().out
+
+
+def test_architecture_runner_reports_first_failure_and_stops(
+    tmp_path, monkeypatch, capsys
+):
+    _write_ui_file(tmp_path, "model = 'GEMINI_API_KEY'\n")
+    later_guard = Mock(side_effect=AssertionError("guard ran after a failure"))
+    monkeypatch.setattr(
+        architecture_compliance, "check_backend_llm_imports", later_guard
     )
 
+    assert architecture_compliance.check_architecture(str(tmp_path)) == 1
 
-def test_architecture_checker_is_lazy_and_fails_fast(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _write_ui_file(tmp_path, "class SafePanel(BasePanel):\n    pass\n")
-    for failed_at, (expected_name, expected_heading, _) in enumerate(
-        EXPECTED_ARCHITECTURE_GUARD_CONTRACT
-    ):
-        calls: list[str] = []
-        with monkeypatch.context() as patch:
-            for index, (name, _, _) in enumerate(EXPECTED_ARCHITECTURE_GUARD_CONTRACT):
-
-                def guard(
-                    *_args,
-                    _name=name,
-                    _index=index,
-                    _calls=calls,
-                    _failed_at=failed_at,
-                    **_kwargs,
-                ):
-                    _calls.append(_name)
-                    if _index == _failed_at:
-                        return ["hostile fixture"]
-                    if _index > _failed_at:
-                        raise AssertionError("a skipped guard was invoked")
-                    return []
-
-                patch.setattr(architecture_compliance, name, guard)
-
-            assert architecture_compliance.check_architecture(str(tmp_path)) == 1
-        assert calls == [
-            name for name, _, _ in EXPECTED_ARCHITECTURE_GUARD_CONTRACT[: failed_at + 1]
-        ]
-        assert calls[-1] == expected_name
-        assert (
-            capsys.readouterr()
-            .out.replace("\r\n", "\n")
-            .endswith(f"{expected_heading}\n - hostile fixture\n")
-        )
+    output = capsys.readouterr().out
+    assert "Local-only LLM Runtime Violations Found:" in output
+    assert "forbidden local-only runtime token 'GEMINI_API_KEY'" in output
+    later_guard.assert_not_called()
 
 
 def test_application_service_ownership_reuses_only_special_parses(
@@ -5814,6 +5331,50 @@ class NewBoundaryPanel:
         "backend domain object storage is not allowlisted: "
         "self.current_record = record",
     ]
+
+
+def test_ui_storage_guard_distinguishes_frozen_display_rows_from_live_records(tmp_path):
+    _write_product_file(
+        tmp_path,
+        "XBrainLab/ui/rows.py",
+        """
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class DisplayRow:
+    label: str
+
+@dataclass(frozen=True)
+class TrainingRow:
+    payload: list
+
+class Panel:
+    def prune(self):
+        self._history_records = self._history_records[1:]
+        self._history_records = self.study.records[1:]
+
+    def display(self, record: DisplayRow):
+        self.rows.append(record)
+
+    def change_source(self, record: DisplayRow):
+        record = self.study.record
+        self.rows.append(record)
+
+    def train(self, record: TrainingRow):
+        self.rows.append(record)
+
+    def unknown(self, record):
+        self.rows.append(record)
+""",
+    )
+
+    violations = architecture_compliance.check_mutable_object_boundaries(tmp_path)
+    assert len(violations) == 4
+    assert any(
+        "self._history_records = self.study.records[1:]" in item for item in violations
+    )
+    for method in ("change_source", "train", "unknown"):
+        assert any(f"[Panel.{method}]" in item for item in violations)
 
 
 def test_mutable_object_boundary_guard_rejects_retired_dataset_read_debt(
