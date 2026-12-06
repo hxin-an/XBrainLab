@@ -53,21 +53,17 @@ from XBrainLab.backend.application.state import (
     EvaluationStateSnapshot,
     TrainingStateSnapshot,
 )
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training.evaluator import Evaluator
-from XBrainLab.backend.training.record import (
-    TrainRecord,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.record import (
+    TrainRecord,
+)
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleReason,
@@ -75,6 +71,8 @@ from XBrainLab.backend.training_state_contract import (
     TrainingRunIdentity,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 TRAINING_ACTIVE_SALIENCY_REASON = (
     "Wait for training to finish before configuring saliency."
@@ -783,7 +781,7 @@ def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
         assert release_compute.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return replacement
 
-    with patch.object(Evaluator, "evaluate_with_saliency", side_effect=evaluate):
+    with patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate):
         result = service.execute(
             SaliencyCommand(
                 method="Gradient",
@@ -853,7 +851,7 @@ def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> N
         finally:
             cancel_returned.set()
 
-    with patch.object(Evaluator, "evaluate_with_saliency", side_effect=evaluate):
+    with patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate):
         cancel_thread = Thread(target=cancel)
         try:
             result = service.execute(command, operation_id=operation.operation_id)
@@ -939,7 +937,7 @@ def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
         return prepared_eval_record
 
     with patch.object(
-        Evaluator,
+        attribution,
         "evaluate_with_saliency",
         side_effect=mutate_after_prepare_started,
     ):
@@ -972,7 +970,7 @@ def test_saliency_compute_error_without_state_change_remains_internal() -> None:
     generation_before = trainer.get_state_generation()
 
     with patch.object(
-        Evaluator,
+        attribution,
         "evaluate_with_saliency",
         side_effect=RuntimeError("saliency kernel failed"),
     ):
@@ -1038,7 +1036,7 @@ def test_saliency_identity_change_at_publish_boundary_does_not_commit() -> None:
 
     with (
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             return_value=prepared_eval_record,
         ),
@@ -1073,8 +1071,8 @@ def test_saliency_oom_returns_recoverable_visualization_error_and_releases_cache
     oom = torch.cuda.OutOfMemoryError("CUDA out of memory in saliency")
 
     with (
-        patch.object(Evaluator, "evaluate_with_saliency", side_effect=oom),
-        patch("XBrainLab.backend.training_manager.release_cuda_cache") as release_cache,
+        patch.object(attribution, "evaluate_with_saliency", side_effect=oom),
+        patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
     ):
         result = service.execute(SaliencyCommand(method="Gradient"))
 
@@ -1130,7 +1128,7 @@ def test_oversized_saliency_is_rejected_before_evaluator(
     )
 
     with patch.object(
-        Evaluator,
+        attribution,
         "evaluate_with_saliency",
         side_effect=AssertionError("evaluator crossed saliency admission"),
     ) as evaluator:

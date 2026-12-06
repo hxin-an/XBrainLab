@@ -17,6 +17,7 @@ import torch.utils.data as torch_data
 from .evaluator import Evaluator
 from .record import RecordKey, TrainRecordKey
 from .record.train import TrainRecord
+from .utils import move_batch_to_model_device, require_finite_tensor
 
 
 class EpochRunner:
@@ -133,23 +134,23 @@ class EpochRunner:
         for inputs, labels in train_loader:
             if self._interrupt.is_set():
                 break
-            batch_inputs, batch_labels = Evaluator._move_batch_to_model_device(
+            batch_inputs, batch_labels = move_batch_to_model_device(
                 model,
                 inputs,
                 labels,
             )
-            Evaluator.require_finite_tensor(
+            require_finite_tensor(
                 batch_inputs,
                 context="Training input",
             )
             optimizer.zero_grad()
             outputs = model(batch_inputs)
-            Evaluator.require_finite_tensor(
+            require_finite_tensor(
                 outputs,
                 context="Training model output",
             )
             loss = criterion(outputs, batch_labels)
-            Evaluator.require_finite_tensor(loss, context="Training loss")
+            require_finite_tensor(loss, context="Training loss")
             loss.backward()
             optimizer.step()
 

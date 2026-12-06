@@ -49,9 +49,7 @@ from XBrainLab.backend.application.state import (
     ErrorSnapshot,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-)
+from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.utils.filesystem_identity import LegacyOutputNamespaceError
 
 

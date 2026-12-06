@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
 )
 from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
 
-from scripts.dev.fetch_public_eeg_fixtures import (
+from scripts.validation.fetch_public_eeg_fixtures import (
     FIXTURE_GROUPS,
     fixture_file_is_valid,
     resolve_public_fixture_dir,
@@ -69,12 +69,12 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_scan,
     data_interpretation_service,
     get_application_service,
 )
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
+from XBrainLab.backend.load_data import scan as data_interpretation_scan
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (
     BidsSubjectSelectionDialog,
@@ -1009,7 +1009,7 @@ def _block_first_apply_raw_load(service: Any) -> tuple[Event, Event, Event]:
     load_started = Event()
     release_load = Event()
     real_load_finished = Event()
-    original_factory = service.dataset._raw_factory_provider()
+    original_reader = service.dataset._read_recording
     should_block = True
 
     class _BlockingRawFactory:
@@ -1022,12 +1022,12 @@ def _block_first_apply_raw_load(service: Any) -> tuple[Event, Event, Event]:
                 if not release_load.wait(timeout=20.0):
                     raise TimeoutError("Timed out waiting to release BIDS Raw load.")
                 try:
-                    return original_factory.load(path)
+                    return original_reader(path)
                 finally:
                     real_load_finished.set()
-            return original_factory.load(path)
+            return original_reader(path)
 
-    service.dataset._raw_factory_provider = lambda: _BlockingRawFactory
+    service.dataset._read_recording = _BlockingRawFactory.load
     return load_started, release_load, real_load_finished
 
 

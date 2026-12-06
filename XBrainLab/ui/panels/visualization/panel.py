@@ -38,12 +38,6 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightView,
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
-from XBrainLab.backend.application.saliency_policy import (
-    baseline_saliency_params,
-    is_recommended_saliency_method,
-    saliency_command_params_from_configured,
-    selected_saliency_methods_from_params,
-)
 from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderView,
 )
@@ -59,8 +53,14 @@ from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
-from XBrainLab.backend.saliency_methods import all_saliency_methods
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.saliency.methods import all_saliency_methods
+from XBrainLab.backend.saliency.policy import (
+    baseline_saliency_params,
+    is_recommended_saliency_method,
+    saliency_command_params_from_configured,
+    selected_saliency_methods_from_params,
+)
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingTerminalOutcome,

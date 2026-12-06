@@ -15,7 +15,7 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourceConfirmationChallenge,
 )
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantAttentionKind,

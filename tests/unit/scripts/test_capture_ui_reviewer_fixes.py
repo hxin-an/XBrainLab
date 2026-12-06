@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-import scripts.dev.capture_ui_reviewer_fixes as capture_script
+import scripts.validation.capture_ui_reviewer_fixes as capture_script
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
     PreprocessSignalState,
@@ -246,7 +246,7 @@ def test_split_capture_timeout_waits_for_real_worker_before_deleting_dialog(
 ):
     from threading import Event
 
-    from scripts.dev import training_evidence_fixture as fixture
+    from scripts.validation import training_evidence_fixture as fixture
 
     dialog_type = capture_script.DataSplittingPreviewDialog
     initialize = dialog_type.__init__

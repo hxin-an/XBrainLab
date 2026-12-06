@@ -37,13 +37,13 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationField,
 )
-from XBrainLab.backend.training import (
+from XBrainLab.backend.training.input_contract import DEFAULT_TRAINING_OUTPUT_DIR
+from XBrainLab.backend.training.option import (
+    ClassWeightMode,
     TrainingEvaluation,
     TrainingOption,
     parse_optim_name,
 )
-from XBrainLab.backend.training.input_contract import DEFAULT_TRAINING_OUTPUT_DIR
-from XBrainLab.backend.training.option import ClassWeightMode
 from XBrainLab.backend.training.utils import (
     get_device_count,
     get_device_name,

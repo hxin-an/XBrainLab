@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     CompletedStudyTraining,
     PostTrainingSaliencyTerminalDeliveryState,
     TrainingManager,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,

@@ -283,7 +283,7 @@ def test_contract_failure_profile_advances_only_on_real_terminals(qtbot):
         AssistantRuntimeLifecycleState,
     )
 
-    profile = "scripts/dev/agent_tool_walkthrough/contract-failures.json"
+    profile = "scripts/validation/agent_tool_walkthrough/contract-failures.json"
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     app.setProperty("tool_debug_script", profile)

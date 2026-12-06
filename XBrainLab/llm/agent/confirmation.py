@@ -10,7 +10,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 
 _INTERNAL_CONFIRMATION_PARAMS = frozenset(
     {

@@ -4,12 +4,13 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from typing import Any
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..application.owned_work import (
     bind_captured_owned_work,
     capture_owned_work,
     owned_work_checkpoint,
 )
-from ..load_data import Raw
 from ..utils import validate_list_type
 
 

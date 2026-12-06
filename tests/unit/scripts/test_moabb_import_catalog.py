@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.moabb_user_journeys.import_catalog import (
+from scripts.validation.moabb_user_journeys.import_catalog import (
     load_catalog,
     render_inventory_rows,
     require_no_regressions,

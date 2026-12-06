@@ -14,15 +14,13 @@ from XBrainLab.backend.application.commands import (
 )
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-    audit_dataset_splits,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor import WindowEpoch
+from XBrainLab.backend.splitting.audit import audit_dataset_splits
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 
 
 def test_sliding_window_epochs_cannot_cross_trial_wise_splits_when_they_overlap():

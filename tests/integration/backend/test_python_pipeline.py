@@ -152,6 +152,8 @@ def test_desktop_split_script_recreates_verified_membership(
     from XBrainLab.backend.application.commands import SaveDatasetSplitCommand
     from XBrainLab.backend.application.dataset_split_preview import (
         DatasetSplitPreviewRequest,
+    )
+    from XBrainLab.backend.splitting.specification import (
         DatasetSplitRule,
         DatasetSplitSpecification,
     )

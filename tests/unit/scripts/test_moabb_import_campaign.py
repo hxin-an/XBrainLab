@@ -5,9 +5,12 @@ import subprocess
 
 import pytest
 
-from scripts.dev import run_moabb_import_conformance as campaign
-from scripts.dev.moabb_user_journeys.import_catalog import CATALOG_PATH, load_catalog
-from scripts.dev.run_moabb_import_conformance import (
+from scripts.validation import run_moabb_import_conformance as campaign
+from scripts.validation.moabb_user_journeys.import_catalog import (
+    CATALOG_PATH,
+    load_catalog,
+)
+from scripts.validation.run_moabb_import_conformance import (
     completion_status,
     require_same_identity,
 )

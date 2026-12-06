@@ -18,7 +18,7 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightContractError,
     ResourcePreflightView,
 )
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.tools.application_surface import (
     TOOL_TO_COMMAND,
     CapabilityPolicyUnavailableError,

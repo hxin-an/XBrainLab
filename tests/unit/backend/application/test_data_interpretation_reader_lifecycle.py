@@ -9,11 +9,11 @@ import mne
 import numpy as np
 import pytest
 
-from XBrainLab.backend.application import (
-    data_interpretation_internal_events,
-    data_interpretation_scan,
-    resource_guard,
+from XBrainLab.backend.application import resource_guard
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
 )
+from XBrainLab.backend.load_data import scan as data_interpretation_scan
 
 
 class _FailingCloseableMneObject:

@@ -9,8 +9,10 @@ from .utils.check import validate_list_type
 from .utils.logger import logger
 
 if TYPE_CHECKING:
-    from .dataset import Dataset, DatasetGenerator, Epochs
-    from .load_data import Raw
+    from .dataset.dataset import Dataset
+    from .dataset.epochs import Epochs
+    from .dataset.recording import Raw
+    from .splitting.allocation import DatasetGenerator
 
 
 class DataManager:
@@ -56,7 +58,7 @@ class DataManager:
                 downstream data. Defaults to False.
 
         """
-        from .load_data import Raw  # noqa: PLC0415
+        from .dataset.recording import Raw  # noqa: PLC0415
 
         validate_list_type(loaded_data_list, Raw, "loaded_data_list")
         # Note: clean_raw_data is internal or called by Study facade if needed.
@@ -95,7 +97,7 @@ class DataManager:
                 downstream data. Defaults to False.
 
         """
-        from .load_data import Raw  # noqa: PLC0415
+        from .dataset.recording import Raw  # noqa: PLC0415
 
         validate_list_type(preprocessed_data_list, Raw, "preprocessed_data_list")
         self.clean_datasets(force_update=force_update)
@@ -111,7 +113,7 @@ class DataManager:
         ):
             self.epoch_data = None
             return
-        from .dataset import Epochs  # noqa: PLC0415
+        from .dataset.epochs import Epochs  # noqa: PLC0415
 
         self.epoch_data = Epochs(preprocessed_data_list)
 
@@ -145,7 +147,7 @@ class DataManager:
             force_update (bool, optional): Whether to force update. Defaults to False.
 
         """
-        from .dataset import Dataset  # noqa: PLC0415
+        from .dataset.dataset import Dataset  # noqa: PLC0415
 
         validate_list_type(datasets, Dataset, "datasets")
         self.clean_datasets(force_update=force_update)

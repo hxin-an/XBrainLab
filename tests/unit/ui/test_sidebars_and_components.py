@@ -113,7 +113,7 @@ def _make_panel_mock():
 
 def _running_trainer():
     """Return a contract-valid trainer whose liveness reads as active."""
-    from XBrainLab.backend.training import Trainer
+    from XBrainLab.backend.training.trainer import Trainer
 
     trainer = Trainer([])
     cast(Any, trainer).is_running = MagicMock(return_value=True)
@@ -1774,11 +1774,8 @@ class TestTrainingSidebar:
         import torch
 
         from XBrainLab.backend.study import Study
-        from XBrainLab.backend.training import (
-            ModelHolder,
-            TrainingEvaluation,
-            TrainingOption,
-        )
+        from XBrainLab.backend.training.model_holder import ModelHolder
+        from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 
         study = Study()
         existing_model = ModelHolder(

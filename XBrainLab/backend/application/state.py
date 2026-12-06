@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingTerminalOutcome,

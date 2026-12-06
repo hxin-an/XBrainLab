@@ -19,7 +19,7 @@ from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
     split_context,
 )
-from XBrainLab.backend.dataset import DataSplitter
+from XBrainLab.backend.splitting.config import DataSplitter
 from XBrainLab.backend.study import Study
 
 
@@ -208,7 +208,7 @@ class TestDataSplittingDialog:
         qtbot,
     ):
         """A user cannot select retired Independent/Subject test modes."""
-        from XBrainLab.backend.dataset import TrainingType
+        from XBrainLab.backend.splitting.options import TrainingType
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )
@@ -270,7 +270,7 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.dataset import TrainingType
+        from XBrainLab.backend.splitting.options import TrainingType
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )
@@ -314,10 +314,8 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitSpecification,
-        )
-        from XBrainLab.backend.dataset import SplitByType, ValSplitByType
+        from XBrainLab.backend.splitting.options import SplitByType, ValSplitByType
+        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )
@@ -371,9 +369,7 @@ class TestDataSplittingDialog:
         qtbot,
     ):
         """Application-owned state wins when a dialog is reopened from a draft."""
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitSpecification,
-        )
+        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )
@@ -430,9 +426,7 @@ class TestDataSplittingDialog:
         assert step_two.val_splitters[0].value == "0.2"
 
     def test_back_preserves_the_unconfirmed_step_two_draft(self, qtbot):
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitSpecification,
-        )
+        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )
@@ -644,7 +638,8 @@ class TestDataSplittingDialog:
         assert dlg.get_result() is None
 
     def test_preview_dialog_rejects_missing_epoch_data(self, qtbot):
-        from XBrainLab.backend.dataset import DataSplittingConfig, TrainingType
+        from XBrainLab.backend.splitting.config import DataSplittingConfig
+        from XBrainLab.backend.splitting.options import TrainingType
         from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
             DataSplittingPreviewDialog,
         )
@@ -668,8 +663,8 @@ class TestDataSplittingDialog:
             )
 
     def test_preview_dialog_uses_frameless_summary_cards(self, qtbot):
-        from XBrainLab.backend.dataset import (
-            DataSplittingConfig,
+        from XBrainLab.backend.splitting.config import DataSplittingConfig
+        from XBrainLab.backend.splitting.options import (
             SplitByType,
             TrainingType,
             ValSplitByType,
@@ -773,8 +768,8 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.dataset import (
-            DataSplittingConfig,
+        from XBrainLab.backend.splitting.config import DataSplittingConfig
+        from XBrainLab.backend.splitting.options import (
             SplitByType,
             TrainingType,
             ValSplitByType,
@@ -820,7 +815,7 @@ class TestDataSplittingDialog:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.dataset import SplitByType
+        from XBrainLab.backend.splitting.options import SplitByType
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )
@@ -845,7 +840,7 @@ class TestDataSplittingDialog:
         qtbot,
     ):
         """Disable is canonical absence, not a truthy disabled splitter."""
-        from XBrainLab.backend.dataset import ValSplitByType
+        from XBrainLab.backend.splitting.options import ValSplitByType
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
         )

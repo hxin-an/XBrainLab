@@ -28,7 +28,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
 )
 from XBrainLab.backend.training.record.key import RecordKey, TrainRecordKey
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingTerminalOutcome,
 )

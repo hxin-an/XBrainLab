@@ -14,7 +14,6 @@ import pytest
 from PIL import Image
 
 import scripts.dev.update_quality_dashboard as dashboard
-from scripts.dev.capture_ui_baseline import compare_ui_images
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
     build_attestation,
@@ -35,6 +34,7 @@ from scripts.dev.update_quality_dashboard import (
     validate_ui_baseline,
     workspace_traceability_check,
 )
+from scripts.validation.capture_ui_baseline import compare_ui_images
 
 
 def _pytest_attestation(

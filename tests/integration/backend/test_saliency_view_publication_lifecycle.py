@@ -28,37 +28,26 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
 from XBrainLab.backend.application.runtime import get_application_service
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.saliency import provenance as saliency_provenance
+from XBrainLab.backend.saliency.provenance import SaliencyContextError
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-    saliency_provenance,
-)
 from XBrainLab.backend.training import training_plan as training_plan_module
-from XBrainLab.backend.training.record import eval as eval_module
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.record.train import TrainRecord
-from XBrainLab.backend.training.saliency_provenance import SaliencyContextError
-from XBrainLab.backend.training.training_plan import (
-    PreparedSaliencyUpdate,
-    publish_prepared_saliency_updates,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.record import eval as eval_module
+from XBrainLab.backend.training.record.eval import EvalRecord
+from XBrainLab.backend.training.record.train import TrainRecord
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleReason,
@@ -66,6 +55,12 @@ from XBrainLab.backend.training_state_contract import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingRunIdentity,
+)
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import (
+    PreparedSaliencyUpdate,
+    TrainingPlanHolder,
+    publish_prepared_saliency_updates,
 )
 from XBrainLab.ui.application_capabilities import (
     release_application_shutdown_fence,
@@ -822,7 +817,7 @@ def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
         lambda: saliency_events.append("saliency_changed"),
     )
     monkeypatch.setattr(
-        "XBrainLab.backend.training_manager.Thread",
+        "XBrainLab.backend.training.manager.Thread",
         _ThreadStartFailure,
     )
 
@@ -1585,11 +1580,11 @@ def test_shutdown_release_retries_unowned_manager_terminal_after_primitive_failu
     service.request_shutdown_fence()
     with monkeypatch.context() as retry_faults:
         retry_faults.setattr(
-            "XBrainLab.backend.training_manager.Timer",
+            "XBrainLab.backend.training.manager.Timer",
             _RetryPrimitiveConstructorFailure,
         )
         retry_faults.setattr(
-            "XBrainLab.backend.training_manager.Thread",
+            "XBrainLab.backend.training.manager.Thread",
             _RetryPrimitiveConstructorFailure,
         )
         manager._notify_post_training_saliency_terminal(terminal_status)

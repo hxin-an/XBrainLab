@@ -17,12 +17,16 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitContextRequest,
     DatasetSplitPreviewPublisher,
     DatasetSplitPreviewRequest,
-    DatasetSplitSpecification,
 )
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.dataset import Dataset, DatasetGenerator, Epochs
-from XBrainLab.backend.dataset.epochs import mark_xbrainlab_raw_event_source_epochs
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import (
+    Epochs,
+    mark_xbrainlab_raw_event_source_epochs,
+)
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 
 class _EpochData:

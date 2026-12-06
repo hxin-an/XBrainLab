@@ -35,10 +35,10 @@ from XBrainLab.backend.application.state import (
     TrainingStateSnapshot,
     VisualizationStateSnapshot,
 )
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data import Raw
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingPipelineMutationBoundary,

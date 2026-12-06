@@ -14,6 +14,7 @@ from itertools import islice
 from types import MappingProxyType
 from typing import Any
 
+from XBrainLab.backend.load_data import import_resource_estimation
 from XBrainLab.backend.utils.cuda_errors import (
     is_cuda_oom_error as _is_cuda_oom_error,
 )
@@ -22,7 +23,6 @@ from XBrainLab.backend.utils.cuda_errors import (
 )
 from XBrainLab.backend.utils.logger import logger
 
-from . import import_resource_estimation
 from .errors import ApplicationError, PreconditionError
 from .owned_work import owned_work_checkpoint
 from .resource_preflight import (

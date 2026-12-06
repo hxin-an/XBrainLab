@@ -6,11 +6,12 @@ from collections import Counter
 
 import pytest
 
-from scripts.dev import run_stable_assistant_model_eval as runner
+from scripts.validation import run_stable_assistant_model_eval as runner
 from XBrainLab.llm.tools import tool_catalog
 
 MANIFEST = (
-    runner.ROOT / "scripts/dev/stable_assistant_english_generalization_cases_v1.json"
+    runner.ROOT
+    / "scripts/validation/stable_assistant_english_generalization_cases_v1.json"
 )
 FROZEN_SHA256 = "74f24fe9d8e7c17db5ee2abdafdd41b42f2a2ce6d92ffb75487eb585b9835d2b"
 CASES = json.loads(MANIFEST.read_text(encoding="utf-8"))["cases"]

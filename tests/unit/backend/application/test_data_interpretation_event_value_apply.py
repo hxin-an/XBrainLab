@@ -6,19 +6,19 @@ import numpy as np
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
-from XBrainLab.backend.application.data_interpretation_candidate import (
-    InterpretationCandidate,
-)
-from XBrainLab.backend.application.data_interpretation_label_carriers import (
-    review_label_carriers,
-)
 from XBrainLab.backend.application.label_resource_admission import (
     LabelResourceSpec,
     session_from_resource_preflight,
 )
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
-from XBrainLab.backend.load_data.raw import Raw
-from XBrainLab.backend.services.label_import_service import (
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
+)
+from XBrainLab.backend.load_data.label_carriers import (
+    review_label_carriers,
+)
+from XBrainLab.backend.load_data.label_import import (
     LabelImportService,
     LabelPayload,
 )

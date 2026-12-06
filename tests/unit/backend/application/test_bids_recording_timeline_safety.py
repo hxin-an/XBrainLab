@@ -16,18 +16,18 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_bids import (
+from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.load_data.bids import (
     review_strict_bids_event_runs,
 )
-from XBrainLab.backend.application.data_interpretation_bids_resources import (
+from XBrainLab.backend.load_data.bids_resources import (
     bids_eeg_json_resources_by_recording,
 )
-from XBrainLab.backend.application.data_interpretation_content_identity import (
+from XBrainLab.backend.load_data.content_identity import (
     assert_review_content_unchanged,
     build_review_content_identity,
 )
-from XBrainLab.backend.application.data_interpretation_event_values import RESOLVED
-from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.load_data.event_values import RESOLVED
 
 
 def _write_bids_run(

@@ -19,7 +19,7 @@ from tests.integration.assistant_runtime.test_lifecycle import (
     _send_request,
 )
 from XBrainLab.backend.application import SaliencyCommand, get_application_service
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 from XBrainLab.ui.qt_settings import application_settings
 

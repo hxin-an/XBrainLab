@@ -20,14 +20,9 @@ from tests.unit.backend.training.test_training_plan import (  # noqa: F401
     model_holder,
     training_option,
 )
-from XBrainLab.backend.dataset import (
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-)
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.training.record import TrainRecord
 from XBrainLab.backend.training.record.key import RecordKey
 from XBrainLab.backend.utils import filesystem_identity, set_seed

@@ -4,17 +4,16 @@ import numpy as np
 import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.audit import audit_dataset_splits
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
-    audit_dataset_splits,
 )
 
 from .test_epochs import (

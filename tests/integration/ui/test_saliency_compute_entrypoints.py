@@ -13,8 +13,10 @@ import pytest
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QDialogButtonBox
 
-from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
-from scripts.dev.training_evidence_fixture import prepare_training_dataset_ready_state
+from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
+from scripts.validation.training_evidence_fixture import (
+    prepare_training_dataset_ready_state,
+)
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     CommandName,
@@ -22,9 +24,9 @@ from XBrainLab.backend.application import (
     TrainCommand,
     get_application_service,
 )
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.evaluator import Evaluator
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
 )
@@ -300,7 +302,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
         # cancellation must prevent its result from replacing the prior record.
         entered = Event()
         release = Event()
-        evaluate = Evaluator.evaluate_with_saliency
+        evaluate = attribution.evaluate_with_saliency
         holder = service.study.trainer.get_training_plan_holders()[0]
         previous_record = holder.get_plans()[0].get_eval_record()
 
@@ -316,7 +318,9 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
         timer.start()
         try:
             with monkeypatch.context() as controlled:
-                controlled.setattr(Evaluator, "evaluate_with_saliency", held_evaluation)
+                controlled.setattr(
+                    attribution, "evaluate_with_saliency", held_evaluation
+                )
                 qtbot.mouseClick(panel.compute_saliency_btn, Qt.MouseButton.LeftButton)
                 qtbot.waitUntil(entered.is_set, timeout=5_000)
                 assert panel.cursor().shape() is Qt.CursorShape.ArrowCursor

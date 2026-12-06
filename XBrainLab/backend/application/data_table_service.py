@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import DatasetTablePort
+from XBrainLab.backend.dataset.state import DatasetTablePort
 
 from .commands import (
     ApplySmartParseCommand,

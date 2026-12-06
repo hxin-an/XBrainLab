@@ -31,9 +31,7 @@ from XBrainLab.backend.application.montage_preparation_lifecycle import (
     ManualMontageOverride,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-)
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_apply_montage_command_routes_confirmed_positions():

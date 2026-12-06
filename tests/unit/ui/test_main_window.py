@@ -8,11 +8,11 @@ from PyQt6.QtWidgets import QApplication
 
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.trainer import Trainer
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.product_language import workflow_stage_hint

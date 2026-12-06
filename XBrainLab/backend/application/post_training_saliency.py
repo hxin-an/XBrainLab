@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Event, Lock, Thread, Timer, current_thread
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
 )

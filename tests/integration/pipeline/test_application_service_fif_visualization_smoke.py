@@ -38,10 +38,10 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.errors import ErrorType
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
-from XBrainLab.backend.training import TrainingPlanHolder
 from XBrainLab.backend.training.record import EvalRecord
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _write_command_spine_fif(target: Path) -> None:

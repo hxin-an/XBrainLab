@@ -23,7 +23,7 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,

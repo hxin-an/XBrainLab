@@ -24,10 +24,20 @@ from XBrainLab.backend.model_base.braindecode_catalog import (
     BRAINCDECODE_SOURCE_REVISION,
     BraindecodeCatalogEntry,
 )
-from XBrainLab.backend.model_catalog_contract import (
-    BRAINDECODE_MODEL_IDS,
-    DEFAULT_MODEL_ID,
+
+BRAINDECODE_MODEL_IDS = (
+    "braindecode.eegnet",
+    "braindecode.shallowfbcspnet",
+    "braindecode.deep4net",
+    "braindecode.eegconformer",
+    "braindecode.atcnet",
+    "braindecode.eeginceptionerp",
+    "braindecode.sccnet",
+    "braindecode.eegnex",
+    "braindecode.eegitnet",
+    "braindecode.ctnet",
 )
+DEFAULT_MODEL_ID = "braindecode.eegnet"
 
 ModelFactory = Callable[..., Any]
 _BRAINCDECODE_MATPLOTLIB_STYLE_LOCK = RLock()
@@ -302,11 +312,6 @@ _PARAMETER_LABELS = {
     "pool_len": "Pooling window",
     "pool_stride": "Pooling stride",
 }
-
-
-def default_model_id() -> str:
-    """Return the product default architecture."""
-    return DEFAULT_MODEL_ID
 
 
 def braindecode_provider_status() -> BraindecodeProviderStatus:

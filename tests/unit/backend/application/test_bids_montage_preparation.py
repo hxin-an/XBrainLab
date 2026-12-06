@@ -7,17 +7,17 @@ from pathlib import Path
 import pytest
 
 from XBrainLab.backend.application import bids_montage_preparation
-from XBrainLab.backend.application.bids_dataset_index import build_bids_dataset_index
 from XBrainLab.backend.application.bids_montage_preparation import (
     BidsMontageRecordingRequest,
     admit_bids_montage_resources,
     prepare_bids_montage,
 )
-from XBrainLab.backend.application.data_interpretation_scan import _ScanBudget
 from XBrainLab.backend.application.montage_preparation_lifecycle import (
     ManualMontageOverride,
     MontagePreparationLifecycle,
 )
+from XBrainLab.backend.load_data.bids_dataset_index import build_bids_dataset_index
+from XBrainLab.backend.load_data.scan import _ScanBudget
 
 
 def _write_bids_dataset(root: Path) -> None:

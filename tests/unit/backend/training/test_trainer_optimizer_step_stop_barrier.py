@@ -6,20 +6,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-)
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 WAIT_TIMEOUT_SECONDS = 2.0
 

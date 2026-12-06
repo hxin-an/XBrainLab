@@ -49,22 +49,20 @@ from XBrainLab.backend.application.resource_guard import (
     TrainingResourceRefinement,
 )
 from XBrainLab.backend.application.runtime import get_application_service
-from XBrainLab.backend.application.saliency_policy import (
-    selected_saliency_methods_from_params,
-)
 from XBrainLab.backend.application.training_recommendation import (
     TrainingSettingProvenance,
 )
-from XBrainLab.backend.saliency_methods import all_saliency_methods
+from XBrainLab.backend.saliency.methods import all_saliency_methods
+from XBrainLab.backend.saliency.policy import selected_saliency_methods_from_params
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 from XBrainLab.ui.application_capabilities import get_application_view_publication
 from XBrainLab.ui.async_command_runner import (
     AsyncCommandRegistry,
@@ -789,7 +787,9 @@ def test_gui_import_to_subject_training_and_reopened_results(
 
     from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
-    from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
+    from scripts.validation.chatpanel_training_fixture import (
+        write_training_ready_raw_fif,
+    )
     from tests.integration.ui.data_import_wizard_harness import (
         SuggestedLabelWizardDriver,
         replace_line_edit_text,

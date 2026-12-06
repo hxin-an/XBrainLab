@@ -11,14 +11,14 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
-from XBrainLab.backend.application import import_resource_estimation
-from XBrainLab.backend.application.eeglab_set_preflight import (
+from XBrainLab.backend.application.resource_guard import (
+    check_import_resource_preflight,
+)
+from XBrainLab.backend.load_data import import_resource_estimation
+from XBrainLab.backend.load_data.eeglab_set_preflight import (
     MAT_STREAM_CHUNK_BYTES,
     MAT_UNCOMPRESSED_METADATA_ELEMENTS_LIMIT,
     inspect_eeglab_set_header,
-)
-from XBrainLab.backend.application.resource_guard import (
-    check_import_resource_preflight,
 )
 
 
@@ -283,7 +283,7 @@ def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBrainLab.backend.application.bids_dataset_index import (
+    from XBrainLab.backend.load_data.bids_dataset_index import (
         build_bids_dataset_index,
     )
 
@@ -323,7 +323,7 @@ def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
 def test_nested_bids_eeglab_falls_back_when_parent_index_does_not_own_recording(
     tmp_path: Path,
 ) -> None:
-    from XBrainLab.backend.application.bids_dataset_index import (
+    from XBrainLab.backend.load_data.bids_dataset_index import (
         build_bids_dataset_index,
     )
 

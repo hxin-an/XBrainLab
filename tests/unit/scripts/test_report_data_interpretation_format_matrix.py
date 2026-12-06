@@ -8,8 +8,8 @@ import mne
 import numpy as np
 import pytest
 
-from scripts.dev import report_data_interpretation_format_matrix as format_matrix
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation import report_data_interpretation_format_matrix as format_matrix
+from scripts.validation.report_data_interpretation_format_matrix import (
     REAL_WORKFLOW_CASES,
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,

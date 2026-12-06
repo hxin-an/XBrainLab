@@ -9,14 +9,10 @@ from typing import Any, cast
 
 import numpy as np
 
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.evaluation.metrics import per_class_metrics
+from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
 
-from ...utils.filesystem_identity import (
-    FilesystemIdentityError,
-    StableDirectoryIdentity,
-)
-from ...utils.logger import logger
-from ..saliency_artifact_integrity import (
+from ...saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
     SaliencyIntegrityDiagnostic,
     SaliencyIntegrityReason,
@@ -24,11 +20,16 @@ from ..saliency_artifact_integrity import (
     compose_saliency_artifact_manifest,
     verify_saliency_artifact_manifest,
 )
-from ..saliency_provenance import (
+from ...saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
     SaliencyProducerIdentity,
 )
+from ...utils.filesystem_identity import (
+    FilesystemIdentityError,
+    StableDirectoryIdentity,
+)
+from ...utils.logger import logger
 from .artifact_store import (
     EVALUATION_RECORD_ARTIFACT_TYPE,
     ArtifactStoreError,
@@ -145,30 +146,6 @@ def _decode_eval_artifact(
         "output": arrays[output_array],
         **reconstructed_stores,
     }
-
-
-def calculate_confusion(output: np.ndarray, label: np.ndarray) -> np.ndarray:
-    """Calculate the confusion matrix from model outputs and ground truth labels.
-
-    Args:
-        output: Model output array of shape ``(n, num_classes)``.
-        label: Ground truth label array of shape ``(n,)``.
-
-    Returns:
-        A confusion matrix of shape ``(num_classes, num_classes)`` where
-        entry ``[i][j]`` is the count of samples with true label ``i``
-        predicted as label ``j``.
-
-    """
-    class_num = output.shape[1] if output.ndim > 1 else len(np.unique(label))
-    confusion = np.zeros((class_num, class_num), dtype=np.uint32)
-    output = output.argmax(axis=1)
-    for ground_truth in range(class_num):
-        for predict in range(class_num):
-            confusion[ground_truth][predict] = (
-                output[label == ground_truth] == predict
-            ).sum()
-    return confusion
 
 
 class EvalRecord:
@@ -1017,51 +994,5 @@ class EvalRecord:
         return sum(self.output.argmax(axis=1) == self.label) / len(self.label)
 
     def get_per_class_metrics(self) -> dict:
-        """Get per-class precision, recall, f1-score, and support.
-
-        Returns:
-            Dictionary where keys are class indices and values are dicts containing:
-            'precision', 'recall', 'f1-score', 'support'
-
-        """
-        if len(self.label) == 0:
-            raise ValueError(
-                "Found empty input array (e.g., `y_true` or `y_pred`) while a "
-                "minimum of 1 sample is required."
-            )
-        class_num = self.output.shape[1]
-        confusion = calculate_confusion(self.output, self.label)
-
-        metrics: dict[int | str, dict[str, float | int]] = {}
-        precision_scores: list[float] = []
-        recall_scores: list[float] = []
-        f1_scores: list[float] = []
-        total_support = 0
-        for class_index in range(class_num):
-            true_positive = int(confusion[class_index, class_index])
-            predicted_count = int(confusion[:, class_index].sum())
-            support = int(confusion[class_index].sum())
-            precision = true_positive / predicted_count if predicted_count else 0.0
-            recall = true_positive / support if support else 0.0
-            f1_denominator = predicted_count + support
-            f1_score = 2.0 * true_positive / f1_denominator if f1_denominator else 0.0
-            metrics[class_index] = {
-                "precision": precision,
-                "recall": recall,
-                "f1-score": f1_score,
-                "support": support,
-            }
-            precision_scores.append(precision)
-            recall_scores.append(recall)
-            f1_scores.append(f1_score)
-            total_support += support
-
-        # Calculate macro average
-        metrics["macro_avg"] = {
-            "precision": float(np.mean(precision_scores)),
-            "recall": float(np.mean(recall_scores)),
-            "f1-score": float(np.mean(f1_scores)),
-            "support": total_support,
-        }
-
-        return metrics
+        """Compute per-class and macro metrics for this record's saved predictions."""
+        return per_class_metrics(self.output, self.label)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -16,35 +16,24 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.components.presentation import ElidingLabel
-from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStateChange
-
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
+class LoadLabelsStepMixin(WizardStepHost):
     """Render and mutation helpers for the Load Labels step."""
-
-    _extra_label_sources: list[str]
 
     def _add_label_source_rows(self, layout: QVBoxLayout) -> None:
         carriers = self._label_carrier_preview_rows()
         unmatched_file_sources = [
             source
-            for source in self._extra_label_sources
+            for source in self._label_sources.extra_sources
             if self._looks_like_file(source)
             and not self._source_has_visible_label_carrier(source)
         ]
         dense_rows = len(carriers) + len(unmatched_file_sources) > 6
         folder_sources = [
             source
-            for source in self._extra_label_sources
+            for source in self._label_sources.extra_sources
             if not self._looks_like_file(source)
         ]
         for source in folder_sources:
@@ -273,18 +262,18 @@ class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
         source_key = self._normalized_label_source_key(source)
         if not source_key:
             return
-        before = list(self._extra_label_sources)
-        self._extra_label_sources = [
+        before = list(self._label_sources.extra_sources)
+        self._label_sources.extra_sources = [
             item
-            for item in self._extra_label_sources
+            for item in self._label_sources.extra_sources
             if self._normalized_label_source_key(item) != source_key
         ]
-        if self._extra_label_sources == before:
+        if self._label_sources.extra_sources == before:
             return
         self._exclude_carriers_from_source(source)
-        self._skip_labels = False
+        self._set_skip_labels(False)
         self._refresh_label_source_rows()
-        self._notify_wizard_state_changed(WizardStateChange.LABEL_SOURCES)
+        self._sync_steps_after_label_source_change()
         self.label_sources_label.setText("Removed label source.")
         self.label_sources_label.setVisible(True)
         self._sync_scroll_policy()
@@ -294,15 +283,15 @@ class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
         if not carrier:
             return
         changed = False
-        if self._wizard_state.label_sources.exclude_carrier(carrier):
+        if self._label_sources.exclude_carrier(carrier):
             changed = True
         if self._remove_empty_label_sources_after_carrier_exclusion(carrier):
             changed = True
         if not changed:
             return
-        self._skip_labels = False
+        self._set_skip_labels(False)
         self._refresh_label_source_rows()
-        self._notify_wizard_state_changed(WizardStateChange.LABEL_SOURCES)
+        self._sync_steps_after_label_source_change()
         self.label_sources_label.setText("Removed label file.")
         self.label_sources_label.setVisible(True)
         self._sync_scroll_policy()
@@ -311,14 +300,14 @@ class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
         self,
         carrier_path: str,
     ) -> bool:
-        if not self._extra_label_sources:
+        if not self._label_sources.extra_sources:
             return False
         removed_key = self._normalized_label_source_key(carrier_path)
         if not removed_key:
             return False
-        before = list(self._extra_label_sources)
+        before = list(self._label_sources.extra_sources)
         kept_sources: list[str] = []
-        for source in self._extra_label_sources:
+        for source in self._label_sources.extra_sources:
             if not self._label_source_covers_carrier(source, carrier_path):
                 kept_sources.append(source)
                 continue
@@ -326,8 +315,8 @@ class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
                 continue
             if self._label_source_has_other_active_carriers(source, removed_key):
                 kept_sources.append(source)
-        self._extra_label_sources = kept_sources
-        return self._extra_label_sources != before
+        self._label_sources.extra_sources = kept_sources
+        return self._label_sources.extra_sources != before
 
     def _label_source_covers_carrier(self, source: str, carrier_path: str) -> bool:
         source_key = self._normalized_label_source_key(source)
@@ -361,7 +350,7 @@ class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
         for carrier in self._label_carrier_preview_rows():
             carrier_path = str(carrier.get("path") or "").strip()
             if carrier_path and self._carrier_belongs_to_source(carrier, source):
-                self._wizard_state.label_sources.exclude_carrier(carrier_path)
+                self._label_sources.exclude_carrier(carrier_path)
 
     def _refresh_label_detection(self) -> None:
         message = self._label_detection_text()

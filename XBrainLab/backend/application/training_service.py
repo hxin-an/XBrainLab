@@ -10,26 +10,28 @@ import numpy as np
 import torch
 
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
-from XBrainLab.backend.training import ModelHolder, TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.input_contract import (
     normalize_non_negative_integer,
     normalize_positive_integer,
     normalize_training_input,
 )
+from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import (
     ClassWeightMode,
+    TrainingEvaluation,
+    TrainingOption,
     class_map_fingerprint,
     normalize_class_weight_mode,
     resolve_class_weighting,
     validate_custom_class_weight_names,
 )
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingTerminalOutcome,
+)
 from XBrainLab.backend.training.utils import (
     get_optimizer_classes,
     instantiate_optimizer,
-)
-from XBrainLab.backend.training_state_contract import (
-    TrainingOutcomeState,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.logger import logger
 

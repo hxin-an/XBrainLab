@@ -11,24 +11,21 @@ from XBrainLab.backend.exceptions import (
     StaleSaliencyUpdateError,
     StaleTrainingPipelineMutationError,
 )
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 class _StablePipelineTrainer:
@@ -617,8 +614,8 @@ class TestGeneratePlan:
         with pytest.raises(ValueError, match="model holder"):
             tm.generate_plan(datasets=[MagicMock()])
 
-    @patch("XBrainLab.backend.training.Trainer")
-    @patch("XBrainLab.backend.training.TrainingPlanHolder")
+    @patch("XBrainLab.backend.training.trainer.Trainer")
+    @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
     def test_creates_trainer(self, mock_tph, mock_trainer):
         tm = TrainingManager()
         tm.set_training_option(_valid_training_option())
@@ -631,7 +628,7 @@ class TestGeneratePlan:
         mock_trainer.assert_called_once()
         assert tm.trainer == mock_trainer.return_value
 
-    @patch("XBrainLab.backend.training.TrainingPlanHolder")
+    @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
     def test_append_to_existing(self, mock_tph):
         tm = TrainingManager()
         tm.set_training_option(_valid_training_option())
@@ -669,7 +666,7 @@ class TestGeneratePlan:
 
         worker = Thread(target=generate, daemon=True)
         with patch(
-            "XBrainLab.backend.training.TrainingPlanHolder",
+            "XBrainLab.backend.training.training_plan.TrainingPlanHolder",
             side_effect=construct_plan,
         ):
             worker.start()
@@ -688,7 +685,7 @@ class TestGeneratePlan:
         existing_trainer.add_training_plan_holders.assert_called_once()
 
     @patch(
-        "XBrainLab.backend.training.TrainingPlanHolder",
+        "XBrainLab.backend.training.training_plan.TrainingPlanHolder",
         side_effect=RuntimeError("plan construction failed"),
     )
     def test_plan_construction_failure_releases_operation_lease(
@@ -710,7 +707,7 @@ class TestGeneratePlan:
         assert manager.trainer is existing_trainer
         assert manager._training_operation_owner is None
 
-    @patch("XBrainLab.backend.training.TrainingPlanHolder")
+    @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
     def test_append_publication_failure_releases_operation_lease(
         self,
         mock_plan_holder,

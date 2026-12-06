@@ -6,10 +6,10 @@ from unittest.mock import MagicMock
 import pytest
 from PIL import Image
 
-from scripts.dev.capture_artifacts import (
+from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
-from scripts.dev.capture_ui_baseline import (
+from scripts.validation.capture_ui_baseline import (
     AI_DOCK_STEP,
     EXPECTED_UI_ARTIFACTS,
     _prepare_capture_step,
@@ -27,7 +27,7 @@ def test_capture_callback_failure_closes_real_service(
 ):
     from PyQt6.QtCore import QTimer
 
-    from scripts.dev import capture_ui_baseline as capture
+    from scripts.validation import capture_ui_baseline as capture
     from XBrainLab.backend.application import runtime
 
     services = []
@@ -81,7 +81,7 @@ def test_capture_callback_failure_closes_real_service(
 
 
 def test_default_baseline_covers_both_filter_section_states():
-    from scripts.dev.run_app_polish_ui_dpi_gate import DPI_APP_POLISH_SURFACES
+    from scripts.validation.run_app_polish_ui_dpi_gate import DPI_APP_POLISH_SURFACES
 
     assert {
         "preprocess-filtering-default.png",

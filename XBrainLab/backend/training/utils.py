@@ -5,6 +5,7 @@ import inspect
 import math
 from typing import Any, get_args
 
+import numpy as np
 import torch
 
 
@@ -234,3 +235,34 @@ def get_device_name(index):
 
     """
     return torch.cuda.get_device_name(index)
+
+
+def model_device(model: torch.nn.Module) -> Any | None:
+    try:
+        return next(model.parameters()).device
+    except (AttributeError, StopIteration, TypeError):
+        return None
+
+
+def move_batch_to_model_device(
+    model: torch.nn.Module,
+    inputs: torch.Tensor,
+    labels: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    device = model_device(model)
+    if device is None:
+        return inputs, labels
+    return (
+        inputs.to(device, non_blocking=True),
+        labels.to(device, non_blocking=True),
+    )
+
+
+def require_finite_tensor(value: torch.Tensor, *, context: str) -> None:
+    if not bool(value.isfinite().all().item()):
+        raise ValueError(f"{context} contains NaN or infinite values.")
+
+
+def require_finite_array(value: np.ndarray, *, context: str) -> None:
+    if not np.isfinite(value).all():
+        raise ValueError(f"{context} contains NaN or infinite values.")

@@ -21,15 +21,11 @@ from XBrainLab.backend.application import (
     SaveDatasetSplitCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    TrainingType,
-)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-)
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_configure_dataset_split_save_preserves_existing_dataset_without_confirmation():

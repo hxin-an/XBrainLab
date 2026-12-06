@@ -30,14 +30,12 @@ from XBrainLab.backend.application import (
     get_application_service,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 class _SlowCancellationPlan(TrainingPlanHolder):

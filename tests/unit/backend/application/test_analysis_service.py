@@ -33,7 +33,9 @@ from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
 )
 from XBrainLab.backend.application.resource_preflight import ResourcePreflightView
-from XBrainLab.backend.application.saliency_policy import normalize_saliency_params
+from XBrainLab.backend.application.saliency_state import (
+    VisualizationStateService,
+)
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
     ActiveTrainingSnapshot,
@@ -50,16 +52,14 @@ from XBrainLab.backend.application.state import (
     VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
-from XBrainLab.backend.services.visualization_state_service import (
-    VisualizationStateService,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.saliency.policy import normalize_saliency_params
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
     current_post_training_saliency_target,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,

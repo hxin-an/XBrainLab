@@ -3,13 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
-
-
-class WizardStateChange(str, Enum):
-    """Named UI state changes that the wizard host can route to affected steps."""
-
-    LABEL_SOURCES = "label_sources"
+from typing import TYPE_CHECKING, Any
 
 
 @dataclass
@@ -37,12 +31,12 @@ class LabelSourceState:
         return True
 
 
-@dataclass
-class DataImportWizardState:
-    """Workflow state shared by the Data Import wizard host and step views."""
+class WizardStepHost:
+    """Host attributes shared by step mixins composed into the Qt wizard."""
 
-    label_sources: LabelSourceState
+    if TYPE_CHECKING:
+        _label_sources: LabelSourceState
 
-    @classmethod
-    def from_label_sources(cls, sources: list[str]) -> DataImportWizardState:
-        return cls(label_sources=LabelSourceState.from_initial_sources(sources))
+        def _set_skip_labels(self, skip: bool) -> None: ...
+        def _sync_steps_after_label_source_change(self) -> None: ...
+        def __getattr__(self, name: str) -> Any: ...

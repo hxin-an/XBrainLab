@@ -9,33 +9,30 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, NoReturn, cast
 
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-    ValSplitByType,
+from XBrainLab.backend.splitting.audit import (
     audit_dataset_splits,
-)
-from XBrainLab.backend.dataset.split_audit import (
     blocking_split_audit_issues,
     materialization_digest,
     split_preview_rows,
     split_protocols_for_config,
 )
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
+    SplitByType,
+    SplitUnit,
+    TrainingType,
+    ValSplitByType,
+)
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 from XBrainLab.backend.utils.logger import logger
 
+from ..splitting.specification import DatasetSplitSpecification
 from .commands import (
     ClearDatasetsCommand,
     Command,
     SaveDatasetSplitCommand,
 )
-from .dataset_split_preview import (
-    DatasetSplitPreviewReceipt,
-    DatasetSplitSpecification,
-)
+from .dataset_split_preview import DatasetSplitPreviewReceipt
 from .errors import ApplicationError, PreconditionError, map_exception
 from .pipeline_transaction import (
     DatasetPublicationSnapshot,

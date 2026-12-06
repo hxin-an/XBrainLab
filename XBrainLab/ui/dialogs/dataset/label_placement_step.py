@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -24,18 +24,10 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.event_semantics import internal_event_code_from_row
-
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class LabelPlacementStepMixin(DataImportWizardStepHostProtocol):
+class LabelPlacementStepMixin(WizardStepHost):
     """Render and state helpers for external label placement rules."""
 
     placement_method_buttons: dict[str, QRadioButton]
@@ -1855,7 +1847,7 @@ class LabelPlacementStepMixin(DataImportWizardStepHostProtocol):
 
     def _label_preview_requires_backend_refresh(self) -> bool:
         """Refresh unread internal events or a changed external label field."""
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return False
         if self._label_source_mode() == "internal_events":
             return not bool(self._internal_event_preview_payload())

@@ -22,10 +22,7 @@ from XBrainLab.backend.application.evaluation_render import (
     build_prepared_evaluation_model_summary,
     prepare_evaluation_model_summary,
 )
-from XBrainLab.backend.training_state_contract import (
-    TrainingReadBoundary,
-    TrainingStateToken,
-)
+from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
 
 
 def _boundary(generation: int = 7) -> TrainingReadBoundary:

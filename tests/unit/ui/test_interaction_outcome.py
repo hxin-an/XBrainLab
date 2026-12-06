@@ -59,6 +59,14 @@ def _named_result(command_name: str, *, failed: bool = False) -> CommandResult:
     )
 
 
+def _completion_session(request_id: str, command: str):
+    terminal = []
+    session = InteractionCompletionSession(
+        request_id=request_id, command_name=command, on_terminal=terminal.append
+    )
+    return session, terminal
+
+
 def test_async_acceptance_is_not_reported_as_completed():
     outcome = InteractionOutcome.accepted("Command scheduled.")
 
@@ -106,13 +114,8 @@ def test_interaction_completion_event_redacts_private_exception_context() -> Non
 
 
 def test_async_command_callback_emits_one_correlated_terminal_completion() -> None:
-    terminal = []
     on_result = MagicMock(return_value=None)
-    session = InteractionCompletionSession(
-        request_id="request-1",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-1", "create_epoch")
     callbacks = session.prepare_command(
         context=object(),
         on_result=on_result,
@@ -131,12 +134,7 @@ def test_async_command_callback_emits_one_correlated_terminal_completion() -> No
 
 
 def test_async_callback_exception_fails_session_deterministically() -> None:
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id="request-1",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-1", "create_epoch")
     callbacks = session.prepare_command(
         context=object(),
         on_result=MagicMock(side_effect=RuntimeError("callback exploded")),
@@ -153,12 +151,7 @@ def test_async_callback_exception_fails_session_deterministically() -> None:
 
 
 def test_failed_command_result_reports_correlated_failure() -> None:
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id="request-1",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-1", "create_epoch")
     callbacks = session.prepare_command(
         context=object(),
         on_result=lambda _result: None,
@@ -174,13 +167,8 @@ def test_failed_command_result_reports_correlated_failure() -> None:
 
 
 def test_confirmation_retry_defers_terminal_until_successor_command_completes() -> None:
-    terminal = []
     retry_callbacks = []
-    session = InteractionCompletionSession(
-        request_id="request-retry",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-retry", "scan_source")
 
     def _schedule_retry(_result: CommandResult) -> InteractionOutcome:
         callbacks = session.prepare_command(
@@ -214,15 +202,10 @@ def test_confirmation_retry_defers_terminal_until_successor_command_completes() 
 
 
 def test_rejected_confirmation_reports_cancelled_and_ignores_late_result() -> None:
-    terminal = []
     on_result = MagicMock(
         return_value=InteractionOutcome.cancelled("Import confirmation declined.")
     )
-    session = InteractionCompletionSession(
-        request_id="request-cancel",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-cancel", "scan_source")
     callbacks = session.prepare_command(
         context=object(),
         result_command_name="review_interpretation",
@@ -240,30 +223,34 @@ def test_rejected_confirmation_reports_cancelled_and_ignores_late_result() -> No
     on_result.assert_called_once()
 
 
-def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> None:
+def _pending_retry(request_id: str):
     terminal = []
-    lease_holder = []
-    retry_callbacks = []
+    leases = []
     session = InteractionCompletionSession(
-        request_id="request-delayed",
-        command_name="scan_source",
-        on_terminal=terminal.append,
+        request_id=request_id, command_name="scan_source", on_terminal=terminal.append
     )
 
-    def _reserve_retry(_result: CommandResult) -> InteractionOutcome:
+    def reserve(_result: CommandResult) -> InteractionOutcome:
         lease = reserve_interaction_continuation()
         assert lease is not None
-        lease_holder.append(lease)
+        leases.append(lease)
         return InteractionOutcome.accepted("Confirmed retry queued.")
 
-    initial_callbacks = session.prepare_command(
+    callbacks = session.prepare_command(
         context=object(),
         result_command_name="apply_interpretation",
-        on_result=_reserve_retry,
+        on_result=reserve,
         on_error=None,
     )
-    initial_callbacks.mark_started(True)
-    initial_callbacks.on_result(_named_result("apply_interpretation", failed=True))
+    callbacks.mark_started(True)
+    callbacks.on_result(_named_result("apply_interpretation", failed=True))
+    (lease,) = leases
+    return session, terminal, lease
+
+
+def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> None:
+    session, terminal, lease = _pending_retry("request-delayed")
+    retry_callbacks = []
 
     assert terminal == []
     assert current_interaction_completion() is None
@@ -280,7 +267,7 @@ def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> Non
         retry_callbacks.append(callbacks)
         return InteractionOutcome.accepted("Confirmed retry started.")
 
-    assert lease_holder[0].start(_start_retry) is True
+    assert lease.start(_start_retry) is True
     assert terminal == []
 
     retry_callbacks[0].on_result(_named_result("apply_interpretation"))
@@ -292,28 +279,7 @@ def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> Non
 
 
 def test_retry_that_completes_during_lease_start_still_settles_once() -> None:
-    terminal = []
-    lease_holder = []
-    session = InteractionCompletionSession(
-        request_id="request-immediate",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
-
-    def _reserve_retry(_result: CommandResult) -> InteractionOutcome:
-        lease = reserve_interaction_continuation()
-        assert lease is not None
-        lease_holder.append(lease)
-        return InteractionOutcome.accepted("Confirmed retry queued.")
-
-    initial_callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="apply_interpretation",
-        on_result=_reserve_retry,
-        on_error=None,
-    )
-    initial_callbacks.mark_started(True)
-    initial_callbacks.on_result(_named_result("apply_interpretation", failed=True))
+    session, terminal, lease = _pending_retry("request-immediate")
 
     def _start_and_finish_retry() -> InteractionOutcome:
         callbacks = session.prepare_command(
@@ -326,7 +292,7 @@ def test_retry_that_completes_during_lease_start_still_settles_once() -> None:
         callbacks.on_result(_named_result("apply_interpretation"))
         return InteractionOutcome.accepted("Confirmed retry started.")
 
-    assert lease_holder[0].start(_start_and_finish_retry) is True
+    assert lease.start(_start_and_finish_retry) is True
 
     assert len(terminal) == 1
     assert terminal[0].status is InteractionCompletionStatus.COMPLETED
@@ -336,34 +302,13 @@ def test_retry_that_completes_during_lease_start_still_settles_once() -> None:
 def test_delayed_retry_start_failure_reports_failed_once_and_lease_is_one_shot() -> (
     None
 ):
-    terminal = []
-    lease_holder = []
-    session = InteractionCompletionSession(
-        request_id="request-start-failed",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
-
-    def _reserve_retry(_result: CommandResult) -> InteractionOutcome:
-        lease = reserve_interaction_continuation()
-        assert lease is not None
-        lease_holder.append(lease)
-        return InteractionOutcome.accepted("Confirmed retry queued.")
-
-    callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="apply_interpretation",
-        on_result=_reserve_retry,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
-    callbacks.on_result(_named_result("apply_interpretation", failed=True))
+    _session, terminal, lease = _pending_retry("request-start-failed")
     retry = MagicMock(
         return_value=InteractionOutcome.blocked("Retry could not be started.")
     )
 
-    assert lease_holder[0].start(retry) is False
-    assert lease_holder[0].start(retry) is False
+    assert lease.start(retry) is False
+    assert lease.start(retry) is False
 
     assert retry.call_count == 1
     assert len(terminal) == 1
@@ -372,31 +317,10 @@ def test_delayed_retry_start_failure_reports_failed_once_and_lease_is_one_shot()
 
 
 def test_delayed_retry_cancellation_reports_cancelled_once() -> None:
-    terminal = []
-    lease_holder = []
-    session = InteractionCompletionSession(
-        request_id="request-retry-cancelled",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
-
-    def _reserve_retry(_result: CommandResult) -> InteractionOutcome:
-        lease = reserve_interaction_continuation()
-        assert lease is not None
-        lease_holder.append(lease)
-        return InteractionOutcome.accepted("Confirmed retry queued.")
-
-    callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="apply_interpretation",
-        on_result=_reserve_retry,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
-    callbacks.on_result(_named_result("apply_interpretation", failed=True))
+    _session, terminal, lease = _pending_retry("request-retry-cancelled")
 
     assert (
-        lease_holder[0].start(
+        lease.start(
             lambda: InteractionOutcome.cancelled("Confirmed retry was cancelled.")
         )
         is False
@@ -408,32 +332,11 @@ def test_delayed_retry_cancellation_reports_cancelled_once() -> None:
 
 
 def test_cancelled_session_invalidates_pending_retry_lease() -> None:
-    terminal = []
-    lease_holder = []
-    session = InteractionCompletionSession(
-        request_id="request-stale-retry",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
-
-    def _reserve_retry(_result: CommandResult) -> InteractionOutcome:
-        lease = reserve_interaction_continuation()
-        assert lease is not None
-        lease_holder.append(lease)
-        return InteractionOutcome.accepted("Confirmed retry queued.")
-
-    callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="apply_interpretation",
-        on_result=_reserve_retry,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
-    callbacks.on_result(_named_result("apply_interpretation", failed=True))
+    session, terminal, lease = _pending_retry("request-stale-retry")
     session.cancel("The handoff was stopped.")
     late_retry = MagicMock(return_value=InteractionOutcome.accepted("Late retry."))
 
-    assert lease_holder[0].start(late_retry) is False
+    assert lease.start(late_retry) is False
 
     assert late_retry.call_count == 0
     assert len(terminal) == 1
@@ -441,12 +344,7 @@ def test_cancelled_session_invalidates_pending_retry_lease() -> None:
 
 
 def test_callback_claiming_follow_up_without_owner_fails_session() -> None:
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id="request-no-successor",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-no-successor", "scan_source")
     callbacks = session.prepare_command(
         context=object(),
         result_command_name="review_interpretation",
@@ -477,13 +375,8 @@ def test_continuation_cannot_be_reserved_without_an_active_command() -> None:
 
 
 def test_mismatched_command_result_fails_session_once_and_ignores_late_result() -> None:
-    terminal = []
     on_result = MagicMock(return_value=None)
-    session = InteractionCompletionSession(
-        request_id="request-1",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-1", "create_epoch")
     callbacks = session.prepare_command(
         context=object(),
         on_result=on_result,
@@ -513,12 +406,7 @@ def test_mismatched_command_result_fails_session_once_and_ignores_late_result() 
 
 
 def test_finished_without_result_or_error_fails_session_once() -> None:
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id="request-finished-only",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-finished-only", "create_epoch")
     callbacks = session.prepare_command(
         context=object(),
         on_result=lambda _result: None,
@@ -540,11 +428,8 @@ def test_finished_without_result_or_error_fails_session_once() -> None:
 def test_finished_after_result_or_error_does_not_repeat_terminal_callback(
     terminal_signal: str,
 ) -> None:
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id=f"request-{terminal_signal}",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
+    session, terminal = _completion_session(
+        f"request-{terminal_signal}", "create_epoch"
     )
     callbacks = session.prepare_command(
         context=object(),
@@ -570,13 +455,8 @@ def test_finished_after_result_or_error_does_not_repeat_terminal_callback(
 
 
 def test_cancelled_session_reports_once_and_rejects_late_command_result() -> None:
-    terminal = []
     on_result = MagicMock()
-    session = InteractionCompletionSession(
-        request_id="request-1",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-1", "create_epoch")
     callbacks = session.prepare_command(
         context=object(),
         on_result=on_result,
@@ -596,12 +476,7 @@ def test_cancelled_session_reports_once_and_rejects_late_command_result() -> Non
 def test_deleted_async_context_fails_pending_session(qtbot) -> None:
     owner = QWidget()
     qtbot.addWidget(owner)
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id="request-1",
-        command_name="create_epoch",
-        on_terminal=terminal.append,
-    )
+    session, terminal = _completion_session("request-1", "create_epoch")
     callbacks = session.prepare_command(
         context=owner,
         on_result=lambda _result: None,

@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from XBrainLab.backend.application.saliency_policy import (
+from XBrainLab.backend.saliency.policy import (
     ADVANCED_SALIENCY_METHODS,
     ALL_SALIENCY_METHODS,
     MAX_SALIENCY_NT_SAMPLES,
@@ -41,7 +41,7 @@ def test_policy_import_does_not_cold_start_visualization_stack() -> None:
             (
                 "import os; import sys; "
                 "assert not any(name.startswith('COV_CORE_') for name in os.environ); "
-                "import XBrainLab.backend.application.saliency_policy; "
+                "import XBrainLab.backend.saliency.policy; "
                 "assert 'XBrainLab.backend.visualization' not in sys.modules; "
                 "assert 'matplotlib.pyplot' not in sys.modules"
             ),

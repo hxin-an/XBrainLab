@@ -1,8 +1,7 @@
 import pytest
 
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
@@ -106,16 +105,6 @@ def test_splitter_not_implemented():
         splitter.is_valid()
 
 
-def test_splitter_getter():
-    split_type = SplitByType.SESSION
-    split_unit = SplitUnit.KFOLD
-    value_var = "1"
-    is_option = True
-    splitter = DataSplitter(split_type, value_var, split_unit, is_option)
-
-    assert splitter.get_split_unit() == split_unit
-
-
 def test_config():
     train_type = TrainingType.FULL
     is_cross_validation = True
@@ -129,5 +118,3 @@ def test_config():
     assert config.is_cross_validation == is_cross_validation
     assert config.val_splitter_list == val_splitter_list
     assert config.test_splitter_list == test_splitter_list
-
-    assert config.get_splitter_option() == (val_splitter_list, test_splitter_list)

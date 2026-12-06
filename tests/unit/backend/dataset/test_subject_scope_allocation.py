@@ -3,12 +3,11 @@
 import numpy as np
 import pytest
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
@@ -419,13 +418,11 @@ def test_paired_holdout_retains_feasible_training_groups(
     train_group,
 ):
     """A proportional Test choice must not hide a feasible Validation/Train pair."""
-    from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitSpecification,
-    )
-    from XBrainLab.backend.dataset.split_audit import (
+    from XBrainLab.backend.splitting.audit import (
         audit_dataset_splits,
         split_protocols_for_config,
     )
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
     epochs = _uneven_group_epochs(
         class_counts, split_type, extra_training_class=extra_training_class
@@ -501,7 +498,7 @@ def _six_group_paired_config(*, finer_validation=False):
 
 
 def test_paired_repair_uses_remaining_scope_for_finer_validation():
-    from XBrainLab.backend.dataset.split_audit import (
+    from XBrainLab.backend.splitting.audit import (
         audit_dataset_splits,
         split_protocols_for_config,
     )

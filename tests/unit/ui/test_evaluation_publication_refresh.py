@@ -31,7 +31,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
     ApplicationViewStore,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,

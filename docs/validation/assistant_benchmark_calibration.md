@@ -8,7 +8,7 @@
 
 ## 可執行範圍與舊證據
 
-入口是 `scripts/dev/assistant_benchmark_calibration.py`，預設案例為同目錄的
+入口是 `scripts/validation/assistant_benchmark_calibration.py`，預設案例為同目錄的
 `assistant_benchmark_calibration_cases.json`。使用產品 `CommandParser.parse_product`、
 `ToolSchemaValidator` 與 `tool_catalog()`；不執行工具、不建立 ApplicationService，也不載入模型。
 它是讀取觀察資料的純判分器，不是新的執行、admission 或 capability owner。
@@ -97,7 +97,7 @@ runner 比較每層 matched／false_positive／false_negative；目前標註同�
 在既有環境、repo root 執行；不需要下載或新環境：
 
 ```bash
-python scripts/dev/assistant_benchmark_calibration.py
+python scripts/validation/assistant_benchmark_calibration.py
 python -m pytest tests/unit/scripts/test_assistant_benchmark_calibration.py --no-cov -q
 ```
 

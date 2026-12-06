@@ -17,16 +17,12 @@ from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
     StaleSaliencyUpdateError,
 )
-from XBrainLab.backend.training.training_plan import (
-    PreparedSaliencyUpdate,
-    SaliencyUpdatePlan,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
@@ -36,6 +32,10 @@ from XBrainLab.backend.training_state_contract import (
     TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
+)
+from XBrainLab.backend.training.training_plan import (
+    PreparedSaliencyUpdate,
+    SaliencyUpdatePlan,
 )
 
 _BASELINE_PARAMS = {
@@ -613,7 +613,7 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
 
         patches.append(
             patch(
-                "XBrainLab.backend.training_manager.Thread",
+                "XBrainLab.backend.training.manager.Thread",
                 _ThreadStartFailure,
             )
         )
@@ -664,7 +664,7 @@ def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release() 
     manager.subscribe_post_training_saliency_terminal(observe_terminal)
 
     with (
-        patch("XBrainLab.backend.training_manager.Thread", _ThreadStartFailure),
+        patch("XBrainLab.backend.training.manager.Thread", _ThreadStartFailure),
         manager.defer_post_training_saliency_terminal_notifications(),
     ):
         with post_training_saliency_target(target):
@@ -715,7 +715,7 @@ def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
                 raise RuntimeError("thread construction failed")
 
         scheduler_patch = patch(
-            "XBrainLab.backend.training_manager.Thread",
+            "XBrainLab.backend.training.manager.Thread",
             _ThreadConstructionFailure,
         )
         expected_reason = PostTrainingSaliencyScheduleReason.THREAD_START_FAILED
@@ -856,7 +856,7 @@ def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely() -> No
             "publish_prepared_saliency_updates",
             side_effect=_publish_updates,
         ),
-        patch("XBrainLab.backend.training_manager.release_cuda_cache") as release_cache,
+        patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
     ):
         with post_training_saliency_target(_target(run)):
             manager.set_saliency_params(_BASELINE_PARAMS)
@@ -1396,7 +1396,7 @@ def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> Non
 
     manager.subscribe_post_training_saliency_terminal(fail_first_delivery)
     with patch(
-        "XBrainLab.backend.training_manager."
+        "XBrainLab.backend.training.manager."
         "_POST_TRAINING_SALIENCY_TERMINAL_RETRY_SECONDS",
         60.0,
     ):
@@ -1457,7 +1457,7 @@ def test_terminal_retry_survives_timer_start_failure_without_external_trigger() 
             raise RuntimeError("timer start failed")
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
-    with patch("XBrainLab.backend.training_manager.Timer", _TimerStartFailure):
+    with patch("XBrainLab.backend.training.manager.Timer", _TimerStartFailure):
         manager._notify_post_training_saliency_terminal(status)
         assert delivered.wait(timeout=2.0)
 
@@ -1504,7 +1504,7 @@ def test_terminal_retry_survives_timer_constructor_failure_without_external_trig
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
     with patch(
-        "XBrainLab.backend.training_manager.Timer",
+        "XBrainLab.backend.training.manager.Timer",
         _TimerConstructorFailure,
     ):
         manager._notify_post_training_saliency_terminal(status)
@@ -1568,8 +1568,8 @@ def test_terminal_retry_owner_constructor_matrix_fails_closed(
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
     with (
-        patch("XBrainLab.backend.training_manager.Timer", _TimerFailure),
-        patch("XBrainLab.backend.training_manager.Thread", _ThreadFailure),
+        patch("XBrainLab.backend.training.manager.Timer", _TimerFailure),
+        patch("XBrainLab.backend.training.manager.Thread", _ThreadFailure),
     ):
         manager._notify_post_training_saliency_terminal(status)
 

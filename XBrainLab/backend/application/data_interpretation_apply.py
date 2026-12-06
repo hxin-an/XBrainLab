@@ -11,38 +11,38 @@ from typing import Any, Protocol, cast
 
 import numpy as np
 
-from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
-from XBrainLab.backend.load_data.event_loader import timestamp_rows_from_sample_index
-from XBrainLab.backend.load_data.raw import (
+from XBrainLab.backend.dataset.recording import (
     SOURCE_CONTENT_IDENTITY_RUNTIME_KEY,
     Raw,
     normalize_source_content_identity,
 )
-from XBrainLab.backend.services.dataset_state_service import DatasetInterpretationPort
-from XBrainLab.backend.services.label_import_errors import (
+from XBrainLab.backend.dataset.state import DatasetInterpretationPort
+from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
+from XBrainLab.backend.exceptions import (
     AtomicLabelApplyError,
     AtomicLabelStateUnknownError,
 )
-from XBrainLab.backend.services.label_import_service import (
-    LabelImportService,
-)
-from XBrainLab.backend.utils.logger import logger
-
-from .commands import LabelImportPlan
-from .data_interpretation import InterpretationCandidate
-from .data_interpretation_bids import (
+from XBrainLab.backend.load_data.bids import (
     bids_plan_for_target,
     prepare_bids_timestamp_rows_for_placement,
 )
-from .data_interpretation_bids_channels import apply_bids_channel_review
-from .data_interpretation_content_identity import assert_review_content_unchanged
-from .data_interpretation_event_values import (
+from XBrainLab.backend.load_data.bids_channels import apply_bids_channel_review
+from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.content_identity import assert_review_content_unchanged
+from XBrainLab.backend.load_data.event_loader import timestamp_rows_from_sample_index
+from XBrainLab.backend.load_data.event_values import (
     class_map_from_value_decisions,
     filter_kept_label_values,
 )
-from .data_interpretation_internal_events import resolve_run_event_mappings
-from .data_interpretation_pairing import resolve_label_file_pairing
-from .data_interpretation_path_identity import normalized_path_identity
+from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
+from XBrainLab.backend.load_data.label_import import (
+    LabelImportService,
+)
+from XBrainLab.backend.load_data.pairing import resolve_label_file_pairing
+from XBrainLab.backend.load_data.path_identity import normalized_path_identity
+from XBrainLab.backend.utils.logger import logger
+
+from .commands import LabelImportPlan
 from .epoch_context import EPOCH_HINT_KEY
 from .errors import ApplicationError
 from .label_resource_admission import AdmittedLabelResourceSession

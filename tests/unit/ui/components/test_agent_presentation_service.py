@@ -22,7 +22,7 @@ from XBrainLab.backend.application.view_publication import (
 from XBrainLab.backend.application.workflow_projection import (
     build_workflow_projection,
 )
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
     AssistantTurnActivity,

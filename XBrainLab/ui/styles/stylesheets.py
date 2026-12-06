@@ -4,16 +4,11 @@ All stylesheet constants reference ``Theme`` color tokens for
 consistent application-wide styling.
 """
 
-from pathlib import Path
-
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
-_CHECKMARK_ICON = (
-    Path(__file__).resolve().parents[2] / "resources" / "icons" / "checkmark.svg"
-).as_posix()
-_CHEVRON_DOWN_ICON = (
-    Path(__file__).resolve().parents[2] / "resources" / "icons" / "chevron-down.svg"
-).as_posix()
+_CHECKMARK_ICON = icon_path("checkmark.svg")
+_CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
 
 
 class Stylesheets:

@@ -221,7 +221,7 @@ def test_stable_assistant_frontend_and_model_gates_are_exact() -> None:
         "run",
         "--",
         "python",
-        "scripts/dev/run_stable_assistant_model_eval.py",
+        "scripts/validation/run_stable_assistant_model_eval.py",
         "--device",
         "cuda",
         "--strict",
@@ -254,7 +254,7 @@ def test_resource_calibration_is_generated_then_preserved_for_dashboard() -> Non
         "run",
         "--",
         "python",
-        "scripts/dev/calibrate_resource_guard.py",
+        "scripts/validation/calibrate_resource_guard.py",
         "--strict",
         "--output",
         f"{EVIDENCE_ROOT_TOKEN}/resource-calibration.json",
@@ -283,7 +283,7 @@ def test_startup_and_visual_baseline_are_explicit_pre_dashboard_gates() -> None:
     baseline = HANDOFF_GATE_SPECS["ui-visual-baseline"]
     dashboard = HANDOFF_GATE_SPECS["handoff-dashboard"]
 
-    assert startup.argv[-1] == "scripts/dev/run_startup_smoke.py"
+    assert startup.argv[-1] == "scripts/validation/run_startup_smoke.py"
     assert startup.required_artifact_paths == ("startup-smoke.json",)
     assert startup.stdout_artifact_path == "startup-smoke.json"
     assert baseline.argv[-2:] == (

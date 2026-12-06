@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PyQt6.QtWidgets import (
     QFrame,
@@ -17,18 +17,10 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.event_semantics import internal_event_code_from_row
-
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class InternalEventStepMixin(DataImportWizardStepHostProtocol):
+class InternalEventStepMixin(WizardStepHost):
     """Render and model helpers for labels stored inside EEG files."""
 
     _NO_SOURCE_EVIDENCE = "No source evidence was provided by the import preview."

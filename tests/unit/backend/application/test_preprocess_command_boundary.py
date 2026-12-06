@@ -40,13 +40,13 @@ from XBrainLab.backend.application.resource_guard import (
     ResourceChecker,
     ResourceCheckResult,
 )
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data.raw import Raw
 from XBrainLab.backend.preprocessor.channel_selection import ChannelSelection
 from XBrainLab.backend.preprocessor.normalize import Normalize
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.training.trainer import Trainer
 
 THREAD_WATCHDOG_SECONDS = 5.0
 
@@ -1131,7 +1131,9 @@ def test_preprocess_base_exception_survives_best_effort_rollback_failure(
     assert service.pipeline_transaction.capture() == pipeline_before
 
 
-def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry() -> None:
+def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
+    monkeypatch,
+) -> None:
     study = Study()
     raw = Raw(
         "channels.fif",
@@ -1158,7 +1160,10 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry() -> Non
                 assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
             return super().data_preprocess(selected_channels)
 
-    service.dataset._channel_selection_provider = lambda: _BlockingChannelSelection
+    monkeypatch.setattr(
+        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
+        _BlockingChannelSelection,
+    )
     command = PreprocessCommand(
         operation=PreprocessOperation.CHANNEL_SELECTION,
         channels=["C3"],
@@ -1217,7 +1222,9 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry() -> Non
     assert study.is_locked() is True
 
 
-def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata() -> None:
+def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
+    monkeypatch,
+) -> None:
     study = Study()
     raw = Raw(
         "channels.fif",
@@ -1238,7 +1245,10 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata() -> No
             assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
             return super().data_preprocess(selected_channels)
 
-    service.dataset._channel_selection_provider = lambda: _BlockingChannelSelection
+    monkeypatch.setattr(
+        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
+        _BlockingChannelSelection,
+    )
     command = PreprocessCommand(
         operation=PreprocessOperation.SELECT_CHANNELS,
         channels=["C3"],

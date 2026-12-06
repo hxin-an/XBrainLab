@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from XBrainLab.backend.exceptions import StaleSaliencyUpdateError
 from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.training.evaluator import Evaluator
 from XBrainLab.backend.training.training_plan import to_holder
 
@@ -139,7 +140,7 @@ def test_eval_model(dataloader, y, full_y):
         "VarGrad": {"nt_samples": 1, "stdevs": 0.1},
     }
 
-    result = Evaluator.evaluate_with_saliency(model, dataloader, saliency_params)
+    result = attribution.evaluate_with_saliency(model, dataloader, saliency_params)
     assert not model.training
     np.testing.assert_array_equal(result.label, y)
     np.testing.assert_array_equal(result.output.argmax(axis=-1), full_y)
@@ -174,7 +175,7 @@ def test_saliency_targets_each_sample_ground_truth_label(methods):
     labels = torch.tensor([0, 1, 1])
     model = _SignedLinearModel()
     loader = DataLoader(TensorDataset(inputs, labels), batch_size=2)
-    record = Evaluator.evaluate_with_saliency(model, loader, {"_methods": methods})
+    record = attribution.evaluate_with_saliency(model, loader, {"_methods": methods})
 
     np.testing.assert_array_equal(record.label, labels.numpy())
     np.testing.assert_array_equal(record.output, model(inputs).numpy())
@@ -213,7 +214,7 @@ def test_eegnet_saliency_matches_captum_with_outer_no_grad():
     )
     with torch.no_grad():
         outputs = model(inputs).numpy()
-        record = Evaluator.evaluate_with_saliency(
+        record = attribution.evaluate_with_saliency(
             model,
             DataLoader(TensorDataset(inputs, labels), batch_size=2),
             {"_methods": ["Gradient", "Gradient * Input"]},
@@ -254,7 +255,7 @@ def test_saliency_cancellation_does_not_start_later_batches_or_methods(
     hook = model.register_forward_hook(request_cancel)
     try:
         with pytest.raises(StaleSaliencyUpdateError):
-            Evaluator.evaluate_with_saliency(
+            attribution.evaluate_with_saliency(
                 model,
                 loader,
                 {"_methods": ["Gradient", "SmoothGrad", "VarGrad"]},
@@ -284,7 +285,7 @@ def test_saliency_non_cancelled_callback_preserves_all_numeric_outputs():
     for kwargs in ({}, {"should_cancel": lambda: False}):
         torch.manual_seed(20260923)
         records.append(
-            Evaluator.evaluate_with_saliency(
+            attribution.evaluate_with_saliency(
                 model,
                 DataLoader(TensorDataset(inputs, labels), batch_size=2),
                 params,
@@ -332,7 +333,7 @@ def _single_sample_loader(inputs: torch.Tensor) -> DataLoader:
 
 def test_noise_tunnel_saliency_preserves_signed_base_gradient():
     inputs = torch.tensor([[0.2, -0.3, 0.4]], dtype=torch.float32)
-    record = Evaluator.evaluate_with_saliency(
+    record = attribution.evaluate_with_saliency(
         _SignedLinearModel(),
         _single_sample_loader(inputs),
         {
@@ -357,7 +358,7 @@ def test_vargrad_uses_variance_of_signed_gradients():
     params = {"nt_samples": 64, "stdevs": 0.5}
 
     torch.manual_seed(1234)
-    record = Evaluator.evaluate_with_saliency(
+    record = attribution.evaluate_with_saliency(
         _SignedQuadraticModel(),
         _single_sample_loader(inputs),
         {"_methods": ["VarGrad"], "VarGrad": params},

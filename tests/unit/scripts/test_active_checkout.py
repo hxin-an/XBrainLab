@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from scripts.dev.active_checkout import assert_active_checkout_import
+from scripts.validation.active_checkout import assert_active_checkout_import
 
 REQUIRED_CHECKOUT_GUARDED_SCRIPTS = (
     "capture_chatpanel_ui_ux_walkthrough.py",
@@ -87,7 +87,9 @@ def test_standalone_script_guards_checkout_before_product_import(
     script_name: str,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
-    source = (repo_root / "scripts" / "dev" / script_name).read_text(encoding="utf-8")
+    source = (repo_root / "scripts" / "validation" / script_name).read_text(
+        encoding="utf-8"
+    )
     tree = ast.parse(source)
     guard_line = next(
         node.lineno
@@ -132,7 +134,7 @@ def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
     result = subprocess.run(  # noqa: S603 - fixed interpreter and script allowlist
         [
             sys.executable,
-            str(repo_root / "scripts" / "dev" / script),
+            str(repo_root / "scripts" / "validation" / script),
             "--help",
         ],
         cwd=tmp_path,

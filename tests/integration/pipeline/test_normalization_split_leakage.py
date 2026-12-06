@@ -6,14 +6,12 @@ import mne
 import numpy as np
 import pytest
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor import Normalize, TimeEpoch
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 
 
 def _supervised_dataset_with_test_only_offset(

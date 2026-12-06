@@ -14,13 +14,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.dev.capture_human_like_product_walkthrough import (
+from scripts.validation.capture_human_like_product_walkthrough import (
     RECIPE_ARTIFACT,
     _redact_capture_source,
     sanitize_path,
     walkthrough_recipe_source,
 )
-from scripts.dev.human_like_walkthrough.data_interpretation import (
+from scripts.validation.human_like_walkthrough.data_interpretation import (
     apply_replay_review_choices,
     pairing_rows,
     review_summary_rows,
@@ -325,8 +325,8 @@ def test_replay_records_visible_six_row_import_review(qtbot) -> None:
 def test_capture_scripts_never_use_hidden_label_tree_as_ui_evidence() -> None:
     root = Path(__file__).resolve().parents[3]
     for relative_path in (
-        "scripts/dev/human_like_walkthrough/data_interpretation.py",
-        "scripts/dev/capture_human_like_product_walkthrough.py",
+        "scripts/validation/human_like_walkthrough/data_interpretation.py",
+        "scripts/validation/capture_human_like_product_walkthrough.py",
     ):
         source = (root / relative_path).read_text(encoding="utf-8")
         assert "label_carrier_tree" not in source, relative_path

@@ -8,15 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from XBrainLab.backend.application import (
     ApplicationService,
     PreviewInterpretationCommand,
     ReviewInterpretationCommand,
     ScanSourceCommand,
-    data_interpretation_content_identity,
-    import_resource_estimation,
 )
+from XBrainLab.backend.load_data import (
+    content_identity as data_interpretation_content_identity,
+)
+from XBrainLab.backend.load_data import import_resource_estimation
 from XBrainLab.backend.study import Study
 
 OPENNEURO_P300_ROOT = resolve_public_fixture_dir() / "openneuro-ds003061-p300"

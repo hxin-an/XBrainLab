@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scripts.dev.run_stable_assistant_model_eval import (
+from scripts.validation.run_stable_assistant_model_eval import (
     DEFAULT_CASES,
     DEFAULT_CHALLENGES,
     DEFAULT_PRECISION_CASES,
@@ -47,7 +47,7 @@ from XBrainLab.llm.tools import tool_catalog
 EVALUATOR_POSITIVE_CASES = (
     Path(__file__).resolve().parents[3]
     / "scripts"
-    / "dev"
+    / "validation"
     / "stable_assistant_positive_cases.json"
 )
 EVALUATOR_POSITIVE_CASES_SHA256 = (
@@ -351,7 +351,7 @@ def test_run_eval_records_every_lower_engine_generation_in_global_order(
     engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter((raw_response,))
 
     with patch(
-        "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+        "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
         return_value=engine,
     ):
         report = run_eval(
@@ -398,15 +398,15 @@ def test_run_eval_without_capture_does_not_probe_capture_filesystem(
 
     with (
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+            "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
             return_value=engine,
         ),
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.Path.exists",
+            "scripts.validation.run_stable_assistant_model_eval.Path.exists",
             side_effect=AssertionError("capture path probe"),
         ),
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.Path.iterdir",
+            "scripts.validation.run_stable_assistant_model_eval.Path.iterdir",
             side_effect=AssertionError("capture directory listing"),
         ),
     ):
@@ -449,11 +449,11 @@ def test_run_eval_validates_opt_in_capture_with_dynamic_trace_and_redacted_repor
     engine.close.side_effect = finish_capture
     with (
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+            "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
             return_value=engine,
         ),
         patch(
-            "scripts.dev.run_stable_assistant_model_eval._write_report",
+            "scripts.validation.run_stable_assistant_model_eval._write_report",
             side_effect=lambda _path, payload: checkpoint_reports.append(payload),
         ),
     ):
@@ -506,7 +506,7 @@ def test_run_eval_capture_mismatch_or_ambiguous_session_fails_candidate_evidence
 
     engine.close.side_effect = finish_capture
     with patch(
-        "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+        "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
         return_value=engine,
     ):
         report = run_eval(
@@ -1452,7 +1452,7 @@ def test_score_accepts_only_two_field_envelope_exact_tool_and_schema() -> None:
 
 
 def test_main_strict_fails_closed_for_a_v11_artifact(monkeypatch) -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     monkeypatch.setattr(
         evaluator.LLMConfig,
@@ -1474,7 +1474,7 @@ def test_main_strict_fails_closed_for_a_v11_artifact(monkeypatch) -> None:
 def test_main_records_actual_invocation_without_local_working_directory(
     monkeypatch,
 ) -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     monkeypatch.chdir(evaluator.ROOT)
     argv = ["--device", "cpu", "--strict", "--json-out", "artifacts/stable-eval.json"]
@@ -1513,7 +1513,7 @@ def test_main_records_actual_invocation_without_local_working_directory(
     ],
 )
 def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     case = evaluator.PrecisionCase(
         "rag_pair_bandpass_action",
@@ -1537,7 +1537,7 @@ def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> 
 
 
 def test_mixed_request_rejects_partial_action() -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     case = evaluator.PrecisionCase(
         "rag_pair_bandpass_action",
@@ -1556,8 +1556,8 @@ def test_mixed_request_rejects_partial_action() -> None:
 
 
 def test_paired_no_action_oracles_reject_the_corresponding_action() -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
-    from scripts.dev.verify_rag import load_paired_probes
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
+    from scripts.validation.verify_rag import load_paired_probes
 
     registry = tool_catalog()
     probes = load_paired_probes()
@@ -1623,7 +1623,7 @@ def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context(
 
 @pytest.fixture
 def model_free_eval_cli(monkeypatch):
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     monkeypatch.setattr(
         evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
@@ -1764,7 +1764,7 @@ def test_comparison_cli_saves_completed_report_before_broken_stdout(
 
 
 def test_rag_protocol_reports_rrf_configuration_and_no_interpolation() -> None:
-    from scripts.dev.run_stable_assistant_model_eval import _product_rag_protocol
+    from scripts.validation.run_stable_assistant_model_eval import _product_rag_protocol
 
     protocol = _product_rag_protocol()
     assert protocol["ranking"] == "reciprocal_rank_fusion"
@@ -1781,7 +1781,7 @@ def test_rag_protocol_reports_rrf_configuration_and_no_interpolation() -> None:
 
 
 def test_duration_summary_reports_explicit_quantiles_and_empty_measurements() -> None:
-    from scripts.dev.run_stable_assistant_model_eval import _duration_summary
+    from scripts.validation.run_stable_assistant_model_eval import _duration_summary
 
     assert _duration_summary([]) == {
         "count": 0,
@@ -1894,7 +1894,7 @@ def test_first_turn_precision_product_score_does_not_call_static_coordinator_sur
     )
     response = '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}'
     monkeypatch.setattr(
-        "scripts.dev.run_stable_assistant_model_eval.score_precision_response",
+        "scripts.validation.run_stable_assistant_model_eval.score_precision_response",
         lambda *_args: (_ for _ in ()).throw(AssertionError("static surrogate")),
     )
 

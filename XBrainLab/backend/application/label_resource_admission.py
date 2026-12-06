@@ -9,15 +9,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .data_interpretation_path_identity import (
+from XBrainLab.backend.load_data.label_resource_reader import (
+    AdmittedLabelResourceReader,
+)
+from XBrainLab.backend.load_data.path_identity import (
     resolved_path_identity,
     resolved_path_value,
 )
-from .data_interpretation_resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.resource_label_estimation import (
+    SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
+)
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+
 from .errors import PreconditionError
-from .label_resource_reader import AdmittedLabelResourceReader
 from .owned_work import owned_work_checkpoint
-from .resource_label_estimation import SUPPORTED_EXTERNAL_LABEL_EXTENSIONS
 
 NPY_MAGIC = b"\x93NUMPY"
 NPY_SUPPORTED_VERSIONS = frozenset({(1, 0), (2, 0), (3, 0)})

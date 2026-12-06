@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from XBrainLab.backend.training_state_contract import TrainingLifecycleEvent
+from XBrainLab.backend.training.state import TrainingLifecycleEvent
 
 TrainingLifecycleCallback = Callable[..., object]
 

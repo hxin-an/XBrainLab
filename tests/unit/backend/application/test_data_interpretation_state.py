@@ -10,30 +10,30 @@ from typing import Any
 import pytest
 
 from XBrainLab.backend.application.commands import LabelImportPlan
-from XBrainLab.backend.application.data_interpretation import AppliedInterpretation
-from XBrainLab.backend.application.data_interpretation_candidate import (
-    InterpretationCandidate,
-)
-from XBrainLab.backend.application.data_interpretation_pairing import (
-    resolve_label_file_pairing,
-)
-from XBrainLab.backend.application.data_interpretation_public_projection import (
-    project_label_carrier_plan,
-)
-from XBrainLab.backend.application.data_interpretation_recipe import (
-    ImportRecipe,
-    choices_from_import_recipe,
-    load_import_recipe,
-)
-from XBrainLab.backend.application.data_interpretation_review import (
-    InterpretationPreview,
-    ValidationDecision,
-)
-from XBrainLab.backend.application.data_interpretation_scan import ScanResult
 from XBrainLab.backend.application.data_interpretation_state import (
     DataInterpretationSessionState,
     StagedInterpretationSessionState,
 )
+from XBrainLab.backend.load_data.applied import AppliedInterpretation
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
+)
+from XBrainLab.backend.load_data.pairing import (
+    resolve_label_file_pairing,
+)
+from XBrainLab.backend.load_data.public_projection import (
+    project_label_carrier_plan,
+)
+from XBrainLab.backend.load_data.recipe import (
+    ImportRecipe,
+    choices_from_import_recipe,
+    load_import_recipe,
+)
+from XBrainLab.backend.load_data.review import (
+    InterpretationPreview,
+    ValidationDecision,
+)
+from XBrainLab.backend.load_data.scan import ScanResult
 
 
 class _LoadedData:

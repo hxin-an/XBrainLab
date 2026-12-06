@@ -20,7 +20,7 @@ from XBrainLab.backend.application import (
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 
 
@@ -54,9 +54,7 @@ def _service_with_applied_interpretation(
     # Interpretation Apply prepares a detached replacement batch before it
     # commits the Study.  Supply real Raw holders at that public loader seam;
     # mocking the retired mutation API would bypass the two-phase contract.
-    service.dataset._raw_factory_provider = lambda: MagicMock(
-        load=lambda path: raws_by_path[str(path)]
-    )
+    service.dataset._read_recording = lambda path: raws_by_path[str(path)]
     assert service.execute(ScanSourceCommand(source_path=str(source))).ok
     assert service.execute(PreviewInterpretationCommand()).ok
     assert service.execute(ValidateInterpretationCommand()).ok

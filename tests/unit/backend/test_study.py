@@ -5,21 +5,16 @@ import mne
 import pytest
 import torch
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplittingConfig,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 @pytest.fixture
@@ -287,10 +282,11 @@ def test_study_set_model_holder(trainer_study, force_update):
 def test_study_generate_plan(trainer_study, force_update):
     with (
         patch(
-            "XBrainLab.backend.training.TrainingPlanHolder.__init__", return_value=None
+            "XBrainLab.backend.training.training_plan.TrainingPlanHolder.__init__",
+            return_value=None,
         ) as holder_mock,
         patch(
-            "XBrainLab.backend.training.Trainer.__init__", return_value=None
+            "XBrainLab.backend.training.trainer.Trainer.__init__", return_value=None
         ) as trainer_mock,
     ):
         cast(Any, trainer_study).datasets = [1, 2, 3]

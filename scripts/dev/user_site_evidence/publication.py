@@ -15,11 +15,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.capture_artifacts import (
+from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
     source_identity_digest,
 )
-from scripts.dev.moabb_ui_evidence.contract import validate_capture_manifest
+from scripts.validation.moabb_ui_evidence.contract import validate_capture_manifest
 from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 CAPTURE_MANIFEST_NAME = "qt-capture-manifest.json"

@@ -8,7 +8,6 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
-from types import SimpleNamespace
 from typing import Any
 
 import mne
@@ -23,10 +22,6 @@ from XBrainLab.backend.application import (
     PreviewInterpretationCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_content_identity,
-)
-from XBrainLab.backend.application.data_interpretation_content_identity import (
-    build_review_content_identity,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -35,7 +30,13 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkRegistry,
     current_owned_operation_id,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    content_identity as data_interpretation_content_identity,
+)
+from XBrainLab.backend.load_data.content_identity import (
+    build_review_content_identity,
+)
 from XBrainLab.backend.study import Study
 
 _THREAD_WATCHDOG_SECONDS = 5.0
@@ -156,9 +157,7 @@ def _prepare_apply(
         path.write_bytes(bytes([index + 1]) * (chunk_bytes * 8))
 
     service = ApplicationService(Study())
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(
-        load=lambda path: _minimal_raw(Path(path))
-    )
+    service.dataset._read_recording = lambda path: _minimal_raw(Path(path))
     assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
     preview = service.execute(
         PreviewInterpretationCommand(

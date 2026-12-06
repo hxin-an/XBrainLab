@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 
-from ...dataset import Dataset, DataSplittingConfig
-from ...training import TrainingOption
+from ...dataset.dataset import Dataset
+from ...splitting.config import DataSplittingConfig
 from ...utils import get_random_state, set_random_state
 from ...utils.filesystem_identity import (
     ContainedOutputDirectory,
@@ -28,6 +28,7 @@ from ...utils.logger import logger
 from ..option import (
     ClassWeightMode,
     TrainingEvaluation,
+    TrainingOption,
     class_map_fingerprint,
     class_weighting_request,
     is_canonical_class_map_fingerprint,
@@ -540,11 +541,11 @@ class TrainRecord:
     Attributes:
         repeat: int
             Index of the repeat
-        dataset: :class:`XBrainLab.backend.dataset.Dataset`
+        dataset: :class:`XBrainLab.backend.dataset.dataset.Dataset`
             Dataset used for training
         model: :class:`torch.nn.Module`
             Model used for training
-        option: :class:`XBrainLab.backend.training.TrainingOption`
+        option: :class:`XBrainLab.backend.training.option.TrainingOption`
             Training option
         seed: int
             Random seed

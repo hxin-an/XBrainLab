@@ -9,7 +9,7 @@ from typing import Any
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.chat_contract import (
     LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE,
     MAX_CHAT_MODEL_REQUEST_UTF8_BYTES,

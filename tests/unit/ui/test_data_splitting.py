@@ -24,9 +24,9 @@ from tests.unit.ui.data_split_test_support import (
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublisher,
     DatasetSplitPreviewRow,
-    DatasetSplitSpecification,
 )
-from XBrainLab.backend.dataset import DataSplitter
+from XBrainLab.backend.splitting.config import DataSplitter
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 _REAL_THREAD_CLASS = threading.Thread
 
@@ -63,7 +63,7 @@ def _split_config_payload() -> dict[str, object]:
 class TestDataSplittingPreviewDialogDeep:
     @pytest.fixture
     def dlg(self, qtbot):
-        from XBrainLab.backend.dataset import TrainingType
+        from XBrainLab.backend.splitting.options import TrainingType
 
         with patch("threading.Thread") as mock_thread:
             mock_thread.return_value.is_alive.return_value = False
@@ -75,7 +75,7 @@ class TestDataSplittingPreviewDialogDeep:
             config.seed = 42
             config.train_type = TrainingType.FULL
             config.is_cross_validation = False
-            config.get_splitter_option.return_value = ([], [])
+            config.val_splitter_list, config.test_splitter_list = ([], [])
 
             d = DataSplittingPreviewDialog(
                 None,
@@ -119,7 +119,11 @@ class TestDataSplittingPreviewDialogSplitters:
 
     @pytest.fixture
     def dlg(self, qtbot):
-        from XBrainLab.backend.dataset import SplitByType, TrainingType, ValSplitByType
+        from XBrainLab.backend.splitting.options import (
+            SplitByType,
+            TrainingType,
+            ValSplitByType,
+        )
 
         with patch("threading.Thread") as mock_thread:
             mock_thread.return_value.is_alive.return_value = False
@@ -139,7 +143,7 @@ class TestDataSplittingPreviewDialogSplitters:
             config.seed = 42
             config.train_type = TrainingType.FULL
             config.is_cross_validation = False
-            config.get_splitter_option.return_value = (
+            config.val_splitter_list, config.test_splitter_list = (
                 val_splitters,
                 test_splitters,
             )
@@ -212,7 +216,11 @@ class TestDataSplittingPreviewDialogSplitters:
             dlg.preview_debounce_timer.stop()
 
     def test_cross_validation_defaults_testing_to_kfold(self, qtbot):
-        from XBrainLab.backend.dataset import SplitByType, TrainingType, ValSplitByType
+        from XBrainLab.backend.splitting.options import (
+            SplitByType,
+            TrainingType,
+            ValSplitByType,
+        )
 
         with patch("threading.Thread") as mock_thread:
             mock_thread.return_value.is_alive.return_value = False
@@ -231,7 +239,7 @@ class TestDataSplittingPreviewDialogSplitters:
             config.seed = 42
             config.train_type = TrainingType.FULL
             config.is_cross_validation = True
-            config.get_splitter_option.return_value = (
+            config.val_splitter_list, config.test_splitter_list = (
                 val_splitters,
                 test_splitters,
             )

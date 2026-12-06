@@ -7,12 +7,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any, cast
 
-from XBrainLab.backend.services.dataset_state_service import DatasetStateReadPort
-from XBrainLab.backend.services.preprocess_state_service import PreprocessStateReadPort
-from XBrainLab.backend.services.training_state_service import (
+from XBrainLab.backend.dataset.state import DatasetStateReadPort
+from XBrainLab.backend.evaluation.results import result_name
+from XBrainLab.backend.preprocessor.state import PreprocessStateReadPort
+from XBrainLab.backend.training.lifecycle import (
     resolve_training_missing_requirements,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
     TrainingTerminalOutcome,
@@ -922,7 +923,7 @@ class StateSnapshotService:
                                     run_index=run_index,
                                     label_items=label_items,
                                 ),
-                                plan_name=self._safe_plan_name(plan, plan_index),
+                                plan_name=result_name(plan, f"Plan {plan_index + 1}"),
                                 model_name=self._plan_model_name(plan),
                                 run_name=f"Run {run_index + 1}",
                             )
@@ -951,13 +952,6 @@ class StateSnapshotService:
         except Exception as exc:
             read_errors.append(f"evaluation.plan[{plan_index}].runs: {exc}")
             return []
-
-    @staticmethod
-    def _safe_plan_name(plan: Any, idx: int) -> str:
-        try:
-            return str(plan.get_name())
-        except Exception:
-            return f"Plan {idx + 1}"
 
     @staticmethod
     def _plan_model_name(plan: Any) -> str:

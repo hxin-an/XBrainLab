@@ -10,18 +10,17 @@ import pytest
 from XBrainLab.backend.application import (
     label_resource_admission as label_admission_module,
 )
-from XBrainLab.backend.application import label_resource_reader
 from XBrainLab.backend.application.commands import LabelImportPlan
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.label_resource_admission import (
     LabelResourceSpec,
 )
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
-from XBrainLab.backend.application.resource_label_estimation import (
+from XBrainLab.backend.load_data import label_loader, label_resource_reader
+from XBrainLab.backend.load_data.resource_label_estimation import (
     LABEL_CARRIER_FILE_SIZE_MULTIPLIERS,
     SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
 )
-from XBrainLab.backend.load_data import label_loader
 
 
 def test_reviewed_label_session_does_not_read_payload_before_actual_load(

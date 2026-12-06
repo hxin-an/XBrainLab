@@ -29,7 +29,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
     ApplicationViewStore,
 )
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.interaction_outcome import (

@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from importlib import import_module
 from typing import Any, cast
 
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
 
 from .state import (
     SaliencyClassCoverageSnapshot,
@@ -325,7 +325,7 @@ def _describe_saliency_array(
     require_finite_float: bool,
 ) -> dict[str, object]:
     provenance = import_module(
-        "XBrainLab.backend.training.saliency_provenance",
+        "XBrainLab.backend.saliency.provenance",
     )
     describe = cast(Any, provenance).describe_saliency_array
     return cast(

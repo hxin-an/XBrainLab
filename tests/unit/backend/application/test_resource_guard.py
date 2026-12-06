@@ -11,14 +11,15 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from XBrainLab.backend.application import import_resource_estimation, resource_guard
-from XBrainLab.backend.application import resource_label_estimation as label_estimation
+from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedWorkKind,
     OwnedWorkPhase,
     OwnedWorkRegistry,
 )
+from XBrainLab.backend.load_data import import_resource_estimation
+from XBrainLab.backend.load_data import resource_label_estimation as label_estimation
 
 
 class _ArrayLike:
@@ -1230,7 +1231,7 @@ def test_training_preflight_model_and_dataset_work(
     import numpy as np
     import torch
 
-    from XBrainLab.backend.training import ModelHolder
+    from XBrainLab.backend.training.model_holder import ModelHolder
 
     constructions = []
     data_reads = []

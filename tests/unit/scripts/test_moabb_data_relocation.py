@@ -6,7 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.moabb_user_journeys.storage import copy_verified_tree, plan_tree_copy
+from scripts.validation.moabb_user_journeys.storage import (
+    copy_verified_tree,
+    plan_tree_copy,
+)
 
 
 def test_copy_publishes_identical_tree_without_removing_original(

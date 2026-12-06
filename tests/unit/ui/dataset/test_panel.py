@@ -660,7 +660,7 @@ def test_dataset_panel_refits_table_after_loaded_rows_settle(
     import mne
     import numpy as np
 
-    from XBrainLab.backend.load_data import Raw
+    from XBrainLab.backend.dataset.recording import Raw
 
     study = Study()
     rows = [
@@ -868,7 +868,7 @@ def test_dataset_panel_metadata_edit_commits_through_real_application(qtbot):
     import mne
     import numpy as np
 
-    from XBrainLab.backend.load_data import Raw
+    from XBrainLab.backend.dataset.recording import Raw
 
     study = Study()
     raw = Raw(

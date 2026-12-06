@@ -6,7 +6,7 @@ from collections.abc import Callable
 from threading import Lock, Thread, current_thread
 from time import monotonic
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
 )

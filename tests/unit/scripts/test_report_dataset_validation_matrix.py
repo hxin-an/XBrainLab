@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev import report_dataset_validation_matrix as validation_matrix
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation import report_dataset_validation_matrix as validation_matrix
+from scripts.validation.report_data_interpretation_format_matrix import (
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,
     REQUIRED_REVIEWED_LABEL_CASE_IDS,
     REQUIRED_TIER_FORMATS,
 )
-from scripts.dev.report_dataset_validation_matrix import (
+from scripts.validation.report_dataset_validation_matrix import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_EVENT_RICH_TRAINING_FIXTURES,
     build_dataset_validation_rows,
@@ -21,10 +21,10 @@ from scripts.dev.report_dataset_validation_matrix import (
     render_markdown,
     validate_required_dataset_matrix,
 )
-from scripts.dev.run_public_cross_source_training_smoke import (
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES as RUNNER_EPOCH_ONLY_FIXTURES,
 )
-from scripts.dev.run_public_cross_source_training_smoke import (
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_TRAINING_FIXTURES as RUNNER_TRAINING_FIXTURES,
 )
 

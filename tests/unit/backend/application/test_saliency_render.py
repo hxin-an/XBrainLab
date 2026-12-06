@@ -25,15 +25,15 @@ from XBrainLab.backend.application.saliency_render import (
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimePort
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training.evaluator import Evaluator
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency import attribution
+from XBrainLab.backend.saliency.provenance import (
     SaliencyProducerIdentity,
     fingerprint_saliency_epoch_data,
     fingerprint_saliency_split_mask,
 )
+from XBrainLab.backend.training.record.eval import EvalRecord
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.training.training_plan import to_holder
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
 
 
 class _EpochData:
@@ -1007,7 +1007,7 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
             score = values.square().sum(dim=(1, 2))
             return torch.stack((score, -score), dim=1)
 
-    record = Evaluator.evaluate_with_saliency(
+    record = attribution.evaluate_with_saliency(
         SquaredSignal(),
         loader,
         {"methods": ["Gradient"]},
@@ -1032,7 +1032,7 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
     def forbid_compute(*_args, **_kwargs):
         raise AssertionError("Subject display must reuse saved saliency")
 
-    monkeypatch.setattr(Evaluator, "evaluate_with_saliency", forbid_compute)
+    monkeypatch.setattr(attribution, "evaluate_with_saliency", forbid_compute)
     alice = publisher.publish(_subject_request(10)).data
     bob = publisher.publish(_subject_request(20)).data
     all_data = publisher.publish(_subject_request()).data

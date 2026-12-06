@@ -13,16 +13,16 @@ from XBrainLab.backend import model_base
 from XBrainLab.backend.model_base import model_catalog
 from XBrainLab.backend.model_base.model_catalog import (
     BRAINCDECODE_SOURCE_REVISION,
+    BRAINDECODE_MODEL_IDS,
+    DEFAULT_MODEL_ID,
     LEGACY_BRAINCDECODE_SOURCE_REVISION,
     BraindecodeProviderStatus,
     braindecode_provider_status,
-    default_model_id,
     discover_braindecode_model_specs,
     discover_legacy_braindecode_model_specs,
     discover_model_specs,
     get_model_spec,
 )
-from XBrainLab.backend.model_catalog_contract import BRAINDECODE_MODEL_IDS
 
 _BASELINE_FORWARD_MODEL_IDS = (
     "braindecode.eegnet",
@@ -99,7 +99,7 @@ def test_catalog_exposes_complete_upstream_and_xbrainlab_models() -> None:
         )
     ]
     assert set(BRAINDECODE_MODEL_IDS).issubset({spec.model_id for spec in specs[:61]})
-    assert default_model_id() == "braindecode.eegnet"
+    assert DEFAULT_MODEL_ID == "braindecode.eegnet"
     assert {spec.display_name for spec in specs} >= {
         "EEGNet (Braindecode)",
         "ShallowFBCSPNet (Braindecode)",

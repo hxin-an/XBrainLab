@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.dev import report_teacher_dataset_preflight as preflight
+from scripts.validation import report_teacher_dataset_preflight as preflight
 
 
 def test_openneuro_choices_preserve_three_run_pairing_and_reviewed_classes(

@@ -12,7 +12,7 @@ from tests.integration.assistant_runtime.test_lifecycle import (
     _send_request,
 )
 from XBrainLab.backend.application import TrainCommand, get_application_service
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
 
 
 @pytest.mark.parametrize("transition", ["progress", "terminal", "replaced_run"])

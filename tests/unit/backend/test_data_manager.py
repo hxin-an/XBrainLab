@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from XBrainLab.backend.data_manager import DataManager
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 
 # ---------------------------------------------------------------------------

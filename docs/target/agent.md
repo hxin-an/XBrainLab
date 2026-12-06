@@ -518,7 +518,7 @@ command policy或fake backend。
 
 候選案例、門檻、runner／report版本與同版本gate只由
 [驗證契約](../validation/README.md)擁有，不在target複製另一份可漂移的出口。
-新單輪基本集合為20題（`scripts/dev/stable_assistant_single_turn_cases_v1.json`），
+新單輪基本集合為20題（`scripts/validation/stable_assistant_single_turn_cases_v1.json`），
 74題單輪breadth另列；歷史81題含7條跨輪trajectory，保留原source／schema／分母與失敗，
 不重標為新單輪通過，也不能直接比較總分。
 

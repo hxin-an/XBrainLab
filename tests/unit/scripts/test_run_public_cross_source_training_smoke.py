@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 import torch
 
-import scripts.dev.run_public_cross_source_training_smoke as smoke_script
-from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
-from scripts.dev.run_public_cross_source_training_smoke import (
+import scripts.validation.run_public_cross_source_training_smoke as smoke_script
+from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_TRAINING_FIXTURES,
     REQUIRED_PUBLIC_SMOKE_CASE_IDS,
@@ -21,13 +21,14 @@ from scripts.dev.run_public_cross_source_training_smoke import (
     build_snapshot,
     render_markdown,
 )
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from tests.integration.pipeline.test_trainer_model_integration import (
     _make_synthetic_dataset,
 )
 from XBrainLab.backend.application import ApplicationService
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import ModelHolder, TrainingEvaluation, TrainingOption
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecord
 
 
@@ -300,11 +301,11 @@ def test_build_snapshot_summarizes_runner_results(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "scripts.dev.run_public_cross_source_training_smoke.run_fixture_smoke",
+        "scripts.validation.run_public_cross_source_training_smoke.run_fixture_smoke",
         fake_run_fixture_smoke,
     )
     monkeypatch.setattr(
-        "scripts.dev.run_public_cross_source_training_smoke.run_fixture_boundary_smoke",
+        "scripts.validation.run_public_cross_source_training_smoke.run_fixture_boundary_smoke",
         fake_run_fixture_boundary_smoke,
     )
 

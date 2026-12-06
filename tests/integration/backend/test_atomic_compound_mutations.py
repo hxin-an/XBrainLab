@@ -14,7 +14,7 @@ from XBrainLab.backend.application.commands import (
     PreprocessOperation,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.base import PreprocessBase
 from XBrainLab.backend.study import Study
 

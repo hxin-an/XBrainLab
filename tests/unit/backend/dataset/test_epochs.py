@@ -9,8 +9,8 @@ import pytest
 import scipy.io
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.dataset import Epochs
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.resample import Resample
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.preprocessor.window_epoch import WindowEpoch

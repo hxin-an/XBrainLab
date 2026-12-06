@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from mne.io.constants import FIFF
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
@@ -12,12 +12,12 @@ from XBrainLab.backend.application import (
     ApplicationService,
     QueryStateCommand,
 )
-from XBrainLab.backend.application.data_interpretation_bids_channels import (
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.exceptions import FileCorruptedError
+from XBrainLab.backend.load_data.bids_channels import (
     apply_bids_channel_review,
     review_bids_channel_sidecars,
 )
-from XBrainLab.backend.exceptions import FileCorruptedError
-from XBrainLab.backend.load_data import Raw
 from XBrainLab.backend.load_data.raw_data_loader import (
     load_edf_file,
     load_gdf_file,

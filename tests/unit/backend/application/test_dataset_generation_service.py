@@ -20,17 +20,13 @@ from XBrainLab.backend.application.dataset_generation_service import (
 )
 from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
 from XBrainLab.backend.application.results import ErrorType
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    EpochWindowProvenance,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import EpochWindowProvenance
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.training_manager import TrainingManager
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
+from XBrainLab.backend.training.manager import TrainingManager
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,

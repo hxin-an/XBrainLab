@@ -168,7 +168,7 @@ checks and normal CI; this requirement does not mean retraining every dataset or
 corpus in CI. Existing source-diverse training gates remain independently required where applicable.
 
 The executable membership authority is
-`scripts/dev/moabb_user_journeys/data/moabb-import-catalog-v1.json`: all 147 pinned MOABB 1.5.0 exports,
+`scripts/validation/moabb_user_journeys/data/moabb-import-catalog-v1.json`: all 147 pinned MOABB 1.5.0 exports,
 including aggregate/subset variants. The [human inventory](moabb-inventory.md) describes that boundary.
 Required cases must all execute successfully; deferred rights and unresolved blockers stay visible
 but do not become passing cases. Removing an already passing required entry is a baseline regression,
@@ -176,7 +176,7 @@ not a way to achieve a green campaign. Source-BIDS-only and retained-conversion 
 their provenance limitations; neither means a fresh full-cohort conversion or benchmark replication.
 
 `moabb-import-conformance` is registered in the existing handoff gate registry and full release
-profiles. Its runner is `scripts/dev/run_moabb_import_conformance.py`; the existing
+profiles. Its runner is `scripts/validation/run_moabb_import_conformance.py`; the existing
 `XBRAINLAB_DATA_DIR` resolver or explicit `--data-root` selects the retained data root. Each required
 case binds a content-hashed manifest, portable input paths, hashes, explicit label choices and
 independent expectations. The runner uses actual Scan/Preview/Validate/Apply and fresh-service recipe
@@ -285,7 +285,7 @@ applicable evidence；同一clean/explained exact commit全部通過才可稱`ha
    數值由模型解析並驗schema／range，不要求原句阿拉伯數字membership；方法來源仍驗當輪原文。
    缺值後只給裸數字不能沿用舊值；完整重述須能經真 Command 執行。Mock 生成不證明模型理解。
 2. `run_stable_assistant_model_eval.py` v17 預設固定 20 題，題目／oracle 由
-   `scripts/dev/stable_assistant_single_turn_cases_v1.json` 與程式內固定 SHA 擁有：
+   `scripts/validation/stable_assistant_single_turn_cases_v1.json` 與程式內固定 SHA 擁有：
    五種 direct 操作各完整／缺值／否定，共 15；兩種 GUI 開窗；兩個說明；E01 7–30 Hz。
    每題允許產品既有的一次格式修復，修復後模型選擇與參數須 20/20；first raw 另報，
    不回填分數。語意選錯不是格式錯誤，不追加 semantic retry；Host 擋錯也不能救模型分數。
@@ -374,31 +374,31 @@ transport不建立或載入Granite。JSON profile是executable step sequence aut
 Response Presentation：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/response-presentation.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/response-presentation.json
 ```
 
 Contract Failures：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/contract-failures.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/contract-failures.json
 ```
 
 GUI Cancellation Recovery：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/gui-cancellation.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/gui-cancellation.json
 ```
 
 Complete Workflow：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/complete-workflow.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/complete-workflow.json
 ```
 
 Lifecycle / Routing：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/lifecycle-routing.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/lifecycle-routing.json
 ```
 
 開啟XBrainLab Assistant後，每次只送出目前step一次。Dialog、confirmation、navigation或

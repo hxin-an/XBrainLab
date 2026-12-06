@@ -10,9 +10,10 @@ from typing import Any
 import mne
 import numpy as np
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..application.owned_work import owned_work_checkpoint
 from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
-from ..load_data import Raw
 from .base import PreprocessBase
 from .normalize import Normalize
 

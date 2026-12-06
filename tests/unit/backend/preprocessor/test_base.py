@@ -11,7 +11,7 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkRegistry,
     current_owned_operation_id,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.base import PreprocessBase
 
 base_fs = 500

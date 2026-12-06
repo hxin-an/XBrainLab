@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt6.QtCore import QSettings
 
-from scripts.dev import run_native_platform_product_smoke as smoke
+from scripts.validation import run_native_platform_product_smoke as smoke
 
 
 def _set_isolated_environment(monkeypatch, root) -> None:
@@ -103,7 +103,7 @@ def test_native_smoke_artifact_is_atomic_json(tmp_path) -> None:
 
 
 def test_panel_failure_closes_real_service_and_window(monkeypatch, tmp_path, qapp):
-    from scripts.dev import ui_navigation
+    from scripts.validation import ui_navigation
     from XBrainLab.backend.application.runtime import get_application_service
     from XBrainLab.ui import main_window, qt_settings
 

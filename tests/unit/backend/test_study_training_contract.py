@@ -7,7 +7,7 @@ from typing import Any, cast
 import torch
 
 from XBrainLab import Study
-from XBrainLab.backend.training import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 
 _TRAINING_OUTPUT_TEST_PATHS = (
     "tests/integration/pipeline/test_study_training_facade.py",

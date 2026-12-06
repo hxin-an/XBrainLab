@@ -1,6 +1,6 @@
 import pytest
 
-from XBrainLab.backend.application.data_interpretation_review import ValidationDecision
+from XBrainLab.backend.load_data.review import ValidationDecision
 from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     SubmissionFacts,
     SubmissionProjection,

@@ -17,11 +17,56 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import DatasetInterpretationPort
+from XBrainLab.backend.dataset.state import DatasetInterpretationPort
+from XBrainLab.backend.load_data import bids_dataset_index as bids_index_module
+from XBrainLab.backend.load_data.applied import (
+    AppliedInterpretation,
+    InterpretationDecision,
+)
+from XBrainLab.backend.load_data.bids_dataset_index import BidsDatasetIndex
+from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
+from XBrainLab.backend.load_data.bids_subject_catalog import (
+    inspect_bids_subject_catalog,
+)
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
+    InterpretationResourceScope,
+    build_interpretation_candidate,
+    resolve_interpretation_resource_scope,
+)
+from XBrainLab.backend.load_data.content_identity import (
+    assert_review_content_unchanged,
+    identity_paths,
+)
+from XBrainLab.backend.load_data.path_identity import (
+    CanonicalPathIdentityScope,
+    lexical_path_identity,
+    normalized_path_identity,
+    resolved_path_identity,
+)
+from XBrainLab.backend.load_data.placement import placement_blocked_reasons
+from XBrainLab.backend.load_data.recipe import (
+    IMPORT_RECIPE_MAX_BYTES,
+    ImportRecipeTooLargeError,
+    build_import_recipe,
+    choices_from_import_recipe,
+    load_import_recipe,
+)
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.review import (
+    InterpretationPreview,
+    ValidationDecision,
+    build_interpretation_preview,
+    validate_interpretation_candidate,
+)
+from XBrainLab.backend.load_data.scan import (
+    ScanPreflightScope,
+    ScanResult,
+    discover_explicit_file_preflight_scope,
+    discover_source_preflight_scope,
+    scan_source_path,
+)
 
-from . import bids_dataset_index as bids_index_module
-from .bids_dataset_index import BidsDatasetIndex
-from .bids_subject_catalog import inspect_bids_subject_catalog
 from .commands import (
     ApplyInterpretationCommand,
     Command,
@@ -31,22 +76,6 @@ from .commands import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-)
-from .data_interpretation import (
-    AppliedInterpretation,
-    InterpretationCandidate,
-    InterpretationDecision,
-    InterpretationPreview,
-    ScanResult,
-    ValidationDecision,
-    build_import_recipe,
-    build_interpretation_candidate,
-    build_interpretation_preview,
-    choices_from_import_recipe,
-    load_import_recipe,
-    resolve_interpretation_resource_scope,
-    scan_source_path,
-    validate_interpretation_candidate,
 )
 from .data_interpretation_apply import DataInterpretationApplyService
 from .data_interpretation_apply_preparation import (
@@ -58,33 +87,10 @@ from .data_interpretation_apply_preparation import (
     assert_source_file_boundaries_current,
     capture_source_file_boundaries,
 )
-from .data_interpretation_bids_resources import BidsEventsJsonReader
-from .data_interpretation_candidate import InterpretationResourceScope
-from .data_interpretation_content_identity import (
-    assert_review_content_unchanged,
-    identity_paths,
-)
 from .data_interpretation_discovery_preparation import (
     ApplicationDiscoveryBoundary,
     InterpretationDiscoveryPlan,
     PreparedInterpretationDiscovery,
-)
-from .data_interpretation_path_identity import (
-    CanonicalPathIdentityScope,
-    lexical_path_identity,
-    normalized_path_identity,
-    resolved_path_identity,
-)
-from .data_interpretation_placement import placement_blocked_reasons
-from .data_interpretation_recipe import (
-    IMPORT_RECIPE_MAX_BYTES,
-    ImportRecipeTooLargeError,
-)
-from .data_interpretation_resource_reader import AdmittedResourceReader
-from .data_interpretation_scan import (
-    ScanPreflightScope,
-    discover_explicit_file_preflight_scope,
-    discover_source_preflight_scope,
 )
 from .data_interpretation_state import (
     DataInterpretationSessionState,

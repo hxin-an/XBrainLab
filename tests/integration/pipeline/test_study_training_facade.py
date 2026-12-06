@@ -13,18 +13,19 @@ import numpy as np
 import pytest
 import torch
 
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.model_base import EEGNet, SCCNet
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.model_base.SCCNet import SCCNet
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    TrainingEvaluation,
-    TrainingOption,
-)
+from XBrainLab.backend.training.manager import TrainingManager
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import TrainRecordKey
-from XBrainLab.backend.training_manager import TrainingManager
 
 # ---------------------------------------------------------------------------
 # Helpers

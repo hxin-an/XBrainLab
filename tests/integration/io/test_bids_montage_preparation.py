@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from XBrainLab.backend.application.bids_montage_preparation import (
     BidsMontageRecordingRequest,
     admit_bids_montage_resources,

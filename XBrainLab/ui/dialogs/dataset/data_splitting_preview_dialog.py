@@ -6,7 +6,6 @@ validation and testing split units and amounts.
 
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from PyQt6 import sip
@@ -38,15 +37,11 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewReceipt,
     DatasetSplitPreviewRequest,
     DatasetSplitPreviewRow,
-    DatasetSplitSpecification,
 )
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    SplitByType,
-    SplitUnit,
-    ValSplitByType,
-)
+from XBrainLab.backend.splitting.config import DataSplitter
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, ValSplitByType
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.public_diagnostics import (
     public_exception_message,
@@ -55,6 +50,7 @@ from XBrainLab.ui.components.modal_presentation import show_error, show_warning
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import checkbox_stylesheet
 from XBrainLab.ui.product_language import fold_display_label
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
 DEFAULT_SPLIT_ENTRY_VALUE = "0.2"
@@ -71,9 +67,7 @@ _NARROW_FLOW_BREAKPOINT = 720
 _PREVIEW_FAILURE_MESSAGE = (
     "The split preview failed. Adjust the split settings and try again."
 )
-_CHEVRON_DOWN_ICON = (
-    Path(__file__).resolve().parents[3] / "resources" / "icons" / "chevron-down.svg"
-).as_posix()
+_CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
 
 
 def _public_split_failure(error: BaseException, *, fallback: str) -> str:
@@ -475,22 +469,21 @@ class DataSplittingPreviewDialog(BaseDialog):
         val_layout.setHorizontalSpacing(8)
         val_layout.setVerticalSpacing(8)
         val_layout.setColumnStretch(1, 1)
-        val_splitter_list, test_splitter_list = self.config.get_splitter_option()
-        self.val_splitter_list = val_splitter_list
-        self.test_splitter_list = test_splitter_list
+        self.val_splitter_list = self.config.val_splitter_list
+        self.test_splitter_list = self.config.test_splitter_list
 
         self.val_widgets = self._add_split_controls(
-            val_layout, val_splitter_list, is_test=False
+            val_layout, self.val_splitter_list, is_test=False
         )
         right_layout.addWidget(val_group)
-        val_group.setVisible(bool(val_splitter_list))
+        val_group.setVisible(bool(self.val_splitter_list))
 
         test_group, test_layout = self._panel_grid("Testing split")
         test_layout.setHorizontalSpacing(8)
         test_layout.setVerticalSpacing(8)
         test_layout.setColumnStretch(1, 1)
         self.test_widgets = self._add_split_controls(
-            test_layout, test_splitter_list, is_test=True
+            test_layout, self.test_splitter_list, is_test=True
         )
         right_layout.addWidget(test_group)
 

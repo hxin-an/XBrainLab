@@ -8,16 +8,16 @@ from PyQt6.QtCore import QPoint
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QTableWidget
 
-from scripts.dev.app_polish_capture_contract import (
+from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
     _validate_training_history_visual_pair,
     build_app_polish_evidence,
     validate_app_polish_evidence,
 )
-from scripts.dev.capture_artifacts import (
+from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
-from scripts.dev.capture_ui_polish_surfaces import (
+from scripts.validation.capture_ui_polish_surfaces import (
     BIDS_EPOCH_SCREENSHOT,
     DEFAULT_OUTPUT_DIR,
     INTERNAL_EPOCH_SCREENSHOT,
@@ -49,14 +49,14 @@ from scripts.dev.capture_ui_polish_surfaces import (
     _training_history_semantics,
     _write_readme,
 )
-from scripts.dev.human_like_walkthrough.evidence import (
+from scripts.validation.human_like_walkthrough.evidence import (
     assistant_composer_placeholder_evidence,
 )
-from scripts.dev.human_like_walkthrough.readiness import (
+from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_matches_reference,
 )
-from scripts.dev.training_evidence_fixture import (
+from scripts.validation.training_evidence_fixture import (
     data_split_capture_dialog,
     data_split_capture_provider,
 )
@@ -88,6 +88,8 @@ def test_split_capture_examples_match_visible_configuration(
 ):
     from XBrainLab.backend.application.dataset_split_preview import (
         DatasetSplitPreviewRequest,
+    )
+    from XBrainLab.backend.splitting.specification import (
         DatasetSplitRule,
         DatasetSplitSpecification,
     )
@@ -588,7 +590,7 @@ def test_training_history_capture_releases_its_study_runtime_on_destroy(
     qtbot,
     monkeypatch,
 ) -> None:
-    import scripts.dev.capture_ui_polish_surfaces as polish_capture
+    import scripts.validation.capture_ui_polish_surfaces as polish_capture
 
     real_runtime = polish_capture.application_ui_runtime
     closed: list[bool] = []

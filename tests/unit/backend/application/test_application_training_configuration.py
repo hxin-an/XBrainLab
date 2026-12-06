@@ -44,10 +44,8 @@ from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    TrainingEvaluation,
-)
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation
 
 
 def test_training_recommendation_previews_model_family_without_committing_model():

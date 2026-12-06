@@ -28,6 +28,7 @@ PRODUCT_LOG_ROOTS = (
     PROJECT_ROOT / "XBrainLab/llm",
     PROJECT_ROOT / "XBrainLab/ui",
     PROJECT_ROOT / "scripts/dev",
+    PROJECT_ROOT / "scripts/validation",
 )
 LOGGER_MODULE = PROJECT_ROOT / "XBrainLab/backend/utils/logger.py"
 MODEL_CACHE_ROOT = PROJECT_ROOT / "XBrainLab/llm/core/models"

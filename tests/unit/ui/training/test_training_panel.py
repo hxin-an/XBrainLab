@@ -15,7 +15,7 @@ from XBrainLab.backend.application import (
     ErrorType,
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingTerminalOutcome,
 )

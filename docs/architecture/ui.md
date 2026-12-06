@@ -176,7 +176,7 @@ hyperparameter search、trial progress 或 automatic model-selection contract，
   `get_dataset()` 或保存 live Trainer/Plan/EvalRecord/Dataset；architecture guard 要求它只保存
   typed identity 與 immutable Application/render publication。
 
-這些 guard 是 **product runtime fallback boundary**，不是 full zero-controller UI 證明。
+靜態檢查涵蓋已知的匯入與直接存取邊界。實際的發布順序、舊版本捨棄、取消後畫面和終止通知，分別由跨 panel 的行為測試驗證。
 
 Visualization 的 shared class selector 是唯一 class 選擇入口，傳遞 canonical class key；
 3D scene 不維護另一個隱藏 selector。3D geometry engine 由背景 worker 準備，再交給
@@ -201,7 +201,7 @@ admission 或工具授權；關閉／Escape 不保存勾選，只有 OK 確認�
 State refresh 使用 revisioned publication 與既有 render ledger。Training 的
 `training_updated` 只呼叫 live `update_loop()`，不 fan-out 到 Evaluation / Visualization。
 BasePanel 的 `_create_bridge()` 保留訂閱生命週期；舊 simple-refresh helper 已移除。
-Architecture guards 阻擋直接 observer repaint 與第二套 command-result refresh truth。
+跨 panel 的測試送入不同 revision，驗證畫面套用順序與過期結果處理。
 
 `QtObserverBridge` 的角色是把 backend 的 Python observer event 轉為 Qt signal：
 

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.dev.run_app_polish_ui_dpi_gate import (
+from scripts.validation.run_app_polish_ui_dpi_gate import (
     DPI_APP_POLISH_SURFACES,
     REQUIRED_SCALE_FACTORS,
     _capture_scale,
@@ -85,11 +85,11 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(
-        "scripts.dev.run_app_polish_ui_dpi_gate.subprocess.run",
+        "scripts.validation.run_app_polish_ui_dpi_gate.subprocess.run",
         fake_run,
     )
     monkeypatch.setattr(
-        "scripts.dev.run_app_polish_ui_dpi_gate.load_app_polish_evidence",
+        "scripts.validation.run_app_polish_ui_dpi_gate.load_app_polish_evidence",
         lambda _path: {
             "capture_environment": {
                 "requested_scale_factor": 1.25,
@@ -100,7 +100,7 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
         },
     )
     monkeypatch.setattr(
-        "scripts.dev.run_app_polish_ui_dpi_gate.validate_app_polish_evidence",
+        "scripts.validation.run_app_polish_ui_dpi_gate.validate_app_polish_evidence",
         lambda *_args, **_kwargs: (True, ""),
     )
 

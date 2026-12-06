@@ -19,7 +19,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.saliency_policy import (
+from XBrainLab.backend.saliency.methods import supported_saliency_methods
+from XBrainLab.backend.saliency.policy import (
     ADVANCED_SALIENCY_METHODS,
     DEFAULT_ADVANCED_SALIENCY_PARAMS,
     MAX_SALIENCY_NT_SAMPLES,
@@ -27,7 +28,6 @@ from XBrainLab.backend.application.saliency_policy import (
     MIN_SALIENCY_NT_SAMPLES,
     selected_saliency_methods_from_params,
 )
-from XBrainLab.backend.visualization import supported_saliency_methods
 from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,

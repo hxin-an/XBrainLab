@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from scripts.dev.assistant_benchmark_calibration import (
+from scripts.validation.assistant_benchmark_calibration import (
     DEFAULT_CASES,
     calibrate,
     load_calibration,

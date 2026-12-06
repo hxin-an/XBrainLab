@@ -12,6 +12,10 @@ from typing import Any, cast
 
 from XBrainLab.backend.utils.logger import logger
 
+from ..saliency.policy import (
+    ADVANCED_SALIENCY_METHODS,
+    selected_saliency_methods_from_params,
+)
 from .commands import CommandName, SaliencyCommand
 from .resource_guard import (
     DEFAULT_ACTIVATION_FACTOR,
@@ -38,10 +42,6 @@ from .resource_receipt import (
     PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
-)
-from .saliency_policy import (
-    ADVANCED_SALIENCY_METHODS,
-    selected_saliency_methods_from_params,
 )
 
 SALIENCY_RUNTIME_WORKSPACE_BYTES = TRAINING_RUNTIME_WORKSPACE_BYTES

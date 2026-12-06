@@ -1,6 +1,5 @@
 """Tests for the Data Interpretation preview dialog."""
 
-import inspect
 import re
 from itertools import pairwise
 from pathlib import Path
@@ -23,13 +22,25 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.data_interpretation_review import ValidationDecision
+from XBrainLab.backend.load_data.review import ValidationDecision
 from XBrainLab.ui.components.presentation import ElidingComboBox
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
     _ConvertedLabelTableDialog,
 )
-from XBrainLab.ui.dialogs.dataset.review_import_step import ReviewImportStepMixin
+
+
+def _make_dialog(qtbot, **options):
+    dialog = DataInterpretationPreviewDialog(**options)
+    qtbot.addWidget(dialog)
+    return dialog
+
+
+def _gdf_scan(label_path=None):
+    scan = {"source_path": "/tmp/source", "eeg_files": ["/tmp/source/A01T.gdf"]}
+    if label_path is not None:
+        scan["label_carriers"] = [label_path]
+    return scan
 
 
 def _review_action(
@@ -96,7 +107,8 @@ def test_wizard_controls_never_show_as_independent_windows(
                         {"saved": "/tmp/old.fif", "candidates": [{"path": eeg_file}]}
                     ],
                 }
-            dialog = DataInterpretationPreviewDialog(
+            dialog = _make_dialog(
+                qtbot,
                 scan_result={
                     "eeg_files": [eeg_file],
                     "source_kind": "bids" if source_kind == "bids" else "files",
@@ -107,7 +119,6 @@ def test_wizard_controls_never_show_as_independent_windows(
                 initial_step=initial_step,
                 choices={"skip_labels": initial_step == "Review and Import"},
             )
-            qtbot.addWidget(dialog)
             dialog.show()
             _show_step(dialog, "Review and Import")
             qtbot.wait(0)
@@ -121,8 +132,8 @@ def test_wizard_controls_never_show_as_independent_windows(
 
 
 def test_data_interpretation_preview_dialog_renders_payload(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi.fif"],
@@ -159,7 +170,6 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
             ],
         ),
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.windowTitle() == "Import EEG Data"
     assert dialog.decision == "needs_confirmation"
@@ -230,7 +240,8 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
 
 
 def test_import_confirm_exposes_exact_backend_review_session_identity(qtbot) -> None:
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"scan_id": "scan-1", "eeg_files": ["/data/run.edf"]},
         preview={"preview_id": "preview-2"},
         validation_decision={
@@ -239,7 +250,6 @@ def test_import_confirm_exposes_exact_backend_review_session_identity(qtbot) -> 
         },
         publication_generation=17,
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.apply_button.property("reviewSessionIdentity") == {
         "scan_id": "scan-1",
@@ -262,12 +272,9 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
         "total_memory_bytes": 16 * 1024**3,
         "used_memory_bytes": 8 * 1024**3,
     }
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
@@ -292,7 +299,6 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Review and Import")
     review_text = _visible_step_text(dialog, "Review and Import")
@@ -303,12 +309,9 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
 
 
 def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
@@ -322,7 +325,6 @@ def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Review and Import")
     assert "Safe" in _visible_step_text(dialog, "Review and Import")
 
@@ -360,34 +362,15 @@ def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot
     )
 
 
-def test_review_import_widget_does_not_recompute_resource_preflight():
-    source = inspect.getsource(ReviewImportStepMixin)
-
-    assert "ResourceChecker" not in source
-    assert "check_import_resource_preflight" not in source
-
-
-def test_review_import_product_path_does_not_infer_backend_actions_from_text():
-    source = inspect.getsource(ReviewImportStepMixin)
-
-    assert 'preview.get("action_items")' not in source
-    assert 'get("blocked_reasons")' not in source
-    assert "target_step_for_review_text" not in source
-    assert "label_placement_summary.lower()" not in source
-
-
 def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot):
     legacy_action = _review_action(
         target_step="Review Metadata",
         issue="Subject metadata is missing.",
         severity="blocked",
     )
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "metadata_preview": [
                 {
@@ -407,7 +390,6 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
             "blocked_reasons": ["Subject metadata is missing."],
         },
     )
-    qtbot.addWidget(dialog)
 
     metadata_item = dialog.file_tree.topLevelItem(0)
     assert metadata_item is not None
@@ -426,13 +408,10 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
 
 
 def test_review_resource_check_uses_contract_risk_language(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={},
-        preview={},
+    dialog = _make_dialog(
+        qtbot,
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
 
     expected = {
         "safe": ("Safe", ""),
@@ -456,8 +435,8 @@ def test_review_resource_check_uses_contract_risk_language(qtbot):
 
 
 def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -491,7 +470,6 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(960, 640)
     dialog.show()
     qtbot.wait(0)
@@ -544,8 +522,8 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
 def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(qtbot):
     scanned_files = [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)]
     selected_files = scanned_files[:3]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "folder",
@@ -559,7 +537,6 @@ def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(q
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
 
     scope_text = _group_text(dialog, "Choose EEG Data")
 
@@ -571,8 +548,8 @@ def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(q
 
 
 def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "folder",
@@ -596,7 +573,6 @@ def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Choose EEG Data")
@@ -619,8 +595,8 @@ def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
 
 
 def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -644,7 +620,6 @@ def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Load Labels")
@@ -669,8 +644,8 @@ def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
 
 def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
     label_files = [f"/tmp/source/labels/A{index:02d}T.mat" for index in range(1, 9)]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -690,7 +665,6 @@ def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Load Labels")
@@ -718,7 +692,8 @@ def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
 
 def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot):
     names = [f"{'session' * 18}{index}_events.tsv" for index in range(8)]
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_kind": "bids", "bids": {"is_bids": True}},
         preview={
             "label_carrier_preview": [
@@ -728,7 +703,6 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(740, 480)
     dialog.show()
     _show_step(dialog, "Load Labels")
@@ -747,8 +721,8 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
 
 
 def test_data_interpretation_preview_dialog_uses_task_oriented_label_headers(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -775,7 +749,6 @@ def test_data_interpretation_preview_dialog_uses_task_oriented_label_headers(qtb
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     label_header = dialog.label_carrier_tree.headerItem()
     assert label_header is not None
@@ -802,8 +775,8 @@ def test_match_labels_uses_selected_scope_not_scanned_folder(qtbot):
     scanned_files = [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)]
     selected_files = scanned_files[:3]
     labels = [f"/tmp/source/labels/A{index:02d}T.mat" for index in range(1, 4)]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "folder",
@@ -832,7 +805,6 @@ def test_match_labels_uses_selected_scope_not_scanned_folder(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Match Labels")
 
     assert "3/3 EEG files paired" in dialog.pairing_status_label.text()
@@ -858,8 +830,8 @@ def test_match_labels_uses_selected_scope_not_scanned_folder(qtbot):
 
 def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
     labels = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"],
@@ -885,7 +857,6 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -965,13 +936,9 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
 
 def test_match_labels_pairing_header_has_vertical_text_breathing_room(qtbot):
     label_path = "/tmp/source/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
@@ -990,7 +957,6 @@ def test_match_labels_pairing_header_has_vertical_text_breathing_room(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 860)
     dialog.show()
     _show_step(dialog, "Match Labels")
@@ -1019,12 +985,9 @@ def test_match_labels_pairing_header_has_vertical_text_breathing_room(qtbot):
 
 
 def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "event_roles": {"internal_events": "class cue"},
@@ -1032,7 +995,6 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -1066,13 +1028,9 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
 
 def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -1094,7 +1052,6 @@ def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Match Labels")
 
     internal_index = dialog.label_source_mode_combo.findData("internal_events")
@@ -1112,7 +1069,8 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
 ):
     """A read with zero events must block, not offer an endless refresh loop."""
     label_path = "/tmp/source/sub-01_task-rest_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-rest_eeg.vhdr"],
@@ -1136,7 +1094,6 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     dialog.label_source_mode_combo.setCurrentIndex(
@@ -1164,13 +1121,9 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
 
 def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -1188,7 +1141,6 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Match Labels")
 
     assert [item[1] for item in dialog._class_map_items] == ["1", "2", "3", "4"]
@@ -1206,13 +1158,9 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
 
 def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -1230,7 +1178,6 @@ def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -1253,8 +1200,8 @@ def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
 
 
 def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -1304,7 +1251,6 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -1378,12 +1324,9 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
 
 def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     """An embedded-event draft cannot bypass review on a partial local choice."""
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "metadata_preview": [
                 {
@@ -1418,7 +1361,6 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
             ],
         ),
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -1454,12 +1396,9 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
 
 def test_internal_event_role_transition_immediately_disables_match_next(qtbot):
     """Adding a blank embedded-event class updates Match Labels immediately."""
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "metadata_preview": [
                 {
@@ -1503,7 +1442,6 @@ def test_internal_event_role_transition_immediately_disables_match_next(qtbot):
             "class_map": {"769": "left", "770": "right"},
         },
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -1542,8 +1480,8 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
             Path(source).name: class_map,
         },
     }
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": source,
             "eeg_files": [source],
@@ -1583,7 +1521,6 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
         initial_step="Review and Import",
         choices=staged_choices,
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -1631,7 +1568,8 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
             }
         }
     }
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": source, "eeg_files": [source]},
         preview={
             "metadata_preview": [
@@ -1662,7 +1600,6 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
         initial_step="Review and Import",
         choices=staged_choices,
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     qtbot.wait(0)
 
@@ -1689,7 +1626,8 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
         "role": "class cue labels",
         "placement_method": "event_code",
     }
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": eeg,
             "eeg_files": [eeg],
@@ -1728,7 +1666,6 @@ def test_cancelled_revalidation_restores_staged_external_label_draft(qtbot):
         initial_step="Review and Import",
         choices={"label_carrier_choices": {label: carrier_choices}},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     qtbot.wait(0)
 
@@ -1758,12 +1695,9 @@ def test_class_name_suggestions_do_not_mix_in_non_class_event_uses() -> None:
 
 
 def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "internal_event_preview": {
@@ -1783,7 +1717,6 @@ def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(752, 720)
     dialog.show()
     _show_step(dialog, "Match Labels")
@@ -1864,8 +1797,8 @@ def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
 
 
 def test_match_labels_internal_source_moves_events_between_sections(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"],
@@ -1890,7 +1823,6 @@ def test_match_labels_internal_source_moves_events_between_sections(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -1921,27 +1853,23 @@ def test_match_labels_internal_source_moves_events_between_sections(qtbot):
 
 
 def test_match_labels_class_names_are_sorted_by_code(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "class_map": {"770": "right", "769": "left", "771": "feet"},
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     assert [item[1] for item in dialog._class_map_items] == ["769", "770", "771"]
 
 
 def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
     events_path = "/tmp/labels/sub-01_task-mi_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -1969,7 +1897,6 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Match Labels")
 
     assert dialog.label_source_mode_combo.currentData() == "loaded_label_files"
@@ -1998,13 +1925,9 @@ def test_match_labels_preserves_placement_and_duration_for_epoch_handoff(qtbot):
 
 def test_match_labels_loaded_label_files_use_discussed_rule_wording(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2025,7 +1948,6 @@ def test_match_labels_loaded_label_files_use_discussed_rule_wording(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2048,13 +1970,9 @@ def test_match_labels_loaded_label_files_use_discussed_rule_wording(qtbot):
 
 def test_match_labels_eeg_event_order_shows_target_event_check(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2100,7 +2018,6 @@ def test_match_labels_eeg_event_order_shows_target_event_check(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2152,13 +2069,9 @@ def test_match_labels_eeg_event_order_shows_target_event_check(qtbot):
 
 def test_match_labels_eeg_event_order_allows_multiple_target_events(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2206,7 +2119,6 @@ def test_match_labels_eeg_event_order_allows_multiple_target_events(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2235,8 +2147,8 @@ def test_match_labels_eeg_event_order_allows_multiple_target_events(qtbot):
 
 def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
     label_path = "/tmp/labels/sub-01_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -2339,7 +2251,6 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2404,8 +2315,8 @@ def test_match_labels_placement_methods_use_mode_specific_panels(qtbot):
 
 def test_match_labels_label_time_records_time_base_choice(qtbot):
     label_path = "/tmp/labels/sub-01_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -2447,7 +2358,6 @@ def test_match_labels_label_time_records_time_base_choice(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2468,8 +2378,8 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
     qtbot,
     monkeypatch,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -2477,7 +2387,6 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
         lambda *_args, **_kwargs: "/tmp/external-labels",
@@ -2493,8 +2402,8 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
 
 
 def test_load_labels_step_removes_loaded_label_source(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -2503,7 +2412,6 @@ def test_load_labels_step_removes_loaded_label_source(qtbot):
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2529,8 +2437,8 @@ def test_load_labels_step_removes_loaded_label_source(qtbot):
 def test_load_labels_removing_only_file_from_loaded_folder_removes_folder_source(qtbot):
     label_folder = "/tmp/external-labels"
     label_file = f"{label_folder}/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -2551,7 +2459,6 @@ def test_load_labels_removing_only_file_from_loaded_folder_removes_folder_source
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2574,8 +2481,8 @@ def test_load_labels_removing_one_file_keeps_multi_file_folder_source(qtbot):
     label_folder = "/tmp/external-labels"
     first_label = f"{label_folder}/A01T.mat"
     second_label = f"{label_folder}/A02T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"],
@@ -2603,7 +2510,6 @@ def test_load_labels_removing_one_file_keeps_multi_file_folder_source(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2620,16 +2526,12 @@ def test_load_labels_removing_one_file_keeps_multi_file_folder_source(qtbot):
 
 
 def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2645,8 +2547,8 @@ def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
 
 
 def test_load_labels_does_not_show_missing_external_source_for_internal_events(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -2662,7 +2564,6 @@ def test_load_labels_does_not_show_missing_external_source_for_internal_events(q
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2714,13 +2615,9 @@ def test_match_labels_shows_conversion_fallback_when_label_field_is_missing(
         "_show_converted_label_table_format",
         lambda _dialog: opened.__setitem__("value", True),
     )
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2739,7 +2636,6 @@ def test_match_labels_shows_conversion_fallback_when_label_field_is_missing(
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2787,13 +2683,9 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
     qtbot,
 ):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2849,7 +2741,6 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Match Labels")
     qtbot.wait(0)
@@ -2868,13 +2759,9 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
 
 def test_load_labels_step_can_remove_auto_detected_label_carrier(qtbot):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [auto_label],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(auto_label),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2888,7 +2775,6 @@ def test_load_labels_step_can_remove_auto_detected_label_carrier(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2916,13 +2802,9 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
     monkeypatch,
 ):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [auto_label],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(auto_label),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -2939,7 +2821,6 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -2973,8 +2854,8 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
 
 def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
     label_file = "/tmp/external-labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -2994,7 +2875,6 @@ def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3007,8 +2887,8 @@ def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
 def test_load_labels_step_keeps_remove_for_loaded_source_after_rescan(qtbot):
     label_source = "/tmp/external-labels"
     label_file = "/tmp/external-labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -3028,7 +2908,6 @@ def test_load_labels_step_keeps_remove_for_loaded_source_after_rescan(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3058,8 +2937,8 @@ def test_load_labels_step_removes_one_file_from_loaded_folder(qtbot):
         f"{label_source}/A02T.mat",
         f"{label_source}/A03T.mat",
     ]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -3084,7 +2963,6 @@ def test_load_labels_step_removes_one_file_from_loaded_folder(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3118,8 +2996,8 @@ def test_load_labels_step_removes_one_file_from_loaded_folder(qtbot):
 
 def test_load_labels_step_names_loaded_folder_as_scope_not_basename(qtbot):
     label_source = "/tmp/source/label"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -3128,7 +3006,6 @@ def test_load_labels_step_names_loaded_folder_as_scope_not_basename(qtbot):
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3147,8 +3024,8 @@ def test_load_labels_step_readds_removed_folder_carrier_as_single_file_source(
 ):
     label_source = "/tmp/external-labels"
     label_file = "/tmp/external-labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -3168,7 +3045,6 @@ def test_load_labels_step_readds_removed_folder_carrier_as_single_file_source(
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3202,13 +3078,9 @@ def test_load_labels_step_readds_removed_folder_carrier_as_single_file_source(
 
 def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch):
     label_file = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_file],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_file),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -3222,7 +3094,6 @@ def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch)
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3255,16 +3126,12 @@ def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch)
 
 
 def test_load_labels_next_requests_rescan_for_new_label_source(qtbot, monkeypatch):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3287,17 +3154,13 @@ def test_load_labels_next_requests_rescan_for_new_label_source(qtbot, monkeypatc
 
 
 def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
         initial_step="Review Metadata",
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     qtbot.wait(0)
 
@@ -3311,13 +3174,9 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
     monkeypatch,
 ):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [auto_label],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(auto_label),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -3331,7 +3190,6 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
@@ -3375,17 +3233,12 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
     qtbot,
     monkeypatch,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": ["/tmp/source/labels/A01T.mat"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan("/tmp/source/labels/A01T.mat"),
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
@@ -3404,8 +3257,8 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
     monkeypatch,
     skip_labels,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -3448,7 +3301,6 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
         lambda *_args, **_kwargs: "/tmp/external-labels",
@@ -3475,8 +3327,8 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
 
 
 def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -3484,7 +3336,6 @@ def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
 
     dialog.show()
     dialog.next_button.click()
@@ -3527,14 +3378,14 @@ def test_skip_labels_only_rechecks_new_label_edits(
     qtbot, target, already_skipped, can_recheck
 ):
     """Skipping labels cannot bypass unrelated or already-revalidated blockers."""
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
             "bids": {"is_bids": True},
             "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
         },
-        preview={},
         validation_decision=_validation_decision(
             "blocked",
             [
@@ -3545,7 +3396,6 @@ def test_skip_labels_only_rechecks_new_label_edits(
         ),
         choices={"skip_labels": True} if already_skipped else {},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Load Labels")
     if already_skipped:
         assert dialog.skip_labels_btn.text() == "Use labels"
@@ -3563,12 +3413,9 @@ def test_skip_labels_only_rechecks_new_label_edits(
 
 
 def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "internal_event_preview": {
@@ -3587,7 +3434,6 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3610,13 +3456,9 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
 
 def test_dialog_rehydrates_skip_exclusions_and_embedded_source_choices(qtbot):
     label_path = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "label_carrier_preview": [],
             "internal_event_preview": {
@@ -3639,27 +3481,21 @@ def test_dialog_rehydrates_skip_exclusions_and_embedded_source_choices(qtbot):
             "label_carrier": "embedded_events",
         },
     )
-    qtbot.addWidget(dialog)
 
-    assert dialog._skip_labels is True
-    assert dialog._excluded_label_carriers == [label_path]
+    assert dialog._label_sources.skip_labels is True
+    assert dialog._label_sources.excluded_carriers == [label_path]
     assert dialog.label_source_mode_combo.currentData() == "internal_events"
     assert dialog._label_carrier_preview_rows() == []
 
 
 def test_explicit_empty_label_carrier_preview_does_not_restore_scan_carriers(qtbot):
     label_path = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={"label_carrier_preview": []},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
 
     assert dialog._label_carrier_preview_rows() == []
     assert dialog.label_carrier_tree.topLevelItemCount() == 1
@@ -3673,13 +3509,9 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
     monkeypatch,
 ):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [auto_label],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(auto_label),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
@@ -3696,7 +3528,6 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -3732,7 +3563,8 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
     qtbot, monkeypatch
 ):
     source = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "eeg_files": ["/tmp/data/A01T.gdf"],
             "label_sources": [source],
@@ -3743,7 +3575,6 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
         choices={"skip_labels": True},
         initial_step="Load Labels",
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
@@ -3758,8 +3589,8 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
 
 
 def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_raw.fif"],
@@ -3767,7 +3598,6 @@ def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
         preview={"summary": "Found 1 EEG file(s)."},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.add_label_file_btn.objectName() == "DataImportToolButton"
     assert dialog.add_label_folder_btn.objectName() == "DataImportToolButton"
@@ -3776,8 +3606,8 @@ def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
 
 
 def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -3810,7 +3640,6 @@ def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
 
     assert dialog._file_count() == 2
     assert dialog._label_carrier_count() == 0
@@ -3828,8 +3657,8 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
         }
         for index in range(1, 18)
     ]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -3854,7 +3683,6 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
             ],
         },
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 520)
     dialog.show()
     qtbot.wait(0)
@@ -3872,8 +3700,8 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
 
 
 def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
@@ -3900,7 +3728,6 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -3941,8 +3768,8 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
 
 def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4015,7 +3842,6 @@ def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtb
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 820)
     dialog.show()
     qtbot.wait(0)
@@ -4102,8 +3928,8 @@ def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
             }
         )
 
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4114,7 +3940,6 @@ def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
         preview={"label_carrier_preview": carriers},
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Match Labels")
 
@@ -4128,8 +3953,8 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
     qtbot,
 ):
     events = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4165,7 +3990,6 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Match Labels")
 
@@ -4177,8 +4001,8 @@ def test_bids_present_sidecar_without_selected_field_levels_requests_class_revie
 
 def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4241,7 +4065,6 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
             ],
         ),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(752, 752)
     dialog.show()
     qtbot.wait(0)
@@ -4296,8 +4119,8 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
 def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
     """A reopened BIDS review retains facts but returns its saved semantics."""
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4362,7 +4185,6 @@ def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
             }
         },
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.event_value_editor is not None
     assert "7 occurrences" in dialog.event_value_editor.coverage_text("left")
@@ -4386,13 +4208,10 @@ def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
 
 
 def test_event_value_edits_defer_hidden_review_rebuilds(qtbot, monkeypatch):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={},
-        preview={},
+    dialog = _make_dialog(
+        qtbot,
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Match Labels")
     calls: list[str] = []
     monkeypatch.setattr(
@@ -4423,8 +4242,8 @@ def test_event_value_edits_defer_hidden_review_rebuilds(qtbot, monkeypatch):
 
 def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4479,7 +4298,6 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
             ],
         ),
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.event_value_editor is not None
     dialog.event_value_editor.set_value_decision(
@@ -4501,8 +4319,8 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
 
 def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
     events_path = "/tmp/source/events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "folder",
@@ -4533,7 +4351,6 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 820)
     dialog.show()
     qtbot.wait(0)
@@ -4560,8 +4377,8 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
 
 def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4594,7 +4411,6 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     qtbot.wait(0)
@@ -4626,8 +4442,8 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
 
 def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4693,7 +4509,6 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 820)
     dialog.show()
     qtbot.wait(0)
@@ -4763,7 +4578,8 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
         f"/tmp/source/sub-01_task-mi_run-{run}_eeg.vhdr" for run in ("01", "02")
     ]
     events = "/tmp/source/task-mi_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4798,7 +4614,6 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Load Labels")
     load_text = _visible_step_text(dialog, "Load Labels")
@@ -4826,8 +4641,8 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
         "next_action": "Go to Label Alignment.",
         "severity": "blocked",
     }
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -4871,7 +4686,6 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
             "action_items": [action_item],
         },
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
@@ -4890,8 +4704,8 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
 
 
 def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
@@ -4926,7 +4740,6 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(760, 720)
     dialog.show()
     qtbot.wait(0)
@@ -5034,8 +4847,8 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
 
 
 def test_data_interpretation_preview_dialog_label_selectors_fit_review_text(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -5060,7 +4873,6 @@ def test_data_interpretation_preview_dialog_label_selectors_fit_review_text(qtbo
         },
         validation_decision={"decision": "blocked", "blocked_reasons": ["review"]},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 860)
     dialog.show()
     qtbot.wait(0)
@@ -5085,16 +4897,11 @@ def test_data_interpretation_preview_dialog_label_selectors_fit_review_text(qtbo
 
 
 def test_import_review_refresh_detaches_previous_rows_before_rebuild(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
-        preview={},
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Review and Import")
@@ -5116,13 +4923,9 @@ def test_import_review_refresh_detaches_previous_rows_before_rebuild(qtbot):
 
 def test_review_and_import_describes_a_load_only_recipe(qtbot):
     label_path = "/tmp/labels/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
@@ -5155,7 +4958,6 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -5184,12 +4986,9 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
 
 
 def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -5204,7 +5003,6 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -5228,12 +5026,9 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
 
 
 def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -5255,7 +5050,6 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
 
     assert not dialog.apply_button.isEnabled()
     assert not dialog.save_recipe_check.isEnabled()
@@ -5282,8 +5076,8 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
 
 
 def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/bids",
             "source_kind": "bids",
@@ -5319,7 +5113,6 @@ def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
         },
         validation_decision=_validation_decision("safe"),
     )
-    qtbot.addWidget(dialog)
 
     rows = {row["item"]: row for row in dialog._review_import_status_rows()}
     assert dialog.apply_button.isEnabled()
@@ -5337,12 +5130,9 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
     monkeypatch.setattr(
         QScreen, "availableGeometry", lambda self: QRect(0, 0, 1440, 900)
     )
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
@@ -5369,7 +5159,6 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
             ],
         ),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(width, 640)
     dialog.show()
     _show_step(dialog, "Review and Import")
@@ -5416,8 +5205,8 @@ def test_review_recipe_action_is_optional_and_reports_pending_selection(
 
 def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot):
     events = "/tmp/source/A01T_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "bids",
@@ -5470,7 +5259,6 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
         ),
         choices={"skip_labels": True},
     )
-    qtbot.addWidget(dialog)
     _show_step(dialog, "Review and Import")
     assert "A01T.gdf" in dialog._review_summary_value_labels["EEG data"].text()
     assert (
@@ -5488,8 +5276,8 @@ def test_skipped_labels_review_keeps_metadata_notes_and_resource_estimate(qtbot)
 
 
 def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -5521,7 +5309,6 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -5552,12 +5339,9 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
 
 
 def test_review_and_import_status_badges_share_geometry(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -5574,7 +5358,6 @@ def test_review_and_import_status_badges_share_geometry(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Review and Import")
@@ -5599,12 +5382,9 @@ def test_review_and_import_status_badges_share_geometry(qtbot):
 
 
 def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
@@ -5627,7 +5407,6 @@ def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot)
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -5669,13 +5448,12 @@ def test_metadata_row_groups_file_scoped_warnings(qtbot, issue, impact):
         )
         for path in files
     ]
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source", "eeg_files": files},
-        preview={},
         validation_decision=_validation_decision("safe", actions),
         initial_step="Review and Import",
     )
-    qtbot.addWidget(dialog)
     dialog.show()
 
     assert not dialog.review_actions_panel.isVisibleTo(dialog)
@@ -5689,7 +5467,8 @@ def test_metadata_row_groups_file_scoped_warnings(qtbot, issue, impact):
 
 def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
     warning = "Review the label file encoding before supervised training."
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "eeg_files": ["/tmp/source/A01T.gdf"],
             "label_carriers": ["/tmp/source/A01T.csv"],
@@ -5712,7 +5491,6 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
             ],
         ),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -5739,13 +5517,12 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
 @pytest.mark.parametrize("count", [1, 40])
 def test_source_and_metadata_fit_content_and_keep_footer_reachable(qtbot, count):
     files = [f"/tmp/sub-{i:02d}_eeg.fif" for i in range(count)]
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp", "eeg_files": files},
         preview={"metadata_preview": [{"file": path} for path in files]},
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.show()
     qtbot.wait(0)
     chooser_height = dialog.height()
@@ -5778,8 +5555,8 @@ def test_source_and_metadata_fit_content_and_keep_footer_reachable(qtbot, count)
 
 
 def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source/A01T.gdf",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -5799,7 +5576,6 @@ def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(700, max(900, dialog.minimumSizeHint().height() + 160))
     dialog.show()
     qtbot.wait(0)
@@ -5821,8 +5597,8 @@ def test_review_step_compacts_and_restores_the_wizard_height(qtbot):
 
 
 def test_review_geometry_is_stable_when_reopened(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -5846,7 +5622,6 @@ def test_review_geometry_is_stable_when_reopened(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -5873,8 +5648,8 @@ def test_review_geometry_is_stable_when_reopened(qtbot):
 
 
 def test_review_opened_before_show_fits_card_and_footer(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source/A01T.gdf",
             "eeg_files": ["/tmp/source/A01T.gdf"],
@@ -5894,7 +5669,6 @@ def test_review_opened_before_show_fits_card_and_footer(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1100, 800)
     _show_step(dialog, "Review and Import")
     dialog.save_recipe_check.setChecked(True)
@@ -5933,8 +5707,8 @@ def test_review_opened_before_show_fits_card_and_footer(qtbot):
 
 
 def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "summary": "Found 1 EEG file(s).",
@@ -5989,7 +5763,6 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
             ],
         ),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -6068,9 +5841,9 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
 def test_review_preserves_actionable_event_or_label_issue(
     qtbot, decision, issue, detail, impact, next_action
 ):
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"eeg_files": ["/data/run-01.vhdr"]},
-        preview={},
         validation_decision=_validation_decision(
             decision,
             [
@@ -6085,7 +5858,6 @@ def test_review_preserves_actionable_event_or_label_issue(
         ),
         initial_step="Review and Import",
     )
-    qtbot.addWidget(dialog)
     dialog.show()
 
     if decision == "blocked":
@@ -6094,8 +5866,8 @@ def test_review_preserves_actionable_event_or_label_issue(
 
 
 def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "action_items": [
@@ -6135,7 +5907,6 @@ def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
             ],
         ),
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     _show_step(dialog, "Review and Import")
@@ -6157,8 +5928,8 @@ def test_blocked_import_only_promotes_true_blockers_to_first_layer(qtbot):
 
 
 def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "metadata_preview": [
@@ -6174,7 +5945,6 @@ def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     metadata_item = dialog.file_tree.topLevelItem(0)
     assert metadata_item is not None
@@ -6200,8 +5970,8 @@ def test_data_interpretation_preview_dialog_returns_review_edits(qtbot):
 
 
 def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "metadata_preview": [
@@ -6217,7 +5987,6 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     metadata_item = dialog.file_tree.topLevelItem(0)
     assert metadata_item is not None
@@ -6237,8 +6006,8 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
 
 
 def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "metadata_preview": [
@@ -6253,7 +6022,6 @@ def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtb
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     dialog._apply_smart_parse_results(
         {
@@ -6280,13 +6048,12 @@ def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtb
 def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions(
     qtbot,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={"class_map": {"769": "left", "770": "right"}},
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     left_item = dialog.event_tree.topLevelItem(0)
     assert left_item is not None
@@ -6313,13 +6080,12 @@ def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions
 def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
     qtbot,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={"class_map": {"custom": "custom"}},
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     class_item = dialog.event_tree.topLevelItem(0)
     assert class_item is not None
@@ -6336,13 +6102,12 @@ def test_data_interpretation_preview_dialog_class_map_preserves_custom_label(
 def test_data_interpretation_preview_dialog_keeps_unchanged_sidecar_class_label(
     qtbot,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={"class_map": {"left": "Left hand", "right": "Right hand"}},
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.get_result()["choices"] == {}
 
@@ -6350,8 +6115,8 @@ def test_data_interpretation_preview_dialog_keeps_unchanged_sidecar_class_label(
 def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_preview(
     qtbot,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "label_carriers": ["/tmp/source/events.tsv"],
@@ -6367,7 +6132,6 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 760)
     dialog.show()
     qtbot.wait(0)
@@ -6385,8 +6149,8 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
 
 
 def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "event_roles": {
@@ -6396,7 +6160,6 @@ def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     for index in range(dialog.event_tree.topLevelItemCount()):
         item = dialog.event_tree.topLevelItem(index)
@@ -6416,8 +6179,8 @@ def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
 
 
 def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "event_roles": {
@@ -6427,7 +6190,6 @@ def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     visible_names = []
     for index in range(dialog.event_tree.topLevelItemCount()):
@@ -6493,13 +6255,9 @@ def test_data_interpretation_preview_dialog_uses_user_facing_decision_copy(qtbot
 
 def test_data_interpretation_preview_dialog_returns_label_carrier_review(qtbot):
     label_path = "/tmp/source/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "label_carrier_preview": [
                 {
@@ -6519,7 +6277,6 @@ def test_data_interpretation_preview_dialog_returns_label_carrier_review(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     assert dialog.label_carrier_tree.topLevelItemCount() == 1
     carrier_item = dialog.label_carrier_tree.topLevelItem(0)
@@ -6555,13 +6312,9 @@ def test_data_interpretation_preview_dialog_returns_label_carrier_review(qtbot):
 
 def test_data_interpretation_preview_dialog_uses_label_carrier_selectors(qtbot):
     label_path = "/tmp/source/A01T.mat"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [label_path],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(label_path),
         preview={
             "label_carrier_preview": [
                 {
@@ -6580,7 +6333,6 @@ def test_data_interpretation_preview_dialog_uses_label_carrier_selectors(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     carrier_item = dialog.label_carrier_tree.topLevelItem(0)
     assert carrier_item is not None
@@ -6614,8 +6366,8 @@ def test_data_interpretation_preview_dialog_shows_label_carrier_matches(qtbot):
     events_1 = "/tmp/source/sub-01_task-mi_run-1_events.tsv"
     events_2 = "/tmp/source/sub-01_task-mi_run-2_events.tsv"
     generic_events = "/tmp/source/events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -6657,7 +6409,6 @@ def test_data_interpretation_preview_dialog_shows_label_carrier_matches(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     first = dialog.label_carrier_tree.topLevelItem(0)
     second = dialog.label_carrier_tree.topLevelItem(1)
@@ -6674,8 +6425,8 @@ def test_data_interpretation_preview_dialog_shows_label_carrier_matches(qtbot):
 def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(qtbot):
     generic_events = "/tmp/source/events.tsv"
     target_name = "sub-01_task-mi_run-2_raw.fif"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [
@@ -6711,7 +6462,6 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     carrier_item = dialog.label_carrier_tree.topLevelItem(0)
     assert carrier_item is not None
@@ -6763,8 +6513,8 @@ def test_data_interpretation_preview_dialog_returns_manual_label_target_mapping(
 
 
 def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "format_capabilities": [
@@ -6787,7 +6537,6 @@ def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Review and Import")
     label = dialog._review_summary_value_labels["EEG data"]
@@ -6804,7 +6553,8 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
     eeg = "/data/selected.fif"
     unused_eeg = "/data/unselected.cnt"
     unused_labels = "/data/labels.mat"
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"eeg_files": [eeg, unused_eeg], "label_carriers": [unused_labels]},
         preview={
             "file_count": 1,
@@ -6832,7 +6582,6 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
         validation_decision=_validation_decision("safe"),
         initial_step="Review and Import",
     )
-    qtbot.addWidget(dialog)
     dialog.show()
 
     eeg_text = dialog._review_summary_value_labels["EEG data"].text()
@@ -6844,8 +6593,8 @@ def test_review_hides_format_warnings_for_inactive_sources(qtbot):
 
 
 def test_data_interpretation_preview_dialog_shows_recipe_reload_summary(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "recipe_reload_summary": {
@@ -6857,7 +6606,6 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_summary(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Review and Import")
     rows = {row["item"]: row for row in dialog._review_import_status_rows()}
@@ -6870,12 +6618,9 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_summary(qtbot):
 
 
 def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-        },
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
         preview={
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "recipe_reload_summary": {
@@ -6887,7 +6632,6 @@ def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
         },
         validation_decision={"decision": "safe"},
     )
-    qtbot.addWidget(dialog)
     dialog.resize(700, 700)
     dialog.show()
     _show_step(dialog, "Review and Import")
@@ -6908,8 +6652,8 @@ def test_review_keeps_wrapped_recipe_summary_fully_visible(qtbot):
 def test_data_interpretation_preview_dialog_keeps_recipe_trace_out_of_review_actions(
     qtbot,
 ):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "recipe_trace": [
@@ -6924,7 +6668,6 @@ def test_data_interpretation_preview_dialog_keeps_recipe_trace_out_of_review_act
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Review and Import")
     details = _visible_step_text(dialog, "Review and Import")
@@ -6944,8 +6687,8 @@ def test_data_interpretation_preview_dialog_keeps_recipe_trace_out_of_review_act
 
 
 def test_data_interpretation_preview_dialog_shows_recipe_reload_diff(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={"source_path": "/tmp/source"},
         preview={
             "recipe_reload_summary": {
@@ -6969,7 +6712,6 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_diff(qtbot):
         },
         validation_decision={"decision": "needs_confirmation"},
     )
-    qtbot.addWidget(dialog)
 
     _show_step(dialog, "Review and Import")
     recipe = dialog._review_summary_value_labels["Recipe"]
@@ -6984,8 +6726,8 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_diff(qtbot):
 def test_data_interpretation_preview_dialog_returns_label_carrier_remap(qtbot):
     old_events = "/tmp/source/old_events.tsv"
     new_events = "/tmp/source/renamed_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_raw.fif"],
@@ -7022,7 +6764,6 @@ def test_data_interpretation_preview_dialog_returns_label_carrier_remap(qtbot):
             ],
         },
     )
-    qtbot.addWidget(dialog)
 
     ok_button = dialog.apply_button
     assert ok_button.isEnabled()
@@ -7054,8 +6795,8 @@ def test_data_interpretation_preview_dialog_returns_label_carrier_remap(qtbot):
 def test_data_interpretation_preview_dialog_returns_eeg_file_remap(qtbot):
     old_file = "/tmp/source/old_raw.fif"
     new_file = "/tmp/source/renamed_raw.fif"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [new_file],
@@ -7092,7 +6833,6 @@ def test_data_interpretation_preview_dialog_returns_eeg_file_remap(qtbot):
             ],
         },
     )
-    qtbot.addWidget(dialog)
 
     ok_button = dialog.apply_button
     assert ok_button.isEnabled()
@@ -7121,8 +6861,8 @@ def test_data_interpretation_preview_dialog_requires_each_remap_choice(qtbot):
     old_file = "/tmp/source/old_raw.fif"
     first_file = "/tmp/source/sub-01_raw.fif"
     second_file = "/tmp/source/sub-02_raw.fif"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [first_file, second_file],
@@ -7157,7 +6897,6 @@ def test_data_interpretation_preview_dialog_requires_each_remap_choice(qtbot):
             ],
         },
     )
-    qtbot.addWidget(dialog)
 
     ok_button = dialog.apply_button
     selector = next(iter(dialog._eeg_file_remap_widgets.values()))
@@ -7192,7 +6931,8 @@ def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, ta
         }
         for old in saved
     ]
-    dialog = DataInterpretationPreviewDialog(
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "eeg_files": current if kind == "eeg_file" else ["/data/raw.fif"],
             "label_carriers": current if kind == "label_carrier" else [],
@@ -7210,7 +6950,6 @@ def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, ta
         ),
         initial_step="Review and Import",
     )
-    qtbot.addWidget(dialog)
     dialog.resize(752, 700)
     dialog.show()
     qtbot.wait(0)
@@ -7243,8 +6982,8 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
     first_eeg = "/tmp/source/sub-01_raw.fif"
     second_eeg = "/tmp/source/sub-02_raw.fif"
     new_events = "/tmp/source/sub-01_events.tsv"
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "eeg_files": [first_eeg, second_eeg],
@@ -7294,7 +7033,6 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
             ],
         },
     )
-    qtbot.addWidget(dialog)
     dialog.resize(1040, 820)
     dialog.show()
     _show_step(dialog, "Review and Import")
@@ -7344,8 +7082,8 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
 
 
 def test_data_interpretation_preview_dialog_blocks_apply(qtbot):
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
+    dialog = _make_dialog(
+        qtbot,
         scan_result={
             "source_path": "/tmp/source",
             "source_kind": "folder",
@@ -7362,7 +7100,6 @@ def test_data_interpretation_preview_dialog_blocks_apply(qtbot):
             "blocked_reasons": ["No supported EEG data files were found."],
         },
     )
-    qtbot.addWidget(dialog)
 
     ok_button = dialog.apply_button
     assert not ok_button.isEnabled()

@@ -11,8 +11,8 @@ import pytest
 
 from XBrainLab.backend.application import StopTrainingCommand, get_application_service
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.llm.agent.metrics import AgentMetricsTracker
 from XBrainLab.llm.agent.tool_execution_coordinator import ToolExecutionCoordinator
 from XBrainLab.llm.agent.tool_feedback import format_tool_output

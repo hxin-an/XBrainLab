@@ -748,7 +748,7 @@ def test_training_status_does_not_replace_owned_progress(main_window, qtbot):
 
 @pytest.mark.parametrize("condition", ["running", "failed", "stale"])
 def test_training_status_retains_non_summary_priority(condition):
-    from XBrainLab.backend.training_state_contract import (
+    from XBrainLab.backend.training.state import (
         TrainingOutcomeState,
         TrainingTerminalOutcome,
     )

@@ -17,14 +17,14 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewCoordinator,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
     TrainingRunIdentity,
     TrainingStateToken,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 THREAD_WATCHDOG_SECONDS = 2.0
 

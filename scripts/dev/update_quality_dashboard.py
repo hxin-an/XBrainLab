@@ -22,14 +22,6 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
-from scripts.dev.capture_ui_baseline import (
-    ARTIFACTS_DIR as UI_CAPTURE_DIR,
-)
-from scripts.dev.capture_ui_baseline import (
-    EXPECTED_UI_ARTIFACTS,
-    REFERENCE_UI_DIR,
-    validate_ui_artifacts,
-)
 from scripts.dev.handoff_evidence_recorder import (
     SCHEMA_VERSION as HANDOFF_SCHEMA_VERSION,
 )
@@ -44,7 +36,15 @@ from scripts.dev.pytest_completion_attestation import (
     validate_attestation,
 )
 from scripts.dev.pytest_terminal_summary import last_terminal_summary
-from scripts.dev.resource_calibration_contract import (
+from scripts.validation.capture_ui_baseline import (
+    ARTIFACTS_DIR as UI_CAPTURE_DIR,
+)
+from scripts.validation.capture_ui_baseline import (
+    EXPECTED_UI_ARTIFACTS,
+    REFERENCE_UI_DIR,
+    validate_ui_artifacts,
+)
+from scripts.validation.resource_calibration_contract import (
     strict_calibration_failure_reasons,
 )
 
@@ -667,7 +667,7 @@ def resource_calibration_evidence_check(
         selected_path = ROOT / selected_path
     selected_path = selected_path.expanduser().resolve()
     command = (
-        f"{POETRY_PYTHON} scripts/dev/calibrate_resource_guard.py --strict "
+        f"{POETRY_PYTHON} scripts/validation/calibrate_resource_guard.py --strict "
         f"--output {shlex.quote(str(selected_path))}"
     )
 
@@ -1326,7 +1326,7 @@ def build_checks(
             category="ui",
             command=(
                 "xvfb-run -a env QT_QPA_PLATFORM=xcb "
-                f"{POETRY_PYTHON} scripts/dev/capture_ui_baseline.py"
+                f"{POETRY_PYTHON} scripts/validation/capture_ui_baseline.py"
             ),
             ui=True,
             validator=validate_ui_baseline,

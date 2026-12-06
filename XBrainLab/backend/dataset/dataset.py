@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..splitting.config import DataSplittingConfig
 from ..utils import validate_type
-from .data_splitter import DataSplittingConfig
 from .epochs import Epochs
 
 

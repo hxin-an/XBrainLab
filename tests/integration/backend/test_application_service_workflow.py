@@ -45,19 +45,21 @@ from XBrainLab.backend.application import (
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
     VisualizeCommand,
-    data_interpretation_bids,
-    data_interpretation_label_carriers,
-    data_interpretation_metadata,
     resource_guard,
 )
 from XBrainLab.backend.application import (
     data_interpretation_service as service_module,
 )
-from XBrainLab.backend.application.data_interpretation_parsed_cache import (
-    default_parsed_content_cache,
+from XBrainLab.backend.load_data import bids as data_interpretation_bids
+from XBrainLab.backend.load_data import (
+    label_carriers as data_interpretation_label_carriers,
 )
 from XBrainLab.backend.load_data import label_loader
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
+from XBrainLab.backend.load_data.parsed_cache import (
+    default_parsed_content_cache,
+)
+from XBrainLab.backend.training.trainer import Trainer
 
 EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY = {
     "count": 1,

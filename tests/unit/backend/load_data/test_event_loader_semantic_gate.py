@@ -8,8 +8,9 @@ import mne
 import numpy as np
 import pytest
 
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
-from XBrainLab.backend.load_data import EventLoader, Raw
+from XBrainLab.backend.load_data.event_loader import EventLoader
 
 
 def _raw(

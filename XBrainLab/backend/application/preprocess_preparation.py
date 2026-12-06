@@ -7,9 +7,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import PreparedChannelSelection
-from XBrainLab.backend.services.preprocess_state_service import PreparedPreprocessData
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.dataset.state import PreparedChannelSelection
+from XBrainLab.backend.preprocessor.state import PreparedPreprocessData
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 
 from .commands import CreateEpochCommand, PreprocessCommand
 from .pipeline_transaction import (

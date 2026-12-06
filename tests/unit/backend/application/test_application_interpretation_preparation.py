@@ -38,12 +38,10 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data.raw import Raw
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-)
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
@@ -399,7 +397,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
                 assert release_second_load.wait(timeout=THREAD_WATCHDOG_SECONDS)
             return _minimal_raw(Path(path))
 
-    service.dataset._raw_factory_provider = lambda: _BlockingFactory
+    service.dataset._read_recording = _BlockingFactory.load
     command = ApplyInterpretationCommand(
         candidate_id=candidate_id,
         confirmed=True,
@@ -577,7 +575,7 @@ def test_apply_interpretation_rejects_preparation_staled_by_concurrent_mutation(
                 assert release_second_load.wait(timeout=THREAD_WATCHDOG_SECONDS)
             return _minimal_raw(Path(path))
 
-    service.dataset._raw_factory_provider = lambda: _BlockingFactory
+    service.dataset._read_recording = _BlockingFactory.load
     command = ApplyInterpretationCommand(
         candidate_id=candidate_id,
         confirmed=True,
@@ -794,7 +792,7 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
                     raise RuntimeError("detached loader failed")
             return _minimal_raw(Path(path))
 
-    service.dataset._raw_factory_provider = lambda: _BlockingFactory
+    service.dataset._read_recording = _BlockingFactory.load
     command = ApplyInterpretationCommand(
         candidate_id=candidate_id,
         confirmed=True,

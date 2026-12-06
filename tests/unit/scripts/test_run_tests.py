@@ -467,7 +467,7 @@ def test_platform_core_contracts_include_parsed_cache_contract() -> None:
     core_shards = dict(groups["platform-core-contracts"])
 
     assert (
-        "tests/unit/backend/application/test_data_interpretation_parsed_cache.py"
+        "tests/unit/backend/load_data/test_parsed_cache.py"
         in (core_shards["portability-contracts"])
     )
 

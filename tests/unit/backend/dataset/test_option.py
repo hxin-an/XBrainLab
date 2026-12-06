@@ -1,4 +1,4 @@
-from XBrainLab.backend.dataset.option import (
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,

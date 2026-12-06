@@ -1,20 +1,19 @@
 """Raw data loader implementations for various EEG file formats.
 
-Registers loader functions with :class:`RawDataLoaderFactory` for supported
+Selects an MNE reader by file suffix for supported
 formats including EEGLAB (.set), BIOSIG (.gdf), MNE (.fif), EDF (.edf),
 BioSemi (.bdf), Neuroscan (.cnt), and BrainVision (.vhdr).
 """
 
+import os
 import re
 import warnings
 
 import mne
 
-from XBrainLab.backend.exceptions import FileCorruptedError
-from XBrainLab.backend.load_data.factory import RawDataLoaderFactory
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.exceptions import FileCorruptedError, UnsupportedFormatError
 from XBrainLab.backend.utils.logger import logger
-
-from .raw import Raw
 
 _DUPLICATE_GDF_CHANNEL_WARNING = "Channel names are not unique"
 _RUNNING_NUMBER_SUFFIX = re.compile(r"^(?P<base>.+)-(?P<index>\d+)$")
@@ -585,19 +584,38 @@ def load_brainvision_file(filepath):
     return None
 
 
-# Register loaders
-RawDataLoaderFactory.register_loader(".set", load_set_file)
-RawDataLoaderFactory.register_loader(".gdf", load_gdf_file)
-RawDataLoaderFactory.register_loader(".fif", load_fif_file)
-RawDataLoaderFactory.register_loader(".fif.gz", load_fif_file)
-RawDataLoaderFactory.register_loader(".edf", load_edf_file)
-RawDataLoaderFactory.register_loader(".bdf", load_bdf_file)
-RawDataLoaderFactory.register_loader(".cnt", load_cnt_file)
-RawDataLoaderFactory.register_loader(".vhdr", load_brainvision_file)
+_READERS = {
+    ".set": load_set_file,
+    ".gdf": load_gdf_file,
+    ".fif": load_fif_file,
+    ".fif.gz": load_fif_file,
+    ".edf": load_edf_file,
+    ".bdf": load_bdf_file,
+    ".cnt": load_cnt_file,
+    ".vhdr": load_brainvision_file,
+}
+
+
+def read_recording(filepath: str) -> Raw | None:
+    """Read one recording using the supported file suffixes."""
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"File not found: {filepath}")
+    normalized = filepath.lower()
+    suffix = (
+        ".fif.gz" if normalized.endswith(".fif.gz") else os.path.splitext(normalized)[1]
+    )
+    reader = _READERS.get(suffix)
+    if reader is None:
+        raise UnsupportedFormatError(os.path.splitext(filepath)[1])
+    try:
+        return reader(filepath)
+    except Exception as exc:
+        logger.error("Error loading file %s: %s", filepath, exc, exc_info=True)
+        raise FileCorruptedError(filepath, str(exc)) from exc
 
 
 def load_raw_data(filepath: str) -> Raw:
-    """Load raw EEG data from file using the registered factory.
+    """Load raw EEG data from file using its format reader.
 
     Args:
         filepath: Path to the data file.
@@ -611,7 +629,7 @@ def load_raw_data(filepath: str) -> Raw:
         FileCorruptedError: If the file is corrupted or unreadable.
 
     """
-    raw = RawDataLoaderFactory.load(filepath)
+    raw = read_recording(filepath)
     if raw is None:
         raise ValueError(f"Failed to load raw data from {filepath}")
     return raw

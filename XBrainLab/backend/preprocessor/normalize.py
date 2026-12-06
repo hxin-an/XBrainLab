@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..application.owned_work import owned_work_checkpoint
-from ..load_data import Raw
 from .base import PreprocessBase
 
 NORMALIZATION_RUNTIME_KEY = "normalization"

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 
 from .training_runtime import StudyTrainingRuntime, TrainingPipelineMutationPort
 

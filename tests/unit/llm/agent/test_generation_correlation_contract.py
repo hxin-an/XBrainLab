@@ -210,7 +210,7 @@ def test_product_walkthrough_scripts_avoid_legacy_generation_channels() -> None:
         "generation_started.connect(",
     )
     violations: list[str] = []
-    for path in Path("scripts/dev").rglob("*.py"):
+    for path in Path("scripts").rglob("*.py"):
         source = path.read_text(encoding="utf-8")
         violations.extend(f"{path}: {token}" for token in forbidden if token in source)
 

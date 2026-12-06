@@ -8,6 +8,21 @@ from pathlib import Path
 from typing import Any, TypedDict, Unpack
 from uuid import uuid4
 
+from XBrainLab.backend.application.dataset_split_preview import (
+    DatasetSplitPreviewRequest,
+)
+from XBrainLab.backend.saliency.policy import RECOMMENDED_SALIENCY_METHODS
+from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
+from XBrainLab.backend.splitting.specification import (
+    DatasetSplitRule,
+    DatasetSplitSpecification,
+)
+from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    TrainingOutcomeState,
+)
+
 from .backend.application.commands import (
     ApplyMontageCommand,
     ApplySmartParseCommand,
@@ -26,11 +41,6 @@ from .backend.application.commands import (
     TrainCommand,
     UpdateMetadataCommand,
 )
-from .backend.application.dataset_split_preview import (
-    DatasetSplitPreviewRequest,
-    DatasetSplitRule,
-    DatasetSplitSpecification,
-)
 from .backend.application.errors import ApplicationError, PreconditionError
 from .backend.application.evaluation_render import (
     EvaluationPlanIdentity,
@@ -42,14 +52,7 @@ from .backend.application.runtime import (
     get_application_service,
     get_initialized_application_service,
 )
-from .backend.application.saliency_policy import RECOMMENDED_SALIENCY_METHODS
-from .backend.dataset.data_splitter import DEFAULT_SPLIT_SEED
-from .backend.dataset.option import SplitByType, SplitUnit, TrainingType
 from .backend.study import Study
-from .backend.training_state_contract import (
-    PostTrainingSaliencyPhase,
-    TrainingOutcomeState,
-)
 
 # A desktop script run owns only the Sessions constructed in its execution context.
 _script_sessions: ContextVar[list[Session] | None] = ContextVar(

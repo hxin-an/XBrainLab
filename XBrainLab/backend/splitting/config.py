@@ -1,0 +1,145 @@
+"""Data splitter module defining splitting configuration for dataset partitioning."""
+
+from __future__ import annotations
+
+from ..utils import validate_list_type, validate_type
+from .options import SplitByType, SplitUnit, TrainingType, ValSplitByType
+
+DEFAULT_SPLIT_SEED = 42
+
+
+class DataSplitter:
+    """Configuration for a single data splitting action.
+
+    Encapsulates the split type, value, and unit for one splitting step
+    (e.g. "split 20% of trials by session").
+
+    Attributes:
+        split_type: Type of splitting action (e.g. by session, trial, subject).
+        value_var: String representation of the splitting value.
+        split_unit: Unit of the splitting value (ratio, number, kfold).
+        is_option: Whether this splitter is a real option or just a label.
+        text: Human-readable string representation of the split type.
+
+    """
+
+    def __init__(
+        self,
+        split_type: SplitByType | ValSplitByType,
+        value_var: str | None = None,
+        split_unit: SplitUnit | None = None,
+        is_option: bool = True,
+    ):
+        """Initialize a DataSplitter.
+
+        Args:
+            split_type: Type of splitting action.
+            value_var: String representation of the splitting value.
+            split_unit: Unit of the splitting value.
+            is_option: Whether this splitter is a real option or just a label.
+
+        """
+        validate_type(split_type, (SplitByType, ValSplitByType), "split_type")
+        if split_unit:
+            validate_type(split_unit, SplitUnit, "split_unit")
+        self.is_option = is_option
+        self.split_type = split_type
+        self.text = split_type.value
+        self.value_var = value_var
+        self.split_unit = split_unit
+
+    def is_valid(self) -> bool:
+        """Check whether the splitter's value matches its unit and constraints.
+
+        Returns:
+            True if the value is valid for the configured split unit.
+
+        """
+        # check if all required fields are filled
+        if self.value_var is None:
+            return False
+        if self.split_unit is None:
+            return False
+
+        # ratio: should be float
+        if self.split_unit == SplitUnit.RATIO:
+            try:
+                val = float(self.value_var)
+                if 0 < val < 1:
+                    return True
+            except ValueError:
+                return False
+        # number: should be int
+        elif self.split_unit == SplitUnit.NUMBER:
+            return str(self.value_var).isdigit() and int(str(self.value_var)) > 0
+        # kfold: should be int > 0
+        elif self.split_unit == SplitUnit.KFOLD:
+            val_str = str(self.value_var)
+            if val_str.isdigit():
+                return int(val_str) >= 2
+        else:
+            raise NotImplementedError
+
+        return False
+
+    def get_value(self) -> float:
+        """Get the parsed option value based on split unit.
+
+        Returns:
+            Parsed numeric value for ratio/number/kfold.
+
+        Raises:
+            ValueError: If the splitter is invalid or value_var is None.
+
+        """
+        if not self.is_valid():
+            raise ValueError("Splitter is not valid")
+        if self.value_var is None:
+            raise ValueError("value_var cannot be None")
+        return float(self.value_var)
+
+
+class DataSplittingConfig:
+    """Configuration container for a complete data splitting scheme.
+
+    Stores the training type, cross-validation flag, and lists of splitters
+    for both validation and test sets.
+
+    Attributes:
+        train_type: Training scheme type (full-data or individual).
+        is_cross_validation: Whether cross-validation is enabled.
+        val_splitter_list: List of splitters for the validation set.
+        test_splitter_list: List of splitters for the test set.
+
+    """
+
+    def __init__(
+        self,
+        train_type: TrainingType,
+        is_cross_validation: bool,
+        val_splitter_list: list[DataSplitter],
+        test_splitter_list: list[DataSplitter],
+        seed: int = DEFAULT_SPLIT_SEED,
+    ):
+        """Initialize a DataSplittingConfig.
+
+        Args:
+            train_type: Training scheme type.
+            is_cross_validation: Whether to use cross-validation.
+            val_splitter_list: List of splitters for the validation set.
+            test_splitter_list: List of splitters for the test set.
+            seed: Reproducible tie order for allocation.
+
+        """
+        validate_type(train_type, TrainingType, "train_type")
+        validate_type(is_cross_validation, bool, "is_cross_validation")
+        validate_list_type(val_splitter_list, DataSplitter, "val_splitter_list")
+        validate_list_type(test_splitter_list, DataSplitter, "test_splitter_list")
+
+        if type(seed) is not int or not 0 <= seed < 2**32:
+            raise ValueError("Split seed must be an unsigned 32-bit integer")
+        self.seed = seed
+        self.train_type = train_type  # TrainingType
+        self.is_cross_validation = is_cross_validation
+        self.val_splitter_list = val_splitter_list
+        self.test_splitter_list = test_splitter_list

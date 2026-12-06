@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypedDict
+from typing import Any
 
 import numpy as np
 
-from ..training_manager import current_post_training_saliency_target
-from ..training_state_contract import PostTrainingSaliencyPhase
+from XBrainLab.backend.evaluation.results import summarize_runs
+
+from ..saliency.policy import normalize_saliency_params
+from ..training.manager import current_post_training_saliency_target
+from ..training.state import PostTrainingSaliencyPhase
 from .capabilities import SALIENCY_TRAINING_ACTIVE_REASON
 from .commands import (
     Command,
@@ -20,8 +23,6 @@ from .errors import PreconditionError
 from .evaluation_render import (
     EvaluationModelSummary,
     EvaluationModelSummaryPreparation,
-    EvaluationPlanIdentity,
-    EvaluationRunIdentity,
     EvaluationSummaryIdentity,
     build_evaluation_cross_fold_choices,
     build_evaluation_model_summary_result,
@@ -30,7 +31,6 @@ from .evaluation_render import (
 )
 from .owned_work import owned_work_checkpoint
 from .resource_guard import ResourcePreflightResult
-from .saliency_policy import normalize_saliency_params
 from .saliency_render import visualization_cross_fold_choices
 from .saliency_resource import (
     SaliencyResourceAdmission,
@@ -40,23 +40,6 @@ from .state import ApplicationStateSnapshot
 from .training_runtime import TrainingProjectionReadPort
 
 HandlerResult = str | tuple[str, dict[str, Any]]
-
-
-class _EvaluationRunSummary(TypedDict):
-    identity: dict[str, int]
-    name: str
-    finished: bool
-    evaluation_split: str
-    evaluation_splits: list[str]
-
-
-class _EvaluationPlanSummary(TypedDict):
-    identity: dict[str, int]
-    name: str
-    run_count: int
-    finished_run_count: int
-    evaluation_splits: list[str]
-    runs: list[_EvaluationRunSummary]
 
 
 def _strict_saliency_params_equal(left: Any, right: Any) -> bool:
@@ -181,66 +164,9 @@ class AnalysisCommandService:
         owned_work_checkpoint("Reading evaluation plans")
         plans = list(self.training_runtime.training_plan_holders())
         owned_work_checkpoint("Evaluation plans ready")
-        summaries: list[_EvaluationPlanSummary] = []
-        evaluation_splits: set[str] = set()
-        for plan_idx, plan in enumerate(plans):
-            owned_work_checkpoint(
-                f"Reading evaluation plan {plan_idx + 1} of {len(plans)}",
-                completed=plan_idx,
-                total=len(plans),
-            )
-            plan_identity = EvaluationPlanIdentity(plan_index=plan_idx)
-            runs = list(plan.get_plans())
-            completed_splits: set[str] = set()
-            finished_count = 0
-            run_summaries: list[_EvaluationRunSummary] = []
-            for run_index, run in enumerate(runs):
-                owned_work_checkpoint(
-                    (f"Reading evaluation run {run_index + 1} of {len(runs)}"),
-                    completed=run_index,
-                    total=len(runs),
-                )
-                run_finished = bool(run.is_finished())
-                run_splits = list(run.get_available_evaluation_splits())
-                if run_finished:
-                    finished_count += 1
-                    completed_splits.update(run_splits)
-                run_summaries.append(
-                    {
-                        "identity": EvaluationRunIdentity(
-                            plan=plan_identity,
-                            run_index=run_index,
-                        ).to_dict(),
-                        "name": self._safe_run_name(run, run_index),
-                        "finished": run_finished,
-                        "evaluation_split": str(
-                            getattr(
-                                run.get_eval_record(),
-                                "evaluation_split",
-                                None,
-                            )
-                            or "unknown"
-                        ),
-                        "evaluation_splits": run_splits,
-                    }
-                )
-            evaluation_splits.update(completed_splits)
-            summaries.append(
-                {
-                    "identity": plan_identity.to_dict(),
-                    "name": self._safe_plan_name(plan, plan_idx),
-                    "run_count": len(runs),
-                    "finished_run_count": finished_count,
-                    "evaluation_splits": sorted(completed_splits),
-                    "runs": run_summaries,
-                }
-            )
-            owned_work_checkpoint(
-                f"Evaluation plan {plan_idx + 1} ready",
-                completed=plan_idx + 1,
-                total=len(plans),
-            )
-        finished_total = sum(item["finished_run_count"] for item in summaries)
+        summaries, evaluation_splits, finished_total = summarize_runs(
+            plans, owned_work_checkpoint
+        )
         message = (
             "Evaluation summary ready."
             if finished_total
@@ -553,20 +479,6 @@ class AnalysisCommandService:
             identities.add(id(dataset))
             datasets.append(dataset)
         return tuple(datasets)
-
-    @staticmethod
-    def _safe_plan_name(plan: Any, idx: int) -> str:
-        try:
-            return str(plan.get_name())
-        except Exception:
-            return f"Plan {idx + 1}"
-
-    @staticmethod
-    def _safe_run_name(run: Any, idx: int) -> str:
-        try:
-            return str(run.get_name())
-        except Exception:
-            return f"Repeat-{idx}"
 
     @classmethod
     def _json_safe(cls, value: Any) -> Any:

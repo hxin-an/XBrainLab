@@ -15,9 +15,6 @@ from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.discovery_commands import run_discovery
 from tests.unit.backend.path_assertions import assert_filesystem_path_lists_equal
 from XBrainLab.backend.application import (
-    data_interpretation_scan as scan_module,
-)
-from XBrainLab.backend.application import (
     data_interpretation_service as service_module,
 )
 from XBrainLab.backend.application import (
@@ -31,9 +28,6 @@ from XBrainLab.backend.application.commands import (
     ReviewInterpretationCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-)
-from XBrainLab.backend.application.data_interpretation_candidate import (
-    build_interpretation_candidate,
 )
 from XBrainLab.backend.application.data_interpretation_discovery_preparation import (
     ApplicationDiscoveryBoundary,
@@ -52,7 +46,11 @@ from XBrainLab.backend.application.resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
 )
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
-from XBrainLab.backend.services.dataset_state_service import DatasetStateService
+from XBrainLab.backend.dataset.state import DatasetStateService
+from XBrainLab.backend.load_data import scan as scan_module
+from XBrainLab.backend.load_data.candidate import (
+    build_interpretation_candidate,
+)
 from XBrainLab.backend.study import Study
 
 
@@ -208,6 +206,14 @@ def _resource_preflight(
         diagnostics=diagnostics,
         warnings=(message,) if risk_level == "warning" else (),
         unknowns=(message,) if risk_level == "unknown" else (),
+    )
+
+
+def _warn_for_imports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        service_module,
+        "check_import_resource_preflight",
+        lambda paths: _resource_preflight("warning", paths),
     )
 
 
@@ -620,7 +626,7 @@ def test_review_blocking_mat_preflight_runs_before_loadmat(
         pytest.fail("loadmat ran before the blocking RAM preflight")
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_label_carriers.loadmat",
+        "XBrainLab.backend.load_data.label_carriers.loadmat",
         _must_not_loadmat,
     )
 
@@ -667,7 +673,7 @@ def test_review_blocking_bids_preflight_runs_before_events_materialization(
         pytest.fail("events.tsv materialized before the blocking RAM preflight")
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_bids._read_events_rows",
+        "XBrainLab.backend.load_data.bids._read_events_rows",
         _must_not_read_events,
     )
 
@@ -714,7 +720,7 @@ def test_review_blocks_bids_participants_before_scan_tsv_materialization(
         pytest.fail("participants.tsv was parsed before RAM admission")
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_metadata._read_tsv_rows",
+        "XBrainLab.backend.load_data.metadata._read_tsv_rows",
         _must_not_read_tsv,
     )
 
@@ -839,7 +845,7 @@ def test_reload_blocks_bids_channels_before_scan_tsv_materialization(
         pytest.fail("channels.tsv was parsed before RAM admission")
 
     monkeypatch.setattr(
-        "XBrainLab.backend.application.data_interpretation_metadata._read_tsv_rows",
+        "XBrainLab.backend.load_data.metadata._read_tsv_rows",
         _must_not_read_tsv,
     )
 
@@ -1154,11 +1160,7 @@ def test_review_warning_receipt_is_bound_to_deterministic_choices(
     eeg_path = tmp_path / "subject.fif"
     eeg_path.write_bytes(b"header only")
     service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
         run_discovery(
@@ -1197,11 +1199,7 @@ def test_review_warning_receipt_choice_fingerprint_is_order_independent(
     eeg_path = tmp_path / "subject.fif"
     eeg_path.write_bytes(b"header only")
     service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
     first_choices = {
         "skip_labels": False,
         "metadata_overrides": {
@@ -1251,11 +1249,7 @@ def test_review_warning_receipt_rejects_changed_source_scope(
     first_eeg.write_bytes(b"first header")
     second_eeg.write_bytes(b"second header")
     service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
         run_discovery(service, ReviewInterpretationCommand(source_path=str(first_eeg)))
@@ -1287,11 +1281,7 @@ def test_review_warning_receipt_cannot_authorize_preview_command(
     eeg_path.write_bytes(b"header only")
     service, _dataset = _service()
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as review:
         run_discovery(service, ReviewInterpretationCommand(source_path=str(eeg_path)))
@@ -1326,11 +1316,7 @@ def test_preview_warning_receipt_is_bound_to_exact_scan_candidate(
         run_discovery(service, ScanSourceCommand(source_path=str(first_eeg)))
     )
     first_scan_id = first_scan_payload["scan_result"]["scan_id"]
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
         run_discovery(service, PreviewInterpretationCommand(scan_id=first_scan_id))
@@ -1362,11 +1348,7 @@ def test_review_warning_receipts_evict_oldest_after_authority_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
     challenges: list[tuple[Path, dict[str, Any]]] = []
     for index in range(DEFAULT_RESOURCE_RECEIPT_LIMIT + 1):
         eeg_path = tmp_path / f"subject-{index}.fif"
@@ -1407,11 +1389,7 @@ def test_preview_warning_receipt_expires_before_candidate_materialization(
     monkeypatch.setattr(service_module.time, "monotonic", lambda: monotonic_now)
     service, _dataset = _service()
     run_discovery(service, ScanSourceCommand(source_path=str(eeg_path)))
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
         run_discovery(service, PreviewInterpretationCommand())
@@ -1439,11 +1417,7 @@ def test_review_warning_receipt_is_consumed_before_candidate_build_failure(
     eeg_path = tmp_path / "subject.fif"
     eeg_path.write_bytes(b"header only")
     service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
         run_discovery(service, ReviewInterpretationCommand(source_path=str(eeg_path)))
@@ -1772,11 +1746,7 @@ def test_reload_warning_receipt_is_bound_to_recipe_content_not_only_path(
 
     _write_recipe(first_eeg)
     service, _dataset = _service()
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        lambda paths: _resource_preflight("warning", paths),
-    )
+    _warn_for_imports(monkeypatch)
 
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as first:
         service.handle_reload_interpretation_recipe(

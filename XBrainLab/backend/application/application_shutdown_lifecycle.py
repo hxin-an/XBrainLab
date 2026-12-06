@@ -7,9 +7,7 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Any, Protocol
 
-from XBrainLab.backend.training_state_contract import (
-    PostTrainingSaliencyStatus,
-)
+from XBrainLab.backend.training.state import PostTrainingSaliencyStatus
 from XBrainLab.backend.utils.logger import logger
 
 from .application_publication_lifecycle import ApplicationPublicationLifecycle

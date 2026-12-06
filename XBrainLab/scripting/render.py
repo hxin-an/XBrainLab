@@ -10,7 +10,7 @@ from textwrap import indent
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from XBrainLab.backend.application.data_interpretation_candidate import (
+    from XBrainLab.backend.load_data.candidate import (
         InterpretationCandidate,
     )
 

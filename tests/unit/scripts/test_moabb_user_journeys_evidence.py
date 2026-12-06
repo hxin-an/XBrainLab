@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
-from scripts.dev.moabb_user_journeys import cli as journey_cli
-from scripts.dev.moabb_user_journeys import evidence as journey_evidence
-from scripts.dev.moabb_user_journeys.cli import _finish_manifest
-from scripts.dev.moabb_user_journeys.evidence import (
+from scripts.validation.moabb_user_journeys import cli as journey_cli
+from scripts.validation.moabb_user_journeys import evidence as journey_evidence
+from scripts.validation.moabb_user_journeys.cli import _finish_manifest
+from scripts.validation.moabb_user_journeys.evidence import (
     artifact_record,
     build_manifest,
     empty_dataset_evidence,
@@ -20,18 +20,18 @@ from scripts.dev.moabb_user_journeys.evidence import (
     showcase_quality_complete,
     validate_evidence_manifest,
 )
-from scripts.dev.moabb_user_journeys.product import (
+from scripts.validation.moabb_user_journeys.product import (
     _verify_persisted_training_seeds,
     review_dataset,
     run_dataset_journey,
 )
-from scripts.dev.moabb_user_journeys.registry import (
+from scripts.validation.moabb_user_journeys.registry import (
     REPO_ROOT,
     load_registry,
     materialize_dataset,
 )
-from scripts.dev.moabb_user_journeys.storage import write_json_atomic
-from XBrainLab.backend.training_state_contract import PostTrainingSaliencyPhase
+from scripts.validation.moabb_user_journeys.storage import write_json_atomic
+from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 
 
 class _Result:
@@ -836,7 +836,9 @@ def test_real_journey_computes_configured_saliency_after_training(
 ) -> None:
     import numpy as np
 
-    from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
+    from scripts.validation.chatpanel_training_fixture import (
+        write_training_ready_raw_fif,
+    )
 
     tmp_path = tmp_path_factory.mktemp("journey")
     source = write_training_ready_raw_fif(tmp_path / "training_ready_raw.fif")

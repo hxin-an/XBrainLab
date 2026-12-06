@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.saliency_policy import (
+from XBrainLab.backend.saliency.policy import (
     MAX_SALIENCY_NT_SAMPLES,
     MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE,
     MIN_SALIENCY_NT_SAMPLES,

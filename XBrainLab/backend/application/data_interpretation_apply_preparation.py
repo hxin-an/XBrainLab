@@ -7,11 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import PreparedDatasetImport
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.dataset.state import PreparedDatasetImport
+from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.review import ValidationDecision
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 
 from .commands import ApplyInterpretationCommand
-from .data_interpretation import InterpretationCandidate, ValidationDecision
 from .data_interpretation_state import (
     InterpretationSessionCheckpoint,
     InterpretationSessionIdentity,

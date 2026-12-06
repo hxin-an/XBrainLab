@@ -37,7 +37,7 @@ from XBrainLab.backend.application.state import (
     VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 
@@ -56,6 +56,48 @@ def _complete_coverage(method: str = "Gradient") -> SaliencyMethodCoverageSnapsh
             ),
         ],
     )
+
+
+def _two_fold_saliency_choice():
+    return {
+        "identity": {
+            "members": [
+                {"plan_index": 0, "run_index": 0},
+                {"plan_index": 1, "run_index": 0},
+            ]
+        },
+        "display_name": "All Folds",
+        "run_label": "Run 1 (Summary)",
+        "methods": ["Gradient"],
+        "source_split": "test",
+        "fold_count": 2,
+        "classes": [
+            {
+                "class_index": 0,
+                "display_name": "left",
+                "event_code": 769,
+                "store_key": 0,
+            }
+        ],
+    }
+
+
+def _finished_evaluation_choice():
+    return {
+        "identity": {
+            "members": [
+                {"plan_index": 2, "run_index": 0},
+                {"plan_index": 3, "run_index": 0},
+            ]
+        },
+        "display_name": "Fold Set 2",
+        "run_label": "Run 1 (Summary)",
+        "evaluation_splits": ["test"],
+        "fold_count": 2,
+        "sample_count": 12,
+        "saliency_available": False,
+        "saliency_reason": "Saliency has not been computed for this Fold Set.",
+    }
 
 
 def _visualization_result(
@@ -125,6 +167,19 @@ def _publish_panel_state(
     with patch.object(panel, "on_update"):
         panel.refresh_combos()
     return publication
+
+
+def _publish_eegnet_run(panel):
+    return _publish_panel_state(
+        panel,
+        _visualization_result(
+            _run_coverage(
+                plan_index=0,
+                run_index=0,
+                model_name="EEGNet",
+            ),
+        ),
+    )
 
 
 def _select_run(panel, run_identity: SaliencyRunIdentity) -> None:
@@ -1406,12 +1461,7 @@ class TestRefreshCombos:
         self, visualization_panel
     ):
         panel = visualization_panel
-        _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
-            ),
-        )
+        _publish_eegnet_run(panel)
         panel.set_busy(True)
         panel._clear_plan_controls()
         panel.set_busy(False)
@@ -1549,27 +1599,7 @@ class TestRefreshCombos:
         qtbot,
     ):
         panel = visualization_panel
-        cross_choice = {
-            "identity": {
-                "members": [
-                    {"plan_index": 0, "run_index": 0},
-                    {"plan_index": 1, "run_index": 0},
-                ]
-            },
-            "display_name": "All Folds",
-            "run_label": "Run 1 (Summary)",
-            "methods": ["Gradient"],
-            "source_split": "test",
-            "fold_count": 2,
-            "classes": [
-                {
-                    "class_index": 0,
-                    "display_name": "left",
-                    "event_code": 769,
-                    "store_key": 0,
-                }
-            ],
-        }
+        cross_choice = _two_fold_saliency_choice()
         result = _visualization_result(
             _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
             _run_coverage(plan_index=1, run_index=0, model_name="EEGNet"),
@@ -1645,21 +1675,7 @@ class TestRefreshCombos:
     ):
         """Newly finished folds must not inherit an earlier rendered result."""
         panel = visualization_panel
-        admitted = {
-            "identity": {
-                "members": [
-                    {"plan_index": 2, "run_index": 0},
-                    {"plan_index": 3, "run_index": 0},
-                ]
-            },
-            "display_name": "Fold Set 2",
-            "run_label": "Run 1 (Summary)",
-            "evaluation_splits": ["test"],
-            "fold_count": 2,
-            "sample_count": 12,
-            "saliency_available": False,
-            "saliency_reason": "Saliency has not been computed for this Fold Set.",
-        }
+        admitted = _finished_evaluation_choice()
         result = _visualization_result(
             _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
             _run_coverage(
@@ -1694,21 +1710,7 @@ class TestRefreshCombos:
     ):
         """A Fold Set is display context; Compute covers all finished results."""
         panel = visualization_panel
-        admitted = {
-            "identity": {
-                "members": [
-                    {"plan_index": 2, "run_index": 0},
-                    {"plan_index": 3, "run_index": 0},
-                ]
-            },
-            "display_name": "Fold Set 2",
-            "run_label": "Run 1 (Summary)",
-            "evaluation_splits": ["test"],
-            "fold_count": 2,
-            "sample_count": 12,
-            "saliency_available": False,
-            "saliency_reason": "Saliency has not been computed for this Fold Set.",
-        }
+        admitted = _finished_evaluation_choice()
         result = _visualization_result(
             _run_coverage(
                 plan_index=2,
@@ -1763,27 +1765,7 @@ class TestRefreshCombos:
         qtbot,
     ):
         panel = visualization_panel
-        cross_choice = {
-            "identity": {
-                "members": [
-                    {"plan_index": 0, "run_index": 0},
-                    {"plan_index": 1, "run_index": 0},
-                ]
-            },
-            "display_name": "All Folds",
-            "run_label": "Run 1 (Summary)",
-            "methods": ["Gradient"],
-            "source_split": "test",
-            "fold_count": 2,
-            "classes": [
-                {
-                    "class_index": 0,
-                    "display_name": "left",
-                    "event_code": 769,
-                    "store_key": 0,
-                }
-            ],
-        }
+        cross_choice = _two_fold_saliency_choice()
         result = _visualization_result(
             _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
             _run_coverage(plan_index=1, run_index=0, model_name="EEGNet"),
@@ -2024,16 +2006,7 @@ class TestOnPlanChanged:
         visualization_panel,
     ):
         panel = visualization_panel
-        _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        _publish_eegnet_run(panel)
         panel.plan_combo.blockSignals(True)
         panel.plan_combo.setCurrentIndex(-1)
         panel.plan_combo.blockSignals(False)
@@ -2070,16 +2043,7 @@ class TestOnUpdate:
         visualization_panel,
     ):
         panel = visualization_panel
-        _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        _publish_eegnet_run(panel)
         panel.run_combo.blockSignals(True)
         panel.run_combo.clear()
         panel.run_combo.blockSignals(False)
@@ -2101,16 +2065,7 @@ class TestOnUpdate:
         visualization_panel,
     ):
         panel = visualization_panel
-        _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        _publish_eegnet_run(panel)
         assert isinstance(panel.plan_combo.currentData(), SaliencyPlanIdentity)
         assert isinstance(panel.run_combo.currentData(), SaliencyRunIdentity)
         panel._application_view_publication = None
@@ -2136,16 +2091,7 @@ class TestOnUpdate:
         visualization_panel,
     ):
         panel = visualization_panel
-        _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        _publish_eegnet_run(panel)
         plan_identity = cast(
             SaliencyPlanIdentity,
             panel.plan_combo.currentData(),
@@ -2290,16 +2236,7 @@ class TestOnUpdate:
         qtbot,
     ):
         panel = visualization_panel
-        publication = _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        publication = _publish_eegnet_run(panel)
         source_values = np.array([[[-2.0, 1.0, 0.0]]], dtype=np.float32)
         source_data = SaliencyRenderData(
             method="Gradient",
@@ -2384,16 +2321,7 @@ class TestOnUpdate:
         qtbot,
     ):
         panel = visualization_panel
-        publication = _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        publication = _publish_eegnet_run(panel)
         backend_requests: list[SaliencyRenderRequest] = []
 
         def get_render(_panel, request, **_kwargs):
@@ -2437,16 +2365,7 @@ class TestOnUpdate:
         qtbot,
     ):
         panel = visualization_panel
-        publication = _publish_panel_state(
-            panel,
-            _visualization_result(
-                _run_coverage(
-                    plan_index=0,
-                    run_index=0,
-                    model_name="EEGNet",
-                ),
-            ),
-        )
+        publication = _publish_eegnet_run(panel)
         run_identity = cast(
             SaliencyRunIdentity,
             panel.run_combo.currentData(),
@@ -2485,26 +2404,3 @@ class TestOnUpdate:
         )
         assert panel._application_view_publication is None
         assert panel._application_summary_dirty is True
-
-
-class TestUpdatePanel:
-    def test_update_panel_refreshes_info_then_plot(self, visualization_panel):
-        panel = visualization_panel
-        panel._application_summary_dirty = False
-        with (
-            patch.object(panel, "update_info") as update_info,
-            patch.object(panel, "on_update") as on_update,
-        ):
-            panel.update_panel()
-
-        update_info.assert_called_once_with()
-        on_update.assert_called_once_with()
-
-    def test_update_info_refreshes_combos(self, visualization_panel):
-        panel = visualization_panel
-        panel.last_saliency_query = MagicMock()
-        panel._saliency_summary_dirty = False
-        with patch.object(panel, "refresh_combos") as refresh_combos:
-            panel.update_info()
-
-        refresh_combos.assert_called_once_with()

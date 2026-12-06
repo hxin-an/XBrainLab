@@ -10,29 +10,38 @@ import pytest
 import torch
 
 from XBrainLab.backend.application.training_history import project_training_history_rows
-from XBrainLab.backend.dataset import (
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.exceptions import (
+    SaliencyCancellationTimeoutError,
+)
+from XBrainLab.backend.saliency import attribution
+from XBrainLab.backend.saliency.provenance import fingerprint_saliency_epoch_data
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
 )
-from XBrainLab.backend.exceptions import (
-    SaliencyCancellationTimeoutError,
-)
-from XBrainLab.backend.load_data import Raw
 from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.training.manager import (
+    PostTrainingSaliencyTarget,
+    TrainingManager,
+    post_training_saliency_target,
+)
 from XBrainLab.backend.training.option import (
     ClassWeightMode,
     TrainingEvaluation,
     class_map_fingerprint,
 )
 from XBrainLab.backend.training.record import EvalRecord, RecordKey
-from XBrainLab.backend.training.saliency_provenance import (
-    fingerprint_saliency_epoch_data,
+from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    TrainingOutcomeState,
+    TrainingRunIdentity,
+    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import (
@@ -42,17 +51,6 @@ from XBrainLab.backend.training.training_plan import (
     TrainingPlanHolder,
     TrainRecord,
     publish_prepared_saliency_updates,
-)
-from XBrainLab.backend.training_manager import (
-    PostTrainingSaliencyTarget,
-    TrainingManager,
-    post_training_saliency_target,
-)
-from XBrainLab.backend.training_state_contract import (
-    PostTrainingSaliencyPhase,
-    TrainingOutcomeState,
-    TrainingRunIdentity,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils import set_seed
 
@@ -1435,7 +1433,7 @@ def test_train_one_repeat_uses_basic_evaluation_without_saliency(base_holder):
     sentinel = object()
     with (
         patch.object(Evaluator, "evaluate", return_value=sentinel) as mock_evaluate,
-        patch.object(Evaluator, "evaluate_with_saliency") as mock_saliency,
+        patch.object(attribution, "evaluate_with_saliency") as mock_saliency,
         patch.object(record, "export_checkpoint"),
     ):
         base_holder.train_one_repeat(record)
@@ -1471,7 +1469,7 @@ def test_train_one_repeat_keeps_saliency_out_of_training_thread_when_configured(
     sentinel = object()
     with (
         patch.object(Evaluator, "evaluate", return_value=sentinel) as mock_evaluate,
-        patch.object(Evaluator, "evaluate_with_saliency") as mock_saliency,
+        patch.object(attribution, "evaluate_with_saliency") as mock_saliency,
         patch.object(record, "export_checkpoint"),
     ):
         base_holder.train_one_repeat(record)
@@ -1539,7 +1537,7 @@ def test_saliency_update_recomputes_finished_metric_only_record(base_holder):
         patch.object(base_holder, "get_eval_pair", return_value=("model", "loader")),
         patch.object(Evaluator, "evaluate") as mock_evaluate,
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             return_value=sentinel,
         ) as mock_saliency,
@@ -1613,7 +1611,7 @@ def test_saliency_uses_validation_when_test_split_misses_a_model_class(
             return_value=("model", validation_loader),
         ) as get_eval_pair,
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             return_value=prepared,
         ) as evaluate_with_saliency,
@@ -1702,7 +1700,7 @@ def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
     with (
         patch.object(base_holder, "get_loader", return_value=(None, None, "loader")),
         patch.object(base_holder, "get_eval_pair", return_value=("model", "loader")),
-        patch.object(Evaluator, "evaluate_with_saliency", return_value=prepared),
+        patch.object(attribution, "evaluate_with_saliency", return_value=prepared),
     ):
         plan = base_holder.prepare_saliency_update_plan(
             {"_methods": ["Gradient"]},
@@ -1776,7 +1774,7 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
             "get_eval_pair",
             return_value=(Mock(), "test"),
         ) as get_eval_pair,
-        patch.object(Evaluator, "evaluate_with_saliency", side_effect=evaluate),
+        patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate),
     ):
         with post_training_saliency_target(target):
             manager.set_saliency_params(params)
@@ -1819,7 +1817,7 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
         patch.object(base_holder, "get_loader", return_value=(None, None, "test")),
         patch.object(base_holder, "get_eval_pair", return_value=(Mock(), "test")),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=race_with_append,
         ),
@@ -1858,7 +1856,7 @@ def test_post_training_saliency_never_schedules_non_completed_run(base_holder, s
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
-        patch.object(Evaluator, "evaluate_with_saliency") as evaluate,
+        patch.object(attribution, "evaluate_with_saliency") as evaluate,
         post_training_saliency_target(target),
     ):
         manager.set_saliency_params(
@@ -1898,7 +1896,7 @@ def test_post_training_saliency_publishes_multiple_records_atomically(base_holde
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(base_holder, "get_loader", return_value=(None, None, "test")),
         patch.object(base_holder, "get_eval_pair", return_value=(Mock(), "test")),
-        patch.object(Evaluator, "evaluate_with_saliency", side_effect=evaluate),
+        patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate),
     ):
         with post_training_saliency_target(target):
             manager.set_saliency_params(
@@ -1936,11 +1934,11 @@ def test_post_training_saliency_oom_preserves_existing_record_state(base_holder)
         patch.object(base_holder, "get_loader", return_value=(None, None, "test")),
         patch.object(base_holder, "get_eval_pair", return_value=(Mock(), "test")),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=torch.cuda.OutOfMemoryError("private allocation details"),
         ),
-        patch("XBrainLab.backend.training_manager.release_cuda_cache") as release_cache,
+        patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
     ):
         with post_training_saliency_target(target):
             manager.set_saliency_params(params)
@@ -1988,12 +1986,12 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
         patch.object(base_holder, "get_loader", return_value=(None, None, "test")),
         patch.object(base_holder, "get_eval_pair", return_value=(Mock(), "test")),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=noncooperative_evaluate,
         ),
         patch(
-            "XBrainLab.backend.training_manager."
+            "XBrainLab.backend.training.manager."
             "_POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS",
             0.01,
         ),
@@ -2060,7 +2058,7 @@ def test_saliency_update_atomically_recomputes_multiple_finished_records(
             return_value=("model", test_loader),
         ),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=evaluate_with_saliency,
         ) as evaluate,
@@ -2108,7 +2106,7 @@ def test_saliency_update_second_record_failure_preserves_previous_state(
         patch.object(base_holder, "get_loader", return_value=(None, None, "test")),
         patch.object(base_holder, "get_eval_pair", return_value=("model", "test")),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=[prepared_first_record, RuntimeError("second record failed")],
         ),
@@ -2195,7 +2193,7 @@ def test_training_manager_saliency_success_commits_all_holders_once(base_holder)
             return_value=("second-model", "second-test"),
         ),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=evaluate_with_saliency,
         ),
@@ -2270,7 +2268,7 @@ def test_training_manager_saliency_second_holder_failure_preserves_all_state(
             return_value=("second-model", "second-test"),
         ),
         patch.object(
-            Evaluator,
+            attribution,
             "evaluate_with_saliency",
             side_effect=[_prepared_saliency_record(), failure],
         ),
@@ -2308,7 +2306,7 @@ def test_empty_saliency_update_atomically_recomputes_metric_only(base_holder):
             "evaluate",
             side_effect=new_eval_records,
         ) as evaluate,
-        patch.object(Evaluator, "evaluate_with_saliency") as evaluate_with_saliency,
+        patch.object(attribution, "evaluate_with_saliency") as evaluate_with_saliency,
     ):
         prepared = base_holder.prepare_saliency_update({})
         publish_prepared_saliency_updates([prepared])
@@ -2358,7 +2356,7 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
         patch.object(base_holder, "get_loader") as get_loader,
         patch.object(base_holder, "get_eval_pair") as get_eval_pair,
         patch.object(Evaluator, "evaluate") as evaluate,
-        patch.object(Evaluator, "evaluate_with_saliency") as evaluate_with_saliency,
+        patch.object(attribution, "evaluate_with_saliency") as evaluate_with_saliency,
     ):
         prepared = base_holder.prepare_saliency_update(
             {"SmoothGrad": {"nt_samples": 1}}

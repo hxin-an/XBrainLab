@@ -13,24 +13,24 @@ import numpy as np
 import pytest
 import torch
 
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
     EvaluationRunIdentity,
     EvaluationSummaryIdentity,
     build_evaluation_model_summary_result,
 )
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import RecordKey
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _make_synthetic_dataset():
@@ -156,7 +156,7 @@ class TestTrainerModelIntegration:
 
     def test_sccnet_model(self, synthetic_dataset, tmp_path):
         """Pipeline also works with SCCNet model."""
-        from XBrainLab.backend.model_base import SCCNet
+        from XBrainLab.backend.model_base.SCCNet import SCCNet
 
         dataset, _n_classes, _n_channels, _n_samples = synthetic_dataset
 

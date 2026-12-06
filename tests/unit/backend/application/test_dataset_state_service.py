@@ -13,7 +13,7 @@ from XBrainLab.backend.application import (
     ResetSessionCommand,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.services.dataset_state_service import DatasetStateService
+from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.study import Study
 
 
@@ -269,15 +269,21 @@ def test_dataset_state_smart_parse_and_remove_share_study_state_boundary() -> No
     assert study.loaded_data_list[0].session == retained.session
 
 
-def test_dataset_state_service_owns_import_label_channel_and_reset_mutations() -> None:
+def test_dataset_state_service_owns_import_label_channel_and_reset_mutations(
+    monkeypatch,
+) -> None:
     study = _DatasetStudy()
-    state = DatasetStateService(
-        study,
-        raw_loader_provider=lambda: _RawLoader,
-        raw_factory_provider=lambda: _RawFactory,
-        label_service_provider=lambda: _LabelService,
-        channel_selection_provider=lambda: _ChannelSelection,
+    monkeypatch.setattr(
+        "XBrainLab.backend.load_data.data_loader.RawDataLoader", _RawLoader
     )
+    monkeypatch.setattr(
+        "XBrainLab.backend.load_data.label_import.LabelImportService", _LabelService
+    )
+    monkeypatch.setattr(
+        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
+        _ChannelSelection,
+    )
+    state = DatasetStateService(study, recording_reader=_RawFactory.load)
 
     prepared = state.prepare_replacement_import(["/data/new.fif"])
     assert study.loaded_data_list == []
@@ -302,7 +308,9 @@ def test_dataset_state_service_owns_import_label_channel_and_reset_mutations() -
     assert study.cleaned is True
 
 
-def test_channel_selection_refuses_missing_backup_owner_before_publication() -> None:
+def test_channel_selection_refuses_missing_backup_owner_before_publication(
+    monkeypatch,
+) -> None:
     class _StudyWithoutBackup:
         def __init__(self) -> None:
             self.loaded_data_list = [_DatasetRaw("/data/source.fif")]
@@ -324,10 +332,11 @@ def test_channel_selection_refuses_missing_backup_owner_before_publication() -> 
 
     study = _StudyWithoutBackup()
     original = study.loaded_data_list
-    state = DatasetStateService(
-        study,
-        channel_selection_provider=lambda: _ChannelSelection,
+    monkeypatch.setattr(
+        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
+        _ChannelSelection,
     )
+    state = DatasetStateService(study)
 
     with pytest.raises(RuntimeError, match="backup owner is unavailable"):
         state.apply_channel_selection(["C3", "C4"])

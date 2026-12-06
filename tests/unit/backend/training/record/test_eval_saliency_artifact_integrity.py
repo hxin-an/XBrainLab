@@ -11,19 +11,19 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.training import saliency_provenance as provenance
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_artifact_integrity import (
+from XBrainLab.backend.saliency import provenance
+from XBrainLab.backend.saliency.artifact_integrity import (
     SALIENCY_ARTIFACT_MANIFEST_SCHEMA_VERSION,
     SaliencyArtifactIntegrityError,
     SaliencyIntegrityReason,
     build_saliency_artifact_manifest,
 )
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
     SaliencyProducerIdentity,
 )
+from XBrainLab.backend.training.record.eval import EvalRecord
 
 AttributionPayload = np.ndarray | torch.Tensor
 
@@ -286,7 +286,7 @@ def test_retain_compatible_methods_reuses_sealed_buffers_without_rehashing(
     previous = _record()
     fresh = _smoothgrad_record()
     monkeypatch.setattr(
-        "XBrainLab.backend.training.saliency_artifact_integrity._describe_payload",
+        "XBrainLab.backend.saliency.artifact_integrity._describe_payload",
         lambda *_args, **_kwargs: pytest.fail(
             "retaining sealed methods must not scan attribution payloads"
         ),

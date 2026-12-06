@@ -6,15 +6,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import XBrainLab.backend.training.trainer as trainer_module
-from XBrainLab.backend.training import Trainer, TrainingPlanHolder
 from XBrainLab.backend.training.record import RecordKey, TrainRecord, TrainRecordKey
-from XBrainLab.backend.training.state_tracker import TrainingStateTracker
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingStateToken,
     read_training_terminal_outcome,
 )
+from XBrainLab.backend.training.state_tracker import TrainingStateTracker
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 class FakePlan:

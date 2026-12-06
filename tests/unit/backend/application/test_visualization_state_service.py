@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from XBrainLab.backend.application import ApplicationService, VisualizeCommand
-from XBrainLab.backend.services.visualization_state_service import (
+from XBrainLab.backend.application.saliency_state import (
     VisualizationStateService,
 )
 from XBrainLab.backend.study import Study

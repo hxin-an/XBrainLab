@@ -12,11 +12,11 @@ import pytest
 from XBrainLab.backend.application.saliency_coverage import (
     SaliencyCoverageProjector,
 )
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyProducerIdentity,
 )
+from XBrainLab.backend.training.record.eval import EvalRecord
 
 
 def _saliency_context() -> SaliencyArtifactContext:

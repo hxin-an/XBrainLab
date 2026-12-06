@@ -4,7 +4,7 @@ import mne
 import numpy as np
 import pytest
 
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.normalize import Normalize
 from XBrainLab.backend.preprocessor.window_epoch import WindowEpoch
 

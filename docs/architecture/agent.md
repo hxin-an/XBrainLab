@@ -303,7 +303,7 @@ V3要求至少兩個不同詞命中，且max(query-IDF覆蓋, document-IDF覆蓋
 有大小上限的untrusted data，不能授予capability或confirmation權限，
 也不能替使用者提供缺少的參數。
 
-`scripts/dev/verify_rag.py` 以固定的 36 正例／12 邊界工程探針驗證真離線檢索，沿用產品
+`scripts/validation/verify_rag.py` 以固定的 36 正例／12 邊界工程探針驗證真離線檢索，沿用產品
 assembler 的七個 stage tool publications，不以預期工具單獨過濾候選。Top-3 門檻為 33/36，
 每工具至少一題；另檢查 context bounds、未授權工具、索引身分與重用。原48題的輸入保持不變；
 說明性問題的retrieval oracle檢查範例資格與邊界，不再強迫空結果。模型是否正確不操作須另驗。

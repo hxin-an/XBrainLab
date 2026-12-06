@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from threading import Event
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -18,18 +17,12 @@ from XBrainLab.backend.application import (
     ApplicationService,
     SaveDatasetSplitCommand,
 )
-from XBrainLab.backend.dataset import (
-    Epochs,
-    EpochWindowProvenance,
-)
-from XBrainLab.backend.load_data.raw import Raw
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 THREAD_WATCHDOG_SECONDS = 5.0
 
@@ -67,7 +60,7 @@ def _use_test_raw_factory(
         return _minimal_raw(Path(path))
 
     load_mock = MagicMock(side_effect=load)
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load_mock)
+    service.dataset._read_recording = load_mock
     return load_mock
 
 

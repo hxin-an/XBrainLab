@@ -40,12 +40,10 @@ from XBrainLab.backend.application.state import (
     ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
 )
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data.raw import Raw
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-)
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_reset_preprocess_is_blocked_while_training_is_running() -> None:

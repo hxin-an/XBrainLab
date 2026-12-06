@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
@@ -32,8 +32,8 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.training.record import RecordKey
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
 
 TEST_DATA_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "data"
 CHECKED_IN_GDF_STEMS = ("A01T", "A02T", "A03T")

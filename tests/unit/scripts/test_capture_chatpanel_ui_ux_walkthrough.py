@@ -10,8 +10,8 @@ from PIL import Image, ImageDraw
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QLabel, QPushButton, QToolButton
 
-from scripts.dev import capture_chatpanel_ui_ux_walkthrough as walkthrough_module
-from scripts.dev.capture_chatpanel_ui_ux_walkthrough import (
+from scripts.validation import capture_chatpanel_ui_ux_walkthrough as walkthrough_module
+from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     ASSISTANT_SETTINGS_SCREEN_FILES,
     DEFAULT_OUTPUT_DIR,
     EXPECTED_SCREEN_FILES,
@@ -24,7 +24,7 @@ from scripts.dev.capture_chatpanel_ui_ux_walkthrough import (
     source_fingerprint,
     validate_payload,
 )
-from scripts.dev.human_like_walkthrough import evidence as human_evidence
+from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.ui.chat.panel import ChatPanel
 
 
@@ -150,9 +150,9 @@ def test_assistant_settings_width_respects_the_available_screen_margin(
 
 def test_source_fingerprint_manifest_covers_every_runtime_capture_owner() -> None:
     assert {
-        "scripts/dev/capture_chatpanel_ui_ux_walkthrough.py",
-        "scripts/dev/active_checkout.py",
-        "scripts/dev/human_like_walkthrough/evidence.py",
+        "scripts/validation/capture_chatpanel_ui_ux_walkthrough.py",
+        "scripts/validation/active_checkout.py",
+        "scripts/validation/human_like_walkthrough/evidence.py",
         "pyproject.toml",
         "poetry.lock",
         "XBrainLab/chat_contract.py",

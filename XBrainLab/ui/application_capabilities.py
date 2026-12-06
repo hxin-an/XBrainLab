@@ -36,7 +36,6 @@ if TYPE_CHECKING:
         DatasetSplitContextRequest,
         DatasetSplitPreviewPublication,
         DatasetSplitPreviewRequest,
-        DatasetSplitSpecification,
     )
     from XBrainLab.backend.application.epoch_context import EpochDialogContext
     from XBrainLab.backend.application.evaluation_render import (
@@ -68,6 +67,7 @@ if TYPE_CHECKING:
     from XBrainLab.backend.application.view_publication import (
         InterpretationReviewIdentity,
     )
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE = (
     "XBrainLab could not safely complete this action from the current window "

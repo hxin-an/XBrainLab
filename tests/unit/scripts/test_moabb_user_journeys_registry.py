@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.moabb_user_journeys.registry import (
+from scripts.validation.moabb_user_journeys.registry import (
     REPO_ROOT,
     expected_download_bytes,
     load_registry,

@@ -15,12 +15,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from .bids_dataset_index import (
+from XBrainLab.backend.load_data.bids_dataset_index import (
     BidsDatasetIndex,
     build_bids_dataset_index,
     current_bids_dataset_index_for_path,
 )
-from .data_interpretation_resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+
 from .errors import PreconditionError
 from .montage_capability import (
     MontageCoordinateDimension,

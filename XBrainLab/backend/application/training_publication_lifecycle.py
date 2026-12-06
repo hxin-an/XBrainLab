@@ -9,7 +9,7 @@ from enum import Enum
 from threading import Condition, Lock, Thread, current_thread
 from time import monotonic
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
 )

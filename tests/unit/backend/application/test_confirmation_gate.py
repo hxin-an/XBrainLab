@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from threading import Event, Thread
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -59,7 +58,7 @@ def test_command_gate_rejects_non_boolean_resource_preflight_confirmation(
 ) -> None:
     service = ApplicationService(Study())
     load = MagicMock()
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load)
+    service.dataset._read_recording = load
 
     result = service.execute(
         ApplyInterpretationCommand(

@@ -732,7 +732,7 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
     from XBrainLab.backend.application.bids_montage_preparation import (
         MontagePreparationSnapshot,
     )
-    from XBrainLab.backend.load_data.raw import Raw
+    from XBrainLab.backend.dataset.recording import Raw
     from XBrainLab.backend.study import Study
 
     study = Study()

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SCRIPT = REPO_ROOT / "scripts" / "dev" / "run_preprocess_async_filter_stress.py"
+SCRIPT = REPO_ROOT / "scripts" / "validation" / "run_preprocess_async_filter_stress.py"
 ABORT_MARKERS = (
     "double free",
     "corruption (out)",

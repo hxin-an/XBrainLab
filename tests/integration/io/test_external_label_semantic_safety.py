@@ -24,7 +24,7 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_resource_reader import (
+from XBrainLab.backend.load_data.resource_reader import (
     AdmittedResourceReader,
 )
 

@@ -3,11 +3,11 @@ import os
 import numpy as np
 import pytest
 
+from XBrainLab.backend.evaluation.metrics import calculate_confusion
 from XBrainLab.backend.training.record.eval import (
     EvalRecord,
     SaliencyArtifactContext,
     SaliencyProducerIdentity,
-    calculate_confusion,
 )
 
 

@@ -5,7 +5,7 @@ from dataclasses import asdict
 
 import pytest
 
-from scripts.dev import run_stable_assistant_model_eval as runner
+from scripts.validation import run_stable_assistant_model_eval as runner
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.tools import tool_catalog
 

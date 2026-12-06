@@ -1,21 +1,21 @@
-"""EEG data preprocessing modules."""
+"""Load EEG processors on first use so reading Study state stays lightweight."""
 
-from .base import PreprocessBase
-from .channel_selection import ChannelSelection
-from .filtering import Filtering
-from .normalize import Normalize
-from .rereference import Rereference
-from .resample import Resample
-from .time_epoch import TimeEpoch
-from .window_epoch import WindowEpoch
+from typing import Any
 
-__all__ = [
-    "ChannelSelection",
-    "Filtering",
-    "Normalize",
-    "PreprocessBase",
-    "Rereference",
-    "Resample",
-    "TimeEpoch",
-    "WindowEpoch",
-]
+from XBrainLab.backend import _load_export
+
+_EXPORT_MODULES = {
+    "ChannelSelection": ".channel_selection",
+    "Filtering": ".filtering",
+    "Normalize": ".normalize",
+    "PreprocessBase": ".base",
+    "Rereference": ".rereference",
+    "Resample": ".resample",
+    "TimeEpoch": ".time_epoch",
+    "WindowEpoch": ".window_epoch",
+}
+__all__ = list(_EXPORT_MODULES)  # pyright: ignore[reportUnsupportedDunderAll]
+
+
+def __getattr__(name: str) -> Any:
+    return _load_export(name, __name__, _EXPORT_MODULES)

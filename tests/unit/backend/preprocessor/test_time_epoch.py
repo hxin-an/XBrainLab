@@ -11,7 +11,7 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
     OwnedWorkRegistry,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.time_epoch import (
     TimeEpoch,
     summarize_epoch_boundaries,

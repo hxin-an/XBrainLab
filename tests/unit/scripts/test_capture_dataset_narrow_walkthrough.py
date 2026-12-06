@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import QApplication
 
-from scripts.dev.capture_dataset_narrow_walkthrough import (
+from scripts.validation.capture_dataset_narrow_walkthrough import (
     MINIMUM_FIXED_SIDEBAR_SHELL_WIDTH,
     _apply_loaded_state,
     _build_shell,

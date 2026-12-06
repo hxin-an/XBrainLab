@@ -49,7 +49,7 @@ from XBrainLab.backend.application.commands import (
 )
 from XBrainLab.backend.application.state import DatasetSplitLifecycle
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     application_background_tasks_idle,
@@ -658,7 +658,7 @@ class MainWindow(QMainWindow):
 
     def open_python_script(self) -> None:
         """Edit Python for this desktop's committed study."""
-        from XBrainLab.backend.application.python_script import (  # noqa: PLC0415
+        from XBrainLab.scripting.projection import (  # noqa: PLC0415
             EMPTY_STUDY_MESSAGE,
         )
         from XBrainLab.ui.dialogs.python_script_dialog import (  # noqa: PLC0415
@@ -1675,50 +1675,10 @@ class MainWindow(QMainWindow):
         if sip.isdeleted(self):
             event.accept()
             return
-        if self._force_shutdown_requested:
-            if not self._closing_in_progress:
-                self._begin_close_attempt()
-            if not self._close_assistant_for_shutdown():
-                self._handle_assistant_shutdown_failure(event)
-                return
-            if not self._owned_ui_background_work_idle():
-                self._pre_close_background_snapshot = None
-                event.ignore()
-                self._schedule_close_retry()
-                status_bar = self.statusBar()
-                if status_bar is not None:
-                    status_bar.showMessage(
-                        "Finishing background interface work before closing...",
-                        3000,
-                    )
-                return
-            if not self._capture_pre_close_background_snapshot():
-                event.ignore()
-                self._schedule_close_retry()
-                return
-            self._begin_desktop_render_shutdown()
-            if not self._finalize_visualization_native_render_resources():
-                event.ignore()
-                self._schedule_close_retry()
-                return
-            if not self._finalize_preprocess_native_plots_for_shutdown():
-                event.ignore()
-                self._schedule_close_retry()
-                return
-            if not self._finalize_application_publication_renderer_for_shutdown():
-                event.ignore()
-                self._schedule_close_retry()
-                return
-            if not close_application_runtime(self):
-                event.ignore()
-                self._schedule_close_retry()
-                return
-            self._publish_terminal_shutdown_snapshot()
-            self._delegate_close_event_if_alive(event)
-            return
+        forced = self._force_shutdown_requested
         if not self._closing_in_progress:
             self._begin_close_attempt()
-        if not self._ensure_shutdown_fence_for_close():
+        if not forced and not self._ensure_shutdown_fence_for_close():
             event.ignore()
             status_bar = self.statusBar()
             if status_bar is not None:
@@ -1727,7 +1687,7 @@ class MainWindow(QMainWindow):
                     3000,
                 )
             return
-        if not self._stop_training_for_close():
+        if not forced and not self._stop_training_for_close():
             event.ignore()
             status_bar = self.statusBar()
             if status_bar is not None:
@@ -1755,27 +1715,21 @@ class MainWindow(QMainWindow):
             self._schedule_close_retry()
             return
         self._begin_desktop_render_shutdown()
-        if not self._finalize_visualization_native_render_resources():
-            event.ignore()
-            self._schedule_close_retry()
-            return
-        if not self._finalize_preprocess_native_plots_for_shutdown():
-            event.ignore()
-            self._schedule_close_retry()
-            return
-        if not self._finalize_application_publication_renderer_for_shutdown():
-            event.ignore()
-            self._schedule_close_retry()
-            return
-        if not close_application_runtime(self):
+        if not (
+            self._finalize_visualization_native_render_resources()
+            and self._finalize_preprocess_native_plots_for_shutdown()
+            and self._finalize_application_publication_renderer_for_shutdown()
+            and close_application_runtime(self)
+        ):
             event.ignore()
             self._schedule_close_retry()
             return
         self._publish_terminal_shutdown_snapshot()
-        self._restore_assistant_collapsed_geometry()
-        if not self.window_geometry.persist_before_close():
-            event.accept()
-            return
+        if not forced:
+            self._restore_assistant_collapsed_geometry()
+            if not self.window_geometry.persist_before_close():
+                event.accept()
+                return
         self._delegate_close_event_if_alive(event)
 
     def _delegate_close_event_if_alive(self, event: Any) -> bool:

@@ -8,13 +8,12 @@
 
 這份文件已對照目前 source code：
 
-- `XBrainLab/backend/load_data/factory.py`
 - `XBrainLab/backend/load_data/raw_data_loader.py`
-- `XBrainLab/backend/services/label_import_service.py`
+- `XBrainLab/backend/load_data/label_import.py`
 - `XBrainLab/backend/preprocessor/`
 - `XBrainLab/backend/dataset/epochs.py`
 - `XBrainLab/backend/dataset/dataset.py`
-- `XBrainLab/backend/dataset/dataset_generator.py`
+- `XBrainLab/backend/splitting/allocation.py`
 - `XBrainLab/backend/training/`
 - `tests/integration/io/test_io_integration.py`
 - `tests/integration/pipeline/test_checked_in_real_dataset_validation.py`
@@ -28,7 +27,7 @@ XBrainLab data pipeline 目前是：
 
 ```text
 EEG file
-  -> RawDataLoaderFactory
+  -> read_recording
   -> Raw wrapper
   -> LabelImportService / event handling
   -> PreprocessCommandService / PreprocessStateService + preprocessor classes
@@ -88,17 +87,17 @@ Training completion 只發布 metrics，Saliency 必須由 visible `Compute Sali
 
 ## Import Layer
 
-Product import 經 reviewed Data Interpretation；底層格式 dispatch 由 `RawDataLoaderFactory` 負責。
+Product import 經 reviewed Data Interpretation；底層格式 dispatch 由 `read_recording` 負責。
 
 ```text
 DataInterpretationApplyService / admitted DatasetProductPort
-  -> RawDataLoaderFactory.load(path)
+  -> read_recording(path)
   -> registered loader by extension
   -> Raw(filepath, mne_object)
   -> RawDataLoader.apply(study)
 ```
 
-`RawDataLoaderFactory` 以副檔名 dispatch loader。如果副檔名沒有註冊，會 raise `UnsupportedFormatError`。如果 loader 失敗，會包成 `FileCorruptedError` 或由原始錯誤往外傳。
+`read_recording` 以副檔名 dispatch loader。如果副檔名沒有註冊，會 raise `UnsupportedFormatError`。如果 loader 失敗，會包成 `FileCorruptedError` 或由原始錯誤往外傳。
 
 Unified `Import Data` 會先以 read-only `catalog_only + source_hint=auto` 回傳 typed
 `source_kind`。Formal BIDS 在 loader 前使用 `BidsDatasetIndex` 並開啟既有 subject selector；

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from scripts.dev import verify_required_ci_artifacts as verifier
-from scripts.dev.run_app_polish_ui_dpi_gate import (
+from scripts.validation.run_app_polish_ui_dpi_gate import (
     DPI_APP_POLISH_SURFACES,
     REQUIRED_SCALE_FACTORS,
     build_dpi_gate_manifest,
@@ -14,7 +14,7 @@ from scripts.dev.run_app_polish_ui_dpi_gate import (
 
 @pytest.fixture
 def public_smoke_artifact(tmp_path, monkeypatch):
-    from scripts.dev import run_public_cross_source_training_smoke as smoke
+    from scripts.validation import run_public_cross_source_training_smoke as smoke
 
     def passed_result(fixture, protocol):
         return smoke.SmokeResult(

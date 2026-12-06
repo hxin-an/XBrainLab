@@ -79,7 +79,7 @@ def _ui_baseline_failure(payload: Mapping[str, Any]) -> str | None:
 
 
 def _dpi_gate_failure(payload: Mapping[str, Any]) -> str | None:
-    from scripts.dev.run_app_polish_ui_dpi_gate import validate_dpi_gate_manifest
+    from scripts.validation.run_app_polish_ui_dpi_gate import validate_dpi_gate_manifest
 
     source = payload.get("source_identity")
     digest = source.get("source_digest") if isinstance(source, Mapping) else None
@@ -97,7 +97,7 @@ def _strict_validation_failure(payload: Mapping[str, Any]) -> str | None:
 
 
 def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
-    from scripts.dev.run_public_cross_source_training_smoke import (
+    from scripts.validation.run_public_cross_source_training_smoke import (
         summarize_public_smoke_results,
     )
 

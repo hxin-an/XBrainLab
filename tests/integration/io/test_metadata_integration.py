@@ -4,7 +4,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data.event_loader import EventLoader
 from XBrainLab.backend.load_data.label_loader import load_label_file
 from XBrainLab.backend.load_data.raw_data_loader import load_gdf_file

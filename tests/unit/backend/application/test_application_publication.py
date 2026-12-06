@@ -35,16 +35,12 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-    TrainingPlanHolder,
-)
 from XBrainLab.backend.training.record import (
     RecordKey,
     TrainRecord,
     TrainRecordKey,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingReadBoundary,
@@ -52,6 +48,8 @@ from XBrainLab.backend.training_state_contract import (
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 from XBrainLab.backend.utils.observer import ObserverDeliveryStatus
 
 

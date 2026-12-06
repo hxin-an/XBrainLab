@@ -5,8 +5,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scripts.dev.export_assistant_prompt import _source_identity, export_prompt_dossier
-from scripts.dev.run_stable_assistant_model_eval import ProductRAGContextEvidence
+from scripts.validation.export_assistant_prompt import (
+    _source_identity,
+    export_prompt_dossier,
+)
+from scripts.validation.run_stable_assistant_model_eval import ProductRAGContextEvidence
 from XBrainLab.llm.core.backends.local import LocalBackend
 
 
@@ -16,18 +19,20 @@ def test_continuation_export_requires_real_capture_before_retrieval_or_tokenizer
 ):
     import json
 
-    from scripts.dev.run_stable_assistant_model_eval import ROOT
+    from scripts.validation.run_stable_assistant_model_eval import ROOT
 
     cases = json.loads(
-        (ROOT / "scripts/dev/stable_assistant_clarification_cases.json").read_text()
+        (
+            ROOT / "scripts/validation/stable_assistant_clarification_cases.json"
+        ).read_text()
     )
     output = tmp_path / "continuation.md"
     with (
         patch(
-            "scripts.dev.export_assistant_prompt.ProcessRAGRetrieverLifecycle"
+            "scripts.validation.export_assistant_prompt.ProcessRAGRetrieverLifecycle"
         ) as rag,
         patch(
-            "scripts.dev.export_assistant_prompt._load_pinned_tokenizer"
+            "scripts.validation.export_assistant_prompt._load_pinned_tokenizer"
         ) as tokenizer,
     ):
         for case in cases:
@@ -54,7 +59,7 @@ def test_exporter_writes_exact_processed_and_rendered_prompt_without_model_load(
 
     with (
         patch(
-            "scripts.dev.export_assistant_prompt._load_pinned_tokenizer",
+            "scripts.validation.export_assistant_prompt._load_pinned_tokenizer",
             return_value=tokenizer,
         ) as load_tokenizer,
         patch(
@@ -87,12 +92,15 @@ def test_exporter_writes_exact_processed_and_rendered_prompt_without_model_load(
 def test_source_identity_marks_uncommitted_prompt_changes_as_dirty() -> None:
     with (
         patch(
-            "scripts.dev.export_assistant_prompt.shutil.which",
+            "scripts.validation.export_assistant_prompt.shutil.which",
             return_value="/usr/bin/git",
         ),
         patch(
-            "scripts.dev.export_assistant_prompt.subprocess.check_output",
-            side_effect=["abc123\n", " M scripts/dev/export_assistant_prompt.py\n"],
+            "scripts.validation.export_assistant_prompt.subprocess.check_output",
+            side_effect=[
+                "abc123\n",
+                " M scripts/validation/export_assistant_prompt.py\n",
+            ],
         ),
     ):
         identity = _source_identity()
@@ -101,7 +109,7 @@ def test_source_identity_marks_uncommitted_prompt_changes_as_dirty() -> None:
         "head_sha": "abc123",
         "clean_except_protected_settings": False,
         "changes_excluding_protected_settings": [
-            " M scripts/dev/export_assistant_prompt.py"
+            " M scripts/validation/export_assistant_prompt.py"
         ],
     }
 
@@ -129,7 +137,7 @@ def test_exporter_marks_product_rag_context_when_requested(tmp_path: Path) -> No
     )
     with (
         patch(
-            "scripts.dev.export_assistant_prompt.build_product_rag_case_messages",
+            "scripts.validation.export_assistant_prompt.build_product_rag_case_messages",
             return_value=(
                 {"case_id": "case", "user_input": "load data"},
                 [{"role": "user", "content": "load data"}],
@@ -137,7 +145,7 @@ def test_exporter_marks_product_rag_context_when_requested(tmp_path: Path) -> No
             ),
         ) as build_rag,
         patch(
-            "scripts.dev.export_assistant_prompt._load_pinned_tokenizer",
+            "scripts.validation.export_assistant_prompt._load_pinned_tokenizer",
             return_value=tokenizer,
         ),
         patch.object(

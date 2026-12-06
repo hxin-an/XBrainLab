@@ -40,7 +40,7 @@ from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingTerminalOutcome,
 )
@@ -1982,6 +1982,8 @@ class EvaluationPanel(BasePanel):
         self._update_responsive_layout()
 
     def _update_responsive_layout(self) -> None:
+        if self._evaluation_render_cleaned_up:
+            return
         compact_summary = self.contentsRect().width() < COMPACT_INFO_SIDEBAR_BREAKPOINT
         if compact_summary:
             self.right_panel.hide()

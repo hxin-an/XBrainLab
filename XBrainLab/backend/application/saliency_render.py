@@ -9,13 +9,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.training.state import TrainingReadBoundary
 
 if TYPE_CHECKING:
-    from XBrainLab.backend.training.saliency_provenance import (
-        SaliencyProducerIdentity,
-    )
+    from XBrainLab.backend.saliency.provenance import SaliencyProducerIdentity
 from .errors import PreconditionError
 from .evaluation_render import (
     EvaluationCrossFoldChoice,
@@ -31,7 +29,7 @@ from .view_publication import ApplicationViewPublication
 
 def _saliency_producer_identity_class() -> type[SaliencyProducerIdentity]:
     """Load training provenance only when a saliency render is requested."""
-    from XBrainLab.backend.training.saliency_provenance import (  # noqa: PLC0415
+    from XBrainLab.backend.saliency.provenance import (  # noqa: PLC0415
         SaliencyProducerIdentity,
     )
 

@@ -9,23 +9,25 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.model_base.model_catalog import (
     BraindecodeProviderStatus,
     get_model_spec,
 )
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import EvalRecord, RecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
-from XBrainLab.backend.training.training_plan import publish_prepared_saliency_updates
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import (
+    TrainingPlanHolder,
+    publish_prepared_saliency_updates,
+)
 
 _HEALTHY_PROVIDER = BraindecodeProviderStatus(
     available=True,

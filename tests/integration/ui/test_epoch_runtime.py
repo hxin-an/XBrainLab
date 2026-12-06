@@ -18,7 +18,7 @@ from XBrainLab.backend.application import (
     resource_guard,
 )
 from XBrainLab.backend.application.resource_guard import ResourceCheckResult
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.main_window import MainWindow

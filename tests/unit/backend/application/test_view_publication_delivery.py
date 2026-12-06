@@ -11,7 +11,7 @@ from XBrainLab.backend.application.view_event_publisher import (
 from XBrainLab.backend.application.view_publication import (
     ApplicationViewStore,
 )
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable, ObserverDeliveryStatus
 
 

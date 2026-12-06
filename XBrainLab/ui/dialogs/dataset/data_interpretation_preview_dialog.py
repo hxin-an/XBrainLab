@@ -30,15 +30,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.data_interpretation_pairing import (
+from XBrainLab.backend.load_data.pairing import (
     resolve_label_file_pairing,
 )
-from XBrainLab.backend.application.data_interpretation_path_identity import (
+from XBrainLab.backend.load_data.path_identity import (
     normalized_path_identity,
 )
 from XBrainLab.ui.components.presentation import ElidingComboBox
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import icon_path
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
     EventValueDecisionEditor,
 )
@@ -47,10 +46,8 @@ from XBrainLab.ui.dialogs.dataset.label_placement_step import LabelPlacementStep
 from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStepMixin
 from XBrainLab.ui.dialogs.dataset.review_import_step import ReviewImportStepMixin
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
-from XBrainLab.ui.dialogs.dataset.wizard_state import (
-    DataImportWizardState,
-    WizardStateChange,
-)
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
+from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
 from XBrainLab.ui.styles.theme import Theme
 from XBrainLab.ui.table_sizing import scaled_column_widths
 
@@ -438,15 +435,13 @@ class DataInterpretationPreviewDialog(
         initial_label_sources = self._clean_label_sources(
             self.scan_result.get("label_sources")
         )
-        self._wizard_state = DataImportWizardState.from_label_sources(
+        self._label_sources = LabelSourceState.from_initial_sources(
             initial_label_sources
         )
-        self._wizard_state.label_sources.excluded_carriers = self._clean_label_sources(
+        self._label_sources.excluded_carriers = self._clean_label_sources(
             self._initial_choices.get("excluded_label_carriers")
         )
-        self._wizard_state.label_sources.skip_labels = bool(
-            self._initial_choices.get("skip_labels")
-        )
+        self._label_sources.skip_labels = bool(self._initial_choices.get("skip_labels"))
         super().__init__(
             parent=parent,
             title="Import EEG Data",
@@ -460,47 +455,24 @@ class DataInterpretationPreviewDialog(
         """Return the validation decision string."""
         return str(self.validation_decision.get("decision", "unknown"))
 
-    @property
-    def _initial_label_sources(self) -> list[str]:
-        return self._wizard_state.label_sources.initial_sources
-
-    @property
-    def _extra_label_sources(self) -> list[str]:
-        return self._wizard_state.label_sources.extra_sources
-
-    @_extra_label_sources.setter
-    def _extra_label_sources(self, value: list[str]) -> None:
-        self._wizard_state.label_sources.extra_sources = list(value)
-
-    @property
-    def _excluded_label_carriers(self) -> list[str]:
-        return self._wizard_state.label_sources.excluded_carriers
-
-    @_excluded_label_carriers.setter
-    def _excluded_label_carriers(self, value: list[str]) -> None:
-        self._wizard_state.label_sources.excluded_carriers = list(value)
-
-    @property
-    def _skip_labels(self) -> bool:
-        return self._wizard_state.label_sources.skip_labels
-
-    @_skip_labels.setter
-    def _skip_labels(self, value: bool) -> None:
-        self._wizard_state.label_sources.skip_labels = bool(value)
+    def _set_skip_labels(self, skip: bool) -> None:
+        self._label_sources.skip_labels = skip
         self._sync_skip_labels_action()
 
     def _sync_skip_labels_action(self) -> None:
         self.skip_labels_btn.setText(
-            "Use labels" if self._skip_labels else "Continue without labels"
+            "Use labels"
+            if self._label_sources.skip_labels
+            else "Continue without labels"
         )
         self.skip_labels_btn.setToolTip(
             "Use the selected label sources."
-            if self._skip_labels
+            if self._label_sources.skip_labels
             else "Continue without labels; supervised workflows may be limited."
         )
 
     def init_ui(self) -> None:
-        self._apply_product_tree_style()
+        self.setStyleSheet(IMPORT_WIZARD_STYLE)
         self.setObjectName("DataImportWizardDialog")
         root_layout = QVBoxLayout(self)
         root_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
@@ -1160,8 +1132,8 @@ class DataInterpretationPreviewDialog(
         self._sync_scroll_policy()
 
     def _handle_label_source_mode_changed(self, *_args: Any) -> None:
-        if self._skip_labels:
-            self._skip_labels = False
+        if self._label_sources.skip_labels:
+            self._set_skip_labels(False)
             if hasattr(self, "label_sources_label"):
                 self.label_sources_label.setText("")
                 self.label_sources_label.setVisible(False)
@@ -1892,17 +1864,19 @@ class DataInterpretationPreviewDialog(
     def get_result(self) -> dict[str, Any]:
         submission = self._submission_projection()
         choices = self._edited_choices()
-        if self._skip_labels or self._initial_choices.get("skip_labels"):
-            choices["skip_labels"] = self._skip_labels
-            if self._resume_step_after_accept and self._excluded_label_carriers:
-                choices["excluded_label_carriers"] = list(self._excluded_label_carriers)
+        if self._label_sources.skip_labels or self._initial_choices.get("skip_labels"):
+            choices["skip_labels"] = self._label_sources.skip_labels
+            if self._resume_step_after_accept and self._label_sources.excluded_carriers:
+                choices["excluded_label_carriers"] = list(
+                    self._label_sources.excluded_carriers
+                )
         result: dict[str, Any] = {
             "confirmed": submission.confirmed_on_accept,
             "save_recipe": self.save_recipe_check.isChecked(),
             "choices": choices,
         }
-        if self._extra_label_sources != self._initial_label_sources:
-            result["label_sources"] = list(self._extra_label_sources)
+        if self._label_sources.extra_sources != self._label_sources.initial_sources:
+            result["label_sources"] = list(self._label_sources.extra_sources)
             result["label_sources_changed"] = True
         if self._resume_step_after_accept:
             result["resume_step"] = self._resume_step_after_accept
@@ -1927,12 +1901,12 @@ class DataInterpretationPreviewDialog(
         return result
 
     def _label_sources_changed(self) -> bool:
-        return self._wizard_state.label_sources.label_sources_changed()
+        return self._label_sources.label_sources_changed()
 
     def _label_detection_text(self) -> str:
         if (
-            self._skip_labels
-            or self._extra_label_sources
+            self._label_sources.skip_labels
+            or self._label_sources.extra_sources
             or self._label_carrier_preview_rows()
         ):
             return ""
@@ -1946,7 +1920,7 @@ class DataInterpretationPreviewDialog(
         return "No label file selected."
 
     def _label_sources_status_text(self) -> str:
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return (
                 "Skipped labels for now. Supervised dataset generation and "
                 "training remain limited until labels or events are added."
@@ -1988,7 +1962,7 @@ class DataInterpretationPreviewDialog(
     def _user_label_source_keys(self) -> tuple[set[str], set[str]]:
         file_keys: set[str] = set()
         folder_keys: set[str] = set()
-        for source in self._extra_label_sources:
+        for source in self._label_sources.extra_sources:
             key = self._normalized_label_source_key(source)
             if not key:
                 continue
@@ -2004,7 +1978,7 @@ class DataInterpretationPreviewDialog(
             return False
         return any(
             self._normalized_label_source_key(item) == key
-            for item in self._excluded_label_carriers
+            for item in self._label_sources.excluded_carriers
         )
 
     def _label_sources_need_rescan_before_matching(self) -> bool:
@@ -2020,7 +1994,7 @@ class DataInterpretationPreviewDialog(
         source_key = self._normalized_label_source_key(source)
         if not source_key:
             return ""
-        for initial_source in self._initial_label_sources:
+        for initial_source in self._label_sources.initial_sources:
             if self._normalized_label_source_key(initial_source) == source_key:
                 return initial_source
         return ""
@@ -2031,7 +2005,7 @@ class DataInterpretationPreviewDialog(
             return False
         return any(
             self._normalized_label_source_key(item) == source_key
-            for item in self._extra_label_sources
+            for item in self._label_sources.extra_sources
         )
 
     def _has_loaded_source_covering(self, source: str) -> bool:
@@ -2043,7 +2017,7 @@ class DataInterpretationPreviewDialog(
             if self._looks_like_file(source)
             else ""
         )
-        for existing_source in self._extra_label_sources:
+        for existing_source in self._label_sources.extra_sources:
             existing_key = self._normalized_label_source_key(existing_source)
             if not existing_key:
                 continue
@@ -2058,7 +2032,7 @@ class DataInterpretationPreviewDialog(
         return False
 
     def _restore_excluded_label_source(self, source: str) -> bool:
-        if not self._excluded_label_carriers:
+        if not self._label_sources.excluded_carriers:
             return False
         source_key = self._normalized_label_source_key(source)
         if not source_key:
@@ -2072,13 +2046,13 @@ class DataInterpretationPreviewDialog(
                 restored_keys.add(self._normalized_label_source_key(carrier_path))
         if not restored_keys:
             return False
-        before = list(self._excluded_label_carriers)
-        self._excluded_label_carriers = [
+        before = list(self._label_sources.excluded_carriers)
+        self._label_sources.excluded_carriers = [
             item
-            for item in self._excluded_label_carriers
+            for item in self._label_sources.excluded_carriers
             if self._normalized_label_source_key(item) not in restored_keys
         ]
-        return self._excluded_label_carriers != before
+        return self._label_sources.excluded_carriers != before
 
     def _restored_source_is_auto_detected(self, source: str) -> bool:
         matching_carriers = [
@@ -2191,32 +2165,32 @@ class DataInterpretationPreviewDialog(
                 elif initial_source and not self._has_extra_label_source(
                     initial_source
                 ):
-                    self._extra_label_sources.append(initial_source)
+                    self._label_sources.extra_sources.append(initial_source)
                 elif not self._restored_source_is_auto_detected(
                     text
                 ) and not self._has_extra_label_source(text):
-                    self._extra_label_sources.append(text)
+                    self._label_sources.extra_sources.append(text)
                 restored_source = True
                 changed = True
                 continue
             if self._is_duplicate_label_source(text):
                 skipped_duplicate = True
-                if self._skip_labels:
+                if self._label_sources.skip_labels:
                     changed = True
                 continue
-            self._extra_label_sources.append(text)
+            self._label_sources.extra_sources.append(text)
             changed = True
         if changed:
             if (
-                self._skip_labels
+                self._label_sources.skip_labels
                 and self._initial_choices.get("skip_labels")
                 and not self._label_sources_changed()
             ):
                 self._toggle_skip_labels()
                 return
-            self._skip_labels = False
+            self._set_skip_labels(False)
             self._refresh_label_source_rows()
-            self._notify_wizard_state_changed(WizardStateChange.LABEL_SOURCES)
+            self._sync_steps_after_label_source_change()
             self._select_loaded_label_source_if_available()
             self.label_sources_label.setText(
                 "Label source restored."
@@ -2233,22 +2207,17 @@ class DataInterpretationPreviewDialog(
             self.label_sources_label.setVisible(True)
         self._sync_scroll_policy()
 
-    def _notify_wizard_state_changed(self, change: WizardStateChange) -> None:
-        """Route shared wizard state changes to affected step views."""
-        if change is WizardStateChange.LABEL_SOURCES:
-            self._sync_steps_after_label_source_change()
-
     def _sync_steps_after_label_source_change(self) -> None:
         """Synchronize step views after the label-source set changes."""
         self._refresh_load_labels_static_state()
         self._sync_label_placement_after_label_sources_changed()
 
     def _toggle_skip_labels(self) -> None:
-        self._skip_labels = not self._skip_labels
+        self._set_skip_labels(not self._label_sources.skip_labels)
         self._refresh_label_detection()
         self.label_sources_label.setText(self._label_sources_status_text())
         self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             self._go_next_step()
         elif self._initial_choices.get("skip_labels"):
             # A validated skip preview has no carrier plans to restore locally.
@@ -2317,725 +2286,6 @@ class DataInterpretationPreviewDialog(
         values = [str(value or "").strip() for value in parsed[:4]]
         values.extend([""] * (4 - len(values)))
         return dict(zip(("subject", "session", "task", "run"), values, strict=False))
-
-    def _apply_product_tree_style(self) -> None:
-        checkmark_icon = icon_path("checkmark.svg")
-        self.setStyleSheet(
-            f"""
-            QDialog#DataImportWizardDialog,
-            QDialog#DataImportConvertedLabelDialog {{
-                background-color: {Theme.BACKGROUND_DARK};
-                color: {Theme.TEXT_MUTED};
-                font-family: "Segoe UI", Arial, sans-serif;
-                font-size: 12px;
-            }}
-            QWidget#DataImportStepPanel,
-            QStackedWidget#DataImportWizardSteps,
-            QScrollArea#DataImportStepScrollArea,
-            QScrollArea#DataImportStepScrollArea > QWidget,
-            QScrollArea#DataImportStepScrollArea > QWidget > QWidget {{
-                background-color: {Theme.BACKGROUND_DARK};
-                color: {Theme.TEXT_MUTED};
-            }}
-            QLabel {{
-                color: {Theme.TEXT_MUTED};
-                background-color: transparent;
-                border: none;
-            }}
-            QLabel#InterpretationDecision {{
-                color: {Theme.TEXT_MUTED};
-                padding: 2px 0 8px 0;
-            }}
-            QLabel#InterpretationConfirmation {{
-                color: {Theme.TEXT_SECONDARY};
-                padding-top: 2px;
-            }}
-            QFrame#DataImportPanelHeader {{
-                background-color: transparent;
-                border: none;
-                padding: 0 0 2px 0;
-            }}
-            QFrame#DataImportMetadataToolHolder {{
-                background-color: transparent;
-                border: none;
-            }}
-            QLabel#DataImportPanelTitle {{
-                color: #f1f1f1;
-                font-size: 16px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportPanelSubtitle {{
-                color: {Theme.TEXT_SECONDARY};
-                font-size: 12px;
-            }}
-            QFrame#DataImportCard,
-            QFrame#DataImportMetricCard {{
-                background-color: #252526;
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 6px;
-            }}
-            QLabel#DataImportCardTitle {{
-                color: #eeeeee;
-                font-size: 13px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportMetricTitle,
-            QLabel#DataImportSummaryLabel,
-            QLabel#DataImportActionKicker {{
-                color: {Theme.TEXT_SECONDARY};
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportMetricValue {{
-                color: #eeeeee;
-                font-size: 15px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportMetricDetail,
-            QLabel#DataImportSummaryValue,
-            QLabel#DataImportActionText,
-            QLabel#DataImportActionMeta,
-            QLabel#DataImportSourceDetail,
-            QLabel#DataImportEmptyState {{
-                color: {Theme.TEXT_MUTED};
-                font-size: 12px;
-            }}
-            QLabel#DataImportSourceTitle,
-            QLabel#DataImportActionIssue,
-            QLabel#DataImportReviewItem {{
-                color: #eeeeee;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportReviewSummary {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                font-size: 12px;
-            }}
-            QLabel#DataImportReviewStatusReady,
-            QLabel#DataImportReviewStatusReadyWithNotes,
-            QLabel#DataImportReviewStatusNeedsReview,
-            QLabel#DataImportReviewStatusMissing,
-            QLabel#DataImportReviewStatusIncomplete,
-            QLabel#DataImportReviewStatusNeutral,
-            QLabel#DataImportReviewStatus {{
-                border-radius: 4px;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportReviewStatusReady {{
-                color: #d9f7df;
-                background-color: #173424;
-                border: 1px solid #2b6a44;
-            }}
-            QLabel#DataImportReviewStatusNeedsReview {{
-                color: #ffe3b0;
-                background-color: #3a2a12;
-                border: 1px solid #7a5520;
-            }}
-            QLabel#DataImportReviewStatusReadyWithNotes {{
-                color: #ffe3b0;
-                background-color: #3a2a12;
-                border: 1px solid #7a5520;
-            }}
-            QLabel#DataImportReviewStatusMissing,
-            QLabel#DataImportReviewStatusIncomplete {{
-                color: #ffd0d0;
-                background-color: #3a1717;
-                border: 1px solid #783030;
-            }}
-            QLabel#DataImportReviewStatusNeutral {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: #2b2b2b;
-                border: 1px solid #4a4a4a;
-            }}
-            QLabel#DataImportCodeBlock {{
-                color: #d8ecff;
-                background-color: #1b1b1b;
-                border: 1px solid #343434;
-                border-radius: 4px;
-                padding: 7px 9px;
-                font-family: Consolas, "Courier New", monospace;
-                font-size: 12px;
-            }}
-            QLabel#DataImportCodeInline {{
-                color: #d8ecff;
-                background-color: #1b1b1b;
-                border: 1px solid #343434;
-                border-radius: 4px;
-                padding: 3px 7px;
-                font-family: Consolas, "Courier New", monospace;
-                font-size: 12px;
-            }}
-            QLabel#DataImportStepNumber {{
-                color: #f7fbff;
-                background-color: #0b6ea8;
-                border: 1px solid #2d8fc3;
-                border-radius: 12px;
-                font-size: 12px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportChecklistLine {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 0;
-                font-size: 12px;
-            }}
-            QLabel#DataImportInternalGroupTitle {{
-                color: #f0f0f0;
-                background-color: transparent;
-                border: none;
-                padding: 0 0 4px 0;
-                font-size: 13px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportInternalSummaryLine,
-            QLabel#DataImportInternalCheckLine {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 0 0 2px 0;
-                font-size: 12px;
-            }}
-            QLabel#DataImportStepChip {{
-                color: #d8ecff;
-                background-color: #17354b;
-                border: 1px solid #2f6690;
-                border-radius: 4px;
-                padding: 3px 8px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QWidget#DataImportEventSectionSpacer {{
-                background-color: transparent;
-                border: none;
-            }}
-            QFrame#DataImportSourceRow,
-            QFrame#DataImportSourceScopeRow,
-            QFrame#DataImportConversionActionCard,
-            QFrame#DataImportFormatRequirement,
-            QFrame#DataImportFormatTile,
-            QFrame#DataImportFormatChecklist,
-            QFrame#DataImportActionCard,
-            QFrame#DataImportAlignmentOption,
-            QFrame#DataImportRuleControl,
-            QFrame#DataImportInlineRuleControl,
-            QFrame#DataImportPairingRow,
-            QFrame#DataImportTimePreviewTable,
-            QFrame#DataImportTimeCheckPanel,
-            QFrame#DataImportEventRulesTable,
-            QFrame#DataImportClassMapTable,
-            QFrame#DataImportValueDecisionTable,
-            QFrame#DataImportInternalLabelsTable,
-            QFrame#DataImportInternalOtherEventsTable {{
-                background-color: #202020;
-                border: 1px solid #343434;
-                border-radius: 5px;
-            }}
-            QFrame#DataImportSourceScopeRow {{
-                background-color: #1b242b;
-                border: 1px solid #2a3f4f;
-            }}
-            QLabel#DataImportSourceScopeText {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 0;
-                font-size: 12px;
-            }}
-            QFrame#DataImportPairingBlock {{
-                background-color: transparent;
-                border: none;
-            }}
-            QFrame#DataImportPlacementSelector,
-            QFrame#DataImportPlacementSectionTitle {{
-                background-color: transparent;
-                border: none;
-            }}
-            QFrame#DataImportPlacementOption {{
-                background-color: #202020;
-                border: 1px solid #343434;
-                border-radius: 5px;
-            }}
-            QFrame#DataImportPlacementOption[selected="true"] {{
-                background-color: #17354b;
-                border: 1px solid #2f6690;
-            }}
-            QFrame#DataImportPlacementDetail {{
-                background-color: #202020;
-                border: 1px solid #343434;
-                border-radius: 5px;
-            }}
-            QFrame#DataImportTargetEventRow {{
-                background-color: #1b1b1b;
-                border: 1px solid #303030;
-                border-radius: 5px;
-            }}
-            QFrame#DataImportTargetEventRow[selected="true"] {{
-                background-color: #1e2f3d;
-                border: 1px solid #3b79a5;
-            }}
-            QFrame#DataImportPairingHeader {{
-                background-color: transparent;
-                border: none;
-            }}
-            QFrame#DataImportTimePreviewHeader {{
-                background-color: transparent;
-                border: none;
-            }}
-            QFrame#DataImportTimePreviewRow {{
-                background-color: transparent;
-                border: none;
-            }}
-            QFrame#DataImportClassMapEntry {{
-                background-color: #202020;
-                border: 1px solid #343434;
-                border-radius: 5px;
-            }}
-            QLabel#DataImportClassCode {{
-                color: #eeeeee;
-                background-color: #191919;
-                border: 1px solid #303030;
-                border-radius: 4px;
-                padding: 3px 0;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportRuleLabel {{
-                color: {Theme.TEXT_SECONDARY};
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QFrame#DataImportLabelSourceModeControl {{
-                background-color: transparent;
-                border: none;
-            }}
-            QLabel#DataImportLabelSourceChoiceLabel {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 0;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportPairingSummary {{
-                color: #eeeeee;
-                font-size: 13px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportPairingCaption {{
-                color: {Theme.TEXT_SECONDARY};
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportPairingHeaderLabel {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 2px 0;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportPairingFile {{
-                color: #eeeeee;
-                font-size: 13px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportValueDecisionValue {{
-                color: #eeeeee;
-                background-color: transparent;
-                border: none;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportValueDecisionCoverage {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                font-size: 11px;
-            }}
-            QWidget#EventValueDecisionEditor {{
-                background-color: transparent;
-                border: none;
-            }}
-            QLineEdit#EventValueClassNameEditor {{
-                color: #eeeeee;
-                background-color: #2a2a2a;
-                border: 1px solid #454545;
-                border-radius: 4px;
-                padding: 4px 7px;
-                min-height: 20px;
-            }}
-            QLineEdit#EventValueClassNameEditor:focus {{
-                border-color: {Theme.ACCENT_PRIMARY};
-            }}
-            QLineEdit#EventValueClassNameEditor:read-only {{
-                color: {Theme.TEXT_MUTED};
-                background-color: #1f1f1f;
-                border-color: #343434;
-            }}
-            QLabel#DataImportTimePreviewTime {{
-                color: #eeeeee;
-                background-color: transparent;
-                border: none;
-                font-size: 12px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportTimePreviewValue {{
-                color: #eeeeee;
-                background-color: transparent;
-                border: none;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportPlacementOptionDetail {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                font-size: 11px;
-            }}
-            QLabel#DataImportTargetEventCode {{
-                color: #eeeeee;
-                background-color: #191919;
-                border: 1px solid #303030;
-                border-radius: 4px;
-                padding: 3px 0;
-                font-size: 12px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportPairingArrow {{
-                color: {Theme.TEXT_SECONDARY};
-                font-size: 16px;
-                font-weight: 700;
-            }}
-            QLabel#DataImportPairingBadge {{
-                color: #cfe8ff;
-                background-color: #17354b;
-                border: 1px solid #2f6690;
-                border-radius: 4px;
-                padding: 4px 0;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportPairingBadge[pairingState="review"] {{
-                color: #ffd9a1;
-                background-color: #4a341a;
-                border: 1px solid #8a6429;
-            }}
-            QLabel#DataImportPairingNotice {{
-                color: #ffd9a1;
-                background-color: transparent;
-                border: none;
-                padding: 2px 0 0 0;
-                font-size: 12px;
-            }}
-            QLabel#DataImportRuleStatus {{
-                color: {Theme.TEXT_MUTED};
-                background-color: transparent;
-                border: none;
-                padding: 4px 2px 0 2px;
-                font-size: 12px;
-            }}
-            QLabel#DataImportBadge {{
-                color: #cfe8ff;
-                background-color: #17354b;
-                border: 1px solid #2f6690;
-                border-radius: 4px;
-                padding: 3px 7px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QFrame#DataImportSummaryLine {{
-                background-color: transparent;
-                border: none;
-                padding: 2px 0;
-            }}
-            QLabel#DataImportStatusLabel {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 2px 0 0 0;
-                font-size: 12px;
-            }}
-            QLabel#DataImportStepLabel {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: {Theme.BACKGROUND_MID};
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 4px;
-                padding: 7px 8px;
-                font-weight: 600;
-            }}
-            QLabel#DataImportStepLabel[stepState="active"] {{
-                color: #e8e8e8;
-                background-color: {Theme.BLUE_PRESSED};
-                border: 1px solid {Theme.BLUE_FOCUS_BORDER};
-            }}
-            QLabel#DataImportStepLabel[stepState="done"] {{
-                color: {Theme.TEXT_MUTED};
-                background-color: #23303a;
-                border: 1px solid {Theme.ACCENT_PRIMARY};
-            }}
-            QLabel#DataImportStepLabel[stepState="upcoming"] {{
-                color: {Theme.TEXT_SECONDARY};
-            }}
-            QGroupBox {{
-                background-color: #252526;
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 6px;
-                margin-top: 10px;
-                padding: 8px 8px 8px 8px;
-                color: #e8e8e8;
-                font-weight: 600;
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                padding: 0 6px;
-                left: 8px;
-                color: #e8e8e8;
-                background-color: {Theme.BACKGROUND_DARK};
-            }}
-            QPushButton#DataImportPrimaryButton {{
-                background-color: {Theme.BLUE_PRIMARY};
-                color: #e8e8e8;
-                border: 1px solid {Theme.BLUE_HOVER};
-                border-radius: 4px;
-                padding: 6px 14px;
-                min-height: 20px;
-                font-weight: 600;
-            }}
-            QPushButton#DataImportPrimaryButton:hover {{
-                background-color: {Theme.BLUE_HOVER};
-            }}
-            QPushButton#DataImportPrimaryButton:pressed {{
-                background-color: {Theme.BLUE_PRESSED};
-            }}
-            QPushButton#DataImportPrimaryButton:disabled {{
-                background-color: {Theme.BTN_DISABLED_BG};
-                color: {Theme.BTN_DISABLED_TEXT};
-                border: 1px solid {Theme.BTN_DISABLED_BORDER};
-            }}
-            QPushButton#DataImportSecondaryButton {{
-                background-color: {Theme.BACKGROUND_MID};
-                color: {Theme.TEXT_MUTED};
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 4px;
-                padding: 6px 12px;
-                min-height: 20px;
-            }}
-            QPushButton#DataImportSecondaryButton:hover {{
-                color: #e8e8e8;
-                border-color: {Theme.ACCENT_PRIMARY};
-                background-color: {Theme.BACKGROUND_LIGHT};
-            }}
-            QPushButton#DataImportSecondaryButton:disabled {{
-                color: {Theme.BTN_DISABLED_TEXT};
-                background-color: {Theme.BTN_DISABLED_BG};
-                border: 1px solid {Theme.BTN_DISABLED_BORDER};
-            }}
-            QPushButton#DataImportToolButton {{
-                background-color: #17354b;
-                color: #e8e8e8;
-                border: 1px solid #2f6690;
-                border-radius: 4px;
-                padding: 5px 10px;
-                min-height: 18px;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QPushButton#DataImportToolButton:hover {{
-                background-color: #1f4561;
-                border-color: {Theme.BLUE_FOCUS_BORDER};
-            }}
-            QPushButton#DataImportToolButton:pressed {{
-                background-color: {Theme.BLUE_PRESSED};
-            }}
-            QPushButton#DataImportToolButton:disabled {{
-                color: {Theme.BTN_DISABLED_TEXT};
-                background-color: {Theme.BTN_DISABLED_BG};
-                border: 1px solid {Theme.BTN_DISABLED_BORDER};
-            }}
-            QPushButton#DataImportTertiaryButton {{
-                background-color: transparent;
-                color: {Theme.TEXT_MUTED};
-                border: 1px solid transparent;
-                border-radius: 4px;
-                padding: 5px 10px;
-                min-height: 18px;
-                font-size: 12px;
-            }}
-            QPushButton#DataImportTertiaryButton:hover {{
-                color: #e8e8e8;
-                border-color: {Theme.BACKGROUND_LIGHT};
-                background-color: {Theme.BACKGROUND_DARK};
-            }}
-            QPushButton#DataImportTertiaryButton:pressed {{
-                background-color: {Theme.BACKGROUND_MID};
-            }}
-            QPushButton#DataImportInlineAction {{
-                background-color: #243240;
-                color: #d8ecff;
-                border: 1px solid #3b5f7b;
-                border-radius: 4px;
-                padding: 4px 9px;
-                min-height: 18px;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QPushButton#DataImportInlineAction:hover {{
-                background-color: #2b3d4e;
-                border-color: #4b7798;
-            }}
-            QPushButton#DataImportInlineAction:pressed {{
-                background-color: #1f2b36;
-            }}
-            QPushButton#DataImportReviewAction {{
-                background-color: #2b2b2b;
-                color: #f1f1f1;
-                border: 1px solid #4a4a4a;
-                border-radius: 4px;
-                padding: 5px 10px;
-                min-height: 18px;
-                min-width: 112px;
-                font-size: 12px;
-                font-weight: 600;
-            }}
-            QPushButton#DataImportReviewAction:hover {{
-                background-color: #333333;
-                border-color: #5a5a5a;
-            }}
-            QPushButton#DataImportReviewAction:pressed {{
-                background-color: #242424;
-            }}
-            QDialogButtonBox QPushButton {{
-                background-color: {Theme.BACKGROUND_MID};
-                color: {Theme.TEXT_MUTED};
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 4px;
-                padding: 6px 12px;
-                min-height: 20px;
-            }}
-            QDialogButtonBox QPushButton:hover {{
-                color: #e8e8e8;
-                border-color: {Theme.ACCENT_PRIMARY};
-                background-color: {Theme.BACKGROUND_LIGHT};
-            }}
-            QDialogButtonBox QPushButton#DataImportPrimaryButton {{
-                background-color: {Theme.BLUE_PRIMARY};
-                color: #e8e8e8;
-                border: 1px solid {Theme.BLUE_HOVER};
-                font-weight: 600;
-            }}
-            QDialogButtonBox QPushButton#DataImportPrimaryButton:hover {{
-                background-color: {Theme.BLUE_HOVER};
-            }}
-            QFrame#DataImportFooterSeparator {{
-                background-color: {Theme.BACKGROUND_LIGHT};
-                border: none;
-                max-height: 1px;
-            }}
-            QFrame#DataImportFooter {{
-                background-color: transparent;
-                border: none;
-            }}
-            QCheckBox {{
-                color: {Theme.TEXT_SECONDARY};
-                spacing: 8px;
-            }}
-            QCheckBox#DataImportSaveRecipeCheck {{
-                color: #e8e8e8;
-                font-size: 12px;
-                font-weight: 600;
-                spacing: 11px;
-                padding-left: 2px;
-            }}
-            QRadioButton#DataImportPlacementRadio {{
-                color: #eeeeee;
-                background-color: transparent;
-                border: none;
-                font-size: 12px;
-                font-weight: 700;
-                spacing: 7px;
-            }}
-            QCheckBox#DataImportTargetEventCheckbox {{
-                color: #eeeeee;
-                background-color: transparent;
-                border: none;
-                font-size: 11px;
-                font-weight: 600;
-                spacing: 6px;
-            }}
-            QRadioButton::indicator,
-            QCheckBox::indicator {{
-                width: 12px;
-                height: 12px;
-            }}
-            QCheckBox#DataImportTargetEventCheckbox::indicator {{
-                border: 1px solid #6b6b6b;
-                border-radius: 2px;
-                background-color: #1b1b1b;
-            }}
-            QCheckBox#DataImportTargetEventCheckbox::indicator:checked {{
-                border: 1px solid #2d8fc3;
-                background-color: {Theme.METRICS_TABLE_BG};
-                image: url("{checkmark_icon}");
-            }}
-            QTreeWidget {{
-                background-color: #1f1f1f;
-                alternate-background-color: #242424;
-                color: {Theme.TEXT_MUTED};
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 4px;
-                selection-background-color: {Theme.TABLE_SELECTION};
-                selection-color: {Theme.TEXT_MUTED};
-            }}
-            QTreeWidget::item {{
-                padding: 5px 7px;
-                border-bottom: 1px solid #2a2a2a;
-            }}
-            QHeaderView::section {{
-                background-color: {Theme.BACKGROUND_MID};
-                color: {Theme.TEXT_SECONDARY};
-                padding: 5px 6px;
-                border: 0;
-                border-right: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-bottom: 1px solid {Theme.BACKGROUND_LIGHT};
-            }}
-            QComboBox {{
-                background-color: {Theme.BACKGROUND_MID};
-                color: {Theme.TEXT_MUTED};
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 3px;
-                padding: 2px 6px;
-                min-width: 0px;
-            }}
-            QComboBox:hover {{
-                border-color: {Theme.ACCENT_PRIMARY};
-            }}
-            QScrollBar:vertical {{
-                border: none;
-                background: {Theme.BACKGROUND_DARK};
-                width: 10px;
-                margin: 0;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {Theme.SCROLLBAR_BG};
-                min-height: 20px;
-                border-radius: 5px;
-            }}
-            QScrollBar::handle:vertical:hover {{
-                background: {Theme.SCROLLBAR_HANDLE};
-            }}
-            QScrollBar::add-line:vertical,
-            QScrollBar::sub-line:vertical {{
-                border: none;
-                background: none;
-            }}
-            """
-        )
 
     def _fit_tree_columns(
         self,
@@ -3752,7 +3002,10 @@ class DataInterpretationPreviewDialog(
         eeg_file_remap = self._eeg_file_remap_choices()
         if eeg_file_remap:
             choices["eeg_file_remap"] = eeg_file_remap
-        if self._skip_labels or self._resume_step_after_accept == "Load Labels":
+        if (
+            self._label_sources.skip_labels
+            or self._resume_step_after_accept == "Load Labels"
+        ):
             return choices
         internal_event_selection: dict[str, Any] = {}
         using_internal_events = bool(
@@ -3770,8 +3023,10 @@ class DataInterpretationPreviewDialog(
             event_roles.update(self._current_internal_event_roles())
         if event_roles:
             choices["event_roles"] = event_roles
-        if self._excluded_label_carriers:
-            choices["excluded_label_carriers"] = list(self._excluded_label_carriers)
+        if self._label_sources.excluded_carriers:
+            choices["excluded_label_carriers"] = list(
+                self._label_sources.excluded_carriers
+            )
         label_carrier_source = self._label_carrier_source_choice()
         if label_carrier_source:
             choices["label_carrier"] = label_carrier_source
@@ -3835,7 +3090,7 @@ class DataInterpretationPreviewDialog(
 
     def _event_semantic_evidence(self) -> list[dict[str, Any]]:
         """Project the exact semantic choices visible on Match Labels."""
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return []
         editor = getattr(self, "event_value_editor", None)
         if (
@@ -3883,7 +3138,7 @@ class DataInterpretationPreviewDialog(
         return evidence
 
     def _label_carrier_source_choice(self) -> str:
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return ""
         if not hasattr(self, "label_source_mode_combo"):
             return ""

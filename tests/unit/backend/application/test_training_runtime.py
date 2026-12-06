@@ -10,8 +10,8 @@ from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.training_runtime import StudyTrainingRuntime
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_manager import PostTrainingSaliencyTerminalDeliveryState
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.manager import PostTrainingSaliencyTerminalDeliveryState
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,

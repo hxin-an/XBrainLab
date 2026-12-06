@@ -1,6 +1,8 @@
 import numpy as np
 
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, TrainingType
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 
 from .test_epochs import (
     block_size,

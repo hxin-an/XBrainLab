@@ -89,11 +89,18 @@ The import preflight estimates signal data, label carriers and sidecars in
 available memory and the confirmation policy. Header inspection and later admission of the
 actual source bytes protect different points in the import.
 
-`dataset/dataset_generator.py` resolves the subject scope, seed and eligible groups.
-`dataset/splitting/cross_validation.py` ranks candidate folds and repairs their memberships
-within the existing attempt limit. The generator checks train/test/validation masks before
-publishing them. For completed runs, the visualization query reads the training holders once
-and derives evaluation and saliency choices from the same set of admitted folds.
+`splitting/allocation.py` resolves the subject scope, seed and eligible groups.
+`splitting/cross_validation.py` ranks candidate folds and repairs their memberships
+within the existing attempt limit. Application dataset generation audits the candidate and
+publishes the materialized datasets. To locate a subject's actual fold membership, read
+`epoch_data.subject` through that dataset's `train_mask`, `val_mask` and `test_mask`,
+and resolve the indices in `epoch_data.subject_map`. For completed runs, the visualization
+query derives evaluation and saliency choices from the same admitted folds.
+`evaluation/folds.py` verifies held-out masks against saved predictions, and
+`evaluation/metrics.py` computes class metrics for individual and pooled results.
+`saliency/attribution.py` computes the requested methods. The run record stores their
+arrays and verifies the context and manifest through `saliency/provenance.py` and
+`saliency/artifact_integrity.py` before reopening them.
 
 ## State, publication and lifecycle contracts
 

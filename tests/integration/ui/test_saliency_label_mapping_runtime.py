@@ -22,7 +22,7 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training_state_contract import PostTrainingSaliencyPhase
+from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 from XBrainLab.ui.main_window import MainWindow
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "data"

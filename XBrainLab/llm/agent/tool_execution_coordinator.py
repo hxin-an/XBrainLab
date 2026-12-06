@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Any, NoReturn, Protocol
 
 from XBrainLab.backend.application import StopTrainingCommand, get_application_service
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.backend.utils.public_diagnostics import (
     PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER,
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,

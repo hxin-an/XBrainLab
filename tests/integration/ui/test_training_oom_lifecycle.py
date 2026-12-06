@@ -25,11 +25,11 @@ from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training import training_plan as training_plan_module
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
 )
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.panels.training.panel import TrainingPanel

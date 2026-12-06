@@ -8,7 +8,7 @@
 下載指令：
 
 ```bash
-poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py
+poetry run -- python scripts/validation/fetch_public_eeg_fixtures.py
 ```
 
 下載器會驗證公開檔案的 SHA-256，避免 0-byte 或 partial download 被誤當成可用 fixture。
@@ -18,8 +18,8 @@ poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py
 Required CI 使用受控的小型 profile：
 
 ```bash
-poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py --profile required-ci
-poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py \
+poetry run -- python scripts/validation/fetch_public_eeg_fixtures.py --profile required-ci
+poetry run -- python scripts/validation/fetch_public_eeg_fixtures.py \
   --profile required-ci --verify-only
 ```
 
@@ -33,12 +33,12 @@ poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py \
 老師試用前另有較大的 local-only profile。它不進一般 CI，也不會進 Git：
 
 ```bash
-poetry run -- python -m scripts.dev.fetch_public_eeg_fixtures \
+poetry run -- python -m scripts.validation.fetch_public_eeg_fixtures \
   --profile teacher-preflight
-poetry run -- python -m scripts.dev.fetch_public_eeg_fixtures \
+poetry run -- python -m scripts.validation.fetch_public_eeg_fixtures \
   --profile teacher-preflight --verify-only
 timeout 600s prlimit --core=0 -- poetry run -- python \
-  -m scripts.dev.report_teacher_dataset_preflight \
+  -m scripts.validation.report_teacher_dataset_preflight \
   --strict --write-artifacts
 
 # 從目前 checkout 逐一驗證五步精靈，並保留本次的 GUI 截圖與 pytest 結果。
@@ -73,9 +73,9 @@ timeout 900s prlimit --core=0 -- env QT_QPA_PLATFORM=offscreen \
 EEGLAB runs 及相對應的 BIDS sidecars：
 
 ```bash
-poetry run python scripts/dev/fetch_public_eeg_fixtures.py \
+poetry run python scripts/validation/fetch_public_eeg_fixtures.py \
   --profile p300-multisubject
-poetry run python scripts/dev/fetch_public_eeg_fixtures.py \
+poetry run python scripts/validation/fetch_public_eeg_fixtures.py \
   --profile p300-multisubject --verify-only
 ```
 
@@ -179,8 +179,8 @@ SCCN 的 `rt` / `square` 缺少 public protocol class ground truth；CNT 的可�
 可重跑命令：
 
 ```bash
-poetry run -- python scripts/dev/run_public_cross_source_training_smoke.py --format markdown
-poetry run -- python scripts/dev/run_public_cross_source_training_smoke.py --format json --strict
+poetry run -- python scripts/validation/run_public_cross_source_training_smoke.py --format markdown
+poetry run -- python scripts/validation/run_public_cross_source_training_smoke.py --format json --strict
 ```
 
 目前仍停在 import/facade breadth 的 fixture 是：

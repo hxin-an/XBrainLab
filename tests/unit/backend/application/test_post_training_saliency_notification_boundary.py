@@ -10,7 +10,7 @@ from XBrainLab.backend.application.post_training_saliency import (
     PostCommandSaliencyNotificationBoundary,
     SaliencyTerminalNotification,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,

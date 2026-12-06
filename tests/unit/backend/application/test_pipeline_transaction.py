@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from XBrainLab.backend.application.pipeline_transaction import PipelineStateTransaction
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingPipelineMutationBoundary,

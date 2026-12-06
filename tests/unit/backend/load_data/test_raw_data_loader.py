@@ -6,8 +6,8 @@ import mne
 import numpy as np
 import pytest
 
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import FileCorruptedError
-from XBrainLab.backend.load_data import Raw
 from XBrainLab.backend.load_data.raw_data_loader import (
     load_bdf_file,
     load_brainvision_file,
@@ -105,7 +105,7 @@ class TestRawDataLoaderUnit:
     Uses mocking to avoid actual file I/O.
     """
 
-    @patch("XBrainLab.backend.load_data.raw.validate_type")
+    @patch("XBrainLab.backend.dataset.recording.validate_type")
     @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf")
     def test_load_gdf_success(self, mock_read_gdf, mock_validate):
         """Test successful GDF loading with mocked MNE."""
@@ -121,7 +121,7 @@ class TestRawDataLoaderUnit:
         assert isinstance(result, Raw)
         assert result.get_mne() == mock_raw
 
-    @patch("XBrainLab.backend.load_data.raw.validate_type")
+    @patch("XBrainLab.backend.dataset.recording.validate_type")
     @patch("XBrainLab.backend.load_data.raw_data_loader.logger.warning")
     @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf")
     def test_load_gdf_logs_duplicate_channel_signal(
@@ -381,7 +381,7 @@ class TestRawDataLoaderUnit:
     ):
         mne_raw = MagicMock()
         with (
-            patch("XBrainLab.backend.load_data.raw.validate_type"),
+            patch("XBrainLab.backend.dataset.recording.validate_type"),
             patch(reader_path, return_value=mne_raw) as reader,
         ):
             result = loader(filename)
@@ -473,7 +473,7 @@ class TestRawDataLoaderUnit:
         with patch(reader_path, return_value=None):
             assert loader(filename) is None
 
-    @patch("XBrainLab.backend.load_data.raw.validate_type")
+    @patch("XBrainLab.backend.dataset.recording.validate_type")
     @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_edf")
     def test_load_edf_applies_inferred_types_without_renaming_channels(
         self,
@@ -529,7 +529,7 @@ class TestRawDataLoaderUnit:
     def test_load_fif_falls_back_to_epochs(self, raw_error):
         epochs = MagicMock()
         with (
-            patch("XBrainLab.backend.load_data.raw.validate_type"),
+            patch("XBrainLab.backend.dataset.recording.validate_type"),
             patch(
                 "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_fif",
                 side_effect=raw_error,
@@ -563,7 +563,7 @@ class TestRawDataLoaderUnit:
         assert raised.value.__cause__ is raw_error
         assert "Failed to load FIF as Raw or Epochs: not raw" in str(raised.value)
 
-    @patch("XBrainLab.backend.load_data.raw.validate_type")
+    @patch("XBrainLab.backend.dataset.recording.validate_type")
     @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab")
     def test_load_set_raw_success(self, mock_read_eeglab, mock_validate):
         """Test successful SET loading as Raw."""
@@ -586,7 +586,7 @@ class TestRawDataLoaderUnit:
     def test_load_set_falls_back_to_epochs(self, raw_error):
         epochs = MagicMock()
         with (
-            patch("XBrainLab.backend.load_data.raw.validate_type"),
+            patch("XBrainLab.backend.dataset.recording.validate_type"),
             patch(
                 "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab",
                 side_effect=raw_error,
@@ -634,7 +634,7 @@ class TestRawDataLoaderUnit:
             assert "Failed to load as Raw or Epochs: not raw" in str(raised.value)
             assert raised.value.__cause__ is raw_error
 
-    @patch("XBrainLab.backend.load_data.raw_data_loader.RawDataLoaderFactory.load")
+    @patch("XBrainLab.backend.load_data.raw_data_loader.read_recording")
     def test_load_raw_data_returns_factory_result(self, factory_load):
         raw = MagicMock(spec=Raw)
         factory_load.return_value = raw
@@ -642,7 +642,7 @@ class TestRawDataLoaderUnit:
         assert load_raw_data("recording.edf") is raw
         factory_load.assert_called_once_with("recording.edf")
 
-    @patch("XBrainLab.backend.load_data.raw_data_loader.RawDataLoaderFactory.load")
+    @patch("XBrainLab.backend.load_data.raw_data_loader.read_recording")
     def test_load_raw_data_rejects_empty_factory_result(self, factory_load):
         factory_load.return_value = None
 
@@ -651,3 +651,22 @@ class TestRawDataLoaderUnit:
             match=r"Failed to load raw data from recording\.edf",
         ):
             load_raw_data("recording.edf")
+
+
+@pytest.mark.parametrize("filename", ["absent.fif", "unsupported.xyz", "broken.fif.gz"])
+def test_read_recording_reports_missing_unknown_and_unreadable_sources(
+    tmp_path, filename
+):
+    from XBrainLab.backend.exceptions import FileCorruptedError, UnsupportedFormatError
+    from XBrainLab.backend.load_data.raw_data_loader import read_recording
+
+    path = tmp_path / filename
+    if filename == "absent.fif":
+        expected = FileNotFoundError
+    else:
+        path.write_bytes(b"invalid recording")
+        expected = (
+            UnsupportedFormatError if filename.endswith(".xyz") else FileCorruptedError
+        )
+    with pytest.raises(expected):
+        read_recording(str(path))

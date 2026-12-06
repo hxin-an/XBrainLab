@@ -14,7 +14,7 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,

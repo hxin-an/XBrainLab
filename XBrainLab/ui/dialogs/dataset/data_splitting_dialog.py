@@ -7,7 +7,6 @@ strategies such as subject-wise, session-wise, or trial-wise splits.
 
 from collections.abc import Callable
 from enum import Enum
-from pathlib import Path
 
 import numpy as np
 from PyQt6.QtCore import QRect, Qt
@@ -33,17 +32,17 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublication,
     DatasetSplitPreviewReceipt,
     DatasetSplitPreviewRequest,
-    DatasetSplitSpecification,
 )
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
     ValSplitByType,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import checkbox_stylesheet
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
 from .data_splitting_preview_dialog import (
@@ -51,9 +50,7 @@ from .data_splitting_preview_dialog import (
 )
 
 _NARROW_FLOW_BREAKPOINT = 800
-_CHEVRON_DOWN_ICON = (
-    Path(__file__).resolve().parents[3] / "resources" / "icons" / "chevron-down.svg"
-).as_posix()
+_CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
 
 
 class DrawColor(Enum):

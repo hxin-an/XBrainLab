@@ -33,9 +33,9 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult, ErrorType
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.services.dataset_state_service import DatasetStateService
+from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,

@@ -8,20 +8,20 @@ from contextlib import suppress
 from math import isfinite
 from typing import Any
 
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.dataset.state import (
+    DatasetChannelSelectionPort,
+    PreparedChannelSelection,
+)
 from XBrainLab.backend.preprocessor.normalize import (
     NORMALIZATION_RUNTIME_KEY,
     NORMALIZATION_SCOPE,
 )
-from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
-from XBrainLab.backend.services.dataset_state_service import (
-    DatasetChannelSelectionPort,
-    PreparedChannelSelection,
-)
-from XBrainLab.backend.services.preprocess_state_service import (
+from XBrainLab.backend.preprocessor.state import (
     PreparedPreprocessData,
     PreprocessProductPort,
 )
+from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
 
 from .commands import (
     Command,
@@ -146,10 +146,7 @@ class PreprocessCommandService:
         # A compound command or deferred normalization can add several history rows.
         for source, recording in zip(inputs, outputs, strict=True):
             if isinstance(recording, Raw) and isinstance(source, Raw):
-                recording.preprocess_commands += (plan.command,)
-                recording.command_history_length += len(
-                    recording.get_preprocess_history()
-                ) - len(source.get_preprocess_history())
+                recording.record_preprocess_command(source, plan.command)
         message, diagnostics = self._normalize_handler_result(handler_result)
         return PreparedPreprocessCommand.create(
             plan=plan,

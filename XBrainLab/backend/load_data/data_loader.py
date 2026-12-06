@@ -2,10 +2,10 @@
 
 from typing import TYPE_CHECKING
 
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import DataMismatchError
 
 from ..utils import validate_list_type, validate_type
-from .raw import Raw
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..study import Study

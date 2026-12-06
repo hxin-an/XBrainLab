@@ -10,15 +10,15 @@ from matplotlib.ticker import FuncFormatter
 from scipy import signal
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
-from XBrainLab.backend.dataset import Epochs
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
-from XBrainLab.backend.training.record import EvalRecord
-from XBrainLab.backend.training.record.eval import SaliencyProducerIdentity
-from XBrainLab.backend.training.saliency_artifact_integrity import (
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
     SaliencyIntegrityReason,
 )
+from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.training.record import EvalRecord
+from XBrainLab.backend.training.record.eval import SaliencyProducerIdentity
 from XBrainLab.backend.visualization import VisualizerType
 
 epoch_duration = 3

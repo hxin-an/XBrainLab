@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from XBrainLab.backend.services.dataset_state_service import DatasetDetachedReadPort
+from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
 
 from .commands import Command, QueryStateCommand
 from .errors import PreconditionError

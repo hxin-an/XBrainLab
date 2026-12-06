@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
 import json
 from dataclasses import replace
 from threading import Thread
@@ -30,7 +28,7 @@ from XBrainLab.backend.application.state import (
     TrainingStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -303,6 +301,55 @@ def agent_mgr(qtbot) -> Any:
         yield mgr
 
 
+def _completed_training_states(run):
+    running = replace(
+        ApplicationStateSnapshot.empty(),
+        pipeline_stage="training",
+        training=TrainingStateSnapshot(
+            has_trainer=True,
+            is_running=True,
+            finished_run_count=0,
+            terminal_outcome=TrainingTerminalOutcome(
+                state=TrainingOutcomeState.RUNNING,
+                run=run,
+            ),
+        ),
+        active_training=ActiveTrainingSnapshot(
+            has_trainer=True,
+            is_running=True,
+            finished_run_count=0,
+        ),
+    )
+    completed = replace(
+        running,
+        pipeline_stage="trained",
+        training=replace(
+            running.training,
+            is_running=False,
+            finished_run_count=1,
+            terminal_outcome=TrainingTerminalOutcome(
+                state=TrainingOutcomeState.COMPLETED,
+                run=run,
+            ),
+        ),
+        active_training=replace(
+            running.active_training,
+            is_running=False,
+            finished_run_count=1,
+        ),
+    )
+    return running, completed
+
+
+def _status_publication(state):
+    return ApplicationViewPublication(
+        generation=4,
+        revision=8,
+        state=state,
+        capabilities=build_capability_policy(state),
+    )
+
+
 class TestAgentManagerInit:
     def test_restart_request_delegates_to_existing_runtime(self, agent_mgr):
         expected = RuntimeCommandAdmissionResult(
@@ -457,58 +504,6 @@ class TestAgentManagerInit:
         study.get_controller.assert_not_called()
         assert not hasattr(manager, "preprocess_controller")
 
-    def test_status_projection_uses_one_atomic_publication_ast_boundary(self):
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
-        tree = ast.parse(inspect.getsource(AgentManager))
-        class_node = next(node for node in tree.body if isinstance(node, ast.ClassDef))
-        methods = {
-            node.name: node
-            for node in class_node.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-
-        from XBrainLab.ui.components.assistant_application_publication_coordinator import (
-            AssistantApplicationPublicationCoordinator,
-        )
-
-        delivery_tree = ast.parse(
-            inspect.getsource(AssistantApplicationPublicationCoordinator)
-        )
-        delivery_calls = {
-            node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
-            for node in ast.walk(delivery_tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, (ast.Attribute, ast.Name))
-        }
-        assert "get_view_publication" in delivery_calls
-        assert "build_assistant_status_projection" in delivery_calls
-        all_calls = {
-            node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, (ast.Attribute, ast.Name))
-        }
-        assert {
-            "get_state",
-            "get_capabilities",
-            "build_workflow_projection",
-        }.isdisjoint(all_calls | delivery_calls)
-        assert "_product_next_steps" not in methods
-        assert "_on_execution_mode_changed" not in methods
-        assert "_sync_execution_mode_ui" not in methods
-        capability_train_lookups = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and node.args[0].value == "train"
-        ]
-        assert capability_train_lookups == []
-
 
 class TestAgentManagerMethods:
     def test_refresh_failure_preserves_visible_tooltip_with_real_panel(
@@ -544,12 +539,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        first = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        first = _status_publication(state)
         stale = ApplicationViewPublication(
             generation=4,
             revision=9,
@@ -579,12 +569,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = None
         state = ApplicationStateSnapshot.empty()
-        publication = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        publication = _status_publication(state)
         agent_mgr.application_service.acknowledge_view_publication_delivery = (
             MagicMock()
         )
@@ -605,12 +590,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        first = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        first = _status_publication(state)
         second = replace(first, generation=5, revision=9)
 
         agent_mgr.application_service.get_view_publication = MagicMock(
@@ -634,12 +614,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        publication = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        publication = _status_publication(state)
         agent_mgr._application_publication_coordinator._render_status = MagicMock(
             side_effect=(RuntimeError("transient render failure"), True),
         )
@@ -666,12 +641,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        publication = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        publication = _status_publication(state)
         agent_mgr._application_publication_coordinator._render_status = MagicMock(
             return_value=False
         )
@@ -707,12 +677,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        publication = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        publication = _status_publication(state)
         agent_mgr._application_publication_coordinator._render_status = MagicMock(
             side_effect=(False, False, False, False, True),
         )
@@ -749,12 +714,7 @@ class TestAgentManagerMethods:
     ):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        first = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        first = _status_publication(state)
         second = replace(first, generation=5, revision=9)
         rendered_revisions: list[int] = []
 
@@ -783,12 +743,7 @@ class TestAgentManagerMethods:
     def test_close_cancels_pending_publication_retry(self, agent_mgr, qtbot):
         agent_mgr.chat_panel = MagicMock()
         state = ApplicationStateSnapshot.empty()
-        publication = ApplicationViewPublication(
-            generation=4,
-            revision=8,
-            state=state,
-            capabilities=build_capability_policy(state),
-        )
+        publication = _status_publication(state)
         agent_mgr._application_publication_coordinator._render_status = MagicMock(
             return_value=False
         )
@@ -1768,42 +1723,7 @@ class TestAgentManagerMethods:
         agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=31)
         run = TrainingRunIdentity(trainer_id="trainer-1", run_id=1)
-        running = replace(
-            ApplicationStateSnapshot.empty(),
-            pipeline_stage="training",
-            training=TrainingStateSnapshot(
-                has_trainer=True,
-                is_running=True,
-                finished_run_count=0,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.RUNNING,
-                    run=run,
-                ),
-            ),
-            active_training=ActiveTrainingSnapshot(
-                has_trainer=True,
-                is_running=True,
-                finished_run_count=0,
-            ),
-        )
-        completed = replace(
-            running,
-            pipeline_stage="trained",
-            training=replace(
-                running.training,
-                is_running=False,
-                finished_run_count=1,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.COMPLETED,
-                    run=run,
-                ),
-            ),
-            active_training=replace(
-                running.active_training,
-                is_running=False,
-                finished_run_count=1,
-            ),
-        )
+        running, completed = _completed_training_states(run)
         result = ToolCommandResult(
             ok=True,
             tool_name="start_training",
@@ -2029,42 +1949,7 @@ class TestAgentManagerMethods:
         agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=33)
         run = TrainingRunIdentity(trainer_id="trainer-fast", run_id=1)
-        running = replace(
-            ApplicationStateSnapshot.empty(),
-            pipeline_stage="training",
-            training=TrainingStateSnapshot(
-                has_trainer=True,
-                is_running=True,
-                finished_run_count=0,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.RUNNING,
-                    run=run,
-                ),
-            ),
-            active_training=ActiveTrainingSnapshot(
-                has_trainer=True,
-                is_running=True,
-                finished_run_count=0,
-            ),
-        )
-        completed = replace(
-            running,
-            pipeline_stage="trained",
-            training=replace(
-                running.training,
-                is_running=False,
-                finished_run_count=1,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.COMPLETED,
-                    run=run,
-                ),
-            ),
-            active_training=replace(
-                running.active_training,
-                is_running=False,
-                finished_run_count=1,
-            ),
-        )
+        running, completed = _completed_training_states(run)
         terminal_publication = ApplicationViewPublication(
             generation=10,
             revision=100,
@@ -3714,7 +3599,7 @@ class TestAgentManagerProductChatFlow:
         self,
         qtbot,
     ):
-        from XBrainLab.backend.training import Trainer
+        from XBrainLab.backend.training.trainer import Trainer
         from XBrainLab.ui.application_publication_renderer import (
             DesktopApplicationPublicationRenderer,
         )

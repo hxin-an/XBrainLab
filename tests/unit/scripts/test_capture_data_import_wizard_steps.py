@@ -8,11 +8,11 @@ import pytest
 from PIL import Image, ImageDraw
 from PyQt6.QtCore import QPoint, QSize
 
-import scripts.dev.capture_data_import_wizard_steps as capture_script
-from scripts.dev.capture_artifacts import (
+import scripts.validation.capture_data_import_wizard_steps as capture_script
+from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
-from scripts.dev.data_import_capture_contract import (
+from scripts.validation.data_import_capture_contract import (
     build_data_import_capture_manifest,
 )
 
@@ -99,7 +99,9 @@ def test_placement_mode_states_are_bound_in_the_root_manifest(tmp_path: Path) ->
         qt_platform="xcb",
     )
 
-    assert manifest["generator"] == ("scripts/dev/capture_data_import_wizard_steps.py")
+    assert manifest["generator"] == (
+        "scripts/validation/capture_data_import_wizard_steps.py"
+    )
     assert manifest["source_identity"]["commit_sha"]
     assert manifest["source_identity"]["head_tree_sha"]
     assert manifest["source_identity"]["source_digest"]

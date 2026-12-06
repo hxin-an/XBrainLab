@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import DatasetLifecyclePort
+from XBrainLab.backend.dataset.state import DatasetLifecyclePort
 
 from .commands import (
     Command,

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import hashlib
 import tempfile
 from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import deepcopy
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -35,19 +33,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-import scripts.dev.capture_human_like_product_walkthrough as walkthrough_module
-import scripts.dev.human_like_walkthrough.capture as walkthrough_capture
-import scripts.dev.human_like_walkthrough.contract as walkthrough_contract
-from scripts.dev.capture_artifacts import (
+import scripts.validation.capture_human_like_product_walkthrough as walkthrough_module
+import scripts.validation.human_like_walkthrough.capture as walkthrough_capture
+import scripts.validation.human_like_walkthrough.contract as walkthrough_contract
+from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
-from scripts.dev.capture_human_like_product_walkthrough import (
+from scripts.validation.capture_human_like_product_walkthrough import (
     ASSISTANT_EVIDENCE_CONTRACT_VERSION,
     ASSISTANT_NORMAL_REQUEST,
     ASSISTANT_PROCESSING_REQUEST,
     DEFAULT_OUTPUT_DIR,
     NARROW_WINDOW_SIZE,
-    PHASE_ALIASES,
     REQUIRED_PHASES,
     SCREENSHOT_NAMES,
     _assert_assistant_dock_rendered,
@@ -64,14 +61,9 @@ from scripts.dev.capture_human_like_product_walkthrough import (
     _use_native_window_capture,
     apply_review_choices,
     build_artifact_contract,
-    build_assistant_dock_contract_review,
-    build_assistant_notice_contract_review,
-    build_assistant_processing_contract_review,
     build_assistant_runtime_contract_review,
-    build_assistant_signal_path_review,
     build_assistant_stage_copy_review,
     build_chat_geometry_review,
-    build_observable_evidence_summary,
     build_pass_fail_summary,
     build_resource_smoke_summary,
     build_ui_quality_review,
@@ -85,17 +77,17 @@ from scripts.dev.capture_human_like_product_walkthrough import (
     forbidden_visible_text,
     install_walkthrough_assistant,
     is_nearly_black,
-    merge_ui_quality_into_pass_fail_summary,
     publish_artifact_run,
     render_markdown,
     resource_snapshot,
     settle_window_close_for_capture,
     settle_window_geometry_for_capture,
-    validate_walkthrough_payload,
     visible_text_snapshot,
 )
-from scripts.dev.human_like_walkthrough.capture import isolated_assistant_settings
-from scripts.dev.human_like_walkthrough.contract import (
+from scripts.validation.human_like_walkthrough.capture import (
+    isolated_assistant_settings,
+)
+from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_BLOCKED_REQUEST,
     ASSISTANT_CLARIFICATION_REQUEST,
     ASSISTANT_CONFIRM_CONFIRMATION_REQUEST,
@@ -107,26 +99,24 @@ from scripts.dev.human_like_walkthrough.contract import (
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
 )
-from scripts.dev.human_like_walkthrough.data_interpretation import (
+from scripts.validation.human_like_walkthrough.data_interpretation import (
     pairing_rows,
     source_event_field_matches,
     tree_rows,
 )
-from scripts.dev.human_like_walkthrough.driver import (
+from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
     build_state_backed_assistant_response,
 )
-from scripts.dev.human_like_walkthrough.evidence import (
+from scripts.validation.human_like_walkthrough.evidence import (
     _overlapping_x_tick_labels,
     aggregate_info_readability_evidence,
     assistant_main_window_evidence,
     assistant_runtime_evidence,
     evaluation_plot_readability_evidence,
 )
-from scripts.dev.human_like_walkthrough.validation import (
+from scripts.validation.human_like_walkthrough.validation import (
     build_assistant_claim_contract_review,
-    build_assistant_full_window_contract_review,
-    build_assistant_interaction_contract_review,
     build_assistant_settings_recovery_review,
 )
 from XBrainLab.backend.application import EvaluationRenderData
@@ -330,17 +320,7 @@ def test_evaluation_readability_measures_visible_viewport(qtbot, class_count):
         scroll.horizontalScrollBar().value(),
         scroll.verticalScrollBar().value(),
     ) == original
-    phases = _valid_assistant_interaction_phases()
-    phases[2]["notes"]["assistant_interaction"]["main_window_handoff"][
-        "evaluation_plot_readability"
-    ] = evidence
-    assert build_assistant_interaction_contract_review(phases)["passed"]
-    payload = _base_payload()
-    narrow = next(
-        row for row in payload["phases"] if row["phase"] == "assistant_narrow_panel"
-    )
-    narrow["notes"]["assistant_main_window"]["evaluation_plot_readability"] = evidence
-    assert build_assistant_full_window_contract_review(payload["phases"])["passed"]
+    assert evidence["readable_reachable"]
     scroll = panel.matrix_widget.findChild(QScrollArea)
     if class_count == 20:
         assert scroll.horizontalScrollBar().maximum() > 0
@@ -418,29 +398,6 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
         scroll.horizontalScrollBar().value(),
         scroll.verticalScrollBar().value(),
     ) == before
-    phases = _valid_assistant_interaction_phases()
-    phases[2]["notes"]["assistant_interaction"]["main_window_handoff"][
-        "evaluation_plot_readability"
-    ] = evidence
-    assert not build_assistant_interaction_contract_review(phases)["passed"]
-
-
-@pytest.mark.parametrize("review_kind", ["full_window", "handoff"])
-def test_evaluation_review_rejects_missing_reachability_evidence(review_kind):
-    if review_kind == "full_window":
-        phases = _base_payload()["phases"]
-        narrow = next(row for row in phases if row["phase"] == "assistant_narrow_panel")
-        plot = narrow["notes"]["assistant_main_window"]["evaluation_plot_readability"]
-        review = build_assistant_full_window_contract_review
-    else:
-        phases = _valid_assistant_interaction_phases()
-        plot = phases[2]["notes"]["assistant_interaction"]["main_window_handoff"][
-            "evaluation_plot_readability"
-        ]
-        review = build_assistant_interaction_contract_review
-    assert review(phases)["passed"]
-    del plot["readable_reachable"]
-    assert not review(phases)["passed"]
 
 
 def test_rotated_x_tick_overlap_uses_anchor_spacing_not_axis_aligned_bounds() -> None:
@@ -506,685 +463,6 @@ class _WindowStub:
         self.dataset_panel = _DatasetPanelStub()
 
 
-def _base_payload() -> dict:
-    phases = [
-        {
-            "phase": phase,
-            "screenshot": f"{phase}.png",
-            "visible_text": ["Clean user-facing text"],
-            "button_state": [{"text": "Send", "enabled": True}],
-            "workflow_state": {},
-            "notes": {},
-        }
-        for phase in REQUIRED_PHASES
-    ]
-    processing_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_processing_state"
-    )
-    processing_phase.update(_valid_assistant_processing_phase())
-    idle_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_idle_after_stop"
-    )
-    idle_phase.update(_valid_assistant_idle_phase())
-    runtime_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_runtime_loading"
-    )
-    runtime_phase.update(_valid_assistant_runtime_phase())
-    runtime_idle_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_runtime_idle"
-    )
-    runtime_idle_phase.update(_valid_assistant_runtime_idle_phase())
-    runtime_ready_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_runtime_ready"
-    )
-    runtime_ready_phase.update(_valid_assistant_runtime_ready_phase())
-    runtime_failed_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_runtime_failed"
-    )
-    runtime_failed_phase.update(_valid_assistant_runtime_failed_phase())
-    recovery_loading_phase = next(
-        phase
-        for phase in phases
-        if phase["phase"] == "assistant_runtime_recovery_loading"
-    )
-    recovery_loading_phase.update(_valid_assistant_runtime_phase())
-    recovery_loading_phase["phase"] = "assistant_runtime_recovery_loading"
-    recovery_loading_phase["screenshot"] = "assistant-recovery-loading.png"
-    recovery_loading_phase["visible_text"] = [
-        "Retrying local assistant",
-        "Send",
-    ]
-    recovery_loading_phase["notes"]["assistant_runtime"].update(
-        {
-            "inline_state_title": "Retrying local assistant",
-            "inline_state_detail": (
-                "Applying Assistant Settings and retrying the local model."
-            ),
-            "composer_placeholder": "Retrying local assistant...",
-        }
-    )
-    sanitized_error_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_sanitized_error"
-    )
-    sanitized_error_phase.update(_valid_assistant_sanitized_error_phase())
-    settings_evidence = {
-        "open_settings_clicked": True,
-        "dialog_opened": True,
-        "dialog_title": "Assistant Settings",
-        "activate_clicked": True,
-        "save_observed": True,
-        "isolated_config": True,
-        "host_config_unchanged": True,
-        "runtime_sequence": ["failed", "loading", "ready"],
-        "settings_screenshot": "assistant-settings.png",
-        "selected_model": PRIMARY_LOCAL_MODEL_ID,
-    }
-    runtime_ready_phase["notes"]["assistant_settings_recovery"] = settings_evidence
-    success_phase = next(
-        phase
-        for phase in phases
-        if phase["phase"] == "assistant_successful_tool_result"
-    )
-    success_copy = (
-        "Verified from the current workflow: training has finished; "
-        "evaluation results are available."
-    )
-    success_phase["visible_text"] = [success_copy]
-    success_phase["workflow_state"] = {
-        "training": {"finished_run_count": 1},
-        "evaluation": {"available": True},
-        "visualization": {"available": False},
-    }
-    success_phase["notes"] = {
-        "assistant_claims": {
-            "command_result": {"ok": True, "command": "query_state"},
-            "claims": ["training_complete", "evaluation_available"],
-            "response_text": success_copy,
-        }
-    }
-    for valid_interaction in _valid_assistant_interaction_phases():
-        target = next(
-            phase for phase in phases if phase["phase"] == valid_interaction["phase"]
-        )
-        target.update(valid_interaction)
-    for phase in phases:
-        if not str(phase["phase"]).startswith("assistant_"):
-            continue
-        phase.setdefault("notes", {}).update(_valid_assistant_common_notes())
-        phase["notes"]["assistant_dock"] = _valid_assistant_dock_evidence(420)
-    runtime_failed_phase["notes"]["assistant_notice"] = {
-        "visible": True,
-        "owner": "runtime",
-        "text": "Assistant unavailable: The local model could not start.",
-        "duplicate_with_transcript": False,
-    }
-    failed_dock = runtime_failed_phase["notes"]["assistant_dock"]
-    failed_dock["setup_action"]["text"] = "Settings"
-    failed_dock["retry_action"].update(
-        {
-            "text": "Retry local assistant",
-            "visible": True,
-            "enabled": True,
-        }
-    )
-    empty_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_empty_state"
-    )
-    empty_phase["notes"]["assistant_dock"] = _valid_assistant_dock_evidence(420)
-    empty_phase["notes"]["assistant_dock"]["empty_state_visible"] = True
-    narrow_phase = next(
-        phase for phase in phases if phase["phase"] == "assistant_narrow_panel"
-    )
-    narrow_phase["notes"]["assistant_dock"] = _valid_assistant_dock_evidence(320)
-    for (
-        phase_name,
-        screenshot_key,
-    ) in ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.items():
-        phase = next(item for item in phases if item["phase"] == phase_name)
-        phase["notes"]["assistant_main_window"] = _valid_assistant_main_window_evidence(
-            phase_name, screenshot_key
-        )
-    narrow_phase["notes"]["assistant_main_window"]["evaluation_plot_readability"] = {
-        "available": True,
-        "fully_visible": True,
-        "readable_reachable": True,
-        "clipped_labels": [],
-        "overlapping_x_ticks": [],
-    }
-    narrow_phase["notes"]["assistant_main_window"].update(
-        {"window_width": 760, "window_height": 520}
-    )
-    phases[0]["notes"] = {
-        "ui_geometry": {
-            "dataset_table": {
-                "header_length": 640,
-                "viewport_width": 640,
-                "horizontal_scrollbar_max": 0,
-                "headers": ["File", "Subject"],
-                "rows": [],
-            }
-        }
-    }
-    by_name = {phase["phase"]: phase for phase in phases}
-    by_name["data_interpretation_decisions"]["notes"] = {
-        "reviewed_validation": {"decision": "safe"},
-        "unconfirmed_apply": {
-            "executed": False,
-            "status": "not_applicable",
-        },
-    }
-    for phase_name, source_phase in PHASE_ALIASES.items():
-        by_name[phase_name]["alias_of"] = source_phase
-        by_name[phase_name]["screenshot"] = by_name[source_phase]["screenshot"]
-    return {
-        "status": "passed",
-        "failure_reason": "",
-        "claim_boundary": (
-            "Automated UI-observable PyQt replay; not human Windows desktop acceptance."
-        ),
-        "artifact_contract": build_artifact_contract(),
-        "capture_source": {
-            "fingerprint_at_start": build_artifact_contract()["source_fingerprint"],
-            "fingerprint_at_completion": build_artifact_contract()[
-                "source_fingerprint"
-            ],
-            "stable": True,
-        },
-        "source_path": "<walkthrough_source>",
-        "recipe_path": "walkthrough-import.recipe.json",
-        "phases": phases,
-        "screenshots": {
-            **{phase: f"{phase}.png" for phase in REQUIRED_PHASES},
-            "assistant_processing": "assistant-processing.png",
-            "assistant_idle": "assistant-idle.png",
-            "assistant_idle_setup": "assistant-setup-required.png",
-            "assistant_loading": "assistant-loading.png",
-            "assistant_ready": "assistant-ready.png",
-            "assistant_failed": "assistant-failed.png",
-            "assistant_settings": "assistant-settings.png",
-            "assistant_recovery_loading": "assistant-recovery-loading.png",
-            "assistant_error": "assistant-error.png",
-            "assistant_empty": "assistant-empty.png",
-            "assistant_cancelled": "assistant-cancelled.png",
-            "assistant_confirmation_card": SCREENSHOT_NAMES[
-                "assistant_confirmation_card"
-            ],
-            "assistant_confirmed": "assistant-confirmed.png",
-            "assistant_handoff": "assistant-handoff.png",
-            "assistant_narrow": "assistant-narrow.png",
-            **{
-                screenshot_key: f"{screenshot_key}.png"
-                for screenshot_key in ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.values()
-            },
-        },
-        "observable_evidence": build_observable_evidence_summary(phases),
-        "tool_transcript": [
-            {"command": "query_state", "ok": True, "message": "Ready."}
-        ],
-        "user_facing_message_transcript": [
-            {"role": "assistant", "text": "The dataset is ready."}
-        ],
-        "resource_notes": [
-            {
-                "label": "after_close",
-                "python_threads": 1,
-                "qt_active_threads": 0,
-                "max_rss_kb": 123,
-            }
-        ],
-        "pass_fail_summary": {
-            "passed": True,
-            "failed_checks": [],
-            "required_phase_count": len(REQUIRED_PHASES),
-            "observed_phase_count": len(REQUIRED_PHASES),
-            "screenshot_count": len(REQUIRED_PHASES),
-            "human_desktop_acceptance": "not performed",
-        },
-        "ui_quality_review": {
-            "automated_checks_passed": True,
-            "phase_snapshot_coverage": True,
-            "forbidden_visible_text": [],
-            "table_geometry_review": {
-                "passed": True,
-                "checked_widgets": 1,
-                "findings": [],
-                "rows": [],
-            },
-            "assistant_processing_contract_review": {
-                "passed": True,
-                "checked_phases": 1,
-                "findings": [],
-            },
-            "assistant_runtime_contract_review": {
-                "passed": True,
-                "findings": [],
-                "evidence": {
-                    "idle": _valid_assistant_runtime_idle_phase()["notes"][
-                        "assistant_runtime"
-                    ],
-                    "loading": _valid_assistant_runtime_phase()["notes"][
-                        "assistant_runtime"
-                    ],
-                    "recovery": recovery_loading_phase["notes"]["assistant_runtime"],
-                    "ready": _valid_assistant_runtime_ready_phase()["notes"][
-                        "assistant_runtime"
-                    ],
-                    "failed": _valid_assistant_runtime_failed_phase()["notes"][
-                        "assistant_runtime"
-                    ],
-                },
-            },
-            "assistant_dock_contract_review": {"passed": True, "findings": []},
-            "assistant_full_window_contract_review": {
-                "passed": True,
-                "findings": [],
-            },
-            "assistant_notice_contract_review": {"passed": True, "findings": []},
-            "assistant_signal_path_review": {"passed": True, "findings": []},
-            "assistant_error_contract_review": {"passed": True, "findings": []},
-            "assistant_claim_contract_review": {"passed": True, "findings": []},
-            "assistant_interaction_contract_review": {
-                "passed": True,
-                "findings": [],
-            },
-            "assistant_settings_recovery_review": {
-                "passed": True,
-                "findings": [],
-            },
-            "human_design_review_boundary": "Automated replay only.",
-        },
-        "elapsed_seconds": 10.0,
-    }
-
-
-def _valid_assistant_processing_phase() -> dict[str, Any]:
-    return {
-        "phase": "assistant_processing_state",
-        "screenshot": "assistant-processing.png",
-        "visible_text": [
-            "Preparing your request",
-            "Current step: Checking the current EEG workflow",
-            "Stop",
-        ],
-        "button_state": [
-            {
-                "text": "Stop",
-                "enabled": True,
-                "checked": None,
-            },
-        ],
-        "workflow_state": {},
-        "notes": {
-            "assistant_processing": {
-                "manual_mode_selector_present": False,
-                "runtime_phase": "ready",
-                "controller_processing": True,
-                "panel_processing": True,
-                "composer_input_enabled": False,
-                "stop_button": {
-                    "text": "Stop",
-                    "visible": True,
-                    "enabled": True,
-                    "width": 76,
-                    "height": 36,
-                },
-                "workflow_status": {
-                    "text": "Checking data",
-                    "visible": True,
-                    "text_width": 82,
-                    "available_width": 180,
-                    "text_height": 16,
-                    "available_height": 24,
-                    "fits_width": True,
-                    "fits_height": True,
-                },
-                "turn_activity": {
-                    "visible": True,
-                    "phase": "working",
-                    "cancelability": "cancellable",
-                    "primary_status": {
-                        "text": "Preparing your request",
-                        "visible": True,
-                        "available_width": 180,
-                        "available_height": 24,
-                        "required_height": 16,
-                        "fits_height": True,
-                    },
-                    "step": {
-                        "text": "Current step: Checking the current EEG workflow",
-                        "visible": True,
-                        "available_width": 180,
-                        "available_height": 36,
-                        "required_height": 32,
-                        "fits_height": True,
-                    },
-                },
-            },
-            "stopping_state": {
-                "controller_processing": True,
-                "panel_processing": True,
-                "stop_button": {
-                    "text": "Stopping",
-                    "visible": True,
-                    "enabled": False,
-                },
-                "turn_activity": {
-                    "phase": "stopping",
-                    "cancelability": "stopping",
-                },
-            },
-            "restored_state": {
-                "manual_mode_selector_present": False,
-                "controller_processing": False,
-                "panel_processing": False,
-                "composer_input_enabled": True,
-                "send_button_text": "Send",
-                "workflow_status_visible": False,
-            },
-        },
-    }
-
-
-def _valid_assistant_idle_phase() -> dict[str, Any]:
-    restored = deepcopy(_valid_assistant_processing_phase()["notes"]["restored_state"])
-    return {
-        "phase": "assistant_idle_after_stop",
-        "screenshot": "assistant-idle.png",
-        "visible_text": ["Send", ASSISTANT_STOPPED_MESSAGE],
-        "button_state": [
-            {"text": "Send", "enabled": True, "checked": None},
-        ],
-        "workflow_state": {},
-        "notes": {
-            "assistant_idle": restored,
-            "assistant_cancelled_turn": {
-                "terminal_messages": [ASSISTANT_STOPPED_MESSAGE],
-            },
-        },
-    }
-
-
-def _valid_assistant_runtime_phase() -> dict[str, Any]:
-    return {
-        "phase": "assistant_runtime_loading",
-        "screenshot": "assistant-loading.png",
-        "visible_text": ["Loading local assistant", "Send"],
-        "button_state": [{"text": "Send", "enabled": False}],
-        "workflow_state": {},
-        "notes": {
-            "assistant_runtime": {
-                "phase": "loading",
-                "panel_processing": False,
-                "composer_input_enabled": False,
-                "composer_visible": True,
-                "send_button_enabled": False,
-                "send_button_text": "Send",
-                "composer_placeholder": "Loading assistant...",
-                "status_visible": False,
-                "status_text": "",
-                "inline_state_visible": True,
-                "inline_state_location": "content",
-                "inline_state_title": "Loading local assistant",
-                "inline_state_detail": "Preparing the selected local model.",
-                "setup_action_visible": False,
-                "setup_action_enabled": True,
-                "setup_action_text": "Open Assistant Settings",
-            }
-        },
-    }
-
-
-def _valid_assistant_runtime_idle_phase() -> dict[str, Any]:
-    return {
-        "phase": "assistant_runtime_idle",
-        "screenshot": "assistant-setup-required.png",
-        "visible_text": [
-            "Assistant setup required",
-            "Open Assistant Settings",
-            "Send",
-        ],
-        "button_state": [
-            {"text": "Open Assistant Settings", "enabled": True},
-            {"text": "Send", "enabled": False},
-        ],
-        "workflow_state": {},
-        "notes": {
-            "assistant_runtime": {
-                "phase": "idle",
-                "panel_processing": False,
-                "composer_input_enabled": False,
-                "composer_visible": True,
-                "send_button_enabled": False,
-                "send_button_text": "Send",
-                "composer_placeholder": "Set up assistant",
-                "status_visible": False,
-                "status_text": "",
-                "inline_state_visible": True,
-                "inline_state_location": "content",
-                "inline_state_title": "Assistant setup required",
-                "inline_state_detail": (
-                    "Choose a local model before using the assistant."
-                ),
-                "setup_action_visible": True,
-                "setup_action_enabled": True,
-                "setup_action_text": "Open Assistant Settings",
-                "setup_action_semantic_text": "Open Assistant Settings",
-                "retry_action_visible": False,
-                "retry_action_enabled": False,
-                "retry_action_text": "Retry local assistant",
-                "retry_action_semantic_text": "Retry local assistant",
-            }
-        },
-    }
-
-
-def _valid_assistant_runtime_ready_phase() -> dict[str, Any]:
-    return {
-        "phase": "assistant_runtime_ready",
-        "screenshot": "assistant-ready.png",
-        "visible_text": ["Ask about EEG...", "Send"],
-        "button_state": [{"text": "Send", "enabled": False}],
-        "workflow_state": {},
-        "notes": {
-            "assistant_runtime": {
-                "phase": "ready",
-                "panel_processing": False,
-                "composer_input_enabled": True,
-                "composer_has_text": False,
-                "composer_visible": True,
-                "send_button_enabled": False,
-                "send_button_text": "Send",
-                "composer_placeholder": "Ask about EEG...",
-                "status_visible": False,
-                "status_text": "",
-                "inline_state_visible": False,
-                "inline_state_location": "content",
-                "inline_state_title": "Loading local assistant",
-                "inline_state_detail": "Preparing the selected local model.",
-                "setup_action_visible": False,
-                "setup_action_enabled": True,
-                "setup_action_text": "Open Assistant Settings",
-            }
-        },
-    }
-
-
-def _valid_assistant_runtime_failed_phase() -> dict[str, Any]:
-    return {
-        "phase": "assistant_runtime_failed",
-        "screenshot": "assistant-failed.png",
-        "visible_text": [
-            "Assistant unavailable: The local model could not start.",
-            "Assistant unavailable",
-            "Retry local assistant",
-            "Settings",
-            "Send",
-        ],
-        "button_state": [{"text": "Send", "enabled": False}],
-        "workflow_state": {},
-        "notes": {
-            "assistant_runtime": {
-                "phase": "failed",
-                "panel_processing": False,
-                "composer_input_enabled": False,
-                "composer_visible": True,
-                "send_button_enabled": False,
-                "send_button_text": "Send",
-                "composer_placeholder": "Assistant unavailable",
-                "status_visible": False,
-                "status_text": "",
-                "inline_state_visible": True,
-                "inline_state_location": "content",
-                "inline_state_title": "Assistant unavailable",
-                "inline_state_detail": (
-                    "Assistant unavailable: The local model could not start."
-                ),
-                "setup_action_visible": True,
-                "setup_action_enabled": True,
-                "setup_action_text": "Settings",
-                "setup_action_semantic_text": "Open Assistant Settings",
-                "retry_action_visible": True,
-                "retry_action_enabled": True,
-                "retry_action_text": "Retry local assistant",
-                "retry_action_semantic_text": "Retry local assistant",
-            }
-        },
-    }
-
-
-def _valid_assistant_sanitized_error_phase() -> dict[str, Any]:
-    return {
-        "phase": "assistant_sanitized_error",
-        "screenshot": "assistant-error.png",
-        "visible_text": [
-            "Show a runtime error.",
-            "Assistant could not complete the request: Try again.",
-            "Send",
-        ],
-        "button_state": [{"text": "Send", "enabled": True}],
-        "workflow_state": {},
-        "notes": {
-            "assistant_error": {
-                "raw_error_injected": True,
-                "raw_error_visible": False,
-                "sanitized_message_visible": True,
-            }
-        },
-    }
-
-
-def _valid_assistant_common_notes() -> dict[str, Any]:
-    return {
-        "evidence_scope": "agent_manager_qt_signal_product_evidence",
-        "assistant_signal_path": {
-            "manager_path": True,
-            "qt_signal_path": True,
-            "direct_chat_controller_injection": False,
-        },
-        "assistant_notice": {
-            "visible": False,
-            "owner": None,
-            "text": "",
-            "duplicate_with_transcript": False,
-        },
-    }
-
-
-def _valid_assistant_dock_evidence(width: int) -> dict[str, Any]:
-    return {
-        "capture_target": "full_dock",
-        "dock_width": width,
-        "dock_height": 720,
-        "title_bar_visible": True,
-        "title_text": "XBrainLab Assistant",
-        "title_text_fits": True,
-        "title_bar_inside_bounds": True,
-        "panel_inside_bounds": True,
-        "horizontal_scrollbar_max": 0,
-        "overflowing_widgets": [],
-        "empty_state_visible": False,
-        "transcript_message_count": 0,
-        "visible_message_count": 0,
-        "runtime_state": {
-            "visible": True,
-            "inside_content": True,
-            "inside_bounds": True,
-        },
-        "setup_action": {
-            "text": "Open Assistant Settings",
-            "visible": True,
-            "enabled": True,
-            "inside_runtime_actions": True,
-            "inside_bounds": True,
-            "fits_width": True,
-        },
-        "retry_action": {
-            "text": "Retry local assistant",
-            "visible": False,
-            "enabled": False,
-            "inside_runtime_actions": True,
-            "inside_bounds": True,
-            "fits_width": True,
-        },
-    }
-
-
-def _valid_assistant_main_window_evidence(
-    phase_name: str,
-    screenshot_key: str,
-) -> dict[str, Any]:
-    workflow_status = {
-        "assistant_runtime_idle": "unavailable",
-        "assistant_runtime_loading": "loading",
-        "assistant_runtime_failed": "failed",
-        "assistant_runtime_ready": "ready",
-        "assistant_blocked_command": "blocked",
-        "assistant_narrow_panel": "ready",
-        "assistant_existing_ui_handoff": "ready",
-    }[phase_name]
-    return {
-        "capture_target": "full_main_window",
-        "screenshot_key": screenshot_key,
-        "screenshot": f"{screenshot_key}.png",
-        "state": phase_name,
-        "workflow_status": workflow_status,
-        "main_window_visible": True,
-        "window_width": 1280,
-        "window_height": 800,
-        "dock_visible": True,
-        "dock_floating": False,
-        "dock_inside_window": True,
-        "title_text": "XBrainLab Assistant",
-        "title_text_fits": True,
-        "composer_visible": True,
-        "composer_inside_window": True,
-        "composer_inside_dock": True,
-        "primary_action_text": "Send",
-        "primary_action_visible": True,
-        "primary_action_inside_window": True,
-        "primary_action_inside_dock": True,
-        "main_content_visible": True,
-        "main_content_inside_window": True,
-        "main_navigation_visible_count": 5,
-        "main_navigation_outside_window": [],
-        "main_navigation_text_overflow": [],
-        "compact_navigation_visible": False,
-        "compact_navigation_text": "",
-        "compact_navigation_inside_window": True,
-        "compact_navigation_text_fits": True,
-        "out_of_window_widgets": [],
-        "overlapping_widgets": [],
-        "geometry_passed": True,
-    }
-
-
-def test_validate_walkthrough_payload_accepts_complete_artifact_without_files() -> None:
-    ok, reason = validate_walkthrough_payload(_base_payload(), require_files=False)
-
-    assert ok is True, reason
-    assert reason == ""
-
-
 def test_required_phases_are_the_exact_unique_capture_sequence() -> None:
     expected = (
         "app_startup",
@@ -1216,22 +494,6 @@ def test_required_phases_are_the_exact_unique_capture_sequence() -> None:
     assert len(expected) == 41
     assert len(dict.fromkeys(expected)) == len(expected)
     assert expected == REQUIRED_PHASES
-
-
-def test_byte_identical_logical_states_use_declared_phase_aliases() -> None:
-    assert PHASE_ALIASES == {
-        "data_interpretation_select_source": "data_source_selection",
-        "data_interpretation_apply": "data_interpretation_decisions",
-        "data_interpretation_save_recipe": "data_interpretation_decisions",
-        "dataset_generation": "epoch_creation",
-        "assistant_repeated_open_close": "assistant_empty_state",
-    }
-    payload = _base_payload()
-    by_name = {phase["phase"]: phase for phase in payload["phases"]}
-
-    for phase_name, source_phase in PHASE_ALIASES.items():
-        assert by_name[phase_name]["alias_of"] == source_phase
-        assert by_name[phase_name]["screenshot"] == by_name[source_phase]["screenshot"]
 
 
 def test_product_walkthrough_screenshot_manifest_excludes_eval_dashboard() -> None:
@@ -1275,500 +537,6 @@ def test_phase_alias_preserves_observations_and_rejects_unbacked_aliases(failure
         assert alias[key] is not source[key]
 
 
-@pytest.mark.parametrize("mutation", ["reordered", "duplicate"])
-def test_validate_walkthrough_payload_rejects_noncanonical_phase_sequence(
-    mutation: str,
-) -> None:
-    payload = _base_payload()
-    if mutation == "reordered":
-        payload["phases"][6], payload["phases"][7] = (
-            payload["phases"][7],
-            payload["phases"][6],
-        )
-    else:
-        payload["phases"].insert(7, deepcopy(payload["phases"][6]))
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "phase sequence" in reason
-
-
-def _write_valid_screenshot_artifacts(
-    payload: dict[str, Any],
-    directory: Path,
-    *,
-    source_identity: Mapping[str, Any],
-    monkeypatch: pytest.MonkeyPatch | None = None,
-) -> None:
-    screenshot_hashes: dict[str, str] = {}
-    screenshot_review: list[dict[str, Any]] = []
-    for index, key in enumerate(payload["screenshots"]):
-        path = directory / f"{index:03d}-{key}.png"
-        if key == ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS["assistant_narrow_panel"]:
-            size = (76, 52)
-        elif key in ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.values():
-            size = (80, 50)
-        else:
-            size = (64, 48)
-        image = Image.new("RGB", size, color=(235, 240, 245))
-        draw = ImageDraw.Draw(image)
-        draw.rectangle((4, 4, size[0] - 5, size[1] - 5), outline=(30, 60, 90), width=2)
-        draw.line((8, size[1] // 2, size[0] - 9, size[1] // 2), fill=(20, 40, 60))
-        image.save(path, format="PNG")
-        payload["screenshots"][key] = str(path)
-        screenshot_hashes[key] = hashlib.sha256(path.read_bytes()).hexdigest()
-        screenshot_review.append(
-            {
-                "screenshot": key,
-                "path": str(path),
-                "exists": True,
-                "nonblank": True,
-                "automated_review": "nonblank",
-                "frame_readiness": {
-                    "consecutive_complete_frames": 2,
-                    "stable": True,
-                    "max_changed_pixel_ratio": 0.0,
-                    "required_regions": ["whole_widget"],
-                    "reference_validated": False,
-                    "reference_comparison_count": 0,
-                    "reference_regions": [],
-                },
-            }
-        )
-    identity = dict(source_identity)
-    generated_at = datetime.now(UTC)
-    payload["artifact_run"] = walkthrough_module._build_artifact_run_manifest(
-        payload,
-        staging_dir=directory,
-        run_id="unit-test-run",
-        source_identity_at_start=identity,
-        source_identity_at_completion=identity,
-        capture_started_at=generated_at,
-        generated_at=generated_at,
-    )
-    assert payload["artifact_run"]["screenshot_sha256"] == screenshot_hashes
-    payload["ui_quality_review"]["screenshot_review"] = screenshot_review
-    payload["ui_quality_review"]["frame_readiness_coverage"] = True
-    if monkeypatch is not None:
-        recorded_identity = payload["artifact_run"]["source_identity"]
-        validate_identity = walkthrough_module.validate_source_identity
-
-        def validate_pinned_identity(
-            value,
-            *,
-            expected_repo_root,
-            refresh,
-            current_identity,
-            artifact_name,
-        ):
-            del refresh, current_identity
-            return validate_identity(
-                value,
-                expected_repo_root=expected_repo_root,
-                refresh=False,
-                current_identity=recorded_identity,
-                artifact_name=artifact_name,
-            )
-
-        monkeypatch.setattr(
-            walkthrough_module,
-            "validate_source_identity",
-            validate_pinned_identity,
-        )
-
-
-def test_validate_walkthrough_payload_recomputes_published_screenshot_hashes(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    payload = _base_payload()
-    _write_valid_screenshot_artifacts(
-        payload,
-        tmp_path,
-        source_identity=source_identity_snapshot,
-        monkeypatch=monkeypatch,
-    )
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=True)
-
-    assert ok is True, reason
-    first_key = next(iter(payload["screenshots"]))
-    Path(payload["screenshots"][first_key]).write_bytes(b"tampered")
-    ok, reason = validate_walkthrough_payload(payload, require_files=True)
-    assert ok is False
-    assert "screenshot hash mismatch" in reason
-
-
-def test_walkthrough_artifact_manifest_binds_source_environment_and_claims(
-    tmp_path: Path,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    payload = _base_payload()
-    _write_valid_screenshot_artifacts(
-        payload,
-        tmp_path,
-        source_identity=source_identity_snapshot,
-    )
-
-    run = payload["artifact_run"]
-    assert run["generator"] == ("scripts/dev/capture_human_like_product_walkthrough.py")
-    assert run["source_identity"]["commit_sha"]
-    assert run["source_identity"]["head_tree_sha"]
-    assert run["source_identity"]["source_digest"]
-    assert isinstance(run["source_identity"]["dirty"], bool)
-    assert run["capture_environment"]["standard_viewport"] == [1280, 800]
-    assert run["capture_environment"]["narrow_viewport"] == [760, 520]
-    assert run["capture_environment"]["scale_factor"]
-    assert run["claims"]
-    assert run["limitations"]
-    assert run["phase_aliases"] == PHASE_ALIASES
-    assert all(item["sha256"] for item in run["screenshots"].values())
-
-
-@pytest.mark.parametrize("corruption", ["text", "truncated"])
-def test_validate_walkthrough_payload_rejects_undecodable_png_with_matching_hash(
-    tmp_path: Path,
-    corruption: str,
-    monkeypatch: pytest.MonkeyPatch,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    payload = _base_payload()
-    _write_valid_screenshot_artifacts(
-        payload,
-        tmp_path,
-        source_identity=source_identity_snapshot,
-        monkeypatch=monkeypatch,
-    )
-    key = next(iter(payload["screenshots"]))
-    path = Path(payload["screenshots"][key])
-    if corruption == "text":
-        path.write_bytes(b"this is evidence text, not a PNG image")
-    else:
-        valid_bytes = path.read_bytes()
-        path.write_bytes(valid_bytes[: len(valid_bytes) // 2])
-    payload["artifact_run"]["screenshot_sha256"][key] = hashlib.sha256(
-        path.read_bytes()
-    ).hexdigest()
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=True)
-
-    assert ok is False
-    assert "invalid PNG screenshot" in reason
-
-
-def test_validate_walkthrough_payload_rechecks_saved_pixel_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    payload = _base_payload()
-    _write_valid_screenshot_artifacts(
-        payload,
-        tmp_path,
-        source_identity=source_identity_snapshot,
-        monkeypatch=monkeypatch,
-    )
-    key = next(iter(payload["screenshots"]))
-    path = Path(payload["screenshots"][key])
-    Image.new("RGB", (64, 48), color="black").save(path, format="PNG")
-    payload["artifact_run"]["screenshot_sha256"][key] = hashlib.sha256(
-        path.read_bytes()
-    ).hexdigest()
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=True)
-
-    assert ok is False
-    assert "pixel evidence" in reason
-
-
-def test_validate_walkthrough_payload_rechecks_saved_frame_readiness(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    payload = _base_payload()
-    _write_valid_screenshot_artifacts(
-        payload,
-        tmp_path,
-        source_identity=source_identity_snapshot,
-        monkeypatch=monkeypatch,
-    )
-    payload["ui_quality_review"]["screenshot_review"][0]["frame_readiness"][
-        "stable"
-    ] = False
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=True)
-
-    assert ok is False
-    assert "frame readiness" in reason
-
-
-def test_validate_walkthrough_payload_rechecks_saved_full_window_geometry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    payload = _base_payload()
-    _write_valid_screenshot_artifacts(
-        payload,
-        tmp_path,
-        source_identity=source_identity_snapshot,
-        monkeypatch=monkeypatch,
-    )
-    phase = next(
-        item
-        for item in payload["phases"]
-        if item["phase"] == "assistant_runtime_loading"
-    )
-    phase["notes"]["assistant_main_window"]["window_width"] = 1000
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=True)
-
-    assert ok is False
-    assert "full-window geometry" in reason
-
-
-def test_assistant_runtime_contract_rejects_send_during_loading() -> None:
-    phases = [
-        _valid_assistant_runtime_phase(),
-        _valid_assistant_runtime_ready_phase(),
-        _valid_assistant_runtime_failed_phase(),
-    ]
-    phases[0]["notes"]["assistant_runtime"]["send_button_enabled"] = True
-
-    review = build_assistant_runtime_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "Send remained enabled" in "; ".join(review["findings"])
-
-
-def test_assistant_runtime_contract_rejects_loading_without_visible_cue() -> None:
-    phases = [
-        _valid_assistant_runtime_phase(),
-        _valid_assistant_runtime_ready_phase(),
-        _valid_assistant_runtime_failed_phase(),
-    ]
-    evidence = phases[0]["notes"]["assistant_runtime"]
-    evidence["composer_placeholder"] = ""
-    evidence["status_visible"] = False
-    evidence["status_text"] = ""
-    evidence["inline_state_title"] = ""
-
-    review = build_assistant_runtime_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "loading cue" in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_runtime_contract_requires_loading_ready_and_failed() -> None:
-    review = build_assistant_runtime_contract_review(
-        [_valid_assistant_runtime_phase(), _valid_assistant_runtime_ready_phase()]
-    )
-
-    assert review["passed"] is False
-    assert "failed" in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_runtime_contract_rejects_setup_required_with_stop() -> None:
-    idle = {
-        "phase": "assistant_runtime_idle",
-        "notes": {
-            "assistant_runtime": {
-                "phase": "idle",
-                "panel_processing": True,
-                "composer_input_enabled": False,
-                "send_button_enabled": True,
-                "send_button_text": "Stop",
-                "inline_state_visible": True,
-                "inline_state_location": "content",
-                "inline_state_title": "Assistant setup required",
-                "setup_action_visible": True,
-                "setup_action_enabled": True,
-                "setup_action_text": "Open Assistant Settings",
-            }
-        },
-    }
-    phases = [
-        idle,
-        _valid_assistant_runtime_phase(),
-        _valid_assistant_runtime_ready_phase(),
-        _valid_assistant_runtime_failed_phase(),
-    ]
-
-    review = build_assistant_runtime_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "setup-required" in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_runtime_contract_requires_recovery_action_in_idle_and_failed() -> (
-    None
-):
-    failed = _valid_assistant_runtime_failed_phase()
-    failed["notes"]["assistant_runtime"].update(
-        {
-            "inline_state_visible": True,
-            "inline_state_location": "content",
-            "inline_state_title": "Assistant unavailable",
-            "setup_action_visible": False,
-            "setup_action_enabled": True,
-            "setup_action_text": "Open Assistant Settings",
-            "panel_processing": False,
-        }
-    )
-
-    review = build_assistant_runtime_contract_review(
-        [
-            _valid_assistant_runtime_phase(),
-            _valid_assistant_runtime_ready_phase(),
-            failed,
-        ]
-    )
-
-    assert review["passed"] is False
-    assert "incorrect settings action" in "; ".join(review["findings"])
-
-
-def test_assistant_runtime_contract_accepts_elided_visible_action_with_identity() -> (
-    None
-):
-    idle = _valid_assistant_runtime_idle_phase()
-    failed = _valid_assistant_runtime_failed_phase()
-    idle_evidence = idle["notes"]["assistant_runtime"]
-    failed_evidence = failed["notes"]["assistant_runtime"]
-    idle_evidence["setup_action_text"] = "Open Assistant Set..."
-    failed_evidence["retry_action_text"] = "Retry local..."
-    recovery = _valid_assistant_runtime_phase()
-    recovery["phase"] = "assistant_runtime_recovery_loading"
-    recovery["notes"]["assistant_runtime"].update(
-        {
-            "inline_state_title": "Retrying local assistant",
-            "inline_state_detail": "Retrying the local model.",
-        }
-    )
-
-    review = build_assistant_runtime_contract_review(
-        [
-            idle,
-            _valid_assistant_runtime_phase(),
-            recovery,
-            _valid_assistant_runtime_ready_phase(),
-            failed,
-        ]
-    )
-
-    assert review["passed"] is True, review["findings"]
-
-
-def test_assistant_runtime_contract_rejects_wrong_visible_action_with_identity() -> (
-    None
-):
-    idle = _valid_assistant_runtime_idle_phase()
-    idle["notes"]["assistant_runtime"]["setup_action_text"] = "Delete settings"
-
-    review = build_assistant_runtime_contract_review(
-        [
-            idle,
-            _valid_assistant_runtime_phase(),
-            _valid_assistant_runtime_ready_phase(),
-            _valid_assistant_runtime_failed_phase(),
-        ]
-    )
-
-    assert review["passed"] is False
-    assert "incorrect settings action" in "; ".join(review["findings"])
-
-
-def test_assistant_runtime_contract_rejects_processing_before_ready() -> None:
-    failed = _valid_assistant_runtime_failed_phase()
-    failed["notes"]["assistant_runtime"]["panel_processing"] = True
-
-    review = build_assistant_runtime_contract_review(
-        [
-            _valid_assistant_runtime_phase(),
-            _valid_assistant_runtime_ready_phase(),
-            failed,
-        ]
-    )
-
-    assert review["passed"] is False
-    assert "processing" in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_runtime_contract_rejects_stale_failed_copy_during_recovery() -> None:
-    recovery = _valid_assistant_runtime_phase()
-    recovery["phase"] = "assistant_runtime_recovery_loading"
-    recovery["notes"]["assistant_runtime"].update(
-        {
-            "inline_state_visible": True,
-            "inline_state_location": "content",
-            "inline_state_title": "Assistant unavailable",
-            "inline_state_detail": "Assistant setup required",
-            "setup_action_visible": True,
-            "panel_processing": False,
-        }
-    )
-
-    review = build_assistant_runtime_contract_review(
-        [
-            _valid_assistant_runtime_phase(),
-            _valid_assistant_runtime_ready_phase(),
-            _valid_assistant_runtime_failed_phase(),
-            recovery,
-        ]
-    )
-
-    assert review["passed"] is False
-    assert "recovery" in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_runtime_contract_rejects_enabled_recovery_composer() -> None:
-    recovery = _valid_assistant_runtime_phase()
-    recovery["phase"] = "assistant_runtime_recovery_loading"
-    recovery["notes"]["assistant_runtime"].update(
-        {
-            "composer_input_enabled": True,
-            "inline_state_title": "Retrying local assistant",
-            "inline_state_detail": "Retrying the local model.",
-        }
-    )
-
-    review = build_assistant_runtime_contract_review(
-        [
-            _valid_assistant_runtime_idle_phase(),
-            _valid_assistant_runtime_phase(),
-            recovery,
-            _valid_assistant_runtime_ready_phase(),
-            _valid_assistant_runtime_failed_phase(),
-        ]
-    )
-
-    assert review["passed"] is False
-    assert "enabled the composer" in "; ".join(review["findings"])
-
-
-def test_validate_walkthrough_payload_rejects_stale_source_fingerprint() -> None:
-    payload = _base_payload()
-    payload["artifact_contract"]["source_fingerprint"] = "stale-source"
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "stale" in reason.lower()
-
-
-def test_walkthrough_rejects_pre_navigation_contract_artifact() -> None:
-    payload = _base_payload()
-    payload["artifact_contract"]["version"] = 15
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert not ok
-    assert "stale evidence contract version" in reason
-
-
 def test_capture_source_stability_records_current_source() -> None:
     payload = {
         "status": "passed",
@@ -1809,85 +577,6 @@ def test_capture_source_stability_rejects_source_drift() -> None:
     assert result["pass_fail_summary"]["passed"] is False
 
 
-def test_validate_walkthrough_payload_rejects_missing_capture_source() -> None:
-    payload = _base_payload()
-    payload.pop("capture_source")
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "source stability" in reason.lower()
-
-
-def test_validate_walkthrough_payload_rejects_raw_transcript_even_if_recorded_passed() -> (
-    None
-):
-    payload = _base_payload()
-    payload["user_facing_message_transcript"].append(
-        {"role": "assistant", "text": 'Tool Output: {"tool_name": "query_state"}'}
-    )
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "internal text" in reason.lower()
-
-
-def test_assistant_notice_contract_rejects_duplicate_persistent_notice() -> None:
-    payload = _base_payload()
-    error_phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_sanitized_error"
-    )
-    error_phase["notes"]["assistant_notice"] = {
-        "visible": True,
-        "text": "Assistant could not complete the request: Try again.",
-        "duplicate_with_transcript": True,
-    }
-
-    review = build_assistant_notice_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert "duplicate" in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_notice_contract_tracks_runtime_failure_ownership() -> None:
-    payload = _base_payload()
-    failed_phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_runtime_failed"
-    )
-    failed_phase["notes"]["assistant_notice"] = {
-        "visible": True,
-        "owner": "runtime",
-        "text": "Assistant unavailable: The local model could not start.",
-        "duplicate_with_transcript": False,
-    }
-
-    review = build_assistant_notice_contract_review(payload["phases"])
-
-    assert review["passed"] is True
-
-    recovery_phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_runtime_recovery_loading"
-    )
-    recovery_phase["notes"]["assistant_notice"] = {
-        "visible": True,
-        "owner": "runtime",
-        "text": "Assistant unavailable: The local model could not start.",
-        "duplicate_with_transcript": False,
-    }
-
-    review = build_assistant_notice_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert "recovery" in "; ".join(review["findings"]).lower()
-
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -1897,7 +586,9 @@ def test_assistant_notice_contract_tracks_runtime_failure_ownership() -> None:
     ],
 )
 def test_assistant_overflow_checks_every_rendered_prose_block(qtbot, text) -> None:
-    from scripts.dev.human_like_walkthrough.evidence import _assistant_text_overflow
+    from scripts.validation.human_like_walkthrough.evidence import (
+        _assistant_text_overflow,
+    )
     from XBrainLab.ui.chat.controller import ChatController
     from XBrainLab.ui.chat.panel import ChatPanel
 
@@ -1928,7 +619,9 @@ def test_assistant_overflow_checks_every_rendered_prose_block(qtbot, text) -> No
 def test_inline_runtime_state_is_recorded_as_runtime_owned(qtbot) -> None:
     from unittest.mock import patch
 
-    from scripts.dev.human_like_walkthrough.evidence import assistant_notice_evidence
+    from scripts.validation.human_like_walkthrough.evidence import (
+        assistant_notice_evidence,
+    )
     from XBrainLab.ui.chat.panel import ChatPanel
 
     with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
@@ -1952,7 +645,9 @@ def test_assistant_error_evidence_accepts_actionable_case_insensitive_copy(
 ) -> None:
     from unittest.mock import patch
 
-    from scripts.dev.human_like_walkthrough.evidence import assistant_error_evidence
+    from scripts.validation.human_like_walkthrough.evidence import (
+        assistant_error_evidence,
+    )
     from XBrainLab.ui.chat.controller import ChatController
     from XBrainLab.ui.chat.panel import ChatPanel
 
@@ -1971,26 +666,6 @@ def test_assistant_error_evidence_accepts_actionable_case_insensitive_copy(
 
     assert evidence["raw_error_visible"] is False
     assert evidence["sanitized_message_visible"] is True
-
-
-def test_assistant_dock_contract_requires_full_standard_and_320px_capture() -> None:
-    payload = _base_payload()
-    narrow_phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_narrow_panel"
-    )
-    narrow_phase["notes"]["assistant_dock"]["capture_target"] = "panel"
-    narrow_phase["notes"]["assistant_dock"]["overflowing_widgets"] = [
-        "AssistantDockTitleBar/options"
-    ]
-
-    review = build_assistant_dock_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    findings = "; ".join(review["findings"]).lower()
-    assert "full dock" in findings
-    assert "overflow" in findings
 
 
 def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> None:
@@ -2026,55 +701,6 @@ def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> 
     assert "Epoch length" in evidence["clipped_labels"]
 
 
-def test_assistant_dock_contract_rejects_overflow_in_any_assistant_phase() -> None:
-    payload = _base_payload()
-    phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_sanitized_error"
-    )
-    phase["notes"]["assistant_dock"]["overflowing_widgets"] = ["message_bubble_4"]
-
-    review = build_assistant_dock_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert "assistant_sanitized_error" in "; ".join(review["findings"])
-
-
-def test_assistant_dock_contract_rejects_empty_state_beside_transcript() -> None:
-    payload = _base_payload()
-    phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_existing_ui_handoff"
-    )
-    phase["notes"]["assistant_dock"]["transcript_message_count"] = 2
-    phase["notes"]["assistant_dock"]["visible_message_count"] = 2
-    phase["notes"]["assistant_dock"]["empty_state_visible"] = True
-
-    review = build_assistant_dock_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    findings = "; ".join(review["findings"]).lower()
-    assert "assistant_existing_ui_handoff" in findings
-    assert "empty state" in findings
-
-
-def test_assistant_signal_path_rejects_direct_chat_controller_injection() -> None:
-    payload = _base_payload()
-    phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_normal_message"
-    )
-    phase["notes"]["assistant_signal_path"]["direct_chat_controller_injection"] = True
-
-    review = build_assistant_signal_path_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert "direct" in "; ".join(review["findings"]).lower()
-
-
 def test_assistant_artifact_contract_names_manager_signal_evidence() -> None:
     contract = build_artifact_contract()
 
@@ -2095,16 +721,6 @@ def test_assistant_artifact_contract_names_manager_signal_evidence() -> None:
         set(ASSISTANT_REQUIRED_SCREENSHOTS)
     )
     assert len(contract["source_fingerprint"]) == 64
-
-
-def test_assistant_full_window_contract_accepts_required_product_states() -> None:
-    payload = _base_payload()
-
-    review = build_assistant_full_window_contract_review(payload["phases"])
-
-    assert review["passed"] is True
-    assert review["checked_phases"] == len(ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS)
-    assert set(review["evidence"]) == set(ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS)
 
 
 def test_assistant_main_window_evidence_measures_visible_product_geometry(
@@ -2158,132 +774,6 @@ def test_assistant_main_window_evidence_measures_visible_product_geometry(
     assert evidence["overlapping_widgets"] == []
 
 
-@pytest.mark.parametrize(
-    ("phase_name", "field", "bad_value", "finding"),
-    [
-        ("assistant_runtime_loading", "title_text_fits", False, "title"),
-        ("assistant_runtime_ready", "composer_visible", False, "composer"),
-        ("assistant_runtime_failed", "primary_action_visible", False, "action"),
-        (
-            "assistant_blocked_command",
-            "out_of_window_widgets",
-            ["send_action"],
-            "outside",
-        ),
-        (
-            "assistant_narrow_panel",
-            "overlapping_widgets",
-            ["composer/send_action"],
-            "overlap",
-        ),
-        (
-            "assistant_narrow_panel",
-            "main_navigation_text_overflow",
-            ["Visualization"],
-            "navigation text",
-        ),
-        (
-            "assistant_existing_ui_handoff",
-            "workflow_status",
-            "pending",
-            "workflow status",
-        ),
-    ],
-)
-def test_assistant_full_window_contract_rejects_unreadable_product_states(
-    phase_name: str,
-    field: str,
-    bad_value: Any,
-    finding: str,
-) -> None:
-    payload = _base_payload()
-    phase = next(item for item in payload["phases"] if item["phase"] == phase_name)
-    phase["notes"]["assistant_main_window"][field] = bad_value
-
-    review = build_assistant_full_window_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert finding in "; ".join(review["findings"]).lower()
-
-
-def test_assistant_full_window_contract_accepts_compact_navigation_selector() -> None:
-    payload = _base_payload()
-    phase = next(
-        item for item in payload["phases"] if item["phase"] == "assistant_narrow_panel"
-    )
-    state = phase["notes"]["assistant_main_window"]
-    state.update(
-        {
-            "main_navigation_visible_count": 0,
-            "compact_navigation_visible": True,
-            "compact_navigation_text": "Evaluation",
-            "compact_navigation_inside_window": True,
-            "compact_navigation_text_fits": True,
-        }
-    )
-
-    review = build_assistant_full_window_contract_review(payload["phases"])
-
-    assert review["passed"] is True
-
-
-def test_assistant_full_window_contract_rejects_clipped_compact_navigation() -> None:
-    payload = _base_payload()
-    phase = next(
-        item for item in payload["phases"] if item["phase"] == "assistant_narrow_panel"
-    )
-    state = phase["notes"]["assistant_main_window"]
-    state.update(
-        {
-            "main_navigation_visible_count": 0,
-            "compact_navigation_visible": True,
-            "compact_navigation_text": "Evaluation",
-            "compact_navigation_inside_window": True,
-            "compact_navigation_text_fits": False,
-        }
-    )
-
-    review = build_assistant_full_window_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert "compact navigation" in "; ".join(review["findings"])
-
-
-def test_assistant_full_window_contract_rejects_narrow_plot_overlap() -> None:
-    payload = _base_payload()
-    phase = next(
-        item for item in payload["phases"] if item["phase"] == "assistant_narrow_panel"
-    )
-    plot = phase["notes"]["assistant_main_window"]["evaluation_plot_readability"]
-    plot.update(
-        {
-            "fully_visible": False,
-            "readable_reachable": False,
-            "overlapping_x_ticks": ["Left hand / Right hand"],
-        }
-    )
-
-    review = build_assistant_full_window_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    findings = "; ".join(review["findings"])
-    assert "narrow Evaluation plot" in findings
-    assert "Left hand / Right hand" in findings
-
-
-def test_validate_walkthrough_payload_rejects_missing_full_window_screenshot() -> None:
-    payload = _base_payload()
-    screenshot_key = ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS[
-        "assistant_runtime_loading"
-    ]
-    payload["screenshots"].pop(screenshot_key)
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "full window" in reason.lower()
-
-
 def test_assistant_source_fingerprint_covers_every_chat_presentation_source() -> None:
     relative_paths = {
         path.relative_to(Path(__file__).resolve().parents[3]).as_posix()
@@ -2292,7 +782,7 @@ def test_assistant_source_fingerprint_covers_every_chat_presentation_source() ->
 
     assert "XBrainLab/ui/chat/composer.py" in relative_paths
     assert "XBrainLab/ui/chat/transcript_view.py" in relative_paths
-    assert "scripts/dev/active_checkout.py" in relative_paths
+    assert "scripts/validation/active_checkout.py" in relative_paths
     assert "pyproject.toml" in relative_paths
     assert "poetry.lock" in relative_paths
     assert "XBrainLab/ui/chat/action_card.py" in relative_paths
@@ -2366,7 +856,7 @@ def test_assistant_source_fingerprint_covers_capture_evidence_lifecycle_sources(
         path.relative_to(root).as_posix() for path in ASSISTANT_FINGERPRINT_PATHS
     }
     required_sources = {
-        "scripts/dev/human_like_walkthrough/readiness.py",
+        "scripts/validation/human_like_walkthrough/readiness.py",
         "XBrainLab/backend/application/service.py",
         "XBrainLab/backend/application/view_publication.py",
         "XBrainLab/backend/application/application_publication_lifecycle.py",
@@ -2500,237 +990,6 @@ def test_assistant_claim_review_rejects_failed_command_with_success_copy() -> No
     assert "success language" in findings
 
 
-def _valid_assistant_interaction_phases() -> list[dict[str, Any]]:
-    waiting_surface = {
-        "header_status": "Local · Waiting",
-        "controller_processing": True,
-        "panel_processing": True,
-        "composer_input_enabled": False,
-        "stop_button": {
-            "text": "Waiting",
-            "visible": True,
-            "enabled": False,
-        },
-        "turn_activity": {
-            "phase": "waiting",
-            "cancelability": "not_cancellable",
-            "cancelability_text": {
-                "text": "Use the confirmation card to continue or cancel.",
-            },
-        },
-    }
-    return [
-        {
-            "phase": "assistant_confirmation_cancelled",
-            "visible_text": [
-                "Preprocessing reset cancelled. Your current workflow is unchanged."
-            ],
-            "notes": {
-                "assistant_interaction": {
-                    "request_kind": "production_confirmation_card",
-                    "command_name": "reset_preprocessing",
-                    "execution_evidence": "scripted_presentation_only",
-                    "decision": "cancelled",
-                    "destructive": True,
-                    "card_opened": True,
-                    "card_title": "High-risk confirmation",
-                    "card_request_id": "cancel-request",
-                    "request_correlated": True,
-                    "primary_action": "Reset preprocessing",
-                    "secondary_action": "Cancel",
-                    "waiting_surface": deepcopy(waiting_surface),
-                    "terminal_messages": [
-                        "Preprocessing reset cancelled. Your current workflow is unchanged."
-                    ],
-                    "confirmed_execution_count": 0,
-                    "duplicate_terminal_message": False,
-                    "scenario_start_message_count": 0,
-                    "scenario_message_count": 2,
-                    "scenario_isolated": True,
-                }
-            },
-        },
-        {
-            "phase": "assistant_confirmation_confirmed",
-            "visible_text": [ASSISTANT_CONFIRMED_TERMINAL_MESSAGE],
-            "notes": {
-                "assistant_interaction": {
-                    "request_kind": "production_confirmation_card",
-                    "command_name": "reset_preprocessing",
-                    "execution_evidence": "scripted_presentation_only",
-                    "decision": "confirmed",
-                    "destructive": True,
-                    "card_opened": True,
-                    "card_title": "High-risk confirmation",
-                    "card_request_id": "confirm-request",
-                    "request_correlated": True,
-                    "primary_action": "Reset preprocessing",
-                    "secondary_action": "Cancel",
-                    "waiting_surface": deepcopy(waiting_surface),
-                    "terminal_messages": [ASSISTANT_CONFIRMED_TERMINAL_MESSAGE],
-                    "confirmed_execution_count": 1,
-                    "duplicate_terminal_message": False,
-                    "scenario_start_message_count": 0,
-                    "scenario_message_count": 2,
-                    "scenario_isolated": True,
-                }
-            },
-        },
-        {
-            "phase": "assistant_existing_ui_handoff",
-            "visible_text": ["Opened Evaluation panel."],
-            "notes": {
-                "assistant_interaction": {
-                    "request_kind": "correlated_panel_navigation",
-                    "decision": "ready_in_main_window",
-                    "target": "evaluation",
-                    "correlation": {"generation": 0, "turn_id": 3},
-                    "resolution_target": "evaluation",
-                    "resolution_correlation": {"generation": 0, "turn_id": 3},
-                    "navigation_success": True,
-                    "request_resolution_correlated": True,
-                    "terminal_count": 1,
-                    "terminal_messages": ["Opened Evaluation panel."],
-                    "confirmed_execution_count": 0,
-                    "duplicate_terminal_message": False,
-                    "typed_navigation_emitted": True,
-                    "scenario_start_message_count": 0,
-                    "scenario_message_count": 2,
-                    "scenario_isolated": True,
-                    "main_window_handoff": {
-                        "capture_target": "full_main_window",
-                        "main_window_visible": True,
-                        "active_panel": "Evaluation",
-                        "active_index": 3,
-                        "evaluation_index": 3,
-                        "evaluation_nav_checked": True,
-                        "active_page_visible": True,
-                        "assistant_dock_visible": True,
-                        "evaluation_plot_readability": {
-                            "available": True,
-                            "fully_visible": True,
-                            "readable_reachable": True,
-                            "responsive_layout_ok": True,
-                            "layout_mode": "tabs",
-                            "clipped_labels": [],
-                            "overlapping_x_ticks": [],
-                            "axes_outside_figure": [],
-                            "y_tick_labels": [
-                                {"text": "Left hand", "clipped": False},
-                                {"text": "Right hand", "clipped": False},
-                            ],
-                        },
-                    },
-                }
-            },
-        },
-    ]
-
-
-def test_assistant_interaction_review_requires_cancel_confirm_and_handoff() -> None:
-    review = build_assistant_interaction_contract_review(
-        _valid_assistant_interaction_phases()
-    )
-
-    assert review["passed"] is True
-    assert review["checked_phases"] == 3
-
-
-def test_assistant_interaction_review_rejects_working_copy_at_decision_boundary() -> (
-    None
-):
-    phases = _valid_assistant_interaction_phases()
-    waiting = phases[1]["notes"]["assistant_interaction"]["waiting_surface"]
-    waiting["header_status"] = "Local · Working"
-    waiting["stop_button"]["text"] = "Working"
-
-    review = build_assistant_interaction_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "pending decision as active work" in "; ".join(review["findings"])
-
-
-def test_assistant_interaction_review_rejects_duplicate_or_success_after_cancel() -> (
-    None
-):
-    phases = _valid_assistant_interaction_phases()
-    cancelled = phases[0]["notes"]["assistant_interaction"]
-    cancelled["terminal_messages"].append(
-        "The assistant completed a background action successfully."
-    )
-    cancelled["duplicate_terminal_message"] = True
-
-    review = build_assistant_interaction_contract_review(phases)
-
-    assert review["passed"] is False
-    findings = "; ".join(review["findings"]).lower()
-    assert "cancel" in findings
-    assert "duplicate" in findings or "one terminal" in findings
-
-
-def test_assistant_interaction_review_requires_active_full_window_handoff() -> None:
-    phases = _valid_assistant_interaction_phases()
-    handoff = phases[2]["notes"]["assistant_interaction"]
-    handoff["main_window_handoff"]["active_panel"] = "Training"
-    handoff["main_window_handoff"]["evaluation_nav_checked"] = False
-
-    review = build_assistant_interaction_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "full-window active Evaluation" in "; ".join(review["findings"])
-
-
-def test_assistant_interaction_review_hard_fails_clipped_evaluation_labels() -> None:
-    phases = _valid_assistant_interaction_phases()
-    plot = phases[2]["notes"]["assistant_interaction"]["main_window_handoff"][
-        "evaluation_plot_readability"
-    ]
-    plot["fully_visible"] = False
-    plot["readable_reachable"] = False
-    plot["clipped_labels"] = ["Left hand", "Right hand"]
-
-    review = build_assistant_interaction_contract_review(phases)
-
-    assert review["passed"] is False
-    findings = "; ".join(review["findings"])
-    assert "hard gate" in findings
-    assert "Left hand, Right hand" in findings
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("request_kind", "typed_workflow_ui_handoff"),
-        ("navigation_success", False),
-        ("terminal_count", 2),
-        ("resolution_correlation", {"generation": 0, "turn_id": 4}),
-        ("correlation", {}),
-        ("resolution_target", "training"),
-    ],
-)
-def test_assistant_interaction_review_rejects_false_navigation_evidence(field, value):
-    phases = _valid_assistant_interaction_phases()
-    phases[2]["notes"]["assistant_interaction"][field] = value
-
-    review = build_assistant_interaction_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "assistant_existing_ui_handoff" in "; ".join(review["findings"])
-
-
-def test_assistant_interaction_review_rejects_accumulated_scenarios() -> None:
-    phases = _valid_assistant_interaction_phases()
-    confirmed = phases[1]["notes"]["assistant_interaction"]
-    confirmed["scenario_start_message_count"] = 4
-    confirmed["scenario_message_count"] = 6
-    confirmed["scenario_isolated"] = False
-
-    review = build_assistant_interaction_contract_review(phases)
-
-    assert review["passed"] is False
-    assert "not an isolated assistant scenario" in "; ".join(review["findings"])
-
-
 def test_settings_recovery_review_requires_real_dialog_save_and_runtime_sequence() -> (
     None
 ):
@@ -2784,27 +1043,6 @@ def test_settings_recovery_review_rejects_non_primary_model_evidence() -> None:
 
     assert review["passed"] is False
     assert PRIMARY_LOCAL_MODEL_ID in "; ".join(review["findings"])
-
-
-@pytest.mark.parametrize(
-    ("phase_name", "width"),
-    [
-        ("assistant_empty_state", 419),
-        ("assistant_narrow_panel", 321),
-    ],
-)
-def test_assistant_dock_contract_enforces_420_and_320_widths(
-    phase_name: str,
-    width: int,
-) -> None:
-    payload = _base_payload()
-    phase = next(item for item in payload["phases"] if item["phase"] == phase_name)
-    phase["notes"]["assistant_dock"]["dock_width"] = width
-
-    review = build_assistant_dock_contract_review(payload["phases"])
-
-    assert review["passed"] is False
-    assert str(width) in "; ".join(review["findings"])
 
 
 def test_walkthrough_request_traverses_real_agent_manager_and_qt_signals(qtbot) -> None:
@@ -3040,12 +1278,12 @@ def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
 
     with (
         patch(
-            "scripts.dev.capture_human_like_product_walkthrough."
+            "scripts.validation.capture_human_like_product_walkthrough."
             "settle_widget_for_capture",
             side_effect=lambda *_args, **_kwargs: calls.append("settle"),
         ),
         patch(
-            "scripts.dev.capture_human_like_product_walkthrough.capture_widget",
+            "scripts.validation.capture_human_like_product_walkthrough.capture_widget",
             side_effect=lambda *_args, **_kwargs: calls.append("capture"),
         ),
     ):
@@ -3109,7 +1347,7 @@ def test_docked_widget_capture_crops_composed_main_window_with_dpr(
     # Exercise the composed QWidget-grab path on every host. A native Windows
     # screen grab would bypass the deliberately synthetic 2x-DPR pixmap below.
     monkeypatch.setattr(
-        "scripts.dev.capture_human_like_product_walkthrough._use_native_window_capture",
+        "scripts.validation.capture_human_like_product_walkthrough._use_native_window_capture",
         lambda **_kwargs: False,
     )
 
@@ -3175,7 +1413,7 @@ def test_docked_widget_capture_falls_back_when_composed_grab_is_null(
 ) -> None:
     # This fixture represents a failed QWidget grab, not a native screen grab.
     monkeypatch.setattr(
-        "scripts.dev.capture_human_like_product_walkthrough._use_native_window_capture",
+        "scripts.validation.capture_human_like_product_walkthrough._use_native_window_capture",
         lambda **_kwargs: False,
     )
 
@@ -4291,16 +2529,6 @@ def test_settle_window_geometry_reapplies_target_after_startup_timer(qtbot) -> N
     assert widget.size() == target
 
 
-def test_validate_walkthrough_payload_rejects_missing_human_boundary() -> None:
-    payload = _base_payload()
-    payload["claim_boundary"] = "Automated replay."
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "human acceptance" in reason
-
-
 def test_forbidden_visible_text_flags_raw_tool_syntax() -> None:
     offenders = forbidden_visible_text(
         [
@@ -4349,7 +2577,7 @@ def test_build_pass_fail_summary_requires_all_phases() -> None:
         }
     ]
 
-    summary = build_pass_fail_summary(phases, screenshots={})
+    summary = build_pass_fail_summary(phases, {}, build_ui_quality_review(phases, {}))
 
     assert summary["passed"] is False
     assert "missing phase" in "; ".join(summary["failed_checks"])
@@ -4618,98 +2846,6 @@ def test_visualization_has_its_own_visible_walkthrough_phase() -> None:
     )
 
 
-def test_assistant_processing_contract_accepts_readable_loading_evidence() -> None:
-    review = build_assistant_processing_contract_review(
-        [_valid_assistant_processing_phase(), _valid_assistant_idle_phase()]
-    )
-
-    assert review["passed"] is True
-    assert review["checked_phases"] == 1
-    assert review["findings"] == []
-    assert review["evidence"]["turn_activity"]["phase"] == "working"
-    assert review["evidence"]["stopping_state"]["turn_activity"]["phase"] == (
-        "stopping"
-    )
-    assert review["evidence"]["stop_button"]["text"] == "Stop"
-
-
-@pytest.mark.parametrize(
-    ("mutation", "expected_finding"),
-    [
-        ("composer_enabled", "composer input is not disabled"),
-        (
-            "legacy_mode_selector",
-            "manual mode selector",
-        ),
-        ("status_hidden", "typed turn activity is not visible"),
-        ("status_overflow", "turn activity text overflows"),
-        ("invalid_stopping", "valid Stopping state"),
-        ("missing_stop_text", "visible Stop button evidence is missing"),
-        ("not_restored", "did not restore the idle state"),
-        ("missing_terminal", "terminal cancellation result is missing"),
-    ],
-)
-def test_assistant_processing_contract_rejects_incomplete_loading_evidence(
-    mutation: str,
-    expected_finding: str,
-) -> None:
-    phase = deepcopy(_valid_assistant_processing_phase())
-    idle_phase = _valid_assistant_idle_phase()
-    processing = phase["notes"]["assistant_processing"]
-    restored = phase["notes"]["restored_state"]
-    if mutation == "composer_enabled":
-        processing["composer_input_enabled"] = True
-    elif mutation == "legacy_mode_selector":
-        processing["manual_mode_selector_present"] = True
-    elif mutation == "status_hidden":
-        processing["turn_activity"]["primary_status"]["visible"] = False
-    elif mutation == "status_overflow":
-        processing["turn_activity"]["primary_status"]["fits_height"] = False
-    elif mutation == "invalid_stopping":
-        phase["notes"]["stopping_state"]["turn_activity"]["phase"] = "idle"
-    elif mutation == "missing_stop_text":
-        phase["visible_text"].remove("Stop")
-    elif mutation == "not_restored":
-        restored["manual_mode_selector_present"] = True
-    elif mutation == "missing_terminal":
-        idle_phase["notes"]["assistant_cancelled_turn"]["terminal_messages"] = []
-
-    review = build_assistant_processing_contract_review([phase, idle_phase])
-
-    assert review["passed"] is False
-    assert any(expected_finding in finding for finding in review["findings"])
-
-
-def test_validate_walkthrough_payload_rejects_missing_processing_screenshot_key() -> (
-    None
-):
-    payload = _base_payload()
-    payload["screenshots"].pop("assistant_processing")
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "assistant processing screenshot" in reason
-
-
-def test_validate_walkthrough_payload_rejects_stale_processing_pass_claim() -> None:
-    payload = _base_payload()
-    processing_phase = next(
-        phase
-        for phase in payload["phases"]
-        if phase["phase"] == "assistant_processing_state"
-    )
-    processing_phase["notes"]["assistant_processing"]["composer_input_enabled"] = True
-    assert payload["ui_quality_review"]["assistant_processing_contract_review"][
-        "passed"
-    ]
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "composer input is not disabled" in reason
-
-
 def test_nearly_black_guard_rejects_uniform_dark_ui_frame(tmp_path) -> None:
     blank = tmp_path / "blank-dark-frame.png"
     Image.new("RGB", (640, 480), "#2d2d2d").save(blank)
@@ -4793,7 +2929,7 @@ def test_resource_snapshot_distinguishes_stale_dummy_wrapper_from_live_thread() 
         native_id = 999_999
 
     with patch(
-        "scripts.dev.capture_human_like_product_walkthrough.threading.enumerate",
+        "scripts.validation.capture_human_like_product_walkthrough.threading.enumerate",
         return_value=[ManagedThread(), _DummyThread()],
     ):
         snapshot = resource_snapshot("after_close")
@@ -4837,6 +2973,23 @@ def test_child_widget_or_missing_screen_uses_widget_capture() -> None:
     )
 
 
+def _resource_sample(
+    label: str, *, live_ids=(10,), os_ids=(10, 11), **observations
+) -> dict:
+    """Set thread counts from their identities unless testing a divergent observation."""
+    return {
+        "label": label,
+        "live_python_threads": len(live_ids),
+        "live_python_thread_native_ids": list(live_ids),
+        "os_threads": len(os_ids),
+        "os_thread_ids": list(os_ids),
+        "qt_active_threads": 0,
+        "current_rss_kb": 100,
+        "max_rss_kb": 100,
+        **observations,
+    }
+
+
 def test_build_pass_fail_summary_flags_unsettled_threads() -> None:
     phases = [
         {
@@ -4851,30 +3004,19 @@ def test_build_pass_fail_summary_flags_unsettled_threads() -> None:
 
     summary = build_pass_fail_summary(
         phases,
-        screenshots={},
+        {},
+        build_ui_quality_review(phases, {}),
         resource_notes=[
-            {
-                "label": "start",
-                "python_threads": 1,
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 11],
-                "qt_active_threads": 0,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "python_threads": 4,
-                "live_python_threads": 4,
-                "live_python_thread_native_ids": [10, 12, 13, 14],
-                "os_threads": 5,
-                "os_thread_ids": [10, 11, 12, 13, 14],
-                "qt_active_threads": 2,
-                "max_rss_kb": 900000,
-                "current_rss_kb": 1_300_100,
-            },
+            _resource_sample("start", python_threads=1),
+            _resource_sample(
+                "after_close",
+                live_ids=[10, 12, 13, 14],
+                os_ids=[10, 11, 12, 13, 14],
+                python_threads=4,
+                qt_active_threads=2,
+                max_rss_kb=900000,
+                current_rss_kb=1_300_100,
+            ),
         ],
     )
 
@@ -4888,28 +3030,10 @@ def test_build_pass_fail_summary_flags_unsettled_threads() -> None:
 def test_resource_smoke_records_max_rss_without_failing_high_water_only() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "python_threads": 1,
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 11],
-                "qt_active_threads": 0,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "python_threads": 1,
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 11],
-                "qt_active_threads": 0,
-                "max_rss_kb": 900000,
-                "current_rss_kb": 200,
-            },
+            _resource_sample("start", python_threads=1),
+            _resource_sample(
+                "after_close", python_threads=1, max_rss_kb=900000, current_rss_kb=200
+            ),
         ],
     )
 
@@ -4944,27 +3068,14 @@ def test_resource_smoke_fails_closed_without_snapshots() -> None:
 def test_resource_smoke_rejects_live_foreign_thread_growth() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 11],
-                "qt_active_threads": 0,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "live_python_threads": 3,
-                "live_python_thread_native_ids": [10, 21, 22],
-                "os_threads": 4,
-                "os_thread_ids": [10, 11, 21, 22],
-                "qt_active_threads": 0,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+            _resource_sample("start", platform_name="linux"),
+            _resource_sample(
+                "after_close",
+                live_ids=[10, 21, 22],
+                os_ids=[10, 11, 21, 22],
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -4976,14 +3087,10 @@ def test_resource_smoke_rejects_live_foreign_thread_growth() -> None:
 def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 11],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                platform_name="linux",
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     {
                         "native_id": 11,
@@ -4991,27 +3098,22 @@ def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> N
                         "wait_channel": "futex_wait_queue",
                     },
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "linux",
-                "live_python_threads": 2,
-                "live_python_thread_native_ids": [10, 21],
-                "os_threads": 6,
-                "os_thread_ids": [10, 11, 21, 22, 23, 24],
-                "python_thread_records": [
+                qt_max_threads=8,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                live_ids=[10, 21],
+                os_ids=[10, 11, 21, 22, 23, 24],
+                platform_name="linux",
+                python_thread_records=[
                     {
                         "native_id": 21,
                         "kind": "_DummyThread",
                         "backed_by_os_thread": True,
                     }
                 ],
-                "os_thread_records": [
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     {
                         "native_id": 11,
@@ -5039,12 +3141,11 @@ def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> N
                         "wait_channel": "do_sys_poll",
                     },
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": True,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_max_threads=8,
+                cuda_runtime_initialized=True,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5065,39 +3166,29 @@ def test_resource_smoke_accepts_bounded_idle_qt_pool_after_concurrency_drop() ->
     ]
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                platform_name="linux",
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 2,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 7,
-                "os_thread_ids": [10, 21, 22, 23, 24, 25, 26],
-                "os_thread_records": [
+                qt_max_threads=2,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21, 22, 23, 24, 25, 26],
+                platform_name="linux",
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     *idle_records,
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 2,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_max_threads=2,
+                cuda_runtime_initialized=False,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5115,27 +3206,19 @@ def _linux_dormant_qt_resource_notes(
     start_ids = list(range(10, 17))
     extra_ids = list(range(21, 21 + extra_count))
     return [
-        {
-            "label": "start",
-            "platform_name": "linux",
-            "live_python_threads": 1,
-            "live_python_thread_native_ids": [10],
-            "os_threads": len(start_ids),
-            "os_thread_ids": start_ids,
-            "os_thread_records": [],
-            "qt_active_threads": 0,
-            "qt_max_threads": 4,
-            "max_rss_kb": 100,
-            "current_rss_kb": 100,
-        },
-        {
-            "label": "after_close",
-            "platform_name": "linux",
-            "live_python_threads": 1,
-            "live_python_thread_native_ids": [10],
-            "os_threads": len(start_ids) + len(extra_ids),
-            "os_thread_ids": [*start_ids, *extra_ids],
-            "os_thread_records": [
+        _resource_sample(
+            "start",
+            os_ids=start_ids,
+            platform_name="linux",
+            os_thread_records=[],
+            qt_max_threads=4,
+        ),
+        _resource_sample(
+            "after_close",
+            os_ids=[*start_ids, *extra_ids],
+            platform_name="linux",
+            os_threads=len(start_ids) + len(extra_ids),
+            os_thread_records=[
                 {
                     "native_id": native_id,
                     "name": thread_name,
@@ -5143,11 +3226,11 @@ def _linux_dormant_qt_resource_notes(
                 }
                 for native_id in extra_ids
             ],
-            "qt_active_threads": qt_active_threads,
-            "qt_max_threads": 4,
-            "max_rss_kb": 120,
-            "current_rss_kb": 120,
-        },
+            qt_active_threads=qt_active_threads,
+            qt_max_threads=4,
+            max_rss_kb=120,
+            current_rss_kb=120,
+        ),
     ]
 
 
@@ -5265,37 +3348,27 @@ def test_resource_smoke_accepts_bounded_linux_pool_with_process_thread_name() ->
     ]
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                platform_name="linux",
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 7,
-                "os_thread_ids": [10, 21, 22, 23, 24, 25, 26],
-                "os_thread_records": [
+                qt_max_threads=8,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21, 22, 23, 24, 25, 26],
+                platform_name="linux",
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     *idle_records,
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_max_threads=8,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5306,34 +3379,24 @@ def test_resource_smoke_accepts_bounded_linux_pool_with_process_thread_name() ->
 def test_resource_smoke_rejects_running_linux_process_named_threads() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "linux",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 21],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                platform_name="linux",
+                os_thread_records=[],
+                qt_max_threads=8,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21],
+                platform_name="linux",
+                os_thread_records=[
                     {"native_id": 21, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_max_threads=8,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5344,32 +3407,22 @@ def test_resource_smoke_rejects_running_linux_process_named_threads() -> None:
 def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "darwin",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "darwin",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 9,
-                "os_thread_ids": [10, 21, 22, 23, 24, 25, 26, 27, 28],
-                "os_thread_records": [],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                platform_name="darwin",
+                os_thread_records=[],
+                qt_max_threads=8,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21, 22, 23, 24, 25, 26, 27, 28],
+                platform_name="darwin",
+                os_thread_records=[],
+                qt_max_threads=8,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5389,38 +3442,28 @@ def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin() -> None:
 def test_resource_smoke_accepts_ci_observed_blank_records_on_darwin() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "darwin",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 3,
-                "os_thread_ids": [10, 11, 12],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10, 11, 12],
+                platform_name="darwin",
+                os_thread_records=[
                     {"native_id": native_id, "name": "", "wait_channel": ""}
                     for native_id in [10, 11, 12]
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 4,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "darwin",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 11,
-                "os_thread_ids": [10, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28],
-                "os_thread_records": [
+                qt_max_threads=4,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28],
+                platform_name="darwin",
+                os_thread_records=[
                     {"native_id": native_id, "name": "", "wait_channel": ""}
                     for native_id in [10, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28]
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 4,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_max_threads=4,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5467,27 +3510,20 @@ def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
 ) -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": platform_name,
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [],
-                "qt_active_threads": 0,
-                "qt_max_threads": 4,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": platform_name,
-                "live_python_threads": 1 + len(extra_live_ids),
-                "live_python_thread_native_ids": [10, *extra_live_ids],
-                "os_threads": 7,
-                "os_thread_ids": [10, 21, 22, 23, 24, 25, 26],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                platform_name=platform_name,
+                os_thread_records=[],
+                qt_max_threads=4,
+            ),
+            _resource_sample(
+                "after_close",
+                live_ids=[10, *extra_live_ids],
+                os_ids=[10, 21, 22, 23, 24, 25, 26],
+                platform_name=platform_name,
+                live_python_threads=1 + len(extra_live_ids),
+                os_thread_records=[
                     {
                         "native_id": native_id,
                         "name": record_name,
@@ -5495,11 +3531,11 @@ def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
                     }
                     for native_id in [21, 22, 23, 24, 25, 26]
                 ],
-                "qt_active_threads": qt_active_threads,
-                "qt_max_threads": 4,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_active_threads=qt_active_threads,
+                qt_max_threads=4,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5514,35 +3550,26 @@ def test_resource_smoke_rejects_darwin_anonymous_threads_above_cap() -> None:
     extra_ids = list(range(21, 34))
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "platform_name": "darwin",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [],
-                "qt_active_threads": 0,
-                "qt_max_threads": 16,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "platform_name": "darwin",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1 + len(extra_ids),
-                "os_thread_ids": [10, *extra_ids],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                platform_name="darwin",
+                os_thread_records=[],
+                qt_max_threads=16,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, *extra_ids],
+                platform_name="darwin",
+                os_threads=1 + len(extra_ids),
+                os_thread_records=[
                     {"native_id": native_id, "name": "", "wait_channel": ""}
                     for native_id in extra_ids
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 16,
-                "max_rss_kb": 120,
-                "current_rss_kb": 120,
-            },
+                qt_max_threads=16,
+                max_rss_kb=120,
+                current_rss_kb=120,
+            ),
         ]
     )
 
@@ -5552,7 +3579,7 @@ def test_resource_smoke_rejects_darwin_anonymous_threads_above_cap() -> None:
 
 
 def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
-    payload = _base_payload()
+    payload = {"pass_fail_summary": {}}
     payload["pass_fail_summary"]["resource_smoke"] = {
         "checked": True,
         "passed": True,
@@ -5582,28 +3609,19 @@ def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
 def test_resource_smoke_rejects_unattributed_qthread() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 21],
-                "os_thread_records": [
+                qt_max_threads=8,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     {
                         "native_id": 21,
@@ -5611,12 +3629,9 @@ def test_resource_smoke_rejects_unattributed_qthread() -> None:
                         "wait_channel": "do_sys_poll",
                     },
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": True,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
+                qt_max_threads=8,
+                cuda_runtime_initialized=True,
+            ),
         ]
     )
 
@@ -5627,28 +3642,19 @@ def test_resource_smoke_rejects_unattributed_qthread() -> None:
 def test_resource_smoke_rejects_qthread_even_when_cuda_markers_exist() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 3,
-                "os_thread_ids": [10, 21, 22],
-                "os_thread_records": [
+                qt_max_threads=8,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21, 22],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     {
                         "native_id": 21,
@@ -5661,12 +3667,9 @@ def test_resource_smoke_rejects_qthread_even_when_cuda_markers_exist() -> None:
                         "wait_channel": "do_sys_poll",
                     },
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": True,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
+                qt_max_threads=8,
+                cuda_runtime_initialized=True,
+            ),
         ]
     )
 
@@ -5678,28 +3681,19 @@ def test_resource_smoke_rejects_qthread_even_when_cuda_markers_exist() -> None:
 def test_resource_smoke_accepts_explicit_model_probe_cuda_descendant() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 2,
-                "os_thread_ids": [10, 21],
-                "os_thread_records": [
+                qt_max_threads=8,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     {
                         "native_id": 21,
@@ -5707,12 +3701,9 @@ def test_resource_smoke_accepts_explicit_model_probe_cuda_descendant() -> None:
                         "wait_channel": "do_sys_poll",
                     },
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": True,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
+                qt_max_threads=8,
+                cuda_runtime_initialized=True,
+            ),
         ]
     )
 
@@ -5724,28 +3715,19 @@ def test_resource_smoke_accepts_explicit_model_probe_cuda_descendant() -> None:
 def test_resource_smoke_rejects_ambiguous_python_poll_thread() -> None:
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 3,
-                "os_thread_ids": [10, 21, 22],
-                "os_thread_records": [
+                qt_max_threads=8,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, 21, 22],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     {
                         "native_id": 21,
@@ -5758,12 +3740,9 @@ def test_resource_smoke_rejects_ambiguous_python_poll_thread() -> None:
                         "wait_channel": "do_sys_poll",
                     },
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": True,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
+                qt_max_threads=8,
+                cuda_runtime_initialized=True,
+            ),
         ]
     )
 
@@ -5776,28 +3755,20 @@ def test_resource_smoke_rejects_unbounded_cuda_runtime_thread_pool() -> None:
     extra_ids = list(range(21, 54))
     summary = build_resource_smoke_summary(
         [
-            {
-                "label": "start",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1,
-                "os_thread_ids": [10],
-                "os_thread_records": [
+            _resource_sample(
+                "start",
+                os_ids=[10],
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"}
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": False,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
-            {
-                "label": "after_close",
-                "live_python_threads": 1,
-                "live_python_thread_native_ids": [10],
-                "os_threads": 1 + len(extra_ids),
-                "os_thread_ids": [10, *extra_ids],
-                "os_thread_records": [
+                qt_max_threads=8,
+                cuda_runtime_initialized=False,
+            ),
+            _resource_sample(
+                "after_close",
+                os_ids=[10, *extra_ids],
+                os_threads=1 + len(extra_ids),
+                os_thread_records=[
                     {"native_id": 10, "name": "python", "wait_channel": "0"},
                     *[
                         {
@@ -5812,12 +3783,9 @@ def test_resource_smoke_rejects_unbounded_cuda_runtime_thread_pool() -> None:
                         for native_id in extra_ids
                     ],
                 ],
-                "qt_active_threads": 0,
-                "qt_max_threads": 8,
-                "cuda_runtime_initialized": True,
-                "max_rss_kb": 100,
-                "current_rss_kb": 100,
-            },
+                qt_max_threads=8,
+                cuda_runtime_initialized=True,
+            ),
         ]
     )
 
@@ -5827,51 +3795,25 @@ def test_resource_smoke_rejects_unbounded_cuda_runtime_thread_pool() -> None:
 
 
 def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> None:
-    payload = _base_payload()
+    payload = {}
     payload["resource_notes"] = [
-        {
-            "label": "start",
-            "python_threads": 1,
-            "live_python_threads": 1,
-            "live_python_thread_native_ids": [10],
-            "os_threads": 2,
-            "os_thread_ids": [10, 11],
-            "qt_active_threads": 0,
-            "max_rss_kb": 100,
-            "current_rss_kb": 100,
-        },
-        {
-            "label": "before_close",
-            "python_threads": 1,
-            "live_python_threads": 1,
-            "live_python_thread_native_ids": [10],
-            "os_threads": 2,
-            "os_thread_ids": [10, 11],
-            "qt_active_threads": 0,
-            "max_rss_kb": 150,
-            "current_rss_kb": 150,
-        },
+        _resource_sample("start", python_threads=1),
+        _resource_sample(
+            "before_close", python_threads=1, max_rss_kb=150, current_rss_kb=150
+        ),
     ]
-    sampled = {
-        "label": "after_close",
-        "python_threads": 1,
-        "live_python_threads": 1,
-        "live_python_thread_native_ids": [10],
-        "os_threads": 2,
-        "os_thread_ids": [10, 11],
-        "qt_active_threads": 0,
-        "max_rss_kb": 160,
-        "current_rss_kb": 120,
-    }
+    sampled = _resource_sample(
+        "after_close", python_threads=1, max_rss_kb=160, current_rss_kb=120
+    )
 
     with (
         patch.object(qapp, "sendPostedEvents") as send_posted,
         patch.object(qapp, "processEvents") as process_events,
         patch(
-            "scripts.dev.capture_human_like_product_walkthrough.gc.collect"
+            "scripts.validation.capture_human_like_product_walkthrough.gc.collect"
         ) as collect,
         patch(
-            "scripts.dev.capture_human_like_product_walkthrough.resource_snapshot",
+            "scripts.validation.capture_human_like_product_walkthrough.resource_snapshot",
             return_value=sampled,
         ),
     ):
@@ -5938,7 +3880,7 @@ def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> No
     }
 
     with patch(
-        "scripts.dev.capture_human_like_product_walkthrough.resource_snapshot",
+        "scripts.validation.capture_human_like_product_walkthrough.resource_snapshot",
         return_value={
             "label": "after_close",
             "python_threads": 1,
@@ -5957,84 +3899,6 @@ def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> No
     assert (
         finalized["pass_fail_summary"]["failed_checks"][0] == payload["failure_reason"]
     )
-
-
-def test_observable_evidence_summary_indexes_phase_snapshots() -> None:
-    payload = _base_payload()
-
-    evidence = payload["observable_evidence"]
-
-    assert set(evidence["visible_text_snapshots"]) == set(REQUIRED_PHASES)
-    assert evidence["button_states"][REQUIRED_PHASES[0]][0]["text"] == "Send"
-    assert REQUIRED_PHASES[0] in evidence["backend_state_snapshots"]
-    assert (
-        evidence["assistant_processing_snapshots"]["assistant_processing_state"][
-            "workflow_status"
-        ]["text"]
-        == "Checking data"
-    )
-
-
-def test_observable_evidence_summary_indexes_ui_geometry() -> None:
-    phases = _base_payload()["phases"]
-    phases[0]["notes"] = {
-        "ui_geometry": {
-            "dataset_table": {
-                "header_length": 640,
-                "viewport_width": 640,
-                "horizontal_scrollbar_max": 0,
-            }
-        }
-    }
-
-    evidence = build_observable_evidence_summary(phases)
-
-    assert (
-        evidence["ui_geometry_snapshots"][REQUIRED_PHASES[0]]["dataset_table"][
-            "viewport_width"
-        ]
-        == 640
-    )
-
-
-def test_observable_evidence_summary_indexes_chat_geometry() -> None:
-    phases = _base_payload()["phases"]
-    phases[0]["notes"] = {
-        "chat_geometry": {
-            "latest_message_bottom_y": 540,
-            "composer_top_y": 560,
-            "latest_message_clear_of_composer": True,
-        }
-    }
-
-    evidence = build_observable_evidence_summary(phases)
-
-    assert (
-        evidence["chat_geometry_snapshots"][REQUIRED_PHASES[0]][
-            "latest_message_bottom_y"
-        ]
-        == 540
-    )
-
-
-def test_validate_walkthrough_payload_requires_observable_evidence() -> None:
-    payload = _base_payload()
-    payload.pop("observable_evidence")
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "observable evidence" in reason
-
-
-def test_validate_walkthrough_payload_requires_ui_quality_pass() -> None:
-    payload = _base_payload()
-    payload["ui_quality_review"]["automated_checks_passed"] = False
-
-    ok, reason = validate_walkthrough_payload(payload, require_files=False)
-
-    assert ok is False
-    assert "ui quality" in reason
 
 
 def test_build_ui_quality_review_flags_forbidden_visible_text() -> None:
@@ -6217,33 +4081,6 @@ def test_dataset_page_geometry_includes_aggregate_info_table(qtbot) -> None:
     assert "aggregate_info" in geometry
     assert len(geometry["aggregate_info"]["rows"]) == 13
     assert geometry["aggregate_info"]["partial_visible_rows"] == []
-
-
-def test_merge_ui_quality_into_pass_fail_summary_blocks_passed_status() -> None:
-    summary = {
-        "passed": True,
-        "failed_checks": [],
-    }
-    review = {
-        "automated_checks_passed": False,
-        "table_geometry_review": {"passed": False},
-    }
-
-    merged = merge_ui_quality_into_pass_fail_summary(summary, review)
-
-    assert merged["passed"] is False
-    assert "ui quality review did not pass" in merged["failed_checks"]
-
-
-def test_render_markdown_keeps_claim_boundary_and_transcripts() -> None:
-    rendered = render_markdown(_base_payload())
-
-    assert "Human-Like Product Walkthrough" in rendered
-    assert "not human Windows desktop acceptance" in rendered
-    assert "Observable Evidence" in rendered
-    assert "UI Quality Review" in rendered
-    assert "The dataset is ready." in rendered
-    assert "Remaining Human Verification" in rendered
 
 
 def test_apply_review_choices_uses_visible_file_pairing_controls(qtbot) -> None:

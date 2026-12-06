@@ -20,7 +20,7 @@ from XBrainLab.backend.application.preprocess_render import (
     PreprocessSignalState,
     SignalSeries,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor import Filtering
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import (

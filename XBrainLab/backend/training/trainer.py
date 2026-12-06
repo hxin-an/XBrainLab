@@ -6,14 +6,14 @@ from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
 
-from ..training_state_contract import (
+from ..utils import validate_list_type
+from ..utils.logger import logger
+from .state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
-from ..utils import validate_list_type
-from ..utils.logger import logger
 from .state_tracker import TrainingStateTracker
 from .training_plan import TrainingPlanHolder
 

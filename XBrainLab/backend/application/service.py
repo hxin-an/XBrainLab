@@ -10,18 +10,18 @@ from threading import Lock, RLock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from XBrainLab.backend.services.preprocess_state_service import PreprocessProductPort
-from XBrainLab.backend.services.training_state_service import TrainingProductPort
-from XBrainLab.backend.services.visualization_state_service import (
+from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
 )
+from XBrainLab.backend.preprocessor.state import PreprocessProductPort
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.lifecycle import TrainingProductPort
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     current_post_training_saliency_target,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingReadBoundary,
     TrainingTerminalOutcome,
@@ -32,6 +32,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_exception_message,
     safe_exception_type_name,
 )
+from XBrainLab.scripting.projection import project_python_script
 
 from .application_publication_lifecycle import ApplicationPublicationLifecycle
 from .application_shutdown_lifecycle import (
@@ -127,7 +128,6 @@ from .preprocess_render import (
     PreprocessRenderRequest,
 )
 from .preprocess_service import PreprocessCommandService
-from .python_script import project_python_script
 from .query_state_service import QueryStateCommandService
 from .resource_guard import (
     ResourcePreflightResult,

@@ -1,21 +1,20 @@
-"""Training module providing model training, evaluation, and plan management."""
+"""Training configuration, run execution, and persisted artifacts."""
 
-from .model_holder import ModelHolder
-from .option import (
-    TrainingEvaluation,
-    TrainingOption,
-    parse_device_name,
-    parse_optim_name,
-)
-from .trainer import Trainer
-from .training_plan import TrainingPlanHolder
+from typing import Any
 
-__all__ = [
-    "ModelHolder",
-    "Trainer",
-    "TrainingEvaluation",
-    "TrainingOption",
-    "TrainingPlanHolder",
-    "parse_device_name",
-    "parse_optim_name",
-]
+from XBrainLab.backend import _load_export
+
+_EXPORT_MODULES = {
+    "ModelHolder": ".model_holder",
+    "Trainer": ".trainer",
+    "TrainingEvaluation": ".option",
+    "TrainingOption": ".option",
+    "TrainingPlanHolder": ".training_plan",
+    "parse_device_name": ".option",
+    "parse_optim_name": ".option",
+}
+__all__ = list(_EXPORT_MODULES)  # pyright: ignore[reportUnsupportedDunderAll]
+
+
+def __getattr__(name: str) -> Any:
+    return _load_export(name, __name__, _EXPORT_MODULES)

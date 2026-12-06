@@ -6,14 +6,14 @@ from datetime import UTC, datetime
 import pytest
 from PIL import Image
 
-import scripts.dev.capture_data_import_wizard_steps as capture_script
-from scripts.dev.app_polish_capture_contract import SCHEMA_VERSION
-from scripts.dev.capture_artifacts import (
+import scripts.validation.capture_data_import_wizard_steps as capture_script
+from scripts.validation.app_polish_capture_contract import SCHEMA_VERSION
+from scripts.validation.capture_artifacts import (
     ROOT,
     source_identity_digest,
     write_capture_manifest,
 )
-from scripts.dev.data_import_capture_contract import (
+from scripts.validation.data_import_capture_contract import (
     MANIFEST_NAME,
     build_data_import_capture_manifest,
     load_data_import_capture_manifest,

@@ -16,9 +16,6 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
-from scripts.dev.capture_artifacts import (
-    collect_source_identity,
-)
 from scripts.dev.handoff_evidence_recorder import (
     DEFAULT_BRANCH,
     HandoffEvidenceError,
@@ -31,6 +28,9 @@ from scripts.dev.handoff_gate_spec import (
     HANDOFF_RELEASE_PROFILES,
     REQUIRED_HANDOFF_CHECK_IDS,
     handoff_profile_check_ids,
+)
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
 )
 
 _SERIAL_GATE_IDS = (

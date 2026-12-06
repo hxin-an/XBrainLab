@@ -20,13 +20,10 @@ from XBrainLab.backend.application import (
     ErrorType,
     QueryStateCommand,
 )
-from XBrainLab.backend.model_base import SCCNet
-from XBrainLab.backend.training import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.model_base.SCCNet import SCCNet
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training_state_contract import (
-    TrainingOutcomeState,
-    TrainingStateToken,
-)
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.state import TrainingOutcomeState, TrainingStateToken
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 from XBrainLab.ui.panels.visualization.panel import VisualizationPanel

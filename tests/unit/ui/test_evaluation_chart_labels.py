@@ -13,15 +13,19 @@ from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidge
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 
 
-@pytest.mark.parametrize("chart_type", [ConfusionMatrixWidget, MetricsBarChartWidget])
+@pytest.fixture(params=[ConfusionMatrixWidget, MetricsBarChartWidget])
+def chart(request, qtbot):
+    widget = request.param()
+    qtbot.addWidget(widget)
+    return widget
+
+
 @pytest.mark.parametrize("horizontal", [False, True])
 @pytest.mark.parametrize("input_kind", ["wheel", "pixel", "pixel_and_angle"])
 @pytest.mark.parametrize("inverted", [False, True])
 def test_wheel_over_chart_scrolls_both_directions(
-    qtbot, chart_type, horizontal, input_kind, inverted
+    qtbot, chart, horizontal, input_kind, inverted
 ):
-    chart = chart_type()
-    qtbot.addWidget(chart)
     chart.resize(360, 240)
     chart.show()
     names = {i: f"Imagined left hand movement condition {i}" for i in range(20)}
@@ -84,9 +88,8 @@ def test_wheel_over_chart_scrolls_both_directions(
     assert bar.value() == bar.maximum()
 
 
-def test_confusion_matrix_is_square_large_and_horizontally_centered(qtbot):
-    chart = ConfusionMatrixWidget()
-    qtbot.addWidget(chart)
+@pytest.mark.parametrize("chart", [ConfusionMatrixWidget], indirect=True)
+def test_confusion_matrix_is_square_large_and_horizontally_centered(qtbot, chart):
     chart.resize(850, 520)
     chart.show()
     chart.update_plot(
@@ -109,8 +112,7 @@ def test_confusion_matrix_is_square_large_and_horizontally_centered(qtbot):
     assert abs((bounds.x0 + bounds.x1) / 2 - chart.fig.bbox.width / 2) < 1
 
 
-@pytest.mark.parametrize("chart_type", [ConfusionMatrixWidget, MetricsBarChartWidget])
-def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(qtbot, chart_type):
+def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(qtbot, chart):
     names = dict(
         enumerate(
             [
@@ -121,8 +123,6 @@ def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(qtbot, chart_type
             ]
         )
     )
-    chart = chart_type()
-    qtbot.addWidget(chart)
     # A full-width tab now protects the matrix's square shape and readable size.
     if isinstance(chart, ConfusionMatrixWidget):
         chart.resize(850, 520)
@@ -160,17 +160,14 @@ def test_four_ordinary_eeg_names_fit_the_actual_panel_viewport(qtbot, chart_type
         assert all(not a.overlaps(b) for a, b in pairwise(boxes))
 
 
-@pytest.mark.parametrize("chart_type", [ConfusionMatrixWidget, MetricsBarChartWidget])
 @pytest.mark.parametrize("class_count", [3, 12])
 def test_chart_long_labels_remain_complete_separate_and_scrollable(
-    qtbot, chart_type, class_count
+    qtbot, chart, class_count
 ):
     names = {
         index: f"Imagined movement of the left hand and forearm class {index}"
         for index in range(class_count)
     }
-    chart = chart_type()
-    qtbot.addWidget(chart)
     chart.resize(480, 420)
     chart.show()
     if isinstance(chart, ConfusionMatrixWidget):
@@ -229,10 +226,7 @@ def test_chart_long_labels_remain_complete_separate_and_scrollable(
         assert scroll.widget().geometry().bottom() <= scroll.viewport().height()
 
 
-@pytest.mark.parametrize("chart_type", [ConfusionMatrixWidget, MetricsBarChartWidget])
-def test_chart_short_or_empty_results_release_previous_scroll_extent(qtbot, chart_type):
-    chart = chart_type()
-    qtbot.addWidget(chart)
+def test_chart_short_or_empty_results_release_previous_scroll_extent(qtbot, chart):
     chart.resize(600, 420)
     chart.show()
 

@@ -1,7 +1,9 @@
 """Small real-command fixture for Assistant training and navigation regressions."""
 
-from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
-from scripts.dev.training_evidence_fixture import prepare_training_dataset_ready_state
+from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
+from scripts.validation.training_evidence_fixture import (
+    prepare_training_dataset_ready_state,
+)
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     ConfigureTrainingCommand,

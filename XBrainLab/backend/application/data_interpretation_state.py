@@ -11,6 +11,40 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
+from XBrainLab.backend.load_data.applied import (
+    AppliedInterpretation,
+    InterpretationDecision,
+)
+from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.content_identity import build_review_content_identity
+from XBrainLab.backend.load_data.event_values import (
+    build_event_catalog,
+    class_targets_from_event_catalog,
+    derive_class_views,
+    unresolved_values_for_plan,
+)
+from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
+from XBrainLab.backend.load_data.path_identity import (
+    deduplicate_resolved_paths,
+    resolved_path_identity,
+)
+from XBrainLab.backend.load_data.placement import (
+    annotate_label_carrier_placements,
+    placement_blocked_reasons,
+    placement_confirmation_items,
+)
+from XBrainLab.backend.load_data.public_projection import (
+    project_bids_review,
+    project_label_carrier_plan,
+)
+from XBrainLab.backend.load_data.recipe import ImportRecipe
+from XBrainLab.backend.load_data.review import (
+    InterpretationPreview,
+    ValidationDecision,
+    build_interpretation_preview,
+    validate_interpretation_candidate,
+)
+from XBrainLab.backend.load_data.scan import ScanResult
 from XBrainLab.backend.supervised_readiness import (
     has_minimum_usable_classes,
     insufficient_usable_classes_message,
@@ -22,38 +56,6 @@ from .commands import (
     LabelImportPlan,
     RemoveFilesCommand,
     UpdateMetadataCommand,
-)
-from .data_interpretation import (
-    AppliedInterpretation,
-    ImportRecipe,
-    InterpretationCandidate,
-    InterpretationDecision,
-    InterpretationPreview,
-    ScanResult,
-    ValidationDecision,
-    build_interpretation_preview,
-    validate_interpretation_candidate,
-)
-from .data_interpretation_content_identity import build_review_content_identity
-from .data_interpretation_event_values import (
-    build_event_catalog,
-    class_targets_from_event_catalog,
-    derive_class_views,
-    unresolved_values_for_plan,
-)
-from .data_interpretation_internal_events import resolve_run_event_mappings
-from .data_interpretation_path_identity import (
-    deduplicate_resolved_paths,
-    resolved_path_identity,
-)
-from .data_interpretation_placement import (
-    annotate_label_carrier_placements,
-    placement_blocked_reasons,
-    placement_confirmation_items,
-)
-from .data_interpretation_public_projection import (
-    project_bids_review,
-    project_label_carrier_plan,
 )
 from .epoch_handoff_blockers import (
     EpochHandoffBlocker,

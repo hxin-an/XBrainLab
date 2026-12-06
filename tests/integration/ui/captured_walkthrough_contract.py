@@ -1,0 +1,280 @@
+"""Exercise the published product walkthrough from the same CI job."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from scripts.validation.capture_human_like_product_walkthrough import (
+    DEFAULT_OUTPUT_DIR,
+    validate_walkthrough_payload,
+)
+from scripts.validation.human_like_walkthrough import validation as reviews
+
+
+@pytest.fixture(scope="module")
+def captured_run() -> dict:
+    path = DEFAULT_OUTPUT_DIR / "human-like-walkthrough.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_published_walkthrough_validates_against_observed_files(captured_run):
+    ok, reason = validate_walkthrough_payload(captured_run)
+    assert ok, reason
+
+
+@pytest.mark.parametrize(
+    ("review", "phase", "field", "invalid"),
+    [
+        (
+            reviews.build_assistant_signal_path_review,
+            "normal_message",
+            "assistant_signal_path.direct_chat_controller_injection",
+            True,
+        ),
+        (
+            reviews.build_assistant_signal_path_review,
+            "normal_message",
+            "assistant_signal_path.qt_signal_path",
+            False,
+        ),
+        (
+            reviews.build_assistant_runtime_contract_review,
+            "runtime_loading",
+            "assistant_runtime.send_button_enabled",
+            True,
+        ),
+        (
+            reviews.build_assistant_runtime_contract_review,
+            "runtime_failed",
+            "assistant_runtime.panel_processing",
+            True,
+        ),
+        (
+            reviews.build_assistant_runtime_contract_review,
+            "runtime_failed",
+            "assistant_runtime.retry_action_visible",
+            False,
+        ),
+        (
+            reviews.build_assistant_runtime_contract_review,
+            "runtime_idle",
+            "assistant_runtime.setup_action_text",
+            "Delete settings",
+        ),
+        (
+            reviews.build_assistant_runtime_contract_review,
+            "runtime_recovery_loading",
+            "assistant_runtime.composer_input_enabled",
+            True,
+        ),
+        (
+            reviews.build_assistant_runtime_contract_review,
+            "runtime_ready",
+            "assistant_runtime.composer_input_enabled",
+            False,
+        ),
+        (
+            reviews.build_assistant_processing_contract_review,
+            "processing_state",
+            "assistant_processing.stop_button.enabled",
+            False,
+        ),
+        (
+            reviews.build_assistant_processing_contract_review,
+            "processing_state",
+            "assistant_processing.composer_input_enabled",
+            True,
+        ),
+        (
+            reviews.build_assistant_processing_contract_review,
+            "processing_state",
+            "assistant_processing.turn_activity.visible",
+            False,
+        ),
+        (
+            reviews.build_assistant_notice_contract_review,
+            "runtime_failed",
+            "assistant_notice.duplicate_with_transcript",
+            True,
+        ),
+        (
+            reviews.build_assistant_dock_contract_review,
+            "empty_state",
+            "assistant_dock.dock_width",
+            35,
+        ),
+        (
+            reviews.build_assistant_dock_contract_review,
+            "narrow_panel",
+            "assistant_dock.horizontal_scrollbar_max",
+            50,
+        ),
+        (
+            reviews.build_assistant_full_window_contract_review,
+            "narrow_panel",
+            "assistant_main_window.geometry_passed",
+            False,
+        ),
+        (
+            reviews.build_assistant_full_window_contract_review,
+            "narrow_panel",
+            "assistant_main_window.evaluation_plot_readability.readable_reachable",
+            False,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "confirmation_cancelled",
+            "assistant_interaction.confirmed_execution_count",
+            1,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "confirmation_cancelled",
+            "assistant_interaction.duplicate_terminal_message",
+            True,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "confirmation_cancelled",
+            "assistant_interaction.waiting_surface.stop_button.text",
+            "Working",
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "confirmation_confirmed",
+            "assistant_interaction.request_correlated",
+            False,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "confirmation_confirmed",
+            "assistant_interaction.scenario_start_message_count",
+            12,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "existing_ui_handoff",
+            "assistant_interaction.navigation_success",
+            False,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "existing_ui_handoff",
+            "assistant_interaction.typed_navigation_emitted",
+            False,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "existing_ui_handoff",
+            "assistant_interaction.terminal_count",
+            2,
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "existing_ui_handoff",
+            "assistant_interaction.main_window_handoff.active_panel",
+            "Training",
+        ),
+        (
+            reviews.build_assistant_interaction_contract_review,
+            "existing_ui_handoff",
+            "assistant_interaction.main_window_handoff.evaluation_plot_readability.readable_reachable",
+            False,
+        ),
+    ],
+)
+def test_observed_assistant_phases_reject_mutated_evidence(
+    captured_run, review, phase, field, invalid
+):
+    phases = deepcopy(captured_run["phases"])
+    baseline = review(phases)
+    assert baseline["passed"], baseline["findings"]
+    notes = next(row["notes"] for row in phases if row["phase"] == f"assistant_{phase}")
+    *parents, leaf = field.split(".")
+    for key in parents:
+        notes = notes[key]
+    assert notes[leaf] != invalid
+    notes[leaf] = invalid
+    result = review(phases)
+    assert not result["passed"] and result["findings"]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        ("phase-order", "phase sequence"),
+        ("capture-fingerprint", "capture source"),
+        ("contract-version", "stale evidence contract"),
+        ("source-fingerprint", "stale for the current"),
+        ("missing-screenshot", "screenshot"),
+        ("raw-tool-transcript", "internal text"),
+        ("forged-ui-pass", "ui quality review"),
+        ("human-acceptance", "human acceptance"),
+        ("unstable-frame", "frame readiness"),
+    ],
+)
+def test_published_artifact_rejects_forged_claims(captured_run, mutation, reason):
+    run = deepcopy(captured_run)
+    if mutation == "phase-order":
+        run["phases"].reverse()
+    elif mutation == "capture-fingerprint":
+        run["capture_source"]["stable"] = False
+    elif mutation == "contract-version":
+        run["artifact_contract"]["version"] = -1
+    elif mutation == "source-fingerprint":
+        run["artifact_contract"]["source_fingerprint"] = "stale"
+    elif mutation == "missing-screenshot":
+        del run["screenshots"]["assistant_loading"]
+    elif mutation == "raw-tool-transcript":
+        run["user_facing_message_transcript"].append(
+            {"text": "Traceback (most recent call last):"}
+        )
+    elif mutation == "forged-ui-pass":
+        run["ui_quality_review"]["automated_checks_passed"] = False
+    elif mutation == "human-acceptance":
+        run["claim_boundary"] = "manually certified"
+    else:
+        run["ui_quality_review"]["screenshot_review"][0]["frame_readiness"][
+            "stable"
+        ] = False
+    ok, diagnostic = validate_walkthrough_payload(run)
+    assert not ok and reason in diagnostic, diagnostic
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        ("changed-bytes", "hash mismatch"),
+        ("bad-png", "invalid PNG"),
+        ("blank", "pixel evidence"),
+    ],
+)
+def test_published_artifact_rejects_replaced_screenshot(
+    captured_run, tmp_path, mutation, reason
+):
+    run = deepcopy(captured_run)
+    key, original = next(iter(run["screenshots"].items()))
+    replacement = tmp_path / Path(original).name
+    run["screenshots"][key] = str(replacement)
+    row = next(
+        row
+        for row in run["ui_quality_review"]["screenshot_review"]
+        if row["screenshot"] == key
+    )
+    row["path"] = str(replacement)
+    if mutation == "blank":
+        Image.new("RGB", (64, 48), color="black").save(replacement)
+    else:
+        replacement.write_bytes(b"substituted")
+    if mutation != "changed-bytes":
+        run["artifact_run"]["screenshot_sha256"][key] = hashlib.sha256(
+            replacement.read_bytes()
+        ).hexdigest()
+    ok, diagnostic = validate_walkthrough_payload(run)
+    assert not ok and reason in diagnostic, diagnostic

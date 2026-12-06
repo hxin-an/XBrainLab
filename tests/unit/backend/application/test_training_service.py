@@ -69,7 +69,7 @@ from XBrainLab.backend.model_base import model_catalog as model_catalog_module
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training import option as training_option_module
 from XBrainLab.backend.training.option import ClassWeightMode, class_map_fingerprint
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,

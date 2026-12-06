@@ -34,7 +34,6 @@ from XBrainLab.backend.application import (
     ReviewInterpretationCommand,
     SaveInterpretationRecipeCommand,
     ValidateInterpretationCommand,
-    data_interpretation_internal_events,
 )
 from XBrainLab.backend.application.capabilities import (
     CommandCapability,
@@ -54,7 +53,10 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
     InterpretationReviewIdentity,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.ui import application_capabilities, async_command_runner
 from XBrainLab.ui.application_capabilities import CommandReviewContext
@@ -821,9 +823,7 @@ def _state_preserved_apply_failure_result(
             ),
         )
     service = ApplicationService(Study())
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(
-        load=lambda path: raw_by_path[str(path)]
-    )
+    service.dataset._read_recording = lambda path: raw_by_path[str(path)]
     review = service.execute(
         ReviewInterpretationCommand(
             source_path=str(source_dir),
@@ -2739,11 +2739,7 @@ def test_repreview_cancelled_worker_queues_exact_match_labels_reopen(
 
 
 def test_apply_uses_the_generation_reviewed_by_the_user(qtbot, monkeypatch):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     observed_generations: list[int | None] = []
 
     class _Service:
@@ -2898,11 +2894,7 @@ def test_chained_recipe_save_stale_retry_keeps_interaction_session_open(
     monkeypatch,
 ) -> None:
     """The first stale callback hands off to the retry instead of failing UI handoff."""
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     coordinator = handler._data_interpretation
     current = {
         "publication": _review_publication(
@@ -3418,11 +3410,7 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     worker_started = threading.Event()
     worker_release = threading.Event()
     completions: list[str] = []
@@ -3966,11 +3954,7 @@ def test_review_warning_confirmation_retries_before_opening_preview(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     continue_flow = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -4029,15 +4013,30 @@ def test_review_warning_confirmation_retries_before_opening_preview(
     assert continue_flow.call_args.kwargs["label_sources"] == ["/tmp/sub-01_events.tsv"]
 
 
-def test_review_warning_without_typed_challenge_never_resubmits(
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            _resource_confirmation_without_challenge_result("review_interpretation"),
+            id="missing-challenge",
+        ),
+        pytest.param(
+            _review_resource_confirmation_result(
+                challenge_command_name="preview_interpretation"
+            ),
+            id="wrong-command",
+        ),
+        pytest.param(
+            _resource_blocking_result("review_interpretation"), id="blocking-resource"
+        ),
+    ],
+)
+def test_review_cannot_retry_without_an_applicable_challenge(
+    response,
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     commands: list[ReviewInterpretationCommand] = []
     continue_flow = MagicMock()
     monkeypatch.setattr(
@@ -4050,9 +4049,7 @@ def test_review_warning_without_typed_challenge_never_resubmits(
         def execute(self, command):
             assert isinstance(command, ReviewInterpretationCommand)
             commands.append(command)
-            return _resource_confirmation_without_challenge_result(
-                "review_interpretation"
-            )
+            return response
 
     _use_runtime_factory(monkeypatch, _Service)
     question = MagicMock()
@@ -4069,94 +4066,6 @@ def test_review_warning_without_typed_challenge_never_resubmits(
 
     assert outcome is not None
     assert outcome.status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: critical.call_count == 1, timeout=2000)
-    assert len(commands) == 1
-    assert question.call_count == 0
-    assert continue_flow.call_count == 0
-
-
-def test_review_warning_with_mismatched_challenge_command_never_resubmits(
-    qtbot,
-    monkeypatch,
-):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
-    commands: list[ReviewInterpretationCommand] = []
-    continue_flow = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_continue_data_interpretation_import",
-        continue_flow,
-    )
-
-    class _Service:
-        def execute(self, command):
-            assert isinstance(command, ReviewInterpretationCommand)
-            commands.append(command)
-            return _review_resource_confirmation_result(
-                challenge_command_name="preview_interpretation",
-            )
-
-    _use_runtime_factory(monkeypatch, _Service)
-    question = MagicMock()
-    critical = MagicMock()
-    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
-    monkeypatch.setattr(modal_presentation, "show_error", critical)
-
-    outcome = handler._data_interpretation._start_interpretation_review_async(
-        "/tmp/sub-01_raw.fif",
-        "auto",
-        {},
-        [],
-    )
-
-    assert outcome is not None
-    assert outcome.status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: critical.call_count == 1, timeout=2000)
-    assert len(commands) == 1
-    assert question.call_count == 0
-    assert continue_flow.call_count == 0
-
-
-def test_review_blocking_resource_result_never_resubmits(
-    qtbot,
-    monkeypatch,
-):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
-    commands: list[ReviewInterpretationCommand] = []
-    continue_flow = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_continue_data_interpretation_import",
-        continue_flow,
-    )
-
-    class _Service:
-        def execute(self, command):
-            assert isinstance(command, ReviewInterpretationCommand)
-            commands.append(command)
-            return _resource_blocking_result("review_interpretation")
-
-    _use_runtime_factory(monkeypatch, _Service)
-    question = MagicMock()
-    critical = MagicMock()
-    monkeypatch.setattr(modal_presentation, "ask_confirmation", question)
-    monkeypatch.setattr(modal_presentation, "show_error", critical)
-
-    handler._data_interpretation._start_interpretation_review_async(
-        "/tmp/sub-01_raw.fif",
-        "auto",
-        {},
-        [],
-    )
-
     qtbot.waitUntil(lambda: critical.call_count == 1, timeout=2000)
     assert len(commands) == 1
     assert question.call_count == 0
@@ -4167,11 +4076,7 @@ def test_reload_warning_confirmation_retries_with_receipt_and_same_continuation(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     continue_reload = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation._recipe_reload,
@@ -4244,10 +4149,10 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
     qtbot, monkeypatch, tmp_path: Path
 ) -> None:
     from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
-    from XBrainLab.backend.application.data_interpretation_metadata import (
+    from XBrainLab.backend.load_data.metadata import (
         file_metadata_from_dict,
     )
-    from XBrainLab.backend.application.data_interpretation_recipe import ImportRecipe
+    from XBrainLab.backend.load_data.recipe import ImportRecipe
     from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
         DataInterpretationPreviewDialog,
     )
@@ -4325,11 +4230,7 @@ def test_reloaded_preview_warning_retries_with_receipt_and_same_continuation(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     expected_receipt = "preview-receipt-1"
     commands: list[PreviewInterpretationCommand] = []
     success = _success_result("preview_interpretation")
@@ -4409,11 +4310,7 @@ def test_reloaded_preview_warning_retries_with_receipt_and_same_continuation(
 
 
 def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     continue_reload = MagicMock()
     monkeypatch.setattr(
         handler._data_interpretation._recipe_reload,
@@ -4478,11 +4375,7 @@ def test_apply_warning_confirmation_resubmits_trusted_receipt_async(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     commands: list[ApplyInterpretationCommand] = []
     applied = _success_result("apply_interpretation", applied_interpretation={})
     expected_receipt = "receipt-1"
@@ -4525,11 +4418,7 @@ def test_apply_warning_handoff_ack_completes_without_result_refresh(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     commands: list[ApplyInterpretationCommand] = []
     terminal = []
     applied = _success_result("apply_interpretation", applied_interpretation={})
@@ -4577,11 +4466,7 @@ def test_apply_warning_handoff_refusal_reports_only_cancelled(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     commands: list[ApplyInterpretationCommand] = []
     terminal = []
 
@@ -4626,11 +4511,7 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     commands: list[ApplyInterpretationCommand] = []
     terminal = []
 
@@ -4721,11 +4602,7 @@ def test_apply_blocking_resource_result_is_presented_without_resubmit(
     qtbot,
     monkeypatch,
 ):
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    cast(Any, panel).study = Study()
-    cast(Any, panel).set_busy = lambda _busy: None
-    handler = DatasetActionHandler(panel)
+    handler = _real_study_dataset_handler(qtbot)
     commands: list[ApplyInterpretationCommand] = []
 
     class _Service:

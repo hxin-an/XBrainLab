@@ -8,12 +8,12 @@ from pathlib import Path
 
 from PIL import Image
 
-import scripts.dev.run_chatpanel_ui_dpi_gate as dpi_gate
-from scripts.dev import capture_artifacts as artifact_integrity
-from scripts.dev.capture_artifacts import (
+import scripts.validation.run_chatpanel_ui_dpi_gate as dpi_gate
+from scripts.validation import capture_artifacts as artifact_integrity
+from scripts.validation.capture_artifacts import (
     source_identity_digest,
 )
-from scripts.dev.run_chatpanel_ui_dpi_gate import (
+from scripts.validation.run_chatpanel_ui_dpi_gate import (
     DPI_CONTENT_SCREENSHOTS,
     FULL_WINDOW_DOCK_SCREENSHOTS,
     NARROW_CROP_SCREENSHOTS,
@@ -295,7 +295,7 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
     result = dpi_gate.run_dpi_gate(output_dir)
 
     assert result["status"] == "passed"
-    assert result["generator"] == "scripts/dev/run_chatpanel_ui_dpi_gate.py"
+    assert result["generator"] == "scripts/validation/run_chatpanel_ui_dpi_gate.py"
     assert result["source_identity"]["commit_sha"]
     assert result["source_identity"]["head_tree_sha"]
     assert result["source_identity"]["source_digest"]

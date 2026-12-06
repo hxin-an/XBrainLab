@@ -13,9 +13,6 @@ from types import MappingProxyType
 import pytest
 
 import scripts.dev.handoff_evidence_recorder as recorder_module
-from scripts.dev.capture_artifacts import (
-    collect_source_identity,
-)
 from scripts.dev.handoff_evidence_recorder import (
     HandoffEvidenceError,
     persist_handoff_records,
@@ -31,6 +28,9 @@ from scripts.dev.handoff_gate_spec import (
     OutcomePolicy,
 )
 from scripts.dev.sensitive_path_redaction import contains_sensitive_path
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
+)
 
 
 def _git(repo: Path, *args: str) -> str:

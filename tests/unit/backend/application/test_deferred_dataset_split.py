@@ -24,7 +24,6 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublication,
     DatasetSplitPreviewRequest,
     DatasetSplitPreviewRow,
-    DatasetSplitSpecification,
 )
 from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
@@ -36,32 +35,29 @@ from XBrainLab.backend.application.training_recommendation import (
 from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    EpochWindowProvenance,
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.splitting.audit import (
+    split_preview_rows,
+    split_protocols_for_config,
+)
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
 )
-from XBrainLab.backend.dataset.split_audit import (
-    split_preview_rows,
-    split_protocols_for_config,
-)
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-)
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingRunIdentity,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def _epoch_data() -> Epochs:

@@ -4,15 +4,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from XBrainLab.backend.training import (
+from XBrainLab.backend.training.option import (
     TrainingEvaluation,
     TrainingOption,
-    parse_device_name,
-    parse_optim_name,
-)
-from XBrainLab.backend.training.option import (
     class_map_fingerprint,
     normalize_custom_class_weights,
+    parse_device_name,
+    parse_optim_name,
     resolve_class_weighting,
 )
 

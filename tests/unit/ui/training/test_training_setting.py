@@ -31,7 +31,7 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingSettingProvenance,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import TrainingEvaluation
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.utils import (
     get_optimizer_classes,
     instantiate_optimizer,

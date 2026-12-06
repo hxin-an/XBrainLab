@@ -10,15 +10,15 @@ import pytest
 import torch
 
 from XBrainLab.backend.dataset.epochs import Epochs
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.training import saliency_provenance
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.saliency import provenance as saliency_provenance
+from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
     SaliencyProducerIdentity,
     fingerprint_saliency_model_state,
 )
+from XBrainLab.backend.training.record.eval import EvalRecord
 
 
 class _EpochContext:

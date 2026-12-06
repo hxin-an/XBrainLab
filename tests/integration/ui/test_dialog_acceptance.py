@@ -11,13 +11,13 @@ from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QFrame, QGroupBox, QLabel
 from XBrainLab.backend.application import ApplicationService, SaveDatasetSplitCommand
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
-    DatasetSplitSpecification,
 )
 from XBrainLab.backend.application.epoch_context import build_epoching_context
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.dataset import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.ui.dialogs.preprocess.epoching_dialog import (
     EpochingDialog,
     EpochSubmissionIssue,

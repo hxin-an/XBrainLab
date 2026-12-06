@@ -10,7 +10,7 @@ import mne
 import numpy as np
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -247,7 +247,7 @@ def test_public_mne_bids_numeric_trial_type_applies_and_publishes(
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     bids_root = tmp_path / "numeric-label-bids"
@@ -350,7 +350,7 @@ def test_public_mne_bids_import_apply_recipe_and_epoch(
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     service = ApplicationService()
@@ -575,7 +575,7 @@ def test_openneuro_p300_trial_type_excludes_missing_rows_and_imports(
     if len(eeg_files) != 3 or len(events_files) != 3:
         pytest.skip(
             "OpenNeuro P300 fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     decisions = {
@@ -655,7 +655,7 @@ def test_openneuro_p300_preview_recommends_value_across_all_selected_runs(
     if len(eeg_files) != 3:
         pytest.skip(
             "OpenNeuro P300 fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     service = ApplicationService()

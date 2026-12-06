@@ -22,9 +22,6 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
-from scripts.dev.capture_artifacts import (
-    collect_source_identity,
-)
 from scripts.dev.handoff_gate_spec import (
     HANDOFF_GATE_SPECS,
     HANDOFF_RELEASE_PROFILES,
@@ -44,6 +41,9 @@ from scripts.dev.sensitive_path_redaction import (
 )
 from scripts.dev.sensitive_path_redaction import (
     redact_sensitive_text as _redact_sensitive_text,
+)
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
 )
 
 DOSSIER_NAME = "handoff-evidence.json"

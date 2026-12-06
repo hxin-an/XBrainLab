@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -27,7 +26,6 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_internal_events,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -35,7 +33,10 @@ from XBrainLab.backend.application.owned_work import (
 from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
+)
 from XBrainLab.backend.study import Study
 
 
@@ -196,7 +197,7 @@ def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
         return _minimal_raw(Path(path))
 
     load_mock = MagicMock(side_effect=load)
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load_mock)
+    service.dataset._read_recording = load_mock
     assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
     preview = service.execute(
         PreviewInterpretationCommand(
@@ -299,7 +300,7 @@ def test_prepared_apply_rejects_reviewed_resource_changed_during_materialization
         return raw
 
     load_mock = MagicMock(side_effect=load)
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load_mock)
+    service.dataset._read_recording = load_mock
 
     rejected = service.execute(
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)

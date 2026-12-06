@@ -11,13 +11,10 @@ from XBrainLab.backend.application import (
     SaveDatasetSplitCommand,
     get_application_service,
 )
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    EpochWindowProvenance,
-    TrainingType,
-)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
 
 

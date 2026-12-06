@@ -17,6 +17,7 @@ from tests.unit.backend.application.application_test_support import (
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
+from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -29,10 +30,12 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_internal_events,
 )
 from XBrainLab.backend.application.workflow_projection import build_workflow_projection
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
+)
 from XBrainLab.backend.study import Study
 
 
@@ -285,17 +288,8 @@ def test_data_interpretation_preview_exposes_internal_event_evidence(
     source_dir.mkdir()
     eeg_path = source_dir / "A01T.gdf"
     eeg_path.write_bytes(b"not loaded during scan")
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 288, "description": "768"},
-                "769": {"count": 72, "description": "769"},
-                "770": {"count": 72, "description": "770"},
-                "1023": {"count": 15, "description": "1023"},
-            }
-        },
+    stub_internal_event_counts(
+        monkeypatch, {"768": 288, "769": 72, "770": 72, "1023": 15}
     )
     service = ApplicationService(Study())
 
@@ -1105,7 +1099,10 @@ def test_apply_interpretation_blocks_sequence_label_apply_count_mismatch(
     _use_test_raw_factory(service, raw)
     label_service = MagicMock()
     label_service.apply_labels_batch_checked.return_value = 0
-    service.dataset._label_service_provider = lambda: lambda: label_service
+    monkeypatch.setattr(
+        "XBrainLab.backend.load_data.label_import.LabelImportService",
+        lambda: label_service,
+    )
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
@@ -1147,17 +1144,7 @@ def test_apply_interpretation_filters_sequence_labels_to_selected_event_codes(
     label_path = source_dir / "A01T.mat"
     eeg_path.write_bytes(b"not loaded during scan")
     savemat(label_path, {"classlabel": np.array([1, 2])})
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 2, "description": "768"},
-                "769": {"count": 1, "description": "769"},
-                "770": {"count": 1, "description": "770"},
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, {"768": 2, "769": 1, "770": 1})
     service = ApplicationService(Study())
     raw = _raw_with_event_codes(eeg_path, [768, 768, 769, 770])
     _use_test_raw_factory(service, raw)
@@ -1276,16 +1263,7 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
         "event_code\tcondition\n11\tleft\n12\tright\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "11": {"count": 2, "description": "11"},
-                "12": {"count": 1, "description": "12"},
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, {"11": 2, "12": 1})
     service = ApplicationService(Study())
     raw = _raw_mock()
     raw.get_filepath.return_value = str(eeg_path)
@@ -1413,17 +1391,7 @@ def test_apply_interpretation_records_internal_event_epoch_hint(
     source_dir.mkdir()
     eeg_path = source_dir / "A01T.gdf"
     eeg_path.write_bytes(b"not loaded during scan")
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "769": {"count": 72, "description": "769"},
-                "770": {"count": 72, "description": "770"},
-                "768": {"count": 288, "description": "768"},
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, {"769": 72, "770": 72, "768": 288})
     service = ApplicationService(Study())
     raw = _raw_mock()
     raw.get_filepath.return_value = str(eeg_path)

@@ -13,8 +13,8 @@ import mne
 import numpy as np
 import pandas as pd
 
-from ..load_data import Raw
 from ..utils import validate_list_type
+from .recording import Raw
 
 
 @dataclass(frozen=True)

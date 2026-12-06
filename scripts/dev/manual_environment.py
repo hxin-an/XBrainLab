@@ -261,7 +261,9 @@ def launch(source: Path, sha: str, cache: Path) -> None:
         os.environ.update(runtime_environment(run, cache))
         # Load the existing provenance guard directly: importing the scripts.dev
         # namespace first would merge the shared env's editable checkout path.
-        guard = runpy.run_path(str(source / "scripts" / "dev" / "active_checkout.py"))
+        guard = runpy.run_path(
+            str(source / "scripts" / "validation" / "active_checkout.py")
+        )
         guard["assert_active_checkout_import"](source)
         from XBrainLab.llm.core.config import LLMConfig
 

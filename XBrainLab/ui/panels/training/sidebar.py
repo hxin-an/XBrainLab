@@ -26,9 +26,6 @@ from XBrainLab.backend.application import (
     StopTrainingCommand,
     TrainCommand,
 )
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitSpecification,
-)
 from XBrainLab.backend.application.resource_guard import (
     RISK_BLOCKING,
     RISK_SAFE,
@@ -53,6 +50,7 @@ from XBrainLab.backend.application.training_resource_preview_coordinator import 
 from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (

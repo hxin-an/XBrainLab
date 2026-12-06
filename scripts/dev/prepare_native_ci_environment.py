@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from scripts.dev.run_native_platform_product_smoke import REQUIRED_ISOLATED_ENV
+from scripts.validation.run_native_platform_product_smoke import REQUIRED_ISOLATED_ENV
 
 _RELATIVE_PATHS = {
     "TEMP": "temp",

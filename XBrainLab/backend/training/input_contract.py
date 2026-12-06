@@ -7,12 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from XBrainLab.backend.training_contract import (
-    DEFAULT_TRAINING_OUTPUT_DIR as _DEFAULT_TRAINING_OUTPUT_DIR,
-)
-
 REQUIRED_TRAINING_FIELDS = ("epoch", "batch_size", "learning_rate")
-DEFAULT_TRAINING_OUTPUT_DIR = _DEFAULT_TRAINING_OUTPUT_DIR
+DEFAULT_TRAINING_OUTPUT_DIR = "./output/runs"
 
 
 class TrainingInputContractError(ValueError):

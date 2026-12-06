@@ -21,11 +21,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.dev import capture_visualization_render_walkthrough as capture_script
-from scripts.dev.capture_artifacts import (
+from scripts.validation import (
+    capture_visualization_render_walkthrough as capture_script,
+)
+from scripts.validation.capture_artifacts import (
     source_identity_digest,
 )
-from scripts.dev.capture_visualization_render_walkthrough import (
+from scripts.validation.capture_visualization_render_walkthrough import (
     RENDER_TAB_SPECS,
     ROOT,
     THREE_D_TAB_SPECS,

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from os.path import commonprefix
 from pathlib import Path
 from posixpath import splitext
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtWidgets import (
@@ -21,15 +21,15 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from XBrainLab.backend.application.data_interpretation_pairing import (
+from XBrainLab.backend.load_data.pairing import (
     LabelPairingResult,
     resolve_label_file_pairing,
 )
-from XBrainLab.backend.application.data_interpretation_path_identity import (
+from XBrainLab.backend.load_data.path_identity import (
     normalized_path_identity,
     path_basename,
 )
-from XBrainLab.backend.application.data_interpretation_review import (
+from XBrainLab.backend.load_data.review import (
     target_step_for_interpretation_text,
 )
 from XBrainLab.ui.components.presentation import ElidingLabel
@@ -55,18 +55,10 @@ from XBrainLab.ui.dialogs.dataset.review_presenter import (
     merge_review_rows,
     recipe_reload_rows,
 )
-
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
+class ReviewImportStepMixin(WizardStepHost):
     """Render helpers for final review, action items, and recipe trace."""
 
     def _build_review_import_summary(self, layout: QVBoxLayout) -> None:
@@ -314,14 +306,19 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
 
         label_source_status = "Ready"
         if (
-            not self._skip_labels
+            not self._label_sources.skip_labels
             and self._label_source_mode() == "loaded_label_files"
             and self._active_label_carrier_count() <= 0
         ):
             label_source_status = "Missing"
-        label_placement_status = "Skipped" if self._skip_labels else "Ready"
+        label_placement_status = (
+            "Skipped" if self._label_sources.skip_labels else "Ready"
+        )
         label_placement_summary = self._review_label_placement_text()
-        if not self._skip_labels and self._should_show_label_table_fallback():
+        if (
+            not self._label_sources.skip_labels
+            and self._should_show_label_table_fallback()
+        ):
             label_placement_status = "Action required"
         elif self._label_placement_needs_review() or (
             self._has_review_action_for_step("Match Labels")
@@ -424,7 +421,8 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             {normalized_path_identity(str(path)) for path in scanned} - eeg_paths
         )
         use_label_files = (
-            not self._skip_labels and self._label_source_mode() == "loaded_label_files"
+            not self._label_sources.skip_labels
+            and self._label_source_mode() == "loaded_label_files"
         )
         label_paths = set()
         if use_label_files:
@@ -467,7 +465,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
                 "metadata": "Metadata",
             }.get(role, "EEG data")
             if item == "Label source" and (
-                self._skip_labels
+                self._label_sources.skip_labels
                 or self._is_label_carrier_excluded(str(capability.get("path") or ""))
             ):
                 continue
@@ -514,7 +512,10 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             item = target_items.get(
                 target, "Recipe" if "recipe" in issue.casefold() else "EEG data"
             )
-            if self._skip_labels and item in {"Label source", "Label placement"}:
+            if self._label_sources.skip_labels and item in {
+                "Label source",
+                "Label placement",
+            }:
                 continue
             details = [issue]
             for text in (impact, action):
@@ -534,7 +535,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         if not (
             self._is_bids_source()
             and self._label_source_mode() == "loaded_label_files"
-            and not self._skip_labels
+            and not self._label_sources.skip_labels
         ):
             return
         for tree_item, carrier in self._label_carrier_items:
@@ -603,7 +604,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         return self._validation_review_contract().requires_action_at(target_step)
 
     def _label_placement_needs_review(self) -> bool:
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return False
         if self._label_source_mode() == "internal_events":
             if not self._internal_event_preview_payload():
@@ -715,7 +716,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         edited_targets: set[str] = set()
         if (
             self._is_bids_source()
-            and self._skip_labels
+            and self._label_sources.skip_labels
             and not self._initial_choices.get("skip_labels")
         ):
             edited_targets.update({"Load Labels", "Match Labels"})
@@ -784,7 +785,7 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
         )
 
     def _review_label_source_text(self) -> str:
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return "Labels explicitly skipped"
         return label_source_summary(
             source_mode=self._label_source_mode(),
@@ -792,11 +793,11 @@ class ReviewImportStepMixin(DataImportWizardStepHostProtocol):
             or len(self._event_role_items),
             active_carrier_count=self._active_label_carrier_count(),
             has_bids_events=self._has_bids_events(),
-            has_extra_sources=bool(self._extra_label_sources),
+            has_extra_sources=bool(self._label_sources.extra_sources),
         )
 
     def _review_label_placement_text(self) -> str:
-        if self._skip_labels:
+        if self._label_sources.skip_labels:
             return (
                 "Supervised epoching and training are unavailable "
                 "without reviewed labels"

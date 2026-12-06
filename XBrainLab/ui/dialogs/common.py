@@ -1,7 +1,5 @@
 """Shared dialog helpers for consistent XBrainLab Qt dialogs."""
 
-from pathlib import Path
-
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
@@ -13,14 +11,8 @@ from PyQt6.QtWidgets import (
     QTableWidget,
 )
 
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
-
-
-def icon_path(name: str) -> str:
-    """Return an absolute resource icon path usable from Qt stylesheets."""
-    return (
-        Path(__file__).resolve().parents[2] / "resources" / "icons" / name
-    ).as_posix()
 
 
 def normalize_dialog_button_box(
