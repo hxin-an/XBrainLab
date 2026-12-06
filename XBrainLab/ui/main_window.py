@@ -283,7 +283,6 @@ class MainWindow(QMainWindow):
 
     shutdown_completed = pyqtSignal(object)
     _close_retry_requested = pyqtSignal(int)
-    COMPACT_NAV_BREAKPOINT = 720
     ASSISTANT_DOCK_STANDARD_WIDTH = 420
     ASSISTANT_DOCK_MINIMUM_WIDTH = 320
     ASSISTANT_CENTRAL_WIDGET_MINIMUM_WIDTH = 436
@@ -429,6 +428,15 @@ class MainWindow(QMainWindow):
         )
         self.top_bar_layout.addWidget(self.top_bar_spacer)
 
+        self.script_btn = QPushButton("Python Script")
+        self.script_btn.setObjectName("PythonScriptButton")
+        self.script_btn.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
+        self.script_btn.setToolTip("Preview and export a Python script for this study")
+        self.script_btn.clicked.connect(self.open_python_script)
+        self.top_bar_layout.addWidget(self.script_btn)
+
         # AI Toggle Button
         self.ai_btn = QPushButton("AI Assistant")
         self.ai_btn.setCheckable(True)
@@ -454,6 +462,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         main_layout.addWidget(self.stack)
 
+        self._python_script_run = None
         self._application_publication_renderer = None
         self._last_rendered_application_publication: (
             ApplicationViewPublication | None
@@ -647,12 +656,68 @@ class MainWindow(QMainWindow):
         self._remember_assistant_collapsed_geometry()
         self._schedule_assistant_dock_resize()
 
+    def open_python_script(self) -> None:
+        """Edit Python for this desktop's committed study."""
+        from XBrainLab.backend.application.python_script import (  # noqa: PLC0415
+            EMPTY_STUDY_MESSAGE,
+        )
+        from XBrainLab.ui.dialogs.python_script_dialog import (  # noqa: PLC0415
+            PythonScriptDialog,
+        )
+        from XBrainLab.ui.python_script_run import (  # noqa: PLC0415
+            PythonScriptRunController,
+        )
+
+        if self._closing_in_progress:
+            return
+        if self._python_script_run is not None:
+            self._python_script_run.dialog.raise_()
+            self._python_script_run.dialog.activateWindow()
+            return
+        renderer = self._ensure_application_publication_renderer()
+        if renderer is None:
+            return
+        service = renderer.service
+        publication = service.get_view_publication()
+        source, blocker = service.get_python_script_preview()
+        dialog = PythonScriptDialog(
+            source, None if blocker == EMPTY_STUDY_MESSAGE else blocker, self
+        )
+        self._python_script_run = PythonScriptRunController(
+            dialog, service, publication.generation
+        )
+        self._python_script_run.applied.connect(self._show_python_script_result)
+        dialog.finished.connect(self._release_python_script_dialog)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+
+    def _show_python_script_result(self, message: str) -> None:
+        status_bar = self.statusBar()
+        if status_bar is not None:
+            status_bar.showMessage(message, 5000)
+
+    def _release_python_script_dialog(self) -> None:
+        self._python_script_run = None
+
+    def _expanded_navigation_width(self) -> int:
+        buttons = [*self.nav_btns, self.script_btn, self.ai_btn]
+        margins = self.top_bar_layout.contentsMargins()
+        # The expanding spacer also occupies one layout gap.
+        return (
+            margins.left()
+            + margins.right()
+            + len(buttons) * self.top_bar_layout.spacing()
+            + sum(max(b.sizeHint().width(), b.minimumWidth()) for b in buttons)
+        )
+
     def _update_navigation_layout(self) -> None:
         """Keep every workflow destination readable in the available top bar."""
         if not hasattr(self, "compact_nav_combo"):
             return
         self._sync_assistant_entry_width()
-        compact = self.top_bar.contentsRect().width() < self.COMPACT_NAV_BREAKPOINT
+        compact = (
+            self.top_bar.contentsRect().width() < self._expanded_navigation_width()
+        )
         self.compact_nav_combo.setVisible(compact)
         self.top_bar_spacer.setVisible(not compact)
         for button in self.nav_btns:
@@ -1955,6 +2020,7 @@ class MainWindow(QMainWindow):
             + int(not visualization_idle)
             + evaluation_workers
             + training_preview_workers
+            + int(self._python_script_run is not None and self._python_script_run.busy)
         )
         return {
             "idle": (
@@ -2514,9 +2580,3 @@ def global_exception_handler(exctype, value, tb):
         UnexpectedErrorContext.APPLICATION_UNEXPECTED,
         error_info=(exctype, value, tb),
     )
-
-
-# Only set exception hook if not running under pytest
-
-if "pytest" not in sys.modules:
-    sys.excepthook = global_exception_handler

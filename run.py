@@ -64,6 +64,15 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from XBrainLab.ui.qt_settings import application_settings
+from XBrainLab.ui.session_window import (
+    configure_application_identity as _configure_application_identity,
+)
+from XBrainLab.ui.session_window import (
+    configure_product_window_lifetime as _configure_product_window_lifetime,
+)
+from XBrainLab.ui.session_window import (
+    configure_qt_application_attributes as _configure_qt_application_attributes,
+)
 from XBrainLab.ui.window_placement import (
     center_widget_on_screen,
     choose_screen_for_saved_geometry,
@@ -214,26 +223,6 @@ def _present_main_window(
     QTimer.singleShot(0, lambda: _request_main_window_activation(app, window))
 
 
-def _configure_product_window_lifetime(window: QWidget) -> None:
-    """Destroy native child resources before the interpreter tears down."""
-    window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-
-
-def _configure_application_identity(app: QApplication) -> None:
-    """Give every native Qt surface the product identity, never ``run.py``."""
-    app.setOrganizationName("XBrainLab")
-    app.setApplicationName("XBrainLab")
-    app.setApplicationDisplayName("XBrainLab")
-
-
-def _configure_qt_application_attributes() -> None:
-    """Keep dialogs inside Qt instead of spawning fragile WSL native surfaces."""
-    QApplication.setAttribute(
-        Qt.ApplicationAttribute.AA_DontUseNativeDialogs,
-        True,
-    )
-
-
 def _configure_startup_smoke_qsettings(
     environ: Mapping[str, str] = os.environ,
 ) -> Path | None:
@@ -321,7 +310,9 @@ def main() -> None:
         configure_mne_product_logging,
         logger,
     )
-    from XBrainLab.ui.main_window import MainWindow
+    from XBrainLab.ui.main_window import MainWindow, global_exception_handler
+
+    sys.excepthook = global_exception_handler
 
     configure_mne_product_logging()
     logger.info("Starting XBrainLab (PyQt6)...")

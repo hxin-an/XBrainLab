@@ -126,6 +126,25 @@ class TestNavigation:
         assert _checked_states(test_app) == _checked_state_for(0)
 
 
+def test_script_button_opens_the_empty_study_preview(test_app, qtbot):
+    from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
+
+    button = test_app.script_btn
+    assert button.text() == "Python Script"
+    assert button.height() == test_app.ai_btn.height()
+    assert test_app.top_bar_layout.indexOf(
+        button
+    ) + 1 == test_app.top_bar_layout.indexOf(test_app.ai_btn)
+    button.setFocus(Qt.FocusReason.TabFocusReason)
+    qtbot.keyClick(button, Qt.Key.Key_Space)
+    dialog = test_app.findChild(PythonScriptDialog)
+    assert dialog is not None and dialog.isVisible()
+    assert "def build_session():" in dialog.preview.toPlainText()
+    assert dialog.run_button.isEnabled()
+    qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    assert not dialog.isVisible()
+
+
 class TestAIAssistantDock:
     """Tests for the AI Assistant toggle button and dock widget."""
 

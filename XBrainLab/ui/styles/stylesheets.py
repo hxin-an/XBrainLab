@@ -198,14 +198,26 @@ class Stylesheets:
             background-color: {Theme.BACKGROUND_DARK};
         }}
 
-        /* Action Buttons (Import, AI) */
-        QPushButton#ActionBtn {{
-            background-color: {Theme.BLUE_PRIMARY};
+        /* Top-bar actions */
+        QPushButton#ActionBtn, QPushButton#PythonScriptButton {{
             color: {Theme.TEXT_PRIMARY};
             border: none;
             padding: 6px 12px;
             border-radius: 4px;
             font-weight: bold;
+        }}
+        QPushButton#PythonScriptButton {{
+            background-color: {Theme.BACKGROUND_LIGHT};
+        }}
+        QPushButton#PythonScriptButton:hover {{
+            background-color: {Theme.BORDER};
+        }}
+        QPushButton#PythonScriptButton:focus {{
+            border: 1px solid {Theme.BLUE_FOCUS_BORDER};
+            padding: 5px 11px;
+        }}
+        QPushButton#ActionBtn {{
+            background-color: {Theme.BLUE_PRIMARY};
         }}
         QPushButton#ActionBtn:hover {{
             background-color: {Theme.BLUE_HOVER};

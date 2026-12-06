@@ -159,13 +159,13 @@ def test_assistant_top_bar_action_reserves_full_label_width(main_window):
 
 def test_compact_top_bar_removes_gap_before_assistant_action(main_window):
     """Compact navigation must keep both controls in the visible central area."""
-    main_window.top_bar.resize(main_window.COMPACT_NAV_BREAKPOINT - 1, 50)
+    main_window.top_bar.resize(main_window._expanded_navigation_width() - 1, 50)
     main_window._update_navigation_layout()
 
     assert main_window.compact_nav_combo.isHidden() is False
     assert main_window.top_bar_spacer.isHidden() is True
 
-    main_window.top_bar.resize(main_window.COMPACT_NAV_BREAKPOINT + 1, 50)
+    main_window.top_bar.resize(main_window._expanded_navigation_width() + 1, 50)
     main_window._update_navigation_layout()
 
     assert main_window.compact_nav_combo.isHidden() is True

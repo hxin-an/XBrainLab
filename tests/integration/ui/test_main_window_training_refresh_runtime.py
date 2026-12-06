@@ -2535,6 +2535,9 @@ def test_delayed_cancellation_refreshes_every_preterminal_panel_once(
     training = window.training_panel
     entered_training = Event()
     release_training = Event()
+    release_terminal = Event()
+    plan_finished = Event()
+    train_plan = TrainingPlanHolder.train
     train_one_repeat = TrainingPlanHolder.train_one_repeat
     terminal_publications = []
     analysis_publications = []
@@ -2552,6 +2555,12 @@ def test_delayed_cancellation_refreshes_every_preterminal_panel_once(
         assert release_training.wait(timeout=30.0)
         train_one_repeat(holder, record)
 
+    def delay_terminal_after_plan_cleanup(holder) -> None:
+        train_plan(holder)
+        plan_finished.set()
+        assert release_terminal.wait(timeout=30.0)
+
+    monkeypatch.setattr(TrainingPlanHolder, "train", delay_terminal_after_plan_cleanup)
     monkeypatch.setattr(
         TrainingPlanHolder,
         "train_one_repeat",
@@ -2575,27 +2584,37 @@ def test_delayed_cancellation_refreshes_every_preterminal_panel_once(
     )
     qtbot.mouseClick(training.sidebar.btn_stop, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(
-        lambda: (
-            _analysis_panels_show_training_state(
-                window,
-                TrainingOutcomeState.STOP_REQUESTED,
-            )
-            # Training has its own queued renderer. Do not count its pending
-            # STOP_REQUESTED render as a second terminal refresh.
-            and training._last_training_publication_signature is not None
-            and training._last_training_publication_signature.training_terminal_outcome.state
-            is TrainingOutcomeState.STOP_REQUESTED
-            and training._application_render_ledger.pending_publication is None
+        lambda: _analysis_panels_show_training_state(
+            window, TrainingOutcomeState.STOP_REQUESTED
         ),
         timeout=10_000,
     )
-    stop_requested_evaluation_query = window.evaluation_panel._application_generation
-    stop_requested_visualization_query = (
-        window.visualization_panel.last_application_query
-    )
-    update_counts = _install_panel_update_probes(monkeypatch, window)
-
     release_training.set()
+    try:
+        # The real monitor can publish the record's timestamps while stopping.
+        # Hold the terminal transition until Training has rendered that history.
+        qtbot.waitUntil(
+            lambda: (
+                plan_finished.is_set()
+                and bool(training._rendered_history_rows)
+                and training._rendered_history_rows[0]["end_timestamp"] is not None
+                and _analysis_panels_show_training_state(
+                    window, TrainingOutcomeState.STOP_REQUESTED
+                )
+                and training._application_render_ledger.pending_publication is None
+            ),
+            timeout=10_000,
+        )
+        assert terminal_publications == []
+        stop_requested_evaluation_query = (
+            window.evaluation_panel._application_generation
+        )
+        stop_requested_visualization_query = (
+            window.visualization_panel.last_application_query
+        )
+        update_counts = _install_panel_update_probes(monkeypatch, window)
+    finally:
+        release_terminal.set()
 
     qtbot.waitUntil(
         lambda: _analysis_panels_show_training_state(
@@ -2606,6 +2625,12 @@ def test_delayed_cancellation_refreshes_every_preterminal_panel_once(
     )
     _deliver_pending_qt_events()
 
+    publication = service.get_view_publication()
+    assert (
+        publication.state.training.terminal_outcome.state
+        is TrainingOutcomeState.CANCELLED
+    )
+    assert publication.state.training.finished_run_count == 0
     assert training.history_table.item(0, 3).text() != "Running"
     assert (
         window.evaluation_panel._application_generation

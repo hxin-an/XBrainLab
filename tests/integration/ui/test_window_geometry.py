@@ -92,7 +92,7 @@ def _default_centered_geometry(window: MainWindow) -> QRect:
 def test_top_navigation_uses_readable_selector_when_width_is_constrained(qtbot):
     window = _make_lightweight_window(qtbot, _FakeSettings())
 
-    window.top_bar.resize(window.COMPACT_NAV_BREAKPOINT - 1, 50)
+    window.top_bar.resize(window._expanded_navigation_width() - 1, 50)
     window._update_navigation_layout()
 
     assert window.compact_nav_combo.isVisibleTo(window.top_bar)
@@ -104,7 +104,7 @@ def test_top_navigation_uses_readable_selector_when_width_is_constrained(qtbot):
         for index in range(window.compact_nav_combo.count())
     ] == ["Dataset", "Preprocess", "Training", "Evaluation", "Visualization"]
 
-    window.top_bar.resize(window.COMPACT_NAV_BREAKPOINT + 1, 50)
+    window.top_bar.resize(window._expanded_navigation_width() + 1, 50)
     window._update_navigation_layout()
 
     assert not window.compact_nav_combo.isVisible()
@@ -114,10 +114,10 @@ def test_top_navigation_uses_readable_selector_when_width_is_constrained(qtbot):
 def test_top_navigation_reacts_when_a_dock_reduces_central_width(qtbot):
     window = _make_lightweight_window(qtbot, _FakeSettings())
 
-    window.top_bar.resize(window.COMPACT_NAV_BREAKPOINT + 1, 50)
+    window.top_bar.resize(window._expanded_navigation_width() + 1, 50)
     qtbot.waitUntil(lambda: not window.compact_nav_combo.isVisible())
 
-    window.top_bar.resize(window.COMPACT_NAV_BREAKPOINT - 1, 50)
+    window.top_bar.resize(window._expanded_navigation_width() - 1, 50)
     qtbot.waitUntil(lambda: window.compact_nav_combo.isVisibleTo(window.top_bar))
 
     assert not any(button.isVisibleTo(window.top_bar) for button in window.nav_btns)

@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialog_button_policy import _SAFE_DEFAULT_PROPERTY
+from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 from XBrainLab.ui.styles.theme import Theme
 
 
@@ -72,6 +73,7 @@ class ModalAlertDialog(BaseDialog):
         confirm_text: str | None = None,
         cancel_text: str = "Cancel",
         destructive: bool = False,
+        confirm_on_right: bool = False,
         opt_out_text: str | None = None,
         parent: Any = None,
     ) -> None:
@@ -79,6 +81,7 @@ class ModalAlertDialog(BaseDialog):
         self._message = message
         self._confirm_text = confirm_text
         self._cancel_text = cancel_text
+        self._confirm_on_right = confirm_on_right
         self._destructive = destructive
         self._opt_out_text = opt_out_text
         self.opt_out_checkbox: QCheckBox | None = None
@@ -169,9 +172,11 @@ class ModalAlertDialog(BaseDialog):
             confirm_text = self._confirm_text
             if confirm_text is None:
                 raise RuntimeError("Confirmation dialog requires confirm text")
+            if self._confirm_on_right:
+                normalize_dialog_button_box(button_box)
             role = (
                 QDialogButtonBox.ButtonRole.DestructiveRole
-                if self._destructive
+                if self._destructive and not self._confirm_on_right
                 else QDialogButtonBox.ButtonRole.AcceptRole
             )
             confirm_button = button_box.addButton(confirm_text, role)
@@ -387,6 +392,7 @@ def ask_confirmation(
     confirm_text: str,
     cancel_text: str = "Cancel",
     destructive: bool = False,
+    confirm_on_right: bool = False,
 ) -> bool:
     """Return true only after the explicit affirmative action."""
     dialog = ModalAlertDialog(
@@ -397,6 +403,7 @@ def ask_confirmation(
         confirm_text=confirm_text,
         cancel_text=cancel_text,
         destructive=destructive,
+        confirm_on_right=confirm_on_right,
     )
     return dialog.exec() == dialog.DialogCode.Accepted
 
