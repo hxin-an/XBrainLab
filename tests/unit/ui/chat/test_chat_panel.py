@@ -23,12 +23,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatHistoryReplacement,
-    ChatHistoryReplacementKind,
-    ChatMessagePresentationKind,
-)
 from XBrainLab.chat_contract import MAX_CHAT_MESSAGE_CONTENT_LENGTH
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -39,6 +33,12 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
     AgentConfirmationResolution,
     AgentConfirmationResolutionStatus,
+)
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatHistoryReplacement,
+    ChatHistoryReplacementKind,
+    ChatMessagePresentationKind,
 )
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.chat.presentation import (

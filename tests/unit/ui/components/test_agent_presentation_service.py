@@ -22,7 +22,6 @@ from XBrainLab.backend.application.view_publication import (
 from XBrainLab.backend.application.workflow_projection import (
     build_workflow_projection,
 )
-from XBrainLab.backend.controller.chat_controller import ChatMessagePresentationKind
 from XBrainLab.backend.training_state_contract import TrainingOutcomeState
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -30,6 +29,7 @@ from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivityPhase,
 )
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
+from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
 from XBrainLab.ui.components.agent_presentation_service import (
     AgentPresentationService,
 )

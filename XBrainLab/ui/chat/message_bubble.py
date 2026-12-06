@@ -22,10 +22,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
+from XBrainLab.backend.utils.logger import logger
+from XBrainLab.ui.chat.controller import (
     ChatMessagePresentationKind,
 )
-from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,

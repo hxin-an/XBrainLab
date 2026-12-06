@@ -1898,7 +1898,7 @@ def test_assistant_notice_contract_tracks_runtime_failure_ownership() -> None:
 )
 def test_assistant_overflow_checks_every_rendered_prose_block(qtbot, text) -> None:
     from scripts.dev.human_like_walkthrough.evidence import _assistant_text_overflow
-    from XBrainLab.backend.controller.chat_controller import ChatController
+    from XBrainLab.ui.chat.controller import ChatController
     from XBrainLab.ui.chat.panel import ChatPanel
 
     with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
@@ -1953,7 +1953,7 @@ def test_assistant_error_evidence_accepts_actionable_case_insensitive_copy(
     from unittest.mock import patch
 
     from scripts.dev.human_like_walkthrough.evidence import assistant_error_evidence
-    from XBrainLab.backend.controller.chat_controller import ChatController
+    from XBrainLab.ui.chat.controller import ChatController
     from XBrainLab.ui.chat.panel import ChatPanel
 
     with patch("XBrainLab.ui.chat.panel.ToolDebugMode", return_value=None):
@@ -2395,7 +2395,7 @@ def test_assistant_source_fingerprint_covers_turn_history_and_action_contracts()
     }
     required_contract_sources = {
         "XBrainLab/chat_contract.py",
-        "XBrainLab/backend/controller/chat_controller.py",
+        "XBrainLab/ui/chat/controller.py",
         "XBrainLab/llm/agent/assistant_activity.py",
         "XBrainLab/llm/agent/response_presentation.py",
         "XBrainLab/llm/agent/turn.py",

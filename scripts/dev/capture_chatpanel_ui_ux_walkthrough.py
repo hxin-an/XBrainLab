@@ -65,10 +65,6 @@ from scripts.dev.capture_chatpanel_local_walkthrough import (
 )
 from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.human_like_walkthrough import evidence as human_evidence
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatMessagePresentationKind,
-)
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
@@ -99,6 +95,10 @@ from XBrainLab.llm.core.model_download_lifecycle import (
     ModelCacheCleanupReason,
     ModelStatusInspectionRequest,
     ModelStatusInspectionResult,
+)
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatMessagePresentationKind,
 )
 from XBrainLab.ui.chat.message_bubble import (
     MessageBubble,
@@ -203,7 +203,7 @@ FINGERPRINT_RELATIVE_PATHS = (
     "pyproject.toml",
     "poetry.lock",
     "XBrainLab/chat_contract.py",
-    "XBrainLab/backend/controller/chat_controller.py",
+    "XBrainLab/ui/chat/controller.py",
     "XBrainLab/llm/agent/assistant_activity.py",
     "XBrainLab/llm/agent/confirmation.py",
     "XBrainLab/llm/agent/controller.py",

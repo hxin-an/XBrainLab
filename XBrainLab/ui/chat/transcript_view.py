@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
+from XBrainLab.ui.chat.controller import (
     ChatHistoryReplacement,
     ChatHistoryReplacementKind,
     ChatMessageRecord,

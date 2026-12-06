@@ -5,7 +5,6 @@ from __future__ import annotations
 from enum import Enum
 
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.controller.chat_controller import ChatMessagePresentationKind
 from XBrainLab.backend.training_state_contract import TrainingOutcomeState
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
@@ -16,6 +15,7 @@ from XBrainLab.llm.agent.confirmation import (
     running_training_identity,
 )
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
+from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
 from XBrainLab.ui.product_language import tool_action_label
 
 

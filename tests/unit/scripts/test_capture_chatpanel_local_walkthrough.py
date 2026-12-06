@@ -16,7 +16,6 @@ from scripts.dev.capture_chatpanel_local_walkthrough import (
     has_raw_debug_text,
     render_markdown,
 )
-from XBrainLab.backend.controller.chat_controller import ChatController
 from XBrainLab.llm.agent.metrics import AgentMetricsTracker
 from XBrainLab.llm.agent.response_presentation import (
     AssistantResponseKind,
@@ -28,6 +27,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnRequest,
     AssistantTurnTerminal,
 )
+from XBrainLab.ui.chat.controller import ChatController
 from XBrainLab.ui.chat.panel import ChatPanel
 
 

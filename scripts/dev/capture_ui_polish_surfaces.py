@@ -523,7 +523,7 @@ def _assistant_setup_required_narrow() -> ChatPanel:
 
 
 def _assistant_active_turn_narrow() -> ChatPanel:
-    from XBrainLab.backend.controller.chat_controller import ChatController
+    from XBrainLab.ui.chat.controller import ChatController
 
     panel = ChatPanel()
     controller = ChatController()

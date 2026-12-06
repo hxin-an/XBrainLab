@@ -4,14 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatHistoryReplacement,
-    ChatHistoryReplacementKind,
-    ChatMessagePresentationKind,
-    ChatMessageRecord,
-    ChatMessageRole,
-)
 from XBrainLab.chat_contract import (
     CHAT_HISTORY_LIVE_WINDOW_ROWS,
     CHAT_HISTORY_SCHEMA_VERSION,
@@ -20,6 +12,14 @@ from XBrainLab.chat_contract import (
     MAX_CHAT_MESSAGE_ID_LENGTH,
     MAX_CHAT_PRESENTATION_ROWS_PER_TURN,
     MIN_CHAT_TURN_HISTORY_ROWS,
+)
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatHistoryReplacement,
+    ChatHistoryReplacementKind,
+    ChatMessagePresentationKind,
+    ChatMessageRecord,
+    ChatMessageRole,
 )
 
 
@@ -277,7 +277,7 @@ def test_rejected_append_preserves_history_and_reserved_turn_capacity(monkeypatc
     before = controller.get_history()
     with monkeypatch.context() as scoped:
         scoped.setattr(
-            "XBrainLab.backend.controller.chat_controller.uuid4",
+            "XBrainLab.ui.chat.controller.uuid4",
             lambda: SimpleNamespace(hex=user.message_id),
         )
         with pytest.raises(ValueError, match="message ids must be unique"):

@@ -29,12 +29,6 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
     get_application_service,
 )
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatMessagePresentationKind,
-    ChatMessageRecord,
-    ChatMessageRole,
-)
 from XBrainLab.backend.study import Study
 from XBrainLab.chat_contract import (
     CHAT_HISTORY_LIVE_WINDOW_ROWS,
@@ -59,6 +53,12 @@ from XBrainLab.llm.agent.turn import (
 )
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.generation import GenerationProfile
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatMessagePresentationKind,
+    ChatMessageRecord,
+    ChatMessageRole,
+)
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (

@@ -30,10 +30,6 @@ from XBrainLab.backend.application.state import (
     TrainingStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatMessagePresentationKind,
-)
 from XBrainLab.backend.training_state_contract import (
     TrainingOutcomeState,
     TrainingRunIdentity,
@@ -80,6 +76,10 @@ from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeSelectionFailureCode,
 )
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatMessagePresentationKind,
+)
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.chat.presentation import (
     ChatTurnCancelability,

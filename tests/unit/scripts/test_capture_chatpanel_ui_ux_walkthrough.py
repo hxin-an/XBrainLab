@@ -156,7 +156,7 @@ def test_source_fingerprint_manifest_covers_every_runtime_capture_owner() -> Non
         "pyproject.toml",
         "poetry.lock",
         "XBrainLab/chat_contract.py",
-        "XBrainLab/backend/controller/chat_controller.py",
+        "XBrainLab/ui/chat/controller.py",
         "XBrainLab/llm/agent/assistant_activity.py",
         "XBrainLab/llm/agent/controller.py",
         "XBrainLab/llm/agent/execution_policy.py",

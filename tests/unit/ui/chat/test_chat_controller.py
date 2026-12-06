@@ -1,6 +1,6 @@
 import pytest
 
-from XBrainLab.backend.controller.chat_controller import (
+from XBrainLab.ui.chat.controller import (
     ChatController,
     ChatHistoryReplacementKind,
     ChatMessageRole,

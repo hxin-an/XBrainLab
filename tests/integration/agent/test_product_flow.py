@@ -27,7 +27,6 @@ from XBrainLab.backend.application import (
     PreprocessOperation,
     get_application_service,
 )
-from XBrainLab.backend.controller.chat_controller import ChatController
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import PromptToolPublication
 from XBrainLab.llm.agent.controller import LLMController
@@ -47,6 +46,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.worker import AgentWorker
+from XBrainLab.ui.chat.controller import ChatController
 
 
 class _NoopWorker(AgentWorker):

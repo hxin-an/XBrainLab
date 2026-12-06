@@ -97,8 +97,8 @@ status 或錯誤顯示；不可在 callback 裡呼叫 `update_panel()`、`update
 
 Product `MainWindow` 不呼叫 `Study.get_controller()`，也不建立 controller bootstrap bundle。
 原本給 standalone tests 使用的 controller lookup/execution helpers 已移除。Typed ports
-維持 command/query 和非同步 publication 的邊界；Assistant conversation/turn controllers
-不是 EEG workflow mutation owner。
+維持 command/query 和非同步 publication 的邊界。桌面逐字稿、歷史重開與 Qt 通知由
+`XBrainLab/ui/chat/controller.py` 管理。修改 EEG 研究資料仍經 ApplicationService。
 
 ## ApplicationService Readiness Gate
 

@@ -14,7 +14,6 @@ from PyQt6 import sip
 from PyQt6.QtCore import QThread, QTimer
 from PyQt6.QtWidgets import QMainWindow
 
-from XBrainLab.backend.controller.chat_controller import ChatMessagePresentationKind
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
@@ -39,6 +38,7 @@ from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeSelectionOutcome,
     AssistantRuntimeSettingsSnapshot,
 )
+from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeLifecycle,

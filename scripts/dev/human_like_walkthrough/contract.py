@@ -136,7 +136,7 @@ _ASSISTANT_FINGERPRINT_BASE_PATHS = (
     ROOT / "pyproject.toml",
     ROOT / "poetry.lock",
     ROOT / "XBrainLab/chat_contract.py",
-    ROOT / "XBrainLab/backend/controller/chat_controller.py",
+    ROOT / "XBrainLab/ui/chat/controller.py",
     ROOT / "XBrainLab/backend/application/service.py",
     ROOT / "XBrainLab/backend/application/view_publication.py",
     ROOT / "XBrainLab/backend/application/application_publication_lifecycle.py",

@@ -15,9 +15,6 @@ from XBrainLab.backend.application import (
     ApplicationService,
     get_application_service,
 )
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-)
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
 from XBrainLab.llm.agent.assistant_activity import (
@@ -59,6 +56,9 @@ from XBrainLab.llm.tools.result_contract import (
     safe_unexpected_failure,
 )
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+)
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.chat.presentation import (
     ChatTurnPresentation,
