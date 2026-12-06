@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil
 from pathlib import Path
@@ -22,9 +23,34 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.dev.capture_chatpanel_local_walkthrough import collect_visible_messages
 from scripts.dev.human_like_walkthrough.driver import WalkthroughAssistantController
 from XBrainLab.ui.chat.message_bubble import MessageBubble
+
+
+@dataclass(frozen=True)
+class VisibleMessage:
+    """A user-visible chat bubble captured from ChatPanel."""
+
+    sender: str
+    text: str
+
+
+def collect_visible_messages(panel: Any) -> list[VisibleMessage]:
+    """Collect visible chat bubbles in display order."""
+    messages: list[VisibleMessage] = []
+    for widget in panel.transcript_view.message_bubbles():
+        if not widget.isVisible():
+            continue
+        text = widget.get_text().strip()
+        if not text:
+            continue
+        messages.append(
+            VisibleMessage(
+                sender="user" if widget.is_user else "assistant",
+                text=text,
+            )
+        )
+    return messages
 
 
 def chat_panel_geometry(widget: QWidget) -> dict[str, Any]:

@@ -18,6 +18,10 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.dev.capture_ui_baseline import (
     ARTIFACTS_DIR as UI_CAPTURE_DIR,
 )
@@ -44,7 +48,6 @@ from scripts.dev.resource_calibration_contract import (
     strict_calibration_failure_reasons,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
 QUALITY_DIR = ROOT / "build" / "dev-artifacts" / "quality-dashboard"
 LATEST_JSON = QUALITY_DIR / "latest.json"
 LATEST_MD = QUALITY_DIR / "latest.md"
@@ -62,27 +65,6 @@ RESOURCE_CALIBRATION_PATH = (
 )
 DEFAULT_HANDOFF_BRANCH = "main"
 PROTECTED_LOCAL_CONFIG_PATHS = frozenset({"settings.json"})
-REQUIRED_PUBLIC_IO_TEST_NODES = (
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_load_gdf_file_success",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_load_gdf_file_restores_known_graz_channel_names",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_load_supported_real_formats",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_application_service_import_supported_real_formats",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration"
-    "::test_application_service_summary_excludes_resolved_gdf_channel_normalization",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_load_public_real_formats",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_application_service_import_public_real_formats",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_load_non_existent_file",
-    "tests/integration/io/test_io_integration.py"
-    "::TestIOIntegration::test_load_invalid_extension",
-)
 HANDOFF_EXTERNAL_MANIFEST_SECTIONS = (3, 4, 5, 6)
 EMPTY_STATUS_FINGERPRINT = hashlib.sha256(b"").hexdigest()
 
@@ -1279,18 +1261,9 @@ def write_report(report: dict, *, output_dir: Path | None = None) -> None:
         handle.write(json.dumps(report, ensure_ascii=False) + "\n")
 
 
-def build_checks() -> list[CheckResult]:
-    """Run the current dashboard check set."""
-    return build_checks_for_mode(
-        include_slow_checks=False,
-        include_handoff_checks=False,
-    )
-
-
-def build_checks_for_mode(
+def build_checks(
     *,
-    include_slow_checks: bool,
-    include_handoff_checks: bool = False,
+    include_slow_checks: bool = False,
     resource_calibration_path: Path | None = None,
     calibration_commit: str | None = None,
 ) -> list[CheckResult]:
@@ -1298,7 +1271,6 @@ def build_checks_for_mode(
     checks = [
         resource_calibration_evidence_check(
             artifact_path=resource_calibration_path,
-            require_exact_source=include_handoff_checks,
             commit=calibration_commit,
         ),
         run_check(
@@ -1432,97 +1404,7 @@ def build_checks_for_mode(
                 ),
             ),
         )
-    if include_handoff_checks:
-        checks.extend(_build_handoff_dataset_checks())
     return checks
-
-
-def _build_handoff_dataset_checks() -> list[CheckResult]:
-    """Build mandatory public-data checks for a human-handoff candidate."""
-    return [
-        run_check(
-            key="required_public_fixture_manifest",
-            label="Required Public Fixture Manifest",
-            category="io",
-            command=(
-                f"{POETRY_PYTHON} scripts/dev/fetch_public_eeg_fixtures.py "
-                "--profile required-ci --verify-only"
-            ),
-            ui=False,
-            validator=lambda code, output: validate_text_command(
-                code,
-                output,
-                success_fallback="Required public fixture manifest verified.",
-            ),
-        ),
-        run_check(
-            key="required_dataset_validation_matrix",
-            label="Required Dataset Validation Matrix",
-            category="io",
-            command=(
-                f"{POETRY_PYTHON} "
-                "scripts/dev/report_dataset_validation_matrix.py "
-                "--strict --format json"
-            ),
-            ui=False,
-            validator=lambda code, output: validate_text_command(
-                code,
-                output,
-                success_fallback="Required dataset validation matrix passed.",
-            ),
-            timeout_seconds=900,
-        ),
-        run_check(
-            key="required_data_interpretation_matrix",
-            label="Required Data Interpretation Matrix",
-            category="io",
-            command=(
-                f"{POETRY_PYTHON} "
-                "scripts/dev/report_data_interpretation_format_matrix.py "
-                "--strict --format json --write-artifacts"
-            ),
-            ui=False,
-            validator=lambda code, output: validate_text_command(
-                code,
-                output,
-                success_fallback="Required Data Interpretation matrix passed.",
-            ),
-            timeout_seconds=900,
-        ),
-        run_check(
-            key="required_public_dataset_integration",
-            label="Required Public Dataset Integration",
-            category="io",
-            command=(
-                f"{POETRY_PYTHON} -m scripts.dev.run_required_pytest_gate -- "
-                "--capture=sys "
-                f"{' '.join(REQUIRED_PUBLIC_IO_TEST_NODES)} "
-                "tests/integration/io/test_public_bids_fixture.py "
-                "tests/integration/pipeline/"
-                "test_public_cross_source_training_smoke.py -q"
-            ),
-            ui=False,
-            validator=validate_required_pytest_matrix,
-            timeout_seconds=1200,
-        ),
-        run_check(
-            key="required_public_cross_source_smoke",
-            label="Required Public Cross-Source Smoke",
-            category="io",
-            command=(
-                f"{POETRY_PYTHON} "
-                "scripts/dev/run_public_cross_source_training_smoke.py "
-                "--format json --strict"
-            ),
-            ui=False,
-            validator=lambda code, output: validate_text_command(
-                code,
-                output,
-                success_fallback="Required public cross-source smoke passed.",
-            ),
-            timeout_seconds=1200,
-        ),
-    ]
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1657,9 +1539,8 @@ def main(argv: list[str] | None = None) -> int:
         git_state_after = collect_git_state()
         checks.append(source_stability_check(git_state, git_state_after))
     else:
-        checks = build_checks_for_mode(
+        checks = build_checks(
             include_slow_checks=include_slow_checks,
-            include_handoff_checks=bool(args.handoff),
             resource_calibration_path=args.resource_calibration_path,
             calibration_commit=git_state.commit,
         )

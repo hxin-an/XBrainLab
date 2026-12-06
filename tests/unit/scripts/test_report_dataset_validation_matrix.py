@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -38,7 +40,7 @@ def test_public_fixture_dir_uses_canonical_data_root_without_moving_tracked_data
 ) -> None:
     monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
 
-    assert validation_matrix._public_fixture_dir(validation_matrix.ROOT) == (
+    assert validation_matrix.resolve_public_fixture_dir(validation_matrix.ROOT) == (
         tmp_path / "datasets/public-fixtures"
     )
     assert validation_matrix.TEST_DATA_DIR == (
@@ -451,3 +453,53 @@ def test_rendered_dataset_matrix_rows_match_the_declared_columns(tmp_path: Path)
 
     assert header.count("|") == 10
     assert first_row.count("|") == header.count("|")
+
+
+@pytest.mark.parametrize(
+    ("dataset_ok", "interpretation_ok", "exit_code"),
+    [
+        (True, True, 0),
+        (False, True, 1),
+        (True, False, 1),
+    ],
+)
+def test_combined_matrix_uses_one_workflow_run_and_checks_both_reports(
+    tmp_path, monkeypatch, dataset_ok, interpretation_ok, exit_code
+):
+    workflows = {"cases": [{"case_id": "fixture"}]}
+    calls = []
+
+    def interpretation():
+        calls.append("formats")
+        return {
+            "strict_validation": {"ok": interpretation_ok},
+            "real_workflows": workflows,
+        }
+
+    def dataset(*, workflow_snapshot):
+        assert workflow_snapshot is workflows
+        calls.append("datasets")
+        return {"strict_validation": {"ok": dataset_ok}}
+
+    target = tmp_path / "format-matrix.json"
+    monkeypatch.setattr(
+        validation_matrix,
+        "build_data_interpretation_validation_snapshot",
+        interpretation,
+    )
+    monkeypatch.setattr(validation_matrix, "build_snapshot", dataset)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "report",
+            "--strict",
+            "--format",
+            "json",
+            "--interpretation-json",
+            str(target),
+        ],
+    )
+    assert validation_matrix.main() == exit_code
+    assert calls == ["formats", "datasets"]
+    assert json.loads(target.read_text(encoding="utf-8"))["real_workflows"] == workflows

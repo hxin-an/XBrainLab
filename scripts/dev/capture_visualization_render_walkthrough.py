@@ -21,6 +21,10 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from XBrainLab.ui.qt_runtime import (
     configure_qt_platform_for_runtime,
     drain_qt_runtime_after_event_loop,
@@ -32,21 +36,18 @@ from PyQt6.QtCore import QBuffer, QEventLoop, QIODevice, QTimer
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QScrollArea, QWidget
 
-from scripts.dev.capture_chatpanel_local_walkthrough import (
-    _set_baseline_window_geometry,
-)
-from scripts.dev.capture_config import isolated_capture_config
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
     is_nearly_black,
     validate_source_identity,
 )
+from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
 from scripts.dev.run_native_platform_product_smoke import shutdown_snapshot_is_clean
 from scripts.dev.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
 )
-from scripts.dev.ui_navigation import open_workflow_panel
+from scripts.dev.ui_navigation import open_workflow_panel, set_baseline_window_geometry
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     ConfigureTrainingCommand,
@@ -57,7 +58,6 @@ from XBrainLab.backend.application import (
     get_application_service,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "visualization-render"
 TEMP_ROOT = Path(tempfile.gettempdir())
 TRAINING_OUTPUT_DIR = TEMP_ROOT / "xbrainlab-visualization-render-output"
@@ -350,7 +350,7 @@ def run_visualization_render_walkthrough(
             )
 
         window = MainWindow(study)
-        _set_baseline_window_geometry(window)
+        set_baseline_window_geometry(window)
         _schedule_message_box_dismissal(payload)
         window.show()
         _process_events(app, 300)

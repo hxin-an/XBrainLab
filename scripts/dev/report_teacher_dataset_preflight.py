@@ -20,6 +20,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 import mne
 import psutil
 
@@ -41,8 +45,6 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.logger import logger as xbrainlab_logger
 
-ROOT = Path(__file__).resolve().parents[2]
-_REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
 ARTIFACT_DIR = ROOT / "build" / "dev-artifacts" / "teacher-data-preflight"
 ARTIFACT_JSON = "teacher-dataset-preflight.json"
 ARTIFACT_MARKDOWN = "teacher-dataset-preflight.md"
@@ -73,13 +75,6 @@ _OPENNEURO_CLASS_VALUE_MAP = {
     "standard": "standard",
     "standard_with_reponse": "standard",
 }
-
-
-def _public_fixture_dir(repo_root: Path = ROOT) -> Path:
-    """Resolve central storage while preserving isolated repo-root test fixtures."""
-    if repo_root.absolute() == ROOT:
-        return resolve_public_fixture_dir()
-    return repo_root / _REPO_PUBLIC_FIXTURE_DIR
 
 
 def _class_decision(class_name: str) -> dict[str, Any]:
@@ -205,7 +200,7 @@ def _manifest_evidence(repo_root: Path) -> dict[str, Any]:
     groups = fixture_groups_for_profile("teacher-preflight")
     defined_groups = {str(group["name"]) for group in groups}
     missing_required_groups = sorted(TEACHER_FIXTURE_GROUP_NAMES - defined_groups)
-    public_dir = _public_fixture_dir(repo_root)
+    public_dir = resolve_public_fixture_dir(repo_root)
     invalid: list[str] = []
     verified_groups: list[str] = []
     for group in groups:
@@ -502,7 +497,7 @@ def build_openneuro_import_performance_snapshot(
         raise ValueError("repeats must be at least one")
     if max_blocking_median_seconds is not None and max_blocking_median_seconds <= 0:
         raise ValueError("max_blocking_median_seconds must be positive")
-    dataset_root = _public_fixture_dir(repo_root) / "openneuro-ds003061-p300"
+    dataset_root = resolve_public_fixture_dir(repo_root) / "openneuro-ds003061-p300"
     workload = {
         "dataset": "OpenNeuro ds003061 P300",
         "dataset_root": str(dataset_root),
@@ -588,7 +583,7 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
         format_name="BIDS EEG / EEGLAB SET + events.tsv",
         evidence_tier="supervised_import",
     )
-    dataset_root = _public_fixture_dir(repo_root) / "openneuro-ds003061-p300"
+    dataset_root = resolve_public_fixture_dir(repo_root) / "openneuro-ds003061-p300"
     eeg_dir = dataset_root / "sub-001" / "eeg"
     if not dataset_root.exists():
         result["status"] = "missing"
@@ -802,7 +797,7 @@ def _run_raw_edf_case(
         format_name="EDF",
         evidence_tier="raw_import_only",
     )
-    fixture_root = _public_fixture_dir(repo_root) / fixture_root_name
+    fixture_root = resolve_public_fixture_dir(repo_root) / fixture_root_name
     eeg_path = fixture_root / eeg_name
     context_path = fixture_root / context_name
     if not eeg_path.exists() or not context_path.exists():
@@ -973,7 +968,9 @@ def run_sleep_edfx_case(repo_root: Path = ROOT) -> dict[str, Any]:
     if result.get("status") != "passed":
         return result
     annotation_path = (
-        _public_fixture_dir(repo_root) / "sleep-edfx-st7011" / "ST7011JP-Hypnogram.edf"
+        resolve_public_fixture_dir(repo_root)
+        / "sleep-edfx-st7011"
+        / "ST7011JP-Hypnogram.edf"
     )
     try:
         with _quiet_runtime():

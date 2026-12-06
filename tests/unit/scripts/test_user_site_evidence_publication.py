@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,7 @@ import pytest
 from PIL import Image
 
 from scripts.dev import validate_user_site as user_site
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     source_identity_digest,
 )
 from scripts.dev.moabb_ui_evidence.contract import (
@@ -19,6 +21,7 @@ from scripts.dev.moabb_ui_evidence.contract import (
 )
 from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
+    publication_io_path,
     publish_capture_manifest,
 )
 
@@ -308,7 +311,8 @@ def _dataset_fixture(
     return registry_dataset, capture_dataset
 
 
-def _publication_fixture(tmp_path: Path) -> dict[str, Any]:
+@pytest.fixture
+def publication_fixture(tmp_path: Path) -> Iterator[dict[str, Any]]:
     run_id = "capture-20260809"
     capture_root = tmp_path / run_id
     capture_root.mkdir()
@@ -341,7 +345,7 @@ def _publication_fixture(tmp_path: Path) -> dict[str, Any]:
     )
     manifest_path = capture_root / "qt-capture-manifest.json"
     manifest_path.write_text(json.dumps(capture), encoding="utf-8")
-    return {
+    yield {
         "capture": capture,
         "manifest_path": manifest_path,
         "registry_path": registry_path,
@@ -351,6 +355,10 @@ def _publication_fixture(tmp_path: Path) -> dict[str, Any]:
             for index, dataset_id in enumerate(DATASET_IDS, start=1)
         },
     }
+    # CPython's ordinary Windows rmtree cannot enumerate the longest receipts.
+    docs_root = publication_io_path(tmp_path / "user_docs")
+    if docs_root.exists():
+        shutil.rmtree(docs_root)
 
 
 def _rewrite_capture(fixture: dict[str, Any], dataset_index: int = 0) -> None:
@@ -372,9 +380,11 @@ def _publish(fixture: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
-    tmp_path: Path,
+    publication_fixture: dict[str, Any],
 ) -> None:
-    fixture = _publication_fixture(tmp_path)
+    fixture = publication_fixture
+
+    fixture["docs_dir"] /= "named-publication-workspace-" * 3
 
     published = _publish(fixture)
 
@@ -392,9 +402,11 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     assert "internal_loss" not in json.dumps(first["metrics"])
     assert any("Windows acceptance" in item for item in first["limitations"])
     references = first["identity"]["evidence_files"]
-    assert references
+    assert max(len(str(fixture["docs_dir"] / item)) for item in references) > 260
     assert all(published["manifest_sha256"] in item for item in references)
-    assert all((fixture["docs_dir"] / item).is_file() for item in references)
+    assert all(
+        publication_io_path(fixture["docs_dir"] / item).is_file() for item in references
+    )
     assert {item["kind"] for item in first["published_artifacts"]} >= {
         "bounded_metrics",
         "training_curves",
@@ -415,11 +427,11 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     ],
 )
 def test_incomplete_or_stale_run_fails_without_publishing_assets(
-    tmp_path: Path,
+    publication_fixture: dict[str, Any],
     mutation: str,
     match: str,
 ) -> None:
-    fixture = _publication_fixture(tmp_path)
+    fixture = publication_fixture
     capture = fixture["capture"]
     capture_root = fixture["manifest_path"].parent
     if mutation == "stale_registry":
@@ -453,13 +465,17 @@ def test_incomplete_or_stale_run_fails_without_publishing_assets(
     assert not (fixture["docs_dir"] / "assets").exists()
 
 
-def test_published_asset_conflict_fails_closed(tmp_path: Path) -> None:
-    fixture = _publication_fixture(tmp_path)
+def test_published_asset_conflict_fails_closed(
+    publication_fixture: dict[str, Any],
+) -> None:
+    fixture = publication_fixture
     published = _publish(fixture)
     first_reference = published["datasets"][DATASET_IDS[0]]["identity"][
         "evidence_files"
     ][0]
-    (fixture["docs_dir"] / first_reference).write_bytes(b"changed after publication")
+    publication_io_path(fixture["docs_dir"] / first_reference).write_bytes(
+        b"changed after publication"
+    )
 
     with pytest.raises(EvidencePublicationError, match="immutable publication target"):
         _publish(fixture)
@@ -563,9 +579,10 @@ def test_sync_does_not_preserve_manual_evidence_promotion() -> None:
 
 def test_normal_site_validation_rehashes_published_receipts(
     tmp_path: Path,
+    publication_fixture: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fixture = _publication_fixture(tmp_path)
+    fixture = publication_fixture
     published = _publish(fixture)
     dataset_id = DATASET_IDS[0]
     result = published["datasets"][dataset_id]
@@ -605,7 +622,9 @@ def test_normal_site_validation_rehashes_published_receipts(
         for item in result["publication"]["published_artifacts"]
         if item["kind"] == "bounded_metrics"
     )
-    (fixture["docs_dir"] / metrics_receipt["reference"]).write_bytes(b"changed")
+    publication_io_path(fixture["docs_dir"] / metrics_receipt["reference"]).write_bytes(
+        b"changed"
+    )
     user_site._check_moabb_publication_record(
         record,
         record_path,

@@ -156,7 +156,7 @@ def test_downloader_and_required_gate_consumer_share_configured_root(
 
     assert fixture_fetcher.main() == 0
 
-    consumer_root = validation_matrix._public_fixture_dir(validation_matrix.ROOT)
+    consumer_root = validation_matrix.resolve_public_fixture_dir(validation_matrix.ROOT)
     assert consumer_root == tmp_path / "datasets" / "public-fixtures"
     assert (consumer_root / fixture_file["filename"]).read_bytes() == payload
 

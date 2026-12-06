@@ -20,6 +20,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from PIL import Image
 from PyQt6.QtCore import (
     QBuffer,
@@ -40,20 +44,20 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.dev.capture_data_import_match_label_placement_modes import (
-    build_dialog as build_placement_mode_dialog,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     is_nearly_black,
+    write_capture_manifest,
+)
+from scripts.dev.capture_data_import_match_label_placement_modes import (
+    build_dialog as build_placement_mode_dialog,
 )
 from scripts.dev.data_import_capture_contract import (
     MANIFEST_NAME,
     build_data_import_capture_manifest,
     load_data_import_capture_manifest,
     validate_data_import_capture_manifest,
-    write_data_import_capture_manifest,
 )
 from scripts.dev.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames as _assert_consecutive_complete_frames,
@@ -69,7 +73,6 @@ from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     _ConvertedLabelTableDialog,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT_DIR = Path(
     os.environ.get(
         "XBRAINLAB_UI_CAPTURE_DIR",
@@ -243,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not ok:
             raise RuntimeError(f"Data Import capture contract failed: {reason}")
-        write_data_import_capture_manifest(staging_dir, manifest)
+        write_capture_manifest(staging_dir / MANIFEST_NAME, manifest)
         _publish_capture(
             staging_dir,
             output_dir,

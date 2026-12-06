@@ -8,16 +8,16 @@ from PIL import Image
 
 import scripts.dev.capture_data_import_wizard_steps as capture_script
 from scripts.dev.app_polish_capture_contract import SCHEMA_VERSION
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     ROOT,
     source_identity_digest,
+    write_capture_manifest,
 )
 from scripts.dev.data_import_capture_contract import (
     MANIFEST_NAME,
     build_data_import_capture_manifest,
     load_data_import_capture_manifest,
     validate_data_import_capture_manifest,
-    write_data_import_capture_manifest,
 )
 
 
@@ -135,10 +135,12 @@ def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_comple
 def test_data_import_manifest_writer_publishes_manifest_atomically(tmp_path) -> None:
     payload, _identity, _filenames = _payload(tmp_path)
 
-    destination = write_data_import_capture_manifest(tmp_path, payload)
+    write_capture_manifest(tmp_path / MANIFEST_NAME, payload)
 
-    assert destination == tmp_path / MANIFEST_NAME
-    assert not (tmp_path / f".{MANIFEST_NAME}.tmp").exists()
+    assert (tmp_path / MANIFEST_NAME).is_file()
+    with pytest.raises(TypeError):
+        write_capture_manifest(tmp_path / MANIFEST_NAME, {"bad": object()})
+    assert not list(tmp_path.glob(f".{MANIFEST_NAME}.*"))
     assert load_data_import_capture_manifest(tmp_path) == payload
 
 

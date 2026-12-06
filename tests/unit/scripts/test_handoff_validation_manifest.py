@@ -16,7 +16,6 @@ from scripts.dev.handoff_gate_spec import (
     GateSpec,
     OutcomePolicy,
 )
-from scripts.dev.update_quality_dashboard import REQUIRED_PUBLIC_IO_TEST_NODES
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -417,9 +416,28 @@ def test_required_public_io_gate_uses_exact_mandatory_nodes() -> None:
     argv = HANDOFF_GATE_SPECS["required-public-io"].argv
     declared_nodes = tuple(item for item in argv if item.startswith("tests/"))
 
-    assert declared_nodes[: len(REQUIRED_PUBLIC_IO_TEST_NODES)] == (
-        REQUIRED_PUBLIC_IO_TEST_NODES
+    expected = (
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_gdf_file_success",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_gdf_file_restores_known_graz_channel_names",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_supported_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_application_service_import_supported_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration"
+        "::test_application_service_summary_excludes_resolved_gdf_channel_normalization",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_public_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_application_service_import_public_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_non_existent_file",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_invalid_extension",
     )
+    assert declared_nodes[: len(expected)] == expected
     assert "test_openneuro_bids_channels_apply_to_real_mne_raw" not in argv
     assert "test_sleep_edf_infers_prefixed_types_without_renaming_channels" not in argv
     assert "test_chbmit_duplicate_channel_names_keep_mne_unique_identity" not in argv

@@ -22,6 +22,9 @@ from PyQt6.QtWidgets import (
 )
 
 from scripts.dev import capture_visualization_render_walkthrough as capture_script
+from scripts.dev.capture_artifacts import (
+    source_identity_digest,
+)
 from scripts.dev.capture_visualization_render_walkthrough import (
     RENDER_TAB_SPECS,
     ROOT,
@@ -49,9 +52,6 @@ from scripts.dev.capture_visualization_render_walkthrough import (
     render_markdown,
     stable_artifact_payload,
     validate_visualization_render_payload,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    source_identity_digest,
 )
 from XBrainLab.backend.application import (
     ApplyMontageCommand,

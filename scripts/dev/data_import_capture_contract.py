@@ -15,7 +15,7 @@ from scripts.dev.app_polish_capture_contract import (
     validate_source_bound_identity,
     validate_source_bound_screenshot,
 )
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     inspect_screenshot_artifact,
 )
 
@@ -73,22 +73,6 @@ def build_data_import_capture_manifest(
             "acceptance."
         ),
     }
-
-
-def write_data_import_capture_manifest(
-    output_dir: Path,
-    payload: Mapping[str, Any],
-) -> Path:
-    """Atomically write a manifest after its referenced screenshots are present."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / MANIFEST_NAME
-    temporary = output_dir / f".{MANIFEST_NAME}.tmp"
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
-    return destination
 
 
 def load_data_import_capture_manifest(output_dir: Path) -> dict[str, Any]:

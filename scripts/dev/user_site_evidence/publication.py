@@ -5,19 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
     source_identity_digest,
 )
 from scripts.dev.moabb_ui_evidence.contract import validate_capture_manifest
+from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 CAPTURE_MANIFEST_NAME = "qt-capture-manifest.json"
 PUBLICATION_SCHEMA_VERSION = "1.0.0"
@@ -77,6 +80,11 @@ class _WritePlan:
     content: bytes | None = None
 
 
+def publication_io_path(path: Path) -> Path:
+    """Use the native Windows namespace for content-addressed asset paths."""
+    return Path(_windows_extended_path(path)) if os.name == "nt" else path
+
+
 def publish_capture_manifest(
     *,
     capture_manifest_path: Path,
@@ -87,7 +95,7 @@ def publish_capture_manifest(
     """Validate one exact Qt capture and publish only bounded immutable assets."""
     capture_path = capture_manifest_path.expanduser().resolve()
     registry_path = registry_path.expanduser().resolve()
-    docs_root = docs_dir.expanduser().resolve()
+    docs_root = publication_io_path(docs_dir.expanduser()).resolve()
     capture = _read_json(capture_path, "capture manifest")
     registry = _read_json(registry_path, "MOABB journey registry")
     manifest_sha = _sha256(capture_path)
@@ -897,32 +905,33 @@ def _write_assets(plans: Sequence[_WritePlan]) -> list[Path]:
             if plan.reference in written or plan.target.is_file():
                 continue
             written.add(plan.reference)
-            plan.target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = plan.target.with_name(f".{plan.target.name}.part")
-            temporary.unlink(missing_ok=True)
-            try:
-                if plan.source is not None:
-                    shutil.copyfile(plan.source, temporary)
-                elif plan.content is not None:
-                    temporary.write_bytes(plan.content)
-                else:  # pragma: no cover - guarded by construction
-                    raise EvidencePublicationError("publication plan has no source")
-                if (
-                    temporary.stat().st_size != plan.size_bytes
-                    or _sha256(temporary) != plan.sha256
-                ):
-                    raise EvidencePublicationError(
-                        f"verified asset changed during publication: {plan.reference}"
-                    )
-                temporary.replace(plan.target)
-                created.append(plan.target)
-            finally:
-                temporary.unlink(missing_ok=True)
+            _write_verified_asset(plan)
+            created.append(plan.target)
     except Exception:
         for path in reversed(created):
             path.unlink(missing_ok=True)
         raise
     return created
+
+
+def _write_verified_asset(plan: _WritePlan) -> None:
+    plan.target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=plan.target.parent) as directory:
+        temporary = Path(directory) / "asset"
+        if plan.source is not None:
+            shutil.copyfile(plan.source, temporary)
+        elif plan.content is not None:
+            temporary.write_bytes(plan.content)
+        else:  # pragma: no cover - guarded by construction
+            raise EvidencePublicationError("publication plan has no source")
+        if (
+            temporary.stat().st_size != plan.size_bytes
+            or _sha256(temporary) != plan.sha256
+        ):
+            raise EvidencePublicationError(
+                f"verified asset changed during publication: {plan.reference}"
+            )
+        temporary.replace(plan.target)
 
 
 def _receipt(plan: _WritePlan) -> dict[str, Any]:

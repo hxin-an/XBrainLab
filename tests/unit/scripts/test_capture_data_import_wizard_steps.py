@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from PyQt6.QtCore import QPoint, QSize
 
 import scripts.dev.capture_data_import_wizard_steps as capture_script
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
 )
 from scripts.dev.data_import_capture_contract import (

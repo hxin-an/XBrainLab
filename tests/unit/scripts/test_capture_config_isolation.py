@@ -36,12 +36,10 @@ def capture_tmp(monkeypatch, tmp_path):
     ("module_name", "uses_assistant"),
     [
         ("capture_ui_baseline", False),
-        ("capture_chatpanel_local_walkthrough", True),
         ("capture_chatpanel_local_workflow_walkthrough", True),
         ("capture_visualization_render_walkthrough", False),
         ("capture_human_like_product_walkthrough", False),
         ("capture_chatpanel_ui_ux_walkthrough", False),
-        ("capture_data_interpretation_replay", False),
         ("capture_ui_reviewer_fixes", False),
         ("capture_ui_polish_surfaces", False),
         ("moabb_ui_evidence.cli", False),
@@ -87,10 +85,6 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
         monkeypatch.setattr(module, "collect_source_identity", lambda *a, **k: {})
     if module_name == "capture_ui_reviewer_fixes":
         monkeypatch.setattr(module, "_fixture_evidence", lambda _path: {})
-    if module_name == "capture_data_interpretation_replay":
-        monkeypatch.setattr(
-            module.ARTIFACT_PATHS, "directory", module.ARTIFACT_PATHS.directory
-        )
 
     roots = []
     cache_checked = []

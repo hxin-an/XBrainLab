@@ -17,7 +17,6 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
-from scripts.dev.capture_chatpanel_local_walkthrough import collect_visible_messages
 from scripts.dev.human_like_walkthrough.contract import (
     ASSISTANT_BLOCKED_REQUEST,
     ASSISTANT_CANCEL_CONFIRMATION_REQUEST,
@@ -50,6 +49,7 @@ from scripts.dev.human_like_walkthrough.evidence import (
     assistant_runtime_evidence,
     assistant_signal_path_evidence,
     chat_panel_geometry,
+    collect_visible_messages,
     evaluation_plot_readability_evidence,
 )
 from XBrainLab.backend.application import NewSessionCommand, QueryStateCommand

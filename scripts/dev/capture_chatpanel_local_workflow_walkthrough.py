@@ -10,31 +10,31 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
 
 from PIL import Image
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
-from scripts.dev.capture_chatpanel_local_walkthrough import (
-    ASSISTANT_SETUP_REQUIRED_MESSAGE,
-    _assistant_setup_required,
-    _set_baseline_window_geometry,
-    collect_executed_tools,
-    collect_visible_messages,
-    completed_turn_response,
-    has_raw_debug_text,
-)
+from scripts.dev.capture_artifacts import is_nearly_black
 from scripts.dev.capture_config import isolated_capture_config
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import is_nearly_black
+from scripts.dev.human_like_walkthrough.evidence import collect_visible_messages
 from scripts.dev.inspect_local_assistant_runtime import classify_runtime
-from XBrainLab.llm.agent.response_presentation import AssistantResponsePresentation
+from scripts.dev.ui_navigation import set_baseline_window_geometry
+from XBrainLab.llm.agent.response_presentation import (
+    AssistantResponseKind,
+    AssistantResponsePresentation,
+)
 from XBrainLab.llm.agent.turn import AssistantTurnRequest, AssistantTurnTerminal
 from XBrainLab.llm.core.config import LLMConfig
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "chatpanel-local-workflow"
 READY_SCREENSHOT = "chatpanel-workflow-ready.png"
 JSON_ARTIFACT = "chatpanel-local-workflow-walkthrough.json"
@@ -45,6 +45,108 @@ DEFAULT_PROMPTS = [
     ),
     ("Explain in one short sentence what EEG preprocessing prepares data for."),
 ]
+
+
+_BACKEND_STATUS_ASSIGNMENT = re.compile(
+    r"\b(?:decision|status|state|validation|result)\b"
+    r"(?:\s+(?:decision|status|state|validation|result)\b)?"
+    r"\s*[\"']?\s*(?::|=)\s*[\"']?"
+    r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b",
+    re.IGNORECASE,
+)
+
+
+def completed_turn_response(
+    requests: Sequence[AssistantTurnRequest],
+    responses: Sequence[AssistantResponsePresentation],
+    terminals: Sequence[AssistantTurnTerminal],
+    *,
+    prompt: str,
+) -> AssistantResponsePresentation | None:
+    """Wait for one exact successful turn; reject observed contract failures."""
+    if not requests:
+        return None
+    if len(requests) != 1 or requests[0].text != prompt:
+        raise ValueError(
+            "Assistant capture did not observe one exact submitted request."
+        )
+    correlation = requests[0].correlation
+    current_terminals = [
+        terminal for terminal in terminals if terminal.correlation == correlation
+    ]
+    if not current_terminals:
+        return None
+    if len(current_terminals) != 1 or current_terminals[0].outcome != "completed":
+        raise ValueError(
+            "Assistant turn did not finish with a successful terminal result."
+        )
+    current_responses = [
+        response for response in responses if response.correlation == correlation
+    ]
+    if any(
+        response.kind
+        in {
+            AssistantResponseKind.ERROR,
+            AssistantResponseKind.BLOCKED,
+            AssistantResponseKind.CANCELLED,
+        }
+        for response in current_responses
+    ):
+        raise ValueError("Assistant turn did not produce a successful response.")
+    return current_responses[-1] if current_responses else None
+
+
+def collect_executed_tools(metrics: Any) -> list[dict[str, Any]]:
+    """Collect completed tool executions from the controller metrics tracker."""
+    tools: list[dict[str, Any]] = []
+    turn = getattr(metrics, "last_completed_turn", None)
+    for execution in getattr(turn, "tool_executions", []) or []:
+        tools.append(
+            {
+                "name": str(getattr(execution, "name", "")),
+                "success": bool(getattr(execution, "success", False)),
+                "duration_ms": round(float(getattr(execution, "duration_ms", 0.0)), 3),
+                "error": getattr(execution, "error", None),
+            }
+        )
+    return tools
+
+
+def has_raw_debug_text(texts: list[str]) -> bool:
+    """Return whether user-visible assistant text leaks internal syntax."""
+    markers = (
+        "```json",
+        "tool_name",
+        "tool call",
+        "traceback",
+        "ApplicationService",
+        "BackendFacade",
+    )
+    for text in texts:
+        lowered = text.lower()
+        if any(marker.lower() in lowered for marker in markers):
+            return True
+        if _BACKEND_STATUS_ASSIGNMENT.search(text):
+            return True
+    return False
+
+
+ASSISTANT_SETUP_REQUIRED_MESSAGE = (
+    "Assistant setup must be acknowledged in Assistant Settings before "
+    "an unattended capture."
+)
+
+
+def _assistant_setup_required(panel: Any) -> bool:
+    """Detect inline setup without accepting or mutating runtime settings."""
+    title = getattr(panel, "runtime_state_title", None)
+    state = getattr(panel, "runtime_state_widget", None)
+    return bool(
+        title is not None
+        and state is not None
+        and title.text() == "Start XBrainLab Assistant"
+        and state.isVisible()
+    )
 
 
 def main() -> int:
@@ -69,6 +171,9 @@ def main() -> int:
         "--isolated-settings-path",
         default="",
         help="Required temp settings path when exercising deactivation.",
+    )
+    parser.add_argument(
+        "--prompt", help="Capture one custom prompt and its visible response."
     )
     args = parser.parse_args()
 
@@ -111,6 +216,7 @@ def main() -> int:
                 output_dir,
                 args.timeout_seconds,
                 runtime_inspection=runtime,
+                prompt=args.prompt,
                 exercise_deactivation=bool(args.exercise_deactivation),
             )
     _write_artifacts(output_dir, payload)
@@ -126,14 +232,17 @@ def run_workflow(
     *,
     runtime_inspection: dict[str, object],
     exercise_deactivation: bool = False,
+    prompt: str | None = None,
 ) -> dict[str, Any]:
-    """Run a two-turn ChatPanel workflow and return the artifact payload."""
+    """Capture the standard workflow or a single custom prompt through ChatPanel."""
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.main_window import MainWindow
 
+    custom_prompt = prompt is not None
+    prompts = [prompt] if prompt is not None else DEFAULT_PROMPTS
     study = Study()
     window = MainWindow(study)
-    _set_baseline_window_geometry(window)
+    set_baseline_window_geometry(window)
     window.show()
     manager_ref: Any | None = None
     runtime_ref: Any | None = None
@@ -333,7 +442,7 @@ def run_workflow(
             fail("Assistant controls were not ready before sending a prompt.")
             return
         before_messages = len(collect_visible_messages(panel))
-        prompt = DEFAULT_PROMPTS[index]
+        prompt = prompts[index]
         panel.input_field.setText(prompt)
         panel.send_btn.click()
         QTimer.singleShot(
@@ -399,14 +508,13 @@ def run_workflow(
                 if controller
                 else []
             )
-            contract_failure = _turn_contract_failure(
-                index,
-                response.text.strip(),
-                new_tools,
-            )
-            if contract_failure is not None:
-                fail(contract_failure)
-                return
+            if not custom_prompt:
+                contract_failure = _turn_contract_failure(
+                    index, response.text.strip(), new_tools
+                )
+                if contract_failure is not None:
+                    fail(contract_failure)
+                    return
             QTimer.singleShot(
                 350,
                 lambda: capture_completed_turn(
@@ -450,7 +558,7 @@ def run_workflow(
                 "screenshot": str(screenshot_path),
             }
         )
-        if index + 1 < len(DEFAULT_PROMPTS):
+        if index + 1 < len(prompts):
             QTimer.singleShot(500, lambda: send_prompt(index + 1))
         else:
             state["status"] = "passed"
@@ -503,7 +611,7 @@ def run_workflow(
     return {
         "status": state["status"],
         "failure_reason": state["failure_reason"],
-        "prompts": DEFAULT_PROMPTS,
+        "prompts": prompts,
         "runtime": runtime_summary,
         "capture_first_run_policy": (
             "isolated_temp_settings_deactivation"
@@ -535,7 +643,10 @@ def _prepare_isolated_settings(path: Path) -> None:
     """Bind mutable capture settings to an explicit OS temp path."""
     resolved = path.expanduser().resolve()
     temp_root = Path(tempfile.gettempdir()).resolve()
-    if resolved == temp_root or temp_root not in resolved.parents:
+    if (
+        resolved == (ROOT / "settings.json").resolve()
+        or temp_root not in resolved.parents
+    ):
         raise ValueError(
             "Isolated settings must be a file below the OS temp directory."
         )
@@ -664,7 +775,7 @@ def _blocked_payload(
     return {
         "status": "blocked",
         "failure_reason": str(runtime.get("message") or "Local runtime not ready."),
-        "prompts": DEFAULT_PROMPTS,
+        "prompts": [args.prompt] if args.prompt is not None else DEFAULT_PROMPTS,
         "runtime": _runtime_summary(runtime),
         "capture_first_run_policy": "not_reached",
         "hf_offline": {

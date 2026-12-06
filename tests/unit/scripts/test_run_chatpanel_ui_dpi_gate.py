@@ -9,8 +9,8 @@ from pathlib import Path
 from PIL import Image
 
 import scripts.dev.run_chatpanel_ui_dpi_gate as dpi_gate
-from scripts.dev.chatpanel_guided_boundary import artifact_integrity
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev import capture_artifacts as artifact_integrity
+from scripts.dev.capture_artifacts import (
     source_identity_digest,
 )
 from scripts.dev.run_chatpanel_ui_dpi_gate import (

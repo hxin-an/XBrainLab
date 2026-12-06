@@ -21,7 +21,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import BytesIO
 from math import ceil
@@ -66,26 +67,12 @@ from scripts.dev.app_polish_capture_contract import (
     build_source_bound_capture_session,
     validate_source_bound_capture_session,
 )
-from scripts.dev.capture_config import isolated_capture_config
-from scripts.dev.capture_data_interpretation_replay import (
-    LABEL_PATH,
-    SOURCE_DIR,
-    SOURCE_PATH,
-    apply_replay_review_choices,
-    geometry_int_list,
-    pairing_rows,
-    review_summary_rows,
-    show_dialog_step,
-    table_state,
-    tree_rows,
-    wizard_tables,
-    write_synthetic_raw_fif,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     validate_source_identity,
 )
+from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.human_like_walkthrough import capture as assistant_capture
 from scripts.dev.human_like_walkthrough.capture import AssistantCaptureDependencies
 from scripts.dev.human_like_walkthrough.contract import (
@@ -106,6 +93,17 @@ from scripts.dev.human_like_walkthrough.contract import (
     ASSISTANT_SUCCESS_REQUEST,
     build_artifact_contract,
     walkthrough_source_fingerprint,
+)
+from scripts.dev.human_like_walkthrough.data_interpretation import (
+    apply_replay_review_choices,
+    geometry_int_list,
+    pairing_rows,
+    review_summary_rows,
+    show_dialog_step,
+    table_state,
+    tree_rows,
+    wizard_tables,
+    write_synthetic_raw_fif,
 )
 from scripts.dev.human_like_walkthrough.driver import (
     append_chat_transcript,
@@ -384,7 +382,10 @@ def main() -> int:
     parser.add_argument(
         "--output-dir",
         default=str(DEFAULT_OUTPUT_DIR),
-        help="Directory for screenshots and walkthrough artifacts.",
+        help=(
+            "Directory for screenshots and reports. Each saved recipe retains "
+            "its synthetic inputs in a sibling walkthrough-recipe-* bundle."
+        ),
     )
     args = parser.parse_args()
 
@@ -634,6 +635,19 @@ def _git_revision() -> str:
     return completed.stdout.strip() if completed.returncode == 0 else "unknown"
 
 
+@contextmanager
+def walkthrough_recipe_source(output_dir: Path) -> Iterator[Path]:
+    """Retain each saved recipe and its exact inputs together at their original paths."""
+    bundle = Path(
+        tempfile.mkdtemp(prefix="walkthrough-recipe-", dir=output_dir.parent)
+    ).resolve()
+    try:
+        yield bundle / "source"
+    finally:
+        if not (bundle / RECIPE_ARTIFACT).is_file():
+            shutil.rmtree(bundle)
+
+
 def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
     """Run the walkthrough and return the artifact payload."""
     started_at = time.monotonic()
@@ -642,7 +656,9 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
 
     def run() -> None:
         try:
-            result["payload"] = _run_walkthrough_steps(app, output_dir, started_at)
+            result["payload"] = _run_walkthrough_steps(
+                app, output_dir, started_at, source_dir
+            )
         except Exception as exc:  # pragma: no cover - artifact failure path
             result["payload"] = {
                 "status": "failed",
@@ -674,9 +690,10 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
             finally:
                 app.quit()
 
-    QTimer.singleShot(1000, run)
-    app.exec()
-    payload = result["payload"]
+    with walkthrough_recipe_source(output_dir) as source_dir:
+        QTimer.singleShot(1000, run)
+        app.exec()
+        payload = _redact_capture_source(result["payload"], source_dir)
     if not isinstance(payload, dict):
         return {
             "status": "failed",
@@ -786,6 +803,7 @@ def _run_walkthrough_steps(
     app: QApplication,
     output_dir: Path,
     started_at: float,
+    source_dir: Path,
 ) -> dict[str, Any]:
     screenshots: dict[str, str] = {}
     phases: list[dict[str, Any]] = []
@@ -795,11 +813,7 @@ def _run_walkthrough_steps(
     resource_notes: list[dict[str, Any]] = [resource_snapshot("start")]
     recipe_path = output_dir / RECIPE_ARTIFACT
 
-    source_path = write_synthetic_raw_fif()
-    LABEL_PATH.write_text(
-        "onset\tduration\ttrial_type\n" + "\n".join(WALKTHROUGH_EVENT_ROWS) + "\n",
-        encoding="utf-8",
-    )
+    source_path = write_synthetic_raw_fif(source_dir, WALKTHROUGH_EVENT_ROWS)
     study = Study()
     service = get_application_service(study)
     window = cast(Any, MainWindow(study))
@@ -990,8 +1004,8 @@ def _run_walkthrough_steps(
         raise RuntimeError("Step 5 did not preserve the explicit Save recipe choice.")
     dialog.close()
 
-    safe_probe = data_interpretation_decision_probe(str(SOURCE_PATH), {})
-    blocked_probe_path = SOURCE_DIR / "stream-export.xdf"
+    safe_probe = data_interpretation_decision_probe(str(source_path), {})
+    blocked_probe_path = source_dir / "stream-export.xdf"
     blocked_probe_path.write_text("stream placeholder", encoding="utf-8")
     blocked_probe = data_interpretation_decision_probe(str(blocked_probe_path), {})
 
@@ -1110,6 +1124,10 @@ def _run_walkthrough_steps(
     )
     if save_recipe is None:
         raise RuntimeError("The explicit Save recipe choice was not executed.")
+    if save_recipe.ok:
+        recipe_copy = source_dir.parent / "recipe.tmp"
+        shutil.copyfile(recipe_path, recipe_copy)
+        recipe_copy.replace(source_dir.parent / RECIPE_ARTIFACT)
     recipe_replay_reset = execute_recorded(
         service,
         NewSessionCommand(confirmed=True),
@@ -4625,26 +4643,36 @@ def settle_window_close_for_capture(
     return False
 
 
-def sanitize(value: Any) -> Any:
+def _redact_capture_source(payload: Any, source_dir: Path) -> Any:
+    """Mask the fixture in both direct UI text and previously projected diagnostics."""
+    replacements = {
+        form: "<walkthrough_source>"
+        for path in (str(source_dir), source_dir.as_posix())
+        for form in (path, sanitize_path(path))
+    }
+    return sanitize(payload, replacements=replacements)
+
+
+def sanitize(value: Any, *, replacements: Mapping[str, str] | None = None) -> Any:
     """Replace machine-local paths with stable tokens."""
     if isinstance(value, dict):
-        return {str(sanitize(key)): sanitize(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [sanitize(item) for item in value]
-    if isinstance(value, tuple):
-        return [sanitize(item) for item in value]
+        return {
+            str(sanitize(key, replacements=replacements)): sanitize(
+                item, replacements=replacements
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize(item, replacements=replacements) for item in value]
     if isinstance(value, str):
-        return sanitize_path(value)
+        return sanitize_path(value, replacements=replacements)
     return value
 
 
-def sanitize_path(text: str) -> str:
+def sanitize_path(text: str, *, replacements: Mapping[str, str] | None = None) -> str:
     """Replace volatile local paths in a string."""
-    replacements = {
-        str(SOURCE_DIR): "<walkthrough_source>",
-        str(tempfile.gettempdir()): "<tmp>",
-        str(ROOT): "<repo>",
-    }
+    if replacements is None:
+        replacements = {str(tempfile.gettempdir()): "<tmp>", str(ROOT): "<repo>"}
     sanitized = text
     for source, replacement in replacements.items():
         sanitized = sanitized.replace(source, replacement)

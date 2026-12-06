@@ -42,16 +42,6 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.record import RecordKey
 
-_REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
-
-
-def _public_data_dir(repo_root: Path = ROOT) -> Path:
-    """Resolve central storage while preserving isolated repo-root test fixtures."""
-    if repo_root.absolute() == ROOT:
-        return resolve_public_fixture_dir()
-    return repo_root / _REPO_PUBLIC_FIXTURE_DIR
-
-
 PUBLIC_TRAINING_FIXTURES = (
     {
         "name": "physionet-edf",
@@ -259,7 +249,7 @@ def run_fixture_boundary_smoke(fixture: dict[str, object]) -> SmokeResult:
 
 
 def _run_fixture_case(fixture: dict[str, object], *, training: bool) -> SmokeResult:
-    filepath = _public_data_dir() / str(fixture["filename"])
+    filepath = resolve_public_fixture_dir() / str(fixture["filename"])
     result = SmokeResult(
         name=str(fixture["name"]),
         filename=str(fixture["filename"]),
@@ -408,7 +398,7 @@ def build_snapshot(repo_root: Path = ROOT) -> dict[str, Any]:
     )
     return {
         "repo_root": str(repo_root),
-        "public_data_dir": str(_public_data_dir(repo_root)),
+        "public_data_dir": str(resolve_public_fixture_dir(repo_root)),
         "results": results,
         "summary": summarize_public_smoke_results(results, configured_case_ids),
     }

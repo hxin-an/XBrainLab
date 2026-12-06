@@ -6,6 +6,9 @@ from unittest.mock import MagicMock
 import pytest
 from PIL import Image
 
+from scripts.dev.capture_artifacts import (
+    collect_source_identity,
+)
 from scripts.dev.capture_ui_baseline import (
     AI_DOCK_STEP,
     EXPECTED_UI_ARTIFACTS,
@@ -15,9 +18,6 @@ from scripts.dev.capture_ui_baseline import (
     is_nearly_black,
     shutdown_snapshot_is_clean,
     validate_ui_baseline_evidence,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
 )
 
 

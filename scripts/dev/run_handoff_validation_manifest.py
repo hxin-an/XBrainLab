@@ -12,7 +12,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
 )
 from scripts.dev.handoff_evidence_recorder import (
@@ -28,8 +32,6 @@ from scripts.dev.handoff_gate_spec import (
     REQUIRED_HANDOFF_CHECK_IDS,
     handoff_profile_check_ids,
 )
-
-ROOT = Path(__file__).resolve().parents[2]
 
 _SERIAL_GATE_IDS = (
     "git-status",

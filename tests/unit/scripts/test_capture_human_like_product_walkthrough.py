@@ -38,10 +38,8 @@ from PyQt6.QtWidgets import (
 import scripts.dev.capture_human_like_product_walkthrough as walkthrough_module
 import scripts.dev.human_like_walkthrough.capture as walkthrough_capture
 import scripts.dev.human_like_walkthrough.contract as walkthrough_contract
-from scripts.dev.capture_data_interpretation_replay import (
-    pairing_rows,
-    source_event_field_matches,
-    tree_rows,
+from scripts.dev.capture_artifacts import (
+    collect_source_identity,
 )
 from scripts.dev.capture_human_like_product_walkthrough import (
     ASSISTANT_EVIDENCE_CONTRACT_VERSION,
@@ -96,9 +94,6 @@ from scripts.dev.capture_human_like_product_walkthrough import (
     validate_walkthrough_payload,
     visible_text_snapshot,
 )
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
-)
 from scripts.dev.human_like_walkthrough.capture import isolated_assistant_settings
 from scripts.dev.human_like_walkthrough.contract import (
     ASSISTANT_BLOCKED_REQUEST,
@@ -111,6 +106,11 @@ from scripts.dev.human_like_walkthrough.contract import (
     ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
+)
+from scripts.dev.human_like_walkthrough.data_interpretation import (
+    pairing_rows,
+    source_event_field_matches,
+    tree_rows,
 )
 from scripts.dev.human_like_walkthrough.driver import (
     WalkthroughAssistantController,

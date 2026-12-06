@@ -32,7 +32,10 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.dev.fetch_public_eeg_fixtures import (
+    REPO_PUBLIC_FIXTURE_DIR,
+    resolve_public_fixture_dir,
+)
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
@@ -48,7 +51,6 @@ ARTIFACT_DIR = ROOT / "build" / "dev-artifacts" / "data-interpretation"
 ARTIFACT_JSON = "format-capability-matrix.json"
 ARTIFACT_MARKDOWN = "format-capability-matrix.md"
 IMPORT_LOADING_PROFILE_JSON = "import-loading-profile.json"
-_REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
 WORKFLOW_STAGES = ("scan", "preview", "validate", "apply")
 REQUIRED_PUBLIC_SOURCE_FAMILIES = frozenset(
     {
@@ -211,21 +213,14 @@ REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS = {
 REQUIRED_REVIEWED_LABEL_CASE_IDS = frozenset(REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS)
 
 
-def _public_fixture_dir(repo_root: Path = ROOT) -> Path:
-    """Resolve central storage while preserving isolated repo-root test fixtures."""
-    if repo_root.absolute() == ROOT:
-        return resolve_public_fixture_dir()
-    return repo_root / _REPO_PUBLIC_FIXTURE_DIR
-
-
 def _resolve_source_entry(source_entry: str, repo_root: Path = ROOT) -> Path:
     """Resolve public entries centrally without relocating other fixture classes."""
     relative_path = Path(source_entry)
     try:
-        public_relative_path = relative_path.relative_to(_REPO_PUBLIC_FIXTURE_DIR)
+        public_relative_path = relative_path.relative_to(REPO_PUBLIC_FIXTURE_DIR)
     except ValueError:
         return (repo_root / relative_path).resolve()
-    return (_public_fixture_dir(repo_root) / public_relative_path).resolve()
+    return (resolve_public_fixture_dir(repo_root) / public_relative_path).resolve()
 
 
 FORMAT_CASES: tuple[FormatCase, ...] = (
@@ -2062,7 +2057,7 @@ def _fixture_manifest_evidence(
             "manifest_verified": False,
             "message": f"Fixture manifest group is undefined: {case.fixture_group}",
         }
-    public_dir = _public_fixture_dir(repo_root)
+    public_dir = resolve_public_fixture_dir(repo_root)
     invalid_files = [
         fixture_file["filename"]
         for fixture_file in fixture_group["files"]

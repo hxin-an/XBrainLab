@@ -13,9 +13,12 @@ from scripts.dev.active_checkout import assert_active_checkout_import
 REQUIRED_CHECKOUT_GUARDED_SCRIPTS = (
     "capture_chatpanel_ui_ux_walkthrough.py",
     "capture_human_like_product_walkthrough.py",
+    "export_assistant_prompt.py",
     "inspect_local_assistant_runtime.py",
     "report_data_interpretation_format_matrix.py",
     "run_public_cross_source_training_smoke.py",
+    "run_stable_assistant_model_eval.py",
+    "verify_rag.py",
 )
 
 
@@ -111,7 +114,15 @@ def test_standalone_script_guards_checkout_before_product_import(
     assert guard_line < min(product_import_lines)
 
 
+@pytest.mark.parametrize(
+    "script",
+    [
+        "report_data_interpretation_format_matrix.py",
+        "report_dataset_validation_matrix.py",
+    ],
+)
 def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
+    script: str,
     tmp_path: Path,
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
@@ -121,7 +132,7 @@ def test_representative_standalone_script_bootstraps_from_unrelated_cwd(
     result = subprocess.run(  # noqa: S603 - fixed interpreter and script allowlist
         [
             sys.executable,
-            str(repo_root / "scripts/dev/report_data_interpretation_format_matrix.py"),
+            str(repo_root / "scripts" / "dev" / script),
             "--help",
         ],
         cwd=tmp_path,

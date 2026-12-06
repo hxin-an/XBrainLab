@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     ROOT,
     collect_source_identity,
     inspect_screenshot_artifact,
@@ -132,22 +132,6 @@ def build_app_polish_evidence(
             "Automated Qt capture evidence; not human Windows desktop acceptance."
         ),
     }
-
-
-def write_app_polish_evidence(
-    output_dir: Path,
-    payload: Mapping[str, Any],
-) -> Path:
-    """Atomically publish the app-polish JSON manifest."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / MANIFEST_NAME
-    temporary = output_dir / f".{MANIFEST_NAME}.tmp"
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
-    return destination
 
 
 def load_app_polish_evidence(output_dir: Path) -> dict[str, Any]:

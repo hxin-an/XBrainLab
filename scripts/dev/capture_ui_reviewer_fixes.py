@@ -15,6 +15,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 import numpy as np
 from PIL import Image, ImageStat
 from PyQt6.QtCore import (
@@ -42,11 +46,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.dev.capture_config import isolated_capture_config
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_screenshot_artifacts,
     collect_source_identity,
 )
+from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_has_no_unpainted_block,
@@ -94,7 +98,6 @@ from XBrainLab.ui.panels.training.history_table import TrainingHistoryTable
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "ui-review-fixes"
 OUTPUT_DIR = DEFAULT_OUTPUT_DIR
 DEFAULT_FIXTURE = ROOT / "tests" / "fixtures" / "data" / "A01T.gdf"

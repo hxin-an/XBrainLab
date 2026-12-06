@@ -209,24 +209,6 @@ class _LoadedEpochFixture:
         }
 
 
-def _detached_summary_row(data: _LoadedEpochFixture) -> dict[str, Any]:
-    """Build the detached publication row consumed by AggregateInfoPanel."""
-    highpass, lowpass = data.get_filter_range()
-    return {
-        "subject": data.get_subject_name(),
-        "session": data.get_session_name(),
-        "epochs_length": data.get_epochs_length(),
-        "is_raw": data.is_raw(),
-        "event": data.get_event_summary(),
-        "n_channels": data.get_nchan(),
-        "sampling_frequency": data.get_sfreq(),
-        "epoch_duration_samples": data.get_epoch_duration(),
-        "tmin": data.get_tmin(),
-        "highpass": highpass,
-        "lowpass": lowpass,
-    }
-
-
 def _detached_table_row(data: _LoadedEpochFixture) -> dict[str, Any]:
     """Build the detached Dataset table row returned by the fixture query port."""
     return {

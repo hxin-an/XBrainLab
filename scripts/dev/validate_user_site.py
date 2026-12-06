@@ -10,10 +10,15 @@ import os
 import re
 import shutil
 import stat
+import sys
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
 
 import yaml
 
@@ -21,8 +26,8 @@ from scripts.dev.user_site_evidence import (
     EvidencePublicationError,
     publish_capture_manifest,
 )
+from scripts.dev.user_site_evidence.publication import publication_io_path
 
-ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "mkdocs.user.yml"
 DOCS_DIR = ROOT / "user_docs"
 CASE_DIR = DOCS_DIR / "case-studies"
@@ -278,8 +283,9 @@ def _check_evidence_file(
         return
     if reference.startswith(("https://", "http://")):
         return
-    target = (DOCS_DIR / reference).resolve()
-    if not target.is_relative_to(DOCS_DIR.resolve()) or not target.is_file():
+    docs_root = publication_io_path(DOCS_DIR).resolve()
+    target = (docs_root / reference).resolve()
+    if not target.is_relative_to(docs_root) or not target.is_file():
         _fail(
             f"{manifest_path.relative_to(ROOT)} has missing user-site evidence file: {reference}",
             failures,
@@ -1221,10 +1227,11 @@ def _check_moabb_publication_record(
                 f"{record_path.relative_to(ROOT)} repeats an artifact receipt", failures
             )
             continue
-        candidate = DOCS_DIR / reference
+        docs_root = publication_io_path(DOCS_DIR).resolve()
+        candidate = docs_root / reference
         target = candidate.resolve()
         if (
-            not target.is_relative_to(DOCS_DIR.resolve())
+            not target.is_relative_to(docs_root)
             or candidate.is_symlink()
             or not target.is_file()
             or target.stat().st_size != size
@@ -1618,8 +1625,10 @@ class _PublicationFileTransaction:
 
     @staticmethod
     def _preflight_created_assets(paths: list[Path], *, docs_root: Path) -> list[Path]:
+        docs_root = publication_io_path(docs_root).resolve()
         assets: list[Path] = []
-        for raw_path in paths:
+        for supplied_path in paths:
+            raw_path = publication_io_path(supplied_path)
             if raw_path.is_symlink():
                 raise EvidencePublicationError("created publication asset is a symlink")
             path = raw_path.resolve()
@@ -1639,8 +1648,9 @@ class _PublicationFileTransaction:
 
     @staticmethod
     def _remove_created_assets(paths: list[Path], *, docs_root: Path) -> None:
+        docs_root = publication_io_path(docs_root).resolve()
         for path in reversed(paths):
-            resolved = path.resolve()
+            resolved = publication_io_path(path).resolve()
             if resolved.is_relative_to(docs_root):
                 resolved.unlink(missing_ok=True)
                 parent = resolved.parent

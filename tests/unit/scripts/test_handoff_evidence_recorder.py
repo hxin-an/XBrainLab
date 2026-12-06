@@ -13,7 +13,7 @@ from types import MappingProxyType
 import pytest
 
 import scripts.dev.handoff_evidence_recorder as recorder_module
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
 )
 from scripts.dev.handoff_evidence_recorder import (

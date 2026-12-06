@@ -60,9 +60,6 @@ from PyQt6.QtWidgets import (
 )
 
 import XBrainLab
-from scripts.dev.capture_chatpanel_local_walkthrough import (
-    collect_visible_messages,
-)
 from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.backend.study import Study
@@ -1572,7 +1569,7 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         "state_labels": state_labels,
         "visible_messages": [
             {"sender": message.sender, "text": message.text}
-            for message in collect_visible_messages(panel)
+            for message in human_evidence.collect_visible_messages(panel)
         ],
         "bubble_bounds": bubble_bounds,
         "message_horizontal_scroll_maxima": code_scroll_maxima,

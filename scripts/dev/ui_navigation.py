@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
+from PyQt6.QtCore import QCoreApplication, QEventLoop, QPoint, QSize, QTimer
+from PyQt6.QtWidgets import QApplication
 
 
 def open_workflow_panel(
@@ -42,3 +43,15 @@ def open_workflow_panel(
             f"Workflow panel {index} did not finish opening within {timeout_ms} ms."
         )
     return ready_panels[0]
+
+
+BASELINE_WINDOW_SIZE = QSize(1280, 800)
+
+
+def set_baseline_window_geometry(window: Any) -> None:
+    screen = window.screen() or QApplication.primaryScreen()
+    if screen is not None:
+        window.move(screen.availableGeometry().topLeft())
+    else:
+        window.move(QPoint(0, 0))
+    window.resize(BASELINE_WINDOW_SIZE)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
 
@@ -10,22 +11,25 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtWidgets import QMainWindow, QPushButton
 
 from scripts.dev import capture_chatpanel_local_workflow_walkthrough as workflow
-from scripts.dev.capture_chatpanel_local_walkthrough import (
-    VisibleMessage,
-    _assistant_setup_required,
-)
 from scripts.dev.capture_chatpanel_local_workflow_walkthrough import (
     DEFAULT_OUTPUT_DIR,
     DEFAULT_PROMPTS,
     ROOT,
     _assistant_is_ready,
+    _assistant_setup_required,
     _build_post_close_evidence,
     _has_unpainted_main_surface,
     _prepare_isolated_settings,
     _record_latest_completed_tools,
     _runtime_summary,
     _turn_contract_failure,
+    collect_executed_tools,
+    has_raw_debug_text,
     render_markdown,
+)
+from scripts.dev.human_like_walkthrough.evidence import (
+    VisibleMessage,
+    collect_visible_messages,
 )
 from XBrainLab.llm.agent.metrics import AgentMetricsTracker
 from XBrainLab.llm.agent.response_presentation import (
@@ -38,6 +42,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.ui.chat.controller import ChatController
 from XBrainLab.ui.chat.panel import ChatPanel
 
 
@@ -45,7 +50,9 @@ from XBrainLab.ui.chat.panel import ChatPanel
 def run_observed_workflow(monkeypatch, qtbot, tmp_path):
     """Run both real composer clicks while isolating model, clock and capture IO."""
 
-    def run(*, fault=None, affected_turn=1, terminal_delay=0, response_delay=0):
+    def run(
+        *, fault=None, affected_turn=1, terminal_delay=0, response_delay=0, prompt=None
+    ):
         clock = [0.0]
         pending = []
         sequence = count()
@@ -187,7 +194,11 @@ def run_observed_workflow(monkeypatch, qtbot, tmp_path):
         monkeypatch.setattr(workflow.LLMConfig, "load_from_file", lambda: None)
         app = SimpleNamespace(exec=execute, processEvents=lambda: qtbot.wait(1))
         payload = workflow.run_workflow(
-            app, tmp_path, 12, runtime_inspection={"current_model_id": "fixture-model"}
+            app,
+            tmp_path,
+            12,
+            runtime_inspection={"current_model_id": "fixture-model"},
+            prompt=prompt,
         )
         return payload, sent, screenshots
 
@@ -334,9 +345,18 @@ def test_deactivation_capture_settings_are_isolated_below_temp(
     assert loaded.local_runtime_notice_acknowledged is True
 
 
-def test_deactivation_capture_rejects_repo_settings_path() -> None:
+def test_deactivation_capture_preserves_repo_settings_in_a_temporary_checkout(
+    tmp_path, monkeypatch
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    settings = checkout / "settings.json"
+    settings.write_bytes(b"existing settings")
+    monkeypatch.setattr(workflow, "ROOT", checkout)
+    monkeypatch.setattr(workflow.tempfile, "gettempdir", lambda: str(tmp_path))
     with pytest.raises(ValueError, match="OS temp"):
-        _prepare_isolated_settings(ROOT / "settings.json")
+        _prepare_isolated_settings(settings)
+    assert settings.read_bytes() == b"existing settings"
 
 
 def test_assistant_ready_requires_visible_enabled_idle_controls() -> None:
@@ -575,3 +595,128 @@ def test_render_markdown_lists_turns_and_tools() -> None:
     assert "Epoch creation is not available yet." in rendered
     assert "runtime state: `closed`" in rendered
     assert "registered generation threads: `0`" in rendered
+
+
+def test_visible_messages_follow_real_transcript_replacement_order(qtbot) -> None:
+    panel = ChatPanel()
+    qtbot.addWidget(panel)
+    history = ChatController()
+    user = history.add_user_message("  Inspect the EEG workflow.  ")
+    assistant = history.add_agent_message("Original explanation.")
+    blank = history.add_agent_message("   ")
+    hidden = history.add_agent_message("This row will be hidden.")
+    panel.connect_controller(history)
+    panel.resize(420, 780)
+    panel.show()
+    view = panel.transcript_view
+    qtbot.waitUntil(lambda: not view._history_rebuild_active)
+    original_bubble = view.message_bubbles()[1]
+
+    assert collect_visible_messages(panel) == [
+        VisibleMessage("user", "Inspect the EEG workflow."),
+        VisibleMessage("assistant", "Original explanation."),
+        VisibleMessage("assistant", "This row will be hidden."),
+    ]
+
+    updated = replace(assistant, content="  Updated explanation.  ")
+    replacement = (updated, user, blank, hidden)
+    assert history.restore_history(
+        record.to_history_dict() for record in replacement
+    ) == len(replacement)
+    live = history.add_agent_message("Live tail during replacement.")
+    qtbot.waitUntil(lambda: not view._history_rebuild_active)
+    bubbles = view.message_bubbles()
+    assert [bubble.property("chatMessageId") for bubble in bubbles] == [
+        record.message_id for record in (*replacement, live)
+    ]
+    assert bubbles[0] is original_bubble
+    bubbles[3].hide()
+
+    assert collect_visible_messages(panel) == [
+        VisibleMessage("assistant", "Updated explanation."),
+        VisibleMessage("user", "Inspect the EEG workflow."),
+        VisibleMessage("assistant", "Live tail during replacement."),
+    ]
+    panel.hide()
+    assert collect_visible_messages(panel) == []
+
+
+def test_has_raw_debug_text_flags_tool_syntax() -> None:
+    assert has_raw_debug_text(['{"tool_name": "scan_source"}']) is True
+    assert (
+        has_raw_debug_text(["Preprocessing prepares EEG data for modeling."]) is False
+    )
+
+
+def test_has_raw_debug_text_flags_backend_status_tokens_in_visible_context() -> None:
+    assert (
+        has_raw_debug_text(["Interpretation validation: needs_confirmation."]) is True
+    )
+    assert has_raw_debug_text(['{"decision": "needs_confirmation"}']) is True
+    assert has_raw_debug_text(["Workflow status = waiting_for_decision"]) is True
+
+
+def test_has_raw_debug_text_allows_paths_and_general_snake_case_text() -> None:
+    assert (
+        has_raw_debug_text(
+            ["Loaded /tmp/session_01/needs_confirmation.edf successfully."]
+        )
+        is False
+    )
+    assert (
+        has_raw_debug_text(
+            [r"Loaded C:\\EEG_Data\\subject_01\\recording_file.edf successfully."]
+        )
+        is False
+    )
+    assert has_raw_debug_text(["snake_case is a common naming convention."]) is False
+    assert (
+        has_raw_debug_text(
+            ["The validation result is false_positive for this example."]
+        )
+        is False
+    )
+
+
+def test_collect_executed_tools_reads_latest_completed_turn_metrics() -> None:
+    metrics = AgentMetricsTracker()
+
+    assert collect_executed_tools(metrics) == []
+
+    unfinished = metrics.start_turn()
+    unfinished.record_tool("ignored", True, 9.0)
+    assert collect_executed_tools(metrics) == []
+
+    completed = metrics.start_turn()
+    completed.record_tool("resample_data", True, 1.23456)
+    completed.record_tool("set_reference", False, 2.0, "invalid reference")
+    metrics.finish_turn()
+
+    assert collect_executed_tools(metrics) == [
+        {
+            "name": "resample_data",
+            "success": True,
+            "duration_ms": 1.235,
+            "error": None,
+        },
+        {
+            "name": "set_reference",
+            "success": False,
+            "duration_ms": 2.0,
+            "error": "invalid reference",
+        },
+    ]
+
+    metrics.reset()
+    assert collect_executed_tools(metrics) == []
+
+
+def test_workflow_observes_one_custom_composer_submission(run_observed_workflow):
+    payload, sent, _ = run_observed_workflow(prompt="Explain EEG preprocessing.")
+    assert payload["status"] == "passed", payload["failure_reason"]
+    assert (
+        payload["prompts"]
+        == [text for _time, text in sent]
+        == ["Explain EEG preprocessing."]
+    )
+    assert len(payload["turns"]) == 1

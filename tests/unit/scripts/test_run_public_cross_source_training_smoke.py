@@ -53,7 +53,7 @@ def real_smoke_case(monkeypatch, request):
     service = ApplicationService()
     request.addfinalizer(service.close)
     monkeypatch.setattr(smoke_script, "get_application_service", lambda _study: service)
-    monkeypatch.setattr(smoke_script, "_public_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(smoke_script, "resolve_public_fixture_dir", lambda: tmp_path)
     monkeypatch.setattr(smoke_script, "ROOT", tmp_path)
     runner = (
         smoke_script.run_fixture_boundary_smoke
@@ -154,7 +154,7 @@ def test_output_setup_failure_closes_real_imported_service(
     }
     service = ApplicationService()
     monkeypatch.setattr(smoke_script, "get_application_service", lambda _study: service)
-    monkeypatch.setattr(smoke_script, "_public_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(smoke_script, "resolve_public_fixture_dir", lambda: tmp_path)
     monkeypatch.setattr(smoke_script, "ROOT", tmp_path)
     if failure_stage == "parent_directory":
         (tmp_path / "build").write_text("not a directory", encoding="utf-8")
@@ -260,17 +260,6 @@ def test_training_artifact_evidence_rejects_corrupt_record(
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(RuntimeError):
         verify_real_training_artifacts(artifact_dir)
-
-
-def test_public_data_dir_uses_canonical_data_root_when_configured(
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
-
-    assert smoke_script._public_data_dir() == (
-        tmp_path / "datasets" / "public-fixtures"
-    )
 
 
 def test_build_snapshot_summarizes_runner_results(monkeypatch):

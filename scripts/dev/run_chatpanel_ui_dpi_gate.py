@@ -15,18 +15,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.dev.app_polish_capture_contract import (
     build_source_bound_capture_session,
     validate_source_bound_capture_session,
     validate_source_bound_screenshot,
 )
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     validate_source_identity,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_SCRIPT = ROOT / "scripts/dev/capture_chatpanel_ui_ux_walkthrough.py"
 GENERATOR = "scripts/dev/run_chatpanel_ui_dpi_gate.py"
 MANIFEST_NAME = "dpi-gate.json"

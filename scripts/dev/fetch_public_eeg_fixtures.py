@@ -8,16 +8,21 @@ import hashlib
 import json
 import os
 import ssl
+import sys
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import quote, urlparse
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from XBrainLab.platform_paths import DATA_DIR_ENV, dataset_storage_layout
 
-ROOT = Path(__file__).resolve().parents[2]
-PUBLIC_DIR = ROOT / "tests" / "fixtures" / "data" / "public"
+REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
+PUBLIC_DIR = ROOT / REPO_PUBLIC_FIXTURE_DIR
 CI_REQUIRED_MAX_BYTES = 220 * 1024 * 1024
 TEACHER_PREFLIGHT_MAX_BYTES = 320 * 1024 * 1024
 DEFAULT_FIXTURE_PROFILE = "required-ci"
@@ -63,6 +68,7 @@ class FixtureGroup(TypedDict):
 
 
 def resolve_public_fixture_dir(
+    repo_root: Path = ROOT,
     *,
     explicit: Path | None = None,
     environ: Mapping[str, str] | None = None,
@@ -70,6 +76,8 @@ def resolve_public_fixture_dir(
     """Resolve the public fixture cache without making CI machine-dependent."""
     if explicit is not None:
         return explicit.expanduser().absolute()
+    if repo_root.absolute() != ROOT:
+        return repo_root / REPO_PUBLIC_FIXTURE_DIR
     env = os.environ if environ is None else environ
     if str(env.get(DATA_DIR_ENV, "")).strip():
         return dataset_storage_layout(environ=env).public_fixtures_root

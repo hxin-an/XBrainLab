@@ -280,17 +280,6 @@ def test_epoch_preflight_keeps_scan_failure_and_reports_real_service_cleanup(
         real_close()
 
 
-def test_public_fixture_dir_uses_canonical_data_root_when_configured(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
-
-    assert preflight._public_fixture_dir(preflight.ROOT) == (
-        tmp_path / "datasets" / "public-fixtures"
-    )
-
-
 def test_import_performance_snapshot_runs_one_warmup_and_three_fresh_passes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -313,7 +302,7 @@ def test_import_performance_snapshot_runs_one_warmup_and_three_fresh_passes(
             "correctness": {"raw_file_count": 3},
         }
 
-    monkeypatch.setattr(preflight, "_public_fixture_dir", lambda _root: tmp_path)
+    monkeypatch.setattr(preflight, "resolve_public_fixture_dir", lambda _root: tmp_path)
     monkeypatch.setattr(
         preflight,
         "_run_openneuro_import_performance_pass",
@@ -345,7 +334,7 @@ def test_import_performance_snapshot_fails_closed_for_missed_budget(
 ) -> None:
     dataset_root = tmp_path / "openneuro-ds003061-p300"
     dataset_root.mkdir()
-    monkeypatch.setattr(preflight, "_public_fixture_dir", lambda _root: tmp_path)
+    monkeypatch.setattr(preflight, "resolve_public_fixture_dir", lambda _root: tmp_path)
     monkeypatch.setattr(
         preflight,
         "_run_openneuro_import_performance_pass",

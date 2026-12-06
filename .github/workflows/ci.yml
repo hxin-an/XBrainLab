@@ -857,15 +857,11 @@ jobs:
       - name: Verify public fixture manifest
         run: poetry run -- python scripts/dev/fetch_public_eeg_fixtures.py --profile required-ci --verify-only
 
-      - name: Verify required dataset matrix
+      - name: Verify dataset and Data Interpretation matrices
         run: |
           set -o pipefail
-          poetry run -- python scripts/dev/report_dataset_validation_matrix.py --strict --format json | tee dataset-validation-matrix.json
-
-      - name: Verify Data Interpretation format and lifecycle matrix
-        run: |
-          set -o pipefail
-          poetry run -- python scripts/dev/report_data_interpretation_format_matrix.py --strict --format json | tee data-interpretation-format-matrix.json
+          poetry run -- python scripts/dev/report_dataset_validation_matrix.py --strict --format json \
+            --interpretation-json data-interpretation-format-matrix.json | tee dataset-validation-matrix.json
 
       - name: Run public BIDS visible UI wizard format matrix
         run: QT_QPA_PLATFORM=offscreen poetry run -- python -m scripts.dev.run_required_pytest_gate --result-json test-results/public-bids-visible-ui.json -- --capture=sys tests/integration/ui/test_data_import_wizard_format_matrix.py -q

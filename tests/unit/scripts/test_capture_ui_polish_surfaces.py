@@ -14,6 +14,9 @@ from scripts.dev.app_polish_capture_contract import (
     build_app_polish_evidence,
     validate_app_polish_evidence,
 )
+from scripts.dev.capture_artifacts import (
+    collect_source_identity,
+)
 from scripts.dev.capture_ui_polish_surfaces import (
     BIDS_EPOCH_SCREENSHOT,
     DEFAULT_OUTPUT_DIR,
@@ -45,9 +48,6 @@ from scripts.dev.capture_ui_polish_surfaces import (
     _training_history_many_rows,
     _training_history_semantics,
     _write_readme,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
 )
 from scripts.dev.human_like_walkthrough.evidence import (
     assistant_composer_placeholder_evidence,

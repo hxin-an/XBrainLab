@@ -1,71 +1,82 @@
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
-from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QHeaderView,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QWidget,
 )
 
-from scripts.dev.capture_data_interpretation_replay import (
+from scripts.dev.capture_human_like_product_walkthrough import (
+    RECIPE_ARTIFACT,
+    _redact_capture_source,
+    sanitize_path,
+    walkthrough_recipe_source,
+)
+from scripts.dev.human_like_walkthrough.data_interpretation import (
     apply_replay_review_choices,
-    artifact_file_manifest,
-    build_replay_geometry_review,
-    build_visible_text_review,
-    dataset_sidebar_state,
-    ensure_confirmed_apply_succeeded,
     pairing_rows,
-    request_window_close,
     review_summary_rows,
     source_event_field_matches,
-    source_file_manifest,
-    source_fingerprint,
     table_state,
     tree_rows,
-    wizard_tables,
+    write_synthetic_raw_fif,
 )
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
 )
 
 
-def test_replay_fingerprint_covers_current_data_import_presentation_source() -> None:
-    source_files = source_file_manifest()
-    paths = {record["path"] for record in source_files}
+def test_overlapping_captures_preserve_only_the_saved_recipes_inputs(tmp_path):
+    ready = Barrier(2, timeout=30)
 
-    assert "scripts/dev/capture_data_interpretation_replay.py" in paths
-    assert "XBrainLab/ui/dialogs/dataset/data_interpretation_preview_dialog.py" in paths
-    assert "XBrainLab/ui/dialogs/dataset/event_value_decision_editor.py" in paths
-    assert "XBrainLab/ui/dialogs/dataset/review_import_step.py" in paths
-    assert "XBrainLab/ui/components/info_panel.py" in paths
-    assert "XBrainLab/ui/components/info_panel_service.py" in paths
-    assert all(record["sha256"] for record in source_files)
-    assert source_fingerprint(source_files) != source_fingerprint(
-        [{"path": "different.py", "sha256": "0" * 64}]
-    )
+    def capture(label, keep_recipe):
+        with walkthrough_recipe_source(tmp_path / "capture") as source_dir:
+            eeg = write_synthetic_raw_fif(source_dir, (f"0.1\t0.2\t{label}",))
+            ready.wait()
+            assert (
+                (source_dir / "events.tsv").read_text().splitlines()[-1].endswith(label)
+            )
+            if keep_recipe:
+                (source_dir.parent / RECIPE_ARTIFACT).write_text(
+                    json.dumps({"source_path": str(eeg)})
+                )
+            return eeg
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        kept = pool.submit(capture, "left", True)
+        transient = pool.submit(capture, "right", False)
+        left, right = kept.result(), transient.result()
+    assert left.parent != right.parent
+    assert not right.parent.parent.exists()
+    recipe = json.loads((left.parent.parent / RECIPE_ARTIFACT).read_text())
+    assert Path(recipe["source_path"]).is_file()
+    assert (left.parent / "events.tsv").read_text().splitlines()[-1].endswith("left")
 
 
-def test_artifact_file_manifest_hashes_every_replay_screenshot(tmp_path: Path) -> None:
-    screenshots = {
-        "preview": tmp_path / "preview.png",
-        "remap": tmp_path / "remap.png",
-        "applied": tmp_path / "applied.png",
-    }
-    for name, path in screenshots.items():
-        path.write_bytes(f"{name}-content".encode())
-
-    manifest = artifact_file_manifest(screenshots, artifact_root=tmp_path)
-
-    assert set(manifest) == set(screenshots)
-    assert all(record["relative_path"].endswith(".png") for record in manifest.values())
-    assert all(len(record["sha256"]) == 64 for record in manifest.values())
-    assert all(record["byte_size"] > 0 for record in manifest.values())
+def test_source_projection_preserves_artifact_paths_and_scrubs_nested_fixture_keys(
+    tmp_path,
+):
+    with walkthrough_recipe_source(tmp_path / "capture") as source_dir:
+        eeg = source_dir / "one_raw.fif"
+        screenshot = str(tmp_path / "capture" / "screen.png")
+        payload = {
+            "screenshots": {"screen": screenshot},
+            "review": {sanitize_path(str(eeg)): eeg.as_posix()},
+            "failure_reason": f"failed at {eeg}",
+        }
+        clean = _redact_capture_source(payload, source_dir)
+        assert clean["screenshots"]["screen"] == screenshot
+        assert source_dir.parent.name not in json.dumps(clean)
+        assert list(clean["review"].values()) == ["<walkthrough_source>/one_raw.fif"]
+        assert "<walkthrough_source>" in clean["failure_reason"]
 
 
 def test_apply_replay_review_choices_only_changes_visible_matching_controls(
@@ -193,58 +204,6 @@ def test_apply_replay_review_choices_completes_observed_label_values(qtbot) -> N
     }
 
 
-def test_confirmed_apply_failure_fails_the_replay_validator() -> None:
-    try:
-        ensure_confirmed_apply_succeeded(
-            {
-                "ok": False,
-                "message": "Label carrier pairing is incomplete.",
-                "error": {"code": "validation_failed"},
-            }
-        )
-    except RuntimeError as exc:
-        assert "Confirmed apply failed" in str(exc)
-        assert "Label carrier pairing is incomplete" in str(exc)
-    else:
-        raise AssertionError("A failed confirmed apply must fail the replay.")
-
-
-def test_confirmed_apply_success_passes_the_replay_validator() -> None:
-    ensure_confirmed_apply_succeeded(
-        {
-            "ok": True,
-            "message": "Interpretation applied.",
-        }
-    )
-    ensure_confirmed_apply_succeeded(
-        {
-            "status": "ok",
-            "message": "Interpretation applied.",
-        }
-    )
-
-
-def test_dataset_sidebar_state_records_button_tooltips(qtbot) -> None:
-    class SidebarStub:
-        pass
-
-    sidebar = SidebarStub()
-    for name, text in {
-        "import_btn": "Import Data",
-        "reload_recipe_btn": "Reload Import Recipe",
-        "chan_select_btn": "Channel Selection",
-    }.items():
-        button = QPushButton(text)
-        qtbot.addWidget(button)
-        setattr(sidebar, name, button)
-
-    state = dataset_sidebar_state(sidebar)
-
-    assert state["import_source"]["text"] == "Import Data"
-    assert "import_folder" not in state
-    assert "import_bids" not in state
-
-
 def test_table_state_records_rows_and_resize_modes(qtbot) -> None:
     table = QTableWidget(2, 3)
     qtbot.addWidget(table)
@@ -362,184 +321,14 @@ def test_replay_records_visible_six_row_import_review(qtbot) -> None:
     assert "candidate:candidate-1" not in flat_rows
 
 
-def test_visible_text_review_flags_raw_recipe_trace_tokens() -> None:
-    review = build_visible_text_review(
-        {
-            "dialog": {
-                "review_summary_rows": [
-                    ["Recipe trace", "Saved", "scan:scan-1"],
-                    ["Recipe trace", "Saved", "choices:metadata_overrides"],
-                ],
-            },
-        },
-    )
-
-    assert review["passed"] is False
-    assert review["findings"]
-    assert review["findings"][0]["trace_tokens"] == ["scan:scan-1"]
-
-
-def test_visible_text_review_allows_humanized_recipe_trace_rows() -> None:
-    review = build_visible_text_review(
-        {
-            "dialog": {
-                "review_summary_rows": [
-                    ["Source scan", "Recorded", "Source scan is saved in the recipe."],
-                    ["Metadata choices", "Recorded", "Metadata choices were recorded."],
-                ],
-            },
-        },
-    )
-
-    assert review["passed"] is True
-
-
-def test_replay_geometry_review_checks_all_wizard_tables(qtbot, qapp) -> None:
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
-            "label_carriers": ["/tmp/source/sub-01_task-mi_run-01_events.tsv"],
-        },
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": "/tmp/source/sub-01_task-mi_run-01_events.tsv",
-                    "name": "sub-01_task-mi_run-01_events.tsv",
-                    "format": "BIDS events",
-                    "label_candidates": ["trial_type"],
-                    "anchor_candidates": ["onset"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "time_model": "seconds",
-                    "granularity": "trial",
-                    "role": "class cue labels",
-                },
-            ],
-            "event_roles": {"trial_type": "class cue"},
-            "recipe_trace": ["scan:scan-1", "candidate:candidate-1"],
-        },
-        validation_decision={"decision": "needs_confirmation"},
-    )
-    qtbot.addWidget(dialog)
-    dialog.resize(900, 740)
-    dialog.show()
-    qtbot.wait(0)
-
-    _show_dialog_step(dialog, "Review and Import", qtbot)
-    tables = wizard_tables(dialog, qapp)
-    assert dialog._step_titles[dialog.step_stack.currentIndex()] == "Review and Import"
-    review = build_replay_geometry_review({"dialog": {"tables": tables}})
-
-    assert review["passed"] is True
-    assert review["checked_widgets"] == 3
-    assert {row["widget"] for row in review["rows"]} == {
-        "dialog.tables.metadata",
-        "dialog.tables.file_pairing",
-        "dialog.tables.events",
-    }
-
-
-def test_replay_geometry_review_flags_underfilled_tree() -> None:
-    review = build_replay_geometry_review(
-        {
-            "dialog": {
-                "tables": {
-                    "label_carriers": {
-                        "headers": ["File", "Role"],
-                        "rows": [["events.tsv", "Class cue"]],
-                        "header_length": 500,
-                        "viewport_width": 760,
-                        "horizontal_scrollbar_max": 0,
-                        "partial_visible_rows": [],
-                    },
-                },
-            },
-        },
-    )
-
-    assert review["passed"] is False
-    assert review["findings"][0]["widget"] == "dialog.tables.label_carriers"
-    assert review["findings"][0]["fills_viewport"] is False
-
-
 def test_capture_scripts_never_use_hidden_label_tree_as_ui_evidence() -> None:
     root = Path(__file__).resolve().parents[3]
     for relative_path in (
-        "scripts/dev/capture_data_interpretation_replay.py",
+        "scripts/dev/human_like_walkthrough/data_interpretation.py",
         "scripts/dev/capture_human_like_product_walkthrough.py",
     ):
         source = (root / relative_path).read_text(encoding="utf-8")
         assert "label_carrier_tree" not in source, relative_path
-
-
-def test_request_window_close_waits_for_deferred_product_shutdown(qtbot) -> None:
-    class DeferredCloseWidget(QWidget):
-        def __init__(self) -> None:
-            super().__init__()
-            self.close_attempts = 0
-
-        def closeEvent(self, event) -> None:
-            self.close_attempts += 1
-            if self.close_attempts == 1:
-                event.ignore()
-                QTimer.singleShot(10, self.close)
-                return
-            super().closeEvent(event)
-
-    widget = DeferredCloseWidget()
-    qtbot.addWidget(widget)
-    widget.show()
-    closed: list[bool] = []
-    timed_out: list[bool] = []
-
-    request_window_close(
-        widget,
-        on_closed=lambda: closed.append(True),
-        on_timeout=lambda: timed_out.append(True),
-        timeout_ms=500,
-    )
-    qtbot.waitUntil(lambda: bool(closed), timeout=1_000)
-
-    assert widget.close_attempts == 2
-    assert timed_out == []
-
-
-def test_request_window_close_times_out_once_when_widget_rejects_close(qtbot) -> None:
-    class RejectingCloseWidget(QWidget):
-        def __init__(self) -> None:
-            super().__init__()
-            self.close_attempts = 0
-
-        def closeEvent(self, event) -> None:
-            self.close_attempts += 1
-            event.ignore()
-
-    widget = RejectingCloseWidget()
-    qtbot.addWidget(widget)
-    widget.show()
-    closed: list[bool] = []
-    timed_out: list[bool] = []
-    fence_reached: list[bool] = []
-
-    try:
-        request_window_close(
-            widget,
-            on_closed=lambda: closed.append(True),
-            on_timeout=lambda: timed_out.append(True),
-            timeout_ms=0,
-        )
-        qtbot.waitUntil(lambda: timed_out == [True], timeout=1_000)
-        QTimer.singleShot(50, lambda: fence_reached.append(True))
-        qtbot.waitUntil(lambda: fence_reached == [True], timeout=1_000)
-
-        assert closed == []
-        assert timed_out == [True]
-        assert widget.isVisible()
-        assert widget.close_attempts == 1
-    finally:
-        widget.hide()
 
 
 def table_item(text: str) -> QTableWidgetItem:

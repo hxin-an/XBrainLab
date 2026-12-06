@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 SOURCE_IDENTITY_VERSION = 3
 _GENERATED_PREFIXES = (
     "artifacts/",
@@ -53,6 +54,19 @@ SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS = (
     "excluded_local_paths",
     "included_file_policy",
 )
+
+
+def write_capture_manifest(destination: Path, payload: Mapping[str, Any]) -> None:
+    """Publish complete capture metadata without exposing partial writes."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f".{destination.name}.", dir=destination.parent
+    ) as directory:
+        temporary = Path(directory) / destination.name
+        temporary.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        temporary.replace(destination)
 
 
 def collect_screenshot_artifacts(

@@ -163,51 +163,6 @@ def test_ui_integration_checks_preserve_exact_attested_selection(
     ) == (REQUIRED_PYTEST_RUNNER_ID, ("--capture=sys", *nodes, "-q"))
 
 
-def test_handoff_dashboard_registers_manifest_before_strict_public_gates(
-    monkeypatch,
-):
-    checks: list[dict[str, object]] = []
-
-    def record_check(**kwargs):
-        checks.append(kwargs)
-        return SimpleNamespace(**kwargs)
-
-    monkeypatch.setattr(dashboard, "run_check", record_check)
-
-    dashboard.build_checks_for_mode(
-        include_slow_checks=True,
-        include_handoff_checks=True,
-    )
-
-    keys = [str(check["key"]) for check in checks]
-    manifest_index = keys.index("required_public_fixture_manifest")
-    integration_index = keys.index("required_public_dataset_integration")
-    smoke_index = keys.index("required_public_cross_source_smoke")
-    assert manifest_index < integration_index < smoke_index
-
-    manifest = checks[manifest_index]
-    assert "--profile required-ci --verify-only" in str(manifest["command"])
-
-    integration = checks[integration_index]
-    assert integration["validator"] is dashboard.validate_required_pytest_matrix
-    assert "test_public_bids_fixture.py" in str(integration["command"])
-    assert "test_public_cross_source_training_smoke.py" in str(integration["command"])
-    assert (
-        "test_io_integration.py::TestIOIntegration::test_load_public_real_formats"
-        in str(integration["command"])
-    )
-    assert "test_io_integration.py " not in str(integration["command"])
-    assert "test_openneuro_bids_channels_apply_to_real_mne_raw" not in str(
-        integration["command"]
-    )
-    assert "test_sleep_edf_infers_prefixed_types_without_renaming_channels" not in str(
-        integration["command"]
-    )
-    assert "test_chbmit_duplicate_channel_names_keep_mne_unique_identity" not in str(
-        integration["command"]
-    )
-
-
 def test_dashboard_handoff_profile_is_explicit() -> None:
     calibration_path = Path(
         "build/handoff-evidence/deadbeef/resource-guard/calibration.json"
@@ -349,42 +304,6 @@ def test_dashboard_gives_the_isolated_ui_suite_a_gate_level_timeout(monkeypatch)
     )
 
 
-def test_handoff_check_builder_requests_exact_calibration(monkeypatch, tmp_path: Path):
-    commit = "a" * 40
-    calibration_path = tmp_path / commit / "resource-guard" / "calibration.json"
-    calibration_calls: list[dict[str, object]] = []
-
-    def record_calibration(**kwargs):
-        calibration_calls.append(kwargs)
-        return SimpleNamespace(key="resource_calibration_evidence")
-
-    monkeypatch.setattr(
-        dashboard,
-        "resource_calibration_evidence_check",
-        record_calibration,
-    )
-    monkeypatch.setattr(
-        dashboard,
-        "run_check",
-        lambda **kwargs: SimpleNamespace(**kwargs),
-    )
-
-    dashboard.build_checks_for_mode(
-        include_slow_checks=False,
-        include_handoff_checks=True,
-        resource_calibration_path=calibration_path,
-        calibration_commit=commit,
-    )
-
-    assert calibration_calls == [
-        {
-            "artifact_path": calibration_path,
-            "require_exact_source": True,
-            "commit": commit,
-        }
-    ]
-
-
 @pytest.mark.parametrize(
     ("check_key", "expected_validator"),
     (
@@ -396,10 +315,6 @@ def test_handoff_check_builder_requests_exact_calibration(monkeypatch, tmp_path:
         ),
         ("ui_unit_suite", dashboard.validate_required_pytest_matrix),
         ("io_integration", dashboard.validate_pytest_like),
-        (
-            "required_public_dataset_integration",
-            dashboard.validate_required_pytest_matrix,
-        ),
     ),
 )
 def test_registered_pytest_checks_declare_outcome_policy(
@@ -420,9 +335,8 @@ def test_registered_pytest_checks_declare_outcome_policy(
         lambda **_kwargs: SimpleNamespace(key="resource_calibration_evidence"),
     )
 
-    dashboard.build_checks_for_mode(
+    dashboard.build_checks(
         include_slow_checks=False,
-        include_handoff_checks=True,
     )
 
     assert checks[check_key]["validator"] is expected_validator
@@ -442,9 +356,8 @@ def test_every_required_dashboard_pytest_check_uses_attesting_runner(monkeypatch
         lambda **_kwargs: SimpleNamespace(key="resource_calibration_evidence"),
     )
 
-    dashboard.build_checks_for_mode(
+    dashboard.build_checks(
         include_slow_checks=False,
-        include_handoff_checks=True,
     )
 
     required = tuple(
@@ -1309,7 +1222,7 @@ def test_handoff_main_returns_nonzero_for_unprotected_dirty_tree(monkeypatch):
     )
     monkeypatch.setattr(
         dashboard,
-        "build_checks_for_mode",
+        "build_checks",
         unexpected_check_build,
     )
     monkeypatch.setattr(
@@ -1343,7 +1256,7 @@ def _assert_invalid_handoff_cannot_reuse_fresh_report(
     monkeypatch.setattr(dashboard, "latest_is_fresh", cached_report_is_fresh)
     monkeypatch.setattr(
         dashboard,
-        "build_checks_for_mode",
+        "build_checks",
         unexpected_check_build,
     )
     monkeypatch.setattr(dashboard, "write_report", reports.append)
@@ -1530,7 +1443,7 @@ def test_handoff_invalid_tracked_output_never_receives_failure_report(monkeypatc
     monkeypatch.setattr(dashboard, "collect_git_state", lambda: state)
     monkeypatch.setattr(
         dashboard,
-        "build_checks_for_mode",
+        "build_checks",
         lambda **_kwargs: (_ for _ in ()).throw(
             AssertionError("invalid output must fail before dashboard checks")
         ),
@@ -1578,7 +1491,7 @@ def test_handoff_report_requires_external_manifest_sections_3_to_6(monkeypatch):
     )
     monkeypatch.setattr(
         dashboard,
-        "build_checks_for_mode",
+        "build_checks",
         lambda **kwargs: build_calls.append(kwargs) or [],
     )
     passing_check = lambda key: dashboard.CheckResult(  # noqa: E731
@@ -1940,7 +1853,7 @@ def test_dashboard_records_stable_pre_and_post_source_identity(monkeypatch):
         source_tree_fingerprint="c" * 64,
     )
     monkeypatch.setattr(dashboard, "collect_git_state", lambda: stable)
-    monkeypatch.setattr(dashboard, "build_checks_for_mode", lambda **_kwargs: [])
+    monkeypatch.setattr(dashboard, "build_checks", lambda **_kwargs: [])
     monkeypatch.setattr(dashboard, "write_report", reports.append)
 
     assert dashboard.main([]) == 0
@@ -1977,7 +1890,7 @@ def test_dashboard_fails_closed_when_source_identity_drifts_during_checks(
     )
     states = iter((before, after))
     monkeypatch.setattr(dashboard, "collect_git_state", lambda: next(states))
-    monkeypatch.setattr(dashboard, "build_checks_for_mode", lambda **_kwargs: [])
+    monkeypatch.setattr(dashboard, "build_checks", lambda **_kwargs: [])
     monkeypatch.setattr(dashboard, "write_report", reports.append)
 
     assert dashboard.main([]) == 1

@@ -125,6 +125,7 @@ _ASSISTANT_HELPER_PATHS = (
     Path(__file__).with_name("driver.py"),
     Path(__file__).with_name("evidence.py"),
     Path(__file__).with_name("capture.py"),
+    Path(__file__).with_name("data_interpretation.py"),
     Path(__file__).with_name("validation.py"),
     Path(__file__).with_name("readiness.py"),
 )

@@ -10,31 +10,26 @@ from pathlib import Path
 from typing import Any, cast
 
 if __package__:
-    from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
-    from scripts.dev.report_data_interpretation_format_matrix import (
-        REQUIRED_EXTERNAL_LABEL_CONTRACTS,
-        REQUIRED_INTERNAL_EVENT_PROFILES,
-        REQUIRED_PUBLIC_SOURCE_FAMILIES,
-        REQUIRED_PUBLIC_SOURCE_FAMILY_COUNT,
-        REQUIRED_REVIEWED_LABEL_CASE_IDS,
-        REQUIRED_TIER_FORMATS,
-        build_real_workflow_snapshot,
-    )
+    from scripts.dev.active_checkout import assert_active_checkout_import
 else:
-    from fetch_public_eeg_fixtures import resolve_public_fixture_dir
-    from report_data_interpretation_format_matrix import (
-        REQUIRED_EXTERNAL_LABEL_CONTRACTS,
-        REQUIRED_INTERNAL_EVENT_PROFILES,
-        REQUIRED_PUBLIC_SOURCE_FAMILIES,
-        REQUIRED_PUBLIC_SOURCE_FAMILY_COUNT,
-        REQUIRED_REVIEWED_LABEL_CASE_IDS,
-        REQUIRED_TIER_FORMATS,
-        build_real_workflow_snapshot,
-    )
+    from active_checkout import assert_active_checkout_import
 
 ROOT = Path(__file__).resolve().parents[2]
+assert_active_checkout_import(ROOT)
+
+from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.dev.report_data_interpretation_format_matrix import (
+    REQUIRED_EXTERNAL_LABEL_CONTRACTS,
+    REQUIRED_INTERNAL_EVENT_PROFILES,
+    REQUIRED_PUBLIC_SOURCE_FAMILIES,
+    REQUIRED_PUBLIC_SOURCE_FAMILY_COUNT,
+    REQUIRED_REVIEWED_LABEL_CASE_IDS,
+    REQUIRED_TIER_FORMATS,
+    build_data_interpretation_validation_snapshot,
+    build_real_workflow_snapshot,
+)
+
 TEST_DATA_DIR = ROOT / "tests" / "fixtures" / "data"
-_REPO_PUBLIC_FIXTURE_DIR = Path("tests/fixtures/data/public")
 
 CHECKED_IN_GDF_STEMS = ("A01T", "A02T", "A03T")
 MULTIFORMAT_FILES = (
@@ -125,13 +120,6 @@ def _nonempty_file(path: Path) -> bool:
     return path.exists() and path.is_file() and path.stat().st_size > 0
 
 
-def _public_fixture_dir(repo_root: Path = ROOT) -> Path:
-    """Resolve central storage while preserving isolated repo-root test fixtures."""
-    if repo_root.absolute() == ROOT:
-        return resolve_public_fixture_dir()
-    return repo_root / _REPO_PUBLIC_FIXTURE_DIR
-
-
 def build_dataset_validation_rows(
     repo_root: Path = ROOT,
     *,
@@ -139,7 +127,7 @@ def build_dataset_validation_rows(
 ) -> list[DatasetLayerRow]:
     """Build the current dataset validation matrix from known repo fixtures."""
     tests_data_dir = repo_root / "tests" / "fixtures" / "data"
-    public_dir = _public_fixture_dir(repo_root)
+    public_dir = resolve_public_fixture_dir(repo_root)
     checked_in_stems = [
         stem
         for stem in CHECKED_IN_GDF_STEMS
@@ -417,7 +405,7 @@ def validate_required_dataset_matrix(
     but it is not enough evidence before handing a branch to a human tester.
     """
     tests_data_dir = repo_root / "tests" / "fixtures" / "data"
-    public_dir = _public_fixture_dir(repo_root)
+    public_dir = resolve_public_fixture_dir(repo_root)
     if workflow_snapshot is None:
         workflow_snapshot = build_real_workflow_snapshot(repo_root)
     workflow_summary = cast(dict[str, Any], workflow_snapshot["summary"])
@@ -766,15 +754,33 @@ def main() -> int:
             "Used by required CI and before manual handoff."
         ),
     )
+    parser.add_argument(
+        "--interpretation-json",
+        type=Path,
+        help="Write the full format matrix from the same real workflow run.",
+    )
     args = parser.parse_args()
 
-    snapshot = build_snapshot()
+    interpretation_ok = True
+    if args.interpretation_json is None:
+        snapshot = build_snapshot()
+    else:
+        interpretation = build_data_interpretation_validation_snapshot()
+        snapshot = build_snapshot(workflow_snapshot=interpretation["real_workflows"])
+        args.interpretation_json.write_text(
+            json.dumps(interpretation, indent=2, ensure_ascii=False, sort_keys=True)
+            + "\n",
+            encoding="utf-8",
+        )
+        interpretation_ok = interpretation["strict_validation"]["ok"]
     if args.format == "json":
         print(json.dumps(snapshot, indent=2, ensure_ascii=False))
     else:
         print(render_markdown(snapshot))
     strict_validation = cast(dict[str, object], snapshot["strict_validation"])
-    return 0 if not args.strict or strict_validation["ok"] else 1
+    return (
+        0 if not args.strict or (strict_validation["ok"] and interpretation_ok) else 1
+    )
 
 
 if __name__ == "__main__":

@@ -22,6 +22,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from PIL import Image, ImageChops, ImageStat
 
 from XBrainLab.ui.qt_runtime import (
@@ -35,20 +39,20 @@ from PyQt6.QtCore import QPoint, QSize, Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 
 from scripts.dev.app_polish_capture_contract import FILTERING_SURFACES
-from scripts.dev.capture_config import isolated_capture_config
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     is_nearly_black,
     validate_source_identity,
+    write_capture_manifest,
 )
+from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
 )
 from scripts.dev.run_native_platform_product_smoke import shutdown_snapshot_is_clean
 from scripts.dev.ui_navigation import open_workflow_panel
 
-ROOT = Path(__file__).resolve().parents[2]
 ARTIFACTS_DIR = ROOT / "build" / "dev-artifacts" / "ui-baseline"
 OUTPUT_PATH = ARTIFACTS_DIR / "main-window-initial.png"
 REFERENCE_UI_DIR = ROOT / "tests" / "baselines" / "ui"
@@ -228,17 +232,6 @@ def build_ui_baseline_evidence(
             "Automated default-scale Qt comparison; not Windows human acceptance."
         ),
     }
-
-
-def _write_manifest(output_dir: Path, payload: Mapping[str, object]) -> Path:
-    destination = output_dir / MANIFEST_NAME
-    temporary = output_dir / f".{MANIFEST_NAME}.tmp"
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
-    return destination
 
 
 def validate_ui_baseline_evidence(
@@ -630,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             shutdown=shutdown,
         )
-        _write_manifest(output_dir, evidence)
+        write_capture_manifest(output_dir / MANIFEST_NAME, evidence)
         ok, reason = validate_ui_baseline_evidence(
             evidence,
             output_dir=output_dir,

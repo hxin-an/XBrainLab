@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
 import platform
@@ -15,6 +14,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.dev.app_polish_capture_contract import (
     FILTERING_SURFACES,
     load_app_polish_evidence,
@@ -23,11 +26,11 @@ from scripts.dev.app_polish_capture_contract import (
 from scripts.dev.app_polish_capture_contract import (
     MANIFEST_NAME as APP_POLISH_MANIFEST,
 )
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
+    write_capture_manifest,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_SCRIPT = ROOT / "scripts" / "dev" / "capture_ui_polish_surfaces.py"
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "app-polish-dpi"
 MANIFEST_NAME = "dpi-gate.json"
@@ -150,18 +153,6 @@ def validate_dpi_gate_manifest(
     return True, "Windows 100/125/150% app-polish evidence is complete."
 
 
-def _write_manifest(output_dir: Path, payload: Mapping[str, object]) -> Path:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / MANIFEST_NAME
-    temporary = output_dir / f".{MANIFEST_NAME}.tmp"
-    temporary.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(destination)
-    return destination
-
-
 def _capture_scale(
     *,
     scale: float,
@@ -263,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         captures=captures,
         source_identity=source_at_end,
     )
-    _write_manifest(output_dir, payload)
+    write_capture_manifest(output_dir / MANIFEST_NAME, payload)
     ok, reason = validate_dpi_gate_manifest(
         payload,
         expected_source_digest=str(source_at_end.get("source_digest") or ""),

@@ -17,6 +17,10 @@ from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from PIL import Image, ImageStat
 from PyQt6.QtCore import (
     QBuffer,
@@ -45,16 +49,17 @@ from PyQt6.QtWidgets import (
 from scripts.dev.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
     FILTERING_SURFACES,
+    MANIFEST_NAME,
     build_app_polish_evidence,
     load_app_polish_evidence,
     validate_app_polish_evidence,
-    write_app_polish_evidence,
 )
-from scripts.dev.capture_config import isolated_capture_config
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.dev.capture_artifacts import (
     collect_source_identity,
     is_nearly_black,
+    write_capture_manifest,
 )
+from scripts.dev.capture_config import isolated_capture_config
 from scripts.dev.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_has_no_unpainted_block,
@@ -111,7 +116,6 @@ from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
-ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "app-polish"
 OUTPUT_DIR = DEFAULT_OUTPUT_DIR
 INTERNAL_EPOCH_SCREENSHOT = "preprocess-epoching-internal-events-dialog.png"
@@ -235,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if not ok:
                 raise RuntimeError(f"App-polish evidence contract failed: {reason}")
-            write_app_polish_evidence(staging_dir, evidence)
+            write_capture_manifest(staging_dir / MANIFEST_NAME, evidence)
             _publish_capture(
                 staging_dir,
                 output_dir,

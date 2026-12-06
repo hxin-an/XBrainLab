@@ -22,9 +22,7 @@ def test_ci_has_required_public_dataset_gate() -> None:
         in workflow
     )
     assert "scripts/dev/report_dataset_validation_matrix.py --strict" in workflow
-    assert (
-        "scripts/dev/report_data_interpretation_format_matrix.py --strict" in workflow
-    )
+    assert "--interpretation-json data-interpretation-format-matrix.json" in workflow
     assert "tests/integration/io/test_public_bids_fixture.py" in workflow
     assert "Run public BIDS visible UI wizard format matrix" in workflow
     assert (
