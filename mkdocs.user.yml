@@ -47,6 +47,7 @@ nav:
   - Get Started: getting-started.md
   - Supported Data: import-support.md
   - Run the Workflow: workflow.md
+  - Use Python: python-scripting.md
   - Use the Assistant: assistant.md
   - Dataset Examples:
       - Choose a Dataset: case-studies/index.md
