@@ -13,6 +13,7 @@ from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -88,20 +89,6 @@ def _checked_in_fixture_pair(stem: str) -> tuple[str, str]:
         str(TEST_DATA_DIR / f"{stem}.gdf"),
         str(TEST_DATA_DIR / "label" / f"{stem}.mat"),
     )
-
-
-def _class_value_decisions(
-    class_names: dict[str, str],
-) -> dict[str, dict[str, object]]:
-    return {
-        raw_value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": class_name,
-        }
-        for raw_value, class_name in class_names.items()
-    }
 
 
 def test_real_gdf_internal_event_evidence_identifies_class_candidates(request):
@@ -234,7 +221,7 @@ def _build_reviewed_label_service(
                 "placement_method": "eeg_event",
                 "time_model": "trial_order",
                 "granularity": "trial",
-                "value_decisions": _class_value_decisions(
+                "value_decisions": class_value_decisions(
                     {event_name: event_name for event_name in EXPECTED_LABEL_EVENT_ID}
                 ),
             }
@@ -294,7 +281,7 @@ def test_checked_in_sequence_labels_fail_without_reviewed_target_events(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {
                                 event_name: event_name
                                 for event_name in EXPECTED_LABEL_EVENT_ID
@@ -494,7 +481,7 @@ def test_real_gdf_mat_data_interpretation_product_workflow(tmp_path, request):
                 "placement_method": "eeg_event",
                 "time_model": "trial_order",
                 "granularity": "trial",
-                "value_decisions": _class_value_decisions(
+                "value_decisions": class_value_decisions(
                     {
                         "1": "left hand",
                         "2": "right hand",

@@ -51,20 +51,6 @@ def _off_class_weighting() -> dict[str, object]:
     }
 
 
-def _class_value_decisions(
-    class_names: dict[str, str],
-) -> dict[str, dict[str, object]]:
-    return {
-        raw_value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": class_name,
-        }
-        for raw_value, class_name in class_names.items()
-    }
-
-
 def _use_test_raw_factory(
     service: ApplicationService,
     loaded: Raw | dict[str, Raw] | None = None,

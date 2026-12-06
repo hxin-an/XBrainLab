@@ -7,7 +7,11 @@ import numpy as np
 from matplotlib.ticker import MaxNLocator, ScalarFormatter
 
 from .base import Visualizer
-from .saliency_semantics import mean_saliency_over_trials, saliency_color_scale
+from .saliency_semantics import (
+    mean_saliency_over_trials,
+    saliency_color_scale,
+    select_display_classes,
+)
 
 SPARSE_INTERPOLATION_CHANNEL_LIMIT = 8
 TOPOGRAPHIC_COLORBAR_RECT = (0.87, 0.20, 0.018, 0.60)
@@ -102,15 +106,9 @@ class SaliencyTopoMapViz(Visualizer):
             absolute=absolute,
             normalized=self.render_data.normalized,
         )
-        if display_mode not in {"all", "single"}:
-            raise ValueError("display_mode must be 'all' or 'single'")
-        plotted_by_label = display_by_label
-        if display_mode == "single":
-            plotted_by_label = [
-                item for item in display_by_label if item[0] == selected_label_key
-            ]
-            if not plotted_by_label:
-                raise ValueError("Selected saliency class is not available.")
+        plotted_by_label = select_display_classes(
+            display_by_label, display_mode, selected_label_key
+        )
         visible_label_number = len(plotted_by_label)
         rows = 1 if visible_label_number <= self.MIN_LABEL_NUMBER_FOR_MULTI_ROW else 2
         cols = int(np.ceil(visible_label_number / rows))

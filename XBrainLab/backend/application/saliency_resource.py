@@ -8,7 +8,6 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from threading import RLock
 from typing import Any, cast
 
 from XBrainLab.backend.utils.logger import logger
@@ -30,16 +29,13 @@ from .resource_guard import (
     VRAM_WARNING_RATIO,
     ResourceChecker,
     ResourceCheckResult,
-    ResourceConfirmationRequiredError,
     ResourcePreflightResult,
-    enforce_resource_preflight,
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
-    ResourceReceiptAuthority,
-    ResourceReceiptRecord,
+    PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
@@ -74,10 +70,7 @@ class _ModelMemoryEstimate:
     source: str
 
 
-_SaliencyPreflightReceipt = ResourceReceiptRecord[ResourcePreflightResult]
-
-
-class SaliencyResourceAdmission:
+class SaliencyResourceAdmission(PreflightReceiptAuthority):
     """Authorize one exact saliency recomputation before evaluator mutation."""
 
     def __init__(
@@ -85,13 +78,12 @@ class SaliencyResourceAdmission:
         *,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._authority = ResourceReceiptAuthority[ResourcePreflightResult](
+        super().__init__(
             command_name=CommandName.SALIENCY.value,
             ttl_seconds=SALIENCY_PREFLIGHT_RECEIPT_TTL_SECONDS,
             max_receipts=SALIENCY_PREFLIGHT_RECEIPT_LIMIT,
             clock=clock or time.monotonic,
         )
-        self._lock = RLock()
 
     def authorize(
         self,
@@ -101,46 +93,13 @@ class SaliencyResourceAdmission:
     ) -> ResourcePreflightResult:
         """Consume a matching receipt or raise a backend-issued challenge."""
         annotated = self._annotate(params, preflight)
-        token = command.resource_preflight_token
-        with self._lock:
-            if annotated.blocking:
-                self._authority.discard(token)
-                enforce_resource_preflight(annotated, confirmed=False)
-
-            if not annotated.requires_confirmation:
-                self._authority.discard(token)
-                enforce_resource_preflight(annotated, confirmed=False)
-                return _with_diagnostics(
-                    annotated,
-                    confirmation_receipt_reused=False,
-                )
-
-            receipt = self._matching(token, annotated)
-            if receipt is not None:
-                if not command.resource_preflight_confirmed:
-                    raise self._confirmation_error(receipt)
-                enforce_resource_preflight(annotated, confirmed=True)
-                consumed = self._authority.consume(
-                    receipt.challenge.challenge_id,
-                    scope_fingerprint=receipt.challenge.scope_fingerprint,
-                    configuration_fingerprint=(
-                        receipt.challenge.configuration_fingerprint
-                    ),
-                    preflight_fingerprint=receipt.challenge.preflight_fingerprint,
-                )
-                if consumed is None:
-                    raise self._confirmation_error(self._issue(annotated))
-                return _with_diagnostics(
-                    annotated,
-                    confirmation_receipt_reused=True,
-                )
-
-            if token:
-                self._authority.discard(token)
-            receipt = None
-            if not command.resource_preflight_confirmed:
-                receipt = self._pending(annotated)
-            raise self._confirmation_error(receipt or self._issue(annotated))
+        reused = self.authorize_preflight(
+            annotated,
+            token=command.resource_preflight_token,
+            confirmed=command.resource_preflight_confirmed,
+            reuse_pending=not command.resource_preflight_confirmed,
+        )
+        return _with_diagnostics(annotated, confirmation_receipt_reused=reused)
 
     @staticmethod
     def _annotate(
@@ -175,51 +134,6 @@ class SaliencyResourceAdmission:
             configuration_fingerprint=configuration_fingerprint,
             preflight_fingerprint=preflight_fingerprint,
             scope_fingerprint=scope_fingerprint,
-        )
-
-    def _matching(
-        self,
-        token: str | None,
-        preflight: ResourcePreflightResult,
-    ) -> _SaliencyPreflightReceipt | None:
-        diagnostics = preflight.diagnostics
-        return self._authority.peek(
-            token,
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    def _pending(
-        self,
-        preflight: ResourcePreflightResult,
-    ) -> _SaliencyPreflightReceipt | None:
-        diagnostics = preflight.diagnostics
-        return self._authority.pending(
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    def _issue(
-        self,
-        preflight: ResourcePreflightResult,
-    ) -> _SaliencyPreflightReceipt:
-        diagnostics = preflight.diagnostics
-        return self._authority.issue(
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            payload=preflight,
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    @staticmethod
-    def _confirmation_error(
-        receipt: _SaliencyPreflightReceipt,
-    ) -> ResourceConfirmationRequiredError:
-        return ResourceConfirmationRequiredError(
-            receipt.payload,
-            challenge=receipt.challenge,
         )
 
 

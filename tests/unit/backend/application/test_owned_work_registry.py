@@ -196,39 +196,6 @@ def test_apply_materialization_source_keeps_checkpoints_and_final_admission() ->
     assert commit_admission.lineno < pipeline_commit.lineno
 
 
-@pytest.mark.parametrize(
-    ("method_name", "first_publish_call"),
-    [
-        ("handle_scan_source", "_record_prepared_scan"),
-        ("handle_review_interpretation", "_record_prepared_review"),
-        ("handle_preview_interpretation", "_record_prepared_preview"),
-        ("handle_validate_interpretation", "_record_prepared_validation"),
-    ],
-)
-def test_cancellable_interpretation_mutators_close_cancel_before_publication(
-    method_name: str,
-    first_publish_call: str,
-) -> None:
-    method = getattr(DataInterpretationCommandService, method_name)
-    tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    commit_lines = [
-        node.lineno
-        for node in calls
-        if isinstance(node.func, ast.Name)
-        and node.func.id == "owned_work_commit_boundary"
-    ]
-    publish_lines = [
-        node.lineno
-        for node in calls
-        if isinstance(node.func, ast.Attribute) and node.func.attr == first_publish_call
-    ]
-
-    assert commit_lines
-    assert publish_lines
-    assert min(commit_lines) < min(publish_lines)
-
-
 def test_cancellation_is_lock_independent_and_reaches_bound_operation() -> None:
     registry = OwnedWorkRegistry()
     operation = registry.begin(OwnedWorkKind.IMPORT_REVIEW, cancellable=True)

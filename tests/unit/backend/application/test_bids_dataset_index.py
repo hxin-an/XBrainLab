@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+from tests.unit.backend.application.discovery_commands import run_discovery
 from XBrainLab.backend.application import bids_dataset_index as index_module
 from XBrainLab.backend.application.bids_dataset_index import (
     build_bids_dataset_index,
@@ -474,19 +475,21 @@ def test_service_reuses_resolved_nested_index_between_catalog_and_selection(
         data_filepath=lambda data: str(data),
     )
 
-    catalog = service.handle_scan_source(
+    catalog = run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(container),
             source_hint="bids",
             catalog_only=True,
-        )
+        ),
     )
-    selected = service.handle_scan_source(
+    selected = run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(container),
             source_hint="bids",
             selected_bids_subjects=["02"],
-        )
+        ),
     )
 
     assert isinstance(catalog, tuple)
@@ -614,19 +617,21 @@ def test_service_reuses_current_index_and_invalidates_after_sidecar_change(
         data_filepath=lambda data: str(data),
     )
 
-    catalog = service.handle_scan_source(
+    catalog = run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(tmp_path),
             source_hint="bids",
             catalog_only=True,
-        )
+        ),
     )
-    selected = service.handle_scan_source(
+    selected = run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(tmp_path),
             source_hint="bids",
             selected_bids_subjects=["02"],
-        )
+        ),
     )
 
     assert isinstance(catalog, tuple)
@@ -638,12 +643,13 @@ def test_service_reuses_current_index_and_invalidates_after_sidecar_change(
 
     added_sidecar = paths["02_eeg"].with_name("sub-02_ses-01_task-mi_run-1_physio.json")
     added_sidecar.write_text('{"SamplingFrequency": 10}', encoding="utf-8")
-    refreshed = service.handle_scan_source(
+    refreshed = run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(tmp_path),
             source_hint="bids",
             selected_bids_subjects=["02"],
-        )
+        ),
     )
 
     assert isinstance(refreshed, tuple)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
@@ -74,7 +74,7 @@ class ScanResult:
     blocked_reasons: list[str] = dc_field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return _serialize(self)
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -1489,13 +1489,3 @@ def _scan_blocked_reasons(
     if blocked:
         return sorted(set(blocked))
     return ["No supported EEG data files were found."]
-
-
-def _serialize(value: Any) -> Any:
-    if is_dataclass(value) and not isinstance(value, type):
-        return asdict(value)
-    if isinstance(value, list):
-        return [_serialize(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _serialize(item) for key, item in value.items()}
-    return value

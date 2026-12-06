@@ -3,6 +3,7 @@ from threading import Event, Thread
 
 import pytest
 
+from tests.unit.backend.application.discovery_commands import run_discovery
 from XBrainLab.backend.application import (
     ApplicationService,
     ErrorType,
@@ -119,12 +120,13 @@ def test_scan_command_can_publish_lightweight_bids_catalog(tmp_path: Path) -> No
         data_filepath=lambda data: str(data),
     )
 
-    result = service.handle_scan_source(
+    result = run_discovery(
+        service,
         ScanSourceCommand(
             source_path=str(tmp_path),
             source_hint="bids",
             catalog_only=True,
-        )
+        ),
     )
 
     assert isinstance(result, tuple)
@@ -141,12 +143,13 @@ def test_review_command_materializes_only_selected_bids_subject(tmp_path: Path) 
         data_filepath=lambda data: str(data),
     )
 
-    result = service.handle_review_interpretation(
+    result = run_discovery(
+        service,
         ReviewInterpretationCommand(
             source_path=str(tmp_path),
             source_hint="bids",
             choices={"selected_bids_subjects": ["02"]},
-        )
+        ),
     )
 
     assert isinstance(result, tuple)

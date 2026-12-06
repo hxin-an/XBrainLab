@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.training_runtime import StudyTrainingRuntime
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
+from XBrainLab.backend.study import Study
 from XBrainLab.backend.training_manager import PostTrainingSaliencyTerminalDeliveryState
 from XBrainLab.backend.training_state_contract import (
     PostTrainingSaliencyPhase,
@@ -221,7 +222,7 @@ class _Study:
 def _runtime() -> tuple[StudyTrainingRuntime, _TrainingManager]:
     manager = _TrainingManager()
     study = _Study(manager)
-    return StudyTrainingRuntime(study), manager
+    return StudyTrainingRuntime(cast(Study, study)), manager
 
 
 def test_training_runtime_publishes_typed_context_and_terminal_truth() -> None:

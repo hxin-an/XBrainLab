@@ -208,14 +208,19 @@ class DatasetGenerator:
                 raise ValueError("Training split is missing one or more classes")
         return folds
 
-    def _ordered_keys(self, splitter, scope: np.ndarray) -> list[int]:
+    def _ordered_keys(
+        self, values: np.ndarray, scope: np.ndarray, excluded: np.ndarray | None = None
+    ) -> list[int]:
+        """Exclude groups after seeding to preserve their relative order."""
         subjects = self.epoch_data.get_subject_list()[scope]
         seed = np.random.SeedSequence([self.config.seed, int(subjects.min())])
-        return (
-            np.random.default_rng(seed)
-            .permutation(self._keys(splitter, scope))
-            .tolist()
+        keys = (
+            np.random.default_rng(seed).permutation(self._keys(values, scope)).tolist()
         )
+        if excluded is None:
+            return keys
+        blocked = set(values[scope & excluded].tolist())
+        return [key for key in keys if key not in blocked]
 
     def _required_test_splitter(self):
         """Return the one admitted test rule.
@@ -255,10 +260,9 @@ class DatasetGenerator:
             return self.epoch_data.get_subject_list()
         raise ValueError(f"Unsupported split type: {split_type.value}")
 
-    def _keys(self, splitter, scope: np.ndarray) -> list[int]:
-        return sorted(
-            int(value) for value in np.unique(self._target_values(splitter)[scope])
-        )
+    @staticmethod
+    def _keys(values: np.ndarray, scope: np.ndarray) -> list[int]:
+        return sorted(int(value) for value in np.unique(values[scope]))
 
     def _mask_for_keys(
         self, splitter, scope: np.ndarray, keys: list[int]
@@ -273,7 +277,7 @@ class DatasetGenerator:
         if splitter.get_split_unit() != SplitUnit.KFOLD:
             raise ValueError("Cross-validation test split must use K Fold")
         count = int(splitter.get_value())
-        groups = self._keys(splitter, scope)
+        groups = self._keys(self._target_values(splitter), scope)
         if count < 2 or count > len(groups):
             if splitter.split_type == SplitByType.TRIAL:
                 raise ValueError(
@@ -288,7 +292,6 @@ class DatasetGenerator:
     def _test_folds(
         self, splitter, scope: np.ndarray, fold_count: int
     ) -> list[np.ndarray]:
-        keys = self._ordered_keys(splitter, scope)
         if fold_count == 1:
             selected = self._select_with_retries(splitter, scope, None, "test")
             return [self._mask_for_keys(splitter, scope, selected)]
@@ -311,6 +314,7 @@ class DatasetGenerator:
                 return False
             return set(labels[remainder & ~validation].tolist()) == all_labels
 
+        keys = self._ordered_keys(self._target_values(splitter), scope)
         partitions = allocate_group_folds(keys, fold_count, scope_labels, group_labels)
         repair_group_folds(
             partitions,
@@ -321,7 +325,7 @@ class DatasetGenerator:
         return [self._mask_for_keys(splitter, scope, group) for group in partitions]
 
     def _requested_count(self, splitter, scope: np.ndarray) -> int:
-        total = len(self._keys(splitter, scope))
+        total = len(self._keys(self._target_values(splitter), scope))
         unit = splitter.get_split_unit()
         if unit == SplitUnit.NUMBER:
             count = int(splitter.get_value())
@@ -344,10 +348,7 @@ class DatasetGenerator:
     ) -> list[int]:
         """Try distinct class supports before spending retries on equivalent starts."""
         values = self._target_values(splitter)
-        candidates = self._ordered_keys(splitter, scope)
-        if excluded is not None:
-            blocked_keys = set(values[scope & excluded].tolist())
-            candidates = [key for key in candidates if key not in blocked_keys]
+        candidates = self._ordered_keys(values, scope, excluded)
         supports: dict[int, set[int]] = {key: set() for key in candidates}
         labels = self.epoch_data.get_label_list()
         for key, label in zip(values[scope], labels[scope], strict=True):
@@ -409,14 +410,10 @@ class DatasetGenerator:
             else requested_count
         )
         values = self._target_values(splitter)
-        candidates = self._ordered_keys(splitter, scope)
-        if excluded is not None:
-            blocked_keys = set(values[scope & excluded].tolist())
-            candidates = [key for key in candidates if key not in blocked_keys]
+        candidates = self._ordered_keys(values, scope, excluded)
         if candidates and candidate_offset:
             offset = candidate_offset % len(candidates)
             candidates = candidates[offset:] + candidates[:offset]
-        candidate_rank = {key: index for index, key in enumerate(candidates)}
         if desired <= 0 or desired >= len(candidates):
             raise ValueError(
                 f"{partition.title()} cannot allocate {desired} of "
@@ -447,9 +444,6 @@ class DatasetGenerator:
         selected: list[int] = []
         selected_positions: set[int] = set()
         selected_label_counts = np.zeros(len(all_labels), dtype=int)
-        candidate_ranks = np.asarray(
-            [candidate_rank[key] for key in candidates], dtype=int
-        )
         # Same-unit validation retains the original source distribution; finer
         # validation receives a remainder scope from _validation_mask.
         _, source_counts = np.unique(labels[scope], return_counts=True)
@@ -502,7 +496,7 @@ class DatasetGenerator:
             position = admissible_positions[
                 np.lexsort(
                     (
-                        candidate_ranks[admissible_positions],
+                        admissible_positions,
                         group_sizes[admissible_positions],
                         class_imbalance[admissible_positions],
                     )
@@ -521,7 +515,9 @@ class DatasetGenerator:
         same_unit = test.split_type.value == validation.split_type.value
         if same_unit:
             validation_count = self._requested_count(validation, scope)
-            if test_count + validation_count >= len(self._keys(test, scope)):
+            if test_count + validation_count >= len(
+                self._keys(self._target_values(test), scope)
+            ):
                 raise ValueError(
                     "Requested test and validation groups cannot leave non-empty train"
                 )
@@ -592,7 +588,9 @@ class DatasetGenerator:
         positions = {int(key): index for index, key in enumerate(keys)}
         selected = set(test_keys)
         remaining = [
-            key for key in self._ordered_keys(test, scope) if key not in selected
+            key
+            for key in self._ordered_keys(self._target_values(test), scope)
+            if key not in selected
         ]
         test_counts = group_counts[[positions[key] for key in test_keys]].sum(axis=0)
         proportions = source_counts / source_counts.sum()

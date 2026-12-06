@@ -5,6 +5,7 @@ from contextlib import closing
 import numpy as np
 
 from tests.integration.io.test_python_script_projection import _write_eeg
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
@@ -115,9 +116,6 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
     from tests.integration.backend.test_application_service_workflow import (
         _write_synthetic_raw_fif,
     )
-    from tests.integration.io.test_bids_epoch_duration_handoff import (
-        _class_value_decisions,
-    )
     from tests.integration.io.test_python_script_bids_layout_restore import (
         _bids_layout_files,
     )
@@ -149,7 +147,9 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": _class_value_decisions("left", "right"),
+                "value_decisions": class_value_decisions(
+                    {"left": "left", "right": "right"}
+                ),
             }
         },
     }

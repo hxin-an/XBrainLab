@@ -1,8 +1,4 @@
-"""Tests for LabelImportService's retained label-application boundaries.
-
-Targets: apply_labels_batch_checked, apply_labels_to_single_file, and
-get_epoch_count_for_file.
-"""
+"""Tests for LabelImportService's retained label-application boundaries."""
 
 from unittest.mock import MagicMock, patch
 
@@ -35,50 +31,6 @@ def _make_data_mock(filepath="/data/sub01.set", is_raw=True, epoch_length=0):
 @pytest.fixture
 def service():
     return LabelImportService()
-
-
-# ---------------------------------------------------------------------------
-# get_epoch_count_for_file
-# ---------------------------------------------------------------------------
-
-
-class TestGetEpochCountForFile:
-    def test_raw_no_filter(self, service):
-        data = _make_data_mock()
-        count = service.get_epoch_count_for_file(data, None)
-        assert count == 3  # 3 events
-
-    def test_raw_with_filter(self, service):
-        data = _make_data_mock()
-        count = service.get_epoch_count_for_file(data, {"EventA"})
-        assert count == 2  # EventA has id=1, appears twice
-
-    def test_raw_filter_matches_numeric_alias_from_event_name(self, service):
-        data = _make_data_mock()
-        data.get_event_list.return_value = (
-            np.array([[0, 0, 1], [1, 0, 2], [2, 0, 1]]),
-            {"Stimulus/S 768": 1, "Stimulus/S 769": 2},
-        )
-
-        count = service.get_epoch_count_for_file(data, {"768"})
-
-        assert count == 2
-
-    def test_raw_filter_no_match(self, service):
-        data = _make_data_mock()
-        count = service.get_epoch_count_for_file(data, {"NoMatch"})
-        assert count == 0
-
-    def test_epochs_not_raw(self, service):
-        data = _make_data_mock(is_raw=False, epoch_length=50)
-        count = service.get_epoch_count_for_file(data, None)
-        assert count == 50
-
-    def test_raw_empty_event_id_map(self, service):
-        data = _make_data_mock()
-        data.get_event_list.return_value = (np.array([[0, 0, 1]]), {})
-        count = service.get_epoch_count_for_file(data, {"EventA"})
-        assert count == 1  # Falls through to len(events)
 
 
 # ---------------------------------------------------------------------------

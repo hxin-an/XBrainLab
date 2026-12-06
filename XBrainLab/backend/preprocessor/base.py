@@ -116,6 +116,10 @@ class PreprocessBase:
             return self._data_preprocess_serial(*args, **kwargs)
         return self._data_preprocess_parallel(*args, **kwargs)
 
+    def _process_recording(self, recording: Raw, *args, **kwargs) -> None:
+        self._data_preprocess(recording, *args, **kwargs)
+        recording.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
+
     def _data_preprocess_serial(self, *args, **kwargs) -> list[Raw]:
         total = len(self.preprocessed_data_list)
         for index, preprocessed_data in enumerate(self.preprocessed_data_list):
@@ -124,8 +128,7 @@ class PreprocessBase:
                 completed=index,
                 total=total,
             )
-            self._data_preprocess(preprocessed_data, *args, **kwargs)
-            preprocessed_data.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
+            self._process_recording(preprocessed_data, *args, **kwargs)
             owned_work_checkpoint(
                 "Preprocessing EEG recordings",
                 completed=index + 1,
@@ -147,10 +150,7 @@ class PreprocessBase:
                     completed=completed,
                     total=total,
                 )
-                self._data_preprocess(preprocessed_data, *args, **kwargs)
-                preprocessed_data.add_preprocess(
-                    self.get_preprocess_desc(*args, **kwargs)
-                )
+                self._process_recording(preprocessed_data, *args, **kwargs)
 
         pending = iter(self.preprocessed_data_list)
         with ThreadPoolExecutor(

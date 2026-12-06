@@ -76,9 +76,10 @@ def _candidate(**overrides):
 
 
 def test_build_interpretation_preview_serializes_review_payload():
+    candidate = _candidate()
     preview = build_interpretation_preview(
         preview_id="preview-1",
-        candidate=_candidate(),
+        candidate=candidate,
     )
 
     assert isinstance(preview, InterpretationPreview)
@@ -86,7 +87,14 @@ def test_build_interpretation_preview_serializes_review_payload():
     assert preview.label_carrier_count == 1
     assert preview.source_selection == "Single file"
     assert preview.metadata_preview[0]["file"] == "sub-01.fif"
-    assert preview.metadata_preview[0]["subject"]["value"] == "01"
+    expected_fields = {"subject": "01", "session": "01", "task": "mi", "run": "1"}
+    for key, value in expected_fields.items():
+        published = preview.metadata_preview[0][key]
+        source = getattr(candidate.metadata[0], key)
+        assert published["field"] == key
+        assert published["value"] == value
+        published["recipe_trace"].append("review edit")
+        assert source.recipe_trace == []
     assert preview.event_roles == {"trial_type": "class cue"}
     assert (
         preview.internal_event_preview["candidate_label_events"][0]["event_code"]

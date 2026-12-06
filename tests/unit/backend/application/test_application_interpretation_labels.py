@@ -9,8 +9,8 @@ from unittest.mock import MagicMock
 import mne
 import numpy as np
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
-    _class_value_decisions,
     _raw_mock,
     _use_test_raw_factory,
 )
@@ -412,7 +412,7 @@ def test_data_interpretation_label_carrier_choices_flow_into_recipe(tmp_path):
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
                         "role": "class cue labels",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -481,7 +481,7 @@ def test_data_interpretation_state_snapshot_preserves_import_review_truth(tmp_pa
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
                         "role": "class labels",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -609,7 +609,7 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carrier(tmp_path)
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "left hand", "right": "right hand"}
                         ),
                     }
@@ -672,7 +672,7 @@ def test_apply_interpretation_converts_sample_index_csv_labels_to_seconds(tmp_pa
                         "sample_index_base": "zero_based",
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "left hand", "right": "right hand"}
                         ),
                     }
@@ -738,7 +738,7 @@ def test_apply_interpretation_applies_reviewed_csv_tsv_event_order_labels(
                             "placement_method": "eeg_event",
                             "time_model": "trial_order",
                             "granularity": "trial",
-                            "value_decisions": _class_value_decisions(
+                            "value_decisions": class_value_decisions(
                                 {"1": "left hand", "2": "right hand"}
                             ),
                         },
@@ -793,16 +793,14 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
-                            {"left": "left hand"}
-                        ),
+                        "value_decisions": class_value_decisions({"left": "left hand"}),
                     },
                     str(events_2): {
                         "label_field": "trial_type",
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"right": "right hand"}
                         ),
                     },
@@ -944,7 +942,7 @@ def test_apply_interpretation_applies_reviewed_mat_sequence_label_carrier(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -1038,7 +1036,7 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "Left hand", "2": "Right hand"}
                         ),
                     },
@@ -1048,7 +1046,7 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
                         "placement_method": "time_field",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     },
@@ -1175,7 +1173,7 @@ def test_apply_interpretation_filters_sequence_labels_to_selected_event_codes(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -1227,7 +1225,7 @@ def test_apply_interpretation_applies_reviewed_mat_sample_anchor_label_carrier(
                         "sample_index_base": "zero_based",
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -1311,7 +1309,7 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
                         # when a label table also carries timing-style metadata.
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     }
@@ -1362,7 +1360,7 @@ def test_apply_interpretation_honors_interval_end_field(
                         "placement_method": "interval",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     }
@@ -1502,7 +1500,7 @@ def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -1512,7 +1510,7 @@ def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -1567,7 +1565,7 @@ def test_apply_interpretation_blocks_ambiguous_multi_file_sequence_labels(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -1621,7 +1619,7 @@ def test_apply_interpretation_blocks_partial_manual_sequence_label_mapping(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },

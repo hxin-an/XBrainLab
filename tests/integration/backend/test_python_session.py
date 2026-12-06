@@ -8,6 +8,7 @@ from threading import Event
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
@@ -70,7 +71,6 @@ def test_python_session_processes_reviewed_raw_and_preserves_rejected_state(tmp_
 
 def _bids_import(tmp_path):
     from tests.integration.backend.test_application_service_workflow import (
-        _class_value_decisions,
         _write_bids_eeg_motor_imagery_fixture,
     )
 
@@ -86,7 +86,7 @@ def _bids_import(tmp_path):
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": _class_value_decisions(
+                "value_decisions": class_value_decisions(
                     {"left": "Left hand", "right": "Right hand"}
                 ),
             }

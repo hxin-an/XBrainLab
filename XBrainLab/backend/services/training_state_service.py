@@ -489,12 +489,6 @@ class TrainingStateService(Observable):
     def get_trainer(self) -> Any | None:
         return self._study.trainer
 
-    def validate_ready(self) -> bool:
-        return self.has_datasets() and self.has_model() and self.has_training_option()
-
-    def has_loaded_data(self) -> bool:
-        return bool(self._study.loaded_data_list)
-
     def has_epoch_data(self) -> bool:
         return self._study.epoch_data is not None
 
@@ -503,12 +497,6 @@ class TrainingStateService(Observable):
 
     def has_datasets(self) -> bool:
         return bool(self._study.datasets)
-
-    def has_model(self) -> bool:
-        return self._study.model_holder is not None
-
-    def has_training_option(self) -> bool:
-        return self._study.training_option is not None
 
     def clean_datasets(self, force_update: bool = False) -> None:
         self._study.clean_datasets(force_update=force_update)
@@ -536,22 +524,6 @@ class TrainingStateService(Observable):
             update_option=update_option,
         )
         self.notify("config_changed")
-
-    def get_training_option(self) -> Any:
-        return self._study.training_option
-
-    def get_resource_preflight_context(self) -> dict[str, Any]:
-        return {
-            "datasets": list(self._study.datasets or []),
-            "training_option": self._study.training_option,
-            "model_holder": self._study.model_holder,
-        }
-
-    def get_model_holder(self) -> Any:
-        return self._study.model_holder
-
-    def get_dataset_generator(self) -> Any:
-        return self._study.dataset_generator
 
     def get_loaded_data_list(self) -> list[Any]:
         return self._study.loaded_data_list

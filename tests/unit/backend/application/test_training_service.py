@@ -1536,15 +1536,15 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
     token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
 
     authority = service._resource_receipts
-    original_matching = authority._matching
+    original_matching = authority.peek
 
-    def delayed_matching(token_value, preflight):
-        receipt = original_matching(token_value, preflight)
+    def delayed_matching(token_value, **scope):
+        receipt = original_matching(token_value, **scope)
         if receipt is not None:
             sleep(0.01)
         return receipt
 
-    monkeypatch.setattr(authority, "_matching", delayed_matching)
+    monkeypatch.setattr(authority, "peek", delayed_matching)
     worker_count = 8
     ready = Barrier(worker_count)
 

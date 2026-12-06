@@ -9,8 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
-    _class_value_decisions,
     _use_test_raw_factory,
 )
 from tests.unit.backend.application.preprocess_test_support import (
@@ -593,7 +593,7 @@ def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions({"left": "left"}),
+                        "value_decisions": class_value_decisions({"left": "left"}),
                     }
                 }
             }
@@ -654,7 +654,7 @@ def test_prepared_apply_uses_the_target_candidates_confirmation_requirement(
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions({"left": "left"}),
+                        "value_decisions": class_value_decisions({"left": "left"}),
                     }
                 }
             }
@@ -731,7 +731,7 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left", "2": "right"}
                         ),
                     }

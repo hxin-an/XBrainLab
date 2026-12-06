@@ -9,6 +9,7 @@ from .saliency_semantics import (
     attribution_colormap,
     mean_saliency_over_trials,
     saliency_color_scale,
+    select_display_classes,
     style_attribution_colorbar,
 )
 
@@ -58,15 +59,9 @@ class SaliencyMapViz(Visualizer):
             )
             display_by_label.append((label_key, label_name, saliency))
 
-        if display_mode not in {"all", "single"}:
-            raise ValueError("display_mode must be 'all' or 'single'")
-        plotted_by_label = display_by_label
-        if display_mode == "single":
-            plotted_by_label = [
-                item for item in display_by_label if item[0] == selected_label_key
-            ]
-            if not plotted_by_label:
-                raise ValueError("Selected saliency class is not available.")
+        plotted_by_label = select_display_classes(
+            display_by_label, display_mode, selected_label_key
+        )
 
         cmap, color_min, color_max = saliency_color_scale(
             method,

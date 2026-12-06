@@ -4,7 +4,6 @@ import re
 from collections.abc import Sequence
 from typing import Any, TypeAlias
 
-import numpy as np
 from numpy.typing import NDArray
 
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
@@ -381,67 +380,6 @@ class LabelImportService:
         return sorted(
             {next(iter(event_ids)) for event_ids in matches_by_target.values()}
         )
-
-    def get_epoch_count_for_file(
-        self,
-        data: Any,
-        selected_event_names: set[str] | None,
-    ) -> int:
-        """Calculate the number of epochs or events in a file matching a filter.
-
-        Args:
-            data: Raw data object to inspect.
-            selected_event_names: Optional set of event names to count.
-                If None, all events are counted.
-
-        Returns:
-            Number of matching epochs or events.
-
-        """
-        if data.is_raw():
-            events, event_id_map = data.get_event_list()
-            if selected_event_names is not None and event_id_map:
-                relevant_ids = _selected_event_ids(
-                    event_id_map,
-                    selected_event_names,
-                )
-                if relevant_ids:
-                    mask = np.isin(events[:, -1], relevant_ids)
-                    return int(np.sum(mask))
-                return 0
-            return len(events)
-        return data.get_epochs_length()
-
-
-def _selected_event_ids(
-    event_id_map: dict[str, int],
-    selected_event_names: set[str],
-) -> list[int]:
-    selected = set(_normalized_event_selection_tokens(selected_event_names))
-    if not selected:
-        return []
-
-    ids: list[int] = []
-    seen: set[int] = set()
-    for name, event_id in event_id_map.items():
-        aliases = _event_selection_aliases(name, event_id)
-        if selected.isdisjoint(aliases):
-            continue
-        if event_id in seen:
-            continue
-        ids.append(event_id)
-        seen.add(event_id)
-    return ids
-
-
-def _normalized_event_selection_tokens(values: set[str]) -> list[str]:
-    return sorted(
-        {
-            " ".join(str(item).strip().split()).casefold()
-            for item in values
-            if str(item).strip()
-        }
-    )
 
 
 def _event_selection_aliases(name: str, event_id: int) -> set[str]:

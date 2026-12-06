@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.training_manager import (
     CompletedStudyTraining,
     PostTrainingSaliencyTerminalDeliveryState,
+    TrainingManager,
 )
 from XBrainLab.backend.training_state_contract import (
     PostTrainingSaliencyPhase,
@@ -24,6 +25,9 @@ from XBrainLab.backend.training_state_contract import (
 )
 
 from .errors import PreconditionError
+
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
 
 SaliencyTerminalCallback = Callable[[PostTrainingSaliencyStatus], object]
 
@@ -204,121 +208,14 @@ class TrainingRuntimePort(
     """Composite application runtime; consumers should prefer a narrow port."""
 
 
-class _TrainingManagerRuntimePort(Protocol):
-    """Concrete manager surface consumed by the Study runtime adapter."""
-
-    model_holder: Any | None
-    training_option: Any | None
-    saliency_params: dict[str, Any] | None
-
-    def has_trainer(self) -> bool: ...
-
-    def is_training(self) -> bool: ...
-
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]: ...
-
-    def get_current_training_plan_index(self) -> int | None: ...
-
-    def get_training_progress_text(self) -> str: ...
-
-    def capture_training_read_boundary(self) -> TrainingReadBoundary: ...
-
-    def training_snapshot_read(self) -> AbstractContextManager[None]: ...
-    def replace_study_training(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        replacement: CompletedStudyTraining | None,
-    ) -> AbstractContextManager[CompletedStudyTraining]: ...
-
-    def stop_training_if_present(
-        self,
-        wait_timeout: float | None = None,
-        *,
-        expected_run: TrainingRunIdentity | None = None,
-    ) -> bool | None: ...
-
-    def wait_for_training_completion(
-        self,
-        timeout: float | None = None,
-        *,
-        expected_trainer_identity: str | None = None,
-    ) -> bool: ...
-
-    def get_training_terminal_outcome(self) -> TrainingTerminalOutcome: ...
-
-    def capture_pipeline_mutation_boundary(
-        self,
-    ) -> TrainingPipelineMutationBoundary: ...
-
-    def retire_trainer_if_current(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-    ) -> bool: ...
-
-    def commit_pipeline_replacement(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        *,
-        publish: Callable[[], None],
-    ) -> bool: ...
-
-    def capture_startup_rollback_snapshot(self) -> Any: ...
-
-    def restore_startup_rollback_snapshot(self, snapshot: Any) -> None: ...
-
-    def get_post_training_saliency_status(self) -> PostTrainingSaliencyStatus: ...
-
-    def get_post_training_saliency_terminal_delivery_state(
-        self,
-    ) -> PostTrainingSaliencyTerminalDeliveryState: ...
-
-    def subscribe_post_training_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
-
-    def unsubscribe_post_training_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
-
-    def defer_post_training_saliency_terminal_notifications(
-        self,
-        stage: SaliencyTerminalCallback | None = None,
-    ) -> AbstractContextManager[None]: ...
-
-    def wait_for_saliency_job(self, timeout: float | None = None) -> bool: ...
-
-    def cancel_saliency_job(self) -> None: ...
-
-    def wait_for_saliency_terminal_delivery(
-        self,
-        timeout: float | None = None,
-    ) -> bool: ...
-
-    def retry_post_training_saliency_terminal_delivery(self) -> None: ...
-
-    def discard_post_training_saliency_terminal_delivery(self) -> None: ...
-
-
-class _TrainingRuntimeStudy(Protocol):
-    """Read-only Study ownership required by the training runtime adapter."""
-
-    @property
-    def training_manager(self) -> _TrainingManagerRuntimePort: ...
-
-    @property
-    def datasets(self) -> Sequence[Any]: ...
-
-
 class StudyTrainingRuntime:
     """Adapt the concrete Study/TrainingManager runtime to the application port."""
 
-    def __init__(self, study: _TrainingRuntimeStudy) -> None:
+    def __init__(self, study: Study) -> None:
         self._study = study
 
     @property
-    def _manager(self) -> _TrainingManagerRuntimePort:
+    def _manager(self) -> TrainingManager:
         return self._study.training_manager
 
     def resource_context(self) -> TrainingRuntimeContext:

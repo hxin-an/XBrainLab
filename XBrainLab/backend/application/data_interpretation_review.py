@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
@@ -49,7 +49,7 @@ class InterpretationPreview:
     content_identity: dict[str, Any] = dc_field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return _serialize(self)
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,7 @@ class ValidationDecision:
     action_items: list[dict[str, str]] = dc_field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return _serialize(self)
+        return asdict(self)
 
 
 def build_interpretation_preview(
@@ -86,12 +86,10 @@ def build_interpretation_preview(
     metadata_preview = [
         {
             "file": Path(item.file).name,
-            "subject": item.subject.to_dict()
-            if hasattr(item.subject, "to_dict")
-            else _serialize(item.subject),
-            "session": _serialize(item.session),
-            "task": _serialize(item.task),
-            "run": _serialize(item.run),
+            "subject": item.subject.to_dict(),
+            "session": item.session.to_dict(),
+            "task": item.task.to_dict(),
+            "run": item.run.to_dict(),
         }
         for item in candidate.metadata
     ]
@@ -815,13 +813,3 @@ def _display_paths(values: list[str]) -> list[str]:
         else path_basename(value)
         for value in values
     ]
-
-
-def _serialize(value: Any) -> Any:
-    if is_dataclass(value) and not isinstance(value, type):
-        return asdict(value)
-    if isinstance(value, list):
-        return [_serialize(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _serialize(item) for key, item in value.items()}
-    return value
