@@ -70,13 +70,14 @@ def test_source_projection_preserves_artifact_paths_and_scrubs_nested_fixture_ke
         payload = {
             "screenshots": {"screen": screenshot},
             "review": {sanitize_path(str(eeg)): eeg.as_posix()},
-            "failure_reason": f"failed at {eeg}",
+            "failure_reason": f"failed copying {source_dir.parent / 'recipe.tmp'} for {eeg}",
         }
         clean = _redact_capture_source(payload, source_dir)
         assert clean["screenshots"]["screen"] == screenshot
         assert source_dir.parent.name not in json.dumps(clean)
         assert list(clean["review"].values()) == ["<walkthrough_source>/one_raw.fif"]
         assert "<walkthrough_source>" in clean["failure_reason"]
+        assert "<walkthrough_recipe_bundle>" in clean["failure_reason"]
 
 
 def test_apply_replay_review_choices_only_changes_visible_matching_controls(

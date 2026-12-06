@@ -4646,8 +4646,12 @@ def settle_window_close_for_capture(
 def _redact_capture_source(payload: Any, source_dir: Path) -> Any:
     """Mask the fixture in both direct UI text and previously projected diagnostics."""
     replacements = {
-        form: "<walkthrough_source>"
-        for path in (str(source_dir), source_dir.as_posix())
+        form: token
+        for root, token in (
+            (source_dir, "<walkthrough_source>"),
+            (source_dir.parent, "<walkthrough_recipe_bundle>"),
+        )
+        for path in (str(root), root.as_posix())
         for form in (path, sanitize_path(path))
     }
     return sanitize(payload, replacements=replacements)
