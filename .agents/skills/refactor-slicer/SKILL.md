@@ -1,22 +1,15 @@
 ---
 name: refactor-slicer
-description: "Use for bounded XBrainLab backend, UI, or Assistant refactor slices with call sites, baselines, tests, rollback, and ownership. Do not use for broad redesign."
+description: "Use for behavior-preserving XBrainLab refactors and cleanup of product paths or engineering tools. Scope slices by callers, ownership, and verifiable behavior."
 ---
 
 # Refactor Slicer
 
-Turn an architectural concern into independently reviewable behavior-preserving slices.
+Choose a slice by the behavior its callers share. For state changes, identify the owning command
+and publication contract. For presentation work, identify widget/layout ownership and the visual
+invariants. A slice may span both when the observable outcome depends on both.
 
-Use `../../workflows/refactor-slice.md` when its procedure governs the work. Finish each bounded subtask
-with focused evidence, then continue directly necessary, declared work in the same authorized outcome.
-Independent migration findings do not continue automatically.
-
-For state-changing backend/Assistant work, specify command/service shape and publication contract.
-For presentation-only UI refactors, specify widget/layout ownership and visual invariants instead;
-do not force a command template where no command exists.
-
-## Slice output
-
-Include scope, current call sites, deletion candidates, owners before/after, production LOC delta,
-behavior baseline, directly relevant tests, rollback, and stopping condition. Split independent UI,
-backend, and Assistant work; editing UI still requires root authorization.
+For deep cleanup, compare deletion, consolidation in the existing owner and retention using the
+[architecture cleanup criteria](../architecture-reviewer/SKILL.md#cleanup-decisions).
+Extract a responsibility when it reduces concrete coupling or isolates a necessary boundary.
+Follow the [refactor workflow](../../workflows/refactor-slice.md) for the baseline and review.

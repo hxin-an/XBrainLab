@@ -5,21 +5,13 @@ description: "Use for judging whether XBrainLab tests detect real failures, incl
 
 # Test Quality Reviewer
 
-Judge tests by the defects and claims they can actually protect.
+For each disputed test, name a realistic defect and the assertion that would fail. Trace fixture
+data, mocks and setup back to the supported entry and its preconditions. For important side
+effects, look for a workflow that observes the result with the real owner in place.
 
-## Review
+Delete checks that only pin private structure or a retired contract. Remove redundant tests
+when another assertion catches the same failure. Replace a weak test only when a live behavior
+loses meaningful protection or a required claim still lacks evidence. Choose the smallest check
+that actually observes the failure.
 
-1. Map each test to a user/backend behavior, state transition, side effect, or claim.
-2. Inspect fixtures, mocks, monkeypatches, assertions, and failure messages.
-3. Mutate or reason about the protected behavior: would a realistic defect make the test fail?
-4. Check that test setup does not bypass the production entry point or precondition owner.
-5. Require at least one lower-mock workflow path for important side effects.
-6. Separate unit contract, integration smoke, UI baseline, real-data evidence, and scientific/eval
-   evidence.
-7. Recommend the smallest stronger replacement before deleting weak tests.
-
-## Output
-
-Classify strong tests, weak/mock-heavy tests, duplicated/obsolete tests, missing non-mocked evidence,
-and the next highest-value test. State what the suite supports and cannot support. Passing counts,
-dashboard status, or a mocked happy path never establish product completion by themselves.
+Use the [test audit workflow](../../workflows/test-audit.md) for a suite-level review.

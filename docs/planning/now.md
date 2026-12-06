@@ -1,26 +1,11 @@
 # XBrainLab Now
 
-## 第一階段施工：收尾已手測的 Python Script
+## 全系統清理
 
-2026-12-06，以 main 35010831 收尾現有 Python Script 功能。本輪已核准以單一整合 PR 分組審查並集中驗收。範圍涵蓋公開 Session、Current study 重播、桌面套用與回復、相關匯入識別及 Windows 驗證。獨立審查發現桌面待套用的匯入可能被覆蓋；已在共用准入處阻擋並以原候選可繼續套用驗證。首次整合 CI 在 Linux 連續取消與確認 Replace and run 時發現 Qt 原生崩潰，已在相同 Qt 版本重現。修正視窗生命週期，保留按鍵順序、取消為預設、原有確認語意。用可重現的連續操作及同版本 CI 驗收，再做 Windows 原生手測。完成後再依序整理本機位置、協作規則和產品架構。
+產品基線為已經 Windows 手測並合併的 f20ed706（PR #168）。桌面入口已改用正式 Windows main。活動中的舊工作樹和唯一研究資料須保護。依序整頓協作規則，再以整合版本重構現有產品和工程工具。
 
-## Python Script · 完整流程的 Windows 手測
+本階段處理既有 skills 與 workflows 互相重複的規則，以及要求舊測試一律有替代品才能刪除的衝突。用 GUI 前處理到 Python 重播及一次性工程腳本實際走讀，驗證技能路由、資料與行為邊界、腳本保留理由與刪除決策。這個切片只改工程指引；產品 UI、公開 Python、Assistant tools 與 EEG 語意照既有契約。驗證採現行 agent-guidance audit、focused tests 及同 head CI。
 
-使用者已確認桌面 Python 編輯器及範例的順序與用字。此次驗收以同一支腳本從審查過的 EEG 匯入，經前處理、epoch、比例切分及訓練，再查 Evaluation 並計算 Saliency。公開用法與支援的匯出範圍見 `user_docs/python-scripting.md` 及 `docs/current.md`。
+產品重構覆蓋 GUI、Session、Assistant/RAG、ApplicationService/Study、Import、Preprocess/epoch、Split、Training、Evaluation、Saliency/Visualization、執行環境、診斷、測試、scripts、依賴、CI、設定與文件。用正式入口和實際消費者對帳，再依風險施工。高風險改動由獨立 reviewer 追到行為與資料，整合後一次 Windows 手測。已確認的冗餘應直接移除，保留具體相容路徑與必要資料安全保護。公開行為變更或可能是唯一副本的刪除另提決策。
 
-以桌面的 **Python Script → Open Script… → Run** 執行完整範例。GUI 在背景建構新 Study，成功後於原視窗檢視 Fold 1、Run 1 的測試結果與左右手熱圖。在 **Current study** 檢視並匯出實際套用的流程，從匯出檔重跑應使用相同來源、類別、切分和模型設定。
-
-接下來由使用者在 Windows 確認完整腳本的可讀性與同視窗結果。實機驗收資料採五位 PhysioNet 受試者，各取一段 recording，以固定種子和 CPU 訓練一個 epoch。PR 與合併待手測確認。
-
-本輪手測聚焦兩個操作。再次 Start Training 完成後，Current study 應按順序列出兩次訓練，保留中間已計算的 Saliency。按 Run 時確認框以 Cancel 為預設，紅色 Replace and run 在右側。
-
-手測前以實際 EEG 核對不合法前處理、recipe 另存與跨目錄重播、連續載入的電極更新，以及 Windows 讀取 WSL 共享目錄的多受試者資料。
-驗證也包含 Windows 深層目錄的訓練權重讀回、重新訓練後的取代確認，逐列標籤時間的預覽與套用一致性、NTFS 快取讀取，以及停止訓練前後的 GUI 更新。
-
-首次開啟 Python Script 時，確認空白 Current study 只顯示 Session 骨架；實際匯入 EEG 後再核對產生的載入指令。
-
-在 Windows 手測多檔 Current study 時，點欄位左側箭頭展開或收合，將指標停在箭頭上查看檔案數。Run 與 Export 應保留所有項目。
-
-## Current study · 桌面手測
-
-檢查直接匯入後編輯資料表、含 Normalize 的前處理、不同切分策略與已儲存的訓練設定。腳本應保留操作順序；同一份資料重播後應得到相同訊號、事件和切分成員。支援項目及需要當次確認的條件見 `user_docs/python-scripting.md`。
+兩條走讀已定位可重現的問題。Assistant 空白狀態的走查接受已移除的按鈕；前處理命令重播跨多個 recording 保存顯示歷史和已確認的操作。依新的指引進入整合施工，同一個 PR 分別提交指引和工程／產品切片。先審靜態架構規則的重複實作、移除過時的走查替代路徑，再核對 GUI 與領域之間的資料解讀、模型與訓練狀態、顯示結果與公開重播。每處以既有入口測試保證語意，只有可證明重複或過時才簡化。驗收要求行為不變、適用的同版本 CI、獨立覆核及 Windows 集中手測。

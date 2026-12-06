@@ -5,30 +5,23 @@ description: "Use for XBrainLab current-versus-target boundaries across UI, back
 
 # Architecture Reviewer
 
-Evaluate architecture from source and runtime evidence before accepting design claims.
+Trace each affected entry through admission, mutation, publication, errors and cleanup to its
+consumers. Check the implemented path against current evidence and the approved target. Identify
+where UI, application, domain or persistence code repeats a decision or owns a second copy of state.
+Check how multiple readers observe a consistent revision.
 
-## Workflow
+## Cleanup decisions
 
-1. Define the workflow and decision being reviewed.
-2. Read the relevant current architecture and target document; do not load unrelated domains.
-3. Trace real entry points, state ownership, mutations, publications, and consumers.
-4. Compare current and target boundaries without treating target prose as implemented fact.
-5. Check responsibility placement, dependency direction, lifecycle ownership, and error semantics.
-6. Find parallel state machines, compatibility fallbacks, duplicated policy, and direct private access.
-7. Identify deletion candidates and owner count, then propose one bounded migration slice.
+If this layer disappeared, which behavior, data guarantee, caller or engineering task would break?
+If none depends on it, remove it within the authorized scope. Compare a realistic change to that behavior with and without the layer. Which
+places would need edits, and who would own error handling, state or compatibility afterward?
+Apply the same question to substantial layers proposed for retention. Keep boundaries that localize
+a real change or protect a contract, lifecycle or data invariant.
 
-## Design rules
+Trace supported public entries, including documented external callers, separately from engineering
+tools used by operators or CI. Follow registry references through to their consuming operation.
+A registry and tests that only enumerate one another provide no independent usage evidence.
+For scripts, identify the recurring task and who runs it. A completed one-time probe or migration
+can be removed after checking remaining migration users, required evidence and unique outputs.
 
-- Prefer one application command path for state-changing workflows.
-- Keep UI presentation, application orchestration, domain policy, and persistence responsibilities
-  explicit.
-- Make state publication immutable or revisioned when multiple consumers observe it.
-- Do not add an abstraction unless it removes a measured coupling or enables a required seam.
-- Treat new owners, state machines, receipts, and compatibility paths as root complexity triggers;
-  a target document alone does not justify them.
-- Do not preserve mutable current facts, branch names, or completion status in reusable guidance.
-
-## Output
-
-Return current evidence, target gap, at most three in-scope blocking risks, deletion/owner delta,
-first slice, validation floor, advisory follow-ups, and claim boundary.
+Use the [architecture review workflow](../../workflows/architecture-review.md) to scope the decision.
