@@ -19,6 +19,7 @@ from XBrainLab.backend.application import (
     data_interpretation_bids,
     data_interpretation_content_identity,
     data_interpretation_resource_reader,
+    import_resource_estimation,
 )
 from XBrainLab.backend.application import (
     data_interpretation_bids_resources as bids_resources,
@@ -1036,7 +1037,7 @@ def test_events_json_is_accounted_as_scan_metadata_by_ram_preflight(
         encoding="utf-8",
     )
 
-    estimate = ResourceChecker.estimate_dataset_ram([str(sidecar)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(sidecar)])
 
     assert estimate["scan_metadata_count"] == 1
     assert estimate["scan_metadata_file_bytes"] == sidecar.stat().st_size

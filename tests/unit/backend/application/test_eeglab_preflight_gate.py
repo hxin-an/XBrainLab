@@ -11,13 +11,13 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+from XBrainLab.backend.application import import_resource_estimation
 from XBrainLab.backend.application.eeglab_set_preflight import (
     MAT_STREAM_CHUNK_BYTES,
     MAT_UNCOMPRESSED_METADATA_ELEMENTS_LIMIT,
     inspect_eeglab_set_header,
 )
 from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
     check_import_resource_preflight,
 )
 
@@ -67,7 +67,7 @@ def _write_embedded_set(
 
 
 def _detail_for(path: Path) -> dict[str, Any]:
-    estimate = ResourceChecker.estimate_dataset_ram([str(path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(path)])
     return next(row for row in estimate["files"] if row["path"] == str(path))
 
 
