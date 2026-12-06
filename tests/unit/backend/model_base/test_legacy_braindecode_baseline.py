@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import importlib
 import subprocess
 import sys
 
 import pytest
 import torch
+
+from .model_parity import assert_same_output, copy_upstream_weights, resolve_model_class
 
 _BASELINE_MODELS = (
     ("eegnet", "EEGNet"),
@@ -59,37 +60,19 @@ def test_local_baseline_strictly_loads_upstream_state_and_matches_output(
     module_name: str,
     class_name: str,
 ) -> None:
-    upstream_module = importlib.import_module(f"braindecode.models.{module_name}")
-    upstream_class = getattr(upstream_module, class_name)
-    legacy_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
+    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
+    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs = _model_kwargs(class_name)
 
     torch.manual_seed(23)
     upstream = upstream_class(**kwargs).eval()
     legacy = legacy_class(**kwargs).eval()
 
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
+    copy_upstream_weights(upstream, legacy)
 
     generator = torch.Generator().manual_seed(41)
     inputs = torch.randn(2, 22, 301, generator=generator)
-    with torch.inference_mode():
-        expected = upstream(inputs)
-        actual = legacy(inputs)
-
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+    assert_same_output(upstream, legacy, inputs)
 
 
 @pytest.mark.parametrize(
@@ -99,12 +82,7 @@ def test_local_baseline_representatives_support_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    model_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
+    model_class = resolve_model_class(module_name, class_name, bundled=True)
     model = model_class(**_model_kwargs(class_name)).train()
     generator = torch.Generator().manual_seed(53)
     inputs = torch.randn(2, 22, 301, generator=generator)

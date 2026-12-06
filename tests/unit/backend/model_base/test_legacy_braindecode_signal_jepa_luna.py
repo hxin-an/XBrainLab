@@ -10,6 +10,8 @@ import torch
 
 from XBrainLab.backend.model_base.legacy_braindecode.models import luna, signal_jepa
 
+from .model_parity import copy_upstream_weights, resolve_model_class
+
 _SIGNAL_JEPA_MODELS = (
     ("signal_jepa", "SignalJEPA"),
     ("signal_jepa", "InterpolatedSignalJEPA"),
@@ -95,27 +97,14 @@ def test_local_signal_jepa_strictly_loads_upstream_state_and_matches_output(
     upstream_class = getattr(
         importlib.import_module("braindecode.models.signal_jepa"), class_name
     )
-    legacy_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
+    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs, inputs = _signal_jepa_case(class_name)
 
     torch.manual_seed(421)
     upstream = upstream_class(**kwargs).eval()
     legacy = legacy_class(**kwargs).eval()
 
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
+    copy_upstream_weights(upstream, legacy)
 
     with torch.inference_mode():
         expected = upstream(inputs)
@@ -131,15 +120,7 @@ def test_local_luna_strictly_loads_upstream_state_and_matches_output() -> None:
     upstream = upstream_class(**kwargs).eval()
     legacy = luna.LUNA(**kwargs).eval()
 
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
+    copy_upstream_weights(upstream, legacy)
 
     with torch.inference_mode():
         expected = upstream(inputs)

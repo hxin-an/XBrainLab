@@ -10,6 +10,8 @@ from torch import nn
 
 from XBrainLab.backend.model_base.legacy_braindecode.models import reve
 
+from .model_parity import copy_upstream_weights
+
 
 class _OfflinePositionBank(nn.Module):
     """Replace the upstream download seam while comparing model math."""
@@ -53,15 +55,7 @@ def test_local_reve_strictly_loads_upstream_state_and_matches_output(
     upstream = upstream_module.REVE(**kwargs).eval()
     legacy = reve.REVE(**kwargs).eval()
 
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
+    copy_upstream_weights(upstream, legacy)
 
     with torch.inference_mode():
         expected = upstream(inputs, pos=positions)

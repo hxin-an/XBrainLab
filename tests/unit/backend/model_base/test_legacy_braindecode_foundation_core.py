@@ -6,6 +6,13 @@ from pathlib import Path
 import pytest
 import torch
 
+from .model_parity import (
+    assert_finite_backward,
+    assert_same_output,
+    copy_upstream_weights,
+    resolve_model_class,
+)
+
 _FOUNDATION_CORE_MODELS = (
     ("eegpt", "EEGPT", False),
     ("eegpt", "InterpolatedEEGPT", True),
@@ -81,14 +88,8 @@ def test_local_foundation_core_strictly_loads_upstream_state_and_matches_output(
     class_name: str,
     interpolated: bool,
 ) -> None:
-    upstream_module = importlib.import_module(f"braindecode.models.{module_name}")
-    upstream_class = getattr(upstream_module, class_name)
-    legacy_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
+    upstream_class = resolve_model_class(module_name, class_name, bundled=False)
+    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs, n_chans, n_times = _base_kwargs(class_name)
     if interpolated:
         kwargs["chs_info"] = upstream_class._TARGET_CHS_INFO
@@ -100,15 +101,7 @@ def test_local_foundation_core_strictly_loads_upstream_state_and_matches_output(
     upstream = upstream_class(**kwargs).eval()
     legacy = legacy_class(**kwargs).eval()
 
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
+    copy_upstream_weights(upstream, legacy)
 
     inputs = torch.randn(
         2,
@@ -116,11 +109,7 @@ def test_local_foundation_core_strictly_loads_upstream_state_and_matches_output(
         n_times,
         generator=torch.Generator().manual_seed(223),
     )
-    with torch.inference_mode():
-        expected = upstream(inputs)
-        actual = legacy(inputs)
-
-    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+    assert_same_output(upstream, legacy, inputs)
 
 
 @pytest.mark.parametrize(
@@ -131,12 +120,7 @@ def test_local_foundation_core_supports_finite_backward(
     module_name: str,
     class_name: str,
 ) -> None:
-    model_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
+    model_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs, n_chans, n_times = _base_kwargs(class_name)
     kwargs["n_chans"] = n_chans
     model = model_class(**kwargs).train()
@@ -147,16 +131,7 @@ def test_local_foundation_core_supports_finite_backward(
         generator=torch.Generator().manual_seed(227),
     )
 
-    loss = model(inputs).square().mean()
-    loss.backward()
-
-    gradients = [
-        parameter.grad for parameter in model.parameters() if parameter.requires_grad
-    ]
-    assert gradients
-    finite_gradients = [gradient for gradient in gradients if gradient is not None]
-    assert finite_gradients
-    assert all(torch.isfinite(gradient).all() for gradient in finite_gradients)
+    assert_finite_backward(model, inputs)
 
 
 def test_local_foundation_core_has_no_remote_loader_surface() -> None:
