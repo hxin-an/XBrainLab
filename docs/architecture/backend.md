@@ -1,6 +1,6 @@
 # Backend architecture
 
-最後更新：`2026-10-12`
+最後更新：`2026-12-06`
 
 這份文件說明目前 source 的 backend 邊界與責任，不是功能清單、歷史改造紀錄或本次施工的
 驗收紀錄。可對外宣稱的產品能力以 [current.md](../current.md) 為準；正在施工的範圍、
@@ -75,6 +75,25 @@ initial and subsequent view publications; consumers do not rebuild that selectio
 The table names ownership, not a promise that every class is small. `ApplicationService` remains an
 integration point with substantial composition responsibility; new behavior should first reuse the
 focused owner above, and must not turn it into a second policy or state layer.
+
+### Python replay, import estimation and analysis
+
+The desktop script editor asks `ApplicationService.get_python_script_preview()` for a committed
+view. The service checks ongoing work and holds the read boundary while projecting the Study.
+`XBrainLab/scripting/render.py` formats the reviewed steps as Python literals and calls.
+`scripting/execution.py` builds an independent Session from the edited source. The application
+service checks the publication generation before applying its results to the desktop.
+
+The import preflight estimates signal data, label carriers and sidecars in
+`application/import_resource_estimation.py`. The resource guard compares the estimate against
+available memory and the confirmation policy. Header inspection and later admission of the
+actual source bytes protect different points in the import.
+
+`dataset/dataset_generator.py` resolves the subject scope, seed and eligible groups.
+`dataset/splitting/cross_validation.py` ranks candidate folds and repairs their memberships
+within the existing attempt limit. The generator checks train/test/validation masks before
+publishing them. For completed runs, the visualization query reads the training holders once
+and derives evaluation and saliency choices from the same set of admitted folds.
 
 ## State, publication and lifecycle contracts
 

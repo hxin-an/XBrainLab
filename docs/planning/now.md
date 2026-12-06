@@ -1,11 +1,16 @@
 # XBrainLab Now
 
-## 全系統清理
+## 全系統清理整合驗收
 
-產品基線為已經 Windows 手測並合併的 f20ed706（PR #168）。桌面入口已改用正式 Windows main。活動中的舊工作樹和唯一研究資料須保護。依序整頓協作規則，再以整合版本重構現有產品和工程工具。
+本階段由已完成 Windows 手測的 main f20ed706（PR #168）開始。使用者核准以單一整合 PR 收納可獨立回退的切片，最後集中進行 Windows 手測。合併後從正常桌面入口使用 main，清理本輪臨時工作樹與產物。
 
-本階段處理既有 skills 與 workflows 互相重複的規則，以及要求舊測試一律有替代品才能刪除的衝突。用 GUI 前處理到 Python 重播及一次性工程腳本實際走讀，驗證技能路由、資料與行為邊界、腳本保留理由與刪除決策。這個切片只改工程指引；產品 UI、公開 Python、Assistant tools 與 EEG 語意照既有契約。驗證採現行 agent-guidance audit、focused tests 及同 head CI。
+| 範圍 | 本輪核對與施工 |
+| --- | --- |
+| 研究資料與命令 | 從桌面、Session 及 Assistant 追蹤 Study、命令提交與發布。持有鎖、取消、世代驗證與檔案變動檢查各有消費者。 |
+| Import、前處理與 Python | 統一事件欄位、recipe 對應、刪除 recording 及失效回退規則。從已提交資料產生 Python，將格式化、草稿執行和套用結果的權責分開。核對每種現有前處理及獨立直譯器重播。 |
+| 切分、訓練與分析 | 核對實際 fold 成員、保留類別、取消回復、已存模型與結果重開。切分修復重用有效檢查；評估和歸因共用同一批 run 的 fold 資料。 |
+| GUI、Assistant 與執行環境 | 桌面持有 Qt 對話歷史，保留原 widget 匯入名稱。移除過期精靈接線、共用 Saliency 初始圖形。RAG 語料檢查按需載入訓練相依。匯入資源估算與裝置風險判定分工。 |
+| 工具與驗證 | 核對 CI、Poe、hooks、launcher、手動指令及 fixtures。移除一次性 handoff 腳本並保留嚴格實體資料驗證與截圖。審查兩個文件網站輸出、依賴、架構檢查和工程指引。 |
+| 本機資料 | 正式 Windows 入口指向 main 並共用既有環境。來源資料、論文結果及使用中工作樹以工作區外的位置索引追蹤。 |
 
-產品重構覆蓋 GUI、Session、Assistant/RAG、ApplicationService/Study、Import、Preprocess/epoch、Split、Training、Evaluation、Saliency/Visualization、執行環境、診斷、測試、scripts、依賴、CI、設定與文件。用正式入口和實際消費者對帳，再依風險施工。高風險改動由獨立 reviewer 追到行為與資料，整合後一次 Windows 手測。已確認的冗餘應直接移除，保留具體相容路徑與必要資料安全保護。公開行為變更或可能是唯一副本的刪除另提決策。
-
-兩條走讀已定位可重現的問題。Assistant 空白狀態的走查接受已移除的按鈕；前處理命令重播跨多個 recording 保存顯示歷史和已確認的操作。依新的指引進入整合施工，同一個 PR 分別提交指引和工程／產品切片。先審靜態架構規則的重複實作、移除過時的走查替代路徑，再核對 GUI 與領域之間的資料解讀、模型與訓練狀態、顯示結果與公開重播。每處以既有入口測試保證語意，只有可證明重複或過時才簡化。驗收要求行為不變、適用的同版本 CI、獨立覆核及 Windows 集中手測。
+下一步是核對最終 commit 上的 CI、source-diverse 實體資料、平台及 UI gates。任何失敗先定位並重驗相鄰邊界。通過後集中手測 GUI 匯入至 Saliency、停止／重跑、結果重開、Assistant 及 Current study 重播。真人驗收與合併批准對應這次整合版本。
