@@ -1,8 +1,7 @@
 """Typed resource-preflight wire contract shared by application clients.
 
-Resource estimators remain in :mod:`resource_guard`.  This module owns the
-serialized contract shared by backend, desktop UI, and agent clients.  Receipt
-storage and lifecycle enforcement live in :mod:`resource_receipt`.
+Backend, desktop UI and Assistant clients share this serialized contract.
+Receipt storage and lifecycle enforcement live in :mod:`resource_receipt`.
 """
 
 from __future__ import annotations
@@ -10,6 +9,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+RAM_SAFETY_MARGIN = 1.25
+
 
 RESOURCE_PREFLIGHT_SCHEMA_VERSION = 1
 RESOURCE_CONFIRMATION_SCHEMA_VERSION = 1

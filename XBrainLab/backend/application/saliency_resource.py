@@ -18,7 +18,6 @@ from .resource_guard import (
     DEFAULT_ACTIVATION_FACTOR,
     MODEL_ACTIVATION_FACTORS,
     RAM_BLOCKING_RATIO,
-    RAM_SAFETY_MARGIN,
     RAM_WARNING_RATIO,
     RISK_BLOCKING,
     RISK_SAFE,
@@ -35,6 +34,7 @@ from .resource_guard import (
     ResourcePreflightResult,
     enforce_resource_preflight,
 )
+from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,

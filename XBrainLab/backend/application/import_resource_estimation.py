@@ -27,8 +27,8 @@ from .resource_label_estimation import (
     create_mat_preflight_read_budget,
     estimate_label_carrier_working_set,
 )
+from .resource_preflight import RAM_SAFETY_MARGIN
 
-RAM_SAFETY_MARGIN = 1.25
 RAW_IMPORT_DTYPE_BYTES = 8
 IMPORT_HEADER_OVERHEAD_MULTIPLIER = 1.35
 IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER = 4.0
