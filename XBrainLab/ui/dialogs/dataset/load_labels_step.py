@@ -407,13 +407,6 @@ class LoadLabelsStepMixin(DataImportWizardStepHostProtocol):
         return label
 
     @staticmethod
-    def _inline_notice(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("DataImportInlineNotice")
-        label.setWordWrap(True)
-        return label
-
-    @staticmethod
     def _label_source_detail(carrier: dict[str, Any], carrier_path: str) -> str:
         if str(carrier.get("format") or "") == "BIDS events":
             paired_name = LoadLabelsStepMixin._bids_paired_eeg_name(carrier)

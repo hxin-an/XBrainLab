@@ -421,11 +421,8 @@ class DataInterpretationPreviewDialog(
         self._event_role_items: list[tuple[QTreeWidgetItem, str, str]] = []
         self._class_map_items: list[tuple[QTreeWidgetItem, str, str]] = []
         self._class_map_widgets: dict[int, QComboBox] = {}
-        self._initial_internal_event_user_roles = (
+        self._internal_event_user_roles = (
             self._staged_internal_event_roles_from_choices(self._initial_choices)
-        )
-        self._internal_event_user_roles: dict[str, str] = dict(
-            self._initial_internal_event_user_roles
         )
         self._internal_class_name_edits: dict[str, str] = {}
         self._target_event_code_selection: list[str] = []
@@ -2403,13 +2400,6 @@ class DataInterpretationPreviewDialog(
                 color: {Theme.TEXT_MUTED};
                 font-size: 12px;
             }}
-            QLabel#DataImportInlineNotice {{
-                color: {Theme.TEXT_SECONDARY};
-                background-color: transparent;
-                border: none;
-                padding: 0 0 2px 0;
-                font-size: 12px;
-            }}
             QLabel#DataImportSourceTitle,
             QLabel#DataImportActionIssue,
             QLabel#DataImportReviewItem {{
@@ -3911,16 +3901,6 @@ class DataInterpretationPreviewDialog(
             return "embedded_events"
         return ""
 
-    def _remap_choices(self) -> dict[str, dict[str, str]]:
-        choices: dict[str, dict[str, str]] = {}
-        eeg_file_remap = self._eeg_file_remap_choices()
-        if eeg_file_remap:
-            choices["eeg_file_remap"] = eeg_file_remap
-        label_carrier_remap = self._label_carrier_remap_choices()
-        if label_carrier_remap:
-            choices["label_carrier_remap"] = label_carrier_remap
-        return choices
-
     def _metadata_overrides(self) -> dict[str, dict[str, str]]:
         overrides: dict[str, dict[str, str]] = {}
         fields = ("subject", "session", "task", "run")
@@ -4014,17 +3994,6 @@ class DataInterpretationPreviewDialog(
             for _tree_item, name, original in self._event_role_items
         )
         return current if changed else {}
-
-    def _internal_event_role_overrides(self) -> dict[str, str]:
-        return {
-            code: role
-            for code, role in sorted(
-                self._internal_event_user_roles.items(),
-                key=lambda item: item[0].casefold(),
-            )
-            if role in {"class label", "not a label"}
-            and self._initial_internal_event_user_roles.get(code) != role
-        }
 
     def _install_event_role_selector(
         self,
