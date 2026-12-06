@@ -31,7 +31,6 @@ from .data_interpretation_recipe import (
 )
 from .data_table_service import DataTableCommandService
 from .dataset_split_preview import DatasetSplitSpecification
-from .runtime import get_initialized_application_service
 from .saliency_policy import (
     DEFAULT_ADVANCED_SALIENCY_PARAMS,
     RECOMMENDED_SALIENCY_METHODS,
@@ -55,14 +54,6 @@ if TYPE_CHECKING:
 
 
 EMPTY_STUDY_MESSAGE = "Import EEG data and apply its review to create a script."
-
-
-def preview_python_script(study: Study) -> tuple[str, str]:
-    """Return editable Python and a reason when full session export is unavailable."""
-    service = get_initialized_application_service(study)
-    if service is None:
-        return "", EMPTY_STUDY_MESSAGE
-    return service.get_python_script_preview()
 
 
 def project_python_script(

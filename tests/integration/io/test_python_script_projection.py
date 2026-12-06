@@ -34,7 +34,6 @@ from XBrainLab.backend.application.commands import (
     UpdateMetadataCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.application.python_script import preview_python_script
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_snapshot import training_option_snapshot
 from XBrainLab.backend.study import Study
@@ -76,12 +75,12 @@ def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path
         assert result.success, result.message
 
     try:
-        assert preview_python_script(study)[1]
+        assert service.get_python_script_preview()[1]
         assert "interpretation" not in vars(service)
         execute(ReviewInterpretationCommand(str(first), choices={"skip_labels": True}))
-        assert preview_python_script(study)[1]
+        assert service.get_python_script_preview()[1]
         execute(ApplyInterpretationCommand(confirmed=True))
-        imported, blocker = preview_python_script(study)
+        imported, blocker = service.get_python_script_preview()
         assert not blocker
         compile(imported, "<script preview>", "exec")
         assert _exported_source_path(imported) == first
@@ -89,7 +88,7 @@ def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path
 
         execute(PreprocessCommand("bandpass", low_freq=1, high_freq=40))
         execute(PreprocessCommand("resample", rate=100))
-        ready = preview_python_script(study)
+        ready = service.get_python_script_preview()
         assert not ready[1]
         source = ready[0]
         assert source.count(first.name) == 1
@@ -103,30 +102,30 @@ def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path
         ).success
         cancelled = PreprocessCommand("resample", rate=80)
         operation = service.begin_owned_operation(cancelled)
-        assert preview_python_script(study)[1]
+        assert service.get_python_script_preview()[1]
         assert service.cancel_owned_operation(operation.operation_id)
         assert not service.execute(
             cancelled, operation_id=operation.operation_id
         ).success
         execute(QueryStateCommand())
         execute(ReviewInterpretationCommand(str(second), choices={"skip_labels": True}))
-        assert preview_python_script(study) == ready
+        assert service.get_python_script_preview() == ready
 
         execute(PreprocessCommand("normalize", method="zscore"))
-        source, blocker = preview_python_script(study)
+        source, blocker = service.get_python_script_preview()
         assert not blocker and ".normalize(" in source
         execute(ResetPreprocessCommand(confirmed=True))
         assert service.wait_for_background_tasks(timeout=5)
-        assert preview_python_script(study) == (imported, "")
+        assert service.get_python_script_preview() == (imported, "")
         execute(ApplyInterpretationCommand(confirmed=True))
-        replaced, blocker = preview_python_script(study)
+        replaced, blocker = service.get_python_script_preview()
         assert not blocker
         assert _exported_source_path(replaced) == second and first.name not in replaced
         recording = study.preprocessed_data_list[0]
         identity = recording.get_source_content_identity()
         assert identity is not None
         recording.set_source_content_identity({**identity, "sha256": "0" * 64})
-        assert "source identity" in preview_python_script(study)[1]
+        assert "source identity" in service.get_python_script_preview()[1]
         recording.set_source_content_identity(identity)
         execute(
             ApplyMontageCommand(
@@ -134,13 +133,13 @@ def test_preview_tracks_committed_data_through_review_failure_and_reset(tmp_path
                 positions=[(-0.07, 0.0, 0.0), (0.0, 0.07, 0.0), (0.07, 0.0, 0.0)],
             )
         )
-        assert "session.set_electrode_layout(" in preview_python_script(study)[0]
-        assert not preview_python_script(study)[1]
+        assert "session.set_electrode_layout(" in service.get_python_script_preview()[0]
+        assert not service.get_python_script_preview()[1]
         execute(UpdateMetadataCommand(index=0, subject="changed"))
-        assert "set_recording_metadata(" in preview_python_script(study)[0]
-        assert not preview_python_script(study)[1]
+        assert "set_recording_metadata(" in service.get_python_script_preview()[0]
+        assert not service.get_python_script_preview()[1]
         execute(NewSessionCommand(confirmed=True))
-        assert preview_python_script(study)[1]
+        assert service.get_python_script_preview()[1]
     finally:
         service.close()
 
@@ -170,7 +169,7 @@ def test_duration_review_epochs_export_with_live_confirmation_and_imported_epoch
         session.create_epochs(**kwargs, confirmation_receipt=requirement["receipt"])
         session.configure_training(model="EEGNet")
         assert not service.execute(PreprocessCommand("resample", rate=80)).ok
-        source, blocker = preview_python_script(study)
+        source, blocker = service.get_python_script_preview()
         assert not blocker, blocker
         assert (
             requirement["receipt"] not in source
@@ -198,7 +197,7 @@ def test_duration_review_epochs_export_with_live_confirmation_and_imported_epoch
         result = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert result.ok, result.message
         assert result.state.epoch.exists
-        source, blocker = preview_python_script(study)
+        source, blocker = service.get_python_script_preview()
         assert not blocker
         assert _exported_source_path(source) == path
     finally:
@@ -301,7 +300,9 @@ def test_complete_script_replays_epochs_split_training_and_saliency(
         assert "EEGNet (XBrainLab)" in exported
         replay = build_script_session(exported)
         try:
-            again, blocker = preview_python_script(replay.study)
+            again, blocker = get_application_service(
+                replay.study
+            ).get_python_script_preview()
             assert not blocker and again == exported
             assert session.study.epoch_data is not None
             assert replay.study.epoch_data is not None
@@ -386,7 +387,9 @@ def test_relative_recipe_replays_original_eeg_after_chdir(
     with closing(Session()) as session:
         monkeypatch.chdir(original.parent)
         session.load_recipe(original.name, confirmed=True)
-        exported, blocker = preview_python_script(session.study)
+        exported, blocker = get_application_service(
+            session.study
+        ).get_python_script_preview()
         assert not blocker, blocker
         monkeypatch.chdir(other.parent)
         with closing(build_script_session(exported)) as replay:
@@ -396,7 +399,10 @@ def test_relative_recipe_replays_original_eeg_after_chdir(
             np.testing.assert_array_equal(
                 actual.get_mne().get_data(), expected.get_mne().get_data()
             )
-        assert preview_python_script(session.study) == (exported, "")
+        assert get_application_service(session.study).get_python_script_preview() == (
+            exported,
+            "",
+        )
 
 
 def test_recipe_export_survives_saving_copies_and_reviewing_another_recipe(
@@ -406,22 +412,22 @@ def test_recipe_export_survives_saving_copies_and_reviewing_another_recipe(
     with closing(Session()) as session:
         session.load_recipe(original, confirmed=True)
         service = get_application_service(session.study)
-        exported, blocker = preview_python_script(session.study)
+        exported, blocker = service.get_python_script_preview()
         assert not blocker, blocker
         for name in ["copy-1.json", "copy-2.json"]:
             saved = service.execute(
                 SaveInterpretationRecipeCommand(str(original.with_name(name)))
             )
             assert saved.ok, saved.message
-        assert preview_python_script(session.study) == (exported, "")
+        assert service.get_python_script_preview() == (exported, "")
         pending = service.execute(ReloadInterpretationRecipeCommand(str(other)))
         assert pending.ok, pending.message
-        assert preview_python_script(session.study) == (exported, "")
+        assert service.get_python_script_preview() == (exported, "")
         original.unlink()
-        assert "unavailable" in preview_python_script(session.study)[1]
+        assert "unavailable" in service.get_python_script_preview()[1]
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert applied.ok, applied.message
-        replacement, blocker = preview_python_script(session.study)
+        replacement, blocker = service.get_python_script_preview()
         assert not blocker and replacement != exported
         with closing(build_script_session(replacement)) as replay:
             assert get_application_service(replay.study).get_state().epoch.exists
@@ -441,8 +447,8 @@ def test_recipe_exports_follow_script_replacement_rollback_retry_and_reset(
         )
         generation = service.get_view_publication().generation
         before, pending = (
-            preview_python_script(live.study),
-            preview_python_script(staged.study),
+            service.get_python_script_preview(),
+            get_application_service(staged.study).get_python_script_preview(),
         )
         assert not before[1] and not pending[1] and before != pending
 
@@ -457,15 +463,17 @@ def test_recipe_exports_follow_script_replacement_rollback_retry_and_reset(
                 service.apply_python_script_study(
                     staged.study, expected_publication_generation=generation
                 )
-        assert preview_python_script(live.study) == before
-        assert preview_python_script(staged.study) == pending
+        assert service.get_python_script_preview() == before
+        assert (
+            get_application_service(staged.study).get_python_script_preview() == pending
+        )
         service.apply_python_script_study(
             staged.study, expected_publication_generation=generation
         )
-        assert preview_python_script(live.study) == pending
-        assert not preview_python_script(staged.study)[0]
+        assert service.get_python_script_preview() == pending
+        assert not get_application_service(staged.study).get_python_script_preview()[0]
         assert service.execute(NewSessionCommand(confirmed=True)).ok
-        assert not preview_python_script(live.study)[0]
+        assert not service.get_python_script_preview()[0]
 
 
 def test_recipe_derived_bids_script_keeps_recipe_and_rechecks_sources(tmp_path):
@@ -479,12 +487,16 @@ def test_recipe_derived_bids_script_keeps_recipe_and_rechecks_sources(tmp_path):
         )
         assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
         restored.load_recipe(recipe, confirmed=True)
-        exported, blocker = preview_python_script(restored.study)
+        exported, blocker = get_application_service(
+            restored.study
+        ).get_python_script_preview()
         assert not blocker, blocker
         assert "session.load_recipe(IMPORT_RECIPE" in exported
         assert "recipe_id" not in exported
         with closing(build_script_session(exported)) as replay:
-            assert preview_python_script(replay.study) == (exported, "")
+            assert get_application_service(
+                replay.study
+            ).get_python_script_preview() == (exported, "")
             original = restored.study.loaded_data_list[0]
             repeated = replay.study.loaded_data_list[0]
             np.testing.assert_array_equal(
@@ -499,10 +511,16 @@ def test_recipe_derived_bids_script_keeps_recipe_and_rechecks_sources(tmp_path):
         changed = json.loads(recipe.read_text(encoding="utf-8"))
         changed["selected_eeg_files"] = [str(tmp_path / "other.edf")]
         recipe.write_text(json.dumps(changed), encoding="utf-8")
-        assert "recipe has changed" in preview_python_script(restored.study)[1]
+        assert (
+            "recipe has changed"
+            in get_application_service(restored.study).get_python_script_preview()[1]
+        )
         changed["metadata"] = [None]
         recipe.write_text(json.dumps(changed), encoding="utf-8")
-        assert "cannot be read" in preview_python_script(restored.study)[1]
+        assert (
+            "cannot be read"
+            in get_application_service(restored.study).get_python_script_preview()[1]
+        )
 
 
 @pytest.mark.parametrize("standard", [False, True])

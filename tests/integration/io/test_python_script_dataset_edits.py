@@ -13,7 +13,6 @@ from XBrainLab.backend.application.commands import (
     RemoveFilesCommand,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.application.python_script import preview_python_script
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.scripting.execution import build_script_session
 
@@ -35,7 +34,7 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
         assert service.execute(
             UpdateMetadataCommand(index=1, subject="P.02", session="Visit B")
         ).ok
-        source, reason = preview_python_script(original.study)
+        source, reason = service.get_python_script_preview()
         assert not reason, reason
         with closing(build_script_session(source)) as replay:
             actual = replay.study.loaded_data_list
@@ -57,16 +56,16 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
                     confirmed=True,
                 )
                 replay.close()
-                assert preview_python_script(desktop.study) == (source, "")
+                assert target.get_python_script_preview() == (source, "")
                 assert not target.get_state().interpretation.has_applied_interpretation
                 assert desktop.study.loaded_data_list[1].get_subject_name() == "P.02"
                 desktop.remove_recordings([0, 1])
                 assert target.interpretation.state.import_replay_source() is None
-                assert preview_python_script(desktop.study)[1]
+                assert target.get_python_script_preview()[1]
                 desktop.import_data(
                     paths[0], choices={"skip_labels": True}, confirmed=True
                 )
-                fresh, reason = preview_python_script(desktop.study)
+                fresh, reason = target.get_python_script_preview()
                 assert not reason and "remove_recordings" not in fresh
                 assert "P.02" not in fresh and "Parsed" not in fresh
 
@@ -89,7 +88,7 @@ def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
             )
         ).ok
         original.resample(100)
-        source, reason = preview_python_script(original.study)
+        source, reason = service.get_python_script_preview()
         assert not reason, reason
         reference = service.bids_montage_preparation.effective_montage()
         with closing(build_script_session(source)) as replay:
@@ -105,7 +104,9 @@ def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
                 ).bids_montage_preparation.effective_montage()
                 == reference
             )
-            assert preview_python_script(replay.study) == (source, "")
+            assert get_application_service(
+                replay.study
+            ).get_python_script_preview() == (source, "")
 
 
 def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path):
@@ -170,7 +171,7 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
             learning_rate=0.001,
             output_dir=tmp_path / "training",
         )
-        source, reason = preview_python_script(original.study)
+        source, reason = service.get_python_script_preview()
         assert not reason, reason
         assert (
             source.index("wait_for_bids_layout()")
