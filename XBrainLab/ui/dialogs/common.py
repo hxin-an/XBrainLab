@@ -8,29 +8,12 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
     QDialogButtonBox,
-    QProxyStyle,
     QPushButton,
     QSizePolicy,
-    QStyle,
     QTableWidget,
 )
 
 from XBrainLab.ui.styles.theme import Theme
-
-
-class _ConfirmRightmostButtonStyle(QProxyStyle):
-    """Use Qt's supported macOS ordering for standard dialog actions."""
-
-    def styleHint(  # noqa: N802 - Qt virtual method name
-        self,
-        hint,
-        option=None,
-        widget=None,
-        return_data=None,
-    ):
-        if hint == QStyle.StyleHint.SH_DialogButtonLayout:
-            return QDialogButtonBox.ButtonLayout.MacLayout.value
-        return super().styleHint(hint, option, widget, return_data)
 
 
 def icon_path(name: str) -> str:
@@ -48,9 +31,10 @@ def normalize_dialog_button_box(
 ) -> None:
     """Normalize standard actions with Cancel left and primary rightmost."""
     button_box.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
-    style = _ConfirmRightmostButtonStyle()
-    style.setParent(button_box)
-    button_box.setStyle(style)
+    layout = QDialogButtonBox.ButtonLayout.MacLayout.value
+    button_box.setStyleSheet(
+        button_box.styleSheet() + f"\nQDialogButtonBox {{ button-layout: {layout}; }}"
+    )
 
     for standard_button, text in (
         (QDialogButtonBox.StandardButton.Ok, ok_text),
