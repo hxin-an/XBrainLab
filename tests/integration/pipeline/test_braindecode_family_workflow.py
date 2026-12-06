@@ -182,7 +182,6 @@ def test_braindecode_family_real_workflow(
 
     artifact_dir = Path(record.target_path or "")
     selected_checkpoint = artifact_dir / "best_val_loss_model"
-    assert selected_checkpoint.is_file()
     selected_state = load_model_state_dict(selected_checkpoint)
     fresh_model = holder.get_model(dataset.get_epoch_data().get_model_args())
     fresh_model.load_state_dict(selected_state, strict=True)

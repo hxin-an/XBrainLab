@@ -106,10 +106,11 @@ class DataManager:
         )
 
         # Check if we should generate epochs
-        for pp_data in preprocessed_data_list:
-            if pp_data.is_raw():
-                self.epoch_data = None
-                return
+        if not preprocessed_data_list or any(
+            row.is_raw() for row in preprocessed_data_list
+        ):
+            self.epoch_data = None
+            return
         from .dataset import Epochs  # noqa: PLC0415
 
         self.epoch_data = Epochs(preprocessed_data_list)

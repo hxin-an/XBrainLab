@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import cached_property
 from threading import Lock, RLock
@@ -57,6 +57,7 @@ from .commands import (
     PreprocessOperation,
     PreviewInterpretationCommand,
     QueryStateCommand,
+    ReloadInterpretationRecipeCommand,
     RemoveFilesCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
@@ -90,6 +91,7 @@ from .epoch_context import (
 )
 from .errors import (
     ApplicationError,
+    ConfirmationRequiredError,
     PreconditionError,
     map_exception,
 )
@@ -125,6 +127,7 @@ from .preprocess_render import (
     PreprocessRenderRequest,
 )
 from .preprocess_service import PreprocessCommandService
+from .python_script import project_python_script
 from .query_state_service import QueryStateCommandService
 from .resource_guard import (
     ResourcePreflightResult,
@@ -207,11 +210,11 @@ class _LegacyRawMutationLifecycleCoordinator:
     def __init__(self, get_interpretation: Callable[[], Any | None]) -> None:
         self._get_interpretation = get_interpretation
 
-    def _invalidate(self) -> bool:
+    def _invalidate(self, edit: Command | None = None) -> bool:
         interpretation = self._get_interpretation()
         return bool(
             interpretation is not None
-            and interpretation.invalidate_for_legacy_raw_mutation()
+            and interpretation.invalidate_for_legacy_raw_mutation(edit)
         )
 
     @classmethod
@@ -223,6 +226,7 @@ class _LegacyRawMutationLifecycleCoordinator:
         *,
         command: Command,
         diagnostics: dict[str, Any],
+        empty_after_removal: bool,
     ) -> dict[str, Any]:
         """Invalidate interpretation only after a reported raw-data mutation."""
         if not self.manages(command):
@@ -240,7 +244,7 @@ class _LegacyRawMutationLifecycleCoordinator:
             )
         if success_count == 0:
             return diagnostics
-        invalidated = self._invalidate()
+        invalidated = self._invalidate(None if empty_after_removal else command)
         return {
             **diagnostics,
             "interpretation_lifecycle": {
@@ -327,6 +331,7 @@ class ApplicationService(Observable):
             registry=self.owned_work,
         )
         self.saliency_coverage_projector = SaliencyCoverageProjector()
+        self._montage_only_publication_revision: int | None = None
         self.bids_montage_preparation = BidsMontagePreparationCoordinator(
             commit_publication=self._commit_bids_montage_publication,
         )
@@ -780,6 +785,252 @@ class ApplicationService(Observable):
         """Run an Evaluation publication under unified backend ownership."""
         self._ensure_open()
         return self.evaluation_work.run(operation_id, request)
+
+    @contextmanager
+    def _idle_script_boundary(self):
+        if not self._command_lock.acquire(blocking=False):
+            raise PreconditionError("Wait for the active operation to finish.")
+        try:
+            admission = self.shutdown_lifecycle.snapshot()
+            if admission.closed or admission.closing or admission.fenced:
+                raise PreconditionError("The application is closing.")
+            if (
+                self._publication_delivery_is_fenced()
+                or self.owned_work.active_snapshots()
+                or not self.bids_montage_preparation.wait_for_idle(timeout=0)
+                or self.bids_montage_preparation.has_pending_promotion
+                or not self.training_operation_monitor.wait_until_idle(timeout=0)
+                or not self.training.wait_until_restart_safe(timeout=0)
+                or not self.training_publications.wait_for_training_delivery(timeout=0)
+                or not self.training_runtime.wait_for_saliency_delivery(timeout=0)
+                or not self.training_publications.wait_for_saliency_delivery(timeout=0)
+                or not self.training_resource_preview.wait_for_idle(timeout=0)
+            ):
+                raise PreconditionError("Wait for the active operation to finish.")
+            publication = self._committed_view_publication()
+            if not publication.usable:
+                raise PreconditionError(
+                    "The current study has no verified publication."
+                )
+            yield publication
+        finally:
+            self._command_lock.release()
+
+    def check_python_script_run(
+        self, *, expected_publication_generation: int, confirmed: bool = False
+    ) -> None:
+        """Check the current destination without blocking a desktop action."""
+        with self._idle_script_boundary() as publication:
+            if (
+                type(confirmed) is not bool
+                or type(expected_publication_generation) is not int
+            ):
+                raise PreconditionError(
+                    "Run requires a valid study generation and confirmation."
+                )
+            if publication.generation != expected_publication_generation:
+                raise PreconditionError(
+                    "The study changed. Review it before running the script."
+                )
+            self.pipeline_transaction.begin_downstream_replacement()
+            state = publication.state
+            if not confirmed and (
+                state.epoch.exists
+                or state.dataset.count
+                or state.dataset.split_spec_saved
+                or state.training.has_trainer
+                or state.training.has_model
+                or state.training.has_training_option
+                or state.visualization.saliency_configured
+                or state.electrode_layout.source == "manual"
+            ):
+                raise ConfirmationRequiredError(
+                    "When the script finishes, it will replace the current "
+                    "recordings and analysis results."
+                )
+
+    def apply_python_script_study(
+        self,
+        prepared: Study,
+        *,
+        expected_publication_generation: int,
+        confirmed: bool = False,
+    ) -> None:
+        """Consume a completed working session and publish it to this same Study."""
+        from .runtime import get_initialized_application_service  # noqa: PLC0415
+
+        if not isinstance(prepared, Study) or prepared is self.study:
+            raise PreconditionError("Run must return a separate working Session.")
+        source = get_initialized_application_service(prepared)
+        if source is None:
+            raise PreconditionError(
+                "The script returned a session without an active import."
+            )
+        with source._idle_script_boundary(), self._idle_script_boundary():
+            self.check_python_script_run(
+                expected_publication_generation=expected_publication_generation,
+                confirmed=confirmed,
+            )
+            state = source.get_state()
+            _, blocker = source.get_python_script_preview()
+            if blocker:
+                raise PreconditionError(blocker)
+            origin = source.interpretation.state.import_replay_source()
+            if origin is None:
+                if prepared.loaded_data_list:
+                    raise PreconditionError(
+                        "The script returned recordings without an import origin."
+                    )
+                if self.study.loaded_data_list and not confirmed:
+                    raise ConfirmationRequiredError(
+                        "Open a new study to run this settings-only script without "
+                        "removing the current recordings."
+                    )
+                pending = state.interpretation.latest_scan_id is not None
+            elif origin.table_edits:
+                # Table edits retire all active review IDs. A later review is pending.
+                pending = state.interpretation.latest_scan_id is not None
+            else:
+                pending = (
+                    state.interpretation.latest_candidate_id
+                    != origin.candidate.candidate_id
+                    or state.interpretation.latest_scan_id != origin.candidate.scan_id
+                )
+            if pending:
+                raise PreconditionError(
+                    "Apply or discard the pending import review before running."
+                )
+            self._commit_python_study(source)
+        self._publish_committed_view()
+
+    def _commit_python_study(self, source: ApplicationService) -> None:
+        transaction = self.pipeline_transaction
+        prior_pipeline = transaction.capture()
+        working_pipeline = source.pipeline_transaction.capture()
+        prior_publication = self._committed_view_publication()
+        source_publication = source._committed_view_publication()
+        prior_error = self._last_error
+        self._publication_delivery_fence_depth += 1
+        self._mutation_in_progress = True
+        try:
+            self._view_coordinator.mark_stale("Publishing the completed Python study.")
+            with (
+                source.training_runtime.replace_study_training() as completed,
+                self.training_runtime.replace_study_training(completed),
+                self.training_recommendation.adopt_for_new_session(
+                    source.training_recommendation
+                ),
+                source.interpretation.state.transfer_session_state() as source_review,
+                ExitStack() as rollback,
+            ):
+                # Import receipts and split previews belong to the old recordings.
+                previous_interpretation = vars(self).pop("interpretation", None)
+                previous_generation = 0
+                if previous_interpretation is not None:
+                    rollback.callback(
+                        setattr, self, "interpretation", previous_interpretation
+                    )
+                    identity = previous_interpretation.state.session_identity()
+                    previous_generation = identity.session_generation
+                else:
+                    rollback.callback(vars(self).pop, "interpretation", None)
+                # These cached handlers own receipts and speculative preparations
+                # scoped to the replaced recordings and trainer.
+                for name in ("dataset_generation", "training_commands", "analysis"):
+                    previous = vars(self).pop(name, None)
+                    if previous is None:
+                        rollback.callback(vars(self).pop, name, None)
+                    else:
+                        rollback.callback(setattr, self, name, previous)
+
+                self.bids_montage_preparation.exchange_completed_layout(
+                    source.bids_montage_preparation
+                )
+                rollback.callback(
+                    self.bids_montage_preparation.exchange_completed_layout,
+                    source.bids_montage_preparation,
+                )
+                new_review = replace(
+                    source_review, session_generation=previous_generation + 1
+                )
+
+                rollback.callback(transaction.replace_recordings, prior_pipeline)
+                transaction.replace_recordings(working_pipeline)
+                if "dataset_generation" in vars(source):
+                    self.dataset_generation.adopt_study_split(source.dataset_generation)
+                self.interpretation.state.publish_staged_session_state(new_review)
+                rollback.callback(
+                    source.pipeline_transaction.replace_recordings, working_pipeline
+                )
+                source.pipeline_transaction.replace_recordings(
+                    replace(
+                        working_pipeline,
+                        loaded_data=(),
+                        preprocessed_data=(),
+                        backup_loaded_data=None,
+                        epoch_data=None,
+                        datasets=(),
+                        dataset_generator=None,
+                        dataset_locked=False,
+                    )
+                )
+                self._last_error = None
+                source._view_coordinator.mark_stale(
+                    "The working session was transferred."
+                )
+                self._verify_script_replacement()
+                rollback.pop_all()
+            for name in (
+                "interpretation",
+                "dataset_generation",
+                "training_commands",
+                "analysis",
+            ):
+                vars(source).pop(name, None)
+        except BaseException:
+            self._last_error = prior_error
+            _, restored = self._view_coordinator.restore_control_flow_if_unchanged(
+                prior_publication
+            )
+            if not restored:
+                self._view_coordinator.refresh_opportunistic()
+            source._view_coordinator.restore_control_flow_if_unchanged(
+                source_publication
+            )
+            raise
+        finally:
+            self._mutation_in_progress = False
+            self._release_publication_delivery_fence()
+
+    def _verify_script_replacement(self) -> None:
+        # Moving from the fenced, unavailable publication to verified EEG advances
+        # generation even when two successful runs produce equal summary values.
+        updated = self._view_coordinator.refresh_strict()
+        if not updated.state_reliable:
+            raise PreconditionError("The completed Python study could not be verified.")
+
+    def get_python_script_preview(self) -> tuple[str, str]:
+        """Project a script from one verified study publication without waiting."""
+        busy = "Updating study. Reopen Python Script in a moment."
+        if not self._command_lock.acquire(blocking=False):
+            return "", busy
+        try:
+            self._ensure_open()
+            if self._mutation_in_progress or self.owned_work.active_snapshots():
+                return "", busy
+            publication = self._committed_view_publication()
+            if not publication.usable:
+                return "", "The study has no verified publication available for export."
+            interpretation = vars(self).get("interpretation")
+            return project_python_script(
+                self.study,
+                interpretation.state if interpretation is not None else None,
+                publication.state,
+                self.training_runtime,
+                self.bids_montage_preparation.effective_montage(),
+            )
+        finally:
+            self._command_lock.release()
 
     def get_preprocess_render(
         self,
@@ -1397,6 +1648,45 @@ class ApplicationService(Observable):
             reviewed_preprocess_boundary=reviewed_preprocess_boundary,
         )
 
+    def review_and_apply_interpretation(
+        self,
+        command: ReviewInterpretationCommand | ReloadInterpretationRecipeCommand,
+        *,
+        confirmed: bool,
+        expected_content_sha256: str | None = None,
+    ) -> tuple[CommandResult, CommandResult]:
+        """Return the review and final outcome of one headless import on this study."""
+        review = self.execute(command)
+        if review.failed:
+            return review, review
+        candidate = review.diagnostics["candidate"]
+        if (
+            expected_content_sha256 is not None
+            and candidate["content_identity"].get("scope_sha256")
+            != expected_content_sha256
+        ):
+            raise PreconditionError(
+                "Reviewed import content changed. Review the source again."
+            )
+        preview = review.diagnostics["preview"]
+        if preview.get("recipe_reload_summary", {}).get("status") == "needs_review":
+            raise PreconditionError(
+                "Saved recipe inputs changed. Review the recipe in the desktop."
+            )
+        candidate_id = candidate["candidate_id"]
+        if review.state.interpretation.latest_candidate_id != candidate_id:
+            raise PreconditionError("The import review changed. Run the import again.")
+        applied = self._execute_command(
+            ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=confirmed),
+            expected_publication_generation=review.diagnostics[
+                "review_publication_generation"
+            ],
+            reviewed_interpretation_revision=review.diagnostics[
+                "review_publication_revision"
+            ],
+        )
+        return review, applied
+
     def _execute_owned_operation(
         self,
         command: Command | Any,
@@ -1482,6 +1772,7 @@ class ApplicationService(Observable):
         *,
         expected_publication_generation: int | None = None,
         reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+        reviewed_interpretation_revision: int | None = None,
     ) -> CommandResult:
         """Execute one command after any async operation ownership is bound."""
         closed = self._closed_command_result_if_any(command)
@@ -1532,6 +1823,7 @@ class ApplicationService(Observable):
                     command,
                     expected_publication_generation=expected_publication_generation,
                     reviewed_preprocess_boundary=reviewed_preprocess_boundary,
+                    reviewed_interpretation_revision=reviewed_interpretation_revision,
                 )
             result = self._retry_failed_manual_saliency_delivery(
                 command,
@@ -1926,6 +2218,7 @@ class ApplicationService(Observable):
         *,
         expected_publication_generation: int | None = None,
         reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+        reviewed_interpretation_revision: int | None = None,
     ) -> tuple[CommandResult, Callable[[], None] | None]:
         """Execute a command and return a result envelope."""
         closed = self._closed_command_result_if_any(command)
@@ -1983,6 +2276,7 @@ class ApplicationService(Observable):
                 self._execute_apply_interpretation_two_phase(
                     command,
                     expected_publication_generation=(expected_publication_generation),
+                    reviewed_revision=reviewed_interpretation_revision,
                 ),
                 None,
             )
@@ -2556,6 +2850,7 @@ class ApplicationService(Observable):
         command: ApplyInterpretationCommand,
         *,
         expected_publication_generation: int | None,
+        reviewed_revision: int | None,
     ) -> CommandResult:
         """Prepare Raw data outside the command lock, then commit a guarded payload."""
         name = CommandName.APPLY_INTERPRETATION
@@ -2573,7 +2868,11 @@ class ApplicationService(Observable):
                     expected_publication_generation,
                     publication,
                 )
-                if rejection is not None:
+                if rejection is not None and not self._is_reviewed_montage_transition(
+                    publication,
+                    expected_publication_generation,
+                    reviewed_revision,
+                ):
                     return rejection
             try:
                 before = self.get_state()
@@ -2657,13 +2956,23 @@ class ApplicationService(Observable):
             except Exception as exc:
                 return self._state_read_failure_result(name.value, exc)
             current_publication = self._committed_view_publication()
+            boundary = plan.application
+            unchanged = (
+                current_publication.generation == boundary.publication_generation
+                and current_publication.revision == boundary.publication_revision
+                and current_publication.state == boundary.state
+            )
             if (
                 not current_publication.usable
-                or current_publication.generation
-                != plan.application.publication_generation
-                or current_publication.revision != plan.application.publication_revision
-                or current_publication.state != plan.application.state
-                or current_state != plan.application.state
+                or current_state != current_publication.state
+                or not (
+                    unchanged
+                    or self._is_reviewed_montage_transition(
+                        current_publication,
+                        expected_publication_generation,
+                        reviewed_revision,
+                    )
+                )
             ):
                 return self._stale_prepared_interpretation_apply_result(
                     plan,
@@ -2712,6 +3021,22 @@ class ApplicationService(Observable):
             finally:
                 self._mutation_in_progress = False
                 self._release_publication_delivery_fence()
+
+    def _is_reviewed_montage_transition(
+        self,
+        publication: ApplicationViewPublication,
+        expected_generation: int | None,
+        reviewed_revision: int | None,
+    ) -> bool:
+        """Recognize only the verified worker publication directly after this review."""
+        return (
+            publication.usable
+            and expected_generation is not None
+            and reviewed_revision is not None
+            and publication.generation == expected_generation + 1
+            and publication.revision == reviewed_revision + 1
+            and publication.revision == self._montage_only_publication_revision
+        )
 
     @staticmethod
     def _uses_prepared_preprocess(command: Command | Any) -> bool:
@@ -3320,6 +3645,8 @@ class ApplicationService(Observable):
                 diagnostics = self.legacy_raw_mutation_lifecycle.commit(
                     command=command,
                     diagnostics=diagnostics,
+                    empty_after_removal=isinstance(command, RemoveFilesCommand)
+                    and not self.study.loaded_data_list,
                 )
                 diagnostics = self._update_montage_preparation_after_command(
                     command=command,
@@ -3439,6 +3766,7 @@ class ApplicationService(Observable):
         with self._command_lock:
             if self.shutdown_lifecycle.snapshot().closing:
                 return
+            before = self._committed_view_publication()
             promoted = self.bids_montage_preparation.promote_result(
                 work,
                 snapshot,
@@ -3448,6 +3776,17 @@ class ApplicationService(Observable):
                 return
             self._project_effective_montage_to_epoch()
             publication = self._committed_view_publication()
+            if (
+                before.usable
+                and publication.usable
+                and before.training_boundary == publication.training_boundary
+                and before.training_history == publication.training_history
+                and before.data_summary_rows == publication.data_summary_rows
+                and self._only_montage_preparation_status_changed(
+                    before.state, publication.state
+                )
+            ):
+                self._montage_only_publication_revision = publication.revision
         self._publish_view_changed(publication)
 
     def _handle_apply_montage(
@@ -3483,6 +3822,7 @@ class ApplicationService(Observable):
                 or command.positions
                 or command.montage_name is not None
                 or command.electrode_names is not None
+                or command.keep_bids_layout is not None
             ):
                 raise ValueError(
                     "Restoring BIDS electrode layout cannot include a manual layout."
@@ -3544,7 +3884,9 @@ class ApplicationService(Observable):
                     "Electrode layout is already applied.",
                     {"channel_count": len(channels), "layout_noop": True},
                 )
-        snapshot = self.bids_montage_preparation.select_manual(manual_override)
+        snapshot = self.bids_montage_preparation.select_manual(
+            manual_override, keep_bids_layout=command.keep_bids_layout
+        )
         self._project_effective_montage_to_epoch()
         message = (
             f"Applied electrode layout '{command.montage_name}' to "
@@ -3789,6 +4131,16 @@ class ApplicationService(Observable):
                 diagnostics=diagnostics,
                 error=verification_error,
             )
+        if name in {
+            CommandName.REVIEW_INTERPRETATION,
+            CommandName.RELOAD_INTERPRETATION_RECIPE,
+        }:
+            publication = self._committed_view_publication()
+            diagnostics = {
+                **diagnostics,
+                "review_publication_generation": publication.generation,
+                "review_publication_revision": publication.revision,
+            }
         return CommandResult.success_result(
             command_name=name.value,
             message=message,

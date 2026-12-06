@@ -403,6 +403,7 @@ class ApplyMontageCommand:
     montage_name: str | None = None
     electrode_names: list[str] | None = None
     restore_bids: bool = False
+    keep_bids_layout: bool | None = None
 
     @property
     def name(self) -> CommandName:

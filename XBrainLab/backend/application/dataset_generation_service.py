@@ -119,6 +119,35 @@ class DatasetGenerationCommandService:
         self._materializing_key: tuple[int, str] | None = None
         self._last_split_attempt: dict[str, Any] = {}
 
+    def adopt_study_split(self, source: DatasetGenerationCommandService) -> None:
+        """Bind only committed split decisions to the transferred epoch and masks."""
+        revision = source._observe_epoch()
+        saved = source._saved_split
+        if (
+            self.study.epoch_data is not source._observed_epoch
+            or source._prepared_candidate is not None
+            or source._materializing_key is not None
+            or source._last_split_attempt
+            or (
+                self.study.datasets
+                and (
+                    saved is None
+                    or not source._active_matches(
+                        fingerprint=saved.fingerprint,
+                        epoch_revision=revision,
+                        datasets=self.study.datasets,
+                    )
+                )
+            )
+        ):
+            raise PreconditionError(
+                "The working session has an unverified dataset split."
+            )
+        self._observed_epoch = source._observed_epoch
+        self._epoch_revision = source._epoch_revision
+        self._saved_split = source._saved_split
+        self._active_split = source._active_split
+
     def handle_save_dataset_split(self, command: Command) -> HandlerResult:
         if not isinstance(command, SaveDatasetSplitCommand):
             raise TypeError("Invalid command for configure_dataset_split")

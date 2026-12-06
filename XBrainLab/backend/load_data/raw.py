@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mne
 import numpy as np
@@ -12,6 +12,9 @@ import numpy as np
 from ..utils import validate_type
 from ..utils.filename_parser import FilenameParser
 from ..utils.logger import logger
+
+if TYPE_CHECKING:
+    from ..application.commands import CreateEpochCommand, PreprocessCommand
 
 SOURCE_CONTENT_IDENTITY_RUNTIME_KEY = "source_content_identity"
 _SHA256_HEX_LENGTH = 64
@@ -74,6 +77,10 @@ class Raw:
         self.filepath = filepath
         self.mne_data = mne_data
         self.preprocess_history: list[str] = []
+        self.command_history_length = 0
+        self.preprocess_commands: tuple[
+            PreprocessCommand | CreateEpochCommand, ...
+        ] = ()
         self.runtime_signals: list[str] = []
         self.runtime_details: dict[str, Any] = {}
         self.raw_events: np.ndarray | None = None
@@ -450,6 +457,8 @@ class Raw:
 
         # Copy properties
         new_obj.preprocess_history = self.preprocess_history.copy()
+        new_obj.preprocess_commands = self.preprocess_commands
+        new_obj.command_history_length = self.command_history_length
         new_obj.runtime_signals = self.runtime_signals.copy()
         new_obj.runtime_details = copy.deepcopy(self.runtime_details)
         new_obj.subject = self.subject

@@ -104,6 +104,13 @@ class PipelineStateTransaction:
 
     def restore(self, snapshot: PipelineStateSnapshot) -> None:
         """Restore previously captured data without rewriting training runtime."""
+        self.replace_recordings(snapshot)
+        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
+
+        Dataset.SEQ = snapshot.dataset_sequence
+
+    def replace_recordings(self, snapshot: PipelineStateSnapshot) -> None:
+        """Install study data while preserving the global dataset sequence."""
         data_manager = self._study.data_manager
         data_manager.loaded_data_list = list(snapshot.loaded_data)
         data_manager.backup_loaded_data_list = (
@@ -116,9 +123,6 @@ class PipelineStateTransaction:
         data_manager.datasets = list(snapshot.datasets)
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
-
-        Dataset.SEQ = snapshot.dataset_sequence
 
     def publish_datasets(self, datasets: list[Any], generator: Any) -> None:
         """Publish already-generated datasets without touching training runtime."""

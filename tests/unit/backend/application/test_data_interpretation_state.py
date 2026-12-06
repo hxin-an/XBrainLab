@@ -254,7 +254,7 @@ def test_empty_legacy_invalidation_keeps_session_identity_current() -> None:
 def test_all_session_mutators_advance_the_lightweight_revision() -> None:
     mutation_methods = (
         "next_id",
-        "stage_session_state",
+        "transfer_session_state",
         "publish_staged_session_state",
         "record_scan",
         "record_preview",
@@ -313,7 +313,9 @@ def test_staged_session_transfer_clears_old_owner_and_publishes_new_owner() -> N
     scan = _scan(state.next_id("scan"))
     state.record_scan(scan)
 
+    source_identity = state.session_identity()
     staged = state.stage_session_state()
+    assert not state.session_identity_is_current(source_identity)
     published = _state()
     published.publish_staged_session_state(staged)
 

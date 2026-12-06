@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,7 +17,12 @@ from XBrainLab.backend.supervised_readiness import (
     usable_class_labels,
 )
 
-from .commands import LabelImportPlan
+from .commands import (
+    ApplySmartParseCommand,
+    LabelImportPlan,
+    RemoveFilesCommand,
+    UpdateMetadataCommand,
+)
 from .data_interpretation import (
     AppliedInterpretation,
     ImportRecipe,
@@ -71,6 +77,21 @@ class InterpretationLabelImportCheckpoint:
     recipes: dict[str, ImportRecipe]
 
 
+TableEdit = UpdateMetadataCommand | ApplySmartParseCommand | RemoveFilesCommand
+
+
+@dataclass(frozen=True)
+class ImportReplaySource:
+    """Original import inputs and applied table edits for script replay."""
+
+    applied: AppliedInterpretation
+    candidate: InterpretationCandidate
+    source_kind: str
+    source_hint: str
+    recipe_path: str | None
+    table_edits: tuple[TableEdit, ...] = ()
+
+
 @dataclass(frozen=True)
 class InterpretationSessionCheckpoint:
     """Complete review/session state for a generation-bound detached prepare."""
@@ -78,6 +99,7 @@ class InterpretationSessionCheckpoint:
     session_generation: int
     session_revision: int
     scans: dict[str, ScanResult]
+    recipe_paths_by_scan: dict[str, str]
     candidates: dict[str, InterpretationCandidate]
     previews: dict[str, InterpretationPreview]
     validation_decisions: dict[str, ValidationDecision]
@@ -90,6 +112,7 @@ class InterpretationSessionCheckpoint:
     latest_recipe_id: str | None
     latest_recipe_path: str | None
     interpretation_counter: int
+    edited_import: ImportReplaySource | None
 
 
 class StagedInterpretationSessionState:
@@ -123,7 +146,9 @@ class DataInterpretationSessionState:
 
     def __init__(self, *, data_filepath: Callable[[Any], str]) -> None:
         self._data_filepath = data_filepath
+        self._edited_import: ImportReplaySource | None = None
         self._scan_results: dict[str, ScanResult] = {}
+        self._recipe_paths_by_scan: dict[str, str] = {}
         self._candidates: dict[str, InterpretationCandidate] = {}
         self._previews: dict[str, InterpretationPreview] = {}
         self._validation_decisions: dict[str, ValidationDecision] = {}
@@ -155,6 +180,7 @@ class DataInterpretationSessionState:
             session_generation=self._session_generation,
             session_revision=self._session_revision,
             scans=deepcopy(self._scan_results),
+            recipe_paths_by_scan=self._recipe_paths_by_scan.copy(),
             candidates=deepcopy(self._candidates),
             previews=deepcopy(self._previews),
             validation_decisions=deepcopy(self._validation_decisions),
@@ -167,6 +193,7 @@ class DataInterpretationSessionState:
             latest_recipe_id=self._latest_recipe_id,
             latest_recipe_path=self._latest_recipe_path,
             interpretation_counter=self._interpretation_counter,
+            edited_import=deepcopy(self._edited_import),
         )
 
     def session_identity(self) -> InterpretationSessionIdentity:
@@ -190,10 +217,17 @@ class DataInterpretationSessionState:
 
     def stage_session_state(self) -> InterpretationSessionCheckpoint:
         """Detach the complete session dictionaries for an ownership transfer."""
-        checkpoint = InterpretationSessionCheckpoint(
+        with self.transfer_session_state() as checkpoint:
+            return checkpoint
+
+    @contextmanager
+    def transfer_session_state(self) -> Iterator[InterpretationSessionCheckpoint]:
+        """Release the locked source's review only after the receiver commits."""
+        yield InterpretationSessionCheckpoint(
             session_generation=self._session_generation,
             session_revision=self._session_revision,
             scans=self._scan_results,
+            recipe_paths_by_scan=self._recipe_paths_by_scan,
             candidates=self._candidates,
             previews=self._previews,
             validation_decisions=self._validation_decisions,
@@ -206,8 +240,11 @@ class DataInterpretationSessionState:
             latest_recipe_id=self._latest_recipe_id,
             latest_recipe_path=self._latest_recipe_path,
             interpretation_counter=self._interpretation_counter,
+            edited_import=self._edited_import,
         )
+        self._edited_import = None
         self._scan_results = {}
+        self._recipe_paths_by_scan = {}
         self._candidates = {}
         self._previews = {}
         self._validation_decisions = {}
@@ -221,7 +258,6 @@ class DataInterpretationSessionState:
         self._latest_recipe_path = None
         self._interpretation_counter = 0
         self._advance_session_revision()
-        return checkpoint
 
     def publish_staged_session_state(
         self,
@@ -234,6 +270,7 @@ class DataInterpretationSessionState:
             self._session_generation,
             self._session_revision,
             self._scan_results,
+            self._recipe_paths_by_scan,
             self._candidates,
             self._previews,
             self._validation_decisions,
@@ -246,6 +283,7 @@ class DataInterpretationSessionState:
             self._latest_recipe_id,
             self._latest_recipe_path,
             self._interpretation_counter,
+            self._edited_import,
         )
         try:
             self._session_generation = checkpoint.session_generation
@@ -255,6 +293,7 @@ class DataInterpretationSessionState:
             )
             self._advance_session_revision()
             self._scan_results = checkpoint.scans
+            self._recipe_paths_by_scan = checkpoint.recipe_paths_by_scan
             self._candidates = checkpoint.candidates
             self._previews = checkpoint.previews
             self._validation_decisions = checkpoint.validation_decisions
@@ -267,11 +306,13 @@ class DataInterpretationSessionState:
             self._latest_recipe_id = checkpoint.latest_recipe_id
             self._latest_recipe_path = checkpoint.latest_recipe_path
             self._interpretation_counter = checkpoint.interpretation_counter
+            self._edited_import = checkpoint.edited_import
         except BaseException:
             (
                 self._session_generation,
                 self._session_revision,
                 self._scan_results,
+                self._recipe_paths_by_scan,
                 self._candidates,
                 self._previews,
                 self._validation_decisions,
@@ -284,6 +325,7 @@ class DataInterpretationSessionState:
                 self._latest_recipe_id,
                 self._latest_recipe_path,
                 self._interpretation_counter,
+                self._edited_import,
             ) = previous
             raise
 
@@ -318,6 +360,7 @@ class DataInterpretationSessionState:
 
     def record_applied(self, applied: AppliedInterpretation) -> None:
         """Store an applied interpretation as downstream workflow truth."""
+        self._edited_import = None
         self._applied_interpretations[applied.interpretation_id] = applied
         self._latest_interpretation_id = applied.interpretation_id
         self._advance_session_revision()
@@ -347,6 +390,7 @@ class DataInterpretationSessionState:
     ) -> None:
         """Store lifecycle objects produced by reloading a recipe."""
         self._scan_results[scan.scan_id] = scan
+        self._recipe_paths_by_scan[scan.scan_id] = recipe_path
         self._candidates[candidate.candidate_id] = candidate
         self._previews[preview.preview_id] = preview
         self._validation_decisions[candidate.candidate_id] = decision
@@ -357,6 +401,10 @@ class DataInterpretationSessionState:
         self._latest_recipe_id = recipe.recipe_id
         self._latest_recipe_path = recipe_path
         self._advance_session_revision()
+
+    def reloaded_recipe_path(self, scan_id: str) -> str | None:
+        """Return the artifact that produced this scan, including older reviews."""
+        return self._recipe_paths_by_scan.get(scan_id)
 
     def resolve_scan(self, scan_id: str | None) -> ScanResult:
         """Return owned read-only state; mutations must use session mutators."""
@@ -546,6 +594,7 @@ class DataInterpretationSessionState:
         """Clear Data Interpretation lifecycle state."""
         had_lifecycle_state = any(
             (
+                self._edited_import,
                 self._scan_results,
                 self._candidates,
                 self._previews,
@@ -562,7 +611,9 @@ class DataInterpretationSessionState:
         )
         if advance_generation:
             self._session_generation += 1
+        self._edited_import = None
         self._scan_results.clear()
+        self._recipe_paths_by_scan.clear()
         self._candidates.clear()
         self._previews.clear()
         self._validation_decisions.clear()
@@ -577,7 +628,26 @@ class DataInterpretationSessionState:
         if advance_generation or had_lifecycle_state:
             self._advance_session_revision()
 
-    def invalidate_for_legacy_raw_mutation(self) -> bool:
+    def import_replay_source(self) -> ImportReplaySource | None:
+        """Read the committed origin even after table edits retire the active review."""
+        if self._edited_import is not None:
+            return self._edited_import
+        applied = self._latest_applied()
+        if applied is None:
+            return None
+        candidate = self._candidates.get(applied.candidate_id)
+        scan = self._scan_results.get(candidate.scan_id) if candidate else None
+        if candidate is None or scan is None:
+            return None
+        return ImportReplaySource(
+            applied,
+            candidate,
+            scan.source_kind,
+            scan.source_hint,
+            self.reloaded_recipe_path(candidate.scan_id),
+        )
+
+    def invalidate_for_legacy_raw_mutation(self, edit: TableEdit | None = None) -> bool:
         """Drop interpretation truth that no longer describes the active raw data."""
         had_lifecycle_state = any(
             (
@@ -595,7 +665,12 @@ class DataInterpretationSessionState:
                 self._latest_recipe_path,
             )
         )
+        origin = self.import_replay_source() if edit is not None else None
         self.clear(advance_generation=had_lifecycle_state)
+        if origin is not None and edit is not None:
+            self._edited_import = replace(
+                origin, table_edits=(*origin.table_edits, deepcopy(edit))
+            )
         return had_lifecycle_state
 
     def record_label_import_for_recipe(
@@ -1717,6 +1792,11 @@ class DataInterpretationSessionState:
                 str(item.get("path") or "")
                 for item in previous_files
                 if item.get("role") == "bids_events_json"
+            ],
+            bids_eeg_json_files=[
+                str(item.get("path") or "")
+                for item in previous_files
+                if item.get("role") == "bids_eeg_json"
             ],
             bids_channels_files=[
                 str(item.get("path") or "")

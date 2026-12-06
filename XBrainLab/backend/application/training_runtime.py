@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.training_manager import (
+    CompletedStudyTraining,
     PostTrainingSaliencyTerminalDeliveryState,
 )
 from XBrainLab.backend.training_state_contract import (
@@ -200,6 +201,11 @@ class _TrainingManagerRuntimePort(Protocol):
     def capture_training_read_boundary(self) -> TrainingReadBoundary: ...
 
     def training_snapshot_read(self) -> AbstractContextManager[None]: ...
+    def replace_study_training(
+        self,
+        expected: TrainingPipelineMutationBoundary,
+        replacement: CompletedStudyTraining | None,
+    ) -> AbstractContextManager[CompletedStudyTraining]: ...
 
     def stop_training_if_present(
         self,
@@ -300,6 +306,23 @@ class StudyTrainingRuntime:
             training_option=configuration.training_option,
             model_holder=configuration.model_holder,
         )
+
+    def replace_study_training(
+        self, replacement: CompletedStudyTraining | None = None
+    ) -> AbstractContextManager[CompletedStudyTraining]:
+        boundary = self.begin_downstream_replacement()
+        if replacement is None and (
+            (
+                boundary.read_boundary.trainer_identity is not None
+                and not boundary.terminal_outcome.successful
+            )
+            or boundary.saliency_status.phase
+            not in (PostTrainingSaliencyPhase.IDLE, PostTrainingSaliencyPhase.SUCCEEDED)
+        ):
+            raise PreconditionError(
+                "Training and saliency must finish successfully before applying."
+            )
+        return self._manager.replace_study_training(boundary, replacement)
 
     def configuration_snapshot(self) -> TrainingConfigurationSnapshot:
         """Detach saliency settings while preserving configured object identity."""

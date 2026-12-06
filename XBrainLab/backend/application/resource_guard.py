@@ -28,6 +28,7 @@ from .data_interpretation_bids_resources import is_bids_events_json_sidecar
 from .data_interpretation_formats import (
     is_bids_metadata_table,
 )
+from .data_interpretation_path_identity import resolved_path_identity
 from .eeglab_set_preflight import (
     MAT_COMPRESSED_HEADER_BUDGET_BYTES,
     EeglabSetHeaderInspection,
@@ -2144,7 +2145,7 @@ def _path_size(path: str) -> int:
 
 
 def _path_key(path: Path) -> str:
-    return os.path.normcase(str(path.expanduser().resolve(strict=False)))
+    return resolved_path_identity(path)
 
 
 def _deduplicated_resource_paths(paths: Iterable[str]) -> list[str]:
@@ -2156,7 +2157,7 @@ def _deduplicated_resource_paths(paths: Iterable[str]) -> list[str]:
         if not text:
             continue
         path = Path(text).expanduser()
-        normalized = os.path.normcase(str(path.resolve(strict=False)))
+        normalized = resolved_path_identity(path)
         if normalized in seen:
             continue
         seen.add(normalized)

@@ -72,7 +72,9 @@ from .data_interpretation_discovery_preparation import (
 )
 from .data_interpretation_path_identity import (
     CanonicalPathIdentityScope,
+    lexical_path_identity,
     normalized_path_identity,
+    resolved_path_identity,
 )
 from .data_interpretation_placement import placement_blocked_reasons
 from .data_interpretation_recipe import (
@@ -91,6 +93,7 @@ from .data_interpretation_scan import (
 from .data_interpretation_state import (
     DataInterpretationSessionState,
     StagedInterpretationSessionState,
+    TableEdit,
 )
 from .errors import (
     ApplicationError,
@@ -1138,7 +1141,7 @@ class DataInterpretationCommandService:
         root = str(candidate.bids.get("root") or candidate.source_path).strip()
         if not root:
             return "The reviewed BIDS dataset root is no longer available."
-        cache_key = os.path.normcase(str(Path(root).expanduser().resolve(strict=False)))
+        cache_key = resolved_path_identity(root)
         index = self._bids_dataset_indexes.get(cache_key)
         if index is None or not index.matches_root(root) or not index.is_current():
             return (
@@ -1647,9 +1650,7 @@ class DataInterpretationCommandService:
             return self._bids_index_for_source(source_path)
         if normalized_hint != "auto":
             return None
-        cache_key = os.path.normcase(
-            str(Path(source_path).expanduser().resolve(strict=False))
-        )
+        cache_key = resolved_path_identity(source_path)
         cached = self._bids_dataset_indexes.get(cache_key)
         if cached is not None and cached.is_current():
             return cached
@@ -1662,7 +1663,7 @@ class DataInterpretationCommandService:
 
     def _bids_index_for_source(self, source_path: str) -> BidsDatasetIndex:
         path = Path(source_path).expanduser()
-        cache_key = os.path.normcase(str(path.resolve(strict=False)))
+        cache_key = resolved_path_identity(path)
         cached = self._bids_dataset_indexes.get(cache_key)
         if cached is not None and cached.matches_root(path) and cached.is_current():
             return cached
@@ -1678,7 +1679,7 @@ class DataInterpretationCommandService:
         if index is None:
             return
         for path in (index.selection_root, index.root):
-            cache_key = os.path.normcase(path)
+            cache_key = lexical_path_identity(path)
             self._bids_dataset_indexes[cache_key] = index
         while len({item.root for item in self._bids_dataset_indexes.values()}) > 4:
             self._bids_dataset_indexes.pop(next(iter(self._bids_dataset_indexes)))
@@ -2212,7 +2213,7 @@ class DataInterpretationCommandService:
             candidate=candidate,
             preview=preview,
             decision=decision,
-            recipe_path=command.recipe_path,
+            recipe_path=recipe_path,
         )
         return (
             "Interpretation recipe reloaded for review.",
@@ -2303,9 +2304,9 @@ class DataInterpretationCommandService:
         self.state.clear()
         self._clear_resource_receipts()
 
-    def invalidate_for_legacy_raw_mutation(self) -> bool:
+    def invalidate_for_legacy_raw_mutation(self, edit: TableEdit | None = None) -> bool:
         """Invalidate reviewed import truth after a compatibility raw edit."""
-        invalidated = self.state.invalidate_for_legacy_raw_mutation()
+        invalidated = self.state.invalidate_for_legacy_raw_mutation(edit)
         self._clear_resource_receipts()
         return invalidated
 

@@ -51,6 +51,34 @@ from XBrainLab.backend.training import Trainer
 THREAD_WATCHDOG_SECONDS = 5.0
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        PreprocessCommand("bandpass", low_freq=40, high_freq=1),
+        PreprocessCommand("bandpass", low_freq=4, high_freq=4),
+        PreprocessCommand("resample", rate=0),
+        PreprocessCommand("standard", low_freq=40, high_freq=1),
+        PreprocessCommand("standard", rate=0),
+    ],
+)
+def test_invalid_frequency_preserves_signal_and_history(command):
+    study = Study()
+    raw = _minimal_raw(Path("input.fif"))
+    study.set_loaded_data_list([raw], force_update=True)
+    service = ApplicationService(study)
+    try:
+        original = study.preprocessed_data_list[0]
+        samples = original.get_mne().get_data().copy()
+        result = service.execute(command)
+        assert result.error_type is ErrorType.PRECONDITION
+        assert study.preprocessed_data_list[0] is original
+        assert original.get_sfreq() == 100
+        assert original.get_preprocess_history() == []
+        np.testing.assert_array_equal(original.get_mne().get_data(), samples)
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize("frequency", (50.0, 60.0))
 def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     frequency: float,

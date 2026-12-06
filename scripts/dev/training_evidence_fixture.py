@@ -64,7 +64,7 @@ def verify_real_training_artifacts(output_root: Path) -> None:
     ):
         raise RuntimeError("training artifact has no completed epoch metrics")
     checkpoint = artifact_dir / f"Epoch-{epoch}-model"
-    if not checkpoint.is_file() or not load_model_state_dict(checkpoint):
+    if not load_model_state_dict(checkpoint):
         raise RuntimeError("training checkpoint could not be safely reloaded")
     evaluation = EvalRecord.load(str(artifact_dir))
     if (
