@@ -27,6 +27,9 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.data_interpretation_apply import (
+    DataInterpretationApplyService,
+)
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
 )
@@ -351,28 +354,15 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
     if mutation_phase == "before_apply":
         _mutate_file_same_size(label_path)
     else:
-        interpretation = service.interpretation
-        original_detached_copy = interpretation.apply_service.detached_copy
+        original_apply = DataInterpretationApplyService.apply_label_carriers
 
-        def detached_copy(*args: Any, **kwargs: Any) -> Any:
-            detached = original_detached_copy(*args, **kwargs)
-            original_apply = detached.apply_label_carriers
-
-            def apply_then_mutate(
-                *apply_args: Any,
-                **apply_kwargs: Any,
-            ) -> dict[str, Any]:
-                result = original_apply(*apply_args, **apply_kwargs)
-                _mutate_file_same_size(label_path)
-                return result
-
-            detached.apply_label_carriers = apply_then_mutate
-            return detached
+        def apply_then_mutate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_apply(*args, **kwargs)
+            _mutate_file_same_size(label_path)
+            return result
 
         monkeypatch.setattr(
-            interpretation.apply_service,
-            "detached_copy",
-            detached_copy,
+            DataInterpretationApplyService, "apply_label_carriers", apply_then_mutate
         )
 
     rejected = service.execute(
@@ -987,6 +977,7 @@ def test_cancelled_command_fails_closed_when_rollback_state_does_not_match(
 
 def test_failed_replacement_restores_raw_interpretation_and_recipe(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_source = tmp_path / "old_source"
     new_source = tmp_path / "new_source"
@@ -1048,16 +1039,11 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     )
     service.execute(ValidateInterpretationCommand())
     interpretation = service.interpretation
-    original_detached_copy = interpretation.apply_service.detached_copy
-
-    def _failing_detached_copy(*args, **kwargs):
-        detached = original_detached_copy(*args, **kwargs)
-        detached.apply_candidate_metadata_to_loaded_data = MagicMock(
-            side_effect=RuntimeError("replacement metadata failed"),
-        )
-        return detached
-
-    interpretation.apply_service.detached_copy = _failing_detached_copy
+    monkeypatch.setattr(
+        DataInterpretationApplyService,
+        "apply_candidate_metadata_to_loaded_data",
+        MagicMock(side_effect=RuntimeError("replacement metadata failed")),
+    )
 
     failed = service.execute(ApplyInterpretationCommand(confirmed=True))
 

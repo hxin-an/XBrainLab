@@ -1,7 +1,9 @@
+from dataclasses import replace
 from pathlib import Path
 
 import mne
 import numpy as np
+import pytest
 
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
@@ -18,35 +20,45 @@ from XBrainLab.backend.load_data.candidate import (
 from XBrainLab.backend.load_data.label_carriers import (
     review_label_carriers,
 )
-from XBrainLab.backend.load_data.label_import import (
-    LabelImportService,
-    LabelPayload,
+from XBrainLab.backend.load_data.metadata import metadata_for_file
+
+
+@pytest.mark.parametrize(
+    "reviewed_file, expected",
+    [
+        ("sub-02/recording.fif", ["0", "02"]),
+        ("sub-03/recording.fif", ["0", "0"]),
+        ("recording.fif", ["0", "0"]),
+    ],
 )
-
-
-class _RealLabelDataset:
-    def __init__(self, loaded: list[Raw]) -> None:
-        self.loaded = loaded
-        self.label_import = LabelImportService()
-
-    def get_loaded_data_list(self) -> list[Raw]:
-        return self.loaded
-
-    def apply_labels_batch(
-        self,
-        target_files: list[Raw],
-        label_map: dict[str, LabelPayload],
-        file_mapping: dict[str, str],
-        mapping: dict[object, str],
-        selected_event_names: set[str] | None = None,
-    ) -> int:
-        return self.label_import.apply_labels_batch_checked(
-            target_files,
-            label_map,
-            file_mapping,
-            mapping,
-            selected_event_names,
-        )
+def test_apply_metadata_never_crosses_recordings_with_the_same_basename(
+    tmp_path: Path, reviewed_file: str, expected: list[str]
+) -> None:
+    paths = [tmp_path / folder / "recording.fif" for folder in ("sub-01", "sub-02")]
+    signals = mne.io.RawArray(
+        np.zeros((1, 16)), mne.create_info(["Cz"], 100, "eeg"), verbose=False
+    )
+    recordings = [Raw(str(path), signals) for path in paths]
+    metadata = metadata_for_file(paths[1], tmp_path, "bids")
+    metadata = replace(
+        metadata,
+        file=str(tmp_path / reviewed_file) if "/" in reviewed_file else reviewed_file,
+    )
+    candidate = InterpretationCandidate(
+        candidate_id="candidate-1",
+        scan_id="scan-1",
+        source_path=str(tmp_path),
+        source_kind="bids",
+        selected_eeg_files=list(map(str, paths)),
+        metadata=[metadata],
+    )
+    service = DataInterpretationApplyService(
+        recordings,
+        data_filepath=lambda row: row.get_filepath(),
+        record_label_import=lambda **_kwargs: None,
+    )
+    service.apply_candidate_metadata_to_loaded_data(candidate)
+    assert [row.get_subject_name() for row in recordings] == expected
 
 
 def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_events(
@@ -93,9 +105,8 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
         str(eeg),
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
-    dataset = _RealLabelDataset([raw])
     service = DataInterpretationApplyService(
-        dataset,
+        [raw],
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
@@ -186,7 +197,7 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
     service = DataInterpretationApplyService(
-        _RealLabelDataset([raw]),
+        [raw],
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
@@ -263,7 +274,7 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
     service = DataInterpretationApplyService(
-        _RealLabelDataset([raw]),
+        [raw],
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )

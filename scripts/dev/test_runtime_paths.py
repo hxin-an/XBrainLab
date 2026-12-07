@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import tempfile
 from hashlib import sha256
 from pathlib import Path
@@ -18,7 +19,8 @@ def select_test_temp_root(repo_root: Path) -> Path:
     resolved_repo = repo_root.resolve()
     shared_memory_root = Path("/dev/shm")  # noqa: S108 - bounded WSL tmpfs
     if (
-        os.environ.get("WSL_DISTRO_NAME")
+        sys.platform == "linux"
+        and os.environ.get("WSL_DISTRO_NAME")
         and shared_memory_root.is_dir()
         and os.access(shared_memory_root, os.W_OK)
     ):

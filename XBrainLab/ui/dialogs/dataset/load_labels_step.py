@@ -16,25 +16,25 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.components.presentation import ElidingLabel
-from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost, is_file_source
 
 
 class LoadLabelsStepMixin(WizardStepHost):
     """Render and mutation helpers for the Load Labels step."""
 
     def _add_label_source_rows(self, layout: QVBoxLayout) -> None:
-        carriers = self._label_carrier_preview_rows()
+        carriers = self._label_sources.visible_carriers()
         unmatched_file_sources = [
             source
             for source in self._label_sources.extra_sources
-            if self._looks_like_file(source)
-            and not self._source_has_visible_label_carrier(source)
+            if is_file_source(source)
+            and not self._label_sources.has_visible_carrier(source)
         ]
         dense_rows = len(carriers) + len(unmatched_file_sources) > 6
         folder_sources = [
             source
             for source in self._label_sources.extra_sources
-            if not self._looks_like_file(source)
+            if not is_file_source(source)
         ]
         for source in folder_sources:
             layout.addWidget(self._source_scope_row(source))
@@ -122,60 +122,6 @@ class LoadLabelsStepMixin(WizardStepHost):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _label_carrier_preview_rows(
-        self,
-        *,
-        include_excluded: bool = False,
-    ) -> list[dict[str, Any]]:
-        if "label_carrier_preview" in self.preview:
-            carriers = self.preview.get("label_carrier_preview")
-        else:
-            carriers = [
-                {
-                    "name": Path(str(carrier)).name,
-                    "path": str(carrier),
-                    "source_kind": "auto",
-                }
-                for carrier in self.scan_result.get("label_carriers", []) or []
-            ]
-        if not isinstance(carriers, list):
-            return []
-        result: list[dict[str, Any]] = []
-        for carrier in carriers:
-            if not isinstance(carrier, dict):
-                continue
-            carrier_path = str(carrier.get("path") or "").strip()
-            if (
-                carrier_path
-                and not include_excluded
-                and self._is_label_carrier_excluded(carrier_path)
-            ):
-                continue
-            result.append(carrier)
-        return result
-
-    def _source_has_visible_label_carrier(self, source: str) -> bool:
-        if not self._looks_like_file(source):
-            return False
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return False
-        for carrier in self._label_carrier_preview_rows():
-            carrier_path = str(carrier.get("path") or "").strip()
-            if (
-                carrier_path
-                and self._normalized_label_source_key(carrier_path) == source_key
-            ):
-                return True
-            source_location = str(carrier.get("source_location") or "").strip()
-            if (
-                source_location
-                and self._looks_like_file(source_location)
-                and self._normalized_label_source_key(source_location) == source_key
-            ):
-                return True
-        return False
-
     def _source_scope_row(self, source: str) -> QFrame:
         row = QFrame()
         row.setObjectName("DataImportSourceScopeRow")
@@ -259,98 +205,20 @@ class LoadLabelsStepMixin(WizardStepHost):
         return row
 
     def _remove_label_source(self, source: str) -> None:
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return
-        before = list(self._label_sources.extra_sources)
-        self._label_sources.extra_sources = [
-            item
-            for item in self._label_sources.extra_sources
-            if self._normalized_label_source_key(item) != source_key
-        ]
-        if self._label_sources.extra_sources == before:
-            return
-        self._exclude_carriers_from_source(source)
-        self._set_skip_labels(False)
-        self._refresh_label_source_rows()
-        self._sync_steps_after_label_source_change()
-        self.label_sources_label.setText("Removed label source.")
-        self.label_sources_label.setVisible(True)
-        self._sync_scroll_policy()
+        if self._label_sources.remove_source(source):
+            self._refresh_after_label_removal("Removed label source.")
 
     def _remove_label_carrier(self, carrier_path: str) -> None:
-        carrier = str(carrier_path).strip()
-        if not carrier:
-            return
-        changed = False
-        if self._label_sources.exclude_carrier(carrier):
-            changed = True
-        if self._remove_empty_label_sources_after_carrier_exclusion(carrier):
-            changed = True
-        if not changed:
-            return
+        if self._label_sources.remove_carrier(carrier_path):
+            self._refresh_after_label_removal("Removed label file.")
+
+    def _refresh_after_label_removal(self, message: str) -> None:
         self._set_skip_labels(False)
         self._refresh_label_source_rows()
         self._sync_steps_after_label_source_change()
-        self.label_sources_label.setText("Removed label file.")
+        self.label_sources_label.setText(message)
         self.label_sources_label.setVisible(True)
         self._sync_scroll_policy()
-
-    def _remove_empty_label_sources_after_carrier_exclusion(
-        self,
-        carrier_path: str,
-    ) -> bool:
-        if not self._label_sources.extra_sources:
-            return False
-        removed_key = self._normalized_label_source_key(carrier_path)
-        if not removed_key:
-            return False
-        before = list(self._label_sources.extra_sources)
-        kept_sources: list[str] = []
-        for source in self._label_sources.extra_sources:
-            if not self._label_source_covers_carrier(source, carrier_path):
-                kept_sources.append(source)
-                continue
-            if self._looks_like_file(source):
-                continue
-            if self._label_source_has_other_active_carriers(source, removed_key):
-                kept_sources.append(source)
-        self._label_sources.extra_sources = kept_sources
-        return self._label_sources.extra_sources != before
-
-    def _label_source_covers_carrier(self, source: str, carrier_path: str) -> bool:
-        source_key = self._normalized_label_source_key(source)
-        carrier_key = self._normalized_label_source_key(carrier_path)
-        if not source_key or not carrier_key:
-            return False
-        if self._looks_like_file(source):
-            return source_key == carrier_key
-        carrier_parent_key = self._normalized_label_source_key(
-            Path(carrier_path).parent.as_posix()
-        )
-        return source_key == carrier_parent_key
-
-    def _label_source_has_other_active_carriers(
-        self,
-        source: str,
-        removed_key: str,
-    ) -> bool:
-        for carrier in self._label_carrier_preview_rows(include_excluded=True):
-            carrier_path = str(carrier.get("path") or "").strip()
-            carrier_key = self._normalized_label_source_key(carrier_path)
-            if not carrier_path or carrier_key == removed_key:
-                continue
-            if self._is_label_carrier_excluded(carrier_path):
-                continue
-            if self._carrier_belongs_to_source(carrier, source):
-                return True
-        return False
-
-    def _exclude_carriers_from_source(self, source: str) -> None:
-        for carrier in self._label_carrier_preview_rows():
-            carrier_path = str(carrier.get("path") or "").strip()
-            if carrier_path and self._carrier_belongs_to_source(carrier, source):
-                self._label_sources.exclude_carrier(carrier_path)
 
     def _refresh_label_detection(self) -> None:
         message = self._label_detection_text()
@@ -445,7 +313,3 @@ class LoadLabelsStepMixin(WizardStepHost):
             or ""
         ).strip()
         return Path(target).name if target else ""
-
-    @staticmethod
-    def _looks_like_file(path: str) -> bool:
-        return bool(Path(path).suffix)

@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
 from dataclasses import asdict, dataclass, is_dataclass
 from dataclasses import field as dc_field
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
-from .choices import nested_string_mapping, string_mapping
+from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
 from .metadata import (
     FileMetadataResolution,
     file_metadata_from_dict,
 )
+from .path_identity import file_choice_keys
 from .public_projection import (
     project_bids_review,
     project_label_carrier_plan,
@@ -338,10 +338,9 @@ def _metadata_overrides_from_recipe(
     metadata: list[FileMetadataResolution],
 ) -> dict[str, dict[str, str]]:
     overrides: dict[str, dict[str, str]] = {}
-    name_counts = Counter(Path(item.file).name.casefold() for item in metadata)
+    keys = file_choice_keys(item.file for item in metadata)
     for item in metadata:
-        name = Path(item.file).name
-        file_key = name if name and name_counts[name.casefold()] == 1 else item.file
+        file_key = keys[item.file]
         fields: dict[str, str] = {}
         for field_name in ("subject", "session", "task", "run"):
             field_value = getattr(item, field_name)
@@ -362,25 +361,13 @@ def _label_carrier_choices_from_recipe(
     label_imports: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     choices: dict[str, dict[str, Any]] = {}
-    field_map = {
-        "selected_target_file": "target_file",
-        "selected_label_field": "label_field",
-        "selected_anchor": "anchor",
-        "selected_duration_field": "duration_field",
-        "time_model": "time_model",
-        "sample_index_base": "sample_index_base",
-        "sample_index_origin": "sample_index_origin",
-        "placement_method": "placement_method",
-        "granularity": "granularity",
-        "role": "role",
-    }
     for carrier in label_carrier_plan:
         path = str(carrier.get("path") or "").strip()
         if not path:
             continue
         carrier_choices: dict[str, Any] = {
             choice_key: str(carrier.get(recipe_key) or "").strip()
-            for recipe_key, choice_key in field_map.items()
+            for choice_key, recipe_key in CARRIER_CHOICE_FIELDS.items()
             if str(carrier.get(recipe_key) or "").strip()
         }
         target_files = [

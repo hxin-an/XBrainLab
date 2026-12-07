@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import mne
 import numpy as np
@@ -1097,11 +1096,9 @@ def test_apply_interpretation_blocks_sequence_label_apply_count_mismatch(
     service = ApplicationService(Study())
     raw = _raw_with_event_codes(eeg_path, [768, 768])
     _use_test_raw_factory(service, raw)
-    label_service = MagicMock()
-    label_service.apply_labels_batch_checked.return_value = 0
     monkeypatch.setattr(
-        "XBrainLab.backend.load_data.label_import.LabelImportService",
-        lambda: label_service,
+        "XBrainLab.backend.load_data.label_import.LabelImportService.apply_labels_batch_checked",
+        lambda *_args: 0,
     )
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))

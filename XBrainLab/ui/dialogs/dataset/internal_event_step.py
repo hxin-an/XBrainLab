@@ -377,28 +377,12 @@ class InternalEventStepMixin(WizardStepHost):
         return self._is_bids_source() and bool(self._bids_event_carriers())
 
     def _bids_event_carriers(self) -> list[dict[str, Any]]:
-        carriers: list[dict[str, Any]] = []
-        preview_carriers = self.preview.get("label_carrier_preview") or []
-        if isinstance(preview_carriers, list):
-            carriers.extend(
-                dict(item)
-                for item in preview_carriers
-                if isinstance(item, dict)
-                and str(item.get("format") or "") == "BIDS events"
-            )
-        carriers.extend(
-            dict(original)
-            for original in self._carrier_plans.values()
-            if str(original.get("format") or "") == "BIDS events"
-        )
-        unique: dict[str, dict[str, Any]] = {}
-        for carrier in carriers:
-            key = str(carrier.get("path") or carrier.get("name") or "").strip()
-            if key and self._is_label_carrier_excluded(key):
-                continue
-            if key and key not in unique:
-                unique[key] = carrier
-        return list(unique.values())
+        return [
+            row
+            for row in self._label_sources.visible_carriers()
+            if row.get("format") == "BIDS events"
+            and (row.get("path") or row.get("name"))
+        ]
 
     def _event_rules_table(
         self,

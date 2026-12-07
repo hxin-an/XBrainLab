@@ -426,9 +426,7 @@ class ReviewImportStepMixin(WizardStepHost):
         )
         label_paths = set()
         if use_label_files:
-            for key in self._carrier_plans:
-                if key and not self._is_label_carrier_excluded(key):
-                    label_paths.add(normalized_path_identity(key))
+            label_paths = {normalized_path_identity(key) for key in self._carrier_plans}
         associated_paths = eeg_paths | label_paths
         associated_stems = associated_paths | {
             splitext(path)[0] for path in associated_paths
@@ -465,7 +463,7 @@ class ReviewImportStepMixin(WizardStepHost):
             }.get(role, "EEG data")
             if item == "Label source" and (
                 self._label_sources.skip_labels
-                or self._is_label_carrier_excluded(str(capability.get("path") or ""))
+                or self._label_sources.is_excluded(str(capability.get("path") or ""))
             ):
                 continue
             by_item[item].append(capability)
@@ -537,10 +535,9 @@ class ReviewImportStepMixin(WizardStepHost):
             and not self._label_sources.skip_labels
         ):
             return
-        for path, carrier in self._carrier_plans.items():
+        for path, draft in self._carrier_plans.items():
+            carrier = draft.original
             if carrier.get("format") != "BIDS events":
-                continue
-            if self._is_label_carrier_excluded(path):
                 continue
             name = str(carrier.get("name") or Path(path).name)
             sidecar = carrier.get("events_json_sidecar_present")
@@ -654,14 +651,10 @@ class ReviewImportStepMixin(WizardStepHost):
         return bool(self._selected_eeg_file_names()) and not result.complete
 
     def _loaded_label_pairing_result(self) -> LabelPairingResult:
-        plans: list[dict[str, Any]] = []
-        for carrier_key, original in self._carrier_plans.items():
-            if self._is_label_carrier_excluded(carrier_key):
-                continue
-            plan = dict(original)
-            plan["path"] = carrier_key
-            plan["selected_target_file"] = self._carrier_targets[carrier_key]
-            plans.append(plan)
+        plans = [
+            {**draft.original, "path": key, "selected_target_file": draft.target}
+            for key, draft in self._carrier_plans.items()
+        ]
         return resolve_label_file_pairing(plans, self._selected_eeg_file_names())
 
     def _has_unresolved_required_decisions(self) -> bool:
@@ -916,11 +909,7 @@ class ReviewImportStepMixin(WizardStepHost):
         return f"{number:.1f} {unit}"
 
     def _active_label_carrier_count(self) -> int:
-        return sum(
-            1
-            for carrier_key in self._carrier_plans
-            if not self._is_label_carrier_excluded(carrier_key)
-        )
+        return len(self._carrier_plans)
 
     def _populate_review_action_cards(self) -> None:
         rows = merge_review_rows(self._primary_review_rows())

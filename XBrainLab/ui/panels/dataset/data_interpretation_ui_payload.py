@@ -70,40 +70,29 @@ def merge_interpretation_choices(
         "label_carrier_choices",
         "label_carrier_remap",
     )
-    if not any(key in updates for key in label_choice_keys):
-        for key, value in updates.items():
-            if key == "metadata_overrides" and isinstance(value, dict):
-                previous = merged.get(key)
-                merged[key] = {
-                    **(previous if isinstance(previous, dict) else {}),
-                    **value,
-                }
-            else:
-                merged[key] = value
-        return merged
-
-    previous_carrier_choices = merged.get("label_carrier_choices")
-    for key in label_choice_keys:
-        merged.pop(key, None)
-
     skip_labels = bool(updates.get("skip_labels"))
     label_carrier = str(updates.get("label_carrier") or "").strip()
-    if skip_labels or label_carrier == "embedded_events":
-        for key in (
-            "required_label_carriers",
-            "label_carrier_choices",
-            "label_carrier_remap",
-            "excluded_label_carriers",
-        ):
+    previous_carrier_choices = merged.get("label_carrier_choices")
+    if any(key in updates for key in label_choice_keys):
+        for key in label_choice_keys:
             merged.pop(key, None)
-    if skip_labels or label_carrier != "embedded_events":
-        for key in (
-            "internal_event_selection",
-            "run_event_mappings",
-            "class_map",
-            "event_roles",
-        ):
-            merged.pop(key, None)
+
+        if skip_labels or label_carrier == "embedded_events":
+            for key in (
+                "required_label_carriers",
+                "label_carrier_choices",
+                "label_carrier_remap",
+                "excluded_label_carriers",
+            ):
+                merged.pop(key, None)
+        if skip_labels or label_carrier != "embedded_events":
+            for key in (
+                "internal_event_selection",
+                "run_event_mappings",
+                "class_map",
+                "event_roles",
+            ):
+                merged.pop(key, None)
 
     for key, value in updates.items():
         if key == "metadata_overrides" and isinstance(value, dict):

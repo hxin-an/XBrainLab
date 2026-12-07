@@ -35,6 +35,9 @@ from XBrainLab.backend.application import (
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.data_interpretation_apply import (
+    DataInterpretationApplyService,
+)
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
@@ -66,7 +69,6 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     imported_raw.get_filename.return_value = eeg_path.name
     imported_raw.get_filepath.return_value = str(eeg_path)
 
-    interpretation = service.interpretation
     _use_test_raw_factory(service, cast(Raw, imported_raw))
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
@@ -87,7 +89,7 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     service.dataset.notify = MagicMock(side_effect=RuntimeError("notify failed"))
 
     with patch.object(
-        type(interpretation.apply_service),
+        DataInterpretationApplyService,
         "apply_candidate_metadata_to_loaded_data",
         side_effect=RuntimeError("metadata write failed"),
     ):

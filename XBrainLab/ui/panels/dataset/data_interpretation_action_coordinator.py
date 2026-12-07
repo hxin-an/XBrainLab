@@ -835,6 +835,14 @@ class DataInterpretationActionCoordinator:
             "choices": dict(choices),
             "publication_generation": review_state.publication_generation,
         }
+        # The public summary abbreviates file names. Use the same candidate's
+        # metadata rows for editing so same-named recordings retain their identities.
+        metadata = review_state.candidate.get("metadata")
+        if metadata:
+            dialog_kwargs["preview"] = {
+                **review_state.preview,
+                "metadata_preview": metadata,
+            }
         if initial_step:
             dialog_kwargs["initial_step"] = initial_step
         dialog_class = self._preview_dialog_class()

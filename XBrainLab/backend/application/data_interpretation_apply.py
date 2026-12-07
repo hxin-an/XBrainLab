@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from numbers import Real
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -16,7 +16,6 @@ from XBrainLab.backend.dataset.recording import (
     Raw,
     normalize_source_content_identity,
 )
-from XBrainLab.backend.dataset.state import DatasetInterpretationPort
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
 from XBrainLab.backend.exceptions import (
     AtomicLabelApplyError,
@@ -39,7 +38,10 @@ from XBrainLab.backend.load_data.label_import import (
     LabelImportService,
 )
 from XBrainLab.backend.load_data.pairing import resolve_label_file_pairing
-from XBrainLab.backend.load_data.path_identity import normalized_path_identity
+from XBrainLab.backend.load_data.path_identity import (
+    bind_file_choices,
+    normalized_path_identity,
+)
 from XBrainLab.backend.utils.logger import logger
 
 from .commands import LabelImportPlan
@@ -97,12 +99,12 @@ class DataInterpretationApplyService:
 
     def __init__(
         self,
-        dataset_controller: DatasetInterpretationPort,
+        loaded_data: Sequence[Any],
         *,
         data_filepath: Callable[[Any], str],
         record_label_import: LabelImportRecorder,
     ) -> None:
-        self.dataset = dataset_controller
+        self._recordings = tuple(loaded_data)
         self._data_filepath = data_filepath
         self._record_label_import = record_label_import
 
@@ -111,16 +113,13 @@ class DataInterpretationApplyService:
         candidate: InterpretationCandidate,
     ) -> list[dict[str, str]]:
         """Mirror reviewed interpretation metadata onto loaded Raw wrappers."""
-        metadata_by_path = {
-            self._path_key(item.file): item for item in candidate.metadata
-        }
-        metadata_by_name = {Path(item.file).name: item for item in candidate.metadata}
+        paths = [self._safe_data_filepath(row) for row in self._recordings]
+        metadata_by_path = bind_file_choices(
+            {item.file: item for item in candidate.metadata}, paths
+        )
         updated: list[dict[str, str]] = []
-        for data in list(self.dataset.get_loaded_data_list() or []):
-            filepath = self._safe_data_filepath(data)
-            metadata = metadata_by_path.get(self._path_key(filepath))
-            if metadata is None:
-                metadata = metadata_by_name.get(Path(filepath).name)
+        for filepath, data in zip(paths, self._recordings, strict=True):
+            metadata = metadata_by_path.get(filepath)
             if metadata is None:
                 continue
 
@@ -139,19 +138,6 @@ class DataInterpretationApplyService:
             updated.append({"file": Path(filepath).name, **values})
 
         return updated
-
-    def detached_copy(
-        self,
-        dataset_controller: DatasetInterpretationPort,
-        *,
-        record_label_import: LabelImportRecorder,
-    ) -> DataInterpretationApplyService:
-        """Create the same apply policy over a detached Dataset holder."""
-        return type(self)(
-            dataset_controller,
-            data_filepath=self._data_filepath,
-            record_label_import=record_label_import,
-        )
 
     def bind_source_content_identity(
         self,
@@ -181,7 +167,7 @@ class DataInterpretationApplyService:
                 raise ValueError("Reviewed EEG content identity is invalid.") from exc
 
         bound: list[dict[str, Any]] = []
-        for data in list(self.dataset.get_loaded_data_list() or []):
+        for data in self._recordings:
             path = self._path_key(self._safe_data_filepath(data))
             identity = identity_by_path.get(path)
             if identity is None:
@@ -213,7 +199,7 @@ class DataInterpretationApplyService:
             return []
         return apply_bids_channel_review(
             review=review,
-            loaded_data=list(self.dataset.get_loaded_data_list() or []),
+            loaded_data=list(self._recordings),
             data_filepath=self._data_filepath,
         )
 
@@ -311,7 +297,7 @@ class DataInterpretationApplyService:
         else:
             mode = "sequence"
 
-        target_files = list(self.dataset.get_loaded_data_list() or [])
+        target_files = list(self._recordings)
         if not target_files:
             return {
                 "status": "skipped",
@@ -646,7 +632,7 @@ class DataInterpretationApplyService:
             ).items()
         }
         records: list[dict[str, Any]] = []
-        for data in list(self.dataset.get_loaded_data_list() or []):
+        for data in self._recordings:
             mark_gdf_rejected_trials(data)
             setter = getattr(data, "set_runtime_detail", None)
             if not callable(setter):
@@ -1117,6 +1103,7 @@ class DataInterpretationApplyService:
         ]
         if not applicable_targets:
             return 0
+        label_import = LabelImportService()
         if self._has_per_run_mapping(candidate, label_plans):
             plan_by_path = {
                 str(plan.get("path") or "").strip(): plan for plan in label_plans
@@ -1127,7 +1114,7 @@ class DataInterpretationApplyService:
                 carrier_path = applicable_file_mapping[data_path]
                 plan = plan_by_path.get(carrier_path, {})
                 count += int(
-                    self.dataset.apply_labels_batch(
+                    label_import.apply_labels_batch_checked(
                         [target],
                         {carrier_path: label_map[carrier_path]},
                         {data_path: carrier_path},
@@ -1137,7 +1124,7 @@ class DataInterpretationApplyService:
                 )
             return count
         return int(
-            self.dataset.apply_labels_batch(
+            label_import.apply_labels_batch_checked(
                 applicable_targets,
                 applicable_label_map,
                 applicable_file_mapping,

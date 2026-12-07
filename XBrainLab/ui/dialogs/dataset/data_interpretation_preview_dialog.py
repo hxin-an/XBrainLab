@@ -30,22 +30,26 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.load_data.choices import selected_event_roles
 from XBrainLab.backend.load_data.pairing import (
     resolve_label_file_pairing,
 )
 from XBrainLab.backend.load_data.path_identity import (
-    normalized_path_identity,
+    bind_file_choices,
+    file_choice_keys,
+    path_basename,
 )
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
     EventValueDecisionEditor,
 )
 from XBrainLab.ui.dialogs.dataset.internal_event_step import InternalEventStepMixin
+from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
 from XBrainLab.ui.dialogs.dataset.label_placement_step import LabelPlacementStepMixin
 from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStepMixin
 from XBrainLab.ui.dialogs.dataset.review_import_step import ReviewImportStepMixin
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
-from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState, is_file_source
 from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
 from XBrainLab.ui.styles.theme import Theme
 from XBrainLab.ui.table_sizing import scaled_column_widths
@@ -398,8 +402,7 @@ class DataInterpretationPreviewDialog(
             "Review",
         ]
         self._metadata_items: list[tuple[QTreeWidgetItem, dict[str, Any]]] = []
-        self._carrier_plans: dict[str, dict[str, Any]] = {}
-        self._carrier_targets: dict[str, str] = {}
+        self._carrier_plans: dict[str, CarrierPlacementDraft] = {}
         self._eeg_label_widgets: dict[str, QComboBox] = {}
         self._eeg_label_status_widgets: dict[str, QLabel] = {}
         self._eeg_file_remap_widgets: dict[str, QComboBox] = {}
@@ -423,16 +426,11 @@ class DataInterpretationPreviewDialog(
         self._updating_label_rule = False
         self._label_rule_controls_changed = False
         self._save_recipe_preference: bool | None = None
-        initial_label_sources = self._clean_label_sources(
-            self.scan_result.get("label_sources")
+        self._label_sources = LabelSourceState.from_review(
+            self.scan_result,
+            self.preview,
+            self._initial_choices,
         )
-        self._label_sources = LabelSourceState.from_initial_sources(
-            initial_label_sources
-        )
-        self._label_sources.excluded_carriers = self._clean_label_sources(
-            self._initial_choices.get("excluded_label_carriers")
-        )
-        self._label_sources.skip_labels = bool(self._initial_choices.get("skip_labels"))
         super().__init__(
             parent=parent,
             title="Import EEG Data",
@@ -1251,8 +1249,8 @@ class DataInterpretationPreviewDialog(
         self._prepare_table_combo(selector)
         selector.setToolTip("Choose the label file that applies to this EEG file.")
         selector.addItem("Choose label file", "")
-        for key, original in self._carrier_plans.items():
-            selector.addItem(self._label_file_display(original), key)
+        for key, draft in self._carrier_plans.items():
+            selector.addItem(self._label_file_display(draft.original), key)
         current_key = self._label_key_for_eeg(eeg_file)
         if current_key:
             index = selector.findData(current_key)
@@ -1262,19 +1260,19 @@ class DataInterpretationPreviewDialog(
 
     def _assign_label_to_eeg(self, eeg_file: str, selector: QComboBox) -> None:
         selected_key = str(selector.currentData() or "")
-        for key, target in self._carrier_targets.items():
+        for key, draft in self._carrier_plans.items():
             if key == selected_key:
-                self._carrier_targets[key] = eeg_file
-            elif target == eeg_file:
-                self._carrier_targets[key] = ""
+                draft.target = eeg_file
+            elif draft.target == eeg_file:
+                draft.target = ""
         self._refresh_pairing_status()
 
     def _label_key_for_eeg(self, eeg_file: str) -> str:
         return next(
             (
                 key
-                for key, target in self._carrier_targets.items()
-                if target == eeg_file
+                for key, draft in self._carrier_plans.items()
+                if draft.target == eeg_file
             ),
             "",
         )
@@ -1361,9 +1359,9 @@ class DataInterpretationPreviewDialog(
 
     def _unassigned_label_file_names(self) -> list[str]:
         result: list[str] = []
-        for carrier_key, original in self._carrier_plans.items():
-            target = self._carrier_targets[carrier_key]
-            if target:
+        for draft in self._carrier_plans.values():
+            original = draft.original
+            if draft.target:
                 continue
             result.append(self._label_file_display(original))
         return result
@@ -1757,7 +1755,7 @@ class DataInterpretationPreviewDialog(
             "save_recipe": self.save_recipe_check.isChecked(),
             "choices": choices,
         }
-        if self._label_sources.extra_sources != self._label_sources.initial_sources:
+        if self._label_sources.changed:
             result["label_sources"] = list(self._label_sources.extra_sources)
             result["label_sources_changed"] = True
         if self._resume_step_after_accept:
@@ -1771,25 +1769,11 @@ class DataInterpretationPreviewDialog(
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         return label
 
-    @staticmethod
-    def _clean_label_sources(values: Any) -> list[str]:
-        if not isinstance(values, list):
-            return []
-        result: list[str] = []
-        for value in values:
-            text = str(value).strip()
-            if text and text not in result:
-                result.append(text)
-        return result
-
-    def _label_sources_changed(self) -> bool:
-        return self._label_sources.label_sources_changed()
-
     def _label_detection_text(self) -> str:
         if (
             self._label_sources.skip_labels
             or self._label_sources.extra_sources
-            or self._label_carrier_preview_rows()
+            or self._label_sources.visible_carriers()
         ):
             return ""
         if self._has_internal_event_evidence():
@@ -1811,57 +1795,11 @@ class DataInterpretationPreviewDialog(
 
     def _user_label_source_row(self, source: str) -> tuple[str, str]:
         source_path = Path(source)
-        if not self._looks_like_file(source):
+        if not is_file_source(source):
             return "Loaded folder", f"Folder path: {source}"
         source_type = "File path"
         title = source_path.name or source
         return title, f"{source_type}: {source}"
-
-    @staticmethod
-    def _normalized_label_source_key(path: str) -> str:
-        return normalized_path_identity(path).rstrip("/")
-
-    def _auto_label_source_keys(self) -> tuple[set[str], set[str]]:
-        file_keys: set[str] = set()
-        folder_keys: set[str] = set()
-        for carrier in self._label_carrier_preview_rows():
-            carrier_path = str(carrier.get("path") or "").strip()
-            if carrier_path:
-                file_keys.add(self._normalized_label_source_key(carrier_path))
-                folder_keys.add(
-                    self._normalized_label_source_key(
-                        Path(carrier_path).parent.as_posix()
-                    )
-                )
-            source_location = str(carrier.get("source_location") or "").strip()
-            if source_location:
-                target = (
-                    file_keys if self._looks_like_file(source_location) else folder_keys
-                )
-                target.add(self._normalized_label_source_key(source_location))
-        return file_keys, folder_keys
-
-    def _user_label_source_keys(self) -> tuple[set[str], set[str]]:
-        file_keys: set[str] = set()
-        folder_keys: set[str] = set()
-        for source in self._label_sources.extra_sources:
-            key = self._normalized_label_source_key(source)
-            if not key:
-                continue
-            if self._looks_like_file(source):
-                file_keys.add(key)
-            else:
-                folder_keys.add(key)
-        return file_keys, folder_keys
-
-    def _is_label_carrier_excluded(self, carrier_path: str) -> bool:
-        key = self._normalized_label_source_key(carrier_path)
-        if not key:
-            return False
-        return any(
-            self._normalized_label_source_key(item) == key
-            for item in self._label_sources.excluded_carriers
-        )
 
     def _label_sources_need_rescan_before_matching(self) -> bool:
         if not hasattr(self, "step_stack"):
@@ -1869,145 +1807,7 @@ class DataInterpretationPreviewDialog(
         load_labels_index = self._step_titles.index("Load Labels")
         return (
             self.step_stack.currentIndex() == load_labels_index
-            and self._label_sources_changed()
-        )
-
-    def _initial_label_source_for(self, source: str) -> str:
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return ""
-        for initial_source in self._label_sources.initial_sources:
-            if self._normalized_label_source_key(initial_source) == source_key:
-                return initial_source
-        return ""
-
-    def _has_extra_label_source(self, source: str) -> bool:
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return False
-        return any(
-            self._normalized_label_source_key(item) == source_key
-            for item in self._label_sources.extra_sources
-        )
-
-    def _has_loaded_source_covering(self, source: str) -> bool:
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return False
-        source_parent_key = (
-            self._normalized_label_source_key(Path(source).parent.as_posix())
-            if self._looks_like_file(source)
-            else ""
-        )
-        for existing_source in self._label_sources.extra_sources:
-            existing_key = self._normalized_label_source_key(existing_source)
-            if not existing_key:
-                continue
-            if existing_key == source_key:
-                return True
-            if (
-                source_parent_key
-                and not self._looks_like_file(existing_source)
-                and existing_key == source_parent_key
-            ):
-                return True
-        return False
-
-    def _restore_excluded_label_source(self, source: str) -> bool:
-        if not self._label_sources.excluded_carriers:
-            return False
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return False
-        restored_keys: set[str] = set()
-        if self._looks_like_file(source):
-            restored_keys.add(source_key)
-        for carrier in self._label_carrier_preview_rows(include_excluded=True):
-            carrier_path = str(carrier.get("path") or "").strip()
-            if carrier_path and self._carrier_belongs_to_source(carrier, source):
-                restored_keys.add(self._normalized_label_source_key(carrier_path))
-        if not restored_keys:
-            return False
-        before = list(self._label_sources.excluded_carriers)
-        self._label_sources.excluded_carriers = [
-            item
-            for item in self._label_sources.excluded_carriers
-            if self._normalized_label_source_key(item) not in restored_keys
-        ]
-        return self._label_sources.excluded_carriers != before
-
-    def _restored_source_is_auto_detected(self, source: str) -> bool:
-        matching_carriers = [
-            carrier
-            for carrier in self._label_carrier_preview_rows(include_excluded=True)
-            if self._carrier_belongs_to_source(carrier, source)
-        ]
-        if not matching_carriers:
-            return False
-        carrier_sources = self.scan_result.get("label_carrier_sources")
-        if not isinstance(carrier_sources, dict):
-            carrier_sources = {}
-        for carrier in matching_carriers:
-            carrier_path = str(carrier.get("path") or "").strip()
-            source_kind = str(
-                carrier.get("source_kind")
-                or carrier_sources.get(carrier_path)
-                or "auto",
-            ).strip()
-            if source_kind != "auto":
-                return False
-        return True
-
-    def _carrier_belongs_to_source(
-        self,
-        carrier: dict[str, Any],
-        source: str,
-    ) -> bool:
-        source_key = self._normalized_label_source_key(source)
-        if not source_key:
-            return False
-        carrier_path = str(carrier.get("path") or "").strip()
-        if (
-            carrier_path
-            and self._normalized_label_source_key(carrier_path) == source_key
-        ):
-            return True
-        source_location = str(carrier.get("source_location") or "").strip()
-        if (
-            source_location
-            and self._normalized_label_source_key(source_location) == source_key
-        ):
-            return True
-        if carrier_path and not self._looks_like_file(source):
-            parent_key = self._normalized_label_source_key(
-                Path(carrier_path).parent.as_posix()
-            )
-            return parent_key == source_key
-        return False
-
-    def _is_duplicate_label_source(self, source: str) -> bool:
-        key = self._normalized_label_source_key(source)
-        if not key:
-            return False
-        auto_file_keys, auto_folder_keys = self._auto_label_source_keys()
-        user_file_keys, user_folder_keys = self._user_label_source_keys()
-        if self._looks_like_file(source):
-            parent_key = self._normalized_label_source_key(
-                Path(source).parent.as_posix()
-            )
-            return (
-                key in auto_file_keys
-                or key in user_file_keys
-                or parent_key in user_folder_keys
-            )
-        return (
-            key in auto_folder_keys
-            or key in user_folder_keys
-            or any(
-                self._normalized_label_source_key(Path(user_file).parent.as_posix())
-                == key
-                for user_file in user_file_keys
-            )
+            and self._label_sources.changed
         )
 
     def _add_label_file(self) -> None:
@@ -2033,40 +1833,23 @@ class DataInterpretationPreviewDialog(
         dialog.exec()
 
     def _add_label_sources(self, paths: list[str]) -> None:
-        changed = False
-        skipped_duplicate = False
-        restored_source = False
-        for path in paths:
-            text = str(path).strip()
-            if not text:
-                continue
-            if self._restore_excluded_label_source(text):
-                initial_source = self._initial_label_source_for(text)
-                if self._has_loaded_source_covering(text):
-                    pass
-                elif initial_source and not self._has_extra_label_source(
-                    initial_source
-                ):
-                    self._label_sources.extra_sources.append(initial_source)
-                elif not self._restored_source_is_auto_detected(
-                    text
-                ) and not self._has_extra_label_source(text):
-                    self._label_sources.extra_sources.append(text)
-                restored_source = True
-                changed = True
-                continue
-            if self._is_duplicate_label_source(text):
-                skipped_duplicate = True
-                if self._label_sources.skip_labels:
-                    changed = True
-                continue
-            self._label_sources.extra_sources.append(text)
-            changed = True
+        outcomes = {
+            self._label_sources.add_source(text)
+            for path in paths
+            if (text := str(path).strip())
+        }
+        skipped_duplicate = "duplicate" in outcomes
+        restored_source = "restored" in outcomes
+        changed = (
+            restored_source
+            or "added" in outcomes
+            or (skipped_duplicate and self._label_sources.skip_labels)
+        )
         if changed:
             if (
                 self._label_sources.skip_labels
                 and self._initial_choices.get("skip_labels")
-                and not self._label_sources_changed()
+                and not self._label_sources.changed
             ):
                 self._toggle_skip_labels()
                 return
@@ -2119,35 +1902,16 @@ class DataInterpretationPreviewDialog(
         self._apply_smart_parse_results(results)
 
     def _metadata_filepaths_for_smart_parse(self) -> list[str]:
-        paths: list[str] = []
-        scanned_files = [
-            str(path)
-            for path in self.scan_result.get("eeg_files", []) or []
-            if str(path).strip()
+        return [
+            original["source_file"]
+            for _, original in self._metadata_items
+            if original["source_file"]
         ]
-        by_name = {Path(path).name: path for path in scanned_files}
-        for tree_item, original in self._metadata_items:
-            file_text = str(original.get("file") or tree_item.text(0)).strip()
-            if not file_text:
-                continue
-            path = (
-                file_text
-                if Path(file_text).is_absolute()
-                else by_name.get(file_text, file_text)
-            )
-            if path not in paths:
-                paths.append(path)
-        return paths
 
     def _apply_smart_parse_results(self, results: dict[Any, Any]) -> None:
-        result_by_name = {
-            Path(str(path)).name: value for path, value in results.items()
-        }
+        by_path = bind_file_choices(results, self._metadata_filepaths_for_smart_parse())
         for tree_item, original in self._metadata_items:
-            file_text = str(original.get("file") or tree_item.text(0)).strip()
-            parsed = results.get(file_text)
-            if parsed is None:
-                parsed = result_by_name.get(Path(file_text).name)
+            parsed = by_path.get(original["source_file"])
             parsed_fields = self._normalized_smart_parse_fields(parsed)
             if not parsed_fields:
                 continue
@@ -2492,44 +2256,47 @@ class DataInterpretationPreviewDialog(
         return "Review status is unavailable."
 
     def _populate_files(self) -> None:
-        metadata_preview = self.preview.get("metadata_preview") or []
-        if isinstance(metadata_preview, list) and metadata_preview:
-            for item in metadata_preview:
-                if isinstance(item, dict):
-                    file_key = str(item.get("file") or "").strip()
-                    tree_item = QTreeWidgetItem(
-                        [
-                            file_key,
-                            self._staged_metadata_value(item, file_key, "subject"),
-                            self._staged_metadata_value(item, file_key, "session"),
-                            self._staged_metadata_value(item, file_key, "task"),
-                            self._staged_metadata_value(item, file_key, "run"),
-                        ],
-                    )
-                    tree_item.setFlags(tree_item.flags() | Qt.ItemFlag.ItemIsEditable)
-                    for column in range(1, 5):
-                        tree_item.setToolTip(
-                            column,
-                            self._field_tooltip(item, column),
-                        )
-                    self._metadata_items.append((tree_item, dict(item)))
-                    self.file_tree.addTopLevelItem(tree_item)
-            return
-
-        for file_path in self.scan_result.get("eeg_files", []) or []:
-            tree_item = QTreeWidgetItem([Path(str(file_path)).name, "", "", "", ""])
+        previews = self.preview.get("metadata_preview") or []
+        rows = (
+            [row for row in previews if isinstance(row, dict)]
+            if isinstance(previews, list)
+            else []
+        )
+        files = (
+            self.preview.get("selected_eeg_files", self.scan_result.get("eeg_files"))
+            or []
+        )
+        if not rows:
+            rows = [{"file": str(path)} for path in files]
+        # Older previews contain only names; resolve them only when unique.
+        keys = file_choice_keys(str(path) for path in files)
+        by_key = {short: path for path, short in keys.items()}
+        paths = [
+            by_key.get(str(row.get("file") or ""), str(row.get("file") or ""))
+            for row in rows
+        ]
+        export_keys = file_choice_keys(paths)
+        raw = self._initial_choices.get("metadata_overrides")
+        overrides = bind_file_choices(raw, paths) if isinstance(raw, dict) else {}
+        for row, path in zip(rows, paths, strict=True):
+            fields = overrides.get(path)
+            fields = fields if isinstance(fields, dict) else {}
+            field_names = ("subject", "session", "task", "run")
+            tree_item = QTreeWidgetItem(
+                [
+                    path_basename(path),
+                    *(
+                        str(fields.get(field) or "").strip()
+                        or self._field_value(row.get(field))
+                        for field in field_names
+                    ),
+                ]
+            )
             tree_item.setFlags(tree_item.flags() | Qt.ItemFlag.ItemIsEditable)
+            for column in range(1, 5):
+                tree_item.setToolTip(column, self._field_tooltip(row, column))
             self._metadata_items.append(
-                (
-                    tree_item,
-                    {
-                        "file": Path(str(file_path)).name,
-                        "subject": {},
-                        "session": {},
-                        "task": {},
-                        "run": {},
-                    },
-                )
+                (tree_item, {**row, "file": export_keys[path], "source_file": path})
             )
             self.file_tree.addTopLevelItem(tree_item)
 
@@ -2630,93 +2397,6 @@ class DataInterpretationPreviewDialog(
                     roles[code_text] = role_text
         return roles
 
-    def _staged_metadata_value(
-        self,
-        item: dict[str, Any],
-        file_key: str,
-        field: str,
-    ) -> str:
-        baseline = self._field_value(item.get(field))
-        raw_overrides = self._initial_choices.get("metadata_overrides")
-        if not isinstance(raw_overrides, dict):
-            return baseline
-        override = self._choice_for_source_key(raw_overrides, file_key)
-        if not isinstance(override, dict):
-            return baseline
-        value = str(override.get(field) or "").strip()
-        return value or baseline
-
-    @staticmethod
-    def _choice_for_source_key(values: dict[Any, Any], source_key: str) -> Any:
-        if source_key in values:
-            return values[source_key]
-        source_name = Path(source_key).name
-        name_matches = [
-            value for key, value in values.items() if Path(str(key)).name == source_name
-        ]
-        return name_matches[0] if len(name_matches) == 1 else None
-
-    def _staged_label_carrier_choices(
-        self,
-        carrier: dict[str, Any],
-    ) -> dict[str, Any]:
-        values = self._initial_choices.get("label_carrier_choices")
-        if not isinstance(values, dict):
-            return {}
-        carrier_key = str(carrier.get("path") or carrier.get("name") or "").strip()
-        staged = self._choice_for_source_key(values, carrier_key)
-        return dict(staged) if isinstance(staged, dict) else {}
-
-    def _carrier_plan_with_staged_choices(
-        self,
-        carrier: dict[str, Any],
-    ) -> dict[str, Any]:
-        plan = dict(carrier)
-        staged = self._staged_label_carrier_choices(carrier)
-        field_map = {
-            "target_file": "selected_target_file",
-            "label_field": "selected_label_field",
-            "anchor": "selected_anchor",
-            "duration_field": "selected_duration_field",
-            "target_event_codes": "selected_target_event_codes",
-        }
-        for key, value in staged.items():
-            if key == "value_decisions":
-                baseline = plan.get("value_decisions")
-                if not isinstance(baseline, dict) or not isinstance(value, dict):
-                    continue
-                decisions: dict[str, dict[str, Any]] = {
-                    str(raw_value): dict(decision)
-                    for raw_value, decision in baseline.items()
-                    if isinstance(decision, dict)
-                }
-                for raw_value, raw_choice in value.items():
-                    if not isinstance(raw_choice, dict):
-                        continue
-                    decision = decisions.get(str(raw_value))
-                    if decision is None:
-                        continue
-                    # Counts and provenance are backend evidence.  A reopened
-                    # dialog overlays only the semantic draft that awaits recheck.
-                    for semantic_key in (
-                        "role",
-                        "keep_event",
-                        "use_as_class",
-                        "class_name",
-                        "suggested_name",
-                        "decision_source",
-                    ):
-                        if semantic_key in raw_choice:
-                            decision[semantic_key] = raw_choice[semantic_key]
-                    # UI-only provenance: the visible semantics still await
-                    # backend revalidation even when the observed baseline was
-                    # already resolved.
-                    decision["_staged_user_choice"] = True
-                plan["value_decisions"] = decisions
-                continue
-            plan[field_map.get(str(key), str(key))] = value
-        return plan
-
     def _build_class_map_rows_widget(self) -> QWidget:
         container = QFrame()
         container.setObjectName("DataImportClassMapTable")
@@ -2755,20 +2435,44 @@ class DataInterpretationPreviewDialog(
         return str(item[0]).casefold()
 
     def _load_carrier_plans(self) -> None:
-        carriers = self._label_carrier_preview_rows()
+        carriers = self._label_sources.visible_carriers()
         suggestions = self._label_carrier_pairing_suggestions(carriers)
         available_targets = set(self._selected_eeg_file_names())
-        self._carrier_plans.clear()
-        self._carrier_targets.clear()
+        previous = self._carrier_plans
+        self._carrier_plans = {}
+        saved = self._initial_choices.get("label_carrier_choices")
+        saved = (
+            bind_file_choices(
+                saved,
+                (
+                    str(row.get("path") or row.get("name") or "").strip()
+                    for row in self._label_sources.all_carriers
+                ),
+            )
+            if isinstance(saved, dict)
+            else {}
+        )
+        edits = (
+            self.event_value_editor.changed_decisions_by_carrier()
+            if self.event_value_editor
+            else {}
+        )
         for carrier in carriers:
             key = str(carrier.get("path") or carrier.get("name") or "").strip()
             if not key:
                 continue
-            baseline = suggestions.get(key, "")
-            self._carrier_plans[key] = {**carrier, "_matched_eeg_text": baseline}
-            staged = self._carrier_plan_with_staged_choices(carrier)
-            target = str(staged.get("selected_target_file") or baseline).strip()
-            self._carrier_targets[key] = target if target in available_targets else ""
+            if key in previous:
+                draft = previous[key]
+                draft.overlay_value_decisions(edits.get(key))
+            else:
+                choices = saved.get(key)
+                draft = CarrierPlacementDraft.from_review(
+                    carrier,
+                    choices if isinstance(choices, dict) else {},
+                    suggestions.get(key, ""),
+                    available_targets,
+                )
+            self._carrier_plans[key] = draft
 
     @staticmethod
     def _field_value(value: Any) -> str:
@@ -2816,7 +2520,7 @@ class DataInterpretationPreviewDialog(
             choices["class_map"] = class_map
         event_roles = self._event_role_overrides()
         if using_internal_events:
-            event_roles.update(self._current_internal_event_roles())
+            event_roles.update(selected_event_roles(internal_event_selection))
         if event_roles:
             choices["event_roles"] = event_roles
         if self._label_sources.excluded_carriers:
@@ -2828,10 +2532,9 @@ class DataInterpretationPreviewDialog(
             choices["label_carrier"] = label_carrier_source
             if using_internal_events:
                 choices["internal_event_selection"] = internal_event_selection
-            for key in ("run_event_mappings",):
-                value = self._initial_choices.get(key)
-                if isinstance(value, dict) and value:
-                    choices[key] = dict(value)
+            run_mappings = self._initial_choices.get("run_event_mappings")
+            if isinstance(run_mappings, dict) and run_mappings:
+                choices["run_event_mappings"] = dict(run_mappings)
         if label_carrier_source != "embedded_events":
             required = self._initial_choices.get("required_label_carriers")
             if isinstance(required, list) and required:
@@ -2875,13 +2578,6 @@ class DataInterpretationPreviewDialog(
             "label_event_codes": selected,
             "not_label_event_codes": not_selected,
             "class_map": class_names,
-        }
-
-    def _current_internal_event_roles(self) -> dict[str, str]:
-        selection = self._current_internal_event_selection()
-        return {
-            **dict.fromkeys(selection["label_event_codes"], "class label"),
-            **dict.fromkeys(selection["not_label_event_codes"], "not a label"),
         }
 
     def _event_semantic_evidence(self) -> list[dict[str, Any]]:
@@ -3085,15 +2781,6 @@ class DataInterpretationPreviewDialog(
             if self.event_value_editor is not None
             else {}
         )
-        source_fields = {
-            "target_file": "_matched_eeg_text",
-            "label_field": "selected_label_field",
-            "anchor": "selected_anchor",
-            "granularity": "granularity",
-            "role": "role",
-            "placement_method": "placement_method",
-            "duration_field": "selected_duration_field",
-        }
         global_rules = {
             "label_field": self._combo_current_data(self.rule_label_field_combo),
             "anchor": self._placement_alignment(),
@@ -3107,81 +2794,28 @@ class DataInterpretationPreviewDialog(
             if placement == "eeg_event" and self._target_eeg_event_choices()
             else []
         )
-        for carrier_key, original in self._carrier_plans.items():
-            if self._is_label_carrier_excluded(carrier_key):
-                continue
-            baseline = {
-                key: str(original.get(field) or "").strip()
-                for key, field in source_fields.items()
-            }
-            staged = self._staged_label_carrier_choices(original)
-            current = {
-                key: str(staged.get(key, baseline[key]) or "").strip()
-                for key in global_rules
-            }
-            current["role"] = current["role"] or "external labels"
-            current.update(
-                (key, value)
-                for key, value in global_rules.items()
-                if self._should_use_global_label_rule(key, original)
-            )
-            current.update(
-                target_file=self._carrier_targets[carrier_key],
-                placement_method=placement,
-                duration_field=duration_field,
-            )
-            changed: dict[str, Any] = {
-                key: value
-                for key, value in current.items()
-                if value and value != baseline[key]
-            }
-            if carrier_key in value_decisions:
-                changed["value_decisions"] = value_decisions[carrier_key]
-            time_model = self._time_model_for_current_label_choice(original)
-            if (
-                placement == "time_field"
-                and time_model
-                and time_model != str(original.get("time_model") or "").strip()
+        for key, draft in self._carrier_plans.items():
+            rule = {}
+            if self._label_rule_controls_changed:
+                rule = global_rules
+            elif (
+                placement == "eeg_event"
+                and self._target_event_row(global_rules["anchor"])
+                and str(draft.original.get("selected_anchor") or "").strip()
+                in {"", "trial order"}
             ):
-                changed["time_model"] = time_model
-            original_codes = [
-                str(value).strip()
-                for value in original.get("selected_target_event_codes", [])
-                if str(value).strip()
-            ]
-            if target_event_codes and target_event_codes != original_codes:
-                changed["target_event_codes"] = target_event_codes
-                changed["anchor"] = target_event_codes[0]
-            if changed:
-                # A changed carrier is replayed as a complete placement rule.
-                # Preserve automatic pairing unless the target itself changed.
-                if time_model:
-                    changed["time_model"] = time_model
-                for key, value in current.items():
-                    if key != "target_file" and value:
-                        changed.setdefault(key, value)
-                choices[carrier_key] = changed
+                rule = {"anchor": global_rules["anchor"]}
+            changes = draft.edited_choices(
+                rule,
+                placement=placement,
+                duration_field=duration_field,
+                time_model=self._time_model_for_current_label_choice(draft.original),
+                target_codes=target_event_codes,
+                decisions=value_decisions.get(key),
+            )
+            if changes:
+                choices[key] = changes
         return choices
-
-    def _should_use_global_label_rule(
-        self,
-        choice_key: str,
-        original: dict[str, Any],
-    ) -> bool:
-        if choice_key == "target_file":
-            return False
-        if self._label_rule_controls_changed:
-            return True
-        if choice_key != "anchor":
-            return False
-        if self._placement_method != "eeg_event":
-            return False
-        current = self._placement_alignment()
-        original_anchor = str(original.get("selected_anchor") or "").strip()
-        return bool(self._target_event_row(current)) and original_anchor in {
-            "",
-            "trial order",
-        }
 
     @staticmethod
     def _combo_current_data(selector: QComboBox) -> str:
@@ -3251,14 +2885,7 @@ class DataInterpretationPreviewDialog(
         )
 
     def _event_value_carrier_plans(self) -> list[dict[str, Any]]:
-        plans: list[dict[str, Any]] = []
-        for original in self._carrier_plans.values():
-            carrier_key = str(
-                original.get("path") or original.get("name") or ""
-            ).strip()
-            if carrier_key and not self._is_label_carrier_excluded(carrier_key):
-                plans.append(self._carrier_plan_with_staged_choices(original))
-        return plans
+        return [draft.reviewed for draft in self._carrier_plans.values()]
 
     def _handle_event_value_decisions_changed(self) -> None:
         if hasattr(self, "next_button"):

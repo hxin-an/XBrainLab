@@ -30,26 +30,13 @@ from XBrainLab.backend.load_data.label_import import (
 )
 
 
-class _Dataset:
-    def __init__(self, loaded: list[Any]) -> None:
-        self.loaded = loaded
-        self.batch_calls = 0
-
-    def get_loaded_data_list(self) -> list[Any]:
-        return self.loaded
-
-    def apply_labels_batch(self, *_args: Any, **_kwargs: Any) -> int:
-        self.batch_calls += 1
-        return 1
-
-
 class _UnsupportedTimestampTarget:
     pass
 
 
-def _service(dataset: _Dataset) -> DataInterpretationApplyService:
+def _service(targets: list[Any]) -> DataInterpretationApplyService:
     return DataInterpretationApplyService(
-        dataset,
+        targets,
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
@@ -69,7 +56,7 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     targets = [_raw("/data/first.fif"), _raw("/data/second.fif")]
-    service = _service(_Dataset(targets))
+    service = _service(targets)
 
     def stage_labels(
         _label_service: LabelImportService,
@@ -125,8 +112,7 @@ def test_timestamp_commit_with_incomplete_rollback_marks_state_unknown(
 
 def test_timestamp_apply_rejects_runtime_without_atomic_staging() -> None:
     target = _UnsupportedTimestampTarget()
-    dataset = _Dataset([target])
-    service = _service(dataset)
+    service = _service([target])
     prepared = [
         (
             target,
@@ -139,8 +125,6 @@ def test_timestamp_apply_rejects_runtime_without_atomic_staging() -> None:
 
     with pytest.raises(TypeError, match="Raw"):
         service._apply_timestamp_targets_atomically(prepared)
-
-    assert dataset.batch_calls == 0
 
 
 def test_timestamp_internal_preparation_error_is_not_exposed_to_users(
@@ -222,7 +206,7 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
         class_map={"left": "Left hand"},
     )
     target = _raw(str(eeg_path))
-    service = _service(_Dataset([target]))
+    service = _service([target])
     resources = session_from_resource_preflight(
         [
             LabelResourceSpec(

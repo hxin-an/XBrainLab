@@ -1466,58 +1466,47 @@ def test_candidate_rebinds_changed_brainvision_reference_to_admitted_scope(
     )
 
 
-def test_build_interpretation_candidate_filters_metadata_to_selected_files():
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=[
-                "/data/sub-01_task-mi_raw.fif",
-                "/data/sub-02_task-mi_raw.fif",
-                "/data/sub-03_task-mi_raw.fif",
-            ],
-            metadata=[
-                FileMetadataResolution(
-                    file="/data/sub-01_task-mi_raw.fif",
-                    subject=_field("subject", "01"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                ),
-                FileMetadataResolution(
-                    file="/data/sub-02_task-mi_raw.fif",
-                    subject=_field("subject", "02"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                ),
-                FileMetadataResolution(
-                    file="/data/sub-03_task-mi_raw.fif",
-                    subject=_field("subject", "03"),
-                    session=_field("session", "01"),
-                    task=_field("task", "mi"),
-                    run=_field("run", "1"),
-                ),
-            ],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False},
-        ),
+def test_selected_recordings_keep_their_own_metadata_and_edits():
+    paths = [
+        "/data/sub-01/run_raw.fif",
+        "/data/sub-02/run_raw.fif",
+        "/data/other_raw.fif",
+    ]
+    metadata = [
+        FileMetadataResolution(
+            file=path,
+            subject=_field("subject", str(index)),
+            session=_field("session", "01"),
+            task=_field("task", "mi"),
+            run=_field("run", "1"),
+        )
+        for index, path in enumerate(paths)
+    ]
+    scan = _scan(
+        eeg_files=paths,
+        metadata=metadata,
+        label_carriers=[],
+        label_carrier_sources={},
+        bids={"is_bids": False},
+    )
+    narrow = build_interpretation_candidate(
+        candidate_id="narrow",
+        scan=scan,
+        choices={"selected_eeg_files": [paths[0], paths[2]]},
+    )
+    assert narrow.selected_eeg_files == [paths[0], paths[2]]
+    assert [row.file for row in narrow.metadata] == [paths[0], paths[2]]
+    edited = build_interpretation_candidate(
+        candidate_id="all",
+        scan=scan,
         choices={
-            "selected_eeg_files": [
-                "/data/sub-01_task-mi_raw.fif",
-                "/data/sub-03_task-mi_raw.fif",
-            ],
+            "metadata_overrides": {
+                paths[0]: {"subject": "edited"},
+                "run_raw.fif": {"subject": "ambiguous"},
+            }
         },
     )
-
-    assert candidate.selected_eeg_files == [
-        "/data/sub-01_task-mi_raw.fif",
-        "/data/sub-03_task-mi_raw.fif",
-    ]
-    assert [Path(item.file).name for item in candidate.metadata] == [
-        "sub-01_task-mi_raw.fif",
-        "sub-03_task-mi_raw.fif",
-    ]
+    assert [row.subject.value for row in edited.metadata] == ["edited", "1", "2"]
 
 
 def test_candidate_only_requires_subject_metadata_confirmation():

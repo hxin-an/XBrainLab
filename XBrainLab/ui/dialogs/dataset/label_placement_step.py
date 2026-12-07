@@ -687,19 +687,9 @@ class LabelPlacementStepMixin(WizardStepHost):
         return row
 
     def _default_placement_method(self) -> str:
-        values = {
-            str(
-                self._carrier_plan_with_staged_choices(original).get("placement_method")
-                or ""
-            ).strip()
-            for original in self._carrier_plans.values()
-            if str(
-                self._carrier_plan_with_staged_choices(original).get("placement_method")
-                or ""
-            ).strip()
-        }
-        if len(values) == 1:
-            return next(iter(values))
+        method = self._common_carrier_value("placement_method")
+        if method:
+            return method
         time_model = self._common_carrier_value("time_model")
         granularity = self._common_carrier_value("granularity")
         if time_model in {"seconds", "relative_time", "sample_index"}:
@@ -758,9 +748,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         selected_field: str,
     ) -> dict[str, Any]:
         recommendations: list[dict[str, Any]] = []
-        for carrier_key, original in self._carrier_plans.items():
-            if carrier_key and self._is_label_carrier_excluded(carrier_key):
-                continue
+        for draft in self._carrier_plans.values():
+            original = draft.original
             raw = original.get("label_field_recommendation")
             if not isinstance(raw, dict):
                 continue
@@ -833,9 +822,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         return copy.get(reason_code, "Recommended from the selected BIDS data.")
 
     def _bids_class_names_need_review(self) -> bool:
-        for carrier_key, original in self._carrier_plans.items():
-            if carrier_key and self._is_label_carrier_excluded(carrier_key):
-                continue
+        for draft in self._carrier_plans.values():
+            original = draft.original
             if "selected_label_field_levels_available" in original:
                 semantics_available = (
                     original.get("selected_label_field_levels_available") is True
@@ -935,9 +923,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         placement_method: str,
     ) -> list[dict[str, Any]]:
         reviews: list[dict[str, Any]] = []
-        for carrier_key, original in self._carrier_plans.items():
-            if carrier_key and self._is_label_carrier_excluded(carrier_key):
-                continue
+        for draft in self._carrier_plans.values():
+            original = draft.original
             raw_reviews = original.get("placement_reviews")
             review = None
             if isinstance(raw_reviews, dict):
@@ -1380,9 +1367,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         current_time_field = self._placement_alignment()
         current_label_field = self._combo_current_data(self.rule_label_field_combo)
         rows: list[dict[str, str]] = []
-        for carrier_key, original in self._carrier_plans.items():
-            if carrier_key and self._is_label_carrier_excluded(carrier_key):
-                continue
+        for draft in self._carrier_plans.values():
+            original = draft.original
             original_time_field = str(original.get("selected_anchor") or "").strip()
             original_label_field = str(
                 original.get("selected_label_field") or ""
@@ -1490,23 +1476,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             "selected_label_field",
             "label_candidates",
         )
-        selected_fields = {
-            str(
-                self._carrier_plan_with_staged_choices(original).get(
-                    "selected_label_field"
-                )
-                or ""
-            ).strip()
-            for carrier_key, original in self._carrier_plans.items()
-            if not self._is_label_carrier_excluded(carrier_key)
-            and str(
-                self._carrier_plan_with_staged_choices(original).get(
-                    "selected_label_field"
-                )
-                or ""
-            ).strip()
-        }
-        if len(selected_fields) > 1:
+        if len(self._carrier_values("selected_label_field")) > 1:
             return [("Mixed selections - review", ""), *choices]
         return choices or [("Needs review", "")]
 
@@ -1672,11 +1642,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         return common if common in allowed else "seconds"
 
     def _first_active_label_carrier_original(self) -> dict[str, Any]:
-        for carrier_key, original in self._carrier_plans.items():
-            if carrier_key and self._is_label_carrier_excluded(carrier_key):
-                continue
-            return original
-        return {}
+        first = next(iter(self._carrier_plans.values()), None)
+        return first.original if first else {}
 
     def _carrier_choice_values(
         self,
@@ -1684,8 +1651,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         candidate_key: str,
     ) -> list[tuple[str, str]]:
         values: list[str] = []
-        for carrier in self._carrier_plans.values():
-            visible_carrier = self._carrier_plan_with_staged_choices(carrier)
+        for draft in self._carrier_plans.values():
+            visible_carrier = draft.reviewed
             selected = str(visible_carrier.get(selected_key) or "").strip()
             if selected and selected not in values:
                 values.append(selected)
@@ -1709,14 +1676,15 @@ class LabelPlacementStepMixin(WizardStepHost):
             ("Ignore", "ignored markers"),
         ]
 
-    def _common_carrier_value(self, key: str) -> str:
-        values = {
-            str(self._carrier_plan_with_staged_choices(original).get(key) or "").strip()
-            for original in self._carrier_plans.values()
-            if str(
-                self._carrier_plan_with_staged_choices(original).get(key) or ""
-            ).strip()
+    def _carrier_values(self, field: str) -> set[str]:
+        return {
+            value
+            for draft in self._carrier_plans.values()
+            if (value := str(draft.reviewed.get(field) or "").strip())
         }
+
+    def _common_carrier_value(self, key: str) -> str:
+        values = self._carrier_values(key)
         return next(iter(values)) if len(values) == 1 else ""
 
     def _label_preview_requires_backend_refresh(self) -> bool:
@@ -1731,9 +1699,8 @@ class LabelPlacementStepMixin(WizardStepHost):
         if not selected:
             return False
         return any(
-            selected != str(original.get("selected_label_field") or "").strip()
-            for carrier_key, original in self._carrier_plans.items()
-            if not self._is_label_carrier_excluded(carrier_key)
+            selected != str(draft.original.get("selected_label_field") or "").strip()
+            for draft in self._carrier_plans.values()
         )
 
     def _apply_label_rule_to_preview(self) -> None:
@@ -1854,9 +1821,8 @@ class LabelPlacementStepMixin(WizardStepHost):
     def _active_label_row_count(self) -> int | None:
         total = 0
         has_count = False
-        for carrier_key, original in self._carrier_plans.items():
-            if carrier_key and self._is_label_carrier_excluded(carrier_key):
-                continue
+        for draft in self._carrier_plans.values():
+            original = draft.original
             value = original.get("label_row_count")
             if isinstance(value, int) and value >= 0:
                 total += value
@@ -1890,8 +1856,8 @@ class LabelPlacementStepMixin(WizardStepHost):
 
     def _default_event_order_target_codes(self) -> list[str]:
         values: list[str] = []
-        for original in self._carrier_plans.values():
-            raw_values = original.get("selected_target_event_codes")
+        for draft in self._carrier_plans.values():
+            raw_values = draft.reviewed.get("selected_target_event_codes")
             if isinstance(raw_values, (list, tuple, set)):
                 for value in raw_values:
                     text = str(value).strip()

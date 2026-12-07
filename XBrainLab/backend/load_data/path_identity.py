@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from XBrainLab.backend.utils.filesystem_identity import windows_path_comparison_key
 
@@ -70,6 +71,43 @@ def path_basename(value: str) -> str:
     if windows_path.drive or "\\" in text:
         return windows_path.name or text
     return Path(text).name or text
+
+
+def file_choice_keys(paths: Iterable[str]) -> dict[str, str]:
+    """Use the short recipe key only when it identifies exactly one recording."""
+    unique = dict.fromkeys(paths)
+    counts = Counter(path_basename(path).casefold() for path in unique)
+    return {
+        path: path_basename(path)
+        if counts[path_basename(path).casefold()] == 1
+        else path
+        for path in unique
+    }
+
+
+_Choice = TypeVar("_Choice")
+
+
+def bind_file_choices(
+    values: Mapping[Any, _Choice], paths: Iterable[str]
+) -> dict[str, _Choice]:
+    """Match full paths exactly and accept a bare name only within a unique scope."""
+    if not values:
+        return {}
+    full = {normalized_path_identity(str(key)): value for key, value in values.items()}
+    bare = {
+        str(key).casefold(): value
+        for key, value in values.items()
+        if str(key) == path_basename(str(key))
+    }
+    result: dict[str, _Choice] = {}
+    for path, short in file_choice_keys(paths).items():
+        key = normalized_path_identity(path)
+        if key in full:
+            result[path] = full[key]
+        elif short == path_basename(path) and short.casefold() in bare:
+            result[path] = bare[short.casefold()]
+    return result
 
 
 def normalized_path_identity(value: str) -> str:

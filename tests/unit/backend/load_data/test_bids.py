@@ -531,12 +531,10 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
         for item in decision.action_items
     )
 
-    dataset = MagicMock()
     raw = MagicMock()
     raw.get_filepath.return_value = str(eeg_path)
-    dataset.get_loaded_data_list.return_value = [raw]
     apply_service = DataInterpretationApplyService(
-        dataset,
+        [raw],
         data_filepath=lambda item: str(item.get_filepath()),
         record_label_import=lambda **_kwargs: None,
     )
@@ -545,7 +543,6 @@ def test_strict_bids_legal_special_values_remain_schema_evidence_but_block_apply
 
     assert result["status"] == "failed"
     assert "Label placement is not ready" in result["reason"]
-    dataset.apply_labels_batch.assert_not_called()
 
 
 def test_application_rejects_non_placeable_bids_rows_before_loading_raw(
@@ -1321,7 +1318,6 @@ def test_timestamp_label_apply_uses_per_run_mapping_instead_of_global_mapping(
         )
     eeg_1 = tmp_path / "sub-01_task-mi_run-1_eeg.fif"
     eeg_2 = tmp_path / "sub-01_task-mi_run-2_eeg.fif"
-    dataset = MagicMock()
     info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
     raw_1 = Raw(
         str(eeg_1),
@@ -1331,9 +1327,8 @@ def test_timestamp_label_apply_uses_per_run_mapping_instead_of_global_mapping(
         str(eeg_2),
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
-    dataset.get_loaded_data_list.return_value = [raw_1, raw_2]
     service = DataInterpretationApplyService(
-        dataset,
+        [raw_1, raw_2],
         data_filepath=lambda raw: str(raw.get_filepath()),
         record_label_import=lambda **_kwargs: None,
     )
@@ -1397,7 +1392,6 @@ def test_timestamp_label_apply_uses_per_run_mapping_instead_of_global_mapping(
     assert result["status"] == "applied"
     assert raw_1.get_event_list()[1] == {"left hand": 1}
     assert raw_2.get_event_list()[1] == {"right hand": 1}
-    dataset.apply_labels_batch.assert_not_called()
     hint_1 = raw_1.get_runtime_detail("data_interpretation_epoch_hint")
     hint_2 = raw_2.get_runtime_detail("data_interpretation_epoch_hint")
     assert isinstance(hint_1, dict)
@@ -1431,10 +1425,8 @@ def test_internal_event_hints_use_each_run_mapping(tmp_path: Path) -> None:
     raw_1.get_filepath.return_value = str(eeg_1)
     raw_2 = MagicMock()
     raw_2.get_filepath.return_value = str(eeg_2)
-    dataset = MagicMock()
-    dataset.get_loaded_data_list.return_value = [raw_1, raw_2]
     service = DataInterpretationApplyService(
-        dataset,
+        [raw_1, raw_2],
         data_filepath=lambda raw: str(raw.get_filepath()),
         record_label_import=lambda **_kwargs: None,
     )

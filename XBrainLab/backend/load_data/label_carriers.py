@@ -33,6 +33,7 @@ from .bids_resources import (
     bids_events_json_candidates,
     bids_events_json_resource_paths,
 )
+from .choices import CARRIER_CHOICE_FIELDS
 from .event_values import (
     RESOLVED,
     class_map_from_value_decisions,
@@ -187,18 +188,8 @@ def normalize_label_carrier_choices(payload: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(payload, dict):
         return {}
     result: dict[str, dict[str, Any]] = {}
-    allowed = {
-        "label_field",
-        "anchor",
-        "time_model",
-        "sample_index_base",
-        "sample_index_origin",
-        "granularity",
-        "role",
-        "target_file",
+    allowed = CARRIER_CHOICE_FIELDS.keys() | {
         "target_files",
-        "placement_method",
-        "duration_field",
         "target_event_codes",
         "value_decisions",
     }

@@ -75,6 +75,7 @@ from .commands import (
     ReviewInterpretationCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
+    TableEdit,
     ValidateInterpretationCommand,
 )
 from .data_interpretation_apply import DataInterpretationApplyService
@@ -93,7 +94,6 @@ from .data_interpretation_discovery_preparation import (
 from .data_interpretation_state import (
     DataInterpretationSessionState,
     StagedInterpretationSessionState,
-    TableEdit,
 )
 from .errors import (
     ApplicationError,
@@ -204,11 +204,6 @@ class DataInterpretationCommandService:
         self._pipeline_transaction = pipeline_transaction
         self.state = DataInterpretationSessionState(
             data_filepath=self._data_filepath,
-        )
-        self.apply_service = DataInterpretationApplyService(
-            self.dataset,
-            data_filepath=self._data_filepath,
-            record_label_import=self.state.record_label_import_for_recipe,
         )
         self._import_preflight_receipts = ResourceReceiptAuthority[
             ResourcePreflightResult
@@ -719,11 +714,9 @@ class DataInterpretationCommandService:
                 },
             )
 
-        detached_dataset = self.dataset.detached_interpretation_service(
-            prepared_dataset
-        )
-        detached_apply = self.apply_service.detached_copy(
-            detached_dataset,
+        detached_apply = DataInterpretationApplyService(
+            prepared_dataset.loaded_data,
+            data_filepath=self._data_filepath,
             record_label_import=detached_state.record_label_import_for_recipe,
         )
         loaded_files = [

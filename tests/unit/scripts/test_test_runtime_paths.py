@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 from scripts.dev.test_runtime_paths import (
@@ -36,7 +37,11 @@ def test_wsl_default_uses_shared_memory_when_available(
 
     selected = select_test_temp_root(tmp_path / "repo")
 
-    if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
+    if (
+        sys.platform == "linux"
+        and Path("/dev/shm").is_dir()
+        and os.access("/dev/shm", os.W_OK)
+    ):
         assert selected.is_relative_to("/dev/shm")
     else:
         assert selected == (tmp_path / "repo" / ".test-tmp").resolve()

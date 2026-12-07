@@ -4056,6 +4056,91 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
         runtime.close()
 
 
+def test_same_named_recordings_keep_independent_subjects_through_review_and_recipe(
+    qtbot, monkeypatch, tmp_path
+):
+    from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
+    from XBrainLab.backend.load_data.metadata import metadata_for_file
+    from XBrainLab.backend.load_data.recipe import (
+        ImportRecipe,
+        choices_from_import_recipe,
+        load_import_recipe,
+    )
+
+    source = tmp_path / "recordings"
+    raw = mne.io.RawArray(
+        np.zeros((1, 128)), mne.create_info(["Cz"], 128, "eeg"), verbose=False
+    )
+    metadata = []
+    for name in ("first", "second"):
+        file = source / name / "rest_raw.fif"
+        file.parent.mkdir(parents=True)
+        raw.save(file, verbose=False)
+        row = metadata_for_file(file, source, "folder")
+        metadata.append(
+            replace(
+                row,
+                subject=replace(
+                    row.subject, value=name, override=name, source="user_override"
+                ),
+            )
+        )
+    recipe = tmp_path / "same-name.json"
+    ImportRecipe(
+        recipe_id="same-name",
+        interpretation_id="previous",
+        source_path=str(source),
+        source_kind="folder",
+        selected_eeg_files=[row.file for row in metadata],
+        skip_labels=True,
+        metadata=metadata,
+    ).write_json(str(recipe))
+
+    observed = []
+
+    class Review(data_interpretation_preview_dialog.DataInterpretationPreviewDialog):
+        def exec(self):
+            self._go_to_step(self._step_titles.index("Review Metadata"))
+            rows = [
+                self.file_tree.topLevelItem(i)
+                for i in range(self.file_tree.topLevelItemCount())
+            ]
+            observed.append([row.text(1) for row in rows])
+            for row in rows:
+                assert row.text(0) == "rest_raw.fif"
+                if row.text(1) == "second":
+                    row.setText(1, "updated")
+            self._go_to_step(self._step_titles.index("Review and Import"))
+            self.save_recipe_check.setChecked(False)
+            self.apply_button.click()
+            return self.result()
+
+    host, panel, runtime = build_dataset_panel(qtbot)
+    _use_preview_dialog(monkeypatch, Review)
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getOpenFileName", lambda *_: (str(recipe), "")
+    )
+    try:
+        panel.action_handler.reload_interpretation_recipe()
+        qtbot.waitUntil(lambda: len(host.study.loaded_data_list) == 2, timeout=7000)
+        assert sorted(observed[0]) == ["first", "second"]
+        assert {raw.get_subject_name() for raw in host.study.loaded_data_list} == {
+            "first",
+            "updated",
+        }
+        output = tmp_path / "edited.json"
+        assert runtime.execute(
+            SaveInterpretationRecipeCommand(recipe_path=str(output))
+        ).ok
+        choices = choices_from_import_recipe(load_import_recipe(output))
+        assert {
+            key: fields["subject"]
+            for key, fields in choices["metadata_overrides"].items()
+        } == {metadata[0].file: "first", metadata[1].file: "updated"}
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize("accept_replacement", [False, True])
 def test_recipe_remap_requires_review_of_replacement_before_import(
     qtbot, monkeypatch, tmp_path, accept_replacement

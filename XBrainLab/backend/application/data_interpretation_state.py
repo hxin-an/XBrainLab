@@ -52,10 +52,8 @@ from XBrainLab.backend.supervised_readiness import (
 )
 
 from .commands import (
-    ApplySmartParseCommand,
     LabelImportPlan,
-    RemoveFilesCommand,
-    UpdateMetadataCommand,
+    TableEdit,
 )
 from .epoch_handoff_blockers import (
     EpochHandoffBlocker,
@@ -77,9 +75,6 @@ class InterpretationLabelImportCheckpoint:
     validation_decisions: dict[str, ValidationDecision]
     applied_interpretations: dict[str, AppliedInterpretation]
     recipes: dict[str, ImportRecipe]
-
-
-TableEdit = UpdateMetadataCommand | ApplySmartParseCommand | RemoveFilesCommand
 
 
 @dataclass(frozen=True)

@@ -38,7 +38,11 @@ def test_headless_runner_uses_one_wsl_safe_temp_namespace(monkeypatch) -> None:
 
     temp_root = Path(os.environ["TMPDIR"]).resolve()
     matplotlib_root = Path(os.environ["MPLCONFIGDIR"]).resolve()
-    if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
+    if (
+        sys.platform == "linux"
+        and Path("/dev/shm").is_dir()
+        and os.access("/dev/shm", os.W_OK)
+    ):
         assert temp_root.is_relative_to("/dev/shm")
     else:
         repo_root = Path(run_tests.__file__).resolve().parents[2]

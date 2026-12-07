@@ -19,7 +19,7 @@ from .bids_resources import (
     bids_events_json_resource_paths,
 )
 from .brainvision_preflight import brainvision_parser_dependencies
-from .choices import nested_string_mapping, string_mapping
+from .choices import nested_string_mapping, selected_event_roles, string_mapping
 from .content_identity import build_review_content_identity
 from .eeglab_set_preflight import eeglab_external_data_dependency
 from .event_values import derive_class_views
@@ -34,6 +34,8 @@ from .metadata import (
 )
 from .pairing import resolve_label_file_pairing
 from .path_identity import (
+    bind_file_choices,
+    file_choice_keys,
     normalized_path_identity,
     path_basename,
     resolve_scan_path,
@@ -394,6 +396,7 @@ def build_interpretation_candidate(
     if active_label_carriers:
         event_roles["label_carrier"] = "external label or event source"
     internal_event_preview: dict[str, Any] = {}
+    complete_event_selection = False
     if skip_labels:
         internal_event_selection: dict[str, Any] = {}
     elif (
@@ -444,14 +447,15 @@ def build_interpretation_candidate(
             or explicit_internal_event_selection
             else {}
         )
+        complete_event_selection = _internal_event_selection_is_complete(
+            internal_event_preview,
+            choices.get("internal_event_selection"),
+            choices.get("event_roles"),
+        )
         if (
             internal_event_review_context
             and not active_label_carriers
-            and not _internal_event_selection_is_complete(
-                internal_event_preview,
-                choices.get("internal_event_selection"),
-                choices.get("event_roles"),
-            )
+            and not complete_event_selection
         ):
             confirmation_items.append(
                 "Confirm which events are trial anchors, class cues, responses, "
@@ -469,11 +473,7 @@ def build_interpretation_candidate(
         and not skip_labels
     ):
         if (
-            not _internal_event_selection_is_complete(
-                internal_event_preview,
-                choices.get("internal_event_selection"),
-                choices.get("event_roles"),
-            )
+            not complete_event_selection
             or not internal_event_selection.get("label_event_codes")
             or set(class_map)
             != set(internal_event_selection.get("label_event_codes", []))
@@ -486,16 +486,7 @@ def build_interpretation_candidate(
                 "Alternatively, choose Continue without labels."
             )
         else:
-            event_roles.update(
-                dict.fromkeys(
-                    internal_event_selection["label_event_codes"], "class label"
-                )
-            )
-            event_roles.update(
-                dict.fromkeys(
-                    internal_event_selection["not_label_event_codes"], "not a label"
-                )
-            )
+            event_roles.update(selected_event_roles(internal_event_selection))
 
     label_carrier_plan = _annotate_label_carrier_placements(
         label_carrier_plan,
@@ -640,27 +631,12 @@ def _apply_metadata_overrides(
     if not isinstance(overrides_payload, dict) or not overrides_payload:
         return list(metadata)
 
-    normalized_overrides: dict[str, dict[str, str]] = {}
-    for key, fields in overrides_payload.items():
-        if not isinstance(fields, dict):
-            continue
-        cleaned_fields = {
-            str(field): str(value).strip()
-            for field, value in fields.items()
-            if str(value).strip()
-        }
-        if cleaned_fields:
-            normalized_overrides[str(key)] = cleaned_fields
-
-    if not normalized_overrides:
-        return list(metadata)
-
+    normalized_overrides = bind_file_choices(
+        nested_string_mapping(overrides_payload), (item.file for item in metadata)
+    )
     result: list[FileMetadataResolution] = []
     for item in metadata:
-        file_path = Path(item.file)
         field_overrides = normalized_overrides.get(item.file)
-        if field_overrides is None:
-            field_overrides = normalized_overrides.get(file_path.name, {})
         if not field_overrides:
             result.append(item)
             continue
@@ -789,15 +765,12 @@ def _metadata_for_selected_files(
     """Return metadata rows relevant to the candidate EEG file selection."""
     if not restrict:
         return list(metadata)
-    selected_keys = {_path_key(path) for path in selected_files}
-    selected_names = {Path(path).name for path in selected_files}
+    selected = {normalized_path_identity(path) for path in selected_files}
+    short_keys = set(file_choice_keys(selected_files).values())
     return [
         item
         for item in metadata
-        if (
-            _path_key(item.file) in selected_keys
-            or Path(item.file).name in selected_names
-        )
+        if normalized_path_identity(item.file) in selected or item.file in short_keys
     ]
 
 
