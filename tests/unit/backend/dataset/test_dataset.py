@@ -28,21 +28,6 @@ def test_dataset(
     dataset.set_name("test")
     assert dataset.get_name() == "test"
 
-    assert dataset.get_all_trial_numbers() == (0, 0, 0)
-    assert dataset.get_treeview_row_info() == ("O", "test", 0, 0, 0)
-    dataset.set_selection(False)
-    assert dataset.get_treeview_row_info() == ("X", "test", 0, 0, 0)
-
-    X, y = dataset.get_training_data()
-    assert len(X) == 0
-    assert len(y) == 0
-    X, y = dataset.get_val_data()
-    assert len(X) == 0
-    assert len(y) == 0
-    X, y = dataset.get_test_data()
-    assert len(X) == 0
-    assert len(y) == 0
-
     assert dataset.get_remaining_mask().all()
     assert dataset.get_train_len() == 0
     assert dataset.get_val_len() == 0
@@ -73,9 +58,6 @@ def test_dataset_set_test_mask(
     assert dataset.get_train_len() == (total - 9)
     assert dataset.get_val_len() == 6
     assert dataset.get_test_len() == 3
-    assert dataset.get_all_trial_numbers() == (total - 9, 6, 3)
-    _, _, train_number, val_number, test_number = dataset.get_treeview_row_info()
-    assert (train_number, val_number, test_number) == (total - 9, 6, 3)
 
 
 def test_dataset_resource_fingerprint_revision_tracks_split_mutations(
@@ -91,7 +73,6 @@ def test_dataset_resource_fingerprint_revision_tracks_split_mutations(
         lambda: dataset.set_test(mask),
         lambda: dataset.set_val(mask),
         dataset.set_remaining_to_train,
-        lambda: dataset.set_selection(False),
         lambda: dataset.set_name("revised"),
     ):
         mutate()
@@ -128,20 +109,13 @@ def test_dataset_get_data(
     dataset.set_remaining_by_subject_idx(2)
     dataset.set_remaining_to_train()
 
-    X, y = dataset.get_training_data()
-    assert (X // 100000 == 3).all()
-    assert np.array_equal(
-        y, np.tile(np.arange(n_class).repeat(n_trial), len(session_list))
-    )
-
-    X, y = dataset.get_val_data()
-    assert (X // 100000 == 2).all()
-    assert np.array_equal(
-        y, np.tile(np.arange(n_class).repeat(n_trial), len(session_list))
-    )
-
-    X, y = dataset.get_test_data()
-    assert (X // 100000 == 1).all()
-    assert np.array_equal(
-        y, np.tile(np.arange(n_class).repeat(n_trial), len(session_list))
-    )
+    expected_labels = np.tile(np.arange(n_class).repeat(n_trial), len(session_list))
+    for mask, subject in (
+        (dataset.train_mask, 3),
+        (dataset.val_mask, 2),
+        (dataset.test_mask, 1),
+    ):
+        assert (epochs.get_data()[mask] // 100000 == subject).all()
+        np.testing.assert_array_equal(
+            epochs.get_label_list_by_mask(mask), expected_labels
+        )

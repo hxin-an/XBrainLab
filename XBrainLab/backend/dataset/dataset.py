@@ -74,45 +74,6 @@ class Dataset:
             self.get_resource_fingerprint_revision() + 1
         )
 
-    def get_all_trial_numbers(self) -> tuple:
-        """Get each number of trials in train, validation and test set.
-
-        Returns:
-            (train_number, val_number, test_number)
-
-        """
-        train_number = sum(self.train_mask)
-        val_number = sum(self.val_mask)
-        test_number = sum(self.test_mask)
-        return train_number, val_number, test_number
-
-    def get_treeview_row_info(self) -> tuple:
-        """Return the information of the dataset for displaying in UI treeview.
-
-        Returns:
-            (selected: str,
-             name: str,
-             train_number: int,
-             val_number: int,
-             test_number: int
-            )
-
-        """
-        train_number, val_number, test_number = self.get_all_trial_numbers()
-        selected = "O" if self.is_selected else "X"
-        name = self.get_name()
-        return selected, name, train_number, val_number, test_number
-
-    def set_selection(self, select):
-        """Set the dataset selection state.
-
-        Args:
-            select: Whether this dataset should be selected.
-
-        """
-        self.is_selected = select
-        self._mark_resource_fingerprint_mutation()
-
     def set_name(self, name: str):
         """Set the dataset name.
 
@@ -174,52 +135,6 @@ class Dataset:
         self.remaining_mask &= subject_mask
         self._mark_resource_fingerprint_mutation()
 
-    # train
-    def get_training_data(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return the training data and label.
-
-        WARNING: This creates a COPY of the data, doubling RAM usage.
-        For training, use get_training_indices() and SharedMemoryDataset instead.
-        """
-        X = self.epoch_data.get_data()[self.train_mask]
-        y = self.epoch_data.get_label_list()[self.train_mask]
-        return X, y
-
-    def get_training_indices(self) -> np.ndarray:
-        """Return the indices of available training data."""
-        return np.where(self.train_mask)[0]
-
-    def get_val_indices(self) -> np.ndarray:
-        """Return the indices of available validation data."""
-        return np.where(self.val_mask)[0]
-
-    def get_test_indices(self) -> np.ndarray:
-        """Return the indices of available test data."""
-        return np.where(self.test_mask)[0]
-
-    def get_val_data(self) -> tuple:
-        """Return the validation data and label.
-
-        Returns:
-            (X, y)
-
-        """
-        X = self.epoch_data.get_data()[self.val_mask]
-        y = self.epoch_data.get_label_list()[self.val_mask]
-        return X, y
-
-    def get_test_data(self) -> tuple:
-        """Return the test data and label.
-
-        Returns:
-            (X, y)
-
-        """
-        X = self.epoch_data.get_data()[self.test_mask]
-        y = self.epoch_data.get_label_list()[self.test_mask]
-        return X, y
-
-    # get data len
     def get_train_len(self) -> int:
         """Return the number of trials in training set."""
         return sum(self.train_mask)

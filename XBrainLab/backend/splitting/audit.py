@@ -79,6 +79,7 @@ def materialization_digest(datasets: Iterable[Dataset]) -> str:
     for dataset in datasets:
         epoch_data = dataset.get_epoch_data()
         partitions: dict[str, dict[str, Any]] = {}
+        counts: list[int] = []
         for name, mask in (
             ("train", dataset.train_mask),
             ("validation", dataset.val_mask),
@@ -92,10 +93,11 @@ def materialization_digest(datasets: Iterable[Dataset]) -> str:
                 for value in set(epoch_data.get_label_list_by_mask(mask).tolist())
             )
             partitions[name] = {"indices": indices, "labels": labels}
+            counts.append(len(indices))
         records.append(
             {
                 "name": dataset.get_name(),
-                "rows": [int(value) for value in dataset.get_treeview_row_info()[2:]],
+                "rows": counts,
                 "partitions": partitions,
             }
         )

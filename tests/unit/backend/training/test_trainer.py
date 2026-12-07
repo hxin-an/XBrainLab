@@ -284,7 +284,7 @@ def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(add_many)
     if add_many:
         trainer.add_training_plan_holders([holder])
     else:
-        trainer.add_plan(holder)
+        trainer.add_training_plan_holders([holder])
     after_add = trainer.get_state_generation()
 
     record.step()
@@ -308,7 +308,7 @@ def test_trainer_owns_plan_collection_and_cannot_be_bypassed_by_list_alias():
     assert trainer.get_training_plan_holders() == []
     assert holder._state_tracker is None
 
-    trainer.add_plan(holder)
+    trainer.add_training_plan_holders([holder])
 
     assert trainer.get_training_plan_holders() == [holder]
     assert holder._state_tracker is not None
@@ -714,7 +714,7 @@ def test_stop_retires_cancelled_queue_before_a_new_plan_runs(
     assert trainer.get_current_index() == 1
     assert old_holder.get_training_status() == "Cancelled"
 
-    trainer.add_plan(new_holder)
+    trainer.add_training_plan_holders([new_holder])
     with (
         patch.object(old_holder, "train") as old_retry,
         patch.object(new_holder, "train") as new_train,
@@ -736,7 +736,7 @@ def test_each_training_run_has_a_distinct_typed_identity(training_plan_holders):
     first = trainer.get_terminal_outcome()
     added = FakeTrainingPlanHolder(3)
     added.train = MagicMock()
-    trainer.add_plan(added)
+    trainer.add_training_plan_holders([added])
     trainer.run(interact=False)
     second = trainer.get_terminal_outcome()
 

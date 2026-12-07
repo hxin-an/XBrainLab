@@ -23,18 +23,6 @@ def test_add_preprocess(raw):
     assert raw.get_preprocess_history() == ["test"]
 
 
-def test_parse_filename(raw):
-    raw.parse_filename("sub-(?P<subject>[^_]*)_ses-(?P<session>[^_]*)_.*")
-    assert raw.get_subject_name() == "01"
-    assert raw.get_session_name() == "01"
-
-    # Invalid regex should be handled gracefully without crashing or printing
-    # stack trace
-    raw.parse_filename("sub-(?P<subject>[^_]*_ses-(?P<session>[^_]*)_.*")
-    assert raw.get_subject_name() == "01"
-    assert raw.get_session_name() == "01"
-
-
 def test_file_info(raw):
     assert raw.get_filepath() == "tests/test_data/sub-01_ses-01_task-rest_eeg.fif"
     assert raw.get_filename() == "sub-01_ses-01_task-rest_eeg.fif"

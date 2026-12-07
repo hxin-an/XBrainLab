@@ -95,16 +95,6 @@ class _Dataset:
     def get_epoch_data(self) -> _Epoch:
         return self._epoch
 
-    def get_treeview_row_info(self) -> tuple[str, str, int, int, int]:
-        """Provide the dataset's public split-row contract for digesting."""
-        return (
-            "O",
-            self.get_name(),
-            int(self.train_mask.sum()),
-            int(self.val_mask.sum()),
-            int(self.test_mask.sum()),
-        )
-
 
 class _DataManager:
     def __init__(self) -> None:

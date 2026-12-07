@@ -108,17 +108,6 @@ class Trainer:
         """Bind nested holder/record mutations to this trainer's token."""
         holder.bind_state_tracker(self._state_tracker)
 
-    def add_plan(self, plan: TrainingPlanHolder) -> None:
-        """Add a new training plan to the queue.
-
-        Args:
-            plan: The training plan holder to append.
-
-        """
-        with self._state_tracker.mutation(), self._state_lock:
-            self._bind_plan_holder(plan)
-            self.training_plan_holders.append(plan)
-
     def add_training_plan_holders(self, plans: list[TrainingPlanHolder]) -> None:
         """Add a list of training plans to the queue.
 

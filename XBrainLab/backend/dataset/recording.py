@@ -10,7 +10,6 @@ import mne
 import numpy as np
 
 from XBrainLab.backend.utils import validate_type
-from XBrainLab.backend.utils.filename_parser import FilenameParser
 from XBrainLab.backend.utils.logger import logger
 
 if TYPE_CHECKING:
@@ -186,21 +185,6 @@ class Raw:
         """Associate this detached transform with the command that produced it."""
         self.preprocess_commands = (*source.preprocess_commands, command)
         self.has_untracked_preprocessing = source.has_untracked_preprocessing
-
-    def parse_filename(self, regex: str) -> None:
-        """Extract and set data related information from the filename.
-
-        Args:
-            regex: Regex for parsing filename.
-
-        """
-        filename = self.get_filename()
-        sub, sess = FilenameParser.parse_by_named_regex(filename, regex)
-
-        if sub != "-":
-            self.set_subject_name(sub)
-        if sess != "-":
-            self.set_session_name(sess)
 
     def set_subject_name(self, subject: str) -> None:
         """Set the subject name of the raw data."""

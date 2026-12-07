@@ -78,56 +78,6 @@ def main_window(mock_study, qtbot):
         return window
 
 
-def test_workflow_state_snapshot_is_detached_from_visible_publication(
-    main_window,
-) -> None:
-    state = ApplicationStateSnapshot.empty()
-    publication = ApplicationViewPublication(
-        generation=7,
-        revision=11,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    main_window._last_rendered_application_publication = publication
-    main_window._last_fully_rendered_application_publication = publication
-
-    with patch(
-        "XBrainLab.ui.main_window.application_ui_runtime",
-        return_value=SimpleNamespace(get_view_publication=lambda: publication),
-    ):
-        first = main_window.workflow_state_snapshot()
-        first["state"]["raw"]["files"].append("mutated.fif")
-        second = main_window.workflow_state_snapshot()
-
-    assert second["generation"] == 7
-    assert second["revision"] == 11
-    assert second["state"] == state.to_dict()
-
-
-def test_workflow_state_snapshot_rejects_shell_only_pending_revision(
-    main_window,
-) -> None:
-    state = ApplicationStateSnapshot.empty()
-    previous = ApplicationViewPublication(
-        generation=3,
-        revision=4,
-        state=state,
-        capabilities=build_capability_policy(state),
-    )
-    current = replace(previous, generation=4, revision=5)
-    main_window._last_rendered_application_publication = current
-    main_window._last_fully_rendered_application_publication = previous
-
-    with (
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=SimpleNamespace(get_view_publication=lambda: current),
-        ),
-        pytest.raises(RuntimeError, match="has not acknowledged current truth"),
-    ):
-        main_window.workflow_state_snapshot()
-
-
 def test_switch_page_checks_only_active_nav_button(main_window):
     """Switching pages should keep nav button checked state in sync."""
     main_window.switch_page(3)

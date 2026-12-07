@@ -1298,7 +1298,7 @@ def test_state_snapshot_retries_record_transition_for_added_plan(
     if add_many:
         trainer.add_training_plan_holders([holder])
     else:
-        trainer.add_plan(holder)
+        trainer.add_training_plan_holders([holder])
     service = _snapshot_service()
     service.study.trainer = trainer
     service.evaluation_state = _EvaluationControllerWithPlans([holder])

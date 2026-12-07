@@ -228,9 +228,9 @@ def test_dataset_generator_trial_kfold_cross_validation_is_non_leaking(
         "Fold_4",
     ]
     for dataset in datasets:
-        train = set(dataset.get_training_indices())
-        val = set(dataset.get_val_indices())
-        test = set(dataset.get_test_indices())
+        train = set(np.flatnonzero(dataset.train_mask))
+        val = set(np.flatnonzero(dataset.val_mask))
+        test = set(np.flatnonzero(dataset.test_mask))
         assert train
         assert val
         assert test
@@ -315,7 +315,7 @@ def _dataset_generator(selected):
             train_type, is_cross_validation, val_splitter_list, test_splitter_list
         )
         dataset = Dataset(epoch, config)
-        dataset.set_selection(selected)
+        dataset.is_selected = selected
         return dataset
 
     return func

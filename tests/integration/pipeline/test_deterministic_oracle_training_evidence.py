@@ -214,9 +214,9 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     dataset = _build_controlled_oracle_split(epochs)
 
     split_indices = {
-        "train": set(dataset.get_training_indices().tolist()),
-        "validation": set(dataset.get_val_indices().tolist()),
-        "test": set(dataset.get_test_indices().tolist()),
+        "train": set(np.flatnonzero(dataset.train_mask).tolist()),
+        "validation": set(np.flatnonzero(dataset.val_mask).tolist()),
+        "test": set(np.flatnonzero(dataset.test_mask).tolist()),
     }
     assert split_indices == {
         "train": set(range(8)),
@@ -284,7 +284,7 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     targets = np.asarray(evaluation.label)
     logits = np.asarray(evaluation.output)
     predictions = logits.argmax(axis=1)
-    test_indices = dataset.get_test_indices()
+    test_indices = np.flatnonzero(dataset.test_mask)
 
     assert targets.shape == predictions.shape == (len(test_indices),)
     assert logits.shape == (len(test_indices), len(EVENT_TO_CLASS))

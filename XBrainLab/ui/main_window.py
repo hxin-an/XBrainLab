@@ -467,9 +467,6 @@ class MainWindow(QMainWindow):
         self._last_rendered_application_publication: (
             ApplicationViewPublication | None
         ) = None
-        self._last_fully_rendered_application_publication: (
-            ApplicationViewPublication | None
-        ) = None
         self._application_status_restore_timer = QTimer(self)
         self._application_status_restore_timer.setSingleShot(True)
         self._application_status_restore_timer.timeout.connect(
@@ -1021,10 +1018,7 @@ class MainWindow(QMainWindow):
             self._panel_rendered_application_revision(index, publication.revision)
             for index in tuple(self._loaded_panel_indices)
         )
-        fully_rendered = shell_rendered and panels_rendered
-        if fully_rendered:
-            self._last_fully_rendered_application_publication = publication
-        return fully_rendered
+        return shell_rendered and panels_rendered
 
     def _restore_training_status_when_idle(self, message: str) -> None:
         """Restore Training's saved-settings summary after temporary feedback."""
@@ -1985,30 +1979,6 @@ class MainWindow(QMainWindow):
             "evaluation_workers": evaluation_workers,
             "training_preview_workers": training_preview_workers,
             "remaining_subprocesses": remaining_subprocesses,
-        }
-
-    def workflow_state_snapshot(self) -> dict[str, Any]:
-        """Return only fully rendered and backend-current workflow evidence."""
-        publication = self._last_fully_rendered_application_publication
-        if publication is None or not publication.usable:
-            raise RuntimeError("A verified workflow publication is not visible.")
-        runtime = application_ui_runtime(self)
-        if runtime is None:
-            raise RuntimeError("The workflow publication runtime is unavailable.")
-        current = runtime.get_view_publication()
-        if (
-            not isinstance(current, ApplicationViewPublication)
-            or not current.usable
-            or current.generation != publication.generation
-            or current.revision != publication.revision
-        ):
-            raise RuntimeError(
-                "The visible workflow publication has not acknowledged current truth."
-            )
-        return {
-            "generation": publication.generation,
-            "revision": publication.revision,
-            "state": publication.state.to_dict(),
         }
 
     def _publish_terminal_shutdown_snapshot(self) -> None:

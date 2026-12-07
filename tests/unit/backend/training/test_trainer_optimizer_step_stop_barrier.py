@@ -62,8 +62,8 @@ def _real_holder(tmp_path: Path, name: str) -> TrainingPlanHolder:
     dataset.val_mask[:] = False
     dataset.test_mask[2:] = True
     dataset.remaining_mask[:] = False
-    assert set(dataset.get_training_indices()) == {0, 1}
-    assert set(dataset.get_val_indices()) == set()
+    assert set(np.flatnonzero(dataset.train_mask)) == {0, 1}
+    assert set(np.flatnonzero(dataset.val_mask)) == set()
 
     option = TrainingOption(
         output_dir=str(tmp_path / name),
@@ -179,7 +179,7 @@ def test_stop_after_optimizer_step_retires_old_run_before_fresh_plan(
         execution_trace.append("fresh")
 
     fresh_hook = fresh_optimizer.register_step_post_hook(record_fresh_step)
-    trainer.add_plan(fresh)
+    trainer.add_training_plan_holders([fresh])
     try:
         trainer.run(interact=False)
     finally:

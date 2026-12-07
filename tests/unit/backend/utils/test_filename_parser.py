@@ -65,14 +65,3 @@ class TestFilenameParser:
 
         assert invalid == ("-", "-")
         assert missing == ("01", "-")
-
-    def test_parse_by_named_regex_handles_partial_and_no_match(self):
-        partial = FilenameParser.parse_by_named_regex(
-            "sub-01.gdf", r"sub-(?P<subject>\d+)"
-        )
-        no_match = FilenameParser.parse_by_named_regex(
-            "recording.gdf", r"sub-(?P<subject>\d+)_ses-(?P<session>\d+)"
-        )
-
-        assert partial == ("01", "-")
-        assert no_match == ("-", "-")

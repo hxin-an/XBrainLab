@@ -64,9 +64,9 @@ def _make_synthetic_dataset():
     dataset.remaining_mask[:] = False
 
     split_indices = (
-        set(dataset.get_training_indices()),
-        set(dataset.get_val_indices()),
-        set(dataset.get_test_indices()),
+        set(np.flatnonzero(dataset.train_mask)),
+        set(np.flatnonzero(dataset.val_mask)),
+        set(np.flatnonzero(dataset.test_mask)),
     )
     assert split_indices[0].isdisjoint(split_indices[1])
     assert split_indices[0].isdisjoint(split_indices[2])
