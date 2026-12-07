@@ -349,7 +349,7 @@ def _send_ui_turn(
     runtime: _ControllerRuntime,
     text: str,
     qtbot: Any,
-) -> tuple[float, int]:
+) -> float:
     panel = manager.chat_panel
     assert panel is not None
     admission_count = len(runtime.admissions)
@@ -358,7 +358,7 @@ def _send_ui_turn(
 
     started = monotonic()
     panel._on_send()
-    pruned_at_boundary = manager.chat_controller.pruned_row_count
+    records_at_boundary = manager.chat_controller.get_typed_history()
     qtbot.waitUntil(
         lambda: len(runtime.terminals) == terminal_count + 1,
         timeout=2_000,
@@ -369,8 +369,11 @@ def _send_ui_turn(
     assert runtime.admissions[-1].accepted
     assert runtime.terminals[-1].correlation == runtime.admissions[-1].correlation
     assert runtime.terminals[-1].outcome == "completed"
-    assert manager.chat_controller.pruned_row_count == pruned_at_boundary
-    return latency, pruned_at_boundary
+    assert (
+        manager.chat_controller.get_typed_history()[: len(records_at_boundary)]
+        == records_at_boundary
+    )
+    return latency
 
 
 def _request_latest_user_text(request: AssistantGenerationRequest) -> str:
@@ -1083,7 +1086,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         turn_ui_settle_latencies: list[float] = []
         prune_heartbeat_gaps: list[float] = []
         turn_heartbeat_gaps: list[tuple[int, float]] = []
-        prune_events: list[tuple[int, int, int]] = []
+        prune_events: list[tuple[int, int]] = []
         prune_notices: list[str] = []
         visible_notices: list[str] = []
         controller_history_sizes: list[int] = []
@@ -1169,16 +1172,21 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
 
             records_before_turn = manager.chat_controller.get_typed_history()
             bubble_ids_before_turn = _layout_bubble_ids(manager.chat_panel)
-            pruned_before = manager.chat_controller.pruned_row_count
-            latency, pruned_at_boundary = _send_ui_turn(
+            latency = _send_ui_turn(
                 manager,
                 runtime,
                 text,
                 qtbot,
             )
+            surviving_ids = {
+                row.message_id for row in manager.chat_controller.get_typed_history()
+            }
+            rows_pruned = sum(
+                row.message_id not in surviving_ids for row in records_before_turn
+            )
             turn_latencies.append(latency)
-            if pruned_at_boundary != pruned_before:
-                prune_events.append((turn_index, pruned_before, pruned_at_boundary))
+            if rows_pruned:
+                prune_events.append((turn_index, rows_pruned))
                 prune_notices.append(manager.chat_panel.notice_label.text())
                 assert (
                     manager.chat_controller.get_typed_history()[0].role
@@ -1224,7 +1232,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
                 before_bubble_ids=bubble_ids_before_turn,
                 after_records=manager.chat_controller.get_typed_history(),
                 after_bubble_ids=_layout_bubble_ids(manager.chat_panel),
-                rows_pruned=pruned_at_boundary - pruned_before,
+                rows_pruned=rows_pruned,
                 prompt=text,
             )
             qtbot.waitUntil(
@@ -1240,7 +1248,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
             if turn_tick_gaps:
                 turn_heartbeat_gaps.append((turn_index, max(turn_tick_gaps)))
             turn_ui_settle_latencies.append(monotonic() - turn_started)
-            if pruned_at_boundary != pruned_before:
+            if rows_pruned:
                 prune_ticks = heartbeat_ticks[max(0, heartbeat_count_before_turn - 1) :]
                 prune_heartbeat_gaps.extend(
                     current - previous for previous, current in pairwise(prune_ticks)
@@ -1309,13 +1317,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         )
 
         first_prune = MAX_CHAT_HISTORY_ROWS - CHAT_HISTORY_LIVE_WINDOW_ROWS
-        second_prune = first_prune + (
-            MAX_CHAT_HISTORY_ROWS - CHAT_HISTORY_LIVE_WINDOW_ROWS - 2
-        )
-        assert prune_events == [
-            (0, 0, first_prune),
-            (199, first_prune, second_prune),
-        ]
+        assert prune_events == [(0, first_prune), (199, first_prune - 2)]
         assert prune_notices == [_PRUNE_NOTICE, _PRUNE_NOTICE]
         assert _HARD_BLOCK_NOTICE not in visible_notices
         assert all(admission.accepted for admission in runtime.admissions)
@@ -1346,7 +1348,7 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
         assert len(records) == (
             MAX_CHAT_HISTORY_ROWS
             + turn_count * 2
-            - manager.chat_controller.pruned_row_count
+            - sum(rows for _, rows in prune_events)
         )
         assert len(records) <= MAX_CHAT_HISTORY_ROWS
         assert len(persisted) == len(records)

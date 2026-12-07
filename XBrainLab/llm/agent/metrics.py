@@ -134,20 +134,18 @@ class AgentMetricsTracker:
         turn.llm_calls += 1
         turn.input_chars += len(prompt_text)
         ...
-        turn.finalize()
+        tracker.finish_turn()
 
     """
 
     def __init__(self) -> None:
         self.conversation_id: str = uuid.uuid4().hex[:12]
         self._current_turn: TurnMetrics | None = None
-        self._last_completed_turn: TurnMetrics | None = None
 
     def start_turn(self) -> TurnMetrics:
         """Begin a new turn, finalizing any in-progress turn."""
         if self._current_turn is not None and self._current_turn.end_time <= 0:
             self._current_turn.finalize()
-            self._last_completed_turn = self._current_turn
         self._current_turn = TurnMetrics(conversation_id=self.conversation_id)
         return self._current_turn
 
@@ -156,7 +154,6 @@ class AgentMetricsTracker:
         if self._current_turn is None:
             return None
         self._current_turn.finalize()
-        self._last_completed_turn = self._current_turn
         turn = self._current_turn
         self._current_turn = None
         return turn
@@ -165,13 +162,7 @@ class AgentMetricsTracker:
     def current_turn(self) -> TurnMetrics | None:
         return self._current_turn
 
-    @property
-    def last_completed_turn(self) -> TurnMetrics | None:
-        """Return the latest finalized turn without retaining session history."""
-        return self._last_completed_turn
-
     def reset(self) -> None:
         """Reset the tracker for a new conversation session."""
         self.conversation_id = uuid.uuid4().hex[:12]
         self._current_turn = None
-        self._last_completed_turn = None

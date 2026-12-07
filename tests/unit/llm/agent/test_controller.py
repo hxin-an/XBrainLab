@@ -1631,7 +1631,7 @@ class TestHandleToolResultLogic:
         ctrl.on_panel_navigation_resolved(request, success=success)
 
         assert ctrl.metrics.current_turn is None
-        assert ctrl.metrics.last_completed_turn is turn
+        assert turn.end_time >= turn.start_time
 
     def test_duplicate_navigation_terminal_cannot_finish_newer_metrics_turn(self, ctrl):
         request = AssistantPanelNavigationRequest(

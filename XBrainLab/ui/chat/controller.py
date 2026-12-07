@@ -206,7 +206,6 @@ class ChatController(QObject):
     def __init__(self):
         super().__init__()
         self._messages: list[ChatMessageRecord] = []
-        self._pruned_row_count = 0
         self._remaining_prepared_presentation_rows: int | None = None
         self._history_replacement_depth = 0
         self._deferred_history_notifications: list[ChatMessageRecord] = []
@@ -316,7 +315,6 @@ class ChatController(QObject):
             prune_count += 1
 
         self._messages = self._messages[prune_count:]
-        self._pruned_row_count += prune_count
         self._remaining_prepared_presentation_rows = MAX_CHAT_PRESENTATION_ROWS_PER_TURN
         self._publish_history_replacement(
             ChatHistoryReplacement(
@@ -325,11 +323,6 @@ class ChatController(QObject):
             )
         )
         return prune_count
-
-    @property
-    def pruned_row_count(self) -> int:
-        """Return rows removed from the live transcript in this conversation."""
-        return self._pruned_row_count
 
     def _require_record_appendable(self, record: ChatMessageRecord) -> None:
         """Validate an append before canonical history is mutated."""
@@ -376,7 +369,6 @@ class ChatController(QObject):
         """Clear the entire conversation history and notify the UI."""
         self._require_history_replacement_idle()
         self._messages.clear()
-        self._pruned_row_count = 0
         self._remaining_prepared_presentation_rows = None
         self._publish_history_replacement(
             ChatHistoryReplacement(
@@ -420,7 +412,6 @@ class ChatController(QObject):
             return 0
 
         self._messages = parsed
-        self._pruned_row_count = 0
         self._remaining_prepared_presentation_rows = None
         restored_records = tuple(parsed)
         self._publish_history_replacement(

@@ -956,7 +956,6 @@ class TestAgentManagerMethods:
             == serialized_before
         )
         assert controller.get_typed_history() == records_before
-        assert controller.pruned_row_count == 0
         assert ui_events == []
 
     def test_typed_response_presentation_renders_message_without_actions(
@@ -1205,7 +1204,8 @@ class TestAgentManagerMethods:
         agent_mgr.chat_controller = controller
         agent_mgr.chat_panel = MagicMock()
         agent_mgr._assistant_runtime.submit.reset_mock()
-        history_seen_during_admission: list[tuple[int, int]] = []
+        original_ids = [row.message_id for row in controller.get_typed_history()]
+        history_seen_during_admission: list[list[str]] = []
 
         def admit_after_snapshot(
             _text: str,
@@ -1213,7 +1213,7 @@ class TestAgentManagerMethods:
             generation: int,
         ) -> RuntimeCommandAdmissionResult:
             history_seen_during_admission.append(
-                (len(controller.get_typed_history()), controller.pruned_row_count)
+                [row.message_id for row in controller.get_typed_history()]
             )
             return RuntimeCommandAdmissionResult(
                 command_name="submit",
@@ -1230,7 +1230,7 @@ class TestAgentManagerMethods:
             "Run the next safe step",
             generation=1,
         )
-        assert history_seen_during_admission == [(existing_rows, 0)]
+        assert history_seen_during_admission == [original_ids]
         correlation = agent_mgr._assistant_turn_state.lease
         assert correlation is not None
         agent_mgr._handle_response_presentation(
@@ -1254,9 +1254,13 @@ class TestAgentManagerMethods:
             "The current workflow state is ready.",
             "The next safe step is ready.",
         ]
-        assert controller.pruned_row_count == (
-            0 if existing_rows <= 497 else existing_rows - CHAT_HISTORY_LIVE_WINDOW_ROWS
+        retained_ids = [row.message_id for row in controller.get_typed_history()[:-3]]
+        expected_ids = (
+            original_ids
+            if existing_rows <= 497
+            else original_ids[-CHAT_HISTORY_LIVE_WINDOW_ROWS:]
         )
+        assert retained_ids == expected_ids
         prune_notice = call(
             "Older messages were removed from this view to keep the conversation "
             "responsive."

@@ -1589,7 +1589,6 @@ class TestChatPanelInit:
         )
         assert controller.get_typed_history() == ()
         assert controller.get_history() == []
-        assert controller.pruned_row_count == 0
         assert chat_panel.empty_state_widget.isVisibleTo(chat_panel)
 
         assert controller.restore_history(persisted) == 2
