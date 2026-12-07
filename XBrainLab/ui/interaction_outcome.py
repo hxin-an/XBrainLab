@@ -8,7 +8,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
-from typing import Any
+from weakref import ref
+
+from PyQt6.QtCore import QObject, pyqtSlot
 
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.utils.logger import logger
@@ -273,6 +275,25 @@ class InteractionCommandCallbacks:
             self._session._command_handed_off()
 
 
+class _ContextDestructionWatcher(QObject):
+    """Qt disconnects this receiver when its pending session releases it."""
+
+    def __init__(self, session: InteractionCompletionSession) -> None:
+        super().__init__()
+        self._session = ref(session)
+        self.context_ids: set[int] = set()
+
+    @pyqtSlot()
+    def context_destroyed(self) -> None:
+        # A zero-argument Qt slot never wraps a partially destroyed QWidget.
+        session = self._session()
+        if session is not None:
+            session._finish(
+                InteractionCompletionStatus.FAILED,
+                "The settings surface closed before its command callback completed.",
+            )
+
+
 class InteractionCompletionSession:
     """Own callback correlation across one possibly chained async UI action."""
 
@@ -297,7 +318,7 @@ class InteractionCompletionSession:
         self._pending_continuations = 0
         self._deferred_completion_message = ""
         self._terminal_event: InteractionCompletionEvent | None = None
-        self._watched_context_ids: set[int] = set()
+        self._context_watcher: _ContextDestructionWatcher | None = None
         self._lock = RLock()
 
     @property
@@ -465,24 +486,19 @@ class InteractionCompletionSession:
             return self._scheduled_commands
 
     def _watch_context(self, context: object) -> None:
-        context_id = id(context)
-        with self._lock:
-            if context_id in self._watched_context_ids:
-                return
-            self._watched_context_ids.add(context_id)
-        destroyed = getattr(context, "destroyed", None)
-        connect = getattr(destroyed, "connect", None)
-        if not callable(connect):
+        if not isinstance(context, QObject):
             return
-
-        def _context_destroyed(*_args: Any) -> None:
-            self._finish(
-                InteractionCompletionStatus.FAILED,
-                "The settings surface closed before its command callback completed.",
-            )
-
         try:
-            connect(_context_destroyed)
+            with self._lock:
+                if self._terminal_event is not None:
+                    return
+                if self._context_watcher is None:
+                    self._context_watcher = _ContextDestructionWatcher(self)
+                watcher = self._context_watcher
+                context_id = id(context)
+                if context_id not in watcher.context_ids:
+                    context.destroyed.connect(watcher.context_destroyed)
+                    watcher.context_ids.add(context_id)
         except (RuntimeError, TypeError):
             self._finish(
                 InteractionCompletionStatus.FAILED,
@@ -506,6 +522,7 @@ class InteractionCompletionSession:
             if self._terminal_event is not None:
                 return
             self._terminal_event = event
+            self._context_watcher = None
             self._active_commands = 0
             self._pending_continuations = 0
         if not notify:

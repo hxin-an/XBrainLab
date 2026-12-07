@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 from unittest.mock import MagicMock
+from weakref import ref
 
 import pytest
+from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application.results import (
@@ -489,3 +492,52 @@ def test_deleted_async_context_fails_pending_session(qtbot) -> None:
 
     assert terminal[0].status is InteractionCompletionStatus.FAILED
     assert session.is_terminal is True
+
+
+def test_shared_surface_releases_settled_sessions_before_deferred_deletion(qtbot):
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    surface = QWidget(parent)
+    initial_receivers = surface.receivers(surface.destroyed)
+    observed = []
+    settled = []
+    for index in range(8):
+        session = InteractionCompletionSession(
+            request_id=str(index),
+            command_name="create_epoch",
+            on_terminal=observed.append,
+        )
+        callbacks = session.prepare_command(
+            context=surface,
+            on_result=lambda _: InteractionOutcome.completed("done"),
+            on_error=None,
+        )
+        callbacks.mark_started(True)
+        if index % 2:
+            session.cancel("cancelled")
+        else:
+            callbacks.on_result(_result())
+        settled.append(ref(session))
+        del callbacks, session
+    gc.collect()
+    assert not any(reference() for reference in settled)
+    assert surface.receivers(surface.destroyed) == initial_receivers
+
+    pending, terminal = _completion_session("pending", "create_epoch")
+    delivered = MagicMock()
+    callbacks = pending.prepare_command(
+        context=surface, on_result=delivered, on_error=None
+    )
+    callbacks.mark_started(True)
+    parent.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    pending.cancel("late cancel")
+    callbacks.on_result(_result())
+    callbacks.on_finished()
+
+    assert [item.status for item in terminal] == [InteractionCompletionStatus.FAILED]
+    delivered.assert_not_called()
+    assert [item.status for item in observed] == [
+        InteractionCompletionStatus.COMPLETED,
+        InteractionCompletionStatus.CANCELLED,
+    ] * 4
