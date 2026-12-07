@@ -6,9 +6,7 @@ import pytest
 
 from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
 from XBrainLab.llm.agent.verifier import (
-    FrequencyRangeValidator,
     ToolSchemaValidator,
-    ValidatorStrategy,
     VerificationLayer,
     VerificationResult,
     verify_direct_parameter_origins,
@@ -315,13 +313,21 @@ def test_bandpass_provenance_uses_decimal_membership_not_english_labels() -> Non
     assert result == VerificationResult(True)
 
 
-def test_model_mapped_reversed_bandpass_remains_range_invalid() -> None:
-    result = FrequencyRangeValidator().validate(
-        "apply_bandpass_filter",
-        {"low_freq": 40, "high_freq": 10},
+@pytest.mark.parametrize(
+    ("low", "high", "reason"),
+    [
+        (40, 10, "must be <"),
+        (10, 10, "must be <"),
+        (-1, 40, "positive"),
+        (1, 10**400, "finite"),
+    ],
+)
+def test_model_bandpass_limits_are_checked_after_parsing(low, high, reason):
+    result = _verify_product_envelope(
+        "apply_bandpass_filter", {"low_freq": low, "high_freq": high}
     )
-
-    assert result.is_valid is False
+    assert not result.is_valid
+    assert reason in _error_message(result)
 
 
 @pytest.mark.parametrize(
@@ -353,80 +359,13 @@ def test_bandpass_origin_question_names_only_the_unverified_cutoff(
     assert result == VerificationResult(False, expected_question)
 
 
-def test_verification_result_structure():
-    """Test the result object structure."""
-    res = VerificationResult(is_valid=True, error_message=None)
-    assert res.is_valid
-
-    res = VerificationResult(is_valid=False, error_message="Fail")
-    assert not res.is_valid
-
-
-def test_script_validation_logic():
-    """
-    Test custom script validation logic if any.
-    For now, we verify that it accepts valid tuples.
-    """
-    verifier = VerificationLayer()
-
-    # Malformed tool call (not a tuple of (name, dict))
-    # Should return invalid VerificationResult (not raise)
-    result = verifier.verify_tool_call(cast(Any, ("not a tuple",)))
-    assert not result.is_valid
-
-    # Valid structure
-    res = verifier.verify_tool_call(("tool", {}))
-    assert res.is_valid
-
-
-# ---------------------------------------------------------------------------
-# Frequency Range Validator
-# ---------------------------------------------------------------------------
-
-
-class TestFrequencyRangeValidator:
-    def test_valid_bandpass(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("apply_bandpass_filter", {"low_freq": 1.0, "high_freq": 40.0})
-        assert r.is_valid
-
-    def test_low_ge_high_rejected(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("apply_bandpass_filter", {"low_freq": 50.0, "high_freq": 10.0})
-        assert not r.is_valid
-        assert "must be <" in _error_message(r)
-
-    def test_equal_rejected(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("apply_bandpass_filter", {"low_freq": 10.0, "high_freq": 10.0})
-        assert not r.is_valid
-
-    def test_negative_rejected(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("apply_bandpass_filter", {"low_freq": -1, "high_freq": 40})
-        assert not r.is_valid
-        assert "positive" in _error_message(r)
-
-    def test_non_numeric_rejected(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("apply_bandpass_filter", {"low_freq": "abc", "high_freq": 40})
-        assert not r.is_valid
-        assert "numeric" in _error_message(r)
-
-    def test_ignores_unrelated_tools(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("scan_source", {"source_path": "/tmp"})
-        assert r.is_valid
-
-    def test_partial_params_ok(self):
-        v = FrequencyRangeValidator()
-        r = v.validate("apply_bandpass_filter", {"low_freq": 1.0})
-        assert r.is_valid
-
-
-# ---------------------------------------------------------------------------
-# Tool Schema Validator
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("call", [("wrong_length",), ("invalid_params", 1), (7, {})])
+def test_malformed_tool_call_is_rejected(call):
+    assert (
+        not VerificationLayer(tool_schemas={})
+        .verify_tool_call(cast(Any, call))
+        .is_valid
+    )
 
 
 class TestToolSchemaValidator:
@@ -566,85 +505,22 @@ class TestToolSchemaValidator:
         assert "choices" in _error_message(r)
 
 
-# ---------------------------------------------------------------------------
-# VerificationLayer integration with validators
-# ---------------------------------------------------------------------------
-
-
-class TestVerificationLayerWithValidators:
-    def test_validators_run_on_valid_structure(self):
-        v = VerificationLayer()
-        r = v.verify_tool_call(
-            ("apply_bandpass_filter", {"low_freq": 50, "high_freq": 10})
-        )
-        assert not r.is_valid
-        assert "must be <" in _error_message(r)
-
-    def test_custom_validators(self):
-        v = VerificationLayer(validators=[FrequencyRangeValidator()])
-        r = v.verify_tool_call(
-            ("apply_bandpass_filter", {"low_freq": 1, "high_freq": 40})
-        )
-        assert r.is_valid
-
-    def test_empty_validators(self):
-        v = VerificationLayer(validators=[])
-        r = v.verify_tool_call(("anything", {"epoch": -999}))
-        assert r.is_valid  # no validators = no parameter rejection
-
-    def test_tool_schema_validation_runs_before_execution_validators(self):
-        v = VerificationLayer(
-            validators=[],
-            tool_schemas={
-                "scan_source": {
-                    "type": "object",
-                    "properties": {"source_path": {"type": "string"}},
-                    "required": ["source_path"],
-                }
-            },
-        )
-        r = v.verify_tool_call(("scan_source", {}))
-        assert not r.is_valid
-        assert "Missing required" in _error_message(r)
-
-    def test_published_training_wizard_schema_rejects_placeholder_paths(self):
-        from XBrainLab.llm.tools import tool_catalog
-
-        v = VerificationLayer(
-            tool_schemas={
-                tool.name: tool.parameters for tool in tool_catalog().values()
-            }
-        )
-        r = v.verify_tool_call(
-            ("configure_training", {"output_dir": "/path/to/output"})
-        )
-        assert not r.is_valid
-        assert "Unknown parameter" in _error_message(r)
-
-
-class _PrivateFailureValidator(ValidatorStrategy):
-    def validate(self, name: str, params: dict[str, Any]) -> VerificationResult:
-        del name, params
-        return VerificationResult(
-            False,
-            (
-                "Could not open /home/alice/private/subject-17/events.tsv; "
-                "API key: private-api-value"
-            ),
-        )
-
-
 def test_verification_boundary_redacts_public_error_and_validator_log(
     caplog,
     capture_product_logs,
 ) -> None:
-    verifier = VerificationLayer(validators=[_PrivateFailureValidator()])
+    verifier = VerificationLayer(tool_schemas={})
 
     with capture_product_logs(
         logging.WARNING,
         logger_name="XBrainLab.llm.agent.verifier",
     ):
-        result = verifier.verify_tool_call(("query_state", {}))
+        result = verifier.verify_tool_call(
+            (
+                "Could not open /home/alice/private/subject-17/events.tsv; API key: private-api-value",
+                {},
+            )
+        )
 
     assert result.is_valid is False
     public_error = _error_message(result)

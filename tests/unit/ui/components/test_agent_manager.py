@@ -301,7 +301,8 @@ def agent_mgr(qtbot) -> Any:
         yield mgr
 
 
-def _completed_training_states(run):
+def _training_states(run: TrainingRunIdentity, terminal: TrainingTerminalOutcome):
+    finished = int(terminal.state is TrainingOutcomeState.COMPLETED)
     running = replace(
         ApplicationStateSnapshot.empty(),
         pipeline_stage="training",
@@ -320,25 +321,34 @@ def _completed_training_states(run):
             finished_run_count=0,
         ),
     )
-    completed = replace(
+    after = replace(
         running,
-        pipeline_stage="trained",
+        pipeline_stage="trained" if finished else "dataset_ready",
         training=replace(
             running.training,
             is_running=False,
-            finished_run_count=1,
-            terminal_outcome=TrainingTerminalOutcome(
-                state=TrainingOutcomeState.COMPLETED,
-                run=run,
-            ),
+            finished_run_count=finished,
+            terminal_outcome=terminal,
         ),
         active_training=replace(
             running.active_training,
             is_running=False,
-            finished_run_count=1,
+            finished_run_count=finished,
         ),
     )
-    return running, completed
+    return running, after
+
+
+def _training_start_result(running, generation):
+    return ToolCommandResult(
+        ok=True,
+        tool_name="start_training",
+        command_name="train",
+        message="Training started.",
+        state=running.to_dict(),
+        diagnostics={"training_handoff_generation": generation},
+        changed_state={"training_changed": True},
+    )
 
 
 def _status_publication(state):
@@ -1693,59 +1703,14 @@ class TestAgentManagerMethods:
 
         agent_mgr._assistant_runtime.stop_generation.assert_called_once()
 
-    def test_agent_started_training_reports_verified_completion_once_after_turn(
-        self,
-        agent_mgr,
-    ) -> None:
-        agent_mgr.chat_panel = MagicMock()
-        correlation = _admit_ui_turn(agent_mgr, turn_id=31)
-        run = TrainingRunIdentity(trainer_id="trainer-1", run_id=1)
-        running, completed = _completed_training_states(run)
-        result = ToolCommandResult(
-            ok=True,
-            tool_name="start_training",
-            command_name="train",
-            message="Training started.",
-            state=running.to_dict(),
-            diagnostics={"training_handoff_generation": 7},
-            changed_state={"training_changed": True},
-        )
-
-        agent_mgr._on_application_command_completed(result)
-        publication = ApplicationViewPublication(
-            generation=8,
-            revision=80,
-            state=completed,
-            capabilities=build_capability_policy(completed),
-        )
-
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is True
-        )
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
-
-        agent_mgr._on_assistant_turn_finished(
-            AssistantTurnTerminal(correlation=correlation)
-        )
-
-        terminal_call = agent_mgr.chat_controller.add_agent_message.call_args
-        assert terminal_call.args == (
-            "Training completed. Results are ready in Evaluation.",
-        )
-        assert (
-            terminal_call.kwargs["presentation_kind"]
-            is ChatMessagePresentationKind.TOOL_RESULT
-        )
-        assert "presentation_id" not in terminal_call.kwargs
-        assert "actions" not in terminal_call.kwargs
-
-        newer = replace(publication, generation=9, revision=81)
-        assert agent_mgr._application_publication_coordinator.deliver(newer) is True
-        assert agent_mgr.chat_controller.add_agent_message.call_count == 1
-
     @pytest.mark.parametrize(
         ("outcome", "message", "presentation_kind"),
         (
+            (
+                TrainingOutcomeState.COMPLETED,
+                "Training completed. Results are ready in Evaluation.",
+                ChatMessagePresentationKind.TOOL_RESULT,
+            ),
             (
                 TrainingOutcomeState.FAILED,
                 "Training failed. Review the Training panel, adjust the "
@@ -1759,7 +1724,7 @@ class TestAgentManagerMethods:
             ),
         ),
     )
-    def test_agent_started_training_reports_current_non_success_terminal_outcome(
+    def test_agent_started_training_reports_each_current_terminal_once_after_turn(
         self,
         agent_mgr,
         outcome: TrainingOutcomeState,
@@ -1769,46 +1734,10 @@ class TestAgentManagerMethods:
         agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=32)
         run = TrainingRunIdentity(trainer_id="trainer-1", run_id=2)
-        running = replace(
-            ApplicationStateSnapshot.empty(),
-            pipeline_stage="training",
-            training=TrainingStateSnapshot(
-                has_trainer=True,
-                is_running=True,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.RUNNING,
-                    run=run,
-                ),
-            ),
-            active_training=ActiveTrainingSnapshot(
-                has_trainer=True,
-                is_running=True,
-            ),
+        running, terminal = _training_states(
+            run, TrainingTerminalOutcome(state=outcome, run=run)
         )
-        terminal = replace(
-            running,
-            pipeline_stage="dataset_ready",
-            training=replace(
-                running.training,
-                is_running=False,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=outcome,
-                    run=run,
-                ),
-            ),
-            active_training=replace(running.active_training, is_running=False),
-        )
-        result = ToolCommandResult(
-            ok=True,
-            tool_name="start_training",
-            command_name="train",
-            message="Training started.",
-            state=running.to_dict(),
-            diagnostics={"training_handoff_generation": 8},
-            changed_state={"training_changed": True},
-        )
-
-        agent_mgr._on_application_command_completed(result)
+        agent_mgr._on_application_command_completed(_training_start_result(running, 8))
         publication = ApplicationViewPublication(
             generation=9,
             revision=90,
@@ -1832,6 +1761,10 @@ class TestAgentManagerMethods:
         assert terminal_call.kwargs["presentation_kind"] is presentation_kind
         assert "presentation_id" not in terminal_call.kwargs
         assert "actions" not in terminal_call.kwargs
+
+        newer = replace(publication, generation=10, revision=91)
+        assert coordinator_state.deliver(newer) is True
+        assert agent_mgr.chat_controller.add_agent_message.call_count == 1
 
     @pytest.mark.parametrize(
         "outcome",
@@ -1858,46 +1791,10 @@ class TestAgentManagerMethods:
         agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=35)
         current_run = TrainingRunIdentity(trainer_id="trainer-1", run_id=4)
-        running = replace(
-            ApplicationStateSnapshot.empty(),
-            pipeline_stage="training",
-            training=TrainingStateSnapshot(
-                has_trainer=True,
-                is_running=True,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.RUNNING,
-                    run=current_run,
-                ),
-            ),
-            active_training=ActiveTrainingSnapshot(
-                has_trainer=True,
-                is_running=True,
-            ),
+        running, terminal = _training_states(
+            current_run, TrainingTerminalOutcome(state=outcome, run=published_run)
         )
-        terminal = replace(
-            running,
-            pipeline_stage="dataset_ready",
-            training=replace(
-                running.training,
-                is_running=False,
-                terminal_outcome=TrainingTerminalOutcome(
-                    state=outcome,
-                    run=published_run,
-                ),
-            ),
-            active_training=replace(running.active_training, is_running=False),
-        )
-        result = ToolCommandResult(
-            ok=True,
-            tool_name="start_training",
-            command_name="train",
-            message="Training started.",
-            state=running.to_dict(),
-            diagnostics={"training_handoff_generation": 9},
-            changed_state={"training_changed": True},
-        )
-
-        agent_mgr._on_application_command_completed(result)
+        agent_mgr._on_application_command_completed(_training_start_result(running, 9))
         watch_before = agent_mgr._application_publication_coordinator._training_watch
         assert watch_before is not None
         publication = ApplicationViewPublication(
@@ -1926,7 +1823,9 @@ class TestAgentManagerMethods:
         agent_mgr.chat_panel = MagicMock()
         correlation = _admit_ui_turn(agent_mgr, turn_id=33)
         run = TrainingRunIdentity(trainer_id="trainer-fast", run_id=1)
-        running, completed = _completed_training_states(run)
+        running, completed = _training_states(
+            run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
+        )
         terminal_publication = ApplicationViewPublication(
             generation=10,
             revision=100,
@@ -1941,16 +1840,7 @@ class TestAgentManagerMethods:
             agent_mgr._application_publication_coordinator.deliver(terminal_publication)
             is True
         )
-        result = ToolCommandResult(
-            ok=True,
-            tool_name="start_training",
-            command_name="train",
-            message="Training accepted.",
-            state=running.to_dict(),
-            diagnostics={"training_handoff_generation": 9},
-            changed_state={"training_changed": True},
-        )
-        agent_mgr._on_application_command_completed(result)
+        agent_mgr._on_application_command_completed(_training_start_result(running, 9))
 
         coordinator_state = agent_mgr._application_publication_coordinator
         assert coordinator_state._training_watch is None

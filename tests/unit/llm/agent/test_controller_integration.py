@@ -20,7 +20,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
 )
-from XBrainLab.llm.agent.verifier import ToolSchemaValidator, VerificationLayer
+from XBrainLab.llm.agent.verifier import VerificationLayer
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
@@ -162,14 +162,10 @@ def test_controller_initialization(controller: LLMController) -> None:
     tools = controller.registry.values()
     tool_names = tuple(tool.name for tool in tools)
     assert tool_names == EXPECTED_CONTROLLER_TOOL_NAMES
-    schema_validator = controller.verifier.validators[0]
-    assert isinstance(schema_validator, ToolSchemaValidator)
-    assert tuple(schema_validator.tool_schemas) == EXPECTED_CONTROLLER_TOOL_NAMES
-    assert schema_validator.tool_schemas["import_eeg_data"]["properties"] == {}
-    assert (
-        schema_validator.tool_schemas["import_eeg_data"]["additionalProperties"]
-        is False
-    )
+    assert controller.verifier.verify_tool_call(("import_eeg_data", {})).is_valid
+    assert not controller.verifier.verify_tool_call(
+        ("import_eeg_data", {"source": "unexpected"})
+    ).is_valid
 
 
 def test_controller_prompt_generation(controller: LLMController) -> None:
