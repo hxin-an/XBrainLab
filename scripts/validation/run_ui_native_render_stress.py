@@ -1140,7 +1140,7 @@ def _exercise_active_render_close(
         # Map and Spectrogram intentionally share the channel-time publication.
         # Invalidate it so this close probe owns a real blocked backend read on
         # every platform, including the reduced headless-macOS view set.
-        visualization_panel._clear_saliency_render_cache()
+        visualization_panel.mark_refresh_dirty()
         _activate_saliency_tab(visualization_panel, 0)
         _pump_until(app, render_started.is_set, timeout_seconds=3.0)
         if visualization_panel.native_render_work_idle():
