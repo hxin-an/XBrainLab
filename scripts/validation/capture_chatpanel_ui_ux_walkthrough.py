@@ -1739,13 +1739,30 @@ def _capture_metric_tab_transition(
     after.update(after_capture)
     after["file"] = METRIC_TAB_SCREEN_FILES[1]
 
-    checks = {
+    transition: dict[str, Any] = {"pre_first_epoch": before, "first_data": after}
+    checks = _metric_tab_checks(transition)
+    transition.update(
+        checks=checks,
+        passed=all(checks.values()),
+        transition_observed=all(checks.values()),
+    )
+    tab.close()
+    tab.deleteLater()
+    app.processEvents()
+    return transition
+
+
+def _metric_tab_checks(transition: dict[str, Any]) -> dict[str, bool]:
+    before = transition["pre_first_epoch"]
+    after = transition["first_data"]
+    return {
         "pre_first_epoch_empty_state_visible": before["empty_state_visible"] is True,
         "pre_first_epoch_canvas_hidden": before["canvas_visible"] is False,
         "pre_first_epoch_has_no_values": (
             before["epochs"] == []
             and before["train_values"] == []
             and before["validation_values"] == []
+            and type(before["plotted_series"]) is int
             and before["plotted_series"] == 0
         ),
         "empty_state_copy_names_first_epoch": (
@@ -1754,25 +1771,16 @@ def _capture_metric_tab_transition(
         ),
         "first_data_empty_state_hidden": after["empty_state_visible"] is False,
         "first_data_canvas_visible": after["canvas_visible"] is True,
-        "first_data_is_epoch_one": after["epochs"] == [1],
+        "first_data_is_epoch_one": after["epochs"] == [1]
+        and type(after["epochs"][0]) is int,
         "first_data_values_observed": (
             after["train_values"] == [72.0] and after["validation_values"] == [68.0]
         ),
-        "first_data_series_observed": after["plotted_series"] == 2,
-        "pre_first_epoch_rendered": bool(before_capture["render_content"]["passed"]),
-        "first_data_rendered": bool(after_capture["render_content"]["passed"]),
+        "first_data_series_observed": type(after["plotted_series"]) is int
+        and after["plotted_series"] == 2,
+        "pre_first_epoch_rendered": before["render_content"]["passed"] is True,
+        "first_data_rendered": after["render_content"]["passed"] is True,
     }
-    transition = {
-        "pre_first_epoch": before,
-        "first_data": after,
-        "transition_observed": all(checks.values()),
-        "checks": checks,
-        "passed": all(checks.values()),
-    }
-    tab.close()
-    tab.deleteLater()
-    app.processEvents()
-    return transition
 
 
 def _set_dock_panel_width(
@@ -1990,28 +1998,7 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
     dispatcher_result = dispatcher_results[-1] if dispatcher_results else {}
     runtime_state = str(getattr(runtime.state, "value", runtime.state))
     dispatcher_state = str(getattr(dispatcher.state, "value", dispatcher.state))
-    checks = {
-        "manager_close_reached_terminal": final_close_result,
-        "runtime_cleanup_finished_observed": bool(runtime_results),
-        "runtime_cleanup_succeeded": runtime_result.get("ok") is True,
-        "dispatcher_cleanup_finished_observed": bool(dispatcher_results),
-        "dispatcher_cleanup_succeeded": dispatcher_result.get("ok") is True,
-        "dedicated_qthread_created": command_thread.objectName()
-        == "AssistantCommandThread",
-        "dedicated_qthread_was_running": running_before_close,
-        "dedicated_qthread_finished_signal_observed": bool(thread_finished_events),
-        "dedicated_qthread_not_running_after_cleanup": not command_thread.isRunning(),
-        "runtime_closed": runtime_state == "closed",
-        "dispatcher_closed": dispatcher_state == "closed",
-        "signal_observation_did_not_time_out": not timed_out,
-        "manager_close_returned_within_budget": (
-            initial_close_call_duration_ms < 100.0
-        ),
-        "gui_heartbeat_observed_during_cleanup": len(heartbeat_times) >= 2,
-        "gui_heartbeat_gap_within_budget": max_heartbeat_gap_ms < 100.0,
-        "gui_thread_responsive_during_cleanup": gui_responsive,
-    }
-    return {
+    observation: dict[str, Any] = {
         "manager_close_requested": True,
         "manager_close_initial_result": initial_close_result,
         "manager_close_final_result": final_close_result,
@@ -2046,8 +2033,51 @@ def _capture_manager_teardown(manager: Any) -> dict[str, Any]:
         "gui_thread_blocking_wait_used": not gui_responsive,
         "observation_method": ("qt_signals_event_loop_heartbeat_and_close_latency"),
         "timed_out": timed_out,
-        "checks": checks,
-        "passed": all(checks.values()),
+    }
+    checks = _teardown_checks(observation)
+    return {**observation, "checks": checks, "passed": all(checks.values())}
+
+
+def _teardown_checks(observation: dict[str, Any]) -> dict[str, bool]:
+    runtime = observation["runtime_cleanup_finished"]
+    dispatcher = observation["dispatcher_cleanup_finished"]
+    thread = observation["dedicated_qthread"]
+    heartbeat = observation["gui_heartbeat"]
+
+    def within_budget(milliseconds: object) -> bool:
+        return (
+            isinstance(milliseconds, (float, int))
+            and not isinstance(milliseconds, bool)
+            and 0 <= milliseconds < 100
+        )
+
+    return {
+        "manager_close_reached_terminal": (
+            observation["manager_close_final_result"] is True
+            and observation["manager_close_finished"] is True
+        ),
+        "runtime_cleanup_finished_observed": runtime["observed"] is True,
+        "runtime_cleanup_succeeded": runtime.get("ok") is True,
+        "dispatcher_cleanup_finished_observed": dispatcher["observed"] is True,
+        "dispatcher_cleanup_succeeded": dispatcher.get("ok") is True,
+        "dedicated_qthread_created": thread["created"] is True
+        and thread["object_name"] == "AssistantCommandThread",
+        "dedicated_qthread_was_running": thread["running_before_close"] is True,
+        "dedicated_qthread_finished_signal_observed": thread["finished_signal_observed"]
+        is True,
+        "dedicated_qthread_not_running_after_cleanup": thread["running_after_cleanup"]
+        is False,
+        "runtime_closed": observation["runtime_state_after_cleanup"] == "closed",
+        "dispatcher_closed": observation["dispatcher_state_after_cleanup"] == "closed",
+        "signal_observation_did_not_time_out": observation["timed_out"] is False,
+        "manager_close_returned_within_budget": within_budget(
+            observation["initial_close_call_duration_ms"]
+        ),
+        "gui_heartbeat_observed_during_cleanup": type(heartbeat["count_during_cleanup"])
+        is int
+        and heartbeat["count_during_cleanup"] >= 2,
+        "gui_heartbeat_gap_within_budget": within_budget(heartbeat["max_gap_ms"]),
+        "gui_thread_responsive_during_cleanup": heartbeat["responsive"] is True,
     }
 
 
@@ -2485,77 +2515,19 @@ def _first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
     return failures
 
 
-def _teardown_contract_failures(payload: dict[str, Any]) -> list[str]:
-    teardown = payload.get("teardown")
-    if not isinstance(teardown, dict):
-        return ["teardown contract is missing"]
-    runtime = teardown.get("runtime_cleanup_finished")
-    dispatcher = teardown.get("dispatcher_cleanup_finished")
-    thread = teardown.get("dedicated_qthread")
-    passed = bool(
-        teardown.get("passed") is True
-        and teardown.get("manager_close_requested") is True
-        and teardown.get("manager_close_finished") is True
-        and isinstance(runtime, dict)
-        and runtime.get("observed") is True
-        and runtime.get("ok") is True
-        and isinstance(dispatcher, dict)
-        and dispatcher.get("observed") is True
-        and dispatcher.get("ok") is True
-        and isinstance(thread, dict)
-        and thread.get("created") is True
-        and thread.get("object_name") == "AssistantCommandThread"
-        and thread.get("running_before_close") is True
-        and thread.get("finished_signal_observed") is True
-        and thread.get("running_after_cleanup") is False
-        and teardown.get("runtime_state_after_cleanup") == "closed"
-        and teardown.get("dispatcher_state_after_cleanup") == "closed"
-        and float(teardown.get("initial_close_call_duration_ms", 1000.0)) < 100.0
-        and isinstance(teardown.get("gui_heartbeat"), dict)
-        and teardown["gui_heartbeat"].get("count_during_cleanup", 0) >= 2
-        and float(teardown["gui_heartbeat"].get("max_gap_ms", 1000.0)) < 100.0
-        and teardown["gui_heartbeat"].get("responsive") is True
-        and teardown.get("gui_thread_blocking_wait_used") is False
-        and teardown.get("observation_method")
-        == "qt_signals_event_loop_heartbeat_and_close_latency"
-        and teardown.get("timed_out") is False
-        and _machine_checks_passed(teardown.get("checks"))
-    )
-    return [] if passed else ["teardown contract did not reach terminal Qt cleanup"]
-
-
-def _metric_tab_contract_failures(payload: dict[str, Any]) -> list[str]:
-    transition = payload.get("metric_tab_transition")
-    if not isinstance(transition, dict):
-        return ["MetricTab transition evidence is missing"]
-    before = transition.get("pre_first_epoch")
-    after = transition.get("first_data")
-    passed = bool(
-        transition.get("passed") is True
-        and transition.get("transition_observed") is True
-        and _machine_checks_passed(transition.get("checks"))
-        and isinstance(before, dict)
-        and before.get("file") == METRIC_TAB_SCREEN_FILES[0]
-        and before.get("empty_state_visible") is True
-        and before.get("canvas_visible") is False
-        and before.get("epochs") == []
-        and before.get("train_values") == []
-        and before.get("validation_values") == []
-        and before.get("plotted_series") == 0
-        and isinstance(before.get("render_content"), dict)
-        and before["render_content"].get("passed") is True
-        and isinstance(after, dict)
-        and after.get("file") == METRIC_TAB_SCREEN_FILES[1]
-        and after.get("empty_state_visible") is False
-        and after.get("canvas_visible") is True
-        and after.get("epochs") == [1]
-        and after.get("train_values") == [72.0]
-        and after.get("validation_values") == [68.0]
-        and after.get("plotted_series") == 2
-        and isinstance(after.get("render_content"), dict)
-        and after["render_content"].get("passed") is True
-    )
-    return [] if passed else ["MetricTab empty-state to first-data contract failed"]
+def _recorded_checks_pass(
+    record: dict[str, Any], recompute: Callable[[dict[str, Any]], dict[str, bool]]
+) -> bool:
+    if record.get("passed") is not True:
+        return False
+    recorded = record.get("checks")
+    if not isinstance(recorded, dict) or not _machine_checks_passed(recorded):
+        return False
+    try:
+        expected = recompute(record)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return recorded.keys() == expected.keys() and all(expected.values())
 
 
 def assistant_settings_capture_width(available_width: int) -> int:
@@ -2906,8 +2878,25 @@ def validate_payload(
     """Return every evidence contract failure."""
     failures: list[str] = []
     failures.extend(_first_paint_contract_failures(payload))
-    failures.extend(_teardown_contract_failures(payload))
-    failures.extend(_metric_tab_contract_failures(payload))
+    teardown = payload.get("teardown")
+    if (
+        not isinstance(teardown, dict)
+        or not _recorded_checks_pass(teardown, _teardown_checks)
+        or teardown.get("manager_close_requested") is not True
+        or teardown.get("gui_thread_blocking_wait_used") is not False
+        or teardown.get("observation_method")
+        != "qt_signals_event_loop_heartbeat_and_close_latency"
+    ):
+        failures.append("teardown contract did not reach terminal Qt cleanup")
+    transition = payload.get("metric_tab_transition")
+    if (
+        not isinstance(transition, dict)
+        or not _recorded_checks_pass(transition, _metric_tab_checks)
+        or transition.get("transition_observed") is not True
+        or transition["pre_first_epoch"].get("file") != METRIC_TAB_SCREEN_FILES[0]
+        or transition["first_data"].get("file") != METRIC_TAB_SCREEN_FILES[1]
+    ):
+        failures.append("MetricTab empty-state to first-data contract failed")
     failures.extend(_assistant_settings_contract_failures(payload))
     screens = payload.get("screens")
     if not isinstance(screens, list):
@@ -2974,25 +2963,14 @@ def validate_payload(
             observed_hash = hashlib.sha256(screenshot_path.read_bytes()).hexdigest()
             if screen.get("image_sha256") != observed_hash:
                 failures.append(f"{name}: screenshot hash does not match the file")
-    supplemental_records = (
-        (
-            "standalone first-paint",
-            payload.get("first_paint_320_contract", {}).get("standalone", {}),
-        ),
-        (
-            "real dock first-paint",
-            payload.get("first_paint_320_contract", {}).get("real_dock", {}),
-        ),
-        (
-            "metric pre-first-epoch",
-            payload.get("metric_tab_transition", {}).get("pre_first_epoch", {}),
-        ),
-        (
-            "metric first-data",
-            payload.get("metric_tab_transition", {}).get("first_data", {}),
-        ),
-    )
-    for label, record in supplemental_records:
+    first_paint = payload.get("first_paint_320_contract")
+    for label, section, key in (
+        ("standalone first-paint", first_paint, "standalone"),
+        ("real dock first-paint", first_paint, "real_dock"),
+        ("metric pre-first-epoch", transition, "pre_first_epoch"),
+        ("metric first-data", transition, "first_data"),
+    ):
+        record = section.get(key) if isinstance(section, dict) else None
         if not isinstance(record, dict):
             failures.append(f"{label}: screenshot record is missing")
             continue
