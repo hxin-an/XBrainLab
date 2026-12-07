@@ -411,13 +411,12 @@ def execute_application_tool_command(
     if contract.execution_kind is not AgentExecutionKind.APPLICATION_COMMAND:
         return None
 
+    mapped_command = contract.capability_command
+    if mapped_command is None:  # guarded by registry validation
+        raise RuntimeError(f"Application tool '{tool_name}' has no capability command.")
+
     application_runtime = _resolve_application_tool_runtime(study, runtime)
     if application_runtime is None:
-        mapped_command = contract.capability_command
-        if mapped_command is None:  # guarded by registry validation
-            raise RuntimeError(
-                f"Application tool '{tool_name}' has no capability command."
-            )
         failure = APPLICATION_TOOL_RUNTIME_REQUIRED_FAILURE
         return result_contract.ToolCommandResult.failure(
             tool_name,
@@ -435,20 +434,13 @@ def execute_application_tool_command(
             },
         )
 
-    command_params = dict(params)
     input_error: str | None = None
     try:
-        command = _command_for_tool(tool_name, command_params)
+        command = _command_for_tool(tool_name, params)
     except TrainingInputContractError as exc:
         command = None
         input_error = str(exc)
     if command is None:
-        mapped_command = contract.capability_command
-        if mapped_command is None:  # guarded by registry validation
-            raise RuntimeError(
-                f"Application tool '{tool_name}' has no capability command."
-            )
-
         if availability is None:
             try:
                 availability = get_tool_availability(
@@ -496,8 +488,7 @@ def execute_application_tool_command(
 
     result = application_runtime.execute(command)
     result_availability = availability
-    mapped_command = TOOL_TO_COMMAND.get(tool_name)
-    if mapped_command is not None and hasattr(result.state, "state_reliable"):
+    if hasattr(result.state, "state_reliable"):
         capability = build_capability_policy(result.state).get(mapped_command)
         result_availability = _from_capability(
             tool_name,
@@ -516,12 +507,6 @@ def _command_for_tool(
     params: dict[str, Any],
 ) -> Command | None:
     """Build an ApplicationService command for a supported agent tool."""
-    contract = AGENT_ACTION_CONTRACTS.contract_for(tool_name)
-    if (
-        contract is None
-        or contract.execution_kind is not AgentExecutionKind.APPLICATION_COMMAND
-    ):
-        return None
     if tool_name == "apply_bandpass_filter":
         low_freq = params.get("low_freq")
         high_freq = params.get("high_freq")
