@@ -15,8 +15,12 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from XBrainLab.backend.load_data.path_identity import (
+    normalized_path_identity,
+    path_basename,
+)
 from XBrainLab.ui.components.presentation import ElidingLabel
-from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost, is_file_source
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
 class LoadLabelsStepMixin(WizardStepHost):
@@ -27,14 +31,14 @@ class LoadLabelsStepMixin(WizardStepHost):
         unmatched_file_sources = [
             source
             for source in self._label_sources.extra_sources
-            if is_file_source(source)
+            if not self._label_sources.is_folder(source)
             and not self._label_sources.has_visible_carrier(source)
         ]
         dense_rows = len(carriers) + len(unmatched_file_sources) > 6
         folder_sources = [
             source
             for source in self._label_sources.extra_sources
-            if not is_file_source(source)
+            if self._label_sources.is_folder(source)
         ]
         for source in folder_sources:
             layout.addWidget(self._source_scope_row(source))
@@ -45,15 +49,13 @@ class LoadLabelsStepMixin(WizardStepHost):
                 or "Label source"
             )
             carrier_path = str(carrier.get("path") or "").strip()
-            full_detail = self._label_source_detail(carrier, carrier_path)
+            full_detail, compact_detail = self._label_source_details(
+                carrier, carrier_path
+            )
             layout.addWidget(
                 self._source_row(
                     name,
-                    (
-                        self._compact_label_source_detail(carrier, carrier_path)
-                        if dense_rows
-                        else full_detail
-                    ),
+                    compact_detail if dense_rows else full_detail,
                     remove_button_text="Remove file",
                     remove_tooltip="Remove this label file from the import.",
                     detail_tooltip=full_detail,
@@ -69,21 +71,15 @@ class LoadLabelsStepMixin(WizardStepHost):
             )
 
         for source in unmatched_file_sources:
-            title, full_detail = self._user_label_source_row(source)
+            title = path_basename(source) or source
+            full_detail = f"File path: {source}"
+            folder_name = Path(source.replace("\\", "/")).parent.name
             layout.addWidget(
                 self._source_row(
                     title,
-                    (
-                        self._compact_label_source_detail(
-                            {
-                                "source_kind": "user_added",
-                                "source_location": source,
-                            },
-                            source,
-                        )
-                        if dense_rows
-                        else full_detail
-                    ),
+                    (f"Loaded · {folder_name}" if folder_name else "Loaded")
+                    if dense_rows
+                    else full_detail,
                     remove_button_text="Remove file",
                     remove_tooltip="Remove this loaded label file from the import.",
                     detail_tooltip=full_detail,
@@ -261,42 +257,33 @@ class LoadLabelsStepMixin(WizardStepHost):
         return label
 
     @staticmethod
-    def _label_source_detail(carrier: dict[str, Any], carrier_path: str) -> str:
-        if str(carrier.get("format") or "") == "BIDS events":
+    def _label_source_details(
+        carrier: dict[str, Any], carrier_path: str
+    ) -> tuple[str, str]:
+        if carrier.get("format") == "BIDS events":
             paired_name = LoadLabelsStepMixin._bids_paired_eeg_name(carrier)
-            return (
+            text = (
                 f"Paired with {paired_name}" if paired_name else "Pairing needs review"
             )
-        source_kind = str(carrier.get("source_kind") or "").strip().lower()
-        source_location = str(carrier.get("source_location") or "").strip()
-        if source_location:
-            location_type = "file" if Path(source_location).suffix else "folder"
-            action = "Added from" if source_kind == "user_added" else "Found in"
-            return f"{action} {location_type}: {source_location}"
-        if carrier_path:
-            parent = Path(carrier_path).parent.as_posix()
-            return f"Found in folder: {parent}"
-        return ""
+            return text, text
 
-    @staticmethod
-    def _compact_label_source_detail(
-        carrier: dict[str, Any],
-        carrier_path: str,
-    ) -> str:
-        if str(carrier.get("format") or "") == "BIDS events":
-            paired_name = LoadLabelsStepMixin._bids_paired_eeg_name(carrier)
-            return (
-                f"Paired with {paired_name}" if paired_name else "Pairing needs review"
-            )
-        source_kind = str(carrier.get("source_kind") or "").strip().lower()
-        source_location = str(carrier.get("source_location") or "").strip()
-        location = source_location or str(Path(carrier_path).parent)
-        location_path = Path(location)
-        folder = (
-            location_path.parent.name if location_path.suffix else location_path.name
-        )
-        origin = "Loaded" if source_kind == "user_added" else "Detected nearby"
-        return f"{origin} · {folder}" if folder else origin
+        added = carrier.get("source_kind") == "user_added"
+        location = str(carrier.get("source_location") or "").strip()
+        parent = Path(carrier_path.replace("\\", "/")).parent
+        if location:
+            # The scanner records the selected source: the carrier itself or its folder.
+            selected_file = normalized_path_identity(
+                location
+            ) == normalized_path_identity(carrier_path)
+            kind = "file" if selected_file else "folder"
+            action = "Added from" if added else "Found in"
+            detail = f"{action} {kind}: {location}"
+            folder = parent.name if selected_file else path_basename(location)
+        else:
+            detail = f"Found in folder: {parent.as_posix()}" if carrier_path else ""
+            folder = parent.name
+        origin = "Loaded" if added else "Detected nearby"
+        return detail, f"{origin} · {folder}" if folder else origin
 
     @staticmethod
     def _bids_paired_eeg_name(carrier: dict[str, Any]) -> str:

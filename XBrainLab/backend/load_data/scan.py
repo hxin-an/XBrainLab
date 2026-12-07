@@ -66,6 +66,7 @@ class ScanResult:
     source_kind: str = "unknown"
     eeg_files: list[str] = dc_field(default_factory=list)
     label_sources: list[str] = dc_field(default_factory=list)
+    label_source_folders: list[str] = dc_field(default_factory=list, kw_only=True)
     label_carriers: list[str] = dc_field(default_factory=list)
     label_carrier_sources: dict[str, str] = dc_field(default_factory=dict)
     metadata: list[FileMetadataResolution] = dc_field(default_factory=list)
@@ -88,6 +89,7 @@ class ScanPreflightScope:
     scan_root: str
     eeg_files: list[str] = dc_field(default_factory=list)
     label_sources: list[str] = dc_field(default_factory=list)
+    label_source_folders: list[str] = dc_field(default_factory=list, kw_only=True)
     label_carriers: list[str] = dc_field(default_factory=list)
     label_carrier_sources: dict[str, str] = dc_field(default_factory=dict)
     metadata_files: list[str] = dc_field(default_factory=list)
@@ -120,6 +122,7 @@ class ScanPreflightScope:
             source_kind=self.source_kind,
             eeg_files=list(self.eeg_files),
             label_sources=list(self.label_sources),
+            label_source_folders=list(self.label_source_folders),
             label_carriers=list(self.label_carriers),
             label_carrier_sources=dict(self.label_carrier_sources),
             bids=dict(self.bids),
@@ -555,6 +558,7 @@ def scan_source_path(
         source_kind=source_kind,
         eeg_files=eeg_files,
         label_sources=list(scope.label_sources),
+        label_source_folders=list(scope.label_source_folders),
         label_carriers=label_carriers,
         label_carrier_sources=dict(scope.label_carrier_sources),
         metadata=metadata,
@@ -652,13 +656,13 @@ def discover_source_preflight_scope(
         if source_kind == "bids"
         else _has_bids_subject_structure(scan_root, files)
     )
-    normalized_label_sources, source_label_carriers, source_warnings = (
+    source_label_carriers, label_folders, source_warnings = (
         _label_carriers_from_sources(label_sources or [], scan_budget)
     )
     label_carrier_sources: dict[str, str] = {}
     for carrier in auto_label_carriers:
         label_carrier_sources[str(carrier)] = "auto"
-    for source, carriers in source_label_carriers:
+    for source, carriers in source_label_carriers.items():
         for carrier in carriers:
             label_carrier_sources.setdefault(str(carrier), str(source))
     label_carriers = sorted(label_carrier_sources)
@@ -666,7 +670,9 @@ def discover_source_preflight_scope(
         bids_projection.events_json_catalog if bids_projection is not None else {}
     )
     external_events_json = bids_events_json_resources_by_carrier(
-        str(carrier) for _, carriers in source_label_carriers for carrier in carriers
+        str(carrier)
+        for carriers in source_label_carriers.values()
+        for carrier in carriers
     )
     bids_events_json_by_carrier = {
         carrier: indexed_events_json.get(
@@ -677,7 +683,7 @@ def discover_source_preflight_scope(
         if _is_bids_events_file(Path(carrier))
     }
     source_label_files = [
-        carrier for _, carriers in source_label_carriers for carrier in carriers
+        carrier for carriers in source_label_carriers.values() for carrier in carriers
     ]
     all_files = _dedupe_paths([*strict_bids_files, *source_label_files])
     bids = _bids_summary(
@@ -733,7 +739,8 @@ def discover_source_preflight_scope(
         source_kind=source_kind,
         scan_root=str(scan_root),
         eeg_files=eeg_files,
-        label_sources=[str(item) for item in normalized_label_sources],
+        label_sources=[str(path) for path in source_label_carriers],
+        label_source_folders=[str(path) for path in label_folders],
         label_carriers=label_carriers,
         label_carrier_sources=label_carrier_sources,
         metadata_files=_dedupe_strings(
@@ -821,18 +828,18 @@ def discover_explicit_file_preflight_scope(
             )
         ],
     )
-    normalized_label_sources, source_label_carriers, source_warnings = (
+    source_label_carriers, label_folders, source_warnings = (
         _label_carriers_from_sources(label_sources or [], scan_budget)
     )
     label_carrier_sources: dict[str, str] = {
         str(carrier): "auto" for carrier in auto_label_carriers
     }
-    for label_source, carriers in source_label_carriers:
+    for label_source, carriers in source_label_carriers.items():
         for carrier in carriers:
             label_carrier_sources.setdefault(str(carrier), str(label_source))
     label_carriers = sorted(label_carrier_sources)
     source_label_files = [
-        carrier for _, carriers in source_label_carriers for carrier in carriers
+        carrier for carriers in source_label_carriers.values() for carrier in carriers
     ]
 
     requested_source = Path(source_path).expanduser().resolve(strict=False)
@@ -865,7 +872,8 @@ def discover_explicit_file_preflight_scope(
         source_kind="file",
         scan_root=str(scan_root),
         eeg_files=eeg_files,
-        label_sources=[str(item) for item in normalized_label_sources],
+        label_sources=[str(path) for path in source_label_carriers],
+        label_source_folders=[str(path) for path in label_folders],
         label_carriers=label_carriers,
         label_carrier_sources=label_carrier_sources,
         metadata_files=[],
@@ -1198,9 +1206,9 @@ def _nearby_label_matches_source(source_key: str, label_path: Path) -> bool:
 def _label_carriers_from_sources(
     label_sources: list[str],
     budget: _ScanBudget,
-) -> tuple[list[Path], list[tuple[Path, list[Path]]], list[str]]:
-    normalized: list[Path] = []
-    source_carriers: list[tuple[Path, list[Path]]] = []
+) -> tuple[dict[Path, list[Path]], list[Path], list[str]]:
+    source_carriers: dict[Path, list[Path]] = {}
+    folders: list[Path] = []
     warnings: list[str] = []
     for source_text in label_sources:
         if not str(source_text).strip():
@@ -1210,8 +1218,8 @@ def _label_carriers_from_sources(
             warnings.append(f"Label source was not found: {source_text}.")
             continue
         resolved = source.resolve()
-        if resolved not in normalized:
-            normalized.append(resolved)
+        if resolved in source_carriers:
+            continue
         candidates = _candidate_files(resolved, budget=budget)
         if resolved.is_file():
             # An explicitly selected TXT file is user intent. Keep automatic
@@ -1219,6 +1227,7 @@ def _label_carriers_from_sources(
             # discard a file the user chose as a label source.
             carriers = [item for item in candidates if _is_explicit_label_carrier(item)]
         else:
+            folders.append(resolved)
             carriers = [
                 item
                 for item in candidates
@@ -1229,8 +1238,8 @@ def _label_carriers_from_sources(
                 "Label source did not contain a supported label/event file: "
                 f"{resolved}."
             )
-        source_carriers.append((resolved, carriers))
-    return normalized, source_carriers, warnings
+        source_carriers[resolved] = carriers
+    return source_carriers, folders, warnings
 
 
 def _dedupe_paths(paths: list[Path]) -> list[Path]:

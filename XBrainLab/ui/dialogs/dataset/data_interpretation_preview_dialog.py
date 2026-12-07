@@ -49,7 +49,7 @@ from XBrainLab.ui.dialogs.dataset.label_placement_step import LabelPlacementStep
 from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStepMixin
 from XBrainLab.ui.dialogs.dataset.review_import_step import ReviewImportStepMixin
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
-from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState, is_file_source
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
 from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
 from XBrainLab.ui.styles.theme import Theme
 from XBrainLab.ui.table_sizing import scaled_column_widths
@@ -1793,14 +1793,6 @@ class DataInterpretationPreviewDialog(
             )
         return ""
 
-    def _user_label_source_row(self, source: str) -> tuple[str, str]:
-        source_path = Path(source)
-        if not is_file_source(source):
-            return "Loaded folder", f"Folder path: {source}"
-        source_type = "File path"
-        title = source_path.name or source
-        return title, f"{source_type}: {source}"
-
     def _label_sources_need_rescan_before_matching(self) -> bool:
         if not hasattr(self, "step_stack"):
             return False
@@ -1825,16 +1817,16 @@ class DataInterpretationPreviewDialog(
             "Load label folder",
             "",
         )
-        self._add_label_sources([path] if path else [])
+        self._add_label_sources([path] if path else [], folder=True)
 
     def _show_converted_label_table_format(self) -> None:
         dialog = _ConvertedLabelTableDialog(self)
         dialog.setStyleSheet(self.styleSheet())
         dialog.exec()
 
-    def _add_label_sources(self, paths: list[str]) -> None:
+    def _add_label_sources(self, paths: list[str], *, folder: bool = False) -> None:
         outcomes = {
-            self._label_sources.add_source(text)
+            self._label_sources.add_source(text, folder=folder)
             for path in paths
             if (text := str(path).strip())
         }

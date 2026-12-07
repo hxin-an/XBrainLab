@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from XBrainLab.backend.load_data.path_identity import (
@@ -24,18 +23,12 @@ def _source_key(path: str) -> str:
     return normalized_path_identity(path).rstrip("/")
 
 
-def is_file_source(path: str) -> bool:
-    return bool(Path(path_basename(path)).suffix)
-
-
 def _covers(source: str, path: str) -> bool:
     """Whether a file or its immediate folder selects this path."""
     key, other = _source_key(source), _source_key(path)
     if not key or not other:
         return False
-    return key == other or (
-        not is_file_source(source) and key == other.rpartition("/")[0]
-    )
+    return key == other or key == other.rpartition("/")[0]
 
 
 def _belongs_to(carrier: dict[str, Any], source: str) -> bool:
@@ -54,7 +47,7 @@ class LabelSourceState:
     excluded_carriers: list[str]
     skip_labels: bool
     all_carriers: list[dict[str, Any]]
-    _kinds_by_path: dict[str, str]
+    _folder_keys: set[str]
 
     @classmethod
     def from_review(
@@ -68,20 +61,34 @@ class LabelSourceState:
                 else []
             )
         else:
-            carriers = [
-                {"name": path_basename(path), "path": path, "source_kind": "auto"}
-                for path in _paths(scan.get("label_carriers"))
-            ]
+            origins = scan.get("label_carrier_sources") or {}
+            carriers = []
+            for path in _paths(scan.get("label_carriers")):
+                origin = origins.get(path) if isinstance(origins, dict) else None
+                selected = bool(origin and origin != "auto")
+                carriers.append(
+                    {
+                        "name": path_basename(path),
+                        "path": path,
+                        "source_kind": "user_added" if selected else "auto_discovered",
+                        "source_location": origin if selected else "",
+                    }
+                )
         initial = _paths(scan.get("label_sources"))
-        kinds = scan.get("label_carrier_sources")
+        folder_keys = {
+            _source_key(path) for path in _paths(scan.get("label_source_folders"))
+        }
         return cls(
             initial,
             list(initial),
             _paths(choices.get("excluded_label_carriers")),
             bool(choices.get("skip_labels")),
             carriers,
-            kinds if isinstance(kinds, dict) else {},
+            folder_keys,
         )
+
+    def is_folder(self, path: str) -> bool:
+        return _source_key(path) in self._folder_keys
 
     @property
     def changed(self) -> bool:
@@ -122,22 +129,36 @@ class LabelSourceState:
     def remove_carrier(self, path: str) -> bool:
         if not path.strip() or self.is_excluded(path):
             return False
+        key = _source_key(path)
+        carrier = next(
+            (
+                row
+                for row in self.all_carriers
+                if _source_key(str(row.get("path") or "")) == key
+            ),
+            {"path": path},
+        )
         self.excluded_carriers.append(path)
         self.extra_sources = [
             source
             for source in self.extra_sources
-            if not _covers(source, path)
-            or (not is_file_source(source) and self.has_visible_carrier(source))
+            if not _belongs_to(carrier, source) or self.has_visible_carrier(source)
         ]
         return True
 
-    def add_source(self, source: str) -> Literal["restored", "duplicate", "added"]:
+    def add_source(
+        self, source: str, *, folder: bool = False
+    ) -> Literal["restored", "duplicate", "added"]:
+        if folder:
+            self._folder_keys.add(_source_key(source))
+        else:
+            self._folder_keys.discard(_source_key(source))
         matching = [row for row in self.all_carriers if _belongs_to(row, source)]
         if self.excluded_carriers:
             keys = {
                 _source_key(str(row["path"])) for row in matching if row.get("path")
             }
-            if is_file_source(source):
+            if not folder:
                 keys.add(_source_key(source))
             kept = [
                 path for path in self.excluded_carriers if _source_key(path) not in keys
@@ -156,13 +177,7 @@ class LabelSourceState:
                     if initial:
                         self.extra_sources.append(initial)
                     elif not matching or any(
-                        str(
-                            row.get("source_kind")
-                            or self._kinds_by_path.get(str(row.get("path")))
-                            or "auto"
-                        ).strip()
-                        != "auto"
-                        for row in matching
+                        row.get("source_kind") == "user_added" for row in matching
                     ):
                         self.extra_sources.append(source)
                 return "restored"

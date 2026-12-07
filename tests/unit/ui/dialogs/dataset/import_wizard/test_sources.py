@@ -265,6 +265,7 @@ def _external_label_folder(qtbot, count):
             "source_path": "/tmp/source",
             "eeg_files": eeg_paths,
             "label_sources": [folder],
+            "label_source_folders": [folder],
             "label_carriers": paths,
         },
         preview={
@@ -425,7 +426,7 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
                 {
                     "path": auto_label,
                     "name": "A01T.mat",
-                    "source_kind": "auto",
+                    "source_kind": "auto_discovered",
                     "source_location": "/tmp/source/labels",
                     "selected_label_field": "classlabel",
                     "selected_anchor": "768",
@@ -465,6 +466,7 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
         timeout=1000,
     )
 
+    assert "label_sources_changed" not in dialog.get_result()
     assert "excluded_label_carriers" not in dialog.get_result()["choices"]
     visible_lines = _visible_step_text(dialog, "Load Labels").splitlines()
     assert visible_lines.count("A01T.mat") == 1
@@ -590,32 +592,80 @@ def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch)
     )
 
 
-def test_load_labels_next_requests_rescan_for_new_label_source(qtbot, monkeypatch):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(),
-        preview={"summary": "Found 1 EEG file(s)."},
-        validation_decision={"decision": "safe"},
-    )
+@pytest.mark.parametrize("name", ["labels", "session.tsv"])
+def test_folder_scope_survives_rescan_and_excludes_only_its_files(
+    qtbot, monkeypatch, tmp_path, name
+):
+    from XBrainLab.backend.load_data.scan import scan_source_path
+
+    eeg = tmp_path / "study" / "A01T.gdf"
+    eeg.parent.mkdir()
+    eeg.touch()
+    folder = tmp_path / name
+    folder.mkdir()
+    nested = folder / "nested"
+    nested.mkdir()
+    labels = [folder / "one.tsv", nested / "two.tsv"]
+    if name == "session.tsv":
+        labels.extend(folder / f"extra-{i}.tsv" for i in range(5))
+    outside = tmp_path / "other.tsv"
+    for path in [*labels, outside]:
+        path.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
+
+    def review(sources):
+        scan = scan_source_path(
+            scan_id="scan-test",
+            source_path=str(eeg),
+            label_sources=sources,
+        )
+        return _make_dialog(
+            qtbot,
+            scan_result=scan.to_dict(),
+            preview={},
+            validation_decision={"decision": "safe"},
+        )
+
+    dialog = review([str(outside)])
     dialog.show()
     _show_step(dialog, "Load Labels")
-    qtbot.wait(0)
     monkeypatch.setattr(
         "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
-        lambda *_args, **_kwargs: "/tmp/external-labels",
+        lambda *_args: str(folder),
     )
-
     dialog.add_label_folder_btn.click()
-    qtbot.wait(0)
+    qtbot.waitUntil(lambda: bool(_source_scope_button_texts(dialog)))
     dialog.next_button.click()
-    qtbot.wait(0)
-
     assert dialog.result() == QDialog.DialogCode.Accepted
     result = dialog.get_result()
     assert result["label_sources_changed"] is True
-    assert result["label_sources"] == ["/tmp/external-labels"]
     assert result["resume_step"] == "Review Metadata"
-    assert dialog.scan_result.get("label_carriers") is None
+
+    reopened = review(result["label_sources"])
+    reopened.show()
+    _show_step(reopened, "Load Labels")
+    qtbot.wait(0)
+    assert _source_scope_button_texts(reopened) == ["Remove all from this folder"]
+    details = [
+        label
+        for label in reopened.findChildren(QLabel, "DataImportSourceDetail")
+        if label.toolTip() == f"Added from folder: {folder}"
+    ]
+    assert len(details) == len(labels)
+    expected = f"Loaded · {name}" if len(labels) > 6 else f"Added from folder: {folder}"
+    assert all(label.text() == expected for label in details)
+    remove_folder = next(
+        button
+        for button in reopened.findChildren(QPushButton)
+        if button.text() == "Remove all from this folder"
+    )
+    remove_folder.click()
+    assert reopened.get_result()["label_sources"] == [str(outside)]
+    assert set(reopened.get_result()["choices"]["excluded_label_carriers"]) == {
+        str(path) for path in labels
+    }
+    reopened.add_label_folder_btn.click()
+    assert "excluded_label_carriers" not in reopened.get_result()["choices"]
+    assert "label_sources_changed" not in reopened.get_result()
 
 
 def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
