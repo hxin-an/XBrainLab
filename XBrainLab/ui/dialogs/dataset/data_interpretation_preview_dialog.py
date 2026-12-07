@@ -2232,8 +2232,8 @@ class DataInterpretationPreviewDialog(
 
     def _decision_text(self) -> str:
         if self.decision == "blocked":
-            has_eeg_remap = self._has_eeg_file_remap_options()
-            has_label_remap = self._has_label_carrier_remap_options()
+            has_eeg_remap = bool(self._recipe_remap_options("eeg_file"))
+            has_label_remap = bool(self._recipe_remap_options("label_carrier"))
             if has_eeg_remap and has_label_remap:
                 return "Choose replacement recipe files before applying."
             if has_eeg_remap:
@@ -2852,8 +2852,8 @@ class DataInterpretationPreviewDialog(
         return choices
 
     def _has_remap_options(self) -> bool:
-        return self._has_eeg_file_remap_options() or (
-            self._has_label_carrier_remap_options()
+        return bool(self._recipe_remap_options("eeg_file")) or (
+            bool(self._recipe_remap_options("label_carrier"))
         )
 
     def _event_value_decisions_ready_for_recheck(self) -> bool:
@@ -2897,8 +2897,8 @@ class DataInterpretationPreviewDialog(
         self._refresh_review_import_summary()
 
     def _has_complete_remap_choices(self) -> bool:
-        option_count = len(self._eeg_file_remap_options()) + len(
-            self._label_carrier_remap_options()
+        option_count = len(self._recipe_remap_options("eeg_file")) + len(
+            self._recipe_remap_options("label_carrier")
         )
         if option_count == 0:
             return False
@@ -2956,25 +2956,12 @@ class DataInterpretationPreviewDialog(
         self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
         self._refresh_review_import_summary()
 
-    def _has_eeg_file_remap_options(self) -> bool:
-        return bool(self._eeg_file_remap_options())
-
-    def _has_label_carrier_remap_options(self) -> bool:
-        return bool(self._label_carrier_remap_options())
-
-    def _eeg_file_remap_options(self) -> list[dict[str, Any]]:
+    def _recipe_remap_options(self, kind: str) -> list[dict[str, Any]]:
         summary = self.preview.get("recipe_reload_summary")
         if not isinstance(summary, dict):
             return []
-        options = summary.get("eeg_file_remap_options") or []
-        return [dict(item) for item in options if isinstance(item, dict)]
-
-    def _label_carrier_remap_options(self) -> list[dict[str, Any]]:
-        summary = self.preview.get("recipe_reload_summary")
-        if not isinstance(summary, dict):
-            return []
-        options = summary.get("label_carrier_remap_options") or []
-        return [dict(item) for item in options if isinstance(item, dict)]
+        options = summary.get(f"{kind}_remap_options") or []
+        return [item for item in options if isinstance(item, dict)]
 
     @staticmethod
     def _label_choice_display(value: str) -> str:

@@ -74,7 +74,8 @@ class InterpretationLabelImportCheckpoint:
     previews: dict[str, InterpretationPreview]
     validation_decisions: dict[str, ValidationDecision]
     applied_interpretations: dict[str, AppliedInterpretation]
-    recipes: dict[str, ImportRecipe]
+    recipe: ImportRecipe | None
+    recipe_path: str | None
 
 
 @dataclass(frozen=True)
@@ -101,12 +102,11 @@ class InterpretationSessionCheckpoint:
     previews: dict[str, InterpretationPreview]
     validation_decisions: dict[str, ValidationDecision]
     applied_interpretations: dict[str, AppliedInterpretation]
-    recipes: dict[str, ImportRecipe]
+    recipe: ImportRecipe | None
     latest_scan_id: str | None
     latest_candidate_id: str | None
     latest_preview_id: str | None
     latest_interpretation_id: str | None
-    latest_recipe_id: str | None
     latest_recipe_path: str | None
     interpretation_counter: int
     edited_import: ImportReplaySource | None
@@ -150,12 +150,11 @@ class DataInterpretationSessionState:
         self._previews: dict[str, InterpretationPreview] = {}
         self._validation_decisions: dict[str, ValidationDecision] = {}
         self._applied_interpretations: dict[str, AppliedInterpretation] = {}
-        self._recipes: dict[str, ImportRecipe] = {}
+        self._recipe: ImportRecipe | None = None
         self._latest_scan_id: str | None = None
         self._latest_candidate_id: str | None = None
         self._latest_preview_id: str | None = None
         self._latest_interpretation_id: str | None = None
-        self._latest_recipe_id: str | None = None
         self._latest_recipe_path: str | None = None
         self._interpretation_counter = 0
         self._session_generation = 0
@@ -182,12 +181,11 @@ class DataInterpretationSessionState:
             previews=deepcopy(self._previews),
             validation_decisions=deepcopy(self._validation_decisions),
             applied_interpretations=deepcopy(self._applied_interpretations),
-            recipes=deepcopy(self._recipes),
+            recipe=deepcopy(self._recipe),
             latest_scan_id=self._latest_scan_id,
             latest_candidate_id=self._latest_candidate_id,
             latest_preview_id=self._latest_preview_id,
             latest_interpretation_id=self._latest_interpretation_id,
-            latest_recipe_id=self._latest_recipe_id,
             latest_recipe_path=self._latest_recipe_path,
             interpretation_counter=self._interpretation_counter,
             edited_import=deepcopy(self._edited_import),
@@ -229,12 +227,11 @@ class DataInterpretationSessionState:
             previews=self._previews,
             validation_decisions=self._validation_decisions,
             applied_interpretations=self._applied_interpretations,
-            recipes=self._recipes,
+            recipe=self._recipe,
             latest_scan_id=self._latest_scan_id,
             latest_candidate_id=self._latest_candidate_id,
             latest_preview_id=self._latest_preview_id,
             latest_interpretation_id=self._latest_interpretation_id,
-            latest_recipe_id=self._latest_recipe_id,
             latest_recipe_path=self._latest_recipe_path,
             interpretation_counter=self._interpretation_counter,
             edited_import=self._edited_import,
@@ -246,12 +243,11 @@ class DataInterpretationSessionState:
         self._previews = {}
         self._validation_decisions = {}
         self._applied_interpretations = {}
-        self._recipes = {}
+        self._recipe = None
         self._latest_scan_id = None
         self._latest_candidate_id = None
         self._latest_preview_id = None
         self._latest_interpretation_id = None
-        self._latest_recipe_id = None
         self._latest_recipe_path = None
         self._interpretation_counter = 0
         self._advance_session_revision()
@@ -272,12 +268,11 @@ class DataInterpretationSessionState:
             self._previews,
             self._validation_decisions,
             self._applied_interpretations,
-            self._recipes,
+            self._recipe,
             self._latest_scan_id,
             self._latest_candidate_id,
             self._latest_preview_id,
             self._latest_interpretation_id,
-            self._latest_recipe_id,
             self._latest_recipe_path,
             self._interpretation_counter,
             self._edited_import,
@@ -295,12 +290,11 @@ class DataInterpretationSessionState:
             self._previews = checkpoint.previews
             self._validation_decisions = checkpoint.validation_decisions
             self._applied_interpretations = checkpoint.applied_interpretations
-            self._recipes = checkpoint.recipes
+            self._recipe = checkpoint.recipe
             self._latest_scan_id = checkpoint.latest_scan_id
             self._latest_candidate_id = checkpoint.latest_candidate_id
             self._latest_preview_id = checkpoint.latest_preview_id
             self._latest_interpretation_id = checkpoint.latest_interpretation_id
-            self._latest_recipe_id = checkpoint.latest_recipe_id
             self._latest_recipe_path = checkpoint.latest_recipe_path
             self._interpretation_counter = checkpoint.interpretation_counter
             self._edited_import = checkpoint.edited_import
@@ -314,12 +308,11 @@ class DataInterpretationSessionState:
                 self._previews,
                 self._validation_decisions,
                 self._applied_interpretations,
-                self._recipes,
+                self._recipe,
                 self._latest_scan_id,
                 self._latest_candidate_id,
                 self._latest_preview_id,
                 self._latest_interpretation_id,
-                self._latest_recipe_id,
                 self._latest_recipe_path,
                 self._interpretation_counter,
                 self._edited_import,
@@ -369,10 +362,8 @@ class DataInterpretationSessionState:
         recipe_path: str | None,
     ) -> None:
         """Store a saved/reloaded recipe and optional artifact path."""
-        self._recipes[recipe.recipe_id] = recipe
-        self._latest_recipe_id = recipe.recipe_id
-        if recipe_path:
-            self._latest_recipe_path = recipe_path
+        self._recipe = recipe
+        self._latest_recipe_path = recipe_path or None
         self._advance_session_revision()
 
     def record_recipe_reload(
@@ -391,11 +382,10 @@ class DataInterpretationSessionState:
         self._candidates[candidate.candidate_id] = candidate
         self._previews[preview.preview_id] = preview
         self._validation_decisions[candidate.candidate_id] = decision
-        self._recipes[recipe.recipe_id] = recipe
+        self._recipe = recipe
         self._latest_scan_id = scan.scan_id
         self._latest_candidate_id = candidate.candidate_id
         self._latest_preview_id = preview.preview_id
-        self._latest_recipe_id = recipe.recipe_id
         self._latest_recipe_path = recipe_path
         self._advance_session_revision()
 
@@ -435,13 +425,6 @@ class DataInterpretationSessionState:
         if not target_id or target_id not in self._applied_interpretations:
             raise PreconditionError("Apply an interpretation before saving a recipe.")
         return self._applied_interpretations[target_id]
-
-    def resolve_recipe(self, recipe_id: str | None) -> ImportRecipe:
-        """Return owned read-only state; mutations must use session mutators."""
-        target_id = recipe_id or self._latest_recipe_id
-        if not target_id or target_id not in self._recipes:
-            raise PreconditionError("Save or reload an interpretation recipe first.")
-        return self._recipes[target_id]
 
     def current_review(self) -> dict[str, Any]:
         """Return a detached payload for reopening the exact pending review."""
@@ -520,12 +503,14 @@ class DataInterpretationSessionState:
             has_validation_decision=decision is not None,
             has_applied_interpretation=applied is not None,
             has_pending_candidate=candidate_review is not None,
-            has_recipe=self._latest_recipe_id is not None,
+            has_recipe=self._recipe is not None,
             latest_scan_id=self._latest_scan_id,
             latest_candidate_id=self._latest_candidate_id,
             latest_preview_id=self._latest_preview_id,
             latest_interpretation_id=self._latest_interpretation_id,
-            latest_recipe_id=self._latest_recipe_id,
+            latest_recipe_id=self._recipe.recipe_id
+            if self._recipe is not None
+            else None,
             source_path=source_path,
             source_kind=source_kind,
             label_sources=list(
@@ -597,12 +582,11 @@ class DataInterpretationSessionState:
                 self._previews,
                 self._validation_decisions,
                 self._applied_interpretations,
-                self._recipes,
+                self._recipe,
                 self._latest_scan_id,
                 self._latest_candidate_id,
                 self._latest_preview_id,
                 self._latest_interpretation_id,
-                self._latest_recipe_id,
                 self._latest_recipe_path,
             )
         )
@@ -615,12 +599,11 @@ class DataInterpretationSessionState:
         self._previews.clear()
         self._validation_decisions.clear()
         self._applied_interpretations.clear()
-        self._recipes.clear()
+        self._recipe = None
         self._latest_scan_id = None
         self._latest_candidate_id = None
         self._latest_preview_id = None
         self._latest_interpretation_id = None
-        self._latest_recipe_id = None
         self._latest_recipe_path = None
         if advance_generation or had_lifecycle_state:
             self._advance_session_revision()
@@ -653,12 +636,11 @@ class DataInterpretationSessionState:
                 self._previews,
                 self._validation_decisions,
                 self._applied_interpretations,
-                self._recipes,
+                self._recipe,
                 self._latest_scan_id,
                 self._latest_candidate_id,
                 self._latest_preview_id,
                 self._latest_interpretation_id,
-                self._latest_recipe_id,
                 self._latest_recipe_path,
             )
         )
@@ -856,11 +838,7 @@ class DataInterpretationSessionState:
             if updated_candidate is not None
             else None
         )
-        recipe = (
-            self._recipes.get(self._latest_recipe_id)
-            if self._latest_recipe_id
-            else None
-        )
+        recipe = self._recipe
         updated_recipe = (
             replace(
                 recipe,
@@ -901,8 +879,9 @@ class DataInterpretationSessionState:
         if updated_decision is not None:
             self._validation_decisions[updated_decision.candidate_id] = updated_decision
         self._applied_interpretations[updated.interpretation_id] = updated
-        if updated_recipe is not None and self._latest_recipe_id is not None:
-            self._recipes[self._latest_recipe_id] = updated_recipe
+        if updated_recipe is not None:
+            self._recipe = updated_recipe
+            self._latest_recipe_path = None
         self._advance_session_revision()
         return record
 
@@ -914,7 +893,8 @@ class DataInterpretationSessionState:
             previews=dict(self._previews),
             validation_decisions=dict(self._validation_decisions),
             applied_interpretations=dict(self._applied_interpretations),
-            recipes=dict(self._recipes),
+            recipe=self._recipe,
+            recipe_path=self._latest_recipe_path,
         )
 
     def _restore_label_import_state(
@@ -925,7 +905,8 @@ class DataInterpretationSessionState:
         self._previews = dict(checkpoint.previews)
         self._validation_decisions = dict(checkpoint.validation_decisions)
         self._applied_interpretations = dict(checkpoint.applied_interpretations)
-        self._recipes = dict(checkpoint.recipes)
+        self._recipe = checkpoint.recipe
+        self._latest_recipe_path = checkpoint.recipe_path
         self._advance_session_revision()
 
     def _preview_for_candidate(

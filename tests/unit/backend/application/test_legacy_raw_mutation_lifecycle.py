@@ -14,6 +14,7 @@ from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     ApplySmartParseCommand,
     PreviewInterpretationCommand,
+    ReloadInterpretationRecipeCommand,
     RemoveFilesCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
@@ -68,6 +69,26 @@ def _service_with_applied_interpretation(
     assert saved.state.interpretation.has_recipe
     assert saved.state.interpretation.epoch_handoff
     return service, raws
+
+
+def test_in_memory_recipe_does_not_claim_the_previous_saved_file(
+    tmp_path: Path,
+) -> None:
+    service, _ = _service_with_applied_interpretation(tmp_path)
+    try:
+        saved = service.get_state().interpretation
+        assert saved.recipe_path
+        generated = service.execute(SaveInterpretationRecipeCommand())
+        assert generated.ok, generated.message
+        latest = generated.state.interpretation
+        assert latest.has_recipe and latest.latest_recipe_id != saved.latest_recipe_id
+        assert latest.recipe_path is None
+        reopened = service.execute(ReloadInterpretationRecipeCommand(saved.recipe_path))
+        assert reopened.ok, reopened.message
+        assert reopened.state.interpretation.latest_recipe_id == saved.latest_recipe_id
+        assert reopened.state.interpretation.recipe_path == saved.recipe_path
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize(

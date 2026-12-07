@@ -13,7 +13,7 @@ from .content_identity import assert_review_content_unchanged
 from .path_identity import (
     normalized_path_identity,
     path_basename,
-    resolve_scan_path,
+    resolve_scan_paths,
 )
 from .public_projection import (
     project_bids_review,
@@ -566,45 +566,22 @@ def _recipe_reload_summary(
         reapplied_choice_types=reapplied,
     )
     changed = any(row.get("status") == "Changed" for row in diff_rows)
+    available = remap_scan or scan
     return {
         "recipe_id": recipe_id,
         "status": "needs_review" if changed else "matched",
         "reapplied_choice_types": reapplied,
         "message": message,
         "diff_rows": diff_rows,
-        "eeg_file_remap_options": _eeg_file_remap_options(
-            recipe=recipe,
-            scan=remap_scan or scan,
+        "eeg_file_remap_options": _replacement_options(
+            saved=_raw_paths(getattr(recipe, "selected_eeg_files", [])),
+            current=_raw_paths(getattr(available, "eeg_files", [])),
         ),
-        "label_carrier_remap_options": _label_carrier_remap_options(
-            recipe=recipe,
-            scan=remap_scan or scan,
+        "label_carrier_remap_options": _replacement_options(
+            saved=_raw_label_carrier_paths(recipe),
+            current=_raw_paths(getattr(available, "label_carriers", [])),
         ),
     }
-
-
-def _eeg_file_remap_options(
-    *,
-    recipe: Any | None,
-    scan: Any | None,
-) -> list[dict[str, Any]]:
-    if recipe is None or scan is None:
-        return []
-    saved = _raw_paths(getattr(recipe, "selected_eeg_files", []))
-    current = _raw_paths(getattr(scan, "eeg_files", []))
-    return _replacement_options(saved=saved, current=current)
-
-
-def _label_carrier_remap_options(
-    *,
-    recipe: Any | None,
-    scan: Any | None,
-) -> list[dict[str, Any]]:
-    if recipe is None or scan is None:
-        return []
-    saved = _raw_label_carrier_paths(recipe)
-    current = _raw_paths(getattr(scan, "label_carriers", []))
-    return _replacement_options(saved=saved, current=current)
 
 
 def _replacement_options(
@@ -614,10 +591,9 @@ def _replacement_options(
 ) -> list[dict[str, Any]]:
     if not saved or not current:
         return []
-    all_candidates = [{"path": item, "name": path_basename(item)} for item in current]
     options: list[dict[str, Any]] = []
-    for saved_path in saved:
-        match = resolve_scan_path(saved_path, current)
+    for match in resolve_scan_paths(saved, current):
+        saved_path = match.requested
         if match.accepted:
             continue
         candidate_paths = (
@@ -630,7 +606,7 @@ def _replacement_options(
             {
                 "saved": saved_path,
                 "saved_name": path_basename(saved_path),
-                "candidates": candidates or all_candidates,
+                "candidates": candidates,
             }
         )
     return options
@@ -745,7 +721,7 @@ def _path_diff_row(
     current: list[str],
     saved_label: str,
 ) -> dict[str, str]:
-    matches = [resolve_scan_path(path, current) for path in saved]
+    matches = resolve_scan_paths(saved, current)
     matched = [match for match in matches if match.accepted]
     unresolved = [match for match in matches if not match.accepted]
     consumed = {

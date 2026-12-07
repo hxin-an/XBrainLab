@@ -39,6 +39,7 @@ from .path_identity import (
     normalized_path_identity,
     path_basename,
     resolve_scan_path,
+    resolve_scan_paths,
     unresolved_scan_path_descriptions,
 )
 from .placement import (
@@ -116,18 +117,18 @@ class InterpretationResourceScope:
 
     @property
     def paths(self) -> list[str]:
-        result: list[str] = []
-        for path in [
-            *self.materializable_eeg_files,
-            *self.eeg_dependency_files,
-            *self.label_carriers,
-            *self.bids_events_json_files,
-            *self.bids_channels_files,
-            *self.bids_eeg_json_files,
-        ]:
-            if path not in result:
-                result.append(path)
-        return result
+        return list(
+            dict.fromkeys(
+                [
+                    *self.materializable_eeg_files,
+                    *self.eeg_dependency_files,
+                    *self.label_carriers,
+                    *self.bids_events_json_files,
+                    *self.bids_channels_files,
+                    *self.bids_eeg_json_files,
+                ]
+            )
+        )
 
 
 def resolve_interpretation_resource_scope(
@@ -144,14 +145,13 @@ def resolve_interpretation_resource_scope(
         for item in choices.get("eeg_files", choices.get("selected_eeg_files", []))
     ]
     selected_files = (
-        _remapped_selected_files(raw_selected_files, eeg_file_remap)
+        _remapped_paths(raw_selected_files, eeg_file_remap)
         if raw_selected_files
         else list(scan.eeg_files)
     )
     selected_files = _resolve_selected_files_to_scan(selected_files, scan.eeg_files)
-    materializable_files = [
-        file_path for file_path in selected_files if file_path in set(scan.eeg_files)
-    ]
+    scanned_files = set(scan.eeg_files)
+    materializable_files = [path for path in selected_files if path in scanned_files]
     eeg_dependencies_by_file = _eeg_dependencies_by_file(materializable_files)
     eeg_dependency_files = [
         dependency
@@ -343,7 +343,7 @@ def build_interpretation_candidate(
     )
     missing_required_carriers = {
         path
-        for path in _remapped_required_label_carriers(
+        for path in _remapped_paths(
             _string_list(choices.get("required_label_carriers")),
             string_mapping(choices.get("label_carrier_remap")),
         )
@@ -508,7 +508,6 @@ def build_interpretation_candidate(
         if bids_review.evidence:
             bids["event_validation"] = bids_review.evidence
         blocked_reasons.extend(bids_review.blocked_reasons)
-        confirmation_items.extend(bids_review.confirmation_items)
         warnings.extend(bids_review.warnings)
     if formal_bids:
         channel_review = review_bids_channel_sidecars(
@@ -522,21 +521,17 @@ def build_interpretation_candidate(
     blocked_reasons.extend(_blocked_placement_reasons(label_carrier_plan))
     confirmation_items.extend(_placement_confirmation_items(label_carrier_plan))
 
-    for item in metadata:
-        # Subject is the only metadata field required by the generic import
-        # contract. Strict BIDS structure is validated by the BIDS reviewer
-        # above; task/session/run remain optional review notes here.
-        fields = (item.subject,)
-        confirmation_items.extend(
-            f"Confirm {field_value.field} metadata for {Path(item.file).name}."
-            for field_value in fields
-            if field_value.decision == "needs_confirmation"
-        )
+    # Only subject is required by the generic import contract.
+    confirmation_items.extend(
+        f"Confirm {item.subject.field} metadata for {Path(item.file).name}."
+        for item in metadata
+        if item.subject.decision == "needs_confirmation"
+    )
 
     confirmation_items = sorted(set(confirmation_items))
     if not selected_files:
         blocked_reasons.append("No EEG files were selected for interpretation.")
-    missing_selected_files = _paths_missing_from_scan(
+    missing_selected_files = unresolved_scan_path_descriptions(
         selected_files,
         scan.eeg_files,
     )
@@ -977,23 +972,22 @@ def _resolve_selected_files_to_scan(
     scanned_files: list[str],
 ) -> list[str]:
     """Map selected relative filenames to their scanned absolute file paths."""
-    result: list[str] = []
-    for selected in selected_files:
-        text = str(selected)
-        match = resolve_scan_path(text, scanned_files)
-        mapped = match.resolved if match.accepted else text
-        if mapped not in result:
-            result.append(mapped)
-    return result
+    matches = resolve_scan_paths(selected_files, scanned_files)
+    return list(
+        dict.fromkeys(
+            match.resolved if match.accepted else str(selected)
+            for selected, match in zip(selected_files, matches, strict=True)
+        )
+    )
 
 
-def _remapped_selected_files(
-    selected_files: list[str],
+def _remapped_paths(
+    paths: list[str],
     remap: dict[str, str],
 ) -> list[str]:
     result: list[str] = []
-    for file_path in selected_files:
-        mapped = _mapped_path(file_path, remap, known_paths=selected_files)
+    for file_path in paths:
+        mapped = _mapped_path(file_path, remap, known_paths=paths)
         if mapped and mapped not in result:
             result.append(mapped)
     return result
@@ -1033,11 +1027,11 @@ def _required_label_carriers_missing_from_scan(
     ):
         return []
     remap = string_mapping(choices.get("label_carrier_remap"))
-    required = _remapped_required_label_carriers(
+    required = _remapped_paths(
         _string_list(choices.get("required_label_carriers")),
         remap,
     )
-    missing = _paths_missing_from_scan(required, scanned_carriers)
+    missing = unresolved_scan_path_descriptions(required, scanned_carriers)
     label_carrier_choices = choices.get("label_carrier_choices")
     if isinstance(label_carrier_choices, dict):
         chosen = [
@@ -1047,7 +1041,7 @@ def _required_label_carriers_missing_from_scan(
         ]
         # Choices may remain for discovered runs that the user deselected.
         # Only explicitly required carriers must belong to the active scope.
-        missing.extend(_paths_missing_from_scan(chosen, known_carriers))
+        missing.extend(unresolved_scan_path_descriptions(chosen, known_carriers))
     return list(dict.fromkeys(missing))
 
 
@@ -1079,18 +1073,6 @@ def _exclude_paths(paths: list[str], excluded: list[str]) -> list[str]:
     return result
 
 
-def _remapped_required_label_carriers(
-    required: list[str],
-    remap: dict[str, str],
-) -> list[str]:
-    result: list[str] = []
-    for carrier in required:
-        mapped = _mapped_path(carrier, remap, known_paths=required)
-        if mapped and mapped not in result:
-            result.append(mapped)
-    return result
-
-
 def _remapped_label_carrier_choices(
     payload: Any,
     remap_payload: Any,
@@ -1111,6 +1093,8 @@ def _mapped_path(path: str, remap: dict[str, str], *, known_paths: list[str]) ->
     text = str(path).strip()
     if not text:
         return ""
+    if not remap:
+        return text
     if text in remap:
         return remap[text]
     match = resolve_scan_path(text, list(remap))
@@ -1139,10 +1123,6 @@ def _string_list(payload: Any) -> list[str]:
         if text and text not in result:
             result.append(text)
     return result
-
-
-def _paths_missing_from_scan(required: list[str], scanned: list[str]) -> list[str]:
-    return unresolved_scan_path_descriptions(required, scanned)
 
 
 def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:

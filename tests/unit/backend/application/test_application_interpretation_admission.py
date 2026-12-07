@@ -1055,5 +1055,8 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     )
     assert failed.state.interpretation.latest_recipe_id == old_recipe_id
     assert failed.state.interpretation.recipe_path == str(recipe_path)
-    assert interpretation.state.resolve_recipe(None).recipe_id == old_recipe_id
-    assert interpretation.state.resolve_recipe(None).label_imports == []
+    assert (
+        interpretation.state.checkpoint_session_state().recipe.recipe_id
+        == old_recipe_id
+    )
+    assert interpretation.state.checkpoint_session_state().recipe.label_imports == []

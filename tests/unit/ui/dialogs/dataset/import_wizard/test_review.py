@@ -1442,194 +1442,67 @@ def test_data_interpretation_preview_dialog_shows_recipe_reload_diff(qtbot):
     assert "metadata overrides, event roles" not in details
 
 
-def test_data_interpretation_preview_dialog_returns_label_carrier_remap(qtbot):
-    old_events = "/tmp/source/old_events.tsv"
-    new_events = "/tmp/source/renamed_events.tsv"
+@pytest.mark.parametrize(
+    ("kind", "name", "target", "description"),
+    [
+        ("eeg_file", "raw.fif", "Choose EEG Data", "EEG file"),
+        ("label_carrier", "events.tsv", "Load Labels", "label/event carrier"),
+    ],
+)
+def test_single_recipe_replacement_can_be_applied(
+    qtbot, kind, name, target, description
+):
+    saved = f"/old/old_{name}"
+    current = f"/new/renamed_{name}"
     dialog = _make_dialog(
         qtbot,
         scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": ["/tmp/source/sub-01_raw.fif"],
-            "label_carriers": [new_events],
+            "eeg_files": [current] if kind == "eeg_file" else ["/new/raw.fif"],
+            "label_carriers": [current] if kind == "label_carrier" else [],
         },
         preview={
             "recipe_reload_summary": {
-                "message": "Saved recipe choices were reapplied before validation.",
-                "label_carrier_remap_options": [
+                f"{kind}_remap_options": [
                     {
-                        "saved": old_events,
-                        "saved_name": "old_events.tsv",
-                        "candidates": [
-                            {
-                                "path": new_events,
-                                "name": "renamed_events.tsv",
-                            }
-                        ],
+                        "saved": saved,
+                        "saved_name": Path(saved).name,
+                        "candidates": [{"path": current, "name": Path(current).name}],
                     }
-                ],
-            },
+                ]
+            }
         },
-        validation_decision={
-            "decision": "blocked",
-            "blocked_reasons": [
-                "Saved label/event carrier(s) were not found in the current scan: old_events.tsv.",
-            ],
-            "action_items": [
+        validation_decision=_validation_decision(
+            "blocked",
+            [
                 _review_action(
-                    target_step="Load Labels",
-                    issue="Saved label/event carrier is missing.",
+                    target_step=target,
+                    issue=f"Missing {description}.",
                     severity="blocked",
                 )
             ],
-        },
+        ),
     )
-
-    ok_button = dialog.apply_button
-    assert ok_button.isEnabled()
-    assert ok_button.text() == "Apply Remap"
+    dialog.show()
+    assert dialog.apply_button.isEnabled()
+    assert dialog.apply_button.text() == "Apply Remap"
     assert (
         dialog.decision_label.text()
-        == "Choose the replacement label/event carrier before applying."
+        == f"Choose the replacement {description} before applying."
     )
-    assert "replacement label/event carrier" in dialog.confirmation_label.text()
+    assert f"replacement {description}" in dialog.confirmation_label.text()
     assert "cannot be applied" not in dialog.confirmation_label.text()
-    assert dialog.confirmation_label.parentWidget() is not None
-    assert dialog.isAncestorOf(dialog.confirmation_label)
-
     _show_step(dialog, "Review and Import")
-    assert "old_events.tsv" in _visible_step_text(dialog, "Review and Import")
-
-    selector = next(iter(dialog._label_carrier_remap_widgets.values()))
-    assert isinstance(selector, QComboBox)
-    assert selector.currentData() == new_events
-
+    assert dialog.decision_label.text() == "Ready to apply remap."
+    assert Path(saved).name in _visible_step_text(dialog, "Review and Import")
+    [selector] = [
+        widget
+        for widget in dialog.import_review_card.findChildren(QComboBox)
+        if widget.isVisibleTo(dialog)
+    ]
+    assert selector.currentData() == current
     result = dialog.get_result()
-
-    assert result["confirmed"] is True
-    assert result["choices"]["label_carrier_remap"] == {
-        old_events: new_events,
-    }
-
-
-def test_data_interpretation_preview_dialog_returns_eeg_file_remap(qtbot):
-    old_file = "/tmp/source/old_raw.fif"
-    new_file = "/tmp/source/renamed_raw.fif"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [new_file],
-            "label_carriers": [],
-        },
-        preview={
-            "recipe_reload_summary": {
-                "message": "Saved recipe choices were reapplied before validation.",
-                "eeg_file_remap_options": [
-                    {
-                        "saved": old_file,
-                        "saved_name": "old_raw.fif",
-                        "candidates": [
-                            {
-                                "path": new_file,
-                                "name": "renamed_raw.fif",
-                            }
-                        ],
-                    }
-                ],
-            },
-        },
-        validation_decision={
-            "decision": "blocked",
-            "blocked_reasons": [
-                "Selected EEG file(s) were not found in the current scan: old_raw.fif.",
-            ],
-            "action_items": [
-                _review_action(
-                    target_step="Choose EEG Data",
-                    issue="Selected EEG file is missing.",
-                    severity="blocked",
-                )
-            ],
-        },
-    )
-
-    ok_button = dialog.apply_button
-    assert ok_button.isEnabled()
-    assert ok_button.text() == "Apply Remap"
-    assert dialog.decision_label.text() == (
-        "Choose the replacement EEG file before applying."
-    )
-    assert "replacement EEG file" in dialog.confirmation_label.text()
-
-    _show_step(dialog, "Review and Import")
-    assert "old_raw.fif" in _visible_step_text(dialog, "Review and Import")
-
-    selector = next(iter(dialog._eeg_file_remap_widgets.values()))
-    assert isinstance(selector, QComboBox)
-    assert selector.currentData() == new_file
-
-    result = dialog.get_result()
-
-    assert result["confirmed"] is True
-    assert result["choices"]["eeg_file_remap"] == {
-        old_file: new_file,
-    }
-
-
-def test_data_interpretation_preview_dialog_requires_each_remap_choice(qtbot):
-    old_file = "/tmp/source/old_raw.fif"
-    first_file = "/tmp/source/sub-01_raw.fif"
-    second_file = "/tmp/source/sub-02_raw.fif"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [first_file, second_file],
-            "label_carriers": [],
-        },
-        preview={
-            "recipe_reload_summary": {
-                "message": "Saved recipe choices were reapplied before validation.",
-                "eeg_file_remap_options": [
-                    {
-                        "saved": old_file,
-                        "saved_name": "old_raw.fif",
-                        "candidates": [
-                            {"path": first_file, "name": "sub-01_raw.fif"},
-                            {"path": second_file, "name": "sub-02_raw.fif"},
-                        ],
-                    }
-                ],
-            },
-        },
-        validation_decision={
-            "decision": "blocked",
-            "blocked_reasons": [
-                "Selected EEG file(s) were not found in the current scan: old_raw.fif.",
-            ],
-            "action_items": [
-                _review_action(
-                    target_step="Choose EEG Data",
-                    issue="Selected EEG file is missing.",
-                    severity="blocked",
-                )
-            ],
-        },
-    )
-
-    ok_button = dialog.apply_button
-    selector = next(iter(dialog._eeg_file_remap_widgets.values()))
-    assert isinstance(selector, QComboBox)
-    assert not ok_button.isEnabled()
-    assert dialog.get_result()["confirmed"] is False
-
-    selector.setCurrentIndex(selector.findData(second_file))
-
-    assert ok_button.isEnabled()
-    assert dialog.get_result()["confirmed"] is True
-    assert dialog.get_result()["choices"]["eeg_file_remap"] == {
-        old_file: second_file,
-    }
+    assert result["confirmed"]
+    assert result["choices"][f"{kind}_remap"] == {saved: current}
 
 
 @pytest.mark.parametrize(
@@ -1681,6 +1554,8 @@ def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, ta
     ]
     assert len(selectors) == 2
     for old, new in zip(saved, reversed(current), strict=True):
+        assert not dialog.apply_button.isEnabled()
+        assert not dialog.get_result()["confirmed"]
         selector = next(
             box for box in selectors if Path(old).parent.name in box.accessibleName()
         )

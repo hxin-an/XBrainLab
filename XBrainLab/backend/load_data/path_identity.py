@@ -164,48 +164,41 @@ def deduplicate_resolved_paths(values: Iterable[Any]) -> list[str]:
     return result
 
 
-def resolve_scan_path(requested: str, scanned: list[str]) -> ScanPathMatch:
-    """Resolve exact identity first and basename only when it is unique."""
-    requested_text = str(requested).strip()
-    current = list(
-        dict.fromkeys(str(item).strip() for item in scanned if str(item).strip())
-    )
-    requested_identity = normalized_path_identity(requested_text)
-    exact = [
-        item for item in current if normalized_path_identity(item) == requested_identity
-    ]
-    if len(exact) == 1:
-        return ScanPathMatch(
-            requested=requested_text,
-            status="exact",
-            resolved=exact[0],
-            candidates=(exact[0],),
+def resolve_scan_paths(requested: list[str], scanned: list[str]) -> list[ScanPathMatch]:
+    """Match a batch of saved paths against one scan, preserving candidate order."""
+    if not requested:
+        return []
+    by_identity: dict[str, list[str]] = {}
+    by_name: dict[str, list[str]] = {}
+    for path in dict.fromkeys(str(item).strip() for item in scanned):
+        if path:
+            by_identity.setdefault(normalized_path_identity(path), []).append(path)
+            by_name.setdefault(path_basename(path).casefold(), []).append(path)
+    matches: list[ScanPathMatch] = []
+    for path in requested:
+        text = str(path).strip()
+        candidates = by_identity.get(normalized_path_identity(text))
+        status: PathMatchStatus = "exact"
+        if not candidates:
+            candidates = by_name.get(path_basename(text).casefold(), [])
+            status = "unique_basename"
+        if not candidates:
+            status = "missing"
+        elif len(candidates) > 1:
+            status = "ambiguous"
+        matches.append(
+            ScanPathMatch(
+                text,
+                status,
+                candidates[0] if len(candidates) == 1 else "",
+                tuple(candidates),
+            )
         )
-    if len(exact) > 1:
-        return ScanPathMatch(
-            requested=requested_text,
-            status="ambiguous",
-            candidates=tuple(exact),
-        )
+    return matches
 
-    requested_name = path_basename(requested_text).casefold()
-    basename_matches = [
-        item for item in current if path_basename(item).casefold() == requested_name
-    ]
-    if len(basename_matches) == 1:
-        return ScanPathMatch(
-            requested=requested_text,
-            status="unique_basename",
-            resolved=basename_matches[0],
-            candidates=(basename_matches[0],),
-        )
-    if len(basename_matches) > 1:
-        return ScanPathMatch(
-            requested=requested_text,
-            status="ambiguous",
-            candidates=tuple(basename_matches),
-        )
-    return ScanPathMatch(requested=requested_text, status="missing")
+
+def resolve_scan_path(requested: str, scanned: list[str]) -> ScanPathMatch:
+    return resolve_scan_paths([requested], scanned)[0]
 
 
 def unresolved_scan_path_descriptions(
@@ -214,8 +207,7 @@ def unresolved_scan_path_descriptions(
 ) -> list[str]:
     """Return actionable full-identity descriptions for unresolved paths."""
     issues: list[str] = []
-    for required_path in required:
-        match = resolve_scan_path(required_path, scanned)
+    for match in resolve_scan_paths(required, scanned):
         if match.accepted:
             continue
         if match.status == "ambiguous":

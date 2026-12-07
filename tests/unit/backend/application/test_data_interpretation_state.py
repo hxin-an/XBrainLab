@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import inspect
+import gc
+import weakref
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -169,18 +171,23 @@ def test_session_state_owns_lifecycle_snapshot_and_clear() -> None:
     applied = _applied(state, candidate)
     recipe = _recipe(state, applied)
 
-    state.record_scan(scan)
-    state.record_preview(candidate, preview)
-    state.record_validation(candidate.candidate_id, decision)
-    state.record_applied(applied)
-    state.record_recipe(recipe, recipe_path="/tmp/xbrainlab/recipe.json")
+    for mutate in (
+        partial(state.record_scan, scan),
+        partial(state.record_preview, candidate, preview),
+        partial(state.record_validation, candidate.candidate_id, decision),
+        partial(state.record_applied, applied),
+        partial(state.record_recipe, recipe, recipe_path="/tmp/xbrainlab/recipe.json"),
+    ):
+        before = state.session_identity()
+        mutate()
+        assert not state.session_identity_is_current(before), mutate.func.__name__
     snapshot = state.snapshot()
 
     assert state.resolve_scan(None) == scan
     assert state.resolve_candidate(None) == candidate
     assert state.resolve_validation_decision(candidate.candidate_id) == decision
     assert state.resolve_applied_interpretation() == applied
-    assert state.resolve_recipe(None) == recipe
+    assert state.checkpoint_session_state().recipe == recipe
     assert snapshot.has_scan_result is True
     assert snapshot.has_candidate is True
     assert snapshot.has_preview is True
@@ -195,7 +202,9 @@ def test_session_state_owns_lifecycle_snapshot_and_clear() -> None:
     assert snapshot.class_map == {"left": "left hand"}
     assert snapshot.recipe_path == "/tmp/xbrainlab/recipe.json"
 
+    before = state.session_identity()
     state.clear()
+    assert not state.session_identity_is_current(before)
 
     cleared = state.snapshot()
     assert cleared.has_scan_result is False
@@ -251,41 +260,37 @@ def test_empty_legacy_invalidation_keeps_session_identity_current() -> None:
     assert state.session_identity_is_current(identity) is True
 
 
-def test_all_session_mutators_advance_the_lightweight_revision() -> None:
-    mutation_methods = (
-        "next_id",
-        "transfer_session_state",
-        "publish_staged_session_state",
-        "record_scan",
-        "record_preview",
-        "record_validation",
-        "record_applied",
-        "record_recipe",
-        "record_recipe_reload",
-        "clear",
-        "_record_label_import_transaction",
-        "_restore_label_import_state",
-    )
+def test_saving_again_releases_obsolete_payload_and_preserves_saved_recipe(
+    tmp_path,
+) -> None:
+    state = _state()
+    scan = _scan(state.next_id("scan"))
+    applied = _applied(state, _candidate(scan, state.next_id("candidate")))
+    first = _recipe(state, applied)
+    saved = tmp_path / "first.json"
+    first.write_json(str(saved))
+    state.record_recipe(first, recipe_path=str(saved))
+    first_id = first.recipe_id
+    retained = weakref.ref(first)
+    del first
 
-    for method_name in mutation_methods:
-        source = inspect.getsource(getattr(DataInterpretationSessionState, method_name))
-        assert "_advance_session_revision" in source, method_name
-
-
-def test_resolved_nested_state_is_documented_read_only() -> None:
-    resolve_methods = (
-        "resolve_scan",
-        "resolve_candidate",
-        "resolve_validation_decision",
-        "resolve_applied_interpretation",
-        "resolve_recipe",
-    )
-
-    for method_name in resolve_methods:
-        doc = inspect.getdoc(getattr(DataInterpretationSessionState, method_name))
-        assert doc is not None
-        assert "read-only" in doc
-        assert "session mutators" in doc
+    second = _recipe(state, applied)
+    before = state.session_identity()
+    state.record_recipe(second, recipe_path=str(tmp_path / "second.json"))
+    assert not state.session_identity_is_current(before)
+    gc.collect()
+    assert retained() is None
+    assert load_import_recipe(str(saved)).recipe_id == first_id
+    checkpoint = state.checkpoint_session_state()
+    second.label_imports.append({"later_edit": True})
+    assert checkpoint.recipe is not None
+    assert checkpoint.recipe.label_imports == []
+    recipient = _state()
+    before = recipient.session_identity()
+    recipient.publish_staged_session_state(checkpoint)
+    assert not recipient.session_identity_is_current(before)
+    assert recipient.snapshot().latest_recipe_id == second.recipe_id
+    assert recipient.snapshot().recipe_path == str(tmp_path / "second.json")
 
 
 def test_checkpoint_isolates_prepare_input_before_staged_publish() -> None:
@@ -353,8 +358,8 @@ def test_new_label_import_does_not_mutate_previous_recipe() -> None:
         success_count=1,
     )
 
-    assert state.resolve_recipe(None) is old_recipe
-    assert state.resolve_recipe(None).label_imports == []
+    assert state.checkpoint_session_state().recipe == old_recipe
+    assert old_recipe.label_imports == []
 
 
 def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> None:
@@ -391,7 +396,7 @@ def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> No
     assert snapshot.class_map == {}
 
 
-def test_label_import_record_updates_applied_and_recipe_state() -> None:
+def test_label_import_record_updates_applied_and_recipe_state(tmp_path: Path) -> None:
     state = _state()
     scan = _scan(state.next_id("scan"))
     candidate = _candidate(scan, state.next_id("candidate"))
@@ -400,7 +405,9 @@ def test_label_import_record_updates_applied_and_recipe_state() -> None:
     applied = _applied(state, candidate)
     recipe = _recipe(state, applied)
     state.record_applied(applied)
-    state.record_recipe(recipe, recipe_path=None)
+    path = tmp_path / "before-labels.json"
+    recipe.write_json(str(path))
+    state.record_recipe(recipe, recipe_path=str(path))
     plan = LabelImportPlan(
         target_indices=[0],
         label_paths=["/tmp/xbrainlab/source/events.tsv"],
@@ -413,6 +420,7 @@ def test_label_import_record_updates_applied_and_recipe_state() -> None:
         mode="timestamp",
     )
 
+    before = state.session_identity()
     record = state.record_label_import_for_recipe(
         plan=plan,
         mode="timestamp",
@@ -425,8 +433,9 @@ def test_label_import_record_updates_applied_and_recipe_state() -> None:
         selected_event_names={"left"},
         success_count=1,
     )
+    assert not state.session_identity_is_current(before)
     snapshot = state.snapshot()
-    latest_recipe = state.resolve_recipe(None)
+    latest_recipe = state.checkpoint_session_state().recipe
 
     assert record is not None
     assert record["mode"] == "timestamp"
@@ -434,6 +443,9 @@ def test_label_import_record_updates_applied_and_recipe_state() -> None:
     assert record["selected_event_names"] == ["left"]
     assert snapshot.label_import_count == 1
     assert snapshot.label_imports == [record]
+    assert snapshot.recipe_path is None
+    assert load_import_recipe(str(path)).label_imports == []
+    assert latest_recipe is not None
     assert latest_recipe.label_imports == [record]
     assert latest_recipe.recipe_trace[-1] == "label_import:timestamp:1"
 
@@ -509,7 +521,7 @@ def test_external_label_import_supersedes_a_saved_skip_labels_decision(
     assert applied_carrier["selected_duration_field"] == "duration"
     assert applied_carrier["selected_target_file"] == target_path
 
-    updated_recipe = state.resolve_recipe(None)
+    updated_recipe = state.checkpoint_session_state().recipe
     assert updated_recipe.skip_labels is False
     assert updated_recipe.label_sources == [label_path]
     assert updated_recipe.label_carriers == [label_path]
@@ -596,7 +608,7 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
     updated_preview = state.current_review()["preview"]
     updated_decision = state.resolve_validation_decision(candidate.candidate_id)
     updated_applied = state.resolve_applied_interpretation()
-    updated_recipe = state.resolve_recipe(None)
+    updated_recipe = state.checkpoint_session_state().recipe
     [carrier] = updated_candidate.label_carrier_plan
     assert carrier["placement_review"]["status"] == "blocked"
     assert updated_preview["label_carrier_preview"] == project_label_carrier_plan(
@@ -764,7 +776,7 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
     assert record is not None
     assert record["file_mapping"] == file_mapping
     assert record["selected_event_names"] == ["769", "770"]
-    recipe = state.resolve_recipe(None)
+    recipe = state.checkpoint_session_state().recipe
     recipe_path = tmp_path / "multi-target-recipe.json"
     recipe.write_json(str(recipe_path))
     reloaded = load_import_recipe(str(recipe_path))
@@ -833,7 +845,7 @@ def test_partial_label_import_count_cannot_update_recipe_truth() -> None:
 
     assert record is None
     assert state.snapshot().label_import_count == 0
-    assert state.resolve_recipe(None).label_imports == []
+    assert state.checkpoint_session_state().recipe.label_imports == []
 
 
 def test_internal_event_epoch_handoff_keeps_raw_event_codes_with_aliases() -> None:
@@ -962,8 +974,10 @@ def test_pending_recipe_review_does_not_replace_active_epoch_handoff() -> None:
         pending_candidate,
         state.next_id("preview"),
     )
+    pending_recipe = _recipe(state, active_applied)
+    before = state.session_identity()
     state.record_recipe_reload(
-        recipe=_recipe(state, active_applied),
+        recipe=pending_recipe,
         scan=pending_scan,
         candidate=pending_candidate,
         preview=pending_preview,
@@ -973,6 +987,7 @@ def test_pending_recipe_review_does_not_replace_active_epoch_handoff() -> None:
 
     snapshot = state.snapshot()
 
+    assert not state.session_identity_is_current(before)
     assert snapshot.pending_confirmation is True
     assert snapshot.latest_candidate_id == pending_candidate.candidate_id
     assert snapshot.has_applied_interpretation is True

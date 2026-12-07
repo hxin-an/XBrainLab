@@ -725,6 +725,35 @@ def test_validate_fails_closed_when_reviewed_bids_events_sidecar_changes(
     assert validation.state.raw.count == 0
 
 
+@pytest.mark.parametrize("duplicate", ["trial_type", " Trial_Type ", " Onset "])
+@pytest.mark.parametrize("oversized", [False, True])
+def test_strict_bids_rejects_ambiguous_event_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duplicate: str, oversized: bool
+) -> None:
+    root = tmp_path / "bids"
+    _eeg, events = _write_bids_run(root, run="1", event_rows=[])
+    events.write_text(
+        f"onset\tduration\ttrial_type\t{duplicate}\n"
+        "0\t0\tleft\tright\n1\t0\tright\tleft\n",
+        encoding="utf-8-sig",
+    )
+    if oversized:
+
+        def bypass_cache(*_args, **_kwargs):
+            raise data_interpretation_bids.ParsedContentTooLargeError("oversized table")
+
+        monkeypatch.setattr(
+            data_interpretation_bids, "parsed_delimited_table", bypass_cache
+        )
+
+    candidate = _candidate_for_bids(root)
+    run = candidate.bids["event_validation"]["runs"][0]
+    assert validate_interpretation_candidate(candidate).decision == "blocked"
+    assert run["placement"]["status"] == "blocked"
+    assert [issue["code"] for issue in run["issues"]] == ["ambiguous_event_column"]
+    assert duplicate.strip().lower() in run["issues"][0]["message"]
+
+
 @pytest.mark.parametrize(
     ("onset", "duration", "issue_code"),
     [

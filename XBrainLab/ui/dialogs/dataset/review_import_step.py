@@ -574,7 +574,8 @@ class ReviewImportStepMixin(WizardStepHost):
     def _recipe_choices_changed(self) -> bool:
         """Return whether the loaded recipe required current-scan substitutions."""
         return bool(
-            self._eeg_file_remap_options() or self._label_carrier_remap_options()
+            self._recipe_remap_options("eeg_file")
+            or self._recipe_remap_options("label_carrier")
         )
 
     def _pending_recipe_action_text(self, checked: bool) -> str:
@@ -1135,10 +1136,14 @@ class ReviewImportStepMixin(WizardStepHost):
     def _build_recipe_replacements(self, layout: QVBoxLayout) -> None:
         """Keep selectors mounted below Recipe while the six status rows refresh."""
         groups = (
-            ("EEG", self._eeg_file_remap_options(), self._eeg_file_remap_widgets),
+            (
+                "EEG",
+                self._recipe_remap_options("eeg_file"),
+                self._eeg_file_remap_widgets,
+            ),
             (
                 "label",
-                self._label_carrier_remap_options(),
+                self._recipe_remap_options("label_carrier"),
                 self._label_carrier_remap_widgets,
             ),
         )
@@ -1279,8 +1284,8 @@ class ReviewImportStepMixin(WizardStepHost):
         resolved = (
             self._edited_action_targets() if self._review_ready_for_recheck() else set()
         )
-        eeg_options = self._eeg_file_remap_options()
-        label_options = self._label_carrier_remap_options()
+        eeg_options = self._recipe_remap_options("eeg_file")
+        label_options = self._recipe_remap_options("label_carrier")
         if eeg_options and len(
             self._remap_choices(self._eeg_file_remap_widgets)
         ) == len(eeg_options):
@@ -1293,8 +1298,8 @@ class ReviewImportStepMixin(WizardStepHost):
 
     def _confirmation_text(self) -> str:
         if self.decision == "blocked":
-            has_eeg_remap = self._has_eeg_file_remap_options()
-            has_label_remap = self._has_label_carrier_remap_options()
+            has_eeg_remap = bool(self._recipe_remap_options("eeg_file"))
+            has_label_remap = bool(self._recipe_remap_options("label_carrier"))
             if has_eeg_remap and has_label_remap:
                 return (
                     "Choose replacement EEG files and label/event carriers, then "
@@ -1310,9 +1315,5 @@ class ReviewImportStepMixin(WizardStepHost):
                     "Choose a replacement label/event carrier, then apply the remap "
                     "to recheck this saved recipe."
                 )
-            return ""
-        if self.decision == "needs_confirmation":
-            return ""
-        if self.decision == "safe":
             return ""
         return ""

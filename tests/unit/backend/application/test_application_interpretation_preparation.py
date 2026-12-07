@@ -136,7 +136,7 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     )
     assert saved.ok
     interpretation = service.interpretation
-    previous_recipe = interpretation.state.resolve_recipe(None).to_dict()
+    previous_recipe = interpretation.state.checkpoint_session_state().recipe.to_dict()
     previous_interpretation_id = applied.state.interpretation.latest_interpretation_id
     trainer = Trainer([])
     history_holder = MagicMock(name="completed_apply_training_history")
@@ -202,7 +202,10 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
         saved.state.interpretation.latest_recipe_id
     )
     assert result.state.interpretation.recipe_path == str(recipe_path)
-    assert interpretation.state.resolve_recipe(None).to_dict() == previous_recipe
+    assert (
+        interpretation.state.checkpoint_session_state().recipe.to_dict()
+        == previous_recipe
+    )
     publication_after = service.get_view_publication()
     assert (
         replace(
