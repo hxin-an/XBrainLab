@@ -7,7 +7,7 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.visualization import VisualizerType
+from XBrainLab.backend.visualization.saliency_map import SaliencyMapViz
 
 from .base_saliency_view import (
     SALIENCY_PREPARATION_FAILED_TEXT,
@@ -65,7 +65,7 @@ class SaliencyMapWidget(BaseSaliencyView):
         selected_label_key: object | None = None,
         display_mode: str = "all",
     ):
-        visualizer = VisualizerType.SaliencyMap.value(data)
+        visualizer = SaliencyMapViz(data)
         return visualizer.get_plt(
             method=data.method,
             absolute=absolute,

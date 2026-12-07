@@ -16,14 +16,13 @@ def calculate_confusion(output: np.ndarray, label: np.ndarray) -> np.ndarray:
         predicted as label ``j``.
 
     """
-    class_num = output.shape[1] if output.ndim > 1 else len(np.unique(label))
-    confusion = np.zeros((class_num, class_num), dtype=np.uint32)
-    output = output.argmax(axis=1)
-    for ground_truth in range(class_num):
-        for predict in range(class_num):
-            confusion[ground_truth][predict] = (
-                output[label == ground_truth] == predict
-            ).sum()
+    predicted = output.argmax(axis=1)
+    class_count = output.shape[1]
+    confusion = np.zeros((class_count, class_count), dtype=np.uint32)
+    for true_class in range(class_count):
+        confusion[true_class] = np.bincount(
+            predicted[label == true_class], minlength=class_count
+        )
     return confusion
 
 

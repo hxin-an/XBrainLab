@@ -8,7 +8,6 @@ import pytest
 
 from XBrainLab.backend.saliency.policy import (
     ADVANCED_SALIENCY_METHODS,
-    ALL_SALIENCY_METHODS,
     MAX_SALIENCY_NT_SAMPLES,
     MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE,
     RECOMMENDED_SALIENCY_METHODS,
@@ -17,15 +16,6 @@ from XBrainLab.backend.saliency.policy import (
     saliency_command_params_from_configured,
     selected_saliency_methods_from_params,
 )
-from XBrainLab.backend.visualization import (
-    all_saliency_methods,
-    supported_saliency_methods,
-)
-
-
-def test_policy_methods_follow_visualization_supported_method_names():
-    assert list(ADVANCED_SALIENCY_METHODS) == supported_saliency_methods
-    assert list(ALL_SALIENCY_METHODS) == all_saliency_methods
 
 
 def test_policy_import_does_not_cold_start_visualization_stack() -> None:

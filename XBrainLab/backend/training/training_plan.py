@@ -1340,15 +1340,6 @@ class TrainingPlanHolder:
                 return i
         return max(self.option.repeat_num - 1, 0)
 
-    def get_training_epoch(self) -> int:
-        """Return the current epoch of the active training repetition.
-
-        Returns:
-            The epoch count for the current repetition.
-
-        """
-        return self.train_record_list[self.get_training_repeat()].get_epoch()
-
     def is_finished(self) -> bool:
         """Check whether all training repetitions have completed.
 
@@ -1357,15 +1348,3 @@ class TrainingPlanHolder:
 
         """
         return self.train_record_list[-1].is_finished()
-
-    def get_epoch_progress_text(self) -> str:
-        """Return a progress string showing completed vs. total epochs.
-
-        Returns:
-            A string formatted as ``'completed / total'``.
-
-        """
-        total = 0
-        for train_record in self.train_record_list:
-            total += train_record.get_epoch()
-        return f"{total} / {self.option.epoch * self.option.repeat_num}"

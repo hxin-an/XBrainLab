@@ -356,7 +356,9 @@ class TestSaliencyMapWidget:
         w.update_plot(None, False)
         assert "publication is invalid" in w.error_label.text()
 
-    def test_update_plot_replaces_canvas_with_visualizer_figure(self, qtbot):
+    def test_update_plot_renders_off_the_gui_thread_and_replaces_canvas(self, qtbot):
+        from threading import get_ident
+
         from matplotlib.figure import Figure
 
         from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
@@ -371,22 +373,30 @@ class TestSaliencyMapWidget:
 
         visualizer = MagicMock()
         new_fig = Figure(figsize=(4, 3), dpi=100)
-        visualizer.get_plt.return_value = new_fig
+        gui_thread = get_ident()
+        render_threads = []
+
+        def render(**kwargs):
+            render_threads.append(get_ident())
+            return new_fig
+
+        visualizer.get_plt.side_effect = render
 
         with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.map_view.VisualizerType"
+            "XBrainLab.ui.panels.visualization.saliency_views.map_view.SaliencyMapViz"
         ) as visualizer_type:
-            visualizer_type.SaliencyMap.value.return_value = visualizer
+            visualizer_type.return_value = visualizer
             w.update_plot(publication, False)
             qtbot.waitUntil(lambda: w.fig is new_fig, timeout=3000)
 
-            visualizer_type.SaliencyMap.value.assert_called_once_with(publication.data)
+            visualizer_type.assert_called_once_with(publication.data)
             visualizer.get_plt.assert_called_once_with(
                 method="Gradient",
                 absolute=False,
                 selected_label_key=None,
                 display_mode="all",
             )
+        assert len(render_threads) == 1 and render_threads[0] != gui_thread
         assert w.fig is new_fig
         assert w.canvas is not None
         assert w._canvas_scroll_area is not None
@@ -395,37 +405,6 @@ class TestSaliencyMapWidget:
         assert w._canvas_scroll_area.horizontalScrollBarPolicy() is (
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        assert not w.error_label.isVisible()
-
-    def test_update_plot_renders_visualizer_in_background_worker(self, qtbot):
-        from matplotlib.figure import Figure
-
-        from XBrainLab.ui.panels.visualization.saliency_views.map_view import (
-            SaliencyMapWidget,
-        )
-
-        w = SaliencyMapWidget()
-        qtbot.addWidget(w)
-        w.set_saliency_coverage(_published_method_coverage())
-
-        publication = _render_publication()
-        visualizer = MagicMock()
-        visualizer.get_plt.return_value = Figure(figsize=(4, 3), dpi=100)
-
-        with patch(
-            "XBrainLab.ui.panels.visualization.saliency_views.map_view.VisualizerType"
-        ) as visualizer_type:
-            visualizer_type.SaliencyMap.value.return_value = visualizer
-            w.update_plot(publication, False)
-            qtbot.waitUntil(lambda: visualizer.get_plt.called, timeout=3000)
-
-            visualizer_type.SaliencyMap.value.assert_called_once_with(publication.data)
-            visualizer.get_plt.assert_called_once_with(
-                method="Gradient",
-                absolute=False,
-                selected_label_key=None,
-                display_mode="all",
-            )
         assert not w.error_label.isVisible()
 
     def test_overview_tile_emits_exact_canonical_class_key(self, qtbot):

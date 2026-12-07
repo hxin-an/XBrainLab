@@ -52,7 +52,7 @@ from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_recommendation import (
     TrainingSettingProvenance,
 )
-from XBrainLab.backend.saliency.methods import all_saliency_methods
+from XBrainLab.backend.saliency.methods import ALL_SALIENCY_METHODS
 from XBrainLab.backend.saliency.policy import selected_saliency_methods_from_params
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
@@ -1758,7 +1758,7 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
                 "Computing "
                 + ", ".join(
                     selected_method
-                    for selected_method in all_saliency_methods
+                    for selected_method in ALL_SALIENCY_METHODS
                     if selected_method in expected_job_methods
                 )
                 + " in the background."

@@ -53,7 +53,7 @@ from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
-from XBrainLab.backend.saliency.methods import all_saliency_methods
+from XBrainLab.backend.saliency.methods import ALL_SALIENCY_METHODS
 from XBrainLab.backend.saliency.policy import (
     baseline_saliency_params,
     is_recommended_saliency_method,
@@ -927,7 +927,7 @@ class VisualizationPanel(BasePanel):
                 methods = tuple(
                     str(method)
                     for method in raw_methods
-                    if str(method) in all_saliency_methods
+                    if str(method) in ALL_SALIENCY_METHODS
                 )
                 classes = tuple(
                     SaliencyClassCoverageSnapshot(
@@ -2363,7 +2363,7 @@ class VisualizationPanel(BasePanel):
             detail = (
                 "Computing "
                 + ", ".join(
-                    method for method in all_saliency_methods if method in methods
+                    method for method in ALL_SALIENCY_METHODS if method in methods
                 )
                 + " in the background."
             )
@@ -3479,7 +3479,7 @@ class VisualizationPanel(BasePanel):
         current_method = self.method_combo.currentText()
         renderable_methods = [
             method
-            for method in all_saliency_methods
+            for method in ALL_SALIENCY_METHODS
             if (
                 (method_coverage := coverage.get(method)) is not None
                 and method_coverage.available
@@ -3551,7 +3551,7 @@ class VisualizationPanel(BasePanel):
             self._effective_saliency_params()
         )
         return next(
-            (method for method in all_saliency_methods if method in configured_methods),
+            (method for method in ALL_SALIENCY_METHODS if method in configured_methods),
             "Gradient",
         )
 

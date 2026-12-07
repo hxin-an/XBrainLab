@@ -10,13 +10,6 @@ SALIENCY_METHOD_STORE_NAMES: Final[dict[str, str]] = {
     "VarGrad": "vargrad",
 }
 
-recommended_saliency_methods = ["Gradient", "Gradient * Input"]
-supported_saliency_methods = ["SmoothGrad", "SmoothGrad_Squared", "VarGrad"]
-all_saliency_methods = list(SALIENCY_METHOD_STORE_NAMES)
-
-__all__ = [
-    "SALIENCY_METHOD_STORE_NAMES",
-    "all_saliency_methods",
-    "recommended_saliency_methods",
-    "supported_saliency_methods",
-]
+RECOMMENDED_SALIENCY_METHODS = ("Gradient", "Gradient * Input")
+ADVANCED_SALIENCY_METHODS = ("SmoothGrad", "SmoothGrad_Squared", "VarGrad")
+ALL_SALIENCY_METHODS = tuple(SALIENCY_METHOD_STORE_NAMES)

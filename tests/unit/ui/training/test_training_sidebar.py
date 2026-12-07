@@ -648,13 +648,7 @@ def test_train_result_before_publication_leaves_state_controls_unchanged(sidebar
     assert calls[0][1].resource_preflight_confirmed is False
 
     sidebar.btn_stop.setEnabled(False)
-    with patch.object(
-        sidebar.panel,
-        "reconcile_training_terminal_outcome",
-    ) as reconcile:
-        callbacks[0][0](_training_result(preflight=_training_preflight()))
-
-    reconcile.assert_not_called()
+    callbacks[0][0](_training_result(preflight=_training_preflight()))
     assert sidebar.btn_stop.isEnabled() is False
 
     sidebar.on_training_started(refresh_ready=False)
@@ -698,13 +692,7 @@ def test_training_start_publishes_preparing_data_split_before_dispatch(sidebar):
 def test_train_result_after_running_publication_does_not_reapply_state(sidebar):
     sidebar.on_training_started(refresh_ready=False)
 
-    with patch.object(
-        sidebar.panel,
-        "reconcile_training_terminal_outcome",
-    ) as reconcile:
-        _deliver_start_ack(sidebar)
-
-    reconcile.assert_not_called()
+    _deliver_start_ack(sidebar)
     assert sidebar.btn_stop.isEnabled() is True
 
 
@@ -712,14 +700,8 @@ def test_duplicate_late_train_results_cannot_overwrite_terminal_publication(side
     sidebar.on_training_started(refresh_ready=False)
     sidebar.on_training_stopped(refresh_ready=False)
 
-    with patch.object(
-        sidebar.panel,
-        "reconcile_training_terminal_outcome",
-    ) as reconcile:
-        for _ in range(2):
-            _deliver_start_ack(sidebar)
-
-    reconcile.assert_not_called()
+    for _ in range(2):
+        _deliver_start_ack(sidebar)
     assert sidebar.btn_stop.isEnabled() is False
 
 
@@ -752,17 +734,10 @@ def test_train_ack_only_reports_started_for_nonterminal_publication(
 
 
 def test_completed_command_ack_leaves_readiness_to_publication(sidebar):
-    with (
-        patch.object(sidebar, "check_ready_to_train") as check_ready,
-        patch.object(
-            sidebar.panel,
-            "reconcile_training_terminal_outcome",
-        ) as reconcile,
-    ):
+    with patch.object(sidebar, "check_ready_to_train") as check_ready:
         _deliver_start_ack(sidebar)
 
     check_ready.assert_not_called()
-    reconcile.assert_not_called()
 
 
 def test_start_training_warning_is_confirmed_on_gui_then_redispatched(sidebar):

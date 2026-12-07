@@ -6,8 +6,8 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.visualization import VisualizerType
 from XBrainLab.backend.visualization.saliency_spectrogram_map import (
+    SaliencySpectrogramMapViz,
     SaliencySpectrogramPreparationCache,
 )
 
@@ -84,7 +84,7 @@ class SaliencySpectrogramWidget(BaseSaliencyView):
         selected_label_key: object | None = None,
         display_mode: str = "all",
     ):
-        visualizer = VisualizerType.SaliencySpectrogramMap.value(data)
+        visualizer = SaliencySpectrogramMapViz(data)
         return visualizer.get_plt(
             method=data.method,
             display_normalized=display_normalized,

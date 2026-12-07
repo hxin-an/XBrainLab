@@ -782,7 +782,7 @@ class TestTopoMapView:
         assert "test warning" in widget.error_label.text()
 
     @patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.topomap_view.VisualizerType"
+        "XBrainLab.ui.panels.visualization.saliency_views.topomap_view.SaliencyTopoMapViz"
     )
     def test_update_plot_no_montage(self, mock_vt, widget):
         widget.set_saliency_coverage(_complete_saliency_coverage("grad"))
@@ -791,10 +791,10 @@ class TestTopoMapView:
             False,
         )
         assert "Montage" in widget.error_label.text()
-        mock_vt.SaliencyTopoMap.value.assert_not_called()
+        mock_vt.assert_not_called()
 
     @patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.topomap_view.VisualizerType"
+        "XBrainLab.ui.panels.visualization.saliency_views.topomap_view.SaliencyTopoMapViz"
     )
     def test_update_plot_success(self, mock_vt, widget):
         publication = _saliency_render_publication()
@@ -808,19 +808,19 @@ class TestTopoMapView:
             widget._render_figure_async.call_args.kwargs["publication_generation"]
             == publication.generation
         )
-        mock_vt.SaliencyTopoMap.value.assert_not_called()
+        mock_vt.assert_not_called()
 
     @patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.topomap_view.VisualizerType"
+        "XBrainLab.ui.panels.visualization.saliency_views.topomap_view.SaliencyTopoMapViz"
     )
     def test_render_plot_delegates_typed_data(self, mock_vt, widget):
         publication = _saliency_render_publication()
-        mock_vt.SaliencyTopoMap.value.return_value.get_plt.return_value = None
+        mock_vt.return_value.get_plt.return_value = None
 
         assert widget._render_plot(publication.data, False) is None
 
-        mock_vt.SaliencyTopoMap.value.assert_called_once_with(publication.data)
-        mock_vt.SaliencyTopoMap.value.return_value.get_plt.assert_called_once_with(
+        mock_vt.assert_called_once_with(publication.data)
+        mock_vt.return_value.get_plt.assert_called_once_with(
             method="grad",
             absolute=False,
             selected_label_key=None,
@@ -845,7 +845,7 @@ class TestSpectrogramView:
         return w
 
     @patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view.VisualizerType"
+        "XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view.SaliencySpectrogramMapViz"
     )
     def test_update_plot_success(self, mock_vt, widget):
         publication = _saliency_render_publication()
@@ -859,14 +859,14 @@ class TestSpectrogramView:
             widget._render_figure_async.call_args.kwargs["publication_generation"]
             == publication.generation
         )
-        mock_vt.SaliencySpectrogramMap.value.assert_not_called()
+        mock_vt.assert_not_called()
 
     @patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view.VisualizerType"
+        "XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view.SaliencySpectrogramMapViz"
     )
     def test_render_plot_delegates_typed_data(self, mock_vt, widget):
         publication = _saliency_render_publication()
-        mock_vt.SaliencySpectrogramMap.value.return_value.get_plt.return_value = None
+        mock_vt.return_value.get_plt.return_value = None
         preparation_key = ("test-lineage",)
 
         assert (
@@ -879,8 +879,8 @@ class TestSpectrogramView:
             is None
         )
 
-        mock_vt.SaliencySpectrogramMap.value.assert_called_once_with(publication.data)
-        mock_vt.SaliencySpectrogramMap.value.return_value.get_plt.assert_called_once_with(
+        mock_vt.assert_called_once_with(publication.data)
+        mock_vt.return_value.get_plt.assert_called_once_with(
             method="grad",
             display_normalized=False,
             preparation_cache=widget._preparation_cache,
@@ -890,11 +890,11 @@ class TestSpectrogramView:
         )
 
     @patch(
-        "XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view.VisualizerType"
+        "XBrainLab.ui.panels.visualization.saliency_views.spectrogram_view.SaliencySpectrogramMapViz"
     )
     def test_render_plot_propagates_visualizer_failure(self, mock_vt, widget):
         publication = _saliency_render_publication()
-        mock_vt.SaliencySpectrogramMap.value.side_effect = RuntimeError("fail")
+        mock_vt.side_effect = RuntimeError("fail")
 
         with pytest.raises(RuntimeError, match="fail"):
             widget._render_plot(

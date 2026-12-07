@@ -238,20 +238,7 @@ class TimeEpoch(PreprocessBase):
                 completed=index + 1,
                 total=total,
             )
-        result = self.preprocessed_data_list
-        for index, preprocessed_data in enumerate(result):
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index,
-                total=total,
-            )
-            Normalize.apply_pending_epoch_normalization(preprocessed_data)
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index + 1,
-                total=total,
-            )
-        return result
+        return Normalize.apply_pending_to_epochs(self.preprocessed_data_list)
 
     def _data_preprocess(
         self,

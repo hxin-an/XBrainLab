@@ -1223,13 +1223,9 @@ def test_training_plan_holder_train_one_repeat_status(base_holder):
     def train_one_epoch_side_effect(*args, **kwargs):
         nonlocal epoch_counter
         assert base_holder.get_training_status().startswith("Training")
-        assert base_holder.get_training_epoch() == epoch_counter
-        assert base_holder.get_epoch_progress_text() == str(epoch_counter) + " / 50"
         assert base_holder.is_finished() is False
         original_train_one_epoch(*args, **kwargs)
         epoch_counter += 1
-        assert base_holder.get_training_epoch() == epoch_counter
-        assert base_holder.get_epoch_progress_text() == str(epoch_counter) + " / 50"
 
     with patch.object(
         base_holder, "train_one_epoch", side_effect=train_one_epoch_side_effect
@@ -1308,14 +1304,10 @@ def test_training_plan_holder_train(base_holder):
         assert base_holder.get_training_status() == "Pending"
         assert base_holder.is_finished() is False
         assert base_holder.get_training_repeat() == 0
-        assert base_holder.get_training_epoch() == 0
-        assert base_holder.get_epoch_progress_text() == "0 / 50"
         base_holder.train()
         assert base_holder.get_training_status() == "Finished"
         assert base_holder.is_finished()
         assert base_holder.get_training_repeat() == 4
-        assert base_holder.get_training_epoch() == 10
-        assert base_holder.get_epoch_progress_text() == "50 / 50"
         train_one_repeat_mock.assert_called()
         get_eval_pair_mock.assert_called()
 

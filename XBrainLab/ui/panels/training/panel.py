@@ -627,13 +627,6 @@ class TrainingPanel(BasePanel):
         if message not in self.log_text.toPlainText():
             self.log_text.append(message)
 
-    def reconcile_training_terminal_outcome(self) -> bool:
-        """Re-read a terminal outcome after async command publication."""
-        return self.training_finished(
-            refresh_ready=False,
-            report_unverified=False,
-        )
-
     def _training_terminal_outcome(
         self,
     ) -> tuple[TrainingOutcomeState | None, str | None]:
@@ -671,23 +664,6 @@ class TrainingPanel(BasePanel):
         if hasattr(self, "sidebar"):
             self.sidebar.check_ready_to_train(publication=publication)
         self.update_loop()
-
-    def refresh_terminal_publication(self) -> None:
-        """Render one accepted terminal generation after observer coalescing."""
-        self.update_panel()
-        if not self.training_completed_shown or not hasattr(self, "sidebar"):
-            return
-        outcome = self._latest_terminal_outcome
-        if outcome is not None:
-            self._ensure_terminal_log_visible(outcome.state, outcome.detail)
-        else:
-            terminal_state, terminal_detail = self._training_terminal_outcome()
-            if terminal_state is not None:
-                self._ensure_terminal_log_visible(
-                    terminal_state,
-                    terminal_detail,
-                )
-        self.sidebar.btn_stop.setEnabled(False)
 
     def update_loop(self, force_active=False, log_epochs=False):
         """Handle real-time training updates."""

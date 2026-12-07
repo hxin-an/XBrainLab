@@ -629,7 +629,7 @@ class TrainingOption:
             raise ValueError("Optimizer not set")
         return self.optim(params=model.parameters(), lr=self.lr, **self.optim_params)
 
-    def get_optimizer_name_repr(self) -> str:
+    def get_optim_name(self) -> str:
         """Return the optimizer class name as a string.
 
         Returns:
@@ -639,27 +639,6 @@ class TrainingOption:
         if self.optim is None:
             return "None"
         return self.optim.__name__
-
-    def get_optim_name(self) -> str:
-        """Alias for :meth:`get_optimizer_name_repr` for backward compatibility.
-
-        Returns:
-            The optimizer class name string.
-
-        """
-        return self.get_optimizer_name_repr()
-
-    def get_optim_desc_str(self) -> str:
-        """Return a formatted optimizer description string.
-
-        Returns:
-            A string formatted as ``'OptimizerName (param=value, ...)'``,
-            or ``'None'`` if the optimizer is not set.
-
-        """
-        if self.optim is None or self.optim_params is None:
-            return "None"
-        return parse_optim_name(self.optim, self.optim_params)
 
     def get_device_name(self) -> str:
         """Return a human-readable device description string.

@@ -39,7 +39,7 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRow,
 )
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.splitting.config import DataSplitter
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, ValSplitByType
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.utils.logger import logger
@@ -259,8 +259,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         config: DataSplittingConfig defining the split strategy.
         preview_worker: Background thread for dataset generation.
         tree: QTreeWidget displaying dataset split information.
-        val_splitter_list: List of DataSplitter for validation splits.
-        test_splitter_list: List of DataSplitter for testing splits.
 
     """
 
@@ -271,7 +269,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         *,
         split_context: DatasetSplitContext | None,
         publication_generation: int | None,
-        config: Any,
+        config: DataSplittingConfig,
         preview_provider: Any,
         preview_canceller: Any,
         initial_values: dict[str, str] | None = None,
@@ -324,8 +322,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         self.controls_column: QWidget | None = None
         self.val_widgets: list[tuple[QComboBox, QLineEdit]] = []
         self.test_widgets: list[tuple[QComboBox, QLineEdit]] = []
-        self.val_splitter_list: list[DataSplitter] = []
-        self.test_splitter_list: list[DataSplitter] = []
 
         super().__init__(parent, title=title, width=920)
         self._update_content_flow(self.width())
@@ -469,21 +465,19 @@ class DataSplittingPreviewDialog(BaseDialog):
         val_layout.setHorizontalSpacing(8)
         val_layout.setVerticalSpacing(8)
         val_layout.setColumnStretch(1, 1)
-        self.val_splitter_list = self.config.val_splitter_list
-        self.test_splitter_list = self.config.test_splitter_list
 
         self.val_widgets = self._add_split_controls(
-            val_layout, self.val_splitter_list, is_test=False
+            val_layout, self.config.val_splitter_list, is_test=False
         )
         right_layout.addWidget(val_group)
-        val_group.setVisible(bool(self.val_splitter_list))
+        val_group.setVisible(bool(self.config.val_splitter_list))
 
         test_group, test_layout = self._panel_grid("Testing split")
         test_layout.setHorizontalSpacing(8)
         test_layout.setVerticalSpacing(8)
         test_layout.setColumnStretch(1, 1)
         self.test_widgets = self._add_split_controls(
-            test_layout, self.test_splitter_list, is_test=True
+            test_layout, self.config.test_splitter_list, is_test=True
         )
         right_layout.addWidget(test_group)
 
@@ -536,7 +530,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             row += 1
         widgets = []
         for splitter in splitters:
-            layout.addWidget(QLabel(splitter.text), row, 0, 1, 2)
+            layout.addWidget(QLabel(splitter.split_type.value), row, 0, 1, 2)
             if not splitter.is_option:
                 row += 1
                 continue
@@ -802,9 +796,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_generation_id += 1
         generation_id = self._preview_generation_id
         try:
-            specification = DatasetSplitSpecification.from_payload(
-                self._split_config_payload()
-            )
+            specification = DatasetSplitSpecification.from_config(self.config)
             request = DatasetSplitPreviewRequest(
                 request_id=f"split-preview-{id(self):x}-{generation_id}",
                 publication_generation=self.publication_generation,
@@ -1018,7 +1010,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             ):
                 self.btn_confirm.setProperty(
                     "splitConfiguration",
-                    self._split_config_payload(),
+                    DatasetSplitSpecification.from_config(self.config).to_payload(),
                 )
                 receipt = self.get_preview_receipt()
                 self.btn_confirm.setProperty(
@@ -1331,7 +1323,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         status, _error, rows = self._preview_state()
         if status != PREVIEW_STATUS_SUCCEEDED or not rows:
             return None
-        return self._split_config_payload()
+        return DatasetSplitSpecification.from_config(self.config).to_payload()
 
     def get_preview_receipt(self) -> DatasetSplitPreviewReceipt | None:
         """Return only preview evidence that still matches the visible controls."""
@@ -1341,42 +1333,16 @@ class DataSplittingPreviewDialog(BaseDialog):
         if status != PREVIEW_STATUS_SUCCEEDED or receipt is None:
             return None
         try:
-            current = DatasetSplitSpecification.from_payload(
-                self._split_config_payload()
-            )
+            current = DatasetSplitSpecification.from_config(self.config)
         except (TypeError, ValueError):
             return None
         if receipt.specification_fingerprint != current.fingerprint:
             return None
         return receipt
 
-    def _split_config_payload(self) -> dict[str, Any]:
-        return {
-            "train_type": self.config.train_type.value,
-            "seed": self.config.seed,
-            "is_cross_validation": bool(self.config.is_cross_validation),
-            "val_splitters": [
-                self._splitter_payload(splitter) for splitter in self.val_splitter_list
-            ],
-            "test_splitters": [
-                self._splitter_payload(splitter) for splitter in self.test_splitter_list
-            ],
-        }
-
     def get_current_specification(self) -> DatasetSplitSpecification | None:
         """Return the editable Step 2 draft without accepting its preview."""
         try:
-            return DatasetSplitSpecification.from_payload(self._split_config_payload())
+            return DatasetSplitSpecification.from_config(self.config)
         except (TypeError, ValueError):
             return None
-
-    @staticmethod
-    def _splitter_payload(splitter: DataSplitter) -> dict[str, Any]:
-        split_unit = getattr(splitter, "split_unit", None)
-        split_type = getattr(splitter, "split_type", None)
-        return {
-            "split_type": getattr(split_type, "value", str(split_type)),
-            "split_unit": getattr(split_unit, "value", str(split_unit)),
-            "value": str(getattr(splitter, "value_var", "") or ""),
-            "is_option": bool(getattr(splitter, "is_option", True)),
-        }

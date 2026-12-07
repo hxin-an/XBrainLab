@@ -72,21 +72,9 @@ class WindowEpoch(PreprocessBase):
         overlap: float | str,
     ) -> list[Raw]:
         """Create windows, then apply any leakage-safe normalization request."""
-        result = super().data_preprocess(duration, overlap)
-        total = len(result)
-        for index, preprocessed_data in enumerate(result):
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index,
-                total=total,
-            )
-            Normalize.apply_pending_epoch_normalization(preprocessed_data)
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index + 1,
-                total=total,
-            )
-        return result
+        return Normalize.apply_pending_to_epochs(
+            super().data_preprocess(duration, overlap)
+        )
 
     def _data_preprocess(
         self,

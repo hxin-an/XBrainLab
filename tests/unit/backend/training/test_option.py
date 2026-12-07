@@ -250,10 +250,7 @@ def test_option(kwargs, has_error):
         else:
             assert option.get_device() == "cuda:" + str(args["gpu_idx"])
 
-        assert option.get_optimizer_name_repr() == "Adam"
-        assert option.get_optim_desc_str() == parse_optim_name(
-            torch.optim.Adam, args["optim_params"]
-        )
+        assert option.get_optim_name() == "Adam"
 
         model = FakeModel()
         optim_instance = option.get_optim(model)

@@ -19,9 +19,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.saliency.methods import supported_saliency_methods
+from XBrainLab.backend.saliency.methods import ADVANCED_SALIENCY_METHODS
 from XBrainLab.backend.saliency.policy import (
-    ADVANCED_SALIENCY_METHODS,
     DEFAULT_ADVANCED_SALIENCY_PARAMS,
     MAX_SALIENCY_NT_SAMPLES,
     MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE,
@@ -104,7 +103,7 @@ class SaliencySettingDialog(BaseDialog):
         )
         if not selected_methods:
             selected_methods = set(ADVANCED_SALIENCY_METHODS)
-        for method in supported_saliency_methods:
+        for method in ADVANCED_SALIENCY_METHODS:
             check = QCheckBox(self._display_method_name(method))
             check.setObjectName(f"SaliencyMethodCheck_{method}")
             check.setChecked(method in selected_methods)
@@ -182,7 +181,7 @@ class SaliencySettingDialog(BaseDialog):
             alignment=Qt.AlignmentFlag.AlignLeft,
         )
 
-        for method in supported_saliency_methods:
+        for method in ADVANCED_SALIENCY_METHODS:
             page = self._build_method_param_page(method)
             self.method_param_pages[method] = page
 

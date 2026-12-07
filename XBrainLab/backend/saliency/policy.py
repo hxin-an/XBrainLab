@@ -7,9 +7,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from XBrainLab.backend.saliency.methods import (
-    all_saliency_methods,
-    recommended_saliency_methods,
-    supported_saliency_methods,
+    ADVANCED_SALIENCY_METHODS,
+    ALL_SALIENCY_METHODS,
+    RECOMMENDED_SALIENCY_METHODS,
 )
 
 DEFAULT_ADVANCED_SALIENCY_PARAMS: dict[str, Any] = {
@@ -23,9 +23,6 @@ MIN_SALIENCY_NT_SAMPLES = 1
 MAX_SALIENCY_NT_SAMPLES = 1_024
 MIN_SALIENCY_NT_SAMPLES_BATCH_SIZE = 1
 MAX_SALIENCY_NT_SAMPLES_BATCH_SIZE = MAX_SALIENCY_NT_SAMPLES
-ADVANCED_SALIENCY_METHODS = tuple(supported_saliency_methods)
-RECOMMENDED_SALIENCY_METHODS = tuple(recommended_saliency_methods)
-ALL_SALIENCY_METHODS = tuple(all_saliency_methods)
 _SALIENCY_NOISE_PARAM_NAMES = frozenset(DEFAULT_ADVANCED_SALIENCY_PARAMS)
 _SALIENCY_TOP_LEVEL_NAMES = frozenset(
     {

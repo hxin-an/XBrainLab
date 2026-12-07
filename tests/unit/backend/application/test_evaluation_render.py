@@ -66,10 +66,6 @@ class _Dataset:
     def get_epoch_data(self) -> _EpochData:
         return self.epoch_data
 
-    @staticmethod
-    def get_training_data() -> tuple[np.ndarray, np.ndarray]:
-        return np.zeros((2, 1, 2, 4)), np.array([0, 1])
-
 
 class _EvalRecord:
     def __init__(
@@ -941,31 +937,24 @@ def test_cross_fold_publication_requires_the_split_in_every_finished_run() -> No
         )
 
 
-def test_cross_fold_choices_reject_overlapping_test_masks() -> None:
+@pytest.mark.parametrize("held_out", [(0, 0), (0, 1, 0), (0, 1, 1)])
+def test_cross_fold_choices_reject_overlapping_test_masks(held_out) -> None:
     epoch_data = _EpochData()
     config = SimpleNamespace(is_cross_validation=True)
-    first_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-    )
-    second_dataset = _Dataset(
-        epoch_data=epoch_data,
-        config=config,
-        test_mask=np.array([True, False]),
-    )
-    plans = [
-        _Plan(
-            [_Run(np.array([0]), np.array([[0.8, 0.2]]), dataset=first_dataset)],
-            dataset=first_dataset,
-        ),
-        _Plan(
-            [_Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=second_dataset)],
-            dataset=second_dataset,
-        ),
-    ]
+    plans = []
+    for index in held_out:
+        dataset = _Dataset(
+            epoch_data=epoch_data,
+            config=config,
+            test_mask=np.arange(len(held_out)) == index,
+        )
+        run = _Run(np.array([1]), np.array([[0.1, 0.9]]), dataset=dataset)
+        plans.append(_Plan([run], dataset=dataset))
 
+    masks_before = [plan.dataset.test_mask.copy() for plan in plans]
     assert build_evaluation_cross_fold_choices(plans) == ()
+    for plan, original in zip(plans, masks_before, strict=True):
+        np.testing.assert_array_equal(plan.dataset.test_mask, original)
 
 
 def test_cross_fold_identity_requires_one_run_across_distinct_ordered_folds() -> None:

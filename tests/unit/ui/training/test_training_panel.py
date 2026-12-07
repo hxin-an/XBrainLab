@@ -515,8 +515,8 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
         assert message in panel.log_text.toPlainText()
     panel.update_loop(log_epochs=True)
     assert (message in panel.log_text.toPlainText()) is (not pinned_history)
-    # The delayed command reconciliation path must obey the same selection.
-    panel.refresh_terminal_publication()
+    # Repainting the terminal publication must preserve the selected history.
+    panel.update_panel()
     log = panel.log_text.toPlainText()
     assert panel.history_table.item(0, 3).text() == "Completed early"
     assert panel.history_table.item(1, 3).text() == "Pending"

@@ -19,7 +19,7 @@ from ..training.utils import (
     require_finite_tensor,
 )
 from .artifact_integrity import normalize_saliency_method_parameters
-from .methods import all_saliency_methods, supported_saliency_methods
+from .methods import ADVANCED_SALIENCY_METHODS, ALL_SALIENCY_METHODS
 
 
 def _noise_seed(model: torch.nn.Module) -> int:
@@ -40,9 +40,9 @@ def selected_saliency_methods(saliency_params: dict) -> set[str]:
     elif isinstance(value, (list, tuple, set)):
         raw_methods = list(value)
     else:
-        return set(all_saliency_methods)
+        return set(ALL_SALIENCY_METHODS)
 
-    valid_methods = set(all_saliency_methods)
+    valid_methods = set(ALL_SALIENCY_METHODS)
     selected = {str(method).strip() for method in raw_methods}
     selected &= valid_methods
     return selected or valid_methods
@@ -202,7 +202,7 @@ def evaluate_with_saliency(
             {
                 method: noise_seed
                 for method in selected_methods
-                if method in supported_saliency_methods and noise_seed is not None
+                if method in ADVANCED_SALIENCY_METHODS and noise_seed is not None
             }
         ),
     )

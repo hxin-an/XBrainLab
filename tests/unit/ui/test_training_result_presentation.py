@@ -68,6 +68,39 @@ def real_training_option(tmp_path):
     )
 
 
+def _attach_running_history(study, epoch, value_type):
+    """Supply the historical metric types seen in sessions restored from disk."""
+    trainer = _stable_mock_trainer()
+    plan = MagicMock()
+    record = MagicMock()
+    record.repeat = 0
+    record.is_finished.return_value = False
+    record.get_epoch.return_value = epoch
+    record.get_saved_evaluation_record.return_value = None
+    record.train = {
+        key: [value_type(value)]
+        for key, value in {
+            "loss": 0.5,
+            "accuracy": 0.8,
+            "auc": 0.9,
+            "lr": 0.001,
+        }.items()
+    }
+    record.val = {
+        key: [value_type(value)]
+        for key, value in {"loss": 0.6, "accuracy": 0.75, "auc": 0.85}.items()
+    }
+    plan.get_plans.return_value = [record]
+    plan.get_training_status.return_value = "Running"
+    plan.get_training_repeat.return_value = 0
+    plan.model_holder.target_model.__name__ = "TestModel"
+    plan.option.epoch = 10
+    trainer.get_training_plan_holders.return_value = [plan]
+    trainer.is_running.return_value = True
+    trainer.current_idx = 0
+    study.trainer = trainer
+
+
 class TestTrainingPanelRealUsage:
     """Test TrainingPanel with realistic user workflow."""
 
@@ -129,39 +162,7 @@ class TestTrainingPanelRealUsage:
         parent = cast(Any, QWidget())
         parent.study = study
 
-        mock_trainer = _stable_mock_trainer()
-        # Mock trainer and plan
-        mock_plan = MagicMock()
-
-        # Simulate get_training_epoch returning int
-        mock_plan.get_training_epoch.return_value = 1
-        mock_plan.get_training_status.return_value = "Running"
-
-        mock_trainer.get_training_plan_holders.return_value = [mock_plan]
-        mock_trainer.is_running.return_value = True
-        mock_trainer.current_idx = 0
-        mock_trainer.get_progress_text.return_value = "Training..."
-        mock_plan.get_epoch_progress_text.return_value = "Epoch 1/10"
-        mock_plan.model_holder.target_model.__name__ = "TestModel"
-        mock_plan.get_training_repeat.return_value = 0
-
-        # Mock get_plans
-        mock_record = MagicMock()
-        mock_record.repeat = 0
-        mock_record.is_finished.return_value = False
-        mock_record.get_epoch.return_value = 1
-        mock_record.get_saved_evaluation_record.return_value = None
-        mock_record.train = {
-            "loss": [0.5],
-            "accuracy": [0.8],
-            "auc": [0.9],
-            "lr": [0.001],
-        }
-        mock_record.val = {"loss": [0.6], "accuracy": [0.75], "auc": [0.85]}
-        mock_plan.get_plans.return_value = [mock_record]
-        mock_plan.option.epoch = 10
-
-        study.trainer = mock_trainer
+        _attach_running_history(study, 1, float)
         panel = TrainingPanel(parent=parent)
         qtbot.addWidget(panel)
         panel.update_loop()
@@ -225,10 +226,6 @@ class TestEvaluationPanelIntegration:
         mock_plan.get_name.return_value = "TestPlan"
 
         # Configure plan properties needed by EvaluationController.get_model_summary_str
-        mock_plan.dataset.get_training_data.return_value = (
-            torch.randn(4, 1, 20, 100),
-            None,
-        )
         mock_plan.dataset.get_epoch_data().get_model_args.return_value = {}
         mock_plan.model_holder.get_model.return_value = MagicMock()
         mock_plan.option.bs = 4
@@ -338,35 +335,7 @@ class TestTrainingWorkflowWithUI:
         # Create panel
         parent = cast(Any, QWidget())
         parent.study = study
-        mock_trainer = _stable_mock_trainer()
-        # Simulate update with epoch from trainer
-        mock_plan = MagicMock()
-        mock_plan.get_training_epoch.return_value = 5
-        mock_plan.get_training_status.return_value = "Running"
-        mock_trainer.get_training_plan_holders.return_value = [mock_plan]
-        mock_trainer.is_running.return_value = True
-        mock_trainer.current_idx = 0
-        mock_trainer.get_progress_text.return_value = "Epoch 5/10"
-        mock_plan.get_epoch_progress_text.return_value = "Epoch 5/10"
-        mock_plan.model_holder.target_model.__name__ = "TestModel"
-        mock_plan.get_training_repeat.return_value = 0
-
-        # Mock get_plans
-        mock_record = MagicMock()
-        mock_record.repeat = 0
-        mock_record.is_finished.return_value = False
-        mock_record.get_epoch.return_value = 5
-        mock_record.train = {
-            "loss": [0.5],
-            "accuracy": [0.8],
-            "auc": [0.9],
-            "lr": [0.001],
-        }
-        mock_record.val = {"loss": [0.6], "accuracy": [0.75], "auc": [0.85]}
-        mock_plan.get_plans.return_value = [mock_record]
-        mock_plan.option.epoch = 10
-
-        study.trainer = mock_trainer
+        _attach_running_history(study, 5, float)
         panel = TrainingPanel(parent=parent)
         qtbot.addWidget(panel)
         # Update should work without type errors
@@ -391,37 +360,7 @@ class TestTrainingWorkflowWithUI:
         parent = cast(Any, QWidget())
         parent.study = study
 
-        mock_trainer = _stable_mock_trainer()
-        # Mock trainer with STRING metrics (this was the bug)
-        mock_plan = MagicMock()
-        mock_plan.get_training_epoch.return_value = 1
-        mock_plan.get_training_status.return_value = "Running"
-
-        mock_trainer.get_training_plan_holders.return_value = [mock_plan]
-        mock_trainer.is_running.return_value = True
-        mock_trainer.current_idx = 0
-        mock_trainer.get_progress_text.return_value = "Training..."
-        mock_plan.get_epoch_progress_text.return_value = "Epoch 1/10"
-        mock_plan.model_holder.target_model.__name__ = "TestModel"
-        mock_plan.get_training_repeat.return_value = 0
-
-        # Mock get_plans
-        mock_record = MagicMock()
-        mock_record.repeat = 0
-        mock_record.is_finished.return_value = False
-        mock_record.get_epoch.return_value = 1
-        # Use string values in record to simulate the issue
-        mock_record.train = {
-            "loss": ["0.5"],
-            "accuracy": ["0.8"],
-            "auc": ["0.9"],
-            "lr": ["0.001"],
-        }
-        mock_record.val = {"loss": ["0.6"], "accuracy": ["0.75"], "auc": ["0.85"]}
-        mock_plan.get_plans.return_value = [mock_record]
-        mock_plan.option.epoch = 10
-
-        study.trainer = mock_trainer
+        _attach_running_history(study, 1, str)
         panel = TrainingPanel(parent=parent)
         qtbot.addWidget(panel)
         panel.update_loop()

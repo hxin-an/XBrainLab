@@ -50,11 +50,7 @@ def cross_fold_cohorts(plans: Iterable[Any]) -> list[list[tuple[int, Any]]]:
             [],
         ).append((plan_index, plan))
 
-    return [
-        cohort
-        for cohort in sorted(cohorts.values(), key=lambda value: value[0][0])
-        if len(cohort) >= 2
-    ]
+    return [cohort for cohort in cohorts.values() if len(cohort) >= 2]
 
 
 def cross_fold_sample_count(
@@ -63,10 +59,9 @@ def cross_fold_sample_count(
     *,
     run_index: int,
 ) -> int | None:
-    masks: list[np.ndarray] = []
+    seen_samples: np.ndarray | None = None
     output_width: int | None = None
     class_labels: dict[Any, Any] | None = None
-    mask_shape: tuple[int, ...] | None = None
     sample_count = 0
     for (_plan_index, plan), runs in zip(cohort, run_lists, strict=True):
         run = runs[run_index]
@@ -78,10 +73,6 @@ def cross_fold_sample_count(
             return None
         mask = np.asarray(getattr(dataset, "test_mask", None))
         if mask.ndim != 1 or mask.dtype.kind != "b" or not mask.any():
-            return None
-        if mask_shape is None:
-            mask_shape = mask.shape
-        elif mask.shape != mask_shape:
             return None
         record = run.get_evaluation_record_for_split("test")
         if record is None:
@@ -107,8 +98,11 @@ def cross_fold_sample_count(
             class_labels = current_labels
         elif current_labels != class_labels:
             return None
-        if any(np.any(mask & previous) for previous in masks):
+        if seen_samples is None:
+            seen_samples = mask.copy()
+        elif mask.shape != seen_samples.shape or np.any(mask & seen_samples):
             return None
-        masks.append(mask)
+        else:
+            seen_samples |= mask
         sample_count += expected_count
     return sample_count if sample_count > 0 else None

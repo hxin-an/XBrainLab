@@ -5,7 +5,7 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.visualization import VisualizerType
+from XBrainLab.backend.visualization.saliency_topomap import SaliencyTopoMapViz
 from XBrainLab.ui.styles.theme import Theme
 
 from .base_saliency_view import (
@@ -82,7 +82,7 @@ class SaliencyTopographicMapWidget(BaseSaliencyView):
         selected_label_key: object | None = None,
         display_mode: str = "all",
     ):
-        visualizer = VisualizerType.SaliencyTopoMap.value(data)
+        visualizer = SaliencyTopoMapViz(data)
         return visualizer.get_plt(
             method=data.method,
             absolute=absolute,

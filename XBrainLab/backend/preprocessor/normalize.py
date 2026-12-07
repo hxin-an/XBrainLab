@@ -101,6 +101,22 @@ class Normalize(PreprocessBase):
         )
 
     @classmethod
+    def apply_pending_to_epochs(cls, recordings: list[Raw]) -> list[Raw]:
+        """Apply deferred normalization after epoch creation with cancellation."""
+        total = len(recordings)
+        for index, recording in enumerate(recordings):
+            owned_work_checkpoint(
+                "Applying queued EEG epoch normalization", completed=index, total=total
+            )
+            cls.apply_pending_epoch_normalization(recording)
+            owned_work_checkpoint(
+                "Applying queued EEG epoch normalization",
+                completed=index + 1,
+                total=total,
+            )
+        return recordings
+
+    @classmethod
     def apply_pending_epoch_normalization(cls, preprocessed_data: Raw) -> bool:
         """Apply one raw normalization request after epochs are materialized."""
         detail = preprocessed_data.get_runtime_detail(NORMALIZATION_RUNTIME_KEY)

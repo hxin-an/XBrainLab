@@ -19,7 +19,6 @@ class DataSplitter:
         value_var: String representation of the splitting value.
         split_unit: Unit of the splitting value (ratio, number, kfold).
         is_option: Whether this splitter is a real option or just a label.
-        text: Human-readable string representation of the split type.
 
     """
 
@@ -44,7 +43,6 @@ class DataSplitter:
             validate_type(split_unit, SplitUnit, "split_unit")
         self.is_option = is_option
         self.split_type = split_type
-        self.text = split_type.value
         self.value_var = value_var
         self.split_unit = split_unit
 
@@ -55,32 +53,21 @@ class DataSplitter:
             True if the value is valid for the configured split unit.
 
         """
-        # check if all required fields are filled
-        if self.value_var is None:
+        if self.value_var is None or self.split_unit is None:
             return False
-        if self.split_unit is None:
-            return False
-
-        # ratio: should be float
-        if self.split_unit == SplitUnit.RATIO:
+        if self.split_unit is SplitUnit.RATIO:
             try:
-                val = float(self.value_var)
-                if 0 < val < 1:
-                    return True
+                return 0 < float(self.value_var) < 1
             except ValueError:
                 return False
-        # number: should be int
-        elif self.split_unit == SplitUnit.NUMBER:
-            return str(self.value_var).isdigit() and int(str(self.value_var)) > 0
-        # kfold: should be int > 0
-        elif self.split_unit == SplitUnit.KFOLD:
-            val_str = str(self.value_var)
-            if val_str.isdigit():
-                return int(val_str) >= 2
-        else:
+        if self.split_unit not in (SplitUnit.NUMBER, SplitUnit.KFOLD):
             raise NotImplementedError
-
-        return False
+        value = str(self.value_var)
+        minimum = 2 if self.split_unit is SplitUnit.KFOLD else 1
+        try:
+            return value.isdecimal() and int(value) >= minimum
+        except ValueError:
+            return False
 
     def get_value(self) -> float:
         """Get the parsed option value based on split unit.
@@ -92,10 +79,8 @@ class DataSplitter:
             ValueError: If the splitter is invalid or value_var is None.
 
         """
-        if not self.is_valid():
+        if self.value_var is None or not self.is_valid():
             raise ValueError("Splitter is not valid")
-        if self.value_var is None:
-            raise ValueError("value_var cannot be None")
         return float(self.value_var)
 
 

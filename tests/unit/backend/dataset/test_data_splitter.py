@@ -34,7 +34,6 @@ def test_splitter_accepts_interior_values_for_every_enum_and_unit(
 
     assert splitter.is_option == is_option
     assert splitter.split_type == split_type
-    assert splitter.text == split_type.value
     assert splitter.value_var == value_var
     assert splitter.split_unit == split_unit
 
@@ -60,6 +59,7 @@ def test_splitter_accepts_interior_values_for_every_enum_and_unit(
         (SplitUnit.NUMBER, "0"),
         (SplitUnit.NUMBER, "-1"),
         (SplitUnit.NUMBER, "1.5"),
+        (SplitUnit.NUMBER, "²"),
         (SplitUnit.KFOLD, "0"),
         (SplitUnit.KFOLD, "1"),
         (SplitUnit.KFOLD, "-1"),

@@ -190,7 +190,7 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.tree.columnCount() == 4
 
     def test_on_entry_change_debounces_preview_worker_restart(self, dlg):
-        splitter = dlg.val_splitter_list[0]
+        splitter = dlg.config.val_splitter_list[0]
         with patch.object(dlg, "preview") as preview:
             dlg.on_entry_change(splitter, "0.4")
 
@@ -201,8 +201,8 @@ class TestDataSplittingPreviewDialogSplitters:
 
     def test_split_control_signals_update_values_and_debounce(self, dlg):
         for widgets, splitters in (
-            (dlg.val_widgets, dlg.val_splitter_list),
-            (dlg.test_widgets, dlg.test_splitter_list),
+            (dlg.val_widgets, dlg.config.val_splitter_list),
+            (dlg.test_widgets, dlg.config.test_splitter_list),
         ):
             combo, entry = widgets[0]
             splitter = splitters[0]
@@ -406,7 +406,7 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.update_table()
         assert dlg.tree.topLevelItem(0).text(0) == "stale split"
 
-        dlg.on_entry_change(dlg.val_splitter_list[0], "0.4")
+        dlg.on_entry_change(dlg.config.val_splitter_list[0], "0.4")
 
         visible_rows = [
             dlg.tree.topLevelItem(index).text(0)
@@ -873,8 +873,6 @@ class TestDataSplittingPreviewDialogSplitters:
             _split_config_payload()
         ).to_config()
         dlg.config = config
-        dlg.val_splitter_list = config.val_splitter_list
-        dlg.test_splitter_list = config.test_splitter_list
         factory_entered = threading.Event()
         release_factory = threading.Event()
         generation_started = threading.Event()
