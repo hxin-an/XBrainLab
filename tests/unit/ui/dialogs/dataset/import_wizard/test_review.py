@@ -164,7 +164,7 @@ def test_edited_draft_cannot_recheck_legacy_blocker_without_typed_actions(qtbot)
     dialog._sync_apply_state()
 
     assert dialog._has_unresolved_required_decisions() is False
-    assert dialog._validation_review_contract().is_valid is False
+    assert dialog._validation_review.is_valid is False
     assert dialog._edited_choices_can_resolve_blocker() is False
     assert dialog.can_submit_for_backend_review() is False
     assert dialog.apply_button.isEnabled() is False

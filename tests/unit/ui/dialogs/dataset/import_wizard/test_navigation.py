@@ -742,9 +742,11 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
 
 
 def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtbot):
+    recording = "/tmp/source/sub-01_task-mi.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result={"source_path": "/tmp/source"},
+        scan_result={"source_path": "/tmp/source", "eeg_files": [recording]},
+        choices={"metadata_overrides": {recording: {"subject": "01"}}},
         preview={
             "metadata_preview": [
                 {
@@ -771,7 +773,7 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
 
     assert result["choices"]["skip_labels"] is True
     assert result["choices"]["metadata_overrides"] == {
-        "sub-01_task-mi.fif": {"session": "session-01"}
+        recording: {"session": "session-01"}
     }
     assert "class_map" not in result["choices"]
     assert "label_carrier" not in result["choices"]

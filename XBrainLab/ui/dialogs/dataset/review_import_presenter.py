@@ -184,7 +184,6 @@ class SubmissionFacts:
     validation: ValidationReviewContract
     resource_blocked: bool
     has_unresolved_required_decisions: bool
-    has_remap_options: bool
     has_complete_remap_choices: bool
     event_values_ready_for_recheck: bool
     interpretation_choices_ready_for_recheck: bool
@@ -195,55 +194,33 @@ class SubmissionProjection:
     """Submission state consumed by every review/import UI surface."""
 
     can_submit_for_backend_review: bool
-    confirmed_on_accept: bool
     recheck_kind: SubmissionRecheckKind | None
 
 
 def project_submission(facts: SubmissionFacts) -> SubmissionProjection:
     """Project UI facts without claiming authority over backend apply."""
-    if not facts.validation.is_valid:
+    if not facts.validation.is_valid or facts.resource_blocked:
         return SubmissionProjection(
-            can_submit_for_backend_review=False,
-            confirmed_on_accept=False,
-            recheck_kind=None,
+            can_submit_for_backend_review=False, recheck_kind=None
         )
 
     decision = facts.validation.decision
     recheck_kind: SubmissionRecheckKind | None = None
-    if not facts.resource_blocked:
-        if (
-            decision == "blocked"
-            and facts.has_remap_options
-            and facts.has_complete_remap_choices
-        ):
+    if decision == "blocked":
+        if facts.has_complete_remap_choices:
             recheck_kind = "remap"
-        elif (
-            decision == "blocked"
-            and facts.event_values_ready_for_recheck
-            and not facts.has_unresolved_required_decisions
-        ):
-            recheck_kind = "event_values"
-        elif (
-            decision == "blocked"
-            and facts.interpretation_choices_ready_for_recheck
-            and not facts.has_unresolved_required_decisions
-        ):
-            recheck_kind = "interpretation_choices"
+        elif not facts.has_unresolved_required_decisions:
+            if facts.event_values_ready_for_recheck:
+                recheck_kind = "event_values"
+            elif facts.interpretation_choices_ready_for_recheck:
+                recheck_kind = "interpretation_choices"
 
-    can_submit = bool(
-        not facts.resource_blocked
-        and (
-            (
-                decision in {"safe", "needs_confirmation"}
-                and not facts.has_unresolved_required_decisions
-            )
-            or recheck_kind is not None
-        )
+    can_submit = recheck_kind is not None or (
+        decision in {"safe", "needs_confirmation"}
+        and not facts.has_unresolved_required_decisions
     )
     return SubmissionProjection(
-        can_submit_for_backend_review=can_submit,
-        confirmed_on_accept=can_submit,
-        recheck_kind=recheck_kind,
+        can_submit_for_backend_review=can_submit, recheck_kind=recheck_kind
     )
 
 

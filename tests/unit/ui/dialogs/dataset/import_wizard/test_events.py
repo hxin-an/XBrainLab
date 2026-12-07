@@ -1044,7 +1044,6 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
         use="ignore",
     )
 
-    submission = dialog._submission_projection()
     result = dialog.get_result()
     choices = result["choices"]["label_carrier_choices"][events_path]
     assert choices["role"] == "external labels"
@@ -1059,8 +1058,7 @@ def test_bids_value_decisions_are_returned_to_backend_choices(qtbot):
     }
     assert dialog._has_unresolved_required_decisions() is False
     assert dialog.can_submit_for_backend_review() is True
-    assert result["confirmed"] is submission.confirmed_on_accept
-    assert submission.confirmed_on_accept is True
+    assert result["confirmed"] is True
 
     _show_step(dialog, "Review and Import")
     qtbot.wait(0)
@@ -1271,9 +1269,7 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
     assert dialog.can_submit_for_backend_review() is True
     assert dialog._review_ready_for_recheck() is True
     assert dialog.apply_button.isEnabled() is True
-    submission = dialog._submission_projection()
-    assert dialog.get_result()["confirmed"] is submission.confirmed_on_accept
-    assert submission.confirmed_on_accept is True
+    assert dialog.get_result()["confirmed"] is True
 
 
 def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):

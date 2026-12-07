@@ -611,7 +611,7 @@ def _start_wizard_driver(
                     driver.dialog_count += 1
                     driver.fresh_review_count += 1
                     driver.fresh_review_decisions.append(str(modal.decision))
-                    fresh_contract = modal._validation_review_contract()
+                    fresh_contract = modal._validation_review
                     driver.fresh_review_action_items = [
                         (item.issue, item.severity, item.target_step)
                         for item in fresh_contract.action_items

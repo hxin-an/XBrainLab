@@ -47,6 +47,9 @@ from XBrainLab.ui.dialogs.dataset.internal_event_step import InternalEventStepMi
 from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
 from XBrainLab.ui.dialogs.dataset.label_placement_step import LabelPlacementStepMixin
 from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStepMixin
+from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
+    adapt_serialized_validation_decision,
+)
 from XBrainLab.ui.dialogs.dataset.review_import_step import ReviewImportStepMixin
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
 from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
@@ -324,6 +327,9 @@ class DataInterpretationPreviewDialog(
         self.scan_result = dict(scan_result or {})
         self.preview = dict(preview or {})
         self.validation_decision = dict(validation_decision or {})
+        self._validation_review = adapt_serialized_validation_decision(
+            self.validation_decision
+        )
         self._initial_choices = dict(choices or {})
         self._saved_class_names = self._nonblank_mapping(
             self._initial_choices.get("class_map")
@@ -1751,7 +1757,7 @@ class DataInterpretationPreviewDialog(
                     self._label_sources.excluded_carriers
                 )
         result: dict[str, Any] = {
-            "confirmed": submission.confirmed_on_accept,
+            "confirmed": submission.can_submit_for_backend_review,
             "save_recipe": self.save_recipe_check.isChecked(),
             "choices": choices,
         }
@@ -2269,9 +2275,11 @@ class DataInterpretationPreviewDialog(
         ]
         export_keys = file_choice_keys(paths)
         raw = self._initial_choices.get("metadata_overrides")
-        overrides = bind_file_choices(raw, paths) if isinstance(raw, dict) else {}
+        overrides = raw if isinstance(raw, dict) else {}
+        existing_keys = bind_file_choices({key: key for key in overrides}, paths)
         for row, path in zip(rows, paths, strict=True):
-            fields = overrides.get(path)
+            file_key = existing_keys.get(path, export_keys[path])
+            fields = overrides.get(file_key)
             fields = fields if isinstance(fields, dict) else {}
             field_names = ("subject", "session", "task", "run")
             tree_item = QTreeWidgetItem(
@@ -2288,7 +2296,7 @@ class DataInterpretationPreviewDialog(
             for column in range(1, 5):
                 tree_item.setToolTip(column, self._field_tooltip(row, column))
             self._metadata_items.append(
-                (tree_item, {**row, "file": export_keys[path], "source_file": path})
+                (tree_item, {**row, "file": file_key, "source_file": path})
             )
             self.file_tree.addTopLevelItem(tree_item)
 
@@ -2867,7 +2875,7 @@ class DataInterpretationPreviewDialog(
 
     def _match_labels_need_fresh_review(self) -> bool:
         """Return whether visible edits cover every current actionable review item."""
-        review = self._validation_review_contract()
+        review = self._validation_review
         actionable_targets = {item.target_step for item in review.actionable_items}
         return bool(
             review.is_valid

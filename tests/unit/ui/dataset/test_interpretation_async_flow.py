@@ -4060,7 +4060,10 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
 def test_same_named_recordings_keep_independent_subjects_through_review_and_recipe(
     qtbot, monkeypatch, tmp_path
 ):
+    from contextlib import closing
+
     from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
+    from XBrainLab import Session
     from XBrainLab.backend.load_data.metadata import metadata_for_file
     from XBrainLab.backend.load_data.recipe import (
         ImportRecipe,
@@ -4083,6 +4086,12 @@ def test_same_named_recordings_keep_independent_subjects_through_review_and_reci
                 row,
                 subject=replace(
                     row.subject, value=name, override=name, source="user_override"
+                ),
+                session=replace(
+                    row.session,
+                    value="visit-1",
+                    override="visit-1",
+                    source="user_override",
                 ),
             )
         )
@@ -4133,6 +4142,16 @@ def test_same_named_recordings_keep_independent_subjects_through_review_and_reci
         assert runtime.execute(
             SaveInterpretationRecipeCommand(recipe_path=str(output))
         ).ok
+        assert [raw.get_session_name() for raw in host.study.loaded_data_list] == [
+            "visit-1",
+            "visit-1",
+        ]
+        with closing(Session()) as replay:
+            replay.load_recipe(output, confirmed=True)
+            assert {
+                (raw.get_subject_name(), raw.get_session_name())
+                for raw in replay.study.loaded_data_list
+            } == {("first", "visit-1"), ("updated", "visit-1")}
         choices = choices_from_import_recipe(load_import_recipe(output))
         assert {
             key: fields["subject"]

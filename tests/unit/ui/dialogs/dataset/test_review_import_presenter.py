@@ -24,7 +24,6 @@ def _submission_facts(
     include_action_items: bool = True,
     resource_blocked: bool = False,
     has_unresolved_required_decisions: bool = False,
-    has_remap_options: bool = False,
     has_complete_remap_choices: bool = False,
     event_values_ready_for_recheck: bool = False,
     interpretation_choices_ready_for_recheck: bool = False,
@@ -58,7 +57,6 @@ def _submission_facts(
         validation=adapt_serialized_validation_decision(payload),
         resource_blocked=resource_blocked,
         has_unresolved_required_decisions=has_unresolved_required_decisions,
-        has_remap_options=has_remap_options,
         has_complete_remap_choices=has_complete_remap_choices,
         event_values_ready_for_recheck=event_values_ready_for_recheck,
         interpretation_choices_ready_for_recheck=(
@@ -104,7 +102,6 @@ def test_actionable_decision_without_typed_action_items_fails_closed(decision: s
     assert facts.validation.contract_errors
     assert project_submission(facts) == SubmissionProjection(
         can_submit_for_backend_review=False,
-        confirmed_on_accept=False,
         recheck_kind=None,
     )
 
@@ -145,7 +142,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             _submission_facts(),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind=None,
             ),
         ),
@@ -153,7 +149,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             _submission_facts(has_unresolved_required_decisions=True),
             SubmissionProjection(
                 can_submit_for_backend_review=False,
-                confirmed_on_accept=False,
                 recheck_kind=None,
             ),
         ),
@@ -161,24 +156,20 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             _submission_facts(
                 decision="blocked",
                 has_unresolved_required_decisions=True,
-                has_remap_options=True,
                 has_complete_remap_choices=True,
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind="remap",
             ),
         ),
         (
             _submission_facts(
                 decision="blocked",
-                has_remap_options=True,
                 has_complete_remap_choices=False,
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=False,
-                confirmed_on_accept=False,
                 recheck_kind=None,
             ),
         ),
@@ -189,7 +180,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind="event_values",
             ),
         ),
@@ -201,7 +191,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=False,
-                confirmed_on_accept=False,
                 recheck_kind=None,
             ),
         ),
@@ -212,7 +201,6 @@ def test_needs_confirmation_decision_with_blocked_action_fails_closed():
             ),
             SubmissionProjection(
                 can_submit_for_backend_review=True,
-                confirmed_on_accept=True,
                 recheck_kind="interpretation_choices",
             ),
         ),
@@ -232,7 +220,6 @@ def test_project_submission_owns_submission_and_confirmation_truth(
         _submission_facts(
             decision="blocked",
             resource_blocked=True,
-            has_remap_options=True,
             has_complete_remap_choices=True,
         ),
         _submission_facts(
@@ -247,7 +234,6 @@ def test_project_submission_never_submits_a_resource_blocker(
 ):
     assert project_submission(facts) == SubmissionProjection(
         can_submit_for_backend_review=False,
-        confirmed_on_accept=False,
         recheck_kind=None,
     )
 

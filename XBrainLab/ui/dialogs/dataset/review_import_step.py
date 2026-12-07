@@ -37,8 +37,6 @@ from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     SubmissionFacts,
     SubmissionProjection,
     ValidationActionItem,
-    ValidationReviewContract,
-    adapt_serialized_validation_decision,
     eeg_data_summary,
     internal_label_placement_summary,
     label_source_summary,
@@ -332,7 +330,7 @@ class ReviewImportStepMixin(WizardStepHost):
             recipe_status = "Will save"
             recipe_summary = "After successful import"
             recipe_action = "Cancel save"
-        elif self._has_loaded_import_recipe() and not self._recipe_choices_changed():
+        elif self._has_loaded_import_recipe() and not self._has_remap_options():
             recipe_status = "Loaded"
             recipe_summary = "Saved settings applied"
             recipe_action = "Save recipe"
@@ -472,7 +470,7 @@ class ReviewImportStepMixin(WizardStepHost):
                 yield item, title, detail
 
     def _validation_review_notes(self) -> Iterator[tuple[str, str, str]]:
-        review = self._validation_review_contract()
+        review = self._validation_review
         notes: list[ReviewRow] = []
         if review.is_valid:
             notes = self._unresolved_review_rows(
@@ -571,13 +569,6 @@ class ReviewImportStepMixin(WizardStepHost):
         summary = self.preview.get("recipe_reload_summary")
         return isinstance(summary, dict) and bool(summary)
 
-    def _recipe_choices_changed(self) -> bool:
-        """Return whether the loaded recipe required current-scan substitutions."""
-        return bool(
-            self._recipe_remap_options("eeg_file")
-            or self._recipe_remap_options("label_carrier")
-        )
-
     def _pending_recipe_action_text(self, checked: bool) -> str:
         return "Cancel save" if checked else "Save recipe"
 
@@ -597,7 +588,7 @@ class ReviewImportStepMixin(WizardStepHost):
         )
 
     def _has_review_action_for_step(self, target_step: str) -> bool:
-        return self._validation_review_contract().requires_action_at(target_step)
+        return self._validation_review.requires_action_at(target_step)
 
     def _label_placement_needs_review(self) -> bool:
         if self._label_sources.skip_labels:
@@ -666,18 +657,13 @@ class ReviewImportStepMixin(WizardStepHost):
             return True
         return self._label_placement_needs_review()
 
-    def _validation_review_contract(self) -> ValidationReviewContract:
-        """Adapt the serialized backend decision at the UI boundary."""
-        return adapt_serialized_validation_decision(self.validation_decision)
-
     def _submission_facts(self) -> SubmissionFacts:
         return SubmissionFacts(
-            validation=self._validation_review_contract(),
+            validation=self._validation_review,
             resource_blocked=self._resource_check_blocks_import(),
             has_unresolved_required_decisions=(
                 self._has_unresolved_required_decisions()
             ),
-            has_remap_options=self._has_remap_options(),
             has_complete_remap_choices=self._has_complete_remap_choices(),
             event_values_ready_for_recheck=(
                 self._event_value_decisions_ready_for_recheck()
@@ -693,7 +679,7 @@ class ReviewImportStepMixin(WizardStepHost):
         if not edited_targets:
             return False
 
-        review = self._validation_review_contract()
+        review = self._validation_review
         if not review.is_valid:
             return False
         blocking_targets = review.blocking_action_targets
@@ -747,7 +733,7 @@ class ReviewImportStepMixin(WizardStepHost):
             self._settle_review_step_layout()
 
     def _default_review_action_row(self) -> tuple[str, str, str, str]:
-        review = self._validation_review_contract()
+        review = self._validation_review
         if (not review.is_valid or review.decision == "blocked") and not (
             self._review_ready_for_recheck()
         ):
@@ -975,7 +961,7 @@ class ReviewImportStepMixin(WizardStepHost):
         submission = self._submission_projection()
         if submission.recheck_kind is not None:
             return ""
-        review = self._validation_review_contract()
+        review = self._validation_review
         if not review.is_valid or review.decision == "blocked":
             return "Cannot import yet"
         if review.decision == "needs_confirmation":
@@ -1242,7 +1228,7 @@ class ReviewImportStepMixin(WizardStepHost):
             )
 
     def _primary_review_rows(self) -> list[ReviewRow]:
-        review = self._validation_review_contract()
+        review = self._validation_review
         if not review.is_valid:
             rows = [self._default_review_action_row()]
         elif review.decision == "blocked":
