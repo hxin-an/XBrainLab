@@ -10,7 +10,6 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -23,10 +22,8 @@ if __name__ == "__main__" and not __package__:
 
 from PIL import Image, ImageStat
 from PyQt6.QtCore import (
-    QBuffer,
     QCoreApplication,
     QEvent,
-    QIODevice,
     QPoint,
     QRect,
     QSize,
@@ -57,6 +54,7 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     is_nearly_black,
+    qt_reference_image,
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
@@ -1004,7 +1002,7 @@ def _assert_surface_pixels(
             assert_region_matches_reference(
                 screenshot,
                 bounds,
-                _pixmap_image(control.grab()),
+                qt_reference_image(control.grab()),
                 surface_name=surface_name,
                 minimum_edge_recall=(
                     0.70
@@ -1167,26 +1165,6 @@ def _semantic_control_text(control: QWidget) -> str:
     return _control_text(control)
 
 
-def _pixmap_image(pixmap) -> Image.Image:
-    if pixmap.isNull():
-        raise RuntimeError("Could not create a settled live widget reference.")
-    return _qt_image_to_pil(pixmap.toImage())
-
-
-def _qt_image_to_pil(qt_image: QImage) -> Image.Image:
-    buffer = QBuffer()
-    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-        raise RuntimeError("Could not open the live widget reference buffer.")
-    if not qt_image.save(buffer, "PNG"):
-        raise RuntimeError("Could not encode the live widget reference.")
-    data = buffer.data().data()
-    buffer.close()
-    with Image.open(BytesIO(data)) as source:
-        pil_image = source.convert("RGB")
-        pil_image.load()
-    return pil_image
-
-
 def _crop_logical_reference(
     rendered: Image.Image,
     owner: QWidget,
@@ -1259,7 +1237,7 @@ def _training_history_reference_regions(
         )
         height = min(group.height(), group.fontMetrics().height() + 8)
         top_left = group.mapTo(panel, QPoint(0, 0))
-        rendered = _pixmap_image(group.grab())
+        rendered = qt_reference_image(group.grab())
         references.append(
             (
                 f"Training History chrome title: {group.title()}",
@@ -1282,7 +1260,7 @@ def _training_history_reference_regions(
     height = history_title.height()
     top_left = history_title.mapTo(panel, QPoint(0, 0))
     title_in_section = history_title.mapTo(panel.history_group, QPoint(0, 0))
-    rendered = _pixmap_image(panel.history_group.grab())
+    rendered = qt_reference_image(panel.history_group.grab())
     references.append(
         (
             f"Training History chrome title: {history_title_text}",
@@ -1306,7 +1284,7 @@ def _training_history_reference_regions(
     )
 
     tab_bar = _require_qt_value(panel.tabs.tabBar(), "Training History tab bar")
-    rendered_tabs = _pixmap_image(tab_bar.grab())
+    rendered_tabs = qt_reference_image(tab_bar.grab())
     for index in range(tab_bar.count()):
         rect = tab_bar.tabRect(index)
         top_left = tab_bar.mapTo(panel, rect.topLeft())
@@ -1386,7 +1364,7 @@ def _render_item_reference(
         delegate.paint(painter, option, index)
     finally:
         painter.end()
-    return _qt_image_to_pil(image)
+    return qt_reference_image(image)
 
 
 def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
@@ -1768,7 +1746,7 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
 
 def _control_visual_signature(control: QWidget) -> dict[str, object]:
     """Summarize rendered button color so disabled state must look different."""
-    image = _pixmap_image(control.grab()).convert("RGB")
+    image = qt_reference_image(control.grab()).convert("RGB")
     inset = min(5, max((image.width - 1) // 4, 0), max((image.height - 1) // 4, 0))
     if inset:
         image = image.crop((inset, inset, image.width - inset, image.height - inset))

@@ -86,11 +86,6 @@ def _parse_calibration(content: bytes) -> dict[str, Any]:
     )
 
 
-def load_calibration(path: Path) -> dict[str, Any]:
-    """Read only the supplied calibration manifest; never discover other splits."""
-    return _parse_calibration(path.read_bytes())
-
-
 def _equal(left: Any, right: Any) -> bool:
     """Compare JSON values without Python's True == 1 loophole."""
     if type(left) in (int, float) and type(right) in (int, float):

@@ -1072,22 +1072,7 @@ def _derive_failure_reasons(
         failure_reasons.append("Source changed while the gate command was running.")
     if pytest_attestation_failure is not None:
         failure_reasons.append(pytest_attestation_failure)
-    if (
-        spec.outcome.require_pytest_attestation
-        and pytest_outcomes.get("passed", 0) <= 0
-    ):
-        failure_reasons.append("Required pytest attestation reported no passing cases.")
-    disallowed = {
-        key: pytest_outcomes.get(key, 0)
-        for key in spec.outcome.forbidden_pytest_outcomes
-        if pytest_outcomes.get(key, 0) > 0
-    }
-    if disallowed:
-        failure_reasons.append(
-            "Disallowed pytest outcome was reported: "
-            + ", ".join(f"{key}={value}" for key, value in sorted(disallowed.items()))
-            + "."
-        )
+    failure_reasons.extend(spec.outcome.pytest_failures(pytest_outcomes))
     failure_reasons.extend(artifact_failures)
     return failure_reasons
 

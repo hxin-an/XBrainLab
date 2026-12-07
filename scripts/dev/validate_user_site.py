@@ -142,7 +142,7 @@ def _read_yaml(path: Path, failures: list[str]) -> dict[str, Any]:
 
 def _read_json(path: Path, failures: list[str]) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(publication_io_path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         _fail(f"cannot read {path.relative_to(ROOT)}: {exc}", failures)
         return {}

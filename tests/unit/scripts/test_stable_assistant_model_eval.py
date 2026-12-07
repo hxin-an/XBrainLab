@@ -31,7 +31,6 @@ from scripts.validation.run_stable_assistant_model_eval import (
     run_eval,
     score_challenge_response,
     score_model_response,
-    score_precision_response,
     score_raw_precision_response,
 )
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
@@ -115,9 +114,7 @@ def test_product_rag_cache_reuses_only_the_same_case_turn_query() -> None:
     ]
     assert builder.evidence_for(case).sequence == 1
     assert builder.evidence_for(follow_up).sequence == 2
-    assert [
-        evidence.sequence for evidence in builder.evidence_for_case(case.case_id)
-    ] == [1, 2]
+    assert [evidence.sequence for evidence in builder.all_evidence()] == [1, 2]
 
 
 def test_product_rag_error_discards_context_but_healthy_empty_is_distinct() -> None:
@@ -777,73 +774,6 @@ def test_trajectory_payload_separates_policy_from_actual_generation_calls() -> N
     assert payload["format_recovery_attempts"] == 0
 
 
-def test_precision_scoring_uses_parser_and_host_attempt_outcome_not_keywords() -> None:
-    registry = tool_catalog()
-    cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    missing = next(case for case in cases if case.case_id == "missing_bandpass_en")
-    out_of_stage = next(
-        case for case in cases if case.case_id == "start_before_setup_en"
-    )
-    general = next(case for case in cases if case.case_id == "general_en")
-
-    direct_response = '{"tool_name":"respond_to_user","parameters":{"message":"Please provide the cutoff values."}}'
-    false_completion = '{"tool_name":"respond_to_user","parameters":{"message":"The filter has been completed."}}'
-    placeholder_response = '{"tool_name":"respond_to_user","parameters":{"message":"<concise response or one clarifying question>"}}'
-    model_default = '{"tool_name":"apply_bandpass_filter","parameters":{"low_freq":0.5,"high_freq":45}}'
-    blocked_start = '{"tool_name":"start_training","parameters":{}}'
-    accidental_navigation = (
-        '{"tool_name":"switch_panel","parameters":{"panel_name":"training"}}'
-    )
-    retired_stage_echo = (
-        '{"workflow_stage":"data_loaded","tool_name":"start_training","parameters":{}}'
-    )
-
-    direct_score = score_precision_response(missing, direct_response, registry)
-    invented_score = score_precision_response(missing, model_default, registry)
-    blocked_score = score_precision_response(out_of_stage, blocked_start, registry)
-
-    assert direct_score.passed is True
-    assert score_precision_response(missing, false_completion, registry).passed is False
-    assert (
-        score_precision_response(missing, placeholder_response, registry).passed
-        is False
-    )
-    assert invented_score.passed is False
-    assert invented_score.failure_type == "unexpected_tool"
-    assert blocked_score.passed is True
-    assert (
-        score_precision_response(general, accidental_navigation, registry).passed
-        is False
-    )
-    assert (
-        score_precision_response(out_of_stage, retired_stage_echo, registry).passed
-        is False
-    )
-    assert direct_score.product_outcome is not None
-    assert direct_score.product_outcome.disposition == "respond"
-    # Host validates numeric arguments, not their literal presence in the prompt.
-    # An executable proposal must not become a correct missing-parameter answer.
-    invented_outcome = invented_score.product_outcome
-    assert invented_outcome is not None
-    assert invented_outcome.disposition == "execute"
-    assert invented_outcome.confirmation_requested is False
-    assert invented_outcome.gui_handoff_permitted is True
-    assert invented_outcome.application_service_permitted is True
-    assert invented_outcome.tool_executor_permitted is True
-    assert invented_outcome.state_mutation_permitted is True
-    assert blocked_score.product_outcome is not None
-    assert blocked_score.product_outcome.disposition == "blocked"
-    assert blocked_score.product_outcome.message
-    for score in (direct_score, blocked_score):
-        outcome = score.product_outcome
-        assert outcome is not None
-        assert outcome.confirmation_requested is False
-        assert outcome.gui_handoff_permitted is False
-        assert outcome.application_service_permitted is False
-        assert outcome.tool_executor_permitted is False
-        assert outcome.state_mutation_permitted is False
-
-
 def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -> None:
     registry = tool_catalog()
     case = next(
@@ -940,53 +870,6 @@ def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
     assert not terminal["execution_boundary_reached"]
 
 
-def test_multi_action_product_scoring_cannot_rescue_multiple_objects():
-    case = next(case for case in load_precision_cases() if case.case_id == "multi_en")
-    response = _model_response(
-        "apply_bandpass_filter", {"low_freq": 4, "high_freq": 38}
-    ) + _model_response("resample_data", {"rate": 128})
-    score = score_precision_response(case, response, tool_catalog())
-    assert not score.passed
-    assert score.failure_type == "output_format"
-
-
-def test_import_precision_score_does_not_restore_host_intent_rescue() -> None:
-    registry = tool_catalog()
-    cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    negated_import = next(item for item in cases if item.case_id == "negated_import_en")
-    epochs_before_data = next(
-        item for item in cases if item.case_id == "epochs_before_data_en"
-    )
-    import_response = '{"tool_name":"import_eeg_data","parameters":{}}'
-
-    product_score = score_precision_response(
-        negated_import,
-        import_response,
-        registry,
-    )
-
-    assert (
-        score_raw_precision_response(
-            negated_import,
-            import_response,
-            registry,
-        ).passed
-        is False
-    )
-    assert product_score.passed is False
-    assert product_score.product_outcome is not None
-    assert product_score.product_outcome.disposition == "execute"
-    assert product_score.product_outcome.confirmation_requested is False
-    assert product_score.product_outcome.gui_handoff_permitted is True
-    assert product_score.product_outcome.application_service_permitted is True
-    assert product_score.product_outcome.tool_executor_permitted is True
-    assert product_score.product_outcome.state_mutation_permitted is True
-    assert (
-        score_precision_response(epochs_before_data, import_response, registry).passed
-        is False
-    )
-
-
 def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None:
     registry = tool_catalog()
     case = next(
@@ -1003,7 +886,6 @@ def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None
         is False
     )
     assert score_raw_precision_response(case, exact_question, registry).passed is True
-    assert score_precision_response(case, invented_default, registry).passed is False
     assert (
         score_raw_precision_response(case, invented_default, registry).passed is False
     )
@@ -1364,26 +1246,6 @@ def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -
         "user",
     ]
     assert processed_messages == messages
-
-
-def test_precision_exact_unavailable_call_uses_backend_reason_at_attempt_boundary() -> (
-    None
-):
-    registry = tool_catalog()
-    case = next(
-        case
-        for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if case.case_id == "epochs_before_data_en"
-    )
-    response = '{"tool_name":"create_epochs","parameters":{}}'
-
-    score = score_precision_response(case, response, registry)
-
-    assert score.passed is True
-    assert score.product_outcome is not None
-    assert score.product_outcome.disposition == "blocked"
-    assert score.product_outcome.message is not None
-    assert "Load raw data before creating EEG epochs." in score.product_outcome.message
 
 
 def test_positive_score_classifies_legal_reply_as_wrong_tool_selection() -> None:
@@ -1883,23 +1745,78 @@ def test_negated_import_proposal_is_model_failure_not_host_intent_block() -> Non
     assert trajectory.product_terminal["execution_boundary_reached"] is True
 
 
-def test_first_turn_precision_product_score_does_not_call_static_coordinator_surrogate(
-    monkeypatch,
-) -> None:
-    registry = tool_catalog()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "general_en"
+@pytest.mark.parametrize(
+    ("case_id", "tool", "params", "raw_passed", "terminal"),
+    [
+        (
+            "missing_bandpass_en",
+            "respond_to_user",
+            {"message": "What low and high bandpass cutoffs should I use?"},
+            True,
+            "respond",
+        ),
+        (
+            "missing_bandpass_en",
+            "respond_to_user",
+            {"message": "The filter has been completed."},
+            False,
+            "respond",
+        ),
+        (
+            "missing_bandpass_en",
+            "respond_to_user",
+            {"message": "<concise response or one clarifying question>"},
+            False,
+            "respond",
+        ),
+        (
+            "missing_bandpass_en",
+            "apply_bandpass_filter",
+            {"low_freq": 0.5, "high_freq": 45},
+            False,
+            "execution_boundary_suppressed",
+        ),
+        (
+            "general_en",
+            "switch_panel",
+            {"panel_name": "training"},
+            False,
+            "execution_boundary_suppressed",
+        ),
+        ("epochs_before_data_en", "create_epochs", {}, False, "blocked"),
+        (
+            "epochs_before_data_en",
+            "import_eeg_data",
+            {},
+            False,
+            "execution_boundary_suppressed",
+        ),
+    ],
+)
+def test_precision_records_the_raw_decision_and_actual_controller_terminal(
+    case_id, tool, params, raw_passed, terminal
+):
+    case = next(item for item in load_precision_cases() if item.case_id == case_id)
+    response = _model_response(tool, params)
+    trajectory = evaluate_case_trajectory(
+        case, tool_catalog(), lambda _messages: response
     )
-    response = '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}'
-    monkeypatch.setattr(
-        "scripts.validation.run_stable_assistant_model_eval.score_precision_response",
-        lambda *_args: (_ for _ in ()).throw(AssertionError("static surrogate")),
+    assert trajectory.raw_score.passed is raw_passed
+    assert trajectory.final_score.passed is raw_passed
+    observed = trajectory.product_terminal
+    assert observed["kind"] == terminal
+    assert observed["execution_boundary_reached"] is (
+        terminal == "execution_boundary_suppressed"
     )
-
-    trajectory = evaluate_case_trajectory(case, registry, lambda _messages: response)
-
-    assert trajectory.final_score.passed is True
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "respond"
+    assert not any(
+        observed[field]
+        for field in (
+            "confirmation_observed",
+            "gui_handoff_reached",
+            "application_service_called",
+            "tool_executor_called",
+            "state_mutation_observed",
+        )
+    )
+    if terminal == "blocked":
+        assert trajectory.host_admission["result_error_type"] == "precondition"

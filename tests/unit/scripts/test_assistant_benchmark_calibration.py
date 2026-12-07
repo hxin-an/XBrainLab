@@ -8,7 +8,6 @@ import pytest
 from scripts.validation.assistant_benchmark_calibration import (
     DEFAULT_CASES,
     calibrate,
-    load_calibration,
     main,
     score_observation,
 )
@@ -16,7 +15,7 @@ from scripts.validation.assistant_benchmark_calibration import (
 
 @pytest.fixture
 def corpus():
-    return load_calibration(DEFAULT_CASES)
+    return json.loads(DEFAULT_CASES.read_bytes())
 
 
 def example(corpus, case_id):

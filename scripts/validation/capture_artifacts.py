@@ -12,9 +12,12 @@ import tempfile
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image
+
+if TYPE_CHECKING:
+    from PyQt6.QtGui import QImage, QPixmap
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_IDENTITY_VERSION = 3
@@ -54,6 +57,16 @@ SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS = (
     "excluded_local_paths",
     "included_file_policy",
 )
+
+
+def qt_reference_image(image: QImage | QPixmap, *, mode: str = "RGB") -> Image.Image:
+    """Detach Qt's rendered pixels before the widget or paint buffer is released."""
+    from PIL.ImageQt import fromqimage
+
+    if image.isNull():
+        raise RuntimeError("Could not create a live Qt capture reference.")
+    with fromqimage(image) as reference:
+        return reference.convert(mode)
 
 
 def write_capture_manifest(destination: Path, payload: Mapping[str, Any]) -> None:

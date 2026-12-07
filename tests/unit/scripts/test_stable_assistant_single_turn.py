@@ -114,7 +114,7 @@ def test_run_report_does_not_promote_any_reply_to_semantic_pass(monkeypatch):
     assert report["results"][0]["post_recovery_score"]["passed"]
     assert report["candidate_gate"]["semantic_review"]["case_ids"] == ["E10a"]
     assert not report["candidate_gate"]["fixed_twenty_complete"]
-    assert not runner.report_candidate_passed(report)
+    assert report["candidate_gate"]["passed"] is False
     json.dumps(report)
 
 
@@ -243,7 +243,6 @@ def test_automatic_gate_is_independent_of_semantic_review_and_fails_closed(defec
     assert runner.report_automated_model_checks_passed(report) is (
         defect in {None, "candidate_gate", "format_retry"}
     )
-    assert not runner.report_candidate_passed(report)
 
 
 def test_candidate_reader_rejects_true_flags_with_no_evidence_and_failed_cleanup():
@@ -259,5 +258,4 @@ def test_candidate_reader_rejects_true_flags_with_no_evidence_and_failed_cleanup
         "results": [],
         "engine_closed": False,
     }
-    assert not runner.report_candidate_passed(report)
     assert not runner.report_automated_model_checks_passed(report)

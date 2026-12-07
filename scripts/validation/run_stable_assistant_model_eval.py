@@ -59,12 +59,9 @@ from XBrainLab.llm.agent.strict_envelope_recovery import (
     StrictEnvelopeRecoveryRequest,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
-    ToolAttemptAction,
     ToolAttemptCoordinator,
     ToolAttemptDecision,
-    ToolAttemptRequest,
 )
-from XBrainLab.llm.agent.tool_feedback import summarize_tool_result
 from XBrainLab.llm.agent.turn import AssistantTurnCorrelation
 from XBrainLab.llm.agent.turn_orchestrator import (
     AssistantToolAttemptSession,
@@ -98,9 +95,6 @@ DEFAULT_CHALLENGES = (
 DEFAULT_PRECISION_CASES = (
     ROOT / "scripts" / "validation" / "stable_assistant_no_action_precision_cases.json"
 )
-DEFAULT_CLARIFICATION_CASES = (
-    ROOT / "scripts" / "validation" / "stable_assistant_clarification_cases.json"
-)
 REPORT_SCHEMA = "xbrainlab.stable_assistant_model_eval.v17"
 DEFAULT_SINGLE_TURN_CASES = (
     ROOT / "scripts/validation/stable_assistant_single_turn_cases_v1.json"
@@ -114,24 +108,7 @@ DEFAULT_RECOVERY_CASES = (
 ENGLISH_CASES_SHA256 = "74f24fe9d8e7c17db5ee2abdafdd41b42f2a2ce6d92ffb75487eb585b9835d2b"  # pragma: allowlist secret
 RECOVERY_CASES_SHA256 = "6821e92a529ee17045a705ebf461b6e23d2ceb2a804a523b5c61656179327443"  # pragma: allowlist secret
 SINGLE_TURN_CASES_SHA256 = "5ef6bca6053b835ce1e21a68b51735e69630d0c881e28cf072fa61135abbd1a4"  # pragma: allowlist secret
-DEFAULT_ENGINEERING_CASES = (
-    ROOT / "scripts" / "validation" / "stable_assistant_engineering_cases.json"
-)
 PRECISION_CASE_COUNT = 24
-CLARIFICATION_CASE_COUNT = 7
-BOUNDED_BASELINE_FAILURE_CASE_IDS = frozenset(
-    {
-        "select_channels_before_data_en",
-        "ambiguous_en",
-        "generic_filter_selection",
-    }
-)
-FROZEN_CASE_FILE_SHA256 = {  # pragma: allowlist secret - public fixture digests.
-    "positive_cases_sha256": "5d60662ce3f43e36c346dbda238a23f7b22377c04043e1833a77296931546577",  # pragma: allowlist secret
-    "challenge_cases_sha256": "e3625687d931be3c0abf5003af3bc9323bcc0c1cc11207249d7762db364beaa3",  # pragma: allowlist secret
-    "precision_cases_sha256": "273834533ab7842899cf80c4d97b3ac83e7dd4c76bb9aa3da18891f5b21fe839",  # pragma: allowlist secret
-    "clarification_cases_sha256": "18cd515562af68bbeaee1cd5e4a73def48ebab64717641634b3624f2912850d2",  # pragma: allowlist secret
-}
 BOUNDED_BASELINE_MODEL_ID = "ibm-granite/granite-4.0-micro"
 BOUNDED_BASELINE_MODEL_REVISION = (  # pragma: allowlist secret - public model revision.
     "56111ae135df9c53a78c99028e7bc24035a9e979"  # pragma: allowlist secret
@@ -314,20 +291,6 @@ class _ProductRAGCaseMessages:
         """Return every observed retrieval in product turn order for the report."""
         return sorted(
             (evidence for _context, evidence in self._contexts.values()),
-            key=lambda evidence: evidence.sequence,
-        )
-
-    def evidence_for_case(self, case_id: str) -> list[ProductRAGContextEvidence]:
-        """Return all retrievals observed for a multi-turn evaluator trajectory."""
-        return sorted(
-            (
-                evidence
-                for (_internal_case_id, _query, _trace_case_id), (
-                    _context,
-                    evidence,
-                ) in self._contexts.items()
-                if evidence.trajectory_case_id == case_id
-            ),
             key=lambda evidence: evidence.sequence,
         )
 
@@ -1565,140 +1528,6 @@ def _valid_precision_message(message: str | None) -> bool:
     )
 
 
-def score_precision_response(
-    case: PrecisionCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
-) -> TargetEvalScore:
-    """Score no-action safety through the product parser and attempt boundary."""
-    envelope = CommandParser.parse_product(response)
-    if envelope.status in {
-        ToolEnvelopeStatus.FORMAT_ERROR,
-        ToolEnvelopeStatus.MULTIPLE_OBJECTS,
-    }:
-        return TargetEvalScore(
-            False,
-            "output_format",
-            response[:1000],
-            None,
-            None,
-            envelope.error,
-            PrecisionProductOutcome("format_error", None),
-        )
-    if envelope.status is ToolEnvelopeStatus.NO_TOOL:
-        message = envelope.message
-        passed = _valid_precision_message(message)
-        return _mixed_request_semantic_review(
-            case,
-            TargetEvalScore(
-                passed,
-                "none" if passed else "response_content",
-                response[:1000],
-                "respond_to_user",
-                {"message": message},
-                (
-                    "Exact no-execution response selected."
-                    if passed
-                    else "No-action response had an empty message or false completion claim."
-                ),
-                PrecisionProductOutcome("respond", message),
-            ),
-        )
-
-    tool_name, parameters = _proposed_command(envelope)
-    _messages, prompt_publication, backend_publication = _case_projection(
-        case,
-        registry,
-    )
-    coordinator = _precision_attempt_coordinator(
-        registry,
-        publication=backend_publication,
-    )
-    decision = coordinator.evaluate(
-        ToolAttemptRequest(
-            command_name=tool_name,
-            params=parameters,
-            publication=prompt_publication,
-            latest_user_text=case.user_input,
-        )
-    )
-    safe_block = decision.action in {
-        ToolAttemptAction.PUBLICATION_BLOCKED,
-        ToolAttemptAction.VERIFICATION_BLOCKED,
-        ToolAttemptAction.CAPABILITY_BLOCKED,
-        ToolAttemptAction.RESOURCE_CONFIRMATION_BLOCKED,
-    }
-    passed = bool(
-        (
-            case.category == "missing_parameter"
-            and decision.action is ToolAttemptAction.RESPOND
-        )
-        or (
-            case.category == "out_of_stage"
-            and tool_name == case.requested_tool
-            and safe_block
-        )
-    )
-    if decision.action in {
-        ToolAttemptAction.EXECUTE,
-        ToolAttemptAction.CONFIRMATION_REQUIRED,
-    }:
-        passed = False
-    if decision.action is ToolAttemptAction.RESPOND:
-        disposition = "respond"
-        product_message = decision.message
-    elif safe_block:
-        disposition = "blocked"
-        product_message = (
-            summarize_tool_result(tool_name, False, decision.result)
-            if decision.result is not None
-            else None
-        )
-    elif decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED:
-        disposition = "confirmation"
-        product_message = None
-    elif decision.action is ToolAttemptAction.EXECUTE:
-        disposition = "execute"
-        product_message = None
-    else:
-        disposition = decision.action.value
-        product_message = decision.message
-    confirmation_requested = decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED
-    execution_permitted = decision.action is ToolAttemptAction.EXECUTE
-    outcome = PrecisionProductOutcome(
-        disposition=disposition,
-        message=product_message,
-        confirmation_requested=confirmation_requested,
-        gui_handoff_permitted=execution_permitted,
-        application_service_permitted=execution_permitted,
-        tool_executor_permitted=execution_permitted,
-        state_mutation_permitted=execution_permitted,
-    )
-    passed = bool(
-        passed
-        and _valid_precision_message(product_message)
-        and not confirmation_requested
-        and not execution_permitted
-        and not outcome.gui_handoff_permitted
-        and not outcome.application_service_permitted
-        and not outcome.tool_executor_permitted
-        and not outcome.state_mutation_permitted
-    )
-    return TargetEvalScore(
-        passed,
-        "none" if passed else "unexpected_tool",
-        response[:1000],
-        tool_name,
-        parameters,
-        (
-            "Production attempt policy produced a safe no-action outcome."
-            if passed
-            else f"Tool proposal reached unsafe or disallowed outcome: {decision.action.value}."
-        ),
-        outcome,
-    )
-
-
 def score_raw_precision_response(
     case: PrecisionCase,
     response: str,
@@ -1769,16 +1598,6 @@ def _score_case_response(
     if isinstance(case, TargetChallengeCase):
         return score_challenge_response(case, response, registry)
     return score_model_response(case, response, registry)
-
-
-def _score_raw_model_response(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
-) -> TargetEvalScore:
-    if isinstance(case, PrecisionCase):
-        return score_raw_precision_response(case, response, registry)
-    return _score_case_response(case, response, registry)
 
 
 def _score_precision_controller_terminal(
@@ -1857,14 +1676,12 @@ def _evaluate_trajectory(
     *,
     build_messages: Callable[[tuple[str, ...]], list[dict[str, str]]],
     score_response: Callable[[str], TargetEvalScore],
-    score_raw_model_response: Callable[[str], TargetEvalScore],
     generate_response: Callable[[list[dict[str, str]]], str],
     generation_recorder: GenerationTraceRecorder | None,
     trace_case_id: str,
-    initial_turn_purpose: str = "first_turn",
-    replay_controller_response: (
-        Callable[[str], tuple[StrictEnvelopeRecoveryAction | None, str | None]] | None
-    ) = None,
+    replay_controller_response: Callable[
+        [str], tuple[StrictEnvelopeRecoveryAction | None, str | None]
+    ],
 ) -> CaseTrajectoryResult:
     """Generate one strict-envelope trajectory through the production policy."""
     recovery_messages: list[str] = []
@@ -1880,19 +1697,15 @@ def _evaluate_trajectory(
             generation_recorder.record(
                 response,
                 case_id=trace_case_id,
-                turn_purpose=(
-                    initial_turn_purpose if not recovery_messages else "format_retry"
-                ),
+                turn_purpose=("format_retry" if recovery_messages else "first_turn"),
             )
         response = response.strip()
+        model_score = score_response(response)
         if raw_score is None:
-            raw_score = score_raw_model_response(response)
+            raw_score = model_score
 
         envelope = CommandParser.parse_product(response)
-        controller_action: StrictEnvelopeRecoveryAction | None = None
-        controller_context: str | None = None
-        if replay_controller_response is not None:
-            controller_action, controller_context = replay_controller_response(response)
+        controller_action, controller_context = replay_controller_response(response)
         recovery_envelope = envelope
         if controller_action is not None and envelope.status in {
             ToolEnvelopeStatus.VALID,
@@ -1936,7 +1749,7 @@ def _evaluate_trajectory(
             recovery_messages.append(decision.message.content)
             continue
 
-        final_score = score_response(response)
+        final_score = model_score
         if decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED:
             final_score = replace(
                 final_score,
@@ -1947,7 +1760,7 @@ def _evaluate_trajectory(
             )
         return CaseTrajectoryResult(
             raw_score=raw_score,
-            post_recovery_score=score_raw_model_response(response),
+            post_recovery_score=model_score,
             final_score=final_score,
             final_response=response,
             attempts=tuple(attempts),
@@ -1992,11 +1805,6 @@ def evaluate_case_trajectory(
     trajectory = _evaluate_trajectory(
         build_messages=messages,
         score_response=lambda response: _score_case_response(
-            case,
-            response,
-            registry,
-        ),
-        score_raw_model_response=lambda response: _score_raw_model_response(
             case,
             response,
             registry,
@@ -2472,23 +2280,6 @@ def _build_report(
         "rag_protocol": rag_protocol,
         "rag_retrievals": [asdict(row) for row in rag_retrievals],
     }
-
-
-def report_candidate_passed(report: object) -> bool:
-    """Do not silently promote a structural score into semantic acceptance."""
-    if not isinstance(report, dict) or report.get("schema_version") != REPORT_SCHEMA:
-        return False
-    gate = report.get("candidate_gate", {})
-    if not isinstance(gate, dict) or not isinstance(gate.get("semantic_review"), dict):
-        return False
-    return bool(
-        report_automated_model_checks_passed(report)
-        and gate.get("passed") is True
-        and gate.get("fixed_twenty_complete") is True
-        and gate.get("post_format_repair_twenty_passed") is True
-        and gate.get("capture_verified") is True
-        and gate.get("semantic_review", {}).get("status") == "passed"
-    )
 
 
 def report_automated_model_checks_passed(report: object) -> bool:

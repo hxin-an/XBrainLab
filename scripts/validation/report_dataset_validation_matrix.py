@@ -29,8 +29,6 @@ from scripts.validation.report_data_interpretation_format_matrix import (
     build_real_workflow_snapshot,
 )
 
-TEST_DATA_DIR = ROOT / "tests" / "fixtures" / "data"
-
 CHECKED_IN_GDF_STEMS = ("A01T", "A02T", "A03T")
 MULTIFORMAT_FILES = (
     "A01T-mini-real_raw.fif",
@@ -120,69 +118,78 @@ def _nonempty_file(path: Path) -> bool:
     return path.exists() and path.is_file() and path.stat().st_size > 0
 
 
-def build_dataset_validation_rows(
-    repo_root: Path = ROOT,
-    *,
-    workflow_snapshot: dict[str, Any] | None = None,
+@dataclass
+class _FixtureInventory:
+    checked_in_stems: list[str]
+    multiformat_files: list[str]
+    event_rich: list[dict[str, str]]
+    epoch_only: list[dict[str, str]]
+    import_only: list[dict[str, str]]
+    bids: list[dict[str, str]]
+
+
+def expected_complete_matrix(workflow_snapshot: dict[str, Any]) -> dict[str, Any]:
+    """A pass requires every fixed fixture class, including both public import-only cases."""
+    complete = _FixtureInventory(
+        list(CHECKED_IN_GDF_STEMS),
+        list(MULTIFORMAT_FILES),
+        list(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
+        list(PUBLIC_EPOCH_ONLY_FIXTURES),
+        list(PUBLIC_IMPORT_ONLY_FIXTURES),
+        list(PUBLIC_BIDS_FIXTURES),
+    )
+    return _matrix_details(complete, workflow_snapshot)
+
+
+def _fixture_inventory(repo_root: Path) -> _FixtureInventory:
+    data = repo_root / "tests" / "fixtures" / "data"
+    public = resolve_public_fixture_dir(repo_root)
+
+    def available(entries: tuple[dict[str, str], ...], key: str = "filename"):
+        return [entry for entry in entries if _nonempty_file(public / entry[key])]
+
+    return _FixtureInventory(
+        checked_in_stems=[
+            stem
+            for stem in CHECKED_IN_GDF_STEMS
+            if _nonempty_file(data / f"{stem}.gdf")
+            and _nonempty_file(data / "label" / f"{stem}.mat")
+        ],
+        multiformat_files=[
+            name
+            for name in MULTIFORMAT_FILES
+            if _nonempty_file(data / "multiformat" / name)
+        ],
+        event_rich=available(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
+        epoch_only=available(PUBLIC_EPOCH_ONLY_FIXTURES),
+        import_only=available(PUBLIC_IMPORT_ONLY_FIXTURES),
+        bids=available(PUBLIC_BIDS_FIXTURES, "entrypoint"),
+    )
+
+
+def _public_sources(fixtures: list[dict[str, str]]) -> list[str]:
+    return sorted({fixture["source_family"] for fixture in fixtures})
+
+
+def _source_label(fixtures: list[dict[str, str]]) -> str:
+    sources = _public_sources(fixtures)
+    return f"{len(sources)} ({', '.join(sources)})" if sources else "not downloaded"
+
+
+def _format_label(fixtures: list[dict[str, str]]) -> str:
+    return ", ".join(fixture["format"] for fixture in fixtures) or "not downloaded"
+
+
+def _dataset_rows(
+    inventory: _FixtureInventory,
+    workflow_snapshot: dict[str, Any] | None,
 ) -> list[DatasetLayerRow]:
-    """Build the current dataset validation matrix from known repo fixtures."""
-    tests_data_dir = repo_root / "tests" / "fixtures" / "data"
-    public_dir = resolve_public_fixture_dir(repo_root)
-    checked_in_stems = [
-        stem
-        for stem in CHECKED_IN_GDF_STEMS
-        if (tests_data_dir / f"{stem}.gdf").exists()
-        and (tests_data_dir / "label" / f"{stem}.mat").exists()
-    ]
-    multiformat_files = [
-        filename
-        for filename in MULTIFORMAT_FILES
-        if (tests_data_dir / "multiformat" / filename).exists()
-    ]
-    public_training_fixtures = [
-        fixture
-        for fixture in PUBLIC_EVENT_RICH_TRAINING_FIXTURES
-        if _nonempty_file(public_dir / fixture["filename"])
-    ]
-    public_epoch_only_fixtures = [
-        fixture
-        for fixture in PUBLIC_EPOCH_ONLY_FIXTURES
-        if _nonempty_file(public_dir / fixture["filename"])
-    ]
-    public_import_only_fixtures = [
-        fixture
-        for fixture in PUBLIC_IMPORT_ONLY_FIXTURES
-        if _nonempty_file(public_dir / fixture["filename"])
-    ]
-    public_bids_fixtures = [
-        fixture
-        for fixture in PUBLIC_BIDS_FIXTURES
-        if _nonempty_file(public_dir / fixture["entrypoint"])
-    ]
-    public_training_source_families = sorted(
-        {str(fixture["source_family"]) for fixture in public_training_fixtures}
-    )
-    public_epoch_only_source_families = sorted(
-        {str(fixture["source_family"]) for fixture in public_epoch_only_fixtures}
-    )
-    public_import_only_source_families = sorted(
-        {str(fixture["source_family"]) for fixture in public_import_only_fixtures}
-    )
-    public_training_formats = [
-        str(fixture["format"]) for fixture in public_training_fixtures
-    ]
-    public_epoch_only_formats = [
-        str(fixture["format"]) for fixture in public_epoch_only_fixtures
-    ]
-    public_import_only_formats = [
-        str(fixture["format"]) for fixture in public_import_only_fixtures
-    ]
     workflow_cases = _workflow_cases_by_id(workflow_snapshot)
 
     return [
         DatasetLayerRow(
             layer="checked-in core GDF + MAT",
-            representative_data=", ".join(checked_in_stems) or "missing",
+            representative_data=", ".join(inventory.checked_in_stems) or "missing",
             reproducibility_class="checked-in",
             source_families="1 (Graz / BCI Competition IV 2a)",
             import_facade=_workflow_status(
@@ -202,8 +209,8 @@ def build_dataset_validation_rows(
         DatasetLayerRow(
             layer="checked-in compact multiformat",
             representative_data=(
-                f"{len(multiformat_files)} derived files from A01T"
-                if multiformat_files
+                f"{len(inventory.multiformat_files)} derived files from A01T"
+                if inventory.multiformat_files
                 else "missing"
             ),
             reproducibility_class="checked-in",
@@ -227,20 +234,9 @@ def build_dataset_validation_rows(
         ),
         DatasetLayerRow(
             layer="public local-only event-rich fixtures",
-            representative_data=(
-                ", ".join(public_training_formats)
-                if public_training_formats
-                else "not downloaded"
-            ),
+            representative_data=_format_label(inventory.event_rich),
             reproducibility_class="local-only",
-            source_families=(
-                "{} ({})".format(
-                    len(public_training_source_families),
-                    ", ".join(public_training_source_families),
-                )
-                if public_training_source_families
-                else "not downloaded"
-            ),
+            source_families=_source_label(inventory.event_rich),
             import_facade=_workflow_status(
                 workflow_cases,
                 (
@@ -258,20 +254,9 @@ def build_dataset_validation_rows(
         ),
         DatasetLayerRow(
             layer="public local-only import/preprocess boundary fixtures",
-            representative_data=(
-                ", ".join(public_epoch_only_formats)
-                if public_epoch_only_formats
-                else "not downloaded"
-            ),
+            representative_data=_format_label(inventory.epoch_only),
             reproducibility_class="local-only",
-            source_families=(
-                "{} ({})".format(
-                    len(public_epoch_only_source_families),
-                    ", ".join(public_epoch_only_source_families),
-                )
-                if public_epoch_only_source_families
-                else "not downloaded"
-            ),
+            source_families=_source_label(inventory.epoch_only),
             import_facade=_workflow_status(
                 workflow_cases,
                 ("public_sccn_eeglab", "public_mne_cnt"),
@@ -287,20 +272,9 @@ def build_dataset_validation_rows(
         ),
         DatasetLayerRow(
             layer="public local-only import-only fixtures",
-            representative_data=(
-                ", ".join(public_import_only_formats)
-                if public_import_only_formats
-                else "not downloaded"
-            ),
+            representative_data=_format_label(inventory.import_only),
             reproducibility_class="local-only",
-            source_families=(
-                "{} ({})".format(
-                    len(public_import_only_source_families),
-                    ", ".join(public_import_only_source_families),
-                )
-                if public_import_only_source_families
-                else "not downloaded"
-            ),
+            source_families=_source_label(inventory.import_only),
             import_facade=_workflow_status(
                 workflow_cases,
                 ("public_physionet_rest_edf", "public_mne_brainvision"),
@@ -315,24 +289,10 @@ def build_dataset_validation_rows(
         ),
         DatasetLayerRow(
             layer="public local-only BIDS EEG fixture",
-            representative_data=(
-                ", ".join(str(fixture["format"]) for fixture in public_bids_fixtures)
-                if public_bids_fixtures
-                else "not downloaded"
-            ),
+            representative_data=_format_label(inventory.bids),
             reproducibility_class="local-only downloaded",
-            source_families=(
-                ", ".join(
-                    sorted(
-                        {
-                            str(fixture["source_family"])
-                            for fixture in public_bids_fixtures
-                        }
-                    )
-                )
-                if public_bids_fixtures
-                else "not downloaded"
-            ),
+            source_families=", ".join(_public_sources(inventory.bids))
+            or "not downloaded",
             import_facade=_workflow_status(
                 workflow_cases,
                 ("public_mne_bids_eeg",),
@@ -393,64 +353,25 @@ def _label_workflow_status(
     return ", ".join(statuses)
 
 
-def validate_required_dataset_matrix(
-    repo_root: Path = ROOT,
-    *,
-    workflow_snapshot: dict[str, Any] | None = None,
+def _dataset_requirements(
+    inventory: _FixtureInventory,
+    workflow_snapshot: dict[str, Any],
 ) -> list[DatasetMatrixRequirement]:
-    """Return required dataset diversity checks for hand-test preflight.
-
-    These requirements intentionally check source diversity, not only file
-    extension breadth. A single dataset converted into many formats is useful,
-    but it is not enough evidence before handing a branch to a human tester.
-    """
-    tests_data_dir = repo_root / "tests" / "fixtures" / "data"
-    public_dir = resolve_public_fixture_dir(repo_root)
-    if workflow_snapshot is None:
-        workflow_snapshot = build_real_workflow_snapshot(repo_root)
-    workflow_summary = cast(dict[str, Any], workflow_snapshot["summary"])
-    checked_in_stems = [
-        stem
-        for stem in CHECKED_IN_GDF_STEMS
-        if (tests_data_dir / f"{stem}.gdf").exists()
-        and (tests_data_dir / "label" / f"{stem}.mat").exists()
-    ]
-    multiformat_files = [
-        filename
-        for filename in MULTIFORMAT_FILES
-        if (tests_data_dir / "multiformat" / filename).exists()
-    ]
-    public_training_fixtures = [
-        fixture
-        for fixture in PUBLIC_EVENT_RICH_TRAINING_FIXTURES
-        if _nonempty_file(public_dir / fixture["filename"])
-    ]
-    public_training_source_families = sorted(
-        {str(fixture["source_family"]) for fixture in public_training_fixtures}
-    )
-    public_epoch_only_fixtures = [
-        fixture
-        for fixture in PUBLIC_EPOCH_ONLY_FIXTURES
-        if _nonempty_file(public_dir / fixture["filename"])
-    ]
-    public_bids_fixtures = [
-        fixture
-        for fixture in PUBLIC_BIDS_FIXTURES
-        if _nonempty_file(public_dir / fixture["entrypoint"])
-    ]
+    workflow_summary = workflow_snapshot["summary"]
+    public_training_source_families = _public_sources(inventory.event_rich)
     return [
         DatasetMatrixRequirement(
             key="checked_in_gdf_mat",
             label="Checked-in GDF recordings with external MAT labels",
-            ok=len(checked_in_stems) >= len(CHECKED_IN_GDF_STEMS),
-            observed=", ".join(checked_in_stems) or "none",
+            ok=len(inventory.checked_in_stems) >= len(CHECKED_IN_GDF_STEMS),
+            observed=", ".join(inventory.checked_in_stems) or "none",
             required=("A01T, A02T, and A03T GDF files with matching label/*.mat files"),
         ),
         DatasetMatrixRequirement(
             key="compact_multiformat",
             label="Compact multi-format import fixtures",
-            ok=len(multiformat_files) >= len(MULTIFORMAT_FILES),
-            observed=f"{len(multiformat_files)} / {len(MULTIFORMAT_FILES)} files",
+            ok=len(inventory.multiformat_files) >= len(MULTIFORMAT_FILES),
+            observed=f"{len(inventory.multiformat_files)} / {len(MULTIFORMAT_FILES)} files",
             required=(
                 "FIF, FIF.GZ, epoched FIF, EDF, BDF, BrainVision, and EEGLAB SET"
             ),
@@ -458,13 +379,13 @@ def validate_required_dataset_matrix(
         DatasetMatrixRequirement(
             key="public_event_rich_sources",
             label="Public class-grounded training source diversity",
-            ok=len(public_training_fixtures) == len(PUBLIC_EVENT_RICH_TRAINING_FIXTURES)
+            ok=len(inventory.event_rich) == len(PUBLIC_EVENT_RICH_TRAINING_FIXTURES)
             and len(public_training_source_families)
             == len(PUBLIC_EVENT_RICH_TRAINING_FIXTURES),
             observed=(
-                f"{len(public_training_fixtures)} fixtures from "
+                f"{len(inventory.event_rich)} fixtures from "
                 f"{len(public_training_source_families)} source families"
-                if public_training_fixtures
+                if inventory.event_rich
                 else "none"
             ),
             required=(
@@ -476,12 +397,10 @@ def validate_required_dataset_matrix(
         DatasetMatrixRequirement(
             key="public_epoch_only_sources",
             label="Public import/preprocess source diversity",
-            ok=len(public_epoch_only_fixtures) == len(PUBLIC_EPOCH_ONLY_FIXTURES),
+            ok=len(inventory.epoch_only) == len(PUBLIC_EPOCH_ONLY_FIXTURES),
             observed=(
-                ", ".join(
-                    str(fixture["filename"]) for fixture in public_epoch_only_fixtures
-                )
-                if public_epoch_only_fixtures
+                ", ".join(str(fixture["filename"]) for fixture in inventory.epoch_only)
+                if inventory.epoch_only
                 else "none"
             ),
             required=(
@@ -492,12 +411,10 @@ def validate_required_dataset_matrix(
         DatasetMatrixRequirement(
             key="public_bids_eeg",
             label="Public BIDS EEG folder fixture",
-            ok=bool(public_bids_fixtures),
+            ok=bool(inventory.bids),
             observed=(
-                ", ".join(
-                    str(fixture["source_family"]) for fixture in public_bids_fixtures
-                )
-                if public_bids_fixtures
+                ", ".join(str(fixture["source_family"]) for fixture in inventory.bids)
+                if inventory.bids
                 else "none"
             ),
             required=("downloaded MNE-BIDS tiny EEG root with events.tsv and sidecars"),
@@ -602,6 +519,19 @@ def validate_required_dataset_matrix(
     ]
 
 
+def _matrix_details(
+    inventory: _FixtureInventory, workflows: dict[str, Any]
+) -> dict[str, Any]:
+    requirements = _dataset_requirements(inventory, workflows)
+    return {
+        "rows": [asdict(row) for row in _dataset_rows(inventory, workflows)],
+        "strict_validation": {
+            "ok": all(requirement.ok for requirement in requirements),
+            "requirements": [asdict(requirement) for requirement in requirements],
+        },
+    }
+
+
 def build_snapshot(
     repo_root: Path = ROOT,
     *,
@@ -610,23 +540,10 @@ def build_snapshot(
     """Return the current machine-readable dataset validation snapshot."""
     if workflow_snapshot is None:
         workflow_snapshot = build_real_workflow_snapshot(repo_root)
-    rows = build_dataset_validation_rows(
-        repo_root,
-        workflow_snapshot=workflow_snapshot,
-    )
-    tests_data_dir = repo_root / "tests" / "fixtures" / "data"
-    requirements = validate_required_dataset_matrix(
-        repo_root,
-        workflow_snapshot=workflow_snapshot,
-    )
     return {
         "repo_root": str(repo_root),
-        "tests_data_dir": str(tests_data_dir),
-        "rows": [asdict(row) for row in rows],
-        "strict_validation": {
-            "ok": all(requirement.ok for requirement in requirements),
-            "requirements": [asdict(requirement) for requirement in requirements],
-        },
+        "tests_data_dir": str(repo_root / "tests" / "fixtures" / "data"),
+        **_matrix_details(_fixture_inventory(repo_root), workflow_snapshot),
         "data_interpretation_workflows": workflow_snapshot,
         "current_truth": {
             "checked_in_depth": (

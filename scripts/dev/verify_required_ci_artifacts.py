@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.dev.ci_source_provenance import validate_ci_source_provenance
+from scripts.dev.handoff_gate_spec import COMPLETE_REGRESSION_OUTCOME, OutcomePolicy
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
     SHARDED_PYTEST_RUNNER_ID,
@@ -37,13 +38,13 @@ def _pytest_failure(
     )
     if failure is not None or validated is None:
         return failure or "pytest completion attestation is invalid"
-    counts = validated["counts"]
-    outcomes = validated["outcomes"]
-    if counts["executed"] <= 0 or not outcomes:
-        return "pytest completion did not execute any tests"
-    if any(counts.get(name) != 0 for name in ("failed", "errors")):
-        return "pytest completion contains a failed or error outcome"
-    return None
+    policy = (
+        OutcomePolicy.pytest_strict()
+        if expected_runner == REQUIRED_PYTEST_RUNNER_ID
+        else COMPLETE_REGRESSION_OUTCOME
+    )
+    failures = policy.pytest_failures(validated["counts"])
+    return " ".join(failures) if failures else None
 
 
 def _sharded_pytest_failure(payload: Mapping[str, Any]) -> str | None:
@@ -89,10 +90,116 @@ def _dpi_gate_failure(payload: Mapping[str, Any]) -> str | None:
     return None if valid else reason
 
 
-def _strict_validation_failure(payload: Mapping[str, Any]) -> str | None:
+def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str | None:
     strict = payload.get("strict_validation")
     if not isinstance(strict, Mapping) or strict.get("ok") is not True:
         return "strict validation is missing or failed"
+    workflow = payload.get(workflow_field)
+    if not isinstance(workflow, Mapping) or not isinstance(workflow.get("cases"), list):
+        return "real workflow evidence is missing"
+
+    from scripts.validation.report_data_interpretation_format_matrix import (
+        GENERATED_CONTRACT_CASES,
+        REAL_WORKFLOW_CASES,
+        WORKFLOW_STAGES,
+        summarize_real_workflow_results,
+        workflow_case_contract,
+        workflow_expectation_mismatches,
+    )
+
+    cases = workflow["cases"]
+    try:
+        expected_cases = {
+            case.case_id: case
+            for case in (*REAL_WORKFLOW_CASES, *GENERATED_CONTRACT_CASES)
+        }
+        if {case["case_id"] for case in cases} != expected_cases.keys():
+            return "real workflow case inventory is incomplete or unexpected"
+        if any(
+            case["stages"][stage]["ok"] is not True
+            for case in cases
+            for stage in WORKFLOW_STAGES
+        ):
+            return "a required real workflow stage failed"
+        for row in cases:
+            definition = expected_cases[row["case_id"]]
+            if any(
+                row.get(key) != value
+                for key, value in workflow_case_contract(definition).items()
+            ):
+                return "real workflow case does not match the configured source and expectations"
+            if row.get("failed_stage") or workflow_expectation_mismatches(
+                definition, row["observations"]
+            ):
+                return "real workflow observations do not satisfy the case expectations"
+        summary = summarize_real_workflow_results(cases)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return "real workflow records are malformed"
+    if not summary["all_required_passed"] or workflow.get("summary") != summary:
+        return "real workflow results do not support the recorded summary"
+    return None
+
+
+def _dataset_matrix_failure(payload: Mapping[str, Any]) -> str | None:
+    if failure := _matrix_failure(
+        payload, workflow_field="data_interpretation_workflows"
+    ):
+        return failure
+    from scripts.validation.report_dataset_validation_matrix import (
+        expected_complete_matrix,
+    )
+
+    expected = expected_complete_matrix(payload["data_interpretation_workflows"])
+    if any(payload.get(key) != value for key, value in expected.items()):
+        return "dataset rows or requirements contradict the complete fixture inventory"
+    return None
+
+
+def _format_matrix_failure(payload: Mapping[str, Any]) -> str | None:
+    if failure := _matrix_failure(payload, workflow_field="real_workflows"):
+        return failure
+    from scripts.validation.report_data_interpretation_format_matrix import (
+        FORMAT_CASES,
+        summarize_format_rows,
+    )
+
+    rows = payload.get("rows")
+    expected = [
+        (case, capability)
+        for case in FORMAT_CASES
+        for capability in case.expected_capabilities
+    ]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        return "format capability row inventory is incomplete or unexpected"
+    for row, (case, capability) in zip(rows, expected, strict=True):
+        if not isinstance(row, Mapping) or not (
+            row.get("case_id") == case.case_id
+            and row.get("coverage_label") == capability.coverage_label
+            and row.get("source_fixture") == capability.filename
+            and row.get("validation_decision") == case.expected_validation
+            and row.get("observed") is True
+            and row.get("matches_expected") is True
+            and capability.matches(row)
+        ):
+            return "format capability row does not meet its expected contract"
+    summary = summarize_format_rows(rows)
+    case_rows = payload.get("cases")
+    if not isinstance(case_rows, list) or len(case_rows) != len(FORMAT_CASES):
+        return "format case inventory is incomplete or unexpected"
+    for case, row in zip(FORMAT_CASES, case_rows, strict=True):
+        if not isinstance(row, Mapping) or (
+            row.get("case_id") != case.case_id
+            or row.get("source_entry") != case.source_entry
+            or row.get("source_hint") != case.source_hint
+            or row.get("validation_decision") != case.expected_validation
+        ):
+            return "format case does not match its observed capability rows"
+    if payload.get("summary") != summary or payload["strict_validation"] != {
+        "ok": True,
+        "synthetic_capabilities_match": True,
+        "real_workflows_pass": True,
+    }:
+        return "format matrix summary contradicts the observed capabilities"
     return None
 
 
@@ -119,8 +226,8 @@ def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
 
 
 _ARTIFACT_VALIDATORS: dict[str, ArtifactValidator] = {
-    "data-interpretation-format": _strict_validation_failure,
-    "dataset-validation": _strict_validation_failure,
+    "data-interpretation-format": _format_matrix_failure,
+    "dataset-validation": _dataset_matrix_failure,
     "human-like": _human_like_failure,
     "public-cross-source": _public_cross_source_failure,
     "required-pytest": _required_pytest_failure,

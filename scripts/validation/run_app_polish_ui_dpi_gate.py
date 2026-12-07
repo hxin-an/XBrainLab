@@ -19,7 +19,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from scripts.validation.app_polish_capture_contract import (
-    FILTERING_SURFACES,
+    APP_POLISH_SURFACES,
     load_app_polish_evidence,
     validate_app_polish_evidence,
 )
@@ -37,26 +37,8 @@ MANIFEST_NAME = "dpi-gate.json"
 SCHEMA_VERSION = 1
 ARTIFACT_TYPE = "xbrainlab.app_polish_windows_dpi"
 REQUIRED_SCALE_FACTORS = (1.0, 1.25, 1.5)
-DPI_APP_POLISH_SURFACES = (
-    "model-selection-dialog.png",
-    "training-setting-dialog.png",
-    "preprocess-rereference-dialog.png",
-    *FILTERING_SURFACES,
-    "preprocess-epoching-internal-events-dialog.png",
-    "preprocess-epoching-bids-interval-duration-dialog.png",
-    "data-splitting-dialog.png",
-    "data-splitting-dialog-narrow.png",
-    "data-splitting-preview-dialog.png",
-    "saliency-setting-dialog.png",
-    "saliency-setting-single-method.png",
-    "saliency-setting-empty-state.png",
-    "set-montage-dialog.png",
-    "electrode-layout-bids-summary.png",
-    "electrode-layout-bids-picker.png",
-    "evaluation-controls-panel.png",
-    "evaluation-metrics-table.png",
-    "training-history-few-rows.png",
-    "training-history-many-rows.png",
+DPI_APP_POLISH_SURFACES = tuple(
+    surface for surface in APP_POLISH_SURFACES if not surface.startswith("assistant-")
 )
 SCALE_TOLERANCE = 0.03
 
@@ -99,7 +81,10 @@ def validate_dpi_gate_manifest(
     source_identity = payload.get("source_identity")
     if not isinstance(source_identity, Mapping):
         return False, "Windows DPI source identity is missing."
-    if source_identity.get("source_digest") != expected_source_digest:
+    if (
+        not expected_source_digest
+        or source_identity.get("source_digest") != expected_source_digest
+    ):
         return False, "Windows DPI evidence is stale for the current source."
     if payload.get("required_scale_factors") != list(REQUIRED_SCALE_FACTORS):
         return False, "Windows DPI required scale inventory is inconsistent."
@@ -200,6 +185,7 @@ def _capture_scale(
     environment_record = evidence.get("capture_environment")
     if not isinstance(environment_record, Mapping):
         environment_record = {}
+    scope = evidence.get("capture_scope")
     return {
         "requested_scale_factor": float(
             environment_record.get("requested_scale_factor", 0.0)
@@ -211,7 +197,9 @@ def _capture_scale(
         "qt_platform": str(environment_record.get("qt_platform") or ""),
         "evidence_path": (f"scale-{_scale_label(scale)}/{APP_POLISH_MANIFEST}"),
         "evidence_valid": valid,
-        "selected_surfaces": list(DPI_APP_POLISH_SURFACES),
+        "selected_surfaces": scope.get("selected_surfaces")
+        if isinstance(scope, Mapping)
+        else [],
         "validation_reason": reason,
     }
 

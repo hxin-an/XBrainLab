@@ -24,7 +24,6 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from io import BytesIO
 from math import ceil
 from pathlib import Path
 from typing import Any, cast
@@ -40,8 +39,6 @@ assert_active_checkout_import(ROOT)
 
 from PIL import Image, ImageStat
 from PyQt6.QtCore import (
-    QBuffer,
-    QIODevice,
     QPoint,
     QRect,
     QSize,
@@ -70,6 +67,7 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
+    qt_reference_image,
     validate_source_identity,
 )
 from scripts.validation.capture_config import isolated_capture_config
@@ -2043,23 +2041,6 @@ def _grab_widget_to_path(widget: QWidget, output_path: Path) -> None:
         raise RuntimeError(f"Could not save screenshot {output_path}.")
 
 
-def _pixmap_image(pixmap: QPixmap) -> Image.Image:
-    """Convert one live Qt render into a detached PIL reference image."""
-    if pixmap.isNull():
-        raise RuntimeError("Could not create a live widget reference.")
-    buffer = QBuffer()
-    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-        raise RuntimeError("Could not open the live widget reference buffer.")
-    if not pixmap.save(buffer, "PNG"):
-        raise RuntimeError("Could not encode the live widget reference.")
-    data = bytes(cast(Any, buffer.data()))
-    buffer.close()
-    with Image.open(BytesIO(data)) as source:
-        image = source.convert("RGB")
-        image.load()
-    return image
-
-
 def _grab_docked_widget_from_composed_window(widget: QWidget) -> QPixmap | None:
     """Crop a dock from its composed main-window frame when one is available.
 
@@ -2685,7 +2666,7 @@ def _assert_right_panels_rendered(widget: QWidget, screenshot: Path) -> None:
         _assert_region_matches_reference(
             screenshot,
             bounds,
-            _pixmap_image(panel.grab()),
+            qt_reference_image(panel.grab()),
             surface_name="Right panel",
             minimum_edge_recall=0.70,
             maximum_changed_pixel_ratio=0.55,

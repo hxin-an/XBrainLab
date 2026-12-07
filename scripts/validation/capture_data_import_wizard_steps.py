@@ -15,7 +15,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -26,11 +25,9 @@ if __name__ == "__main__" and not __package__:
 
 from PIL import Image
 from PyQt6.QtCore import (
-    QBuffer,
     QCoreApplication,
     QEvent,
     QEventLoop,
-    QIODevice,
     QPoint,
     QSize,
     QTimer,
@@ -48,6 +45,7 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     is_nearly_black,
+    qt_reference_image,
     write_capture_manifest,
 )
 from scripts.validation.capture_data_import_match_label_placement_modes import (
@@ -1217,7 +1215,7 @@ def _assert_text_controls_rendered(
             _assert_region_matches_reference(
                 screenshot,
                 bounds,
-                _pixmap_image(control.grab()),
+                qt_reference_image(control.grab()),
                 surface_name=f"{surface_name}: {_control_name(control)}",
                 minimum_edge_recall=0.70,
                 maximum_changed_pixel_ratio=1.0,
@@ -1305,7 +1303,7 @@ def _assert_required_capture_regions(widget: QWidget, screenshot: Path) -> None:
         _assert_region_matches_reference(
             screenshot,
             (rect.left(), rect.top(), rect.right() + 1, rect.bottom() + 1),
-            _pixmap_image(control.grab()),
+            qt_reference_image(control.grab()),
             surface_name=surface_name,
             minimum_edge_recall=0.42 if control is widget.scroll_area else 0.70,
             maximum_changed_pixel_ratio=(
@@ -1317,22 +1315,6 @@ def _assert_required_capture_regions(widget: QWidget, screenshot: Path) -> None:
 def _widget_bounds(root: QWidget, control: QWidget):
     top_left = control.mapTo(root, QPoint(0, 0))
     return control.rect().translated(top_left)
-
-
-def _pixmap_image(pixmap: QPixmap) -> Image.Image:
-    if pixmap.isNull():
-        raise RuntimeError("Could not create a settled live control reference.")
-    buffer = QBuffer()
-    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-        raise RuntimeError("Could not open the live control reference buffer.")
-    if not pixmap.save(buffer, "PNG"):
-        raise RuntimeError("Could not encode the live control reference.")
-    data = bytes(cast(Any, buffer.data()))
-    buffer.close()
-    with Image.open(BytesIO(data)) as source:
-        image = source.convert("RGB")
-        image.load()
-    return image
 
 
 def _control_name(control: QWidget) -> str:

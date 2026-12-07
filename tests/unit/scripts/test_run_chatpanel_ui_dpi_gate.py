@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import inspect
 import subprocess
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 import scripts.validation.run_chatpanel_ui_dpi_gate as dpi_gate
@@ -79,7 +79,7 @@ def _payload(*, configured: str = "1.25", observed: float = 1.25) -> dict:
                 "real_qdockwidget": True,
                 "dock_visible": True,
                 "dock_floating": False,
-                "pixel_size": [1024, 760],
+                "pixel_size": physical([1024, 760]),
                 "passed": True,
             }
         },
@@ -246,12 +246,14 @@ def test_cross_scale_gate_rejects_identical_capture_fingerprints() -> None:
     assert any("fingerprint" in failure for failure in failures)
 
 
-def test_dpi_gate_has_no_dead_strip_or_outer_fill_assumption() -> None:
-    source = inspect.getsource(dpi_gate)
-
-    assert "dead_strip" not in source
-    assert "outer_dock_fill" not in source
-    assert "panel_fills_dock_width" not in source
+@pytest.mark.parametrize(
+    "field", ["configured_qt_scale_factor", "observed_screen_device_pixel_ratio"]
+)
+@pytest.mark.parametrize("invalid", ["nan", "inf", {}, None])
+def test_nonfinite_or_invalid_scale_cannot_certify_a_capture(field, invalid):
+    payload = _payload()
+    payload[field] = invalid
+    assert validate_scale_payload(payload, expected_scale=1.25)
 
 
 def test_dpi_manifest_binds_source_environment_roles_and_hashes(
@@ -322,6 +324,30 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
         current_source_identity=result["source_identity"],
     )
     assert ok is True, reason
+
+    for field, replacement, reason_text in (
+        ("status", "failed", "status"),
+        ("configured_qt_scale_factor", "nan", "scale"),
+        ("dpi_content", [{}] * len(DPI_CONTENT_SCREENSHOTS), "inventory"),
+    ):
+        tampered = copy.deepcopy(result)
+        tampered["records"][0][field] = replacement
+        ok, reason = validate_dpi_manifest(
+            tampered, output_dir=output_dir, current_source_identity=source_identity
+        )
+        assert not ok and reason_text in reason.lower()
+
+    for field, replacement, reason_text in (
+        ("image_sha256", "0" * 64, "fingerprint"),
+        ("pixel_size", [1, 1], "dimensions"),
+        ("message_kinds", [], "message"),
+    ):
+        tampered = copy.deepcopy(result)
+        tampered["records"][0]["dpi_content"][0][field] = replacement
+        ok, reason = validate_dpi_manifest(
+            tampered, output_dir=output_dir, current_source_identity=source_identity
+        )
+        assert not ok and reason_text in reason.lower()
 
     first = output_dir / next(iter(result["screenshots"]))
     first.write_bytes(b"tampered")

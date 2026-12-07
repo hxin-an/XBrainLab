@@ -885,6 +885,7 @@ jobs:
             tests/integration/io/test_io_integration.py::TestIOIntegration::test_load_invalid_extension \
             tests/integration/io/test_public_bids_fixture.py \
             tests/integration/pipeline/test_public_cross_source_training_smoke.py \
+            tests/unit/scripts/captured_public_matrices.py \
             -q
 
       - name: Run strict public cross-source training smoke

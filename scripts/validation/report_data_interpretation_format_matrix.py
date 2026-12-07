@@ -121,6 +121,14 @@ class ExpectedCapability:
     status: str
     message_contains: str
 
+    def matches(self, row: Mapping[str, Any]) -> bool:
+        return (
+            row.get("format") == self.format_name
+            and row.get("role") == self.role
+            and row.get("status") == self.status
+            and self.message_contains in str(row.get("message", ""))
+        )
+
 
 @dataclass(frozen=True)
 class FormatCase:
@@ -1177,11 +1185,6 @@ def build_format_capability_snapshot() -> dict[str, Any]:
             case_summaries.append(case_result["case_summary"])
             rows.extend(case_result["rows"])
 
-    coverage_labels = [str(row["coverage_label"]) for row in rows]
-    expected_row_count = sum(len(case.expected_capabilities) for case in FORMAT_CASES)
-    has_required_rows = expected_row_count > 0 and len(rows) == expected_row_count
-    all_observed = has_required_rows and all(bool(row["observed"]) for row in rows)
-    all_matched = all_observed and all(bool(row["matches_expected"]) for row in rows)
     return {
         "generator": "scripts/validation/report_data_interpretation_format_matrix.py",
         "command_path": [
@@ -1189,18 +1192,7 @@ def build_format_capability_snapshot() -> dict[str, Any]:
             "ApplicationService.execute(PreviewInterpretationCommand)",
             "ApplicationService.execute(ValidateInterpretationCommand)",
         ],
-        "summary": {
-            "case_count": len(FORMAT_CASES),
-            "row_count": len(rows),
-            "expected_row_count": expected_row_count,
-            "coverage_labels": coverage_labels,
-            "statuses": sorted({str(row["status"]) for row in rows}),
-            "validation_decisions": sorted(
-                {str(row["validation_decision"]) for row in rows}
-            ),
-            "all_expected_capabilities_observed": all_observed,
-            "all_expected_capabilities_match": all_matched,
-        },
+        "summary": summarize_format_rows(rows),
         "cases": case_summaries,
         "rows": rows,
         "claim_boundary": {
@@ -1219,16 +1211,28 @@ def build_format_capability_snapshot() -> dict[str, Any]:
     }
 
 
-def run_real_workflow_case(
-    case: RealWorkflowCase,
-    repo_root: Path = ROOT,
-    *,
-    collect_timing: bool = False,
-) -> dict[str, Any]:
-    """Run one real file through scan, preview, validate, and apply."""
-    source_path = _resolve_source_entry(case.source_entry, repo_root)
-    stages = {stage: {"ok": False, "message": "Not run."} for stage in WORKFLOW_STAGES}
-    result: dict[str, Any] = {
+def summarize_format_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    coverage_labels = [str(row["coverage_label"]) for row in rows]
+    expected_row_count = sum(len(case.expected_capabilities) for case in FORMAT_CASES)
+    has_required_rows = expected_row_count > 0 and len(rows) == expected_row_count
+    all_observed = has_required_rows and all(bool(row["observed"]) for row in rows)
+    all_matched = all_observed and all(bool(row["matches_expected"]) for row in rows)
+    return {
+        "case_count": len(FORMAT_CASES),
+        "row_count": len(rows),
+        "expected_row_count": expected_row_count,
+        "coverage_labels": coverage_labels,
+        "statuses": sorted({str(row["status"]) for row in rows}),
+        "validation_decisions": sorted(
+            {str(row["validation_decision"]) for row in rows}
+        ),
+        "all_expected_capabilities_observed": all_observed,
+        "all_expected_capabilities_match": all_matched,
+    }
+
+
+def workflow_case_contract(case: RealWorkflowCase) -> dict[str, Any]:
+    return {
         "case_id": case.case_id,
         "title": case.title,
         "evidence_level": (
@@ -1246,16 +1250,30 @@ def run_real_workflow_case(
         "fixture_group": case.fixture_group,
         "protocol_choice_profile": case.choice_profile,
         "label_contract": case.label_contract,
-        "status": "failed",
-        "failed_stage": "fixture",
-        "stages": stages,
-        "observations": {},
         "expectations": {
             "label_apply_status": case.expected_label_apply_status,
             "supervised_ready": case.expected_supervised_ready,
             "bids": case.expected_bids,
             "label_contract": case.label_contract,
         },
+    }
+
+
+def run_real_workflow_case(
+    case: RealWorkflowCase,
+    repo_root: Path = ROOT,
+    *,
+    collect_timing: bool = False,
+) -> dict[str, Any]:
+    """Run one real file through scan, preview, validate, and apply."""
+    source_path = _resolve_source_entry(case.source_entry, repo_root)
+    stages = {stage: {"ok": False, "message": "Not run."} for stage in WORKFLOW_STAGES}
+    result: dict[str, Any] = {
+        **workflow_case_contract(case),
+        "status": "failed",
+        "failed_stage": "fixture",
+        "stages": stages,
+        "observations": {},
     }
     fixture_evidence = _fixture_manifest_evidence(case, repo_root)
     result["fixture_evidence"] = fixture_evidence
@@ -1443,7 +1461,7 @@ def run_real_workflow_case(
                 "reviewed_choice_preserved"
             ]
             result["observations"] = observations
-            mismatches = _workflow_expectation_mismatches(case, observations)
+            mismatches = workflow_expectation_mismatches(case, observations)
             if mismatches:
                 result["failed_stage"] = "evidence_assertion"
                 result["reason"] = "; ".join(mismatches)
@@ -2354,7 +2372,7 @@ def _reviewed_evidence_tier(
     return "none"
 
 
-def _workflow_expectation_mismatches(
+def workflow_expectation_mismatches(
     case: RealWorkflowCase,
     observations: dict[str, Any],
 ) -> list[str]:
@@ -2752,10 +2770,7 @@ def _row_for_expected_capability(
     message = str(actual.get("message", ""))
     matches_expected = (
         observed
-        and actual.get("format") == expected.format_name
-        and actual.get("role") == expected.role
-        and actual.get("status") == expected.status
-        and expected.message_contains in message
+        and expected.matches(actual)
         and validation_payload.get("decision") == case.expected_validation
     )
     return {

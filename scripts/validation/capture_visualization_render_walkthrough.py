@@ -17,7 +17,6 @@ import tempfile
 import time
 import traceback
 from contextlib import suppress
-from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -32,13 +31,14 @@ from XBrainLab.ui.qt_runtime import (
 
 configure_qt_platform_for_runtime()
 
-from PyQt6.QtCore import QBuffer, QEventLoop, QIODevice, QTimer
+from PyQt6.QtCore import QEventLoop, QTimer
 from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QScrollArea, QWidget
 
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     is_nearly_black,
+    qt_reference_image,
     validate_source_identity,
 )
 from scripts.validation.capture_config import isolated_capture_config
@@ -2233,23 +2233,8 @@ def _capture_qt_canvas_framebuffer(canvas: QWidget) -> Any:
     all-black whole-window framebuffer from WSLg.
     """
     import numpy as np
-    from PIL import Image
 
-    pixmap = canvas.grab()
-    if pixmap.isNull():
-        raise RuntimeError("the Qt canvas pixmap is empty")
-    buffer = QBuffer()
-    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-        raise RuntimeError("the Qt canvas image buffer could not be opened")
-    try:
-        if not pixmap.save(buffer, "PNG"):
-            raise RuntimeError("the Qt canvas pixmap could not be encoded")
-        payload = bytes(buffer.data())
-    finally:
-        buffer.close()
-    with Image.open(BytesIO(payload)) as source:
-        source.load()
-        return np.asarray(source.convert("RGBA")).copy()
+    return np.asarray(qt_reference_image(canvas.grab(), mode="RGBA")).copy()
 
 
 def _capture_interactive_3d_window(

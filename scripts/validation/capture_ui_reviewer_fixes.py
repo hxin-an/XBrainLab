@@ -10,7 +10,6 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -22,10 +21,8 @@ if __name__ == "__main__" and not __package__:
 import numpy as np
 from PIL import Image, ImageStat
 from PyQt6.QtCore import (
-    QBuffer,
     QCoreApplication,
     QEvent,
-    QIODevice,
     QPoint,
     QRect,
     QSize,
@@ -49,6 +46,7 @@ from PyQt6.QtWidgets import (
 from scripts.validation.capture_artifacts import (
     collect_screenshot_artifacts,
     collect_source_identity,
+    qt_reference_image,
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.readiness import (
@@ -1529,7 +1527,7 @@ def _assert_reviewer_surface_pixels(
         assert_region_matches_reference(
             screenshot,
             bounds,
-            _pixmap_image(control.grab()),
+            qt_reference_image(control.grab()),
             surface_name=surface_name,
             minimum_edge_recall=0.70 if is_text else 0.42,
             maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
@@ -1543,22 +1541,6 @@ def _control_text(control: QWidget) -> str:
     if isinstance(control, QComboBox):
         return " ".join(control.currentText().split())
     return ""
-
-
-def _pixmap_image(pixmap) -> Image.Image:
-    if pixmap.isNull():
-        raise RuntimeError("Could not create a settled live widget reference.")
-    buffer = QBuffer()
-    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
-        raise RuntimeError("Could not open the live widget reference buffer.")
-    if not pixmap.save(buffer, "PNG"):
-        raise RuntimeError("Could not encode the live widget reference.")
-    data = bytes(cast(Any, buffer.data()))
-    buffer.close()
-    with Image.open(BytesIO(data)) as source:
-        image = source.convert("RGB")
-        image.load()
-    return image
 
 
 if __name__ == "__main__":

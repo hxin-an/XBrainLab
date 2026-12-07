@@ -27,6 +27,7 @@ from scripts.dev.handoff_evidence_recorder import (
 )
 from scripts.dev.handoff_gate_spec import (
     HANDOFF_RELEASE_PROFILES,
+    OutcomePolicy,
     handoff_profile_check_ids,
 )
 from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
@@ -56,14 +57,12 @@ HEADLESS_CACHE_DIR = Path(tempfile.gettempdir()) / "matplotlib-codex"
 POETRY = "/home/administrator/.local/bin/poetry"
 POETRY_RUN = f"{POETRY} run --"
 POETRY_PYTHON = f"{POETRY_RUN} python"
-DEFAULT_FRESH_MINUTES = 60
 DEFAULT_CHECK_TIMEOUT_SECONDS = 300
 UI_UNIT_SUITE_TIMEOUT_SECONDS = 900
 CHECK_TERMINATION_GRACE_SECONDS = 5
 RESOURCE_CALIBRATION_PATH = (
     ROOT / "build" / "dev-artifacts" / "resource-guard" / "calibration.json"
 )
-DEFAULT_HANDOFF_BRANCH = "main"
 PROTECTED_LOCAL_CONFIG_PATHS = frozenset({"settings.json"})
 HANDOFF_EXTERNAL_MANIFEST_SECTIONS = (3, 4, 5, 6)
 EMPTY_STATUS_FINGERPRINT = hashlib.sha256(b"").hexdigest()
@@ -923,28 +922,9 @@ def validate_required_pytest_matrix(
     if returncode != 0:
         return "fail", f"Required pytest runner exited with status {returncode}."
 
-    disallowed = {
-        label: outcomes.get(label, 0)
-        for label in (
-            "failed",
-            "errors",
-            "skipped",
-            "xfailed",
-            "xpassed",
-            "deselected",
-        )
-        if outcomes.get(label, 0) > 0
-    }
-    if disallowed:
-        details = ", ".join(
-            f"{label}={count}" for label, count in sorted(disallowed.items())
-        )
-        return (
-            "fail",
-            f"Required pytest matrix was incomplete ({details}): {summary}",
-        )
-    if outcomes.get("passed", 0) <= 0:
-        return "fail", "Required pytest attestation reported no passing cases."
+    failures = OutcomePolicy.pytest_strict().pytest_failures(outcomes)
+    if failures:
+        return "fail", "Required pytest matrix was incomplete: " + " ".join(failures)
     return "pass", summary
 
 

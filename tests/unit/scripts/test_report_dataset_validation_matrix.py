@@ -16,10 +16,11 @@ from scripts.validation.report_data_interpretation_format_matrix import (
 from scripts.validation.report_dataset_validation_matrix import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_EVENT_RICH_TRAINING_FIXTURES,
-    build_dataset_validation_rows,
+    _dataset_requirements,
+    _dataset_rows,
+    _fixture_inventory,
     build_snapshot,
     render_markdown,
-    validate_required_dataset_matrix,
 )
 from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES as RUNNER_EPOCH_ONLY_FIXTURES,
@@ -42,9 +43,6 @@ def test_public_fixture_dir_uses_canonical_data_root_without_moving_tracked_data
 
     assert validation_matrix.resolve_public_fixture_dir(validation_matrix.ROOT) == (
         tmp_path / "datasets/public-fixtures"
-    )
-    assert validation_matrix.TEST_DATA_DIR == (
-        validation_matrix.ROOT / "tests/fixtures/data"
     )
 
 
@@ -194,7 +192,7 @@ def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
         / "sub-01_ses-eeg_task-rest_eeg.vhdr"
     )
 
-    rows = build_dataset_validation_rows(tmp_path)
+    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
     assert rows[0].layer == "checked-in core GDF + MAT"
     assert rows[0].representative_data == "A01T"
@@ -246,7 +244,7 @@ def test_dataset_validation_rows_ignore_empty_public_fixture(tmp_path: Path):
     public_dir.mkdir(parents=True)
     (public_dir / "physionet-eegmmidb-S008R04.edf").write_bytes(b"")
 
-    rows = build_dataset_validation_rows(tmp_path)
+    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
     assert rows[2].layer == "public local-only event-rich fixtures"
     assert rows[2].representative_data == "not downloaded"
@@ -258,7 +256,7 @@ def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
 ):
     _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / "scan41_short.cnt")
 
-    rows = build_dataset_validation_rows(tmp_path)
+    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
     assert rows[2].representative_data == "not downloaded"
     assert rows[2].training_smoke == "separate strict cross-source runner"
@@ -267,6 +265,32 @@ def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
     assert rows[3].dataset_generation == "no; epoch creation checked separately"
     assert rows[3].training_smoke == "supervised epoch blocked by contract"
     assert "too small for class-balanced training" in rows[3].notes
+
+
+@pytest.mark.parametrize("entry_kind", ["empty", "directory"])
+def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
+    tmp_path, entry_kind
+):
+    data = tmp_path / "tests/fixtures/data"
+    _touch(data / "A01T.gdf")
+    _touch(data / "label/A01T.mat")
+    bad = [data / "A01T.gdf", data / "multiformat/A01T-mini-real_raw.fif"]
+    for path in bad:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.unlink()
+        if entry_kind == "empty":
+            path.touch()
+        else:
+            path.mkdir()
+    snapshot = build_snapshot(tmp_path, workflow_snapshot=_workflow_snapshot())
+    assert snapshot["rows"][0]["representative_data"] == "missing"
+    assert snapshot["rows"][1]["representative_data"] == "missing"
+    requirements = {
+        row["key"]: row for row in snapshot["strict_validation"]["requirements"]
+    }
+    assert not requirements["checked_in_gdf_mat"]["ok"]
+    assert not requirements["compact_multiformat"]["ok"]
 
 
 def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
@@ -307,8 +331,8 @@ def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
         / "sub-01_ses-eeg_task-rest_eeg.vhdr"
     )
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(),
     )
 
@@ -340,8 +364,8 @@ def test_required_dataset_matrix_rejects_single_source_only(tmp_path: Path):
         / "physionet-eegmmidb-S008R04.edf"
     )
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -374,8 +398,8 @@ def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
     )
     summary["missing_required_reviewed_label_case_ids"] = []
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=workflow_snapshot,
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -384,8 +408,8 @@ def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
 
 
 def test_required_public_fixture_message_uses_bounded_ci_profile(tmp_path: Path):
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -429,8 +453,8 @@ def test_inventory_presence_cannot_override_failed_real_workflow(tmp_path: Path)
         / "sub-01_ses-eeg_task-rest_eeg.vhdr"
     )
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),
     )
     by_key = {requirement.key: requirement for requirement in requirements}

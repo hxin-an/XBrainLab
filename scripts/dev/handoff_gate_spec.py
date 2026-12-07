@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -63,6 +64,21 @@ class OutcomePolicy:
             set(self.allowed_return_codes)
         ):
             raise ValueError("Gate return-code policy must be non-empty and unique.")
+
+    def pytest_failures(self, counts: Mapping[str, int]) -> list[str]:
+        failures = []
+        if self.require_pytest_attestation and counts.get("passed", 0) <= 0:
+            failures.append("Required pytest attestation reported no passing cases.")
+        disallowed = [
+            f"{outcome}={counts[outcome]}"
+            for outcome in sorted(self.forbidden_pytest_outcomes)
+            if counts.get(outcome, 0) > 0
+        ]
+        if disallowed:
+            failures.append(
+                "Disallowed pytest outcome was reported: " + ", ".join(disallowed) + "."
+            )
+        return failures
 
     @classmethod
     def pytest_strict(cls) -> OutcomePolicy:
@@ -263,7 +279,7 @@ _QT_MNE_LOCAL_RUNTIME = EnvironmentPolicy(
 )
 _STRICT_PYTEST = OutcomePolicy.pytest_strict()
 # The complete cross-platform suite contains intentional platform-only skips.
-_COMPLETE_REGRESSION_OUTCOME = OutcomePolicy(
+COMPLETE_REGRESSION_OUTCOME = OutcomePolicy(
     require_pytest_attestation=True,
     forbidden_pytest_outcomes=(
         "failed",
@@ -373,7 +389,7 @@ _GATE_SPECS = (
         ),
         timeout_seconds=7200,
         environment=_QT_MNE_LOCAL_RUNTIME,
-        outcome=_COMPLETE_REGRESSION_OUTCOME,
+        outcome=COMPLETE_REGRESSION_OUTCOME,
         required_artifact_paths=(
             "pytest-attestations/complete-regression.json",
             "complete-regression-shards",

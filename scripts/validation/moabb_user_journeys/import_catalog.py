@@ -131,16 +131,3 @@ def resolve_case_manifest(row: dict[str, Any], data_root: Path) -> dict[str, Any
     if not isinstance(case, dict) or case.get("id") != row["id"]:
         raise ValueError(f"Case manifest dataset identity changed: {row['id']}")
     return case
-
-
-def render_inventory_rows(catalog: dict[str, Any]) -> str:
-    validate_catalog(catalog)
-    lines = [
-        "| Dataset export | Source module | Available runtime evidence |",
-        "| --- | --- | --- |",
-    ]
-    lines.extend(
-        f"| {row['id']} | `{row['module']}` | {row['evidence_note']} |"
-        for row in catalog["entries"]
-    )
-    return "\n".join(lines) + "\n"

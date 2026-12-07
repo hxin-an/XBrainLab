@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -95,13 +96,18 @@ def _physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
 
 
 def _is_sha256(value: object) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(digit in "0123456789abcdef" for digit in value)
+    )
+
+
+def _matches_scale(value: object, expected: float, tolerance: float) -> bool:
     try:
-        int(value, 16)
-    except ValueError:
+        return math.isclose(float(value), expected, rel_tol=0, abs_tol=tolerance)
+    except (TypeError, ValueError, OverflowError):
         return False
-    return True
 
 
 def _surface_record(payload: Mapping[str, Any], filename: str) -> Mapping[str, Any]:
@@ -219,11 +225,7 @@ def _validate_dpi_content_record(
         failures.append(
             f"{filename}: physical capture size does not reflect observed DPR"
         )
-    try:
-        capture_dpr = float(record.get("capture_device_pixel_ratio", 0.0))
-    except (TypeError, ValueError):
-        capture_dpr = 0.0
-    if abs(capture_dpr - observed_dpr) > 0.02:
+    if not _matches_scale(record.get("capture_device_pixel_ratio"), observed_dpr, 0.02):
         failures.append(f"{filename}: capture DPR does not match observed Qt DPR")
     if record.get("capture_method") != "widget_grab":
         failures.append(f"{filename}: capture did not use widget.grab()")
@@ -274,20 +276,16 @@ def validate_scale_payload(
     failures: list[str] = []
     if payload.get("status") != "passed":
         failures.append("focused ChatPanel capture failed")
-    try:
-        configured = float(payload.get("configured_qt_scale_factor", 0.0))
-    except (TypeError, ValueError):
-        configured = 0.0
-    if abs(configured - expected_scale) > 0.01:
+    if not _matches_scale(
+        payload.get("configured_qt_scale_factor"), expected_scale, 0.01
+    ):
         failures.append(f"configured QT scale factor does not match {expected_scale:g}")
-    try:
-        observed = float(payload.get("observed_screen_device_pixel_ratio", 0.0))
-    except (TypeError, ValueError):
-        observed = 0.0
-    if abs(observed - expected_scale) > 0.02:
-        failures.append(
-            f"observed Qt device pixel ratio does not match {expected_scale:g}"
-        )
+    observed = payload.get("observed_screen_device_pixel_ratio")
+    if not _matches_scale(observed, expected_scale, 0.02):
+        return [
+            *failures,
+            f"observed Qt device pixel ratio does not match {expected_scale:g}",
+        ]
     capture_source = _mapping(payload.get("capture_source"))
     if capture_source.get("stable") is not True:
         failures.append("capture source changed during the DPI subprocess")
@@ -311,7 +309,7 @@ def validate_scale_payload(
                 filename=filename,
                 width=width,
                 record=_surface_record(payload, filename),
-                observed_dpr=observed,
+                observed_dpr=float(observed),
             )
         )
     return failures
@@ -545,7 +543,13 @@ def validate_dpi_manifest(
     current_source_identity: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Reject incomplete, stale, or tampered DPI evidence."""
-    if payload.get("schema_version") != 2 or payload.get("generator") != GENERATOR:
+    if payload.get("status") != "passed" or payload.get("failures") != []:
+        return False, "DPI capture did not pass."
+    if (
+        payload.get("schema_version") != 2
+        or payload.get("artifact_type") != "xbrainlab.chatpanel_dpi_gate"
+        or payload.get("generator") != GENERATOR
+    ):
         return False, "DPI manifest generator/schema binding is missing."
     source_ok, source_reason = validate_source_identity(
         payload.get("source_identity"),
@@ -588,25 +592,61 @@ def validate_dpi_manifest(
         REQUIRED_QT_SCALE_FACTORS
     ):
         return False, "DPI scale records are incomplete or out of order."
-    for record_value in records:
-        record = _mapping(record_value)
+    screenshots = _mapping(payload.get("screenshots"))
+    for scale, value in zip(REQUIRED_QT_SCALE_FACTORS, records, strict=True):
+        record = _mapping(value)
         if (
             record.get("status") != "passed"
-            or len(list(_sequence(record.get("full_window_dock"))))
-            != len(FULL_WINDOW_DOCK_SCREENSHOTS)
-            or len(list(_sequence(record.get("narrow_crops"))))
-            != len(NARROW_CROP_SCREENSHOTS)
-            or len(list(_sequence(record.get("dpi_content"))))
-            != len(DPI_CONTENT_SCREENSHOTS)
+            or record.get("failures") != []
+            or record.get("subprocess_returncode") != 0
+            or not _matches_scale(record.get("configured_qt_scale_factor"), scale, 0.01)
+            or not _matches_scale(
+                record.get("observed_screen_device_pixel_ratio"), scale, 0.02
+            )
         ):
-            return False, "DPI scale evidence roles are incomplete."
+            return (
+                False,
+                f"DPI capture status or scale observation failed at {scale:g}.",
+            )
+        for role, names in (
+            ("full_window_dock", FULL_WINDOW_DOCK_SCREENSHOTS),
+            ("narrow_crops", NARROW_CROP_SCREENSHOTS),
+            ("dpi_content", DPI_CONTENT_SCREENSHOTS),
+        ):
+            entries = list(map(_mapping, _sequence(record.get(role))))
+            if [entry.get("source_file") for entry in entries] != list(names):
+                return False, f"DPI {role} evidence inventory is incomplete."
+            for name, entry in zip(names, entries, strict=True):
+                image = _mapping(screenshots.get(f"scale-{_scale_label(scale)}-{name}"))
+                if image.get("dimensions") != entry.get("pixel_size"):
+                    return (
+                        False,
+                        f"DPI {name} dimensions do not match the retained image.",
+                    )
+                if role == "dpi_content":
+                    if image.get("sha256") != entry.get("image_sha256"):
+                        return (
+                            False,
+                            f"DPI {name} fingerprint does not match the retained image.",
+                        )
+                    failures = _validate_dpi_content_record(
+                        filename=name,
+                        width=DPI_CONTENT_WIDTHS[names.index(name)],
+                        record=entry,
+                        observed_dpr=float(
+                            record["observed_screen_device_pixel_ratio"]
+                        ),
+                    )
+                    if failures:
+                        return False, failures[0]
+    if failures := validate_cross_scale_records(list(map(_mapping, records))):
+        return False, failures[0]
 
     expected_filenames = {
         f"scale-{_scale_label(scale)}-{filename}"
         for scale in REQUIRED_QT_SCALE_FACTORS
         for filename in SELECTED_SCREENSHOTS
     }
-    screenshots = _mapping(payload.get("screenshots"))
     if set(screenshots) != expected_filenames:
         return False, "DPI screenshot manifest is incomplete."
     root = output_dir.expanduser().resolve()

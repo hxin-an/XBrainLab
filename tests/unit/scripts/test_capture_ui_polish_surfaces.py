@@ -16,6 +16,7 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    qt_reference_image,
 )
 from scripts.validation.capture_ui_polish_surfaces import (
     BIDS_EPOCH_SCREENSHOT,
@@ -40,7 +41,6 @@ from scripts.validation.capture_ui_polish_surfaces import (
     _epoching_internal_events_dialog,
     _evaluation_controls_panel,
     _model_selection_dialog,
-    _pixmap_image,
     _publish_capture,
     _settle_capture_widget,
     _surface_contract,
@@ -116,7 +116,7 @@ def test_pixmap_image_preserves_rgb_pixels_and_dimensions(qapp):
     pixmap = QPixmap(7, 5)
     pixmap.fill(QColor(12, 34, 56))
 
-    image = _pixmap_image(pixmap)
+    image = qt_reference_image(pixmap)
 
     assert image.mode == "RGB"
     assert image.size == (7, 5)
@@ -124,8 +124,8 @@ def test_pixmap_image_preserves_rgb_pixels_and_dimensions(qapp):
 
 
 def test_pixmap_image_rejects_null_reference(qapp):
-    with pytest.raises(RuntimeError, match="settled live widget reference"):
-        _pixmap_image(QPixmap())
+    with pytest.raises(RuntimeError, match="live Qt capture reference"):
+        qt_reference_image(QPixmap())
 
 
 @pytest.mark.parametrize(
