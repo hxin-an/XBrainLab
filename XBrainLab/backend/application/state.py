@@ -325,3 +325,18 @@ class ApplicationStateSnapshot:
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dictionary."""
         return serialize_json_value(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedCommandBoundary:
+    """Application version and verified state captured before detached preparation."""
+
+    publication_generation: int
+    publication_revision: int
+    state: ApplicationStateSnapshot
+
+    def __post_init__(self) -> None:
+        for field_name in ("publication_generation", "publication_revision"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{field_name} must be a non-negative integer")

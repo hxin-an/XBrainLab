@@ -22,22 +22,7 @@ from .errors import PreconditionError
 from .label_resource_admission import AdmittedLabelResourceSession
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateSnapshot
 from .resource_guard import ResourcePreflightResult
-from .state import ApplicationStateSnapshot
-
-
-@dataclass(frozen=True, slots=True)
-class ApplicationApplyBoundary:
-    """Last verified application generation consumed by one prepare phase."""
-
-    publication_generation: int
-    publication_revision: int
-    state: ApplicationStateSnapshot
-
-    def __post_init__(self) -> None:
-        for field_name in ("publication_generation", "publication_revision"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer")
+from .state import PreparedCommandBoundary
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +77,7 @@ class InterpretationApplyPlan:
     command: ApplyInterpretationCommand
     candidate_id: str
     content_scope_sha256: str
-    application: ApplicationApplyBoundary
+    application: PreparedCommandBoundary
     training: TrainingPipelineMutationBoundary
     training_startup_snapshot: Any
     pipeline_snapshot: PipelineStateSnapshot

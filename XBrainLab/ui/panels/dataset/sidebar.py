@@ -22,10 +22,10 @@ from XBrainLab.backend.application.commands import (
     PreprocessOperation,
     QueryStateCommand,
 )
-from XBrainLab.backend.application.preprocess_preparation import (
-    ApplicationPreprocessBoundary,
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    PreparedCommandBoundary,
 )
-from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     blocked_reason,
@@ -744,7 +744,7 @@ class DatasetSidebar(QWidget):
         dialog_class = _channel_selection_dialog_class()
         dialog = dialog_class(self, channels)
         reviewed_boundary = (
-            ApplicationPreprocessBoundary(
+            PreparedCommandBoundary(
                 publication_generation=publication.generation,
                 publication_revision=publication.revision,
                 state=publication.state,

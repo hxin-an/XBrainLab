@@ -29,9 +29,6 @@ from XBrainLab.backend.application.commands import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_discovery_preparation import (
-    ApplicationDiscoveryBoundary,
-)
 from XBrainLab.backend.application.data_interpretation_service import (
     DataInterpretationCommandService,
     HandlerResult,
@@ -45,7 +42,10 @@ from XBrainLab.backend.application.resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
 )
-from XBrainLab.backend.application.state import ApplicationStateSnapshot
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    PreparedCommandBoundary,
+)
 from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.load_data import scan as scan_module
 from XBrainLab.backend.load_data.candidate import (
@@ -85,7 +85,7 @@ def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
     service, _dataset = _service()
     plan = service.begin_interpretation_discovery(
         ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=ApplicationDiscoveryBoundary(
+        application_boundary=PreparedCommandBoundary(
             publication_generation=0,
             publication_revision=0,
             state=ApplicationStateSnapshot.empty(),
@@ -121,7 +121,7 @@ def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
     service, _dataset = _service()
     plan = service.begin_interpretation_discovery(
         ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=ApplicationDiscoveryBoundary(
+        application_boundary=PreparedCommandBoundary(
             publication_generation=0,
             publication_revision=0,
             state=ApplicationStateSnapshot.empty(),
@@ -145,7 +145,7 @@ def test_discovery_commit_validates_cache_payload_before_live_publication(
     service, _dataset = _service()
     plan = service.begin_interpretation_discovery(
         ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=ApplicationDiscoveryBoundary(
+        application_boundary=PreparedCommandBoundary(
             publication_generation=0,
             publication_revision=0,
             state=ApplicationStateSnapshot.empty(),

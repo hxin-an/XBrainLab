@@ -43,9 +43,6 @@ if TYPE_CHECKING:
         EvaluationRenderRequest,
     )
     from XBrainLab.backend.application.owned_work import OwnedOperationSnapshot
-    from XBrainLab.backend.application.preprocess_preparation import (
-        ApplicationPreprocessBoundary,
-    )
     from XBrainLab.backend.application.preprocess_render import (
         PreprocessRenderPublication,
         PreprocessRenderRequest,
@@ -58,6 +55,7 @@ if TYPE_CHECKING:
         SaliencyRenderPublication,
         SaliencyRenderRequest,
     )
+    from XBrainLab.backend.application.state import PreparedCommandBoundary
     from XBrainLab.backend.application.training_recommendation import (
         TrainingRecommendation,
     )
@@ -343,7 +341,7 @@ class ApplicationUiRuntime(
         command: Command,
         *,
         expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
         """Execute a command, optionally bound to scheduled operation identity."""
@@ -450,7 +448,7 @@ class _StudyApplicationUiRuntime:
         command: Command,
         *,
         expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
         return self._service().execute(
@@ -1190,7 +1188,7 @@ def _execute_runtime_command(
     command: Command,
     *,
     expected_publication_generation: int | None,
-    reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+    reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
     operation_id: str | None = None,
 ) -> CommandResult:
     if operation_id is None:
@@ -1319,7 +1317,7 @@ def execute_application_command(
     command: Command,
     *,
     expected_publication_generation: int | None = None,
-    reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+    reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
     runtime: ApplicationUiRuntime | None = None,
 ) -> CommandResult | None:
     """Execute an ApplicationService command for real Study-backed UI paths.

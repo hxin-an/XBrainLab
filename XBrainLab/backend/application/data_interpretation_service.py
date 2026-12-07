@@ -79,7 +79,6 @@ from .commands import (
 )
 from .data_interpretation_apply import DataInterpretationApplyService
 from .data_interpretation_apply_preparation import (
-    ApplicationApplyBoundary,
     InterpretationApplyPlan,
     PipelineStateIdentity,
     PreparedInterpretationApply,
@@ -88,7 +87,6 @@ from .data_interpretation_apply_preparation import (
     capture_source_file_boundaries,
 )
 from .data_interpretation_discovery_preparation import (
-    ApplicationDiscoveryBoundary,
     InterpretationDiscoveryPlan,
     PreparedInterpretationDiscovery,
 )
@@ -129,7 +127,7 @@ from .resource_receipt import (
     fingerprint_resource_scope,
 )
 from .results import ErrorType
-from .state import InterpretationStateSnapshot
+from .state import InterpretationStateSnapshot, PreparedCommandBoundary
 from .training_runtime import is_stale_pipeline_boundary_error
 
 HandlerResult = str | tuple[str, dict[str, Any]]
@@ -247,7 +245,7 @@ class DataInterpretationCommandService:
             | ValidateInterpretationCommand
         ),
         *,
-        application_boundary: ApplicationDiscoveryBoundary,
+        application_boundary: PreparedCommandBoundary,
     ) -> InterpretationDiscoveryPlan:
         """Capture immutable review state before detached filesystem work."""
         owned_work_checkpoint("Preparing selected EEG data")
@@ -628,13 +626,13 @@ class DataInterpretationCommandService:
         self,
         command: ApplyInterpretationCommand,
         *,
-        application_boundary: ApplicationApplyBoundary,
+        application_boundary: PreparedCommandBoundary,
     ) -> InterpretationApplyPlan:
         """Capture a short immutable admission before detached materialization."""
         if not isinstance(command, ApplyInterpretationCommand):
             raise TypeError("Invalid command for apply_interpretation")
-        if not isinstance(application_boundary, ApplicationApplyBoundary):
-            raise TypeError("application_boundary must be an ApplicationApplyBoundary")
+        if not isinstance(application_boundary, PreparedCommandBoundary):
+            raise TypeError("application_boundary must be a PreparedCommandBoundary")
         if self._pipeline_transaction is None:
             raise RuntimeError(
                 "Interpretation apply preparation requires a pipeline transaction."

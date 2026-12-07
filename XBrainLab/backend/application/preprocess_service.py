@@ -44,12 +44,15 @@ from .errors import (
 )
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateTransaction
 from .preprocess_preparation import (
-    ApplicationPreprocessBoundary,
     PreparedPreprocessCommand,
     PreprocessMutationPlan,
 )
 from .resource_guard import RISK_UNKNOWN, ResourceChecker
-from .state import ApplicationStateSnapshot, InterpretationStateSnapshot
+from .state import (
+    ApplicationStateSnapshot,
+    InterpretationStateSnapshot,
+    PreparedCommandBoundary,
+)
 from .training_runtime import is_stale_pipeline_boundary_error
 
 HandlerResult = str | tuple[str, dict[str, Any]]
@@ -75,17 +78,15 @@ class PreprocessCommandService:
         self,
         command: PreprocessCommand | CreateEpochCommand,
         *,
-        application_boundary: ApplicationPreprocessBoundary,
+        application_boundary: PreparedCommandBoundary,
     ) -> PreprocessMutationPlan:
         """Capture identities for a transform that will run outside the lock."""
         if self._pipeline_transaction is None:
             raise RuntimeError(
                 "Prepared preprocessing requires a pipeline transaction."
             )
-        if not isinstance(application_boundary, ApplicationPreprocessBoundary):
-            raise TypeError(
-                "application_boundary must be ApplicationPreprocessBoundary"
-            )
+        if not isinstance(application_boundary, PreparedCommandBoundary):
+            raise TypeError("application_boundary must be PreparedCommandBoundary")
         if isinstance(command, PreprocessCommand):
             operation = PreprocessOperation(command.operation)
             if operation is PreprocessOperation.SET_MONTAGE:

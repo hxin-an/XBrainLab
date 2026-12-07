@@ -35,9 +35,7 @@ from XBrainLab.backend.application.bids_montage_preparation import (
 )
 from XBrainLab.backend.application.epoch_context import EpochDialogContext
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.application.preprocess_preparation import (
-    ApplicationPreprocessBoundary,
-)
+from XBrainLab.backend.application.state import PreparedCommandBoundary
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     PUBLIC_VIEW_UNAVAILABLE_MESSAGE,
@@ -579,7 +577,7 @@ def test_execute_application_command_preserves_reviewed_preprocess_boundary(qtbo
     ]
     service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
     reviewed = service._view_coordinator.refresh_opportunistic()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,

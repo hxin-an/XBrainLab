@@ -33,13 +33,11 @@ from XBrainLab.backend.application.bids_montage_preparation import (
     MontagePreparationSnapshot,
 )
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
-from XBrainLab.backend.application.preprocess_preparation import (
-    ApplicationPreprocessBoundary,
-)
 from XBrainLab.backend.application.resource_guard import (
     ResourceChecker,
     ResourceCheckResult,
 )
+from XBrainLab.backend.application.state import PreparedCommandBoundary
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.preprocessor.channel_selection import ChannelSelection
@@ -821,7 +819,7 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
     ]
     service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
     reviewed = service._view_coordinator.refresh_opportunistic()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,
@@ -876,7 +874,7 @@ def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> 
     study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,
@@ -915,7 +913,7 @@ def test_channel_selection_reviewed_boundary_rejects_unusable_publication() -> N
     study.set_loaded_data_list([raw], force_update=True)
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,

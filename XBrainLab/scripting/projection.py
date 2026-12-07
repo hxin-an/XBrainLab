@@ -42,8 +42,9 @@ from XBrainLab.scripting.render import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from XBrainLab.backend.application.data_interpretation_state import (
-        DataInterpretationSessionState,
         ImportReplaySource,
     )
     from XBrainLab.backend.application.montage_preparation_lifecycle import (
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
     from XBrainLab.backend.application.training_runtime import (
         TrainingProjectionReadPort,
     )
-    from XBrainLab.backend.study import Study
+    from XBrainLab.backend.dataset.recording import Raw
     from XBrainLab.backend.training.model_holder import ModelHolder
     from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
@@ -62,14 +63,15 @@ EMPTY_STUDY_MESSAGE = "Import EEG data and apply its review to create a script."
 
 
 def project_python_script(
-    study: Study,
-    interpretation: DataInterpretationSessionState | None,
+    loaded: Sequence[Raw],
+    processed: Sequence[Raw],
+    origin: ImportReplaySource | None,
     state: ApplicationStateSnapshot,
     training_runtime: TrainingProjectionReadPort,
     montage: EffectiveMontage | None,
 ) -> tuple[str, str]:
     """Read the active applied candidate while the calling service holds its lock."""
-    if not study.loaded_data_list:
+    if not loaded:
         if state.interpretation.latest_scan_id is not None:
             return "", "Apply or discard the pending import review before running."
         if not (
@@ -87,9 +89,6 @@ def project_python_script(
                 "",
                 "The saved configuration cannot be represented in a Python script.",
             )
-    origin = (
-        interpretation.import_replay_source() if interpretation is not None else None
-    )
     if origin is None:
         return "", "The active recordings have no applied import review to replay."
     applied, candidate = origin.applied, origin.candidate
@@ -97,8 +96,8 @@ def project_python_script(
         retained, table_calls = _project_recording_table(origin)
     except (ValueError, TypeError, OverflowError):
         return "", "The recording-table edits cannot be represented in Python."
-    loaded_paths = [row.get_filepath() for row in study.loaded_data_list]
-    current_paths = [row.get_filepath() for row in study.preprocessed_data_list]
+    loaded_paths = [row.get_filepath() for row in loaded]
+    current_paths = [row.get_filepath() for row in processed]
     if loaded_paths != retained or current_paths != loaded_paths:
         return "", "The active recording list differs from the applied import review."
 
@@ -107,7 +106,7 @@ def project_python_script(
         for item in candidate.content_identity.get("files", [])
         if item.get("role") == "selected_eeg"
     }
-    for recording in (*study.loaded_data_list, *study.preprocessed_data_list):
+    for recording in (*loaded, *processed):
         identity = recording.get_source_content_identity()
         expected = expected_files.get(lexical_path_identity(recording.get_filepath()))
         if not identity or identity["sha256"] != expected:
@@ -176,8 +175,12 @@ def project_python_script(
     if automatic_layout:
         steps.append("session.wait_for_bids_layout()")
     try:
-        blocker = _project_preprocessing(study, steps) or _project_analysis(
-            study,
+        blocker = _project_preprocessing(
+            processed,
+            steps,
+            needs_epoch_command=state.epoch.exists
+            and any(row.is_raw() for row in loaded),
+        ) or _project_analysis(
             state,
             training_runtime,
             steps,
@@ -220,8 +223,12 @@ def _project_recording_table(origin: ImportReplaySource) -> tuple[list[str], lis
     return retained, table_calls
 
 
-def _project_preprocessing(study: Study, calls: list[str]) -> str:
-    rows = study.preprocessed_data_list
+def _project_preprocessing(
+    rows: Sequence[Raw],
+    calls: list[str],
+    *,
+    needs_epoch_command: bool,
+) -> str:
     commands = rows[0].preprocess_commands
     if any(row.preprocess_commands != commands for row in rows):
         return "Recordings have different preprocessing histories."
@@ -264,6 +271,10 @@ def _project_preprocessing(study: Study, calls: list[str]) -> str:
                 operation += " with notch filtering"
             return f"Python export does not support the applied {operation} operation."
         calls.append(call)
+    if needs_epoch_command and not any(
+        isinstance(command, CreateEpochCommand) for command in commands
+    ):
+        return "The epoch settings are unavailable for Python export."
     return ""
 
 
@@ -305,17 +316,12 @@ def _preprocess_call(command: PreprocessCommand) -> str:
 
 
 def _project_analysis(
-    study: Study,
     state: ApplicationStateSnapshot,
     training_runtime: TrainingProjectionReadPort,
     calls: list[str],
     montage: EffectiveMontage | None,
     imported_bids: bool,
 ) -> str:
-    if state.epoch.exists and any(row.is_raw() for row in study.loaded_data_list):
-        commands = study.preprocessed_data_list[0].preprocess_commands
-        if not any(isinstance(command, CreateEpochCommand) for command in commands):
-            return "The epoch settings are unavailable for Python export."
     if state.electrode_layout.source == "manual":
         if montage is None or montage.source != "manual":
             return "The active manual electrode layout is unavailable."

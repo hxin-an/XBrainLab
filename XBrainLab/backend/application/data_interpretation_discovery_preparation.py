@@ -19,22 +19,7 @@ from .data_interpretation_state import (
     InterpretationSessionIdentity,
     StagedInterpretationSessionState,
 )
-from .state import ApplicationStateSnapshot
-
-
-@dataclass(frozen=True, slots=True)
-class ApplicationDiscoveryBoundary:
-    """Exact committed application view consumed before detached discovery."""
-
-    publication_generation: int
-    publication_revision: int
-    state: ApplicationStateSnapshot
-
-    def __post_init__(self) -> None:
-        for field_name in ("publication_generation", "publication_revision"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{field_name} must be a non-negative integer")
+from .state import PreparedCommandBoundary
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +32,7 @@ class InterpretationDiscoveryPlan:
         | PreviewInterpretationCommand
         | ValidateInterpretationCommand
     )
-    application: ApplicationDiscoveryBoundary
+    application: PreparedCommandBoundary
     interpretation_identity: InterpretationSessionIdentity
     staged_state: StagedInterpretationSessionState
     safe_preview_admissions: tuple[tuple[Any, Any], ...]
@@ -63,7 +48,7 @@ class InterpretationDiscoveryPlan:
             | ValidateInterpretationCommand
         ),
         *,
-        application: ApplicationDiscoveryBoundary,
+        application: PreparedCommandBoundary,
         interpretation_identity: InterpretationSessionIdentity,
         staged_state: StagedInterpretationSessionState,
         safe_preview_admissions: dict[Any, Any],
@@ -136,7 +121,6 @@ class PreparedInterpretationDiscovery:
 
 
 __all__ = [
-    "ApplicationDiscoveryBoundary",
     "InterpretationDiscoveryPlan",
     "PreparedInterpretationDiscovery",
 ]
