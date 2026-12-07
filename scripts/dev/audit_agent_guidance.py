@@ -57,18 +57,20 @@ def _repo_root_from_script() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _frontmatter(path: Path) -> tuple[dict[str, Any], str]:
-    text = path.read_text(encoding="utf-8")
+def _frontmatter(path: Path, text: str) -> dict[str, Any]:
     if not text.startswith("---\n"):
         raise ValueError(f"{path}: missing YAML frontmatter")
     try:
-        raw, body = text[4:].split("\n---\n", 1)
+        raw, _ = text[4:].split("\n---\n", 1)
     except ValueError as exc:
         raise ValueError(f"{path}: unterminated YAML frontmatter") from exc
-    data = yaml.safe_load(raw)
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: invalid YAML frontmatter: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{path}: frontmatter must be a mapping")
-    return data, body
+    return data
 
 
 def _audit_size(path: Path, *, label: str, maximum: int) -> list[str]:
@@ -89,6 +91,8 @@ def _audit_skills(root: Path) -> list[str]:
     actual_skills = {
         path.parent.name for path in skill_root.glob("*/SKILL.md") if path.is_file()
     }
+    if not actual_skills:
+        return ["no SKILL.md found in .agents/skills"]
     for retired in RETIRED_SKILLS:
         if retired in actual_skills:
             errors.append(f"retired skill still active: {retired}")
@@ -97,8 +101,9 @@ def _audit_skills(root: Path) -> list[str]:
     total_description_chars = 0
     for name in sorted(actual_skills):
         path = skill_root / name / "SKILL.md"
+        text = path.read_text(encoding="utf-8")
         try:
-            metadata, _body = _frontmatter(path)
+            metadata = _frontmatter(path, text)
         except ValueError as exc:
             errors.append(str(exc))
             continue
@@ -125,7 +130,7 @@ def _audit_skills(root: Path) -> list[str]:
                 f"maximum is {MAX_DESCRIPTION_CHARS}"
             )
         total_description_chars += len(description)
-        lines = len(path.read_text(encoding="utf-8").splitlines())
+        lines = len(text.splitlines())
         total_lines += lines
         if lines > MAX_SKILL_LINES:
             errors.append(f"{path}: {lines} lines; maximum is {MAX_SKILL_LINES}")

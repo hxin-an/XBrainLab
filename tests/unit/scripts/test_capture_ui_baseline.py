@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -15,8 +16,10 @@ from scripts.validation.capture_ui_baseline import (
     _prepare_capture_step,
     _validate_consecutive_frames,
     build_ui_baseline_evidence,
+    compare_ui_images,
     is_nearly_black,
     shutdown_snapshot_is_clean,
+    validate_ui_artifacts,
     validate_ui_baseline_evidence,
 )
 
@@ -269,3 +272,58 @@ def test_prepare_capture_step_opens_ai_dock_on_dataset_page(qapp):
     assert window.agent_manager.agent_initialized is False
     chat_dock.show.assert_called_once_with()
     window.agent_manager.update_ai_btn_state.assert_called_once_with(True)
+
+
+def test_validate_ui_artifacts_detects_missing_files(tmp_path: Path):
+    status, summary = validate_ui_artifacts(tmp_path, reference_dir=tmp_path / "refs")
+
+    assert status == "fail"
+    assert "Missing UI artifacts" in summary
+
+
+def test_validate_ui_artifacts_accepts_visible_files(tmp_path: Path):
+    reference_dir = tmp_path / "refs"
+    reference_dir.mkdir()
+    for filename in EXPECTED_UI_ARTIFACTS:
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(tmp_path / filename)
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(reference_dir / filename)
+
+    status, summary = validate_ui_artifacts(tmp_path, reference_dir=reference_dir)
+
+    assert status == "pass"
+    assert "match approved references" in summary
+
+
+def test_validate_ui_artifacts_fails_when_reference_images_drift(tmp_path: Path):
+    reference_dir = tmp_path / "refs"
+    reference_dir.mkdir()
+    for filename in EXPECTED_UI_ARTIFACTS:
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(reference_dir / filename)
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(tmp_path / filename)
+
+    Image.new("RGB", (20, 20), (0, 0, 0)).save(tmp_path / EXPECTED_UI_ARTIFACTS[0])
+
+    status, summary = validate_ui_artifacts(tmp_path, reference_dir=reference_dir)
+
+    assert status == "fail"
+    assert "Nearly black UI artifacts" in summary
+
+
+def test_compare_ui_images_detects_visual_drift(tmp_path: Path):
+    reference = tmp_path / "reference.png"
+    candidate = tmp_path / "candidate.png"
+    Image.new("RGB", (20, 20), (255, 255, 255)).save(reference)
+    Image.new("RGB", (20, 20), (255, 255, 255)).save(candidate)
+
+    status, metrics = compare_ui_images(reference, candidate)
+
+    assert status == "pass"
+    assert metrics["mean_diff"] == 0
+    assert metrics["changed_ratio"] == 0
+
+    Image.new("RGB", (20, 20), (0, 0, 0)).save(candidate)
+    status, metrics = compare_ui_images(reference, candidate)
+
+    assert status == "fail"
+    assert isinstance(metrics["mean_diff"], float)
+    assert metrics["mean_diff"] > 0

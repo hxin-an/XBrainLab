@@ -385,7 +385,7 @@ Tiny synthetic training integration、checked-in GDF training smoke 與 successf
 
 | Evidence | 驗證入口 | 代表意思 | 不代表 |
 | --- | --- | --- | --- |
-| Real-data IO integration | `tests/integration/io/test_io_integration.py`；dashboard 有對應 gate | 驗證所選 real fixtures 的多格式 import。 | 當前 source 已通過、完整 training / thesis reproducibility。 |
+| Real-data IO integration | `tests/integration/io/test_io_integration.py`；Linux CI 與跨來源資料 gate 執行對應案例 | 驗證所選 real fixtures 的多格式 import。 | 當前 source 已通過、完整 training / thesis reproducibility。 |
 | Checked-in GDF+MAT dataset generation | tests exist | A01T/A02T/A03T 可 attach labels、preprocess、epoch、generate dataset。 | 所有資料集來源都正確。 |
 | Checked-in GDF+MAT training smoke | tests exist | A01T/A02T/A03T 可 one-epoch training smoke。 | accuracy 有意義或 protocol 可發表。 |
 | Public cross-source workflow smoke | Downloaded fixtures; required CI and local tests | PhysioNet EDF、BBCI GDF 走 training smoke；SCCN EEGLAB、tiny CNT 保留為 import/preprocess boundary，沒有足夠 reviewed classes 時明確阻止 supervised epoch。 | fixture 一定存在於乾淨 clone，或 thesis-grade reproducibility 完成。 |

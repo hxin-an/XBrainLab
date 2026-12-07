@@ -124,12 +124,12 @@ def record_handoff_command(
             "Stdout artifact registration is controlled by the registered gate spec."
         )
 
-    checkout = _checkout_identity(
+    checkout = read_checkout_identity(
         root,
         expected_branch=expected_branch,
         require_upstream=require_upstream,
     )
-    output_root, evidence_root_policy = _validated_evidence_root(
+    output_root, evidence_root_policy = validate_evidence_root(
         evidence_root,
         repo_root=root,
         commit_sha=str(checkout["commit_sha"]),
@@ -204,7 +204,7 @@ def record_handoff_command(
         source_after = collect_source_identity(root, refresh=True)
     else:
         try:
-            checkout_after = _checkout_identity(
+            checkout_after = read_checkout_identity(
                 root,
                 expected_branch=expected_branch,
                 require_upstream=require_upstream,
@@ -312,12 +312,12 @@ def persist_handoff_records(
         return
     root = repo_root.expanduser().resolve(strict=True)
     profile = _validated_release_profile(release_profile or "handoff")
-    checkout = _checkout_identity(
+    checkout = read_checkout_identity(
         root,
         expected_branch=expected_branch,
         require_upstream=require_upstream,
     )
-    output_root, evidence_root_policy = _validated_evidence_root(
+    output_root, evidence_root_policy = validate_evidence_root(
         evidence_root,
         repo_root=root,
         commit_sha=str(checkout["commit_sha"]),
@@ -403,12 +403,12 @@ def validate_handoff_dossier(
             required_check_ids=required_check_ids,
         )
         root = repo_root.expanduser().resolve(strict=True)
-        checkout = _checkout_identity(
+        checkout = read_checkout_identity(
             root,
             expected_branch=expected_branch,
             require_upstream=require_upstream,
         )
-        output_root, evidence_root_policy = _validated_evidence_root(
+        output_root, evidence_root_policy = validate_evidence_root(
             evidence_root,
             repo_root=root,
             commit_sha=str(checkout["commit_sha"]),
@@ -654,7 +654,7 @@ def _validate_check_record(
     return True, ""
 
 
-def _checkout_identity(
+def read_checkout_identity(
     root: Path,
     *,
     expected_branch: str,
@@ -783,7 +783,7 @@ def _require_clean_source(identity: dict[str, Any]) -> None:
         raise HandoffEvidenceError("Handoff evidence requires clean source identity.")
 
 
-def _validated_evidence_root(
+def validate_evidence_root(
     path: Path,
     *,
     repo_root: Path,

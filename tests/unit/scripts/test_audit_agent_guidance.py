@@ -155,6 +155,7 @@ def test_skill_inventory_accepts_optional_metadata_and_neutral_description(
     [
         ('description: ""\n', "description must be a non-empty string"),
         ("unknown_metadata: true\n", "unsupported frontmatter keys"),
+        ("description: [\n", "invalid YAML frontmatter"),
     ],
 )
 def test_skill_frontmatter_rejects_invalid_required_or_optional_metadata(
@@ -172,6 +173,11 @@ def test_skill_frontmatter_rejects_invalid_required_or_optional_metadata(
     errors = audit_guidance(tmp_path)
 
     assert any(expected_error in error and str(skill) in error for error in errors)
+
+
+def test_empty_skill_inventory_is_reported(tmp_path):
+    (tmp_path / ".agents" / "skills").mkdir(parents=True)
+    assert "no SKILL.md found in .agents/skills" in audit_guidance(tmp_path)
 
 
 def test_retired_external_eval_corpus_is_rejected(tmp_path: Path) -> None:
