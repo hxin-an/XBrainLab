@@ -37,8 +37,6 @@ class DatasetGenerator:
         datasets: List of generated datasets.
         interrupted: Whether the dataset generation was interrupted.
         preview_failed: Whether the preview generation failed.
-        test_splitter_list: List of splitters for the test set.
-        val_splitter_list: List of splitters for the validation set.
 
     """
 
@@ -67,8 +65,6 @@ class DatasetGenerator:
             raise ValueError("Initial datasets list must be empty or None")
         self.epoch_data = epoch_data
         self.config = config
-        self.test_splitter_list = config.test_splitter_list
-        self.val_splitter_list = config.val_splitter_list
 
         self.datasets = datasets
         self.interrupted = False
@@ -124,8 +120,8 @@ class DatasetGenerator:
             scope = probe.get_remaining_mask()
         if not scope.any():
             raise ValueError("Split scope is empty")
-        test_splitter = self._required_test_splitter()
-        validation = self._active_validation_splitter()
+        test_splitter = self.config.test_rule
+        validation = self.config.validation_rule
         if (
             self.config.train_type == TrainingType.IND
             and test_splitter.split_type == SplitByType.SUBJECT
@@ -193,7 +189,7 @@ class DatasetGenerator:
         self, splitter, scope: np.ndarray
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         fold_count = self._fold_count(splitter, scope)
-        if fold_count == 1 and self._active_validation_splitter() is not None:
+        if fold_count == 1 and self.config.validation_rule is not None:
             folds = [self._paired_masks(scope)]
         else:
             folds = [
@@ -222,32 +218,6 @@ class DatasetGenerator:
             return keys
         blocked = set(values[scope & excluded].tolist())
         return [key for key in keys if key not in blocked]
-
-    def _required_test_splitter(self):
-        """Return the one admitted test rule.
-
-        Application admission owns the public strategy matrix.  This guard
-        keeps direct domain callers from silently materializing a different
-        workflow when they bypass that command path.
-        """
-        active = [item for item in self.test_splitter_list if item.is_option]
-        if len(active) != 1:
-            raise ValueError("Exactly one active test split rule is required")
-        splitter = active[0]
-        if not splitter.is_valid():
-            raise ValueError("Preview failed")
-        return splitter
-
-    def _active_validation_splitter(self):
-        active = [item for item in self.val_splitter_list if item.is_option]
-        if len(active) > 1:
-            raise ValueError("At most one active validation split rule is allowed")
-        if not active or active[0].split_type == ValSplitByType.DISABLE:
-            return None
-        splitter = active[0]
-        if not splitter.is_valid():
-            raise ValueError("Preview failed")
-        return splitter
 
     def _target_values(self, splitter) -> np.ndarray:
         split_type = splitter.split_type
@@ -508,8 +478,8 @@ class DatasetGenerator:
 
     def _paired_masks(self, scope: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Retry group choices with fixed targets; never change requested ratios."""
-        test = self._required_test_splitter()
-        validation = self._active_validation_splitter()
+        test = self.config.test_rule
+        validation = self.config.validation_rule
         if validation is None:
             raise ValueError("Paired allocation requires validation")
         test_count = self._requested_count(test, scope)
@@ -561,7 +531,7 @@ class DatasetGenerator:
         retries fail, preserving all already-successful allocations.
         """
         self._raise_if_interrupted()
-        test = self._required_test_splitter()
+        test = self.config.test_rule
         keys, group_indices = np.unique(
             self._target_values(test)[scope], return_inverse=True
         )
@@ -572,7 +542,7 @@ class DatasetGenerator:
         )
         group_counts = np.zeros((len(keys), len(labels)), dtype=int)
         np.add.at(group_counts, (group_indices, label_indices), 1)
-        validation = self._active_validation_splitter()
+        validation = self.config.validation_rule
         if (
             validation is not None
             and validation.split_type.value == test.split_type.value
@@ -626,12 +596,12 @@ class DatasetGenerator:
         return None
 
     def _validation_mask(self, scope: np.ndarray, test_mask: np.ndarray) -> np.ndarray:
-        splitter = self._active_validation_splitter()
+        splitter = self.config.validation_rule
         if splitter is None:
             return np.zeros_like(scope)
         if splitter.split_unit not in (SplitUnit.RATIO, SplitUnit.NUMBER):
             raise ValueError("Validation supports only Ratio or Number")
-        test = self._required_test_splitter()
+        test = self.config.test_rule
         same_unit = splitter.split_type.value == test.split_type.value
         remainder = scope & ~test_mask
         # A finer validation unit counts the remaining data. Under Subject Test,
@@ -660,10 +630,7 @@ class DatasetGenerator:
     def _validate_partition(self, dataset: Dataset, scope: np.ndarray) -> None:
         if not dataset.test_mask.any() or not dataset.train_mask.any():
             raise ValueError("Test and train partitions must be non-empty")
-        if (
-            self._active_validation_splitter() is not None
-            and not dataset.val_mask.any()
-        ):
+        if self.config.validation_rule is not None and not dataset.val_mask.any():
             raise ValueError("Validation partition must be non-empty")
         labels = self.epoch_data.get_label_list()
         if set(labels[dataset.train_mask].tolist()) != set(labels[scope].tolist()):

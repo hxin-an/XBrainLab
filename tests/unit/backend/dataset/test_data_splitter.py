@@ -118,3 +118,15 @@ def test_config():
     assert config.is_cross_validation == is_cross_validation
     assert config.val_splitter_list == val_splitter_list
     assert config.test_splitter_list == test_splitter_list
+
+
+def test_explicit_disabled_validation_never_advertises_a_validation_audit():
+    from XBrainLab.backend.splitting.audit import split_protocols_for_config
+
+    config = DataSplittingConfig(
+        TrainingType.FULL,
+        False,
+        [DataSplitter(ValSplitByType.DISABLE)],
+        [DataSplitter(SplitByType.SUBJECT, "1", SplitUnit.NUMBER)],
+    )
+    assert split_protocols_for_config(config) == {"test": "subject-wise"}

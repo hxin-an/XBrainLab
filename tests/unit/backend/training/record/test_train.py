@@ -59,6 +59,7 @@ def test_train_record_does_not_implicitly_load_existing_output(
 
 
 def test_train_record_getter(
+    eval_record,
     export_mocker,  # noqa: F811
     dataset,  # noqa: F811
     training_option,  # noqa: F811
@@ -81,7 +82,7 @@ def test_train_record_getter(
         assert record.get_epoch() == i + 1
         assert record.is_finished() is False
     assert record.is_finished() is False
-    record.set_eval_record("test")
+    record.set_evaluation_records({"test": eval_record}, primary_split="test")
     assert record.is_finished()
 
 
@@ -246,12 +247,6 @@ def eval_record():
     output[0][1] = 10
     gradient = {}
     return EvalRecord(label, output, gradient, {}, {}, {}, {})
-
-
-def test_train_record_eval_record_getter(train_record, eval_record):
-    assert train_record.get_eval_record() is None
-    train_record.set_eval_record(eval_record)
-    assert train_record.get_eval_record() is eval_record
 
 
 @pytest.mark.parametrize("key", list(RecordKey()))

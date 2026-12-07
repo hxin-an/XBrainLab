@@ -141,7 +141,7 @@ def test_trainer_runtime_generation_tracks_nested_record_mutations():
     after_metric = trainer.get_state_generation()
     record.step()
     after_epoch = trainer.get_state_generation()
-    record.set_eval_record(cast(Any, object()))
+    record.set_evaluation_records({"test": cast(Any, object())}, primary_split="test")
     after_evaluation = trainer.get_state_generation()
 
     assert initial < after_metric < after_epoch < after_evaluation
@@ -289,7 +289,7 @@ def test_added_training_plans_bind_epoch_and_eval_mutations_to_tracker(add_many)
 
     record.step()
     after_epoch = trainer.get_state_generation()
-    record.set_eval_record(cast(Any, object()))
+    record.set_evaluation_records({"test": cast(Any, object())}, primary_split="test")
     after_evaluation = trainer.get_state_generation()
 
     assert initial < after_add < after_epoch < after_evaluation

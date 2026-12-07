@@ -90,7 +90,7 @@ Training completion 只發布 metrics，Saliency 必須由 visible `Compute Sali
 Product import 經 reviewed Data Interpretation；底層格式 dispatch 由 `read_recording` 負責。
 
 ```text
-DataInterpretationApplyService / admitted DatasetProductPort
+DataInterpretationCommandService / DatasetInterpretationPort
   -> read_recording(path)
   -> registered loader by extension
   -> Raw(filepath, mne_object)

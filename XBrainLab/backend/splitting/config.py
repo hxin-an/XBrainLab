@@ -128,3 +128,31 @@ class DataSplittingConfig:
         self.is_cross_validation = is_cross_validation
         self.val_splitter_list = val_splitter_list
         self.test_splitter_list = test_splitter_list
+
+    @property
+    def test_rule(self) -> DataSplitter:
+        """Return the one admitted test rule.
+
+        Application admission owns the public strategy matrix.  This guard
+        keeps direct domain callers from silently materializing a different
+        workflow when they bypass that command path.
+        """
+        active = [item for item in self.test_splitter_list if item.is_option]
+        if len(active) != 1:
+            raise ValueError("Exactly one active test split rule is required")
+        splitter = active[0]
+        if not splitter.is_valid():
+            raise ValueError("Preview failed")
+        return splitter
+
+    @property
+    def validation_rule(self) -> DataSplitter | None:
+        active = [item for item in self.val_splitter_list if item.is_option]
+        if len(active) > 1:
+            raise ValueError("At most one active validation split rule is allowed")
+        if not active or active[0].split_type == ValSplitByType.DISABLE:
+            return None
+        splitter = active[0]
+        if not splitter.is_valid():
+            raise ValueError("Preview failed")
+        return splitter

@@ -41,10 +41,14 @@ class PreprocessBase:
             ValueError: If the list is empty.
 
         """
+        recordings = list(preprocessed_data_list)
+        if not recordings:
+            raise ValueError("No valid data is loaded")
+        validate_list_type(recordings, Raw, "preprocessed_data_list")
         self.preprocessed_data_list: list[Raw] = []
-        total = len(preprocessed_data_list)
+        total = len(recordings)
         memo: dict[int, Any] = {}
-        for index, preprocessed_data in enumerate(preprocessed_data_list):
+        for index, preprocessed_data in enumerate(recordings):
             owned_work_checkpoint(
                 "Preparing working EEG recordings",
                 completed=index,
@@ -56,20 +60,6 @@ class PreprocessBase:
                 completed=index + 1,
                 total=total,
             )
-        self.check_data()
-
-    def check_data(self) -> None:
-        """Check if the data is valid.
-
-        Raises:
-            TypeError: If the data contains items that are
-                        not instances of :class:`XBrainLab.backend.load_data.Raw`.
-            ValueError: If the data is empty.
-
-        """
-        if not self.preprocessed_data_list:
-            raise ValueError("No valid data is loaded")
-        validate_list_type(self.preprocessed_data_list, Raw, "preprocessed_data_list")
 
     def get_preprocessed_data_list(self) -> list[Raw]:
         """Get the preprocessed data list."""

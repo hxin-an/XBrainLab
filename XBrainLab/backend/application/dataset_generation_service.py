@@ -909,14 +909,10 @@ class DatasetGenerationCommandService:
         expected_rows = preview_summary.get("rows")
         if not expected_rows:
             return
-        test_rule = next(rule for rule in config.test_splitter_list if rule.is_option)
-        validation_rule = next(
-            (rule for rule in config.val_splitter_list if rule.is_option), None
-        )
         actual_rows = split_preview_rows(
             datasets,
-            test_rule=test_rule,
-            validation_rule=validation_rule,
+            test_rule=config.test_rule,
+            validation_rule=config.validation_rule,
         )
         actual_summary = {
             "total_count": len(actual_rows),

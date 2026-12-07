@@ -34,6 +34,10 @@ class BraindecodeCatalogEntry:
         return f"braindecode.{self.class_name.casefold()}"
 
     @property
+    def display_name(self) -> str:
+        return f"{self.class_name} (Braindecode)"
+
+    @property
     def available(self) -> bool:
         return not self.unavailable_reason
 

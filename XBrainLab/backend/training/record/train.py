@@ -912,28 +912,6 @@ class TrainRecord:
         with self._state_mutation():
             self.epoch += 1
 
-    def set_eval_record(self, eval_record: EvalRecord) -> None:
-        """Set the evaluation record after training completes.
-
-        Args:
-            eval_record: The :class:`EvalRecord` containing final evaluation results.
-
-        """
-        with self._state_mutation():
-            self._replace_primary_evaluation_record(eval_record)
-
-    def _replace_primary_evaluation_record(self, eval_record: EvalRecord) -> None:
-        """Replace the compatibility record and its matching split entry."""
-        self.eval_record = eval_record
-        evaluation_records = self._evaluation_record_store()
-        split = (
-            str(getattr(eval_record, "evaluation_split", None) or "unknown")
-            .strip()
-            .casefold()
-        )
-        if split in EVALUATION_SPLITS:
-            evaluation_records[split] = eval_record
-
     def _replace_saliency_evaluation_record(self, eval_record: EvalRecord) -> None:
         """Store saliency on its source split without changing primary metrics."""
         split = (
@@ -941,10 +919,10 @@ class TrainRecord:
             .strip()
             .casefold()
         )
-        if split not in EVALUATION_SPLITS:
-            self._replace_primary_evaluation_record(eval_record)
-            return
         evaluation_records = self._evaluation_record_store()
+        if split not in EVALUATION_SPLITS:
+            self.eval_record = eval_record
+            return
         primary_split = (
             str(getattr(self.eval_record, "evaluation_split", None) or "unknown")
             .strip()

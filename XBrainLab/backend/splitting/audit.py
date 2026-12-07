@@ -19,19 +19,17 @@ from XBrainLab.backend.utils.logger import logger
 
 from ..dataset.dataset import Dataset
 from ..dataset.epochs import EpochWindowProvenance, is_opaque_source_recording_id
+from .config import DataSplittingConfig
 from .options import SplitByType, ValSplitByType
 
 EPOCH_WINDOW_INTERVAL_SEMANTICS = "half-open [start, end) samples"
 MAX_DIAGNOSTIC_INDICES = 100
 
 
-def split_protocols_for_config(config: Any) -> dict[str, str]:
+def split_protocols_for_config(config: DataSplittingConfig) -> dict[str, str]:
     """Describe the requested audit scope for each enabled split rule."""
-    test_rule = next(rule for rule in config.test_splitter_list if rule.is_option)
-    protocols = {"test": _split_protocol_for_rule(test_rule)}
-    validation_rule = next(
-        (rule for rule in config.val_splitter_list if rule.is_option), None
-    )
+    protocols = {"test": _split_protocol_for_rule(config.test_rule)}
+    validation_rule = config.validation_rule
     if validation_rule is not None:
         protocols["validation"] = _split_protocol_for_rule(validation_rule)
     return protocols

@@ -1560,7 +1560,9 @@ def test_real_deferred_start_failure_restores_saliency_and_pipeline_identities(
         vargrad={},
         evaluation_split="test",
     )
-    previous_record.set_eval_record(saliency_result)
+    previous_record.set_evaluation_records(
+        {"test": saliency_result}, primary_split="test"
+    )
     training_generation = previous_trainer.get_state_snapshot_token().generation
     previous_saliency_status = (
         PostTrainingSaliencyStatus.pending(

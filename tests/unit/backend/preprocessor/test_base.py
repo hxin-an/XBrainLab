@@ -291,3 +291,15 @@ def test_parallel_failure_drains_started_workers_without_admitting_more(raw):
     for row in rows:
         np.testing.assert_array_equal(row.get_mne().get_data(), source_values)
         assert row.get_preprocess_history() == []
+
+
+def test_invalid_batch_is_rejected_before_copy_or_event_scan(raw):
+    from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
+
+    class InvalidRecording:
+        def __deepcopy__(self, _memo):
+            raise AssertionError("Invalid input must be rejected before copying EEG")
+
+    with pytest.raises(TypeError, match="preprocessed_data_list"):
+        TimeEpoch([raw, InvalidRecording()])
+    assert not raw.get_event_summary(allow_scan=False)["scanned"]

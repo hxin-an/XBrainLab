@@ -210,6 +210,37 @@ def training_option(tmp_path):
     return TrainingOption(**args)
 
 
+def test_training_manager_installs_each_fold_and_appends_without_losing_previous_runs(
+    epochs, model_holder, training_option
+):
+    from XBrainLab.backend.training.manager import TrainingManager
+
+    config = DataSplittingConfig(
+        TrainingType.FULL,
+        True,
+        [],
+        [DataSplitter(SplitByType.SUBJECT, "3", SplitUnit.KFOLD)],
+    )
+    datasets = DatasetGenerator(epochs, config).generate()
+    assert len(datasets) == 3
+    training_option.repeat_num = 1
+    manager = TrainingManager()
+    manager.set_training_option(training_option)
+    manager.set_model_holder(model_holder)
+    manager.generate_plan(datasets[:2])
+    trainer = manager.trainer
+    assert trainer is not None
+    original = trainer.get_training_plan_holders()
+    assert [holder.dataset for holder in original] == datasets[:2]
+    assert original[0].training_round_id == original[1].training_round_id
+    manager.generate_plan(datasets[2:], append=True)
+    assert manager.trainer is trainer
+    combined = trainer.get_training_plan_holders()
+    assert combined[:2] == original
+    assert [holder.dataset for holder in combined] == datasets
+    assert len({holder.training_round_id for holder in combined}) == 2
+
+
 @pytest.fixture
 def export_mocker():
     with patch("torch.save") as mock_save:
@@ -1245,32 +1276,22 @@ def test_training_plan_holder_train_one_repeat_empty_training_data(base_holder):
 
 
 @pytest.mark.timeout(10)
-def test_training_plan_holder_train_one_repeat_eval(base_holder):
-    train_record = base_holder.train_record_list[0]
-
-    with patch.object(
-        train_record,
-        "set_evaluation_records",
-    ) as set_evaluation_records_mock:
-        base_holder.train_one_repeat(train_record)
-
-        set_evaluation_records_mock.assert_called_once()
-
-
-@pytest.mark.timeout(10)
-def test_training_plan_holder_train_one_repeat_already_finished(base_holder):
-    train_record = base_holder.train_record_list[0]
-
-    with (
-        patch.object(train_record, "is_finished", return_value=True),
-        patch.object(base_holder, "train_one_epoch") as train_one_epoch_mock,
-        patch.object(train_record, "export_checkpoint") as export_checkpoint_mock,
-        patch.object(train_record, "set_eval_record") as set_eval_record_mock,
-    ):
-        base_holder.train_one_repeat(train_record)
-        assert train_one_epoch_mock.call_count == 0
-        assert export_checkpoint_mock.call_count == 0
-        assert set_eval_record_mock.call_count == 0
+def test_finished_repeat_keeps_each_split_prediction_when_reentered(base_holder):
+    record = base_holder.train_record_list[0]
+    base_holder.train_one_repeat(record)
+    assert record.is_finished()
+    predictions = {
+        split: record.get_evaluation_record_for_split(split)
+        for split in ("training", "validation", "test")
+    }
+    assert all(value is not None for value in predictions.values())
+    before_epoch = record.get_epoch()
+    base_holder.train_one_repeat(record)
+    assert record.get_epoch() == before_epoch
+    assert all(
+        record.get_evaluation_record_for_split(split) is result
+        for split, result in predictions.items()
+    )
 
 
 @pytest.mark.timeout(10)

@@ -452,47 +452,27 @@ def get_model_spec(
     """Resolve a stable id, display label, or compatible legacy model name."""
     model_base = importlib.import_module("XBrainLab.backend.model_base")
     normalized = str(model_name).strip().casefold()
-    requested_is_legacy = normalized.startswith("legacy.braindecode.")
-    effective_status = provider_status
-    if effective_status is None and not requested_is_legacy:
-        effective_status = braindecode_provider_status()
-    specs = list(
-        discover_model_specs(
-            model_base,
-            provider_status=effective_status,
-            signal_context=signal_context,
-        )
-    )
-    if requested_is_legacy and not any(
-        spec.model_id.casefold() == normalized for spec in specs
-    ):
-        specs.extend(
-            discover_legacy_braindecode_model_specs(
-                signal_context=signal_context,
-            )
-        )
-    by_value: dict[str, ModelSpec] = {}
-    for spec in specs:
-        values = (
-            (spec.model_id,)
-            if spec.provider == LEGACY_BRAINCDECODE_PROVIDER
-            else (spec.model_id, spec.display_name, *spec.aliases)
-        )
-        by_value.update({value.casefold(): spec for value in values})
-    for spec in specs:
-        class_name = getattr(spec.factory, "__name__", "")
-        if spec.source == "xbrainlab":
-            # Preserve old recipes and agent calls: an unsuffixed local class name
-            # keeps its historical meaning instead of silently changing architecture.
-            by_value[class_name.casefold()] = spec
-    for spec in specs:
-        class_name = getattr(spec.factory, "__name__", "")
-        if spec.source == "braindecode":
-            by_value.setdefault(class_name.removeprefix("Braindecode").casefold(), spec)
-    result = by_value.get(normalized)
-    if result is None:
-        raise ValueError(f"Unknown model architecture: {model_name}")
-    return result
+    # Bare historical names select the local implementation even when an
+    # upstream architecture has the same name.
+    for spec in discover_model_specs(model_base, include_braindecode=False):
+        if any(
+            normalized == value.casefold()
+            for value in (spec.model_id, spec.display_name, *spec.aliases)
+        ):
+            return spec
+    for entry in BRAINCDECODE_CATALOG_ENTRIES:
+        if normalized == f"legacy.{entry.model_id}" and entry.legacy_copy_allowed:
+            return _braindecode_model_spec(entry, None, signal_context=signal_context)
+        if normalized in (
+            entry.model_id,
+            entry.class_name.casefold(),
+            entry.display_name.casefold(),
+        ):
+            status = provider_status or braindecode_provider_status()
+            if status.checked and not status.available:
+                break
+            return _braindecode_model_spec(entry, status, signal_context=signal_context)
+    raise ValueError(f"Unknown model architecture: {model_name}")
 
 
 def _braindecode_specs(
@@ -538,7 +518,7 @@ def _braindecode_model_spec(
     else:
         provider = "braindecode"
         model_id = entry.model_id
-        display_name = f"{entry.class_name} (Braindecode)"
+        display_name = entry.display_name
         revision = BRAINCDECODE_SOURCE_REVISION
         factory = _braindecode_factory(entry)
         aliases = (entry.class_name,)

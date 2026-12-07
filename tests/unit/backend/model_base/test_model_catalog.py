@@ -121,6 +121,15 @@ def test_catalog_exposes_complete_upstream_and_xbrainlab_models() -> None:
     assert all(spec.provider == "braindecode" for spec in specs[:61])
 
 
+@pytest.mark.parametrize("name", ["xbrainlab.eegnet", "EEGNet", "EEGNet (XBrainLab)"])
+def test_local_model_resolution_is_independent_of_upstream_import(name, monkeypatch):
+    def broken_provider():
+        raise AssertionError("The local EEGNet must work without loading Braindecode")
+
+    monkeypatch.setattr(model_catalog, "braindecode_provider_status", broken_provider)
+    assert model_catalog.get_model_spec(name).model_id == "xbrainlab.eegnet"
+
+
 def test_missing_upstream_projects_distinct_legacy_recovery_ids() -> None:
     specs = discover_model_specs(model_base, provider_status=_missing_provider())
     legacy_specs = [spec for spec in specs if spec.provider == "legacy-braindecode"]

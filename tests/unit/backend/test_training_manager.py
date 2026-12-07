@@ -614,33 +614,6 @@ class TestGeneratePlan:
         with pytest.raises(ValueError, match="model holder"):
             tm.generate_plan(datasets=[MagicMock()])
 
-    @patch("XBrainLab.backend.training.trainer.Trainer")
-    @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
-    def test_creates_trainer(self, mock_tph, mock_trainer):
-        tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
-        datasets = [MagicMock(), MagicMock()]
-
-        tm.generate_plan(datasets=datasets)
-
-        assert mock_tph.call_count == 2
-        mock_trainer.assert_called_once()
-        assert tm.trainer == mock_trainer.return_value
-
-    @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
-    def test_append_to_existing(self, mock_tph):
-        tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
-        existing_trainer = MagicMock()
-        tm.trainer = existing_trainer
-        datasets = [MagicMock()]
-
-        tm.generate_plan(datasets=datasets, append=True)
-
-        existing_trainer.add_training_plan_holders.assert_called_once()
-
     def test_plan_construction_publishes_operation_without_holding_lock(
         self,
     ) -> None:

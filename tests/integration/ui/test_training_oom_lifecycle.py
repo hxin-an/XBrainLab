@@ -165,18 +165,17 @@ def test_training_panel_recovers_after_async_cuda_oom(
             )
         while record.get_epoch() < holder.option.epoch:
             record.step()
-        record.set_eval_record(
-            EvalRecord(
-                label=np.array([0], dtype=np.int64),
-                output=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
-                gradient={},
-                gradient_input={},
-                smoothgrad={},
-                smoothgrad_sq={},
-                vargrad={},
-                evaluation_split="test",
-            )
+        result = EvalRecord(
+            label=np.array([0], dtype=np.int64),
+            output=np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            gradient={},
+            gradient_input={},
+            smoothgrad={},
+            smoothgrad_sq={},
+            vargrad={},
+            evaluation_split="test",
         )
+        record.set_evaluation_records({"test": result}, primary_split="test")
 
     monkeypatch.setattr(
         training_plan_module,
