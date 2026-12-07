@@ -6,14 +6,20 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from scripts.dev.ci_source_provenance import validate_ci_source_provenance
-from scripts.dev.handoff_gate_spec import COMPLETE_REGRESSION_OUTCOME, OutcomePolicy
+from scripts.dev.handoff_gate_spec import (
+    COMPLETE_REGRESSION_OUTCOME,
+    HANDOFF_GATE_SPECS,
+    OutcomePolicy,
+)
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
     SHARDED_PYTEST_RUNNER_ID,
+    required_outcome_failure,
     validate_attestation_payload,
 )
 
@@ -24,16 +30,13 @@ def _pytest_failure(
     payload: Mapping[str, Any],
     *,
     expected_runner: str,
+    expected_args: tuple[str, ...],
+    selectors: tuple[str, ...],
 ) -> str | None:
-    command_args = payload.get("command_args")
-    if not isinstance(command_args, list) or any(
-        not isinstance(item, str) for item in command_args
-    ):
-        return "pytest completion arguments are missing or malformed"
     validated, failure = validate_attestation_payload(
         payload,
         expected_runner=expected_runner,
-        expected_args=command_args,
+        expected_args=expected_args,
         expected_exit_code=0,
     )
     if failure is not None or validated is None:
@@ -44,15 +47,63 @@ def _pytest_failure(
         else COMPLETE_REGRESSION_OUTCOME
     )
     failures = policy.pytest_failures(validated["counts"])
-    return " ".join(failures) if failures else None
+    if failures:
+        return " ".join(failures)
+    return required_outcome_failure(
+        validated,
+        selectors,
+        allow_skipped=expected_runner == SHARDED_PYTEST_RUNNER_ID,
+        require_exact_scope=True,
+    )
 
 
-def _sharded_pytest_failure(payload: Mapping[str, Any]) -> str | None:
-    return _pytest_failure(payload, expected_runner=SHARDED_PYTEST_RUNNER_ID)
+def _pytest_validator(
+    contract: str, path: Path, *, job_key: str, github_job: str, runner_os: str
+) -> ArtifactValidator | None:
+    if contract == "required-pytest":
+        gate_id = {
+            "public-bids-visible-ui.json": "wizard-format-matrix",
+            "required-public-io.json": "required-public-io",
+        }.get(path.name)
+        if gate_id is None or (job_key, github_job, runner_os) != (
+            "public-dataset-gate",
+            "public-dataset-gate",
+            "Linux",
+        ):
+            return None
+        invocation = HANDOFF_GATE_SPECS[gate_id].pytest_attestation_contract()
+        if invocation is None:
+            return None
+        runner, args = invocation
+        if gate_id == "required-public-io":
+            # CI also checks the two JSONs that the public-fixture job just produced.
+            args = (
+                *args[:-1],
+                "tests/unit/scripts/captured_public_matrices.py",
+                args[-1],
+            )
+        selectors = tuple(arg for arg in args if arg.startswith("tests/"))
+    else:
+        from scripts.dev.run_tests import platform_ci_groups
 
-
-def _required_pytest_failure(payload: Mapping[str, Any]) -> str | None:
-    return _pytest_failure(payload, expected_runner=REQUIRED_PYTEST_RUNNER_ID)
+        runner_label = {"Windows": "windows-latest", "macOS": "macos-latest"}.get(
+            runner_os
+        )
+        profile = path.stem
+        shards = platform_ci_groups(windows=runner_os == "Windows").get(profile)
+        if (
+            runner_label is None
+            or github_job != "platform-test"
+            or not shards
+            or path.suffix != ".json"
+            or job_key != f"{runner_label}-{profile}-py311"
+        ):
+            return None
+        runner, args = SHARDED_PYTEST_RUNNER_ID, (profile,)
+        selectors = tuple(selector for _, files in shards for selector in files)
+    return partial(
+        _pytest_failure, expected_runner=runner, expected_args=args, selectors=selectors
+    )
 
 
 def _dpi_gate_failure(payload: Mapping[str, Any]) -> str | None:
@@ -230,8 +281,6 @@ _ARTIFACT_VALIDATORS: dict[str, ArtifactValidator] = {
     "data-interpretation-format": _format_matrix_failure,
     "dataset-validation": _dataset_matrix_failure,
     "public-cross-source": _public_cross_source_failure,
-    "required-pytest": _required_pytest_failure,
-    "sharded-pytest": _sharded_pytest_failure,
     "windows-dpi": _dpi_gate_failure,
 }
 
@@ -271,10 +320,24 @@ def verify_required_ci_artifacts(
     """Return failures for each missing/failed result and its source binding."""
     failures: list[str] = []
     for contract, path in required_artifacts:
-        validator = _validator_for(contract, path.parent)
-        if validator is None:
-            failures.append(f"Unknown required CI artifact contract: {contract}")
-            continue
+        if contract in {"required-pytest", "sharded-pytest"}:
+            validator = _pytest_validator(
+                contract,
+                path,
+                job_key=expected_job_key,
+                github_job=expected_github_job,
+                runner_os=expected_runner_os,
+            )
+            if validator is None:
+                failures.append(
+                    f"Unexpected pytest artifact for {expected_job_key}: {path.name}"
+                )
+                continue
+        else:
+            validator = _validator_for(contract, path.parent)
+            if validator is None:
+                failures.append(f"Unknown required CI artifact contract: {contract}")
+                continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except OSError:

@@ -103,7 +103,7 @@ INTEGRATION_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 REGRESSION_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("regression", ("tests/regression",)),
 )
-PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+_PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "portability-contracts",
         (
@@ -142,11 +142,6 @@ PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/unit/scripts/test_run_ui_native_render_stress.py",
             "tests/unit/scripts/test_test_runtime_paths.py",
             "tests/unit/scripts/test_wsl_launcher_privacy.py",
-            *(
-                ("tests/unit/scripts/test_windows_daily_launcher.py",)
-                if sys.platform == "win32"
-                else ()
-            ),
         ),
     ),
     (
@@ -202,10 +197,26 @@ PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("tests/integration/pipeline/test_braindecode_catalog_matrix.py",),
     ),
 )
-PLATFORM_CI_GROUPS: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
-    ("platform-core-contracts", PLATFORM_SHARDS[:2]),
-    ("platform-product-lifecycle", PLATFORM_SHARDS[2:]),
-)
+
+
+def platform_ci_groups(
+    *, windows: bool
+) -> dict[str, tuple[tuple[str, tuple[str, ...]], ...]]:
+    """Return the producer's declared shard selector sets for the target runner."""
+    shards = tuple(
+        (name, (*paths, "tests/unit/scripts/test_windows_daily_launcher.py"))
+        if windows and name == "process-and-launcher-contracts"
+        else (name, paths)
+        for name, paths in _PLATFORM_COMMON_SHARDS
+    )
+    return {
+        "platform-core-contracts": shards[:2],
+        "platform-product-lifecycle": shards[2:],
+    }
+
+
+PLATFORM_CI_GROUPS = tuple(platform_ci_groups(windows=sys.platform == "win32").items())
+PLATFORM_SHARDS = tuple(shard for _, shards in PLATFORM_CI_GROUPS for shard in shards)
 PLATFORM_CI_COMMANDS = tuple(command for command, _shards in PLATFORM_CI_GROUPS)
 LINUX_CI_GROUPS: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
     ("linux-unit-backend", (("backend", ("tests/unit/backend",)),)),

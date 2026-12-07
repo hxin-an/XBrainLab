@@ -172,24 +172,43 @@ def aggregate_outcomes(attestations: Sequence[Mapping[str, Any]]) -> dict[str, s
 def required_outcome_failure(
     attestation: Mapping[str, Any],
     selectors: Sequence[str],
+    *,
+    allow_skipped: bool = False,
+    require_exact_scope: bool = False,
 ) -> str | None:
     """Return why required file/node selectors lack passing terminal evidence."""
     outcomes = attestation.get("outcomes", {})
     if not isinstance(outcomes, Mapping):
         return "Pytest completion attestation outcomes are malformed."
+    matched: set[str] = set()
+    allowed = {"passed", "skipped"} if allow_skipped else {"passed"}
     for selector in selectors:
+        prefixes = (
+            (f"{selector}::", f"{selector}[")
+            if "::" in selector
+            else (f"{selector}::",)
+        )
         matches = {
             str(nodeid): str(outcome)
             for nodeid, outcome in outcomes.items()
-            if str(nodeid) == selector or str(nodeid).startswith(f"{selector}::")
+            if str(nodeid) == selector or str(nodeid).startswith(prefixes)
         }
         if not matches:
             return f"Required pytest selector {selector!r} has no terminal evidence."
+        matched.update(matches)
         nonpassing = sorted(
-            nodeid for nodeid, outcome in matches.items() if outcome != "passed"
+            nodeid for nodeid, outcome in matches.items() if outcome not in allowed
         )
         if nonpassing:
             return f"Required pytest selector {selector!r} did not pass: " + ", ".join(
                 nonpassing
+            )
+    if require_exact_scope:
+        unexpected = next(
+            (nodeid for nodeid in outcomes if nodeid not in matched), None
+        )
+        if unexpected is not None:
+            return (
+                f"Unexpected pytest outcome outside the declared scope: {unexpected!r}."
             )
     return None

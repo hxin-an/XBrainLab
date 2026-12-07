@@ -444,9 +444,13 @@ def summarize_public_smoke_results(
         for case_id in set(result_case_ids)
         if result_case_ids.count(case_id) > 1
     )
+    expected_sources = {
+        fixture["name"]: (fixture["filename"], fixture["source_family"])
+        for fixture in (*PUBLIC_TRAINING_FIXTURES, *PUBLIC_EPOCH_ONLY_FIXTURES)
+    }
     results_by_id: dict[str, list[dict[str, Any]]] = {}
     for result in results:
-        results_by_id.setdefault(str(result["name"]), []).append(result)
+        results_by_id.setdefault(result["name"], []).append(result)
     missing_required_case_ids = sorted(
         REQUIRED_PUBLIC_SMOKE_CASE_IDS - results_by_id.keys()
     )
@@ -480,18 +484,20 @@ def summarize_public_smoke_results(
             for result in results_by_id[case_id]
         )
     )
-    passed_required_case_ids = sorted(
-        case_id
-        for case_id, required_protocol in REQUIRED_PUBLIC_SMOKE_PROTOCOLS.items()
-        if case_id in results_by_id
-        and len(results_by_id[case_id]) == 1
-        and results_by_id[case_id][0]["status"] == "passed"
-        and results_by_id[case_id][0]["protocol"] == required_protocol
-        and (
-            required_protocol != "training"
-            or results_by_id[case_id][0].get("artifacts_reloaded", False)
-        )
-    )
+    passed_required_case_ids: list[str] = []
+    for case_id, protocol in sorted(REQUIRED_PUBLIC_SMOKE_PROTOCOLS.items()):
+        rows = results_by_id.get(case_id, [])
+        if len(rows) != 1:
+            continue
+        row = rows[0]
+        source = (row.get("filename"), row.get("source_family"))
+        if (
+            row["status"] == "passed"
+            and row["protocol"] == protocol
+            and source == expected_sources.get(case_id)
+            and (protocol != "training" or row["artifacts_reloaded"])
+        ):
+            passed_required_case_ids.append(case_id)
     all_required_passed = (
         len(passed_required_case_ids) == len(REQUIRED_PUBLIC_SMOKE_CASE_IDS)
         and set(configured_case_ids) == REQUIRED_PUBLIC_SMOKE_CASE_IDS

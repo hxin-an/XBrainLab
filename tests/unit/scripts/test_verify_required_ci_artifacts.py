@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import shlex
+from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts.dev import verify_required_ci_artifacts as verifier
 from scripts.validation.run_app_polish_ui_dpi_gate import (
@@ -101,6 +104,8 @@ def verify(tmp_path):
         "malformed-reload",
         "unconfigured",
         "extra-result",
+        "swapped-source",
+        "missing-source",
     ],
 )
 def test_public_ci_consumer_checks_actual_cases(
@@ -132,6 +137,11 @@ def test_public_ci_consumer_checks_actual_cases(
         payload["results"][0]["artifacts_reloaded"] = "yes"
     elif damage == "unconfigured":
         payload["summary"]["configured_case_ids"] = []
+    elif damage == "swapped-source":
+        for key in ("filename", "source_family"):
+            payload["results"][1][key] = payload["results"][0][key]
+    elif damage == "missing-source":
+        del payload["results"][1]["source_family"]
     elif damage == "extra-result":
         payload["results"].append({**payload["results"][0], "name": "unregistered"})
     result_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -187,10 +197,10 @@ def test_ci_dpi_consumer_rejects_invalid_matrix_file(verify, tmp_path, damage):
     [(None, "missing"), ("not-json", "malformed")],
 )
 def test_required_ci_rejects_unreadable_artifact(verify, tmp_path, contents, message):
-    path = tmp_path / "result.json"
+    path = tmp_path / "public-bids-visible-ui.json"
     if contents is not None:
         path.write_text(contents, encoding="utf-8")
-    assert verify([("sharded-pytest", path)]) == (
+    assert verify([("required-pytest", path)]) == (
         f"Required CI JSON is {message}: {path.as_posix()}",
     )
 
@@ -198,10 +208,14 @@ def test_required_ci_rejects_unreadable_artifact(verify, tmp_path, contents, mes
 def _pytest_result(outcome="passed"):
     return {
         "schema_version": 2,
-        "runner": verifier.SHARDED_PYTEST_RUNNER_ID,
+        "runner": verifier.REQUIRED_PYTEST_RUNNER_ID,
         "completed": True,
         "exit_code": 0,
-        "command_args": ["platform-core-contracts"],
+        "command_args": [
+            "--capture=sys",
+            "tests/integration/ui/test_data_import_wizard_format_matrix.py",
+            "-q",
+        ],
         "counts": {
             "collected": 1,
             "executed": 1,
@@ -213,7 +227,9 @@ def _pytest_result(outcome="passed"):
             "xpassed": 0,
             "deselected": 0,
         },
-        "outcomes": {"tests/test_example.py::test_example": outcome},
+        "outcomes": {
+            "tests/integration/ui/test_data_import_wizard_format_matrix.py::test_example": outcome
+        },
     }
 
 
@@ -227,16 +243,16 @@ def _pytest_result(outcome="passed"):
     ],
 )
 def test_required_ci_binds_each_producer_field(verify, tmp_path, override):
-    path = tmp_path / "result.json"
+    path = tmp_path / "public-bids-visible-ui.json"
     path.write_text(json.dumps(_pytest_result()), encoding="utf-8")
-    failures = verify([("sharded-pytest", path)], **override)
-    assert len(failures) == bool(override)
+    failures = verify([("required-pytest", path)], **override)
+    assert bool(failures) == bool(override)
 
 
 def test_required_ci_artifacts_reject_forged_failed_pytest_outcome(verify, tmp_path):
-    path = tmp_path / "result.json"
+    path = tmp_path / "public-bids-visible-ui.json"
     path.write_text(json.dumps(_pytest_result("failed")), encoding="utf-8")
-    failures = verify([("sharded-pytest", path)])
+    failures = verify([("required-pytest", path)])
     assert len(failures) == 1
     assert "outcomes do not match counts" in failures[0]
 
@@ -251,19 +267,49 @@ def test_required_ci_artifacts_reject_forged_failed_pytest_outcome(verify, tmp_p
         ("required-pytest", "deselected", False),
     ],
 )
-def test_attested_outcomes_must_satisfy_runner_policy(
-    verify, tmp_path, runner, outcome, accepted
-):
+def test_attested_outcomes_must_satisfy_runner_policy(runner, outcome, accepted):
     result = _pytest_result()
-    if runner == "required-pytest":
-        result["runner"] = verifier.REQUIRED_PYTEST_RUNNER_ID
-    result["outcomes"]["tests/test_example.py::test_second"] = outcome
+    result["runner"] = (
+        verifier.REQUIRED_PYTEST_RUNNER_ID
+        if runner == "required-pytest"
+        else verifier.SHARDED_PYTEST_RUNNER_ID
+    )
+    file = "tests/integration/ui/test_data_import_wizard_format_matrix.py"
+    result["outcomes"][file + "::test_second"] = outcome
     result["counts"]["collected"] += 1
     result["counts"]["executed"] += int(outcome != "deselected")
     result["counts"][outcome] += 1
-    path = tmp_path / "result.json"
+    failure = verifier._pytest_failure(
+        result,
+        expected_runner=result["runner"],
+        expected_args=("--capture=sys", file, "-q"),
+        selectors=(file,),
+    )
+    assert (failure is None) is accepted
+
+
+def test_public_pytest_gate_rejects_a_renamed_receipt_and_borrowed_outcomes(
+    verify, tmp_path
+):
+    workflow = yaml.safe_load(
+        Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["public-dataset-gate"]["steps"]
+    io_step = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Run required public dataset integration tests"
+    )
+    tokens = shlex.split(io_step.replace("\\\n", " "))
+    producer_args = tokens[tokens.index("--", tokens.index("--result-json")) + 1 :]
+    result = _pytest_result()
+    path = tmp_path / "required-public-io.json"
     path.write_text(json.dumps(result), encoding="utf-8")
-    assert (verify([(runner, path)]) == ()) is accepted
+    assert "arguments do not match" in verify([("required-pytest", path)])[0]
+
+    result["command_args"] = producer_args
+    path.write_text(json.dumps(result), encoding="utf-8")
+    assert "no terminal evidence" in verify([("required-pytest", path)])[0]
 
 
 def test_required_ci_collects_all_invalid_results(verify, tmp_path):

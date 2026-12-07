@@ -2299,7 +2299,7 @@ def test_self_reported_success_cannot_replace_verified_latest(
         "status": "passed",
         "screenshots": {"current": str(current)},
         "phases": [],
-        "pass_fail_summary": {"passed": True},
+        "pass_fail_summary": {"passed": True, "failed_checks": []},
     }
 
     published = publish_artifact_run(
