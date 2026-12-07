@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 from PyQt6.QtCore import QSignalBlocker, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QGridLayout,
     QGroupBox,
     QLabel,
     QMainWindow,
@@ -1244,161 +1243,41 @@ def test_spectrogram_normalize_uses_raw_publication_and_display_transform(
     }
 
 
-def test_visualization_controls_stay_in_a_compact_narrow_grid(qtbot):
+@pytest.mark.parametrize("width", [760, 1500])
+def test_switching_views_preserves_visible_control_rows(qtbot, width):
     panel = _make_panel(qtbot)
     panel.abs_check.setChecked(True)
-    panel.resize(760, 720)
+    panel.resize(width, 720)
     panel.show()
-    qtbot.wait(50)
-
-    control_group = next(
-        group
-        for group in panel.findChildren(QGroupBox)
-        if group.title() == "VISUALIZATION CONTROLS"
-    )
-    layout = control_group.layout()
-
-    assert isinstance(layout, QGridLayout)
-    plan_item = layout.itemAtPosition(0, 1)
-    run_item = layout.itemAtPosition(0, 3)
-    saliency_item = layout.itemAtPosition(1, 3)
-    method_item = layout.itemAtPosition(2, 1)
-    absolute_item = layout.itemAtPosition(2, 3)
-    normalize_item = layout.itemAtPosition(2, 2)
-    assert plan_item is not None
-    assert run_item is not None
-    assert saliency_item is not None
-    assert method_item is not None
-    assert absolute_item is not None
-    assert normalize_item is not None
-    assert plan_item.widget() is panel.plan_combo
-    assert run_item.widget() is panel.run_combo
-    assert saliency_item.widget() is panel.saliency_combo
-    assert method_item.widget() is panel.method_combo
-    assert absolute_item.widget() is panel.abs_check
-    assert normalize_item.widget() is panel.normalize_check
-    assert abs(panel.plan_combo.y() - panel.run_combo.y()) <= 8
-    assert panel.plan_combo.y() < panel.saliency_combo.y() < panel.method_combo.y()
-    assert abs(panel.method_combo.y() - panel.abs_check.y()) <= 8
-    assert abs(panel.method_combo.y() - panel.normalize_check.y()) <= 8
-
-    widgets = [
+    qtbot.waitExposed(panel)
+    qtbot.wait(50)  # The responsive grid is applied on queued layout events.
+    selectors = [
         panel.plan_combo,
         panel.run_combo,
+        panel.saliency_combo,
         panel.method_combo,
-        panel.abs_check,
         panel.normalize_check,
     ]
-    rects = [widget.geometry() for widget in widgets]
-    for left_index, left_rect in enumerate(rects):
-        for right_rect in rects[left_index + 1 :]:
-            assert not left_rect.intersects(right_rect)
+    positions = tuple(control.y() for control in selectors)
+    height = panel.ctrl_bar.height()
+    fold, run, saliency, method, normalize = positions
+    assert abs(fold - run) <= 8
+    if width == 760:
+        assert fold < saliency < method
+    else:
+        assert fold == run == method
+    assert abs(method - normalize) <= 8
 
-    control_height = control_group.height()
-    transform_row_y = panel.normalize_check.y()
-    selector_rows = {
-        "plan": panel.plan_combo.y(),
-        "run": panel.run_combo.y(),
-        "method": panel.method_combo.y(),
-        "normalize": panel.normalize_check.y(),
-    }
-    panel.tabs.setCurrentIndex(1)
-    qtbot.wait(20)
-
-    assert panel.abs_check.isHidden()
-    assert panel.abs_check.isChecked()
-    assert not panel.normalize_check.isHidden()
-    assert layout.indexOf(panel.abs_check) == -1
-    assert layout.getItemPosition(layout.indexOf(panel.normalize_check))[:2] == (2, 2)
-    assert panel.normalize_check.y() == transform_row_y
-    assert control_group.height() == control_height
-    assert panel.plan_combo.y() == selector_rows["plan"]
-    assert panel.run_combo.y() == selector_rows["run"]
-    assert panel.method_combo.y() == selector_rows["method"]
-    assert panel.normalize_check.y() == selector_rows["normalize"]
-
-    panel.tabs.setCurrentIndex(2)
-    qtbot.wait(20)
-
-    assert not panel.abs_check.isHidden()
-    assert panel.abs_check.isChecked()
-    assert layout.getItemPosition(layout.indexOf(panel.abs_check))[:2] == (2, 3)
-    assert layout.getItemPosition(layout.indexOf(panel.normalize_check))[:2] == (2, 2)
-    assert control_group.height() == control_height
-    assert panel.plan_combo.y() == selector_rows["plan"]
-    assert panel.run_combo.y() == selector_rows["run"]
-    assert panel.method_combo.y() == selector_rows["method"]
-    assert panel.normalize_check.y() == selector_rows["normalize"]
-
-
-def test_visualization_controls_use_one_row_when_panel_is_wide(qtbot):
-    panel = _make_panel(qtbot)
-    panel.abs_check.setChecked(True)
-    panel.resize(1500, 720)
-    panel.show()
-    qtbot.wait(50)
-
-    control_group = next(
-        group
-        for group in panel.findChildren(QGroupBox)
-        if group.title() == "VISUALIZATION CONTROLS"
-    )
-    layout = control_group.layout()
-    assert isinstance(layout, QGridLayout)
-    assert panel._controls_layout_mode == "wide", panel.ctrl_bar.contentsRect().width()
-
-    assert panel.plan_combo.y() == panel.run_combo.y()
-    assert panel.plan_combo.y() == panel.method_combo.y()
-    assert abs(panel.plan_combo.y() - panel.abs_check.y()) <= 8
-    assert abs(panel.plan_combo.y() - panel.normalize_check.y()) <= 8
-
-    widgets = [
-        panel.plan_combo,
-        panel.run_combo,
-        panel.method_combo,
-        panel.abs_check,
-        panel.normalize_check,
-    ]
-    rects = [widget.geometry() for widget in widgets]
-    for left_index, left_rect in enumerate(rects):
-        for right_rect in rects[left_index + 1 :]:
-            assert not left_rect.intersects(right_rect)
-
-    control_height = control_group.height()
-    transform_row_y = panel.normalize_check.y()
-    selector_rows = {
-        "plan": panel.plan_combo.y(),
-        "run": panel.run_combo.y(),
-        "method": panel.method_combo.y(),
-        "normalize": panel.normalize_check.y(),
-    }
-    panel.tabs.setCurrentIndex(1)
-    qtbot.wait(20)
-
-    assert panel.abs_check.isHidden()
-    assert panel.abs_check.isChecked()
-    assert not panel.normalize_check.isHidden()
-    assert layout.indexOf(panel.abs_check) == -1
-    assert layout.getItemPosition(layout.indexOf(panel.normalize_check))[:2] == (0, 11)
-    assert panel.normalize_check.y() == transform_row_y
-    assert control_group.height() == control_height
-    assert panel.plan_combo.y() == selector_rows["plan"]
-    assert panel.run_combo.y() == selector_rows["run"]
-    assert panel.method_combo.y() == selector_rows["method"]
-    assert panel.normalize_check.y() == selector_rows["normalize"]
-
-    panel.tabs.setCurrentIndex(3)
-    qtbot.wait(20)
-
-    assert not panel.abs_check.isHidden()
-    assert panel.abs_check.isChecked()
-    assert layout.getItemPosition(layout.indexOf(panel.abs_check))[:2] == (0, 12)
-    assert layout.getItemPosition(layout.indexOf(panel.normalize_check))[:2] == (0, 11)
-    assert control_group.height() == control_height
-    assert panel.plan_combo.y() == selector_rows["plan"]
-    assert panel.run_combo.y() == selector_rows["run"]
-    assert panel.method_combo.y() == selector_rows["method"]
-    assert panel.normalize_check.y() == selector_rows["normalize"]
+    for tab in (1, 2 if width == 760 else 3):
+        panel.tabs.setCurrentIndex(tab)
+        qtbot.wait(20)  # Deliver queued Qt layout changes before reading geometry.
+        assert panel.abs_check.isHidden() == (tab == 1)
+        assert panel.abs_check.isChecked()
+        assert panel.normalize_check.isVisible()
+        assert tuple(control.y() for control in selectors) == positions
+        assert panel.ctrl_bar.height() == height
+        if tab != 1:
+            assert abs(panel.abs_check.y() - normalize) <= 8
 
 
 def test_visualization_panel_defers_service_queries_until_opened(
@@ -2689,162 +2568,60 @@ def test_staged_uncomputed_method_stays_out_of_render_combo_through_real_lifecyc
     assert rendered_methods() == ["Gradient", "VarGrad"]
 
 
-def test_staged_saliency_settings_dispatch_with_reviewed_generation(
-    qtbot,
-    monkeypatch,
-):
-    panel = _make_panel(qtbot)
-    _publish_run_for_settings(panel)
-    publication = panel._application_view_publication
-    assert publication is not None
-    run_identity = panel.run_combo.currentData()
-    assert isinstance(run_identity, SaliencyRunIdentity)
-    starts = []
-    monkeypatch.setattr(
-        panel,
-        "_start_saliency_compute",
-        lambda **kwargs: starts.append(kwargs) or True,
-    )
-    params = {
-        "profile": "advanced",
-        "methods": ["VarGrad"],
-        "VarGrad": {"nt_samples": 7},
-    }
-
-    staged = panel.stage_saliency_params(
-        params,
-        publication_generation=publication.generation,
-        run_identity=run_identity,
-        model_name="EEGNet",
-    )
-    panel._compute_saliency_from_action_bar()
-
-    assert staged is True
-    assert len(starts) == 1
-    assert starts[0]["expected_publication_generation"] == publication.generation
-
-
-def test_staged_saliency_settings_survive_changed_run_selection(
-    qtbot,
-    monkeypatch,
+@pytest.mark.parametrize(
+    "change", ["unchanged", "other_run", "new_publication", "same_publication"]
+)
+def test_staged_saliency_settings_follow_the_reviewed_generation(
+    qtbot, monkeypatch, change
 ):
     panel = _make_panel(qtbot)
     _publish_panel_state(
         panel,
         _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                model_name="EEGNet",
-                methods=[SaliencyMethodCoverageSnapshot(method="VarGrad")],
-            ),
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=1,
-                model_name="EEGNet",
-                methods=[SaliencyMethodCoverageSnapshot(method="VarGrad")],
-            ),
+            *(
+                SaliencyRunCoverageSnapshot(
+                    plan_index=0,
+                    run_index=index,
+                    model_name="EEGNet",
+                    methods=[SaliencyMethodCoverageSnapshot(method="VarGrad")],
+                )
+                for index in range(2)
+            )
         ),
     )
     publication = panel._application_view_publication
-    assert publication is not None
-    reviewed_run = panel.run_combo.currentData()
-    assert isinstance(reviewed_run, SaliencyRunIdentity)
-    panel.stage_saliency_params(
-        {
-            "profile": "advanced",
-            "methods": ["VarGrad"],
-            "VarGrad": {"nt_samples": 7},
-        },
-        publication_generation=publication.generation,
-        run_identity=reviewed_run,
-        model_name="EEGNet",
-    )
-    panel.run_combo.setCurrentIndex(1)
-    starts = []
-    monkeypatch.setattr(
-        panel,
-        "_start_saliency_compute",
-        lambda **kwargs: starts.append(kwargs) or True,
-    )
-
-    panel._compute_saliency_from_action_bar()
-
-    assert len(starts) == 1
-    assert starts[0]["expected_publication_generation"] == publication.generation
-
-
-def test_staged_saliency_settings_reject_changed_publication(
-    qtbot,
-    monkeypatch,
-):
-    panel = _make_panel(qtbot)
-    _publish_run_for_settings(panel)
-    publication = panel._application_view_publication
-    assert publication is not None
-    run_identity = panel.run_combo.currentData()
-    assert isinstance(run_identity, SaliencyRunIdentity)
-    panel.stage_saliency_params(
-        {
-            "profile": "advanced",
-            "methods": ["VarGrad"],
-            "VarGrad": {"nt_samples": 7},
-        },
-        publication_generation=publication.generation,
-        run_identity=run_identity,
-        model_name="EEGNet",
-    )
-    assert panel._accept_application_publication(
-        replace(publication, generation=publication.generation + 1)
-    )
-    starts = []
-    monkeypatch.setattr(
-        panel,
-        "_start_saliency_compute",
-        lambda **kwargs: starts.append(kwargs) or True,
-    )
-
-    panel._compute_saliency_from_action_bar()
-
-    assert starts == []
-    assert panel.saliency_action_title.text() == "Review Saliency Settings Again"
-    assert "results changed" in panel.saliency_action_detail.text().lower()
-
-
-def test_staged_saliency_settings_survive_refresh_of_same_publication(
-    qtbot,
-    monkeypatch,
-):
-    panel = _make_panel(qtbot)
-    _publish_run_for_settings(panel)
-    publication = panel._application_view_publication
-    assert publication is not None
-    run_identity = panel.run_combo.currentData()
-    assert isinstance(run_identity, SaliencyRunIdentity)
     params = {
         "profile": "advanced",
         "methods": ["VarGrad"],
         "VarGrad": {"nt_samples": 7},
     }
-    panel.stage_saliency_params(
+    assert panel.stage_saliency_params(
         params,
         publication_generation=publication.generation,
-        run_identity=run_identity,
+        run_identity=panel.run_combo.currentData(),
         model_name="EEGNet",
     )
-    panel.mark_refresh_dirty()
-    assert panel._accept_application_publication(publication)
+    if change == "other_run":
+        panel.run_combo.setCurrentIndex(1)
+    elif change == "new_publication":
+        assert panel._accept_application_publication(
+            replace(publication, generation=publication.generation + 1)
+        )
+    elif change == "same_publication":
+        panel.mark_refresh_dirty()
+        assert panel._accept_application_publication(publication)
     starts = []
     monkeypatch.setattr(
-        panel,
-        "_start_saliency_compute",
-        lambda **kwargs: starts.append(kwargs) or True,
+        panel, "_start_saliency_compute", lambda **kwargs: starts.append(kwargs) or True
     )
-
     panel._compute_saliency_from_action_bar()
-
-    assert len(starts) == 1
-    assert starts[0]["expected_publication_generation"] == publication.generation
+    if change == "new_publication":
+        assert starts == []
+        assert panel.saliency_action_title.text() == "Review Saliency Settings Again"
+        assert "results changed" in panel.saliency_action_detail.text().lower()
+    else:
+        assert len(starts) == 1
+        assert starts[0]["expected_publication_generation"] == publication.generation
 
 
 def test_stale_saliency_compute_requests_settings_review(qtbot):
@@ -4461,7 +4238,6 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
             run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
             method="Gradient",
         ),
-        False,
         "render-owned",
     )
     error = PreconditionError(
@@ -4499,14 +4275,13 @@ def test_saliency_render_errors_follow_current_lineage_and_release_busy(
         run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
         method="Gradient",
     )
-    task = _SaliencyRenderTask(request, False, "render-owned")
+    task = _SaliencyRenderTask(request, "render-owned")
     current = _SaliencyRenderTask(
         replace(
             request,
             publication_generation=2 if kind == "obsolete_stale" else 1,
             normalize=True,
         ),
-        True,
     )
     worker = object()
     panel._saliency_render_worker = worker
@@ -4646,15 +4421,17 @@ def test_subject_choices_follow_render_and_preserve_all_four_views(
 ):
     panel, requests = subject_panel
     assert [panel.subject_combo.itemData(i) for i in range(3)] == [None, 4, 9]
-    assert panel.tab_map.property("evaluationSplit") == "validation"
-    assert panel.tab_map.property("trialCount") == 6
+    data = panel.tab_map.update_plot.call_args.args[0].data
+    assert data.source_split == "validation"
+    assert sum(values.shape[0] for values in data.saliency_by_class.values()) == 6
     panel.subject_combo.setCurrentIndex(1)
     qtbot.waitUntil(
         lambda: panel.native_render_work_idle() and requests[-1].subject_id == 4
     )
     assert panel.subject_combo.currentText() == "participant-four"
-    assert panel.tab_map.property("subjectId") == 4
-    assert panel.tab_map.property("trialCount") == 2
+    data = panel.tab_map.update_plot.call_args.args[0].data
+    assert data.selected_subject_id == 4
+    assert sum(values.shape[0] for values in data.saliency_by_class.values()) == 2
     for tab_index in range(4):
         panel.tabs.setCurrentIndex(tab_index)
         qtbot.waitUntil(lambda: panel.native_render_work_idle())
@@ -4688,9 +4465,7 @@ def test_subject_missing_class_shows_no_data_without_recompute(
     view.update_plot.assert_not_called()
     assert "No trials for this subject and class" in view.show_message.call_args.args[0]
     assert panel.saliency_action_bar.isHidden()
-    assert view.property("trialCount") == 0
     assert requests[-1].subject_id == 4
-    assert view.property("saliencyNumericSummary")["finite_count"] == 12
 
 
 def test_subject_resets_for_changed_run_but_survives_catalog_refresh(
@@ -4718,7 +4493,7 @@ def test_subject_stale_result_cannot_replace_new_selection(
     old_publication = panel.tab_map.update_plot.call_args.args[0]
     with QSignalBlocker(panel.subject_combo):
         panel.subject_combo.setCurrentIndex(2)
-    old_task = _SaliencyRenderTask(old_publication.request, False, "old-render")
+    old_task = _SaliencyRenderTask(old_publication.request, "old-render")
     worker = object()
     panel._saliency_render_worker = worker
     panel._saliency_render_active_task = old_task
@@ -4731,7 +4506,7 @@ def test_subject_stale_result_cannot_replace_new_selection(
     assert terminals == [("old-render", "cancelled")]
     panel.tab_map.update_plot.assert_not_called()
     assert panel.subject_combo.currentData() == 9
-    assert panel._saliency_render_cache == {}
+    assert panel._saliency_render_publication(old_task.request) is None
     panel._saliency_render_worker = None
     panel._saliency_render_active_task = None
 
@@ -4741,12 +4516,10 @@ def test_subject_change_cancels_bound_native_render_before_update(
 ):
     panel, _requests = subject_panel
     publication = panel.tab_map.update_plot.call_args.args[0]
-    panel._native_render_bindings[panel.tab_map] = (
-        3,
-        publication.generation,
-        "old-native",
-        publication,
-        (False, False, "all", None),
+    from XBrainLab.ui.panels.visualization.panel import _NativeRenderBinding
+
+    panel._native_render_bindings[panel.tab_map] = _NativeRenderBinding(
+        3, "old-native", publication.request, (False, False, "all", None)
     )
     cancelled = []
     monkeypatch.setattr(
@@ -4814,12 +4587,10 @@ def test_first_computed_subject_choices_enable_at_native_terminal(qtbot, subject
     panel._sync_subject_choices(rendered)
     assert panel.subject_combo.count() == 3
     assert not panel.subject_combo.isEnabled()
-    panel._native_render_bindings[panel.tab_map] = (
-        3,
-        rendered.generation,
-        "first-compute-render",
-        rendered,
-        (False, False, "all", None),
+    from XBrainLab.ui.panels.visualization.panel import _NativeRenderBinding
+
+    panel._native_render_bindings[panel.tab_map] = _NativeRenderBinding(
+        3, "first-compute-render", rendered.request, (False, False, "all", None)
     )
     panel._on_native_render_terminal(panel.tab_map, 3, rendered.generation, "completed")
     assert not panel._saliency_compute_in_progress

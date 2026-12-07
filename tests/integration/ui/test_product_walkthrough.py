@@ -1067,9 +1067,9 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
             }
         )
         record.step()
-        record.set_eval_record(eval_record)
+        record.set_evaluation_records({"test": eval_record}, primary_split="test")
         completed_plan.status = "Finished"
-        test_app.study.trainer = Trainer([completed_plan])
+        test_app.study.training_manager.trainer = Trainer([completed_plan])
         return (
             "Training started.",
             {
@@ -1400,7 +1400,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         lambda: test_app.evaluation_panel._evaluation_render_worker is None,
         timeout=10_000,
     )
-    assert test_app.evaluation_panel.metrics_table.property(
-        "splitSpecificationFingerprint"
-    )
-    assert test_app.evaluation_panel.metrics_table.property("splitEpochRevision")
+    render = test_app.evaluation_panel._evaluation_render
+    assert render.split_specification_fingerprint
+    assert render.split_epoch_revision
+    assert test_app.evaluation_panel.metrics_table.rowCount() > 0

@@ -257,7 +257,7 @@ def _publish_renderable_saliency(
     record: TrainRecord,
 ) -> tuple[EvalRecord, Any]:
     eval_record = _bound_saliency_eval_record(holder, record)
-    record.set_eval_record(eval_record)
+    record.set_evaluation_records({"test": eval_record}, primary_split="test")
     service.get_state()
     publication = service.get_view_publication()
     assert publication.state.visualization.saliency_available is True
@@ -501,7 +501,9 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
         record = holder.get_plans()[0].get_saliency_eval_record()
         assert record is not None
         record.mark_saliency_context_incompatible("Test stale saliency context.")
-        holder.get_plans()[0].set_eval_record(record)
+        holder.get_plans()[0].set_evaluation_records(
+            {"test": record}, primary_split="test"
+        )
     service.get_state()
     invalid_state = service.execute(QueryStateCommand()).state
     invalid_coverages = {
@@ -1107,7 +1109,7 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     assert application_events == []
     assert saliency_events == []
 
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
     original_enqueue = boundary._enqueue_deliveries
 
     def fail_first_handoff(notifications):
@@ -1211,7 +1213,7 @@ def test_terminal_queue_handoff_failure_retries_without_public_state_read(
             publication_delivered.set(),
         ),
     )
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
     original_enqueue = boundary._enqueue_deliveries
     handoff_attempts = 0
 
@@ -1376,7 +1378,7 @@ def test_newer_terminal_generation_supersedes_failed_old_public_delivery() -> No
     service.publication_lifecycle.publish_post_training_saliency_terminal_state(second)
 
     assert second_delivered.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    assert service.publication_lifecycle.saliency_notification_boundary.wait_for_idle(
+    assert service.publication_lifecycle.coordinator.wait_for_saliency_delivery(
         timeout=_THREAD_WATCHDOG_SECONDS
     )
     publication = service.get_view_publication()
@@ -1429,7 +1431,7 @@ def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
     )
     assert service.publication_lifecycle.pending_saliency_terminal() == terminal_status
 
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
     original_enqueue = boundary._enqueue_deliveries
     handoff_attempts = 0
 
@@ -1506,8 +1508,8 @@ def test_shutdown_release_waits_for_manager_terminal_ledger_commit(
 
     def notify_then_try_release(event: str, status: PostTrainingSaliencyStatus):
         delivered = original_notify(event, status)
-        boundary = service.publication_lifecycle.saliency_notification_boundary
-        assert boundary.has_delivered_generation(status.generation)
+        coordinator = service.publication_lifecycle.coordinator
+        assert coordinator.has_delivered_saliency_generation(status.generation)
         service.request_shutdown_fence()
         race_ledgers.append(
             manager.get_post_training_saliency_terminal_delivery_state()
@@ -1730,7 +1732,7 @@ def test_close_discards_retryable_terminal_after_queue_handoff_failure(
         "saliency_changed",
         lambda: saliency_events.append("saliency_changed"),
     )
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
 
     def fail_handoff(_notifications) -> None:
         raise RuntimeError("terminal queue unavailable during close")
@@ -1802,7 +1804,7 @@ def test_close_discards_committed_terminal_after_public_observer_failure() -> No
     service.close()
 
     assert service.publication_lifecycle.pending_saliency_terminal() is None
-    assert service.publication_lifecycle.saliency_notification_boundary.wait_for_idle(
+    assert service.publication_lifecycle.coordinator.wait_for_saliency_delivery(
         timeout=0.1
     )
     assert saliency_events == []
@@ -2411,7 +2413,7 @@ def test_saliency_render_rejects_a_stale_publication_generation() -> None:
     stale_request = _render_request(first_publication)
 
     replacement = _bound_saliency_eval_record(holder, record, saliency_value=2.0)
-    record.set_eval_record(replacement)
+    record.set_evaluation_records({"test": replacement}, primary_split="test")
     service.get_state()
     current_publication = service.get_view_publication()
 
@@ -2487,7 +2489,7 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
     )
 
     study = Study()
-    study.epoch_data = epoch_data
+    study.data_manager.epoch_data = epoch_data
     study.data_manager.loaded_data_list = [source]
     study.data_manager.preprocessed_data_list = [source]
     study.training_manager.set_model_holder(model_holder)
@@ -2576,7 +2578,7 @@ def test_saliency_render_rejects_a_commit_that_crosses_the_copy_barrier(
         nonlocal commit_count
         commit_count += 1
         if commit_count == 1:
-            record.set_eval_record(replacement)
+            record.set_evaluation_records({"test": replacement}, primary_split="test")
         return original_copy(value)
 
     monkeypatch.setattr(

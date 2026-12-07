@@ -1169,24 +1169,14 @@ def test_all_folds_internal_cancel_releases_owned_worker_and_retry_publishes_new
         timeout=1_000,
     )
 
-    assert panel.metrics_table.property("operationId") == (
-        panel._evaluation_render.operation_id
-    )
-    assert panel.metrics_table.property("publicationGeneration") == 4
-    assert panel.metrics_table.property("trainingGeneration") == 9
-    assert panel.metrics_table.property("splitSpecificationFingerprint") == (
-        "split-specification-sha256"
-    )
-    assert panel.metrics_table.property("splitEpochRevision") == 12
-    assert panel.metrics_table.property("evaluationOutputNumericSummary") == {
-        "shape": [2, 2],
-        "dtype": "float64",
-        "count": 4,
-        "finite_count": 4,
-        "nonfinite_count": 0,
-        "minimum": 0.1,
-        "maximum": 0.9,
-    }
+    render = panel._evaluation_render
+    assert render.generation == 4
+    assert render.training_boundary.token.generation == 9
+    assert render.split_specification_fingerprint == "split-specification-sha256"
+    assert render.split_epoch_revision == 12
+    np.testing.assert_equal(render.data.outputs, [[0.9, 0.1], [0.2, 0.8]])
+    assert panel.metrics_table.item(0, 0).text() == "Left hand"
+    assert panel.metrics_table.item(0, 4).text() == "20"
     assert runtime._evaluation_registry.active_snapshots() == ()
 
 

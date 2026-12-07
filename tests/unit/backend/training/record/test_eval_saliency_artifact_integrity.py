@@ -236,7 +236,6 @@ def test_load_rejects_attribution_mutation_outside_old_sentinels(
     assert loaded.saliency_recompute_reason is not None
     assert "payload" in loaded.saliency_recompute_reason.lower()
     assert loaded.saliency_integrity_reason is SaliencyIntegrityReason.PAYLOAD_MUTATION
-    assert loaded.saliency_integrity_diagnostics[0].class_index == 0
     np.testing.assert_array_equal(loaded.label, np.array([0, 1]))
 
 

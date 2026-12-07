@@ -549,12 +549,10 @@ def test_overview_class_activation_invalidates_existing_native_binding(qtbot):
             "selected_label_key": None,
             "display_mode": "all",
         }
-        panel._native_render_bindings[panel.tab_map] = (
-            1,
-            publication.generation,
-            "render-overview",
-            first_publication,
-            (False, False, "all", None),
+        from XBrainLab.ui.panels.visualization.panel import _NativeRenderBinding
+
+        panel._native_render_bindings[panel.tab_map] = _NativeRenderBinding(
+            1, "render-overview", first_publication.request, (False, False, "all", None)
         )
 
         panel._open_saliency_class_detail("right-key")
@@ -618,7 +616,6 @@ def test_normalized_render_worker_claims_the_raw_operation_identity(view) -> Non
     operation = controller.begin(raw_request)
     task = _SaliencyRenderTask(
         request=normalized_request,
-        needs_normalized_variant=True,
         operation_id=operation.operation_id,
     )
 
@@ -900,7 +897,6 @@ def test_saliency_worker_ownership_lasts_until_finished_callback(
             run=run,
             method="Gradient",
         ),
-        needs_normalized_variant=False,
         operation_id="owned-render",
     )
     stale_pending = replace(
@@ -945,7 +941,6 @@ def test_saliency_worker_error_for_fresh_task_finishes_owned_operation(
             ),
             method="Gradient",
         ),
-        needs_normalized_variant=False,
         operation_id="owned-render",
     )
     worker = MagicMock()
@@ -982,7 +977,6 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
             run=run,
             method="Gradient",
         ),
-        needs_normalized_variant=False,
     )
     worker = MagicMock()
     panel._saliency_render_worker = worker
@@ -1036,7 +1030,6 @@ def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
             ),
             method="Gradient",
         ),
-        needs_normalized_variant=False,
     )
     publication = SaliencyRenderPublication(
         request=active.request,
@@ -1058,7 +1051,7 @@ def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
     ):
         panel._on_saliency_render_ready(worker, (active, publication, None))
 
-    assert panel._saliency_render_cache[False] == publication
+    assert panel._saliency_render_publication(active.request) is publication
     assert panel._saliency_render_result_seen is False
 
     panel._request_saliency_render(active)
@@ -1523,7 +1516,7 @@ class TestRefreshCombos:
         assert panel.plan_combo.currentIndex() == -1
         assert not panel.plan_combo.isEnabled()
         assert panel.run_combo.count() == 0
-        assert panel._runs_by_plan == {}
+        assert panel.run_combo.count() == 0
 
     def test_populates_sorted_typed_plan_and_run_identities(
         self,
@@ -1592,6 +1585,27 @@ class TestRefreshCombos:
             SaliencyRunIdentity(plan=plan_one, run_index=1),
         ]
         assert panel.run_combo.findText("Average") == -1
+
+    @pytest.mark.parametrize(
+        "invalid_member", [None, {"plan_index": 0.5, "run_index": 0}]
+    )
+    def test_malformed_fold_member_never_selects_a_different_cohort(
+        self, visualization_panel, invalid_member
+    ):
+        choice = _two_fold_saliency_choice()
+        if invalid_member is None:
+            choice["identity"]["members"].append(None)
+        else:
+            choice["identity"]["members"][0] = invalid_member
+        _publish_panel_state(
+            visualization_panel,
+            _visualization_result(
+                _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
+                cross_fold_choices=(choice,),
+            ),
+        )
+        assert visualization_panel.plan_combo.findText("All Folds") == -1
+        assert visualization_panel.plan_combo.count() == 1
 
     def test_backend_admitted_cross_fold_summary_preserves_exact_identity(
         self,
@@ -1702,6 +1716,43 @@ class TestRefreshCombos:
         assert panel.run_combo.currentText() == "Run 1"
         assert isinstance(panel.run_combo.currentData(), SaliencyCrossFoldIdentity)
         assert panel._published_coverage_for_selection() == {}
+
+    @pytest.mark.parametrize("summary_available", [True, False])
+    def test_replacement_study_with_reused_indexes_selects_its_newest_fold_set(
+        self, visualization_panel, summary_available
+    ):
+        panel = visualization_panel
+        result = _visualization_result(
+            _run_coverage(plan_index=2, run_index=0, model_name="EEGNet"),
+            _run_coverage(plan_index=3, run_index=0, model_name="EEGNet"),
+            evaluation_cross_fold_choices=(_finished_evaluation_choice(),),
+        )
+        store = ApplicationViewStore(result.state, TrainingReadBoundary.no_trainer())
+
+        def publish(summary):
+            publication = store.publish(
+                summary.state, TrainingReadBoundary.no_trainer()
+            )
+            _publish_panel_state(panel, summary, publication=publication)
+
+        publish(result)
+        assert panel.plan_combo.currentText() == "Fold Set 2"
+        with patch.object(panel, "on_update"):
+            panel.plan_combo.setCurrentIndex(0)
+        selected_fold = panel.plan_combo.currentData()
+        panel.set_busy(True)
+        publish(result)
+        assert not panel.plan_combo.isEnabled()
+        assert panel.plan_combo.currentData() == selected_fold
+        panel.set_busy(False)
+
+        empty = _visualization_result()
+        empty.diagnostics["available"] = summary_available
+        publish(empty)
+        assert panel.plan_combo.count() == 0
+        publish(result)
+        assert panel.plan_combo.currentText() == "Fold Set 2"
+        assert isinstance(panel.run_combo.currentData(), SaliencyCrossFoldIdentity)
 
     def test_evaluation_admitted_fold_set_dispatches_global_finished_compute(
         self,
@@ -1940,7 +1991,7 @@ class TestRefreshCombos:
         assert panel.plan_combo.placeholderText() == "Select a fold"
         assert not panel.plan_combo.isEnabled()
         assert panel.run_combo.count() == 0
-        assert panel._runs_by_plan == {}
+        assert panel.run_combo.count() == 0
         for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d):
             cast(Any, view).invalidate_render_publication.assert_called_once_with()
 

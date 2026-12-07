@@ -6,7 +6,6 @@ import copy
 import math
 import platform
 from collections.abc import Mapping
-from dataclasses import dataclass
 from enum import Enum
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Final, NoReturn, cast
@@ -74,33 +73,6 @@ class SaliencyIntegrityReason(str, Enum):
     AMBIGUOUS_IDENTITY = "ambiguous_identity"
 
 
-@dataclass(frozen=True, slots=True)
-class SaliencyIntegrityDiagnostic:
-    """One bounded diagnostic attached to an integrity failure."""
-
-    field: str
-    message: str
-    method: str | None = None
-    class_index: int | None = None
-    expected: object | None = None
-    actual: object | None = None
-
-    def to_payload(self) -> dict[str, object]:
-        payload: dict[str, object] = {
-            "field": self.field,
-            "message": self.message,
-        }
-        if self.method is not None:
-            payload["method"] = self.method
-        if self.class_index is not None:
-            payload["class_index"] = self.class_index
-        if self.expected is not None:
-            payload["expected"] = self.expected
-        if self.actual is not None:
-            payload["actual"] = self.actual
-        return payload
-
-
 class SaliencyArtifactIntegrityError(SaliencyContextError):
     """Typed integrity failure that keeps metrics readable and saliency closed."""
 
@@ -108,24 +80,18 @@ class SaliencyArtifactIntegrityError(SaliencyContextError):
         self,
         reason: SaliencyIntegrityReason,
         message: str,
-        *,
-        diagnostics: tuple[SaliencyIntegrityDiagnostic, ...] = (),
     ) -> None:
         super().__init__(message)
         self.reason = reason
-        self.diagnostics = diagnostics
 
 
 def _fail(
     reason: SaliencyIntegrityReason,
     message: str,
-    *,
-    diagnostics: tuple[SaliencyIntegrityDiagnostic, ...] = (),
 ) -> NoReturn:
     raise SaliencyArtifactIntegrityError(
         reason,
         message,
-        diagnostics=diagnostics,
     )
 
 
@@ -343,32 +309,9 @@ def _class_payloads(
             )
         normalized_store[class_index] = value
     if set(normalized_store) != expected_indices:
-        missing = sorted(expected_indices - set(normalized_store))
-        extra = sorted(set(normalized_store) - expected_indices)
         _fail(
             SaliencyIntegrityReason.PARTIAL_COVERAGE,
             f"{method} saliency does not cover every trained class.",
-            diagnostics=(
-                SaliencyIntegrityDiagnostic(
-                    field="class_coverage",
-                    message="Class coverage is incomplete or contains extra targets.",
-                    method=method,
-                    expected=sorted(expected_indices),
-                    actual=sorted(normalized_store),
-                ),
-                SaliencyIntegrityDiagnostic(
-                    field="missing_classes",
-                    message="Missing class indices.",
-                    method=method,
-                    actual=missing,
-                ),
-                SaliencyIntegrityDiagnostic(
-                    field="extra_classes",
-                    message="Unexpected class indices.",
-                    method=method,
-                    actual=extra,
-                ),
-            ),
         )
     return tuple(
         (
@@ -401,14 +344,6 @@ def _describe_payload(
         _fail(
             reason,
             message,
-            diagnostics=(
-                SaliencyIntegrityDiagnostic(
-                    field="payload",
-                    message=message,
-                    method=method,
-                    class_index=class_index,
-                ),
-            ),
         )
     element_count = descriptor["element_count"]
     if type(element_count) is not int:
@@ -805,21 +740,9 @@ def verify_saliency_artifact_manifest(
                 if moved_from is not None and moved_from[0] != key[0]
                 else SaliencyIntegrityReason.PAYLOAD_MUTATION
             )
-            method = key[0] if isinstance(key[0], str) else None
-            class_index = key[1] if isinstance(key[1], int) else None
             _fail(
                 reason,
                 "Saliency payload content does not match its method/class identity.",
-                diagnostics=(
-                    SaliencyIntegrityDiagnostic(
-                        field="content_sha256",
-                        message="Exact logical C-order payload hash mismatch.",
-                        method=method,
-                        class_index=class_index,
-                        expected=expected_content,
-                        actual=actual_content,
-                    ),
-                ),
             )
         if expected_entry.get("array") != actual_entry.get("array"):
             _fail(
@@ -856,7 +779,6 @@ __all__ = [
     "SALIENCY_PAYLOAD_IDENTITY_SCHEMA_VERSION",
     "SALIENCY_RUNTIME_CONTRACT_SCHEMA_VERSION",
     "SaliencyArtifactIntegrityError",
-    "SaliencyIntegrityDiagnostic",
     "SaliencyIntegrityReason",
     "build_saliency_artifact_manifest",
     "compose_saliency_artifact_manifest",

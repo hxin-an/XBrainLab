@@ -70,10 +70,12 @@ from XBrainLab.ui.core.worker import PythonThreadWorker
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
-from XBrainLab.ui.product_language import (
-    fold_display_label,
-    run_display_label,
+from XBrainLab.ui.panels.evaluation.selection import (
+    EVALUATION_SPLIT_OPTIONS,
+    EvaluationChoices,
+    FoldGroup,
 )
+from XBrainLab.ui.product_language import fold_display_label
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
@@ -99,47 +101,6 @@ COMPACT_HEIGHT_BREAKPOINT = 600
 INFO_SIDEBAR_WIDTH = 260
 COMPACT_INFO_SIDEBAR_BREAKPOINT = 540
 logger = logging.getLogger(__name__)
-EVALUATION_SPLIT_OPTIONS = (
-    ("training", "Train"),
-    ("validation", "Validation"),
-    ("test", "Test"),
-)
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationRunChoice:
-    identity: EvaluationRunIdentity
-    finished: bool
-    splits: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationPlanChoice:
-    identity: EvaluationPlanIdentity
-    name: str
-    runs: tuple[_EvaluationRunChoice, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationCrossFoldChoice:
-    identity: EvaluationCrossFoldIdentity
-    display_name: str
-    run_label: str
-    splits: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationCrossFoldGroup:
-    display_name: str
-    plan_indexes: tuple[int, ...]
-    choices: tuple[_EvaluationCrossFoldChoice, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _EvaluationSummary:
-    available: bool
-    plans: tuple[_EvaluationPlanChoice, ...]
-    cross_fold_choices: tuple[_EvaluationCrossFoldChoice, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,7 +168,7 @@ class EvaluationPanel(BasePanel):
             action_port: Typed Evaluation command port.
 
         """
-        self._evaluation_summary: _EvaluationSummary | None = None
+        self._evaluation_summary: EvaluationChoices | None = None
         self._evaluation_error: str | None = None
         self._application_generation: int | None = None
         self._application_view_publication: ApplicationViewPublication | None = None
@@ -314,7 +275,7 @@ class EvaluationPanel(BasePanel):
         )
         previous_cross_fold_plan_indexes = (
             previous_plan_identity.plan_indexes
-            if isinstance(previous_plan_identity, _EvaluationCrossFoldGroup)
+            if isinstance(previous_plan_identity, FoldGroup)
             else None
         )
         previous_run_identity = (
@@ -360,10 +321,10 @@ class EvaluationPanel(BasePanel):
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
 
-        plans = self._plans_from_application_query()
-        if plans:
+        summary = self._evaluation_summary
+        if summary and summary.plans:
             self._show_evaluation_controls_available()
-            for plan_choice in plans:
+            for plan_choice in summary.plans:
                 if not any(run_choice.finished for run_choice in plan_choice.runs):
                     continue
                 self.model_combo.addItem(
@@ -373,7 +334,7 @@ class EvaluationPanel(BasePanel):
                     ),
                     plan_choice.identity,
                 )
-            for group in self._cross_fold_groups():
+            for group in summary.groups:
                 self.model_combo.addItem(
                     group.display_name,
                     group,
@@ -385,7 +346,7 @@ class EvaluationPanel(BasePanel):
                     candidate_identity = self.model_combo.itemData(i)
                     if candidate_identity == previous_plan_identity or (
                         preserve_cross_fold_selection
-                        and isinstance(candidate_identity, _EvaluationCrossFoldGroup)
+                        and isinstance(candidate_identity, FoldGroup)
                         and candidate_identity.plan_indexes
                         == previous_cross_fold_plan_indexes
                     ):
@@ -623,221 +584,27 @@ class EvaluationPanel(BasePanel):
         """Publish a stable terminal state without exposing backend diagnostics."""
         self.summary_text.setText(MODEL_SUMMARY_LOAD_FAILED_TEXT)
 
-    def _plans_from_application_query(self):
-        summary = self._evaluation_summary
-        return summary.plans if summary is not None else ()
-
     def _accept_application_summary(self, result: CommandResult) -> bool:
         if result.failed:
-            self._evaluation_summary = None
-            self._evaluation_error = str(result.message).strip() or (
-                "No evaluation results available yet."
+            error = (
+                str(result.message).strip() or "No evaluation results available yet."
             )
-            self._application_generation = None
-            return False
-        diagnostics = result.diagnostics
-        if (
-            not isinstance(diagnostics, Mapping)
-            or diagnostics.get("payload_type") != "evaluation_summary"
-            or not isinstance(diagnostics.get("available"), bool)
-        ):
-            self._evaluation_summary = None
-            self._evaluation_error = "Evaluation results are temporarily unavailable."
-            self._application_generation = None
-            return False
-        try:
-            plans = self._parse_plan_choices(diagnostics.get("plans"))
-            cross_fold_choices = self._parse_cross_fold_choices(
-                diagnostics.get("cross_fold_choices", []),
-                plans=plans,
-            )
-        except (TypeError, ValueError):
-            logger.error("Evaluation summary identities are invalid.", exc_info=True)
-            self._evaluation_summary = None
-            self._evaluation_error = "Evaluation results are temporarily unavailable."
-            self._application_generation = None
-            return False
-        available = diagnostics["available"]
-        if available and not plans:
-            self._evaluation_summary = None
-            self._evaluation_error = "Evaluation results are temporarily unavailable."
-            self._application_generation = None
-            return False
-        self._evaluation_summary = _EvaluationSummary(
-            available=available,
-            plans=plans,
-            cross_fold_choices=cross_fold_choices,
-        )
-        self._evaluation_error = None
-        self._evaluation_render = None
-        return True
-
-    @staticmethod
-    def _parse_plan_choices(value: object) -> tuple[_EvaluationPlanChoice, ...]:
-        if not isinstance(value, list):
-            raise TypeError("Evaluation plans must be a list")
-        choices: list[_EvaluationPlanChoice] = []
-        seen_plans: set[EvaluationPlanIdentity] = set()
-        for expected_plan_index, raw_plan in enumerate(value):
-            if not isinstance(raw_plan, Mapping):
-                raise TypeError("Evaluation plan summary must be a mapping")
-            raw_identity = raw_plan.get("identity")
-            if not isinstance(raw_identity, Mapping):
-                raise TypeError("Evaluation plan identity must be a mapping")
-            plan_identity = EvaluationPlanIdentity(
-                plan_index=raw_identity.get("plan_index"),
-            )
-            if (
-                plan_identity.plan_index != expected_plan_index
-                or plan_identity in seen_plans
-            ):
-                raise ValueError("Evaluation plan identity is not canonical")
-            seen_plans.add(plan_identity)
-            name = raw_plan.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("Evaluation plan name is invalid")
-            raw_runs = raw_plan.get("runs")
-            if not isinstance(raw_runs, list):
-                raise TypeError("Evaluation run summaries must be a list")
-            runs: list[_EvaluationRunChoice] = []
-            for expected_run_index, raw_run in enumerate(raw_runs):
-                if not isinstance(raw_run, Mapping):
-                    raise TypeError("Evaluation run summary must be a mapping")
-                raw_run_identity = raw_run.get("identity")
-                if not isinstance(raw_run_identity, Mapping):
-                    raise TypeError("Evaluation run identity must be a mapping")
-                run_identity = EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(
-                        plan_index=raw_run_identity.get("plan_index"),
-                    ),
-                    run_index=raw_run_identity.get("run_index"),
+        else:
+            try:
+                self._evaluation_summary = EvaluationChoices.from_payload(
+                    result.diagnostics
                 )
-                if (
-                    run_identity.plan != plan_identity
-                    or run_identity.run_index != expected_run_index
-                ):
-                    raise ValueError("Evaluation run identity is not canonical")
-                run_name = raw_run.get("name")
-                finished = raw_run.get("finished")
-                if not isinstance(run_name, str) or not run_name.strip():
-                    raise ValueError("Evaluation run name is invalid")
-                if not isinstance(finished, bool):
-                    raise TypeError("Evaluation run completion must be boolean")
-                raw_splits = raw_run.get("evaluation_splits")
-                if not isinstance(raw_splits, list):
-                    raise TypeError("Evaluation run splits must be a list")
-                splits = tuple(
-                    split
-                    for split, _label in EVALUATION_SPLIT_OPTIONS
-                    if split
-                    in {
-                        str(value).strip().casefold()
-                        for value in raw_splits
-                        if value is not None
-                    }
-                )
-                runs.append(
-                    _EvaluationRunChoice(
-                        identity=run_identity,
-                        finished=finished,
-                        splits=splits,
-                    )
-                )
-            choices.append(
-                _EvaluationPlanChoice(
-                    identity=plan_identity,
-                    name=name.strip(),
-                    runs=tuple(runs),
-                )
-            )
-        return tuple(choices)
-
-    @staticmethod
-    def _parse_cross_fold_choices(
-        value: object,
-        *,
-        plans: tuple[_EvaluationPlanChoice, ...],
-    ) -> tuple[_EvaluationCrossFoldChoice, ...]:
-        if not isinstance(value, list):
-            raise TypeError("Evaluation cross-fold choices must be a list")
-        choices: list[_EvaluationCrossFoldChoice] = []
-        seen_identities: set[EvaluationCrossFoldIdentity] = set()
-        for raw_choice in value:
-            if not isinstance(raw_choice, Mapping):
-                raise TypeError("Evaluation cross-fold choice must be a mapping")
-            raw_identity = raw_choice.get("identity")
-            raw_members = (
-                raw_identity.get("members")
-                if isinstance(raw_identity, Mapping)
-                else None
-            )
-            if not isinstance(raw_members, list):
-                raise TypeError("Evaluation cross-fold members must be a list")
-            members: list[EvaluationRunIdentity] = []
-            for raw_member in raw_members:
-                if not isinstance(raw_member, Mapping):
-                    raise TypeError("Evaluation cross-fold member must be a mapping")
-                member = EvaluationRunIdentity(
-                    plan=EvaluationPlanIdentity(
-                        plan_index=raw_member.get("plan_index"),
-                    ),
-                    run_index=raw_member.get("run_index"),
-                )
-                if member.plan.plan_index >= len(plans):
-                    raise ValueError("Evaluation cross-fold member plan is unavailable")
-                plan = plans[member.plan.plan_index]
-                if member.run_index >= len(plan.runs):
-                    raise ValueError("Evaluation cross-fold member run is unavailable")
-                run = plan.runs[member.run_index]
-                if run.identity != member or not run.finished:
-                    raise ValueError("Evaluation cross-fold member is not complete")
-                members.append(member)
-            identity = EvaluationCrossFoldIdentity(members=tuple(members))
-            if identity in seen_identities:
-                raise ValueError("Evaluation cross-fold identity is duplicated")
-            seen_identities.add(identity)
-            display_name = raw_choice.get("display_name")
-            run_label = raw_choice.get("run_label")
-            raw_splits = raw_choice.get("evaluation_splits")
-            fold_count = raw_choice.get("fold_count")
-            sample_count = raw_choice.get("sample_count")
-            if not isinstance(display_name, str) or not display_name.strip():
-                raise ValueError("Evaluation cross-fold display name is invalid")
-            if not isinstance(run_label, str) or not run_label.strip():
-                raise ValueError("Evaluation cross-fold run label is invalid")
-            if not isinstance(raw_splits, list):
-                raise TypeError("Evaluation cross-fold splits must be a list")
-            normalized_splits = {
-                str(raw_split).strip().casefold() for raw_split in raw_splits
-            }
-            splits = tuple(
-                split
-                for split, _label in EVALUATION_SPLIT_OPTIONS
-                if split in normalized_splits
-            )
-            if splits != ("test",):
-                raise ValueError("Cross-fold summaries must be test-only")
-            if (
-                isinstance(fold_count, bool)
-                or not isinstance(fold_count, int)
-                or fold_count != len(identity.members)
-            ):
-                raise ValueError("Evaluation cross-fold count is invalid")
-            if (
-                isinstance(sample_count, bool)
-                or not isinstance(sample_count, int)
-                or sample_count < 1
-            ):
-                raise ValueError("Evaluation cross-fold sample count is invalid")
-            choices.append(
-                _EvaluationCrossFoldChoice(
-                    identity=identity,
-                    display_name=display_name.strip(),
-                    run_label=run_label.strip(),
-                    splits=splits,
-                )
-            )
-        return tuple(choices)
+            except (TypeError, ValueError):
+                logger.error("Evaluation summary is invalid.", exc_info=True)
+                error = "Evaluation results are temporarily unavailable."
+            else:
+                self._evaluation_error = None
+                self._evaluation_render = None
+                return True
+        self._evaluation_summary = None
+        self._application_generation = None
+        self._evaluation_error = error
+        return False
 
     def _accept_model_summary(
         self,
@@ -923,7 +690,6 @@ class EvaluationPanel(BasePanel):
         self.matrix_widget.update_plot(None)
         self.bar_chart.update_plot({})
         self.metrics_table.update_data({})
-        self.metrics_table.setProperty("evaluationOutputNumericSummary", None)
 
     def on_model_changed(
         self,
@@ -936,53 +702,22 @@ class EvaluationPanel(BasePanel):
             return
 
         plan_identity = self.model_combo.currentData()
-        if isinstance(plan_identity, _EvaluationCrossFoldGroup):
-            self.run_combo.blockSignals(True)
-            self.run_combo.clear()
-            for choice in plan_identity.choices:
-                self.run_combo.addItem(choice.run_label, choice.identity)
-            selected_index = 0
-            for i in range(self.run_combo.count()):
-                if self.run_combo.itemData(i) == preferred_run_identity:
-                    selected_index = i
-                    break
-            if self.run_combo.count() > 0:
-                self.run_combo.setCurrentIndex(selected_index)
-            self.run_combo.blockSignals(False)
-            self._sync_split_options(preferred_split=preferred_split)
-            self.update_views()
+        if not isinstance(plan_identity, (EvaluationPlanIdentity, FoldGroup)):
             return
-        if not isinstance(plan_identity, EvaluationPlanIdentity):
-            return
-        plan_choice = self._plan_choice(plan_identity)
-        if plan_choice is None:
+        summary = self._evaluation_summary
+        options = summary.run_options(plan_identity) if summary else None
+        if options is None:
             self._show_no_data_available()
             return
-
         self.run_combo.blockSignals(True)
         self.run_combo.clear()
-
-        for run_choice in plan_choice.runs:
-            if not run_choice.finished:
-                continue
-            self.run_combo.addItem(
-                run_display_label(run_choice.identity.run_index),
-                run_choice.identity,
-            )
-        if self.run_combo.count() > 1:
-            self.run_combo.addItem(
-                "Summary",
-                plan_choice.identity,
-            )
-
-        if self.run_combo.count() > 0:
-            selected_index = 0
-            for i in range(self.run_combo.count()):
-                if self.run_combo.itemData(i) == preferred_run_identity:
-                    selected_index = i
-                    break
+        selected_index = 0
+        for i, (label, identity) in enumerate(options):
+            self.run_combo.addItem(label, identity)
+            if identity == preferred_run_identity:
+                selected_index = i
+        if options:
             self.run_combo.setCurrentIndex(selected_index)
-
         self.run_combo.blockSignals(False)
         self._sync_split_options(preferred_split=preferred_split)
         self.update_views()
@@ -992,45 +727,9 @@ class EvaluationPanel(BasePanel):
         self._sync_split_options(preferred_split=preferred_split)
         self.update_views()
 
-    def _available_splits_for_selection(
-        self,
-        selection: (
-            EvaluationPlanIdentity | EvaluationRunIdentity | EvaluationCrossFoldIdentity
-        ),
-    ) -> tuple[str, ...]:
-        if isinstance(selection, EvaluationRunIdentity):
-            run = self._run_choice(selection)
-            return run.splits if run is not None and run.finished else ()
-        if isinstance(selection, EvaluationCrossFoldIdentity):
-            choice = self._cross_fold_choice(selection)
-            return choice.splits if choice is not None else ()
-        plan = self._plan_choice(selection)
-        if plan is None:
-            return ()
-        finished = [run for run in plan.runs if run.finished]
-        if not finished:
-            return ()
-        common = set(finished[0].splits)
-        for run in finished[1:]:
-            common.intersection_update(run.splits)
-        return tuple(
-            split for split, _label in EVALUATION_SPLIT_OPTIONS if split in common
-        )
-
     def _sync_split_options(self, *, preferred_split=None) -> None:
-        selection = self.run_combo.currentData()
-        splits = (
-            self._available_splits_for_selection(selection)
-            if isinstance(
-                selection,
-                (
-                    EvaluationPlanIdentity,
-                    EvaluationRunIdentity,
-                    EvaluationCrossFoldIdentity,
-                ),
-            )
-            else ()
-        )
+        summary = self._evaluation_summary
+        splits = summary.splits_for(self.run_combo.currentData()) if summary else ()
         self.split_combo.blockSignals(True)
         self.split_combo.clear()
         labels = dict(EVALUATION_SPLIT_OPTIONS)
@@ -1053,63 +752,6 @@ class EvaluationPanel(BasePanel):
         )
         self.split_combo.blockSignals(False)
 
-    def _plan_choice(
-        self,
-        identity: EvaluationPlanIdentity,
-    ) -> _EvaluationPlanChoice | None:
-        summary = self._evaluation_summary
-        if summary is None:
-            return None
-        return next(
-            (choice for choice in summary.plans if choice.identity == identity),
-            None,
-        )
-
-    def _cross_fold_groups(self) -> tuple[_EvaluationCrossFoldGroup, ...]:
-        summary = self._evaluation_summary
-        if summary is None:
-            return ()
-        grouped: dict[tuple[int, ...], list[_EvaluationCrossFoldChoice]] = {}
-        for choice in summary.cross_fold_choices:
-            key = tuple(member.plan.plan_index for member in choice.identity.members)
-            grouped.setdefault(key, []).append(choice)
-        return tuple(
-            _EvaluationCrossFoldGroup(
-                display_name=choices[0].display_name,
-                plan_indexes=plan_indexes,
-                choices=tuple(choices),
-            )
-            for plan_indexes, choices in grouped.items()
-        )
-
-    def _cross_fold_choice(
-        self,
-        identity: EvaluationCrossFoldIdentity,
-    ) -> _EvaluationCrossFoldChoice | None:
-        summary = self._evaluation_summary
-        if summary is None:
-            return None
-        return next(
-            (
-                choice
-                for choice in summary.cross_fold_choices
-                if choice.identity == identity
-            ),
-            None,
-        )
-
-    def _run_choice(
-        self,
-        identity: EvaluationRunIdentity,
-    ) -> _EvaluationRunChoice | None:
-        plan_choice = self._plan_choice(identity.plan)
-        if plan_choice is None:
-            return None
-        return next(
-            (choice for choice in plan_choice.runs if choice.identity == identity),
-            None,
-        )
-
     def update_views(self):
         """Update Matrix and Table based on current selection."""
         selection = self.run_combo.currentData()
@@ -1128,18 +770,16 @@ class EvaluationPanel(BasePanel):
 
         summary_identity = self._summary_identity(selection)
         if isinstance(selection, EvaluationRunIdentity):
-            run_choice = self._run_choice(selection)
-            if run_choice is None or not run_choice.finished:
+            summary = self._evaluation_summary
+            if summary is None or split not in summary.splits_for(selection):
                 self._evaluation_render = None
                 self._clear_metric_views()
                 self._update_summary_if_visible(summary_identity)
                 return
 
-        self._clear_metric_views()
         render = self._render_for_selection(selection, split=split)
         if render is None:
             self._evaluation_render = None
-            self._clear_metric_views()
             self._update_summary_if_visible(summary_identity)
             return
         render_data = render.data
@@ -1155,62 +795,6 @@ class EvaluationPanel(BasePanel):
         metrics = dict(render_data.metrics)
         class_names = dict(render_data.class_labels)
         self.metrics_table.update_data(metrics, class_names=class_names)
-        self.metrics_table.setProperty(
-            "classLabels",
-            [str(value) for _, value in sorted(class_names.items())],
-        )
-        self.metrics_table.setProperty(
-            "publicationGeneration",
-            render.generation,
-        )
-        self.metrics_table.setProperty("operationId", render.operation_id or "")
-        self.metrics_table.setProperty(
-            "trainingGeneration",
-            render.training_boundary.token.generation,
-        )
-        self.metrics_table.setProperty(
-            "trainingBoundaryStable",
-            render.training_boundary.stable,
-        )
-        self.metrics_table.setProperty(
-            "splitSpecificationFingerprint",
-            render.split_specification_fingerprint or "",
-        )
-        self.metrics_table.setProperty(
-            "splitEpochRevision",
-            render.split_epoch_revision or 0,
-        )
-        self.metrics_table.setProperty(
-            "evaluationOutputNumericSummary",
-            render_data.output_numeric_summary.to_dict(),
-        )
-        plan_indexes: list[int] = []
-        run_indexes: list[int] = []
-        selection_type = ""
-        self.metrics_table.setProperty("fold", -1)
-        self.metrics_table.setProperty("runId", "")
-        if isinstance(selection, EvaluationRunIdentity):
-            plan_index = selection.plan.plan_index
-            run_index = selection.run_index
-            plan_indexes = [plan_index]
-            run_indexes = [run_index]
-            self.metrics_table.setProperty("fold", plan_index)
-            self.metrics_table.setProperty(
-                "runId",
-                f"plan-{plan_index}:run-{run_index}",
-            )
-            selection_type = "run"
-        elif isinstance(selection, EvaluationPlanIdentity):
-            plan_indexes = [selection.plan_index]
-            selection_type = "plan"
-        else:
-            plan_indexes = [member.plan.plan_index for member in selection.members]
-            run_indexes = [member.run_index for member in selection.members]
-            selection_type = "cross_fold"
-        self.metrics_table.setProperty("planIndexes", plan_indexes)
-        self.metrics_table.setProperty("runIndexes", run_indexes)
-        self.metrics_table.setProperty("selectionType", selection_type)
-        self.metrics_table.setProperty("evaluationSplit", split)
         self.bar_chart.update_plot(metrics, class_names=class_names)
         self._update_responsive_layout()
         self._update_summary_if_visible(render_data.summary_identity)
@@ -1225,6 +809,7 @@ class EvaluationPanel(BasePanel):
     ) -> EvaluationRenderPublication | None:
         request = self._build_evaluation_render_request(selection, split=split)
         if request is None:
+            self._clear_metric_views()
             return None
         cached = self._evaluation_render
         if cached is not None and self._same_evaluation_render_target(

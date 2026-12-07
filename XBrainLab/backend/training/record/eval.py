@@ -14,7 +14,6 @@ from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
 
 from ...saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
-    SaliencyIntegrityDiagnostic,
     SaliencyIntegrityReason,
     build_saliency_artifact_manifest,
     compose_saliency_artifact_manifest,
@@ -392,15 +391,6 @@ class EvalRecord:
             return None
         return self._saliency_integrity_error.reason
 
-    @property
-    def saliency_integrity_diagnostics(
-        self,
-    ) -> tuple[SaliencyIntegrityDiagnostic, ...]:
-        """Return bounded method/class diagnostics for an integrity failure."""
-        if self._saliency_integrity_error is None:
-            return ()
-        return self._saliency_integrity_error.diagnostics
-
     def has_saliency_data(self) -> bool:
         """Return whether any attribution method contains class results."""
         return any(
@@ -553,9 +543,7 @@ class EvalRecord:
         """Preserve metrics while retaining a typed fail-closed saliency error."""
         self.mark_saliency_context_incompatible(str(error))
         self._saliency_integrity_error = SaliencyArtifactIntegrityError(
-            error.reason,
-            self._saliency_context_error or str(error),
-            diagnostics=error.diagnostics,
+            error.reason, self._saliency_context_error or str(error)
         )
 
     def _raise_saliency_context_error(self) -> None:

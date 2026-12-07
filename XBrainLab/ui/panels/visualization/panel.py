@@ -5,7 +5,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
-import numpy as np
 from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThread
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -44,7 +43,6 @@ from XBrainLab.backend.application.saliency_render import (
 from XBrainLab.backend.application.state import (
     EpochStateSnapshot,
     EvaluationStateSnapshot,
-    SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
     VisualizationStateSnapshot,
@@ -107,7 +105,7 @@ from XBrainLab.ui.panel_navigation import (
     VISUALIZATION_TAB_3D_PLOT,
     VISUALIZATION_TAB_SPECTROGRAM,
 )
-from XBrainLab.ui.product_language import fold_display_label, run_display_label
+from XBrainLab.ui.panels.visualization.selection import FoldGroup, SaliencyChoices
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
@@ -203,30 +201,6 @@ class _SaliencySettingsTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class _SaliencyCrossFoldChoice:
-    """One backend-admitted cross-fold option rendered by the UI."""
-
-    identity: SaliencyCrossFoldIdentity
-    display_name: str
-    run_label: str
-    methods: tuple[str, ...]
-    source_split: str
-    classes: tuple[SaliencyClassCoverageSnapshot, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _SaliencyCrossFoldGroup:
-    """Selector identity for one admitted cohort of folds."""
-
-    plan_indexes: tuple[int, ...]
-    display_name: str
-
-
-_SaliencyPlanSelection = SaliencyPlanIdentity | _SaliencyCrossFoldGroup
-_SaliencyRunSelection = SaliencyRunIdentity | SaliencyCrossFoldIdentity
-
-
-@dataclass(frozen=True, slots=True)
 class _VisualizationPublicationSignature:
     """Application fields that can change Visualization's rendered state."""
 
@@ -261,8 +235,21 @@ class _SaliencyRenderTask:
     """One exact saliency publication requested outside the GUI thread."""
 
     request: SaliencyRenderRequest
-    needs_normalized_variant: bool
     operation_id: str = field(default="", compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeRenderBinding:
+    generation: int
+    operation_id: str
+    request: SaliencyRenderRequest
+    display_key: tuple[object, ...]
+
+    def matches(self, generation: int, publication_generation: int) -> bool:
+        return (
+            self.generation == generation
+            and self.request.publication_generation == publication_generation
+        )
 
 
 class VisualizationPanel(BasePanel):
@@ -287,23 +274,14 @@ class VisualizationPanel(BasePanel):
             action_port: Typed Visualization command port.
 
         """
-        self._runs_by_plan: dict[
-            _SaliencyPlanSelection,
-            tuple[tuple[_SaliencyRunSelection, str], ...],
-        ] = {}
-        self._cross_fold_choice_by_identity: dict[
-            SaliencyCrossFoldIdentity,
-            _SaliencyCrossFoldChoice,
-        ] = {}
-        self._known_evaluation_cross_fold_identities: set[SaliencyCrossFoldIdentity] = (
-            set()
-        )
+        self._choices = SaliencyChoices()
         self.last_application_query: CommandResult | None = None
         self.last_saliency_query: CommandResult | None = None
         self._last_active_saliency_view: QWidget | None = None
         self._application_view_publication: ApplicationViewPublication | None = None
-        self._saliency_render_cache_request: SaliencyRenderRequest | None = None
-        self._saliency_render_cache: dict[bool, SaliencyRenderPublication] = {}
+        self._saliency_render_cache: dict[
+            SaliencyRenderRequest, SaliencyRenderPublication
+        ] = {}
         self._last_application_revision = 0
         self._last_visualization_publication_signature: (
             _VisualizationPublicationSignature | None
@@ -337,16 +315,7 @@ class VisualizationPanel(BasePanel):
         self._saliency_render_active_task: _SaliencyRenderTask | None = None
         self._saliency_render_pending_task: _SaliencyRenderTask | None = None
         self._saliency_render_result_seen = False
-        self._native_render_bindings: dict[
-            QWidget,
-            tuple[
-                int,
-                int,
-                str,
-                SaliencyRenderPublication,
-                tuple[object, ...],
-            ],
-        ] = {}
+        self._native_render_bindings: dict[QWidget, _NativeRenderBinding] = {}
 
         super().__init__(parent=parent)
 
@@ -879,121 +848,6 @@ class VisualizationPanel(BasePanel):
         if show_absolute:
             self.ctrl_layout.addWidget(self.abs_check, row, absolute_column)
 
-    def _cross_fold_choices_from_query(
-        self,
-    ) -> tuple[_SaliencyCrossFoldChoice, ...]:
-        """Parse backend-admitted summary identities without inferring cohorts."""
-        payload = self._visualization_query_payload()
-        if payload is None:
-            return ()
-        evaluation_choices = payload.get("evaluation_cross_fold_choices", [])
-        saliency_choices = payload.get("saliency_cross_fold_choices", [])
-        if not isinstance(evaluation_choices, list) or not isinstance(
-            saliency_choices, list
-        ):
-            return ()
-        # Evaluation admits a Fold Set before saliency exists.  A verified
-        # saliency entry with the same exact identity replaces that read-only
-        # placeholder once it can be rendered.
-        raw_choices = [*evaluation_choices, *saliency_choices]
-        choices: list[_SaliencyCrossFoldChoice] = []
-        for raw_choice in raw_choices:
-            if not isinstance(raw_choice, dict):
-                continue
-            raw_identity = raw_choice.get("identity")
-            raw_members = (
-                raw_identity.get("members") if isinstance(raw_identity, dict) else None
-            )
-            raw_methods = raw_choice.get("methods", [])
-            raw_classes = raw_choice.get("classes", [])
-            if (
-                not isinstance(raw_members, list)
-                or not isinstance(raw_methods, list)
-                or not isinstance(raw_classes, list)
-            ):
-                continue
-            try:
-                members = tuple(
-                    SaliencyRunIdentity(
-                        plan=SaliencyPlanIdentity(
-                            plan_index=int(member["plan_index"]),
-                        ),
-                        run_index=int(member["run_index"]),
-                    )
-                    for member in raw_members
-                    if isinstance(member, dict)
-                )
-                identity = SaliencyCrossFoldIdentity(members=members)
-                methods = tuple(
-                    str(method)
-                    for method in raw_methods
-                    if str(method) in ALL_SALIENCY_METHODS
-                )
-                classes = tuple(
-                    SaliencyClassCoverageSnapshot(
-                        class_index=int(item["class_index"]),
-                        display_name=str(item["display_name"]),
-                        event_code=item.get("event_code"),
-                        store_key=item.get("store_key"),
-                        available=True,
-                    )
-                    for item in raw_classes
-                    if isinstance(item, dict)
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-            choices.append(
-                _SaliencyCrossFoldChoice(
-                    identity=identity,
-                    display_name=str(raw_choice.get("display_name") or "All Folds"),
-                    run_label=str(
-                        raw_choice.get("run_label") or f"Run {identity.run_index + 1}"
-                    ).replace(" (Summary)", ""),
-                    methods=methods,
-                    source_split=str(raw_choice.get("source_split") or "unknown"),
-                    classes=classes,
-                )
-            )
-        by_identity = {choice.identity: choice for choice in choices}
-        return tuple(by_identity.values())
-
-    def _evaluation_cross_fold_identities_from_query(
-        self,
-        choices: tuple[_SaliencyCrossFoldChoice, ...],
-    ) -> set[SaliencyCrossFoldIdentity]:
-        """Return only backend-admitted Fold Sets, never inferred exact folds."""
-        payload = self._visualization_query_payload()
-        raw_choices = (
-            payload.get("evaluation_cross_fold_choices", []) if payload else []
-        )
-        if not isinstance(raw_choices, list):
-            return set()
-        raw_members: set[tuple[tuple[int, int], ...]] = set()
-        for raw in raw_choices:
-            identity = raw.get("identity") if isinstance(raw, dict) else None
-            members = identity.get("members") if isinstance(identity, dict) else None
-            if not isinstance(members, list):
-                continue
-            try:
-                raw_members.add(
-                    tuple(
-                        (int(member["plan_index"]), int(member["run_index"]))
-                        for member in members
-                        if isinstance(member, dict)
-                    )
-                )
-            except (KeyError, TypeError, ValueError):
-                continue
-        return {
-            choice.identity
-            for choice in choices
-            if tuple(
-                (member.plan.plan_index, member.run_index)
-                for member in choice.identity.members
-            )
-            in raw_members
-        }
-
     def refresh_combos(self):
         """Refresh plan/run identities from one immutable view publication."""
         if self._application_summary_dirty or self.last_application_query is None:
@@ -1018,82 +872,27 @@ class VisualizationPanel(BasePanel):
             if publication is not None and publication.usable
             else ()
         )
-        grouped_runs: dict[
-            _SaliencyPlanSelection,
-            list[tuple[_SaliencyRunSelection, str]],
-        ] = {}
-        plan_labels: dict[_SaliencyPlanSelection, str] = {}
-        for run_coverage in coverage:
-            plan_identity = SaliencyPlanIdentity(run_coverage.plan_index)
-            run_identity = SaliencyRunIdentity(
-                plan=plan_identity,
-                run_index=run_coverage.run_index,
-            )
-            run_label = run_display_label(run_coverage.run_index)
-            grouped_runs.setdefault(plan_identity, []).append((run_identity, run_label))
-            plan_labels.setdefault(
-                plan_identity,
-                fold_display_label(run_coverage.plan_index, run_coverage.plan_name),
-            )
-
-        cross_fold_choices = self._cross_fold_choices_from_query()
-        self._cross_fold_choice_by_identity = {
-            choice.identity: choice for choice in cross_fold_choices
-        }
-        cross_fold_groups: dict[
-            tuple[int, ...],
-            tuple[_SaliencyCrossFoldGroup, list[tuple[_SaliencyRunSelection, str]]],
-        ] = {}
-        for choice in cross_fold_choices:
-            indexes = tuple(
-                member.plan.plan_index for member in choice.identity.members
-            )
-            if indexes not in cross_fold_groups:
-                group = _SaliencyCrossFoldGroup(indexes, choice.display_name)
-                cross_fold_groups[indexes] = (group, [])
-            group, runs = cross_fold_groups[indexes]
-            runs.append((choice.identity, choice.run_label))
-            plan_labels[group] = choice.display_name
-        grouped_runs.update(dict(cross_fold_groups.values()))
-
+        previous_cohorts = self._choices.evaluation_cohorts
+        self._choices = SaliencyChoices.from_publication(
+            coverage, self._visualization_query_payload()
+        )
         self.plan_combo.blockSignals(True)
         self.run_combo.blockSignals(True)
         self.plan_combo.clear()
         self.run_combo.clear()
-        self._runs_by_plan = {
-            identity: tuple(sorted(runs, key=lambda item: item[0].run_index))
-            for identity, runs in grouped_runs.items()
-        }
         self.plan_combo.setEnabled(
-            bool(self._runs_by_plan)
+            bool(self._choices.runs)
             and not (self._saliency_command_busy or self._saliency_compute_in_progress)
         )
-
-        if not self._runs_by_plan:
+        for identity, label in self._choices.folds:
+            self.plan_combo.addItem(label, identity)
+        if not self._choices.runs:
             self.plan_combo.blockSignals(False)
             self.run_combo.blockSignals(False)
             self.on_update()
             return
 
-        plan_order = sorted(
-            self._runs_by_plan,
-            key=lambda identity: (
-                1 if isinstance(identity, _SaliencyCrossFoldGroup) else 0,
-                identity.plan_indexes[0]
-                if isinstance(identity, _SaliencyCrossFoldGroup)
-                else identity.plan_index,
-            ),
-        )
-        for plan_identity in plan_order:
-            self.plan_combo.addItem(plan_labels[plan_identity], plan_identity)
-
-        evaluation_identities = self._evaluation_cross_fold_identities_from_query(
-            cross_fold_choices,
-        )
-        new_evaluation_identities = (
-            evaluation_identities - self._known_evaluation_cross_fold_identities
-        )
-        self._known_evaluation_cross_fold_identities = evaluation_identities
+        new_evaluation_identities = self._choices.evaluation_cohorts - previous_cohorts
 
         # A newly admitted training round must not leave the user looking at a
         # previous round's completed saliency. Prefer its aggregate Fold Set;
@@ -1109,7 +908,7 @@ class VisualizationPanel(BasePanel):
                 )
                 for i in range(self.plan_combo.count()):
                     candidate = self.plan_combo.itemData(i)
-                    if isinstance(candidate, _SaliencyCrossFoldGroup) and tuple(
+                    if isinstance(candidate, FoldGroup) and tuple(
                         candidate.plan_indexes
                     ) == tuple(member.plan.plan_index for member in newest.members):
                         selected_index = i
@@ -1147,9 +946,9 @@ class VisualizationPanel(BasePanel):
         plan_identity = self.plan_combo.currentData()
         if isinstance(
             plan_identity,
-            (SaliencyPlanIdentity, _SaliencyCrossFoldGroup),
+            (SaliencyPlanIdentity, FoldGroup),
         ):
-            for run_identity, run_label in self._runs_by_plan.get(plan_identity, ()):
+            for run_identity, run_label in self._choices.runs.get(plan_identity, ()):
                 self.run_combo.addItem(run_label, run_identity)
 
         if self.run_combo.count() > 0:
@@ -1394,7 +1193,7 @@ class VisualizationPanel(BasePanel):
             self.plan_combo.currentText()
             if isinstance(
                 self.plan_combo.currentData(),
-                (SaliencyPlanIdentity, _SaliencyCrossFoldGroup),
+                (SaliencyPlanIdentity, FoldGroup),
             )
             else ""
         )
@@ -1483,7 +1282,7 @@ class VisualizationPanel(BasePanel):
         ) and isinstance(run_identity, SaliencyRunIdentity)
         cross_fold_selection = isinstance(
             plan_identity,
-            _SaliencyCrossFoldGroup,
+            FoldGroup,
         ) and isinstance(run_identity, SaliencyCrossFoldIdentity)
         if not single_selection and not cross_fold_selection:
             self._sync_method_options({})
@@ -1580,20 +1379,8 @@ class VisualizationPanel(BasePanel):
             )
             return
 
-        request = SaliencyRenderRequest(
-            publication_generation=publication.generation,
-            run=run_identity,
-            method=method_name,
-            subject_id=self.subject_combo.currentData(),
-            normalize=normalize,
-            view=self._saliency_render_view(current_widget),
-        )
-        # Spectrogram normalization is a display-linear transform. Keep its
-        # source publication raw so toggling Normalize can reuse one STFT.
-        publication_request = (
-            replace(request, normalize=False)
-            if current_widget is self.tab_spectro
-            else request
+        publication_request = self._render_request(
+            publication, run_identity, method_name, current_widget
         )
         selected_label_key = self.saliency_combo.currentData()
         display_mode = "all" if selected_label_key is None else "single"
@@ -1613,8 +1400,8 @@ class VisualizationPanel(BasePanel):
         active_binding = self._native_render_bindings.get(current_widget)
         if (
             active_binding is not None
-            and active_binding[3].request == publication_request
-            and active_binding[4] == display_key
+            and active_binding.request == publication_request
+            and active_binding.display_key == display_key
         ):
             return
         if active_binding is not None and not self._cancel_native_render_binding(
@@ -1625,7 +1412,6 @@ class VisualizationPanel(BasePanel):
         if render_publication is None:
             task = _SaliencyRenderTask(
                 request=publication_request,
-                needs_normalized_variant=publication_request.normalize,
             )
             self._request_saliency_render(task)
             self._show_widget_message(
@@ -1649,9 +1435,8 @@ class VisualizationPanel(BasePanel):
                 "Visualization results changed. Refresh Visualization and try again.",
             )
             return
-        self._clear_saliency_render_cache()
+        self._saliency_render_cache.clear()
         self._sync_subject_choices(render_publication)
-        self._publish_saliency_render_identity(current_widget, render_publication)
         selected_values = render_publication.data.saliency_by_class.get(
             selected_label_key
         )
@@ -1751,22 +1536,7 @@ class VisualizationPanel(BasePanel):
         request: SaliencyRenderRequest,
     ) -> SaliencyRenderPublication | None:
         """Return a publication prepared by the background render worker."""
-        raw_request = replace(request, normalize=False)
-        if self._saliency_render_cache_request != raw_request:
-            return None
-
-        raw_publication = self._saliency_render_cache.get(False)
-        if not isinstance(raw_publication, SaliencyRenderPublication):
-            return None
-
-        if not request.normalize:
-            return raw_publication
-        normalized_publication = self._saliency_render_cache.get(True)
-        return (
-            normalized_publication
-            if isinstance(normalized_publication, SaliencyRenderPublication)
-            else None
-        )
+        return self._saliency_render_cache.get(request)
 
     def _request_saliency_render(self, task: _SaliencyRenderTask) -> None:
         if self._native_render_shutdown_requested:
@@ -1884,7 +1654,7 @@ class VisualizationPanel(BasePanel):
                 None,
                 task.operation_id,
                 raw_request,
-                include_normalized=task.needs_normalized_variant,
+                include_normalized=task.request.normalize,
                 runtime=runtime,
             )
         except PreconditionError as error:
@@ -1921,20 +1691,23 @@ class VisualizationPanel(BasePanel):
             or not isinstance(run, (SaliencyRunIdentity, SaliencyCrossFoldIdentity))
         ):
             return None
-        normalize = self.normalize_check.isChecked()
-        request = SaliencyRenderRequest(
+        request = self._render_request(
+            publication, run, self.method_combo.currentText(), self.tabs.currentWidget()
+        )
+        return _SaliencyRenderTask(request)
+
+    def _render_request(
+        self, publication, run, method, widget
+    ) -> SaliencyRenderRequest:
+        # Spectrogram normalization is display-linear; its source always uses raw data.
+        return SaliencyRenderRequest(
             publication_generation=publication.generation,
             run=run,
-            method=self.method_combo.currentText(),
+            method=method,
             subject_id=self.subject_combo.currentData(),
-            normalize=(
-                False if self.tabs.currentWidget() is self.tab_spectro else normalize
-            ),
-            view=self._saliency_render_view(self.tabs.currentWidget()),
-        )
-        return _SaliencyRenderTask(
-            request=request,
-            needs_normalized_variant=request.normalize,
+            normalize=widget is not self.tab_spectro
+            and self.normalize_check.isChecked(),
+            view=self._saliency_render_view(widget),
         )
 
     def _saliency_render_view(self, widget: QWidget | None) -> SaliencyRenderView:
@@ -1990,7 +1763,7 @@ class VisualizationPanel(BasePanel):
         task, raw_publication, normalized_publication = result
         raw_request = replace(task.request, normalize=False)
         normalized_matches = (
-            not task.needs_normalized_variant
+            not task.request.normalize
             or self._render_publication_matches_request(
                 normalized_publication,
                 replace(raw_request, normalize=True),
@@ -2024,11 +1797,12 @@ class VisualizationPanel(BasePanel):
         ):
             self._finish_render_operation(task.operation_id, "cancelled")
             return
-        self._clear_saliency_render_cache()
-        self._saliency_render_cache_request = raw_publication.request
-        self._saliency_render_cache[False] = raw_publication
+        self._saliency_render_cache.clear()
+        self._saliency_render_cache[raw_publication.request] = raw_publication
         if isinstance(normalized_publication, SaliencyRenderPublication):
-            self._saliency_render_cache[True] = normalized_publication
+            self._saliency_render_cache[normalized_publication.request] = (
+                normalized_publication
+            )
         # The active result is now accepted into the exact-lineage cache. A
         # synchronous ``on_update`` may request the same task while the worker's
         # queued ``finished`` signal still owns cleanup; that is not a discarded
@@ -2093,7 +1867,7 @@ class VisualizationPanel(BasePanel):
             active_task is not None
             and active_task.operation_id
             and not any(
-                binding[2] == active_task.operation_id
+                binding.operation_id == active_task.operation_id
                 for binding in self._native_render_bindings.values()
             )
         ):
@@ -2119,11 +1893,6 @@ class VisualizationPanel(BasePanel):
             and typed_publication.data.normalized == request.normalize
             and typed_publication.data.selected_subject_id == request.subject_id
         )
-
-    def _clear_saliency_render_cache(self) -> None:
-        """Release at most two display variants for the previous selection."""
-        self._saliency_render_cache_request = None
-        self._saliency_render_cache.clear()
 
     @staticmethod
     def _publish_saliency_view_coverage(
@@ -2498,7 +2267,7 @@ class VisualizationPanel(BasePanel):
         """Cancel queued renders and release the publication subscription."""
         self._active_application_summary_request = None
         self.begin_native_render_shutdown()
-        self._clear_saliency_render_cache()
+        self._saliency_render_cache.clear()
         self._application_render_ledger.cleanup()
         super().cleanup()
 
@@ -2719,81 +2488,6 @@ class VisualizationPanel(BasePanel):
         widget.setProperty("indeterminate", status in {"computing", "running"})
         widget.repaint()
 
-    def _publish_saliency_render_identity(
-        self,
-        widget: QWidget,
-        publication: SaliencyRenderPublication,
-    ) -> None:
-        """Publish only the immutable identity rendered by the visible view."""
-        widget.setProperty("evaluationSplit", publication.data.source_split)
-        widget.setProperty("subjectId", publication.data.selected_subject_id)
-        class_key = self.saliency_combo.currentData()
-        trial_count = sum(
-            array.shape[0]
-            for key, array in publication.data.saliency_by_class.items()
-            if class_key is None or key == class_key
-        )
-        widget.setProperty("trialCount", trial_count)
-        widget.setProperty(
-            "classLabels",
-            [str(name) for _key, name in publication.data.class_map],
-        )
-        widget.setProperty(
-            "classMapping",
-            [
-                {
-                    "class_index": index,
-                    "event_code": str(event_code),
-                    "class_name": str(class_name),
-                }
-                for index, (event_code, class_name) in enumerate(
-                    publication.data.class_map
-                )
-            ],
-        )
-        widget.setProperty(
-            "eventLabels",
-            [str(name) for name in publication.data.event_ids],
-        )
-        widget.setProperty("trainingGeneration", publication.training_generation)
-        # SaliencyRenderPublisher accepts the DTO only across a stable captured
-        # training boundary; expose that product truth beside the generation.
-        widget.setProperty("trainingBoundaryStable", True)
-        widget.setProperty(
-            "splitSpecificationFingerprint",
-            publication.split_specification_fingerprint or "",
-        )
-        widget.setProperty("splitEpochRevision", publication.split_epoch_revision or 0)
-        producer_payloads = [
-            identity.to_payload() for identity in publication.data.producer_identities
-        ]
-        widget.setProperty("producerIdentities", producer_payloads)
-        widget.setProperty(
-            "producerFingerprints",
-            [str(payload["fingerprint"]) for payload in producer_payloads],
-        )
-        values = tuple(
-            np.asarray(array)
-            for array in publication.data.saliency_by_class.values()
-            if array.size
-        )
-        sample_count = sum(int(array.size) for array in values)
-        finite_count = sum(int(np.isfinite(array).sum()) for array in values)
-        widget.setProperty(
-            "saliencyNumericSummary",
-            {
-                "count": sample_count,
-                "finite_count": finite_count,
-                "nonfinite_count": sample_count - finite_count,
-                "minimum": min(
-                    (float(np.min(array)) for array in values), default=None
-                ),
-                "maximum": max(
-                    (float(np.max(array)) for array in values), default=None
-                ),
-            },
-        )
-
     def _bind_native_render_terminal(
         self,
         widget: QWidget,
@@ -2825,12 +2519,8 @@ class VisualizationPanel(BasePanel):
                 self._hide_saliency_action_bar()
                 show_status_message(self, _VISUALIZATION_LOAD_FAILED_MESSAGE)
             return
-        self._native_render_bindings[widget] = (
-            generation,
-            publication.generation,
-            operation_id,
-            publication,
-            display_key,
+        self._native_render_bindings[widget] = _NativeRenderBinding(
+            generation, operation_id, publication.request, display_key
         )
         self._set_saliency_render_status(
             widget,
@@ -2846,11 +2536,11 @@ class VisualizationPanel(BasePanel):
     ) -> bool:
         """Admit only the exact visible native request before canvas mutation."""
         binding = self._native_render_bindings.get(widget)
-        if binding is None or binding[:2] != (generation, publication_generation):
+        if binding is None or not binding.matches(generation, publication_generation):
             return False
         return enter_saliency_render_commit_operation(
             self,
-            binding[2],
+            binding.operation_id,
             runtime=cast("ApplicationUiRuntime", self._query_port),
         )
 
@@ -2864,10 +2554,10 @@ class VisualizationPanel(BasePanel):
         settle_compute: bool = True,
     ) -> None:
         binding = self._native_render_bindings.get(widget)
-        if binding is None or binding[:2] != (generation, publication_generation):
+        if binding is None or not binding.matches(generation, publication_generation):
             return
         self._native_render_bindings.pop(widget, None)
-        operation_id = binding[2]
+        operation_id = binding.operation_id
         self._finish_render_operation(operation_id, phase)
         self._set_saliency_render_status(
             widget,
@@ -2893,7 +2583,7 @@ class VisualizationPanel(BasePanel):
         binding = self._native_render_bindings.get(widget)
         if binding is None:
             return True
-        operation_id = binding[2]
+        operation_id = binding.operation_id
         return self._cancel_owned_saliency_operation(operation_id, settle_compute=False)
 
     def _cancel_owned_saliency_operation(
@@ -2908,15 +2598,15 @@ class VisualizationPanel(BasePanel):
         if not accepted:
             return False
         for widget, binding in tuple(self._native_render_bindings.items()):
-            if binding[2] != operation_id:
+            if binding.operation_id != operation_id:
                 continue
             invalidate = getattr(widget, "invalidate_render_publication", None)
             if callable(invalidate):
                 invalidate()
             self._on_native_render_terminal(
                 widget,
-                binding[0],
-                binding[1],
+                binding.generation,
+                binding.request.publication_generation,
                 "cancelled",
                 settle_compute=settle_compute,
             )
@@ -3247,7 +2937,7 @@ class VisualizationPanel(BasePanel):
             else (run_identity,)
         )
         if isinstance(run_identity, SaliencyCrossFoldIdentity) and (
-            run_identity not in self._known_evaluation_cross_fold_identities
+            run_identity not in self._choices.evaluation_cohorts
         ):
             return None
         run_coverages = tuple(
@@ -3315,7 +3005,7 @@ class VisualizationPanel(BasePanel):
         """Read selected-run coverage only from the Application publication."""
         selection = self.run_combo.currentData()
         if isinstance(selection, SaliencyCrossFoldIdentity):
-            choice = self._cross_fold_choice_by_identity.get(selection)
+            choice = self._choices.summaries.get(selection)
             if choice is None:
                 return None
             return {
@@ -3803,7 +3493,7 @@ class VisualizationPanel(BasePanel):
         )
 
     def _invalidate_view_render_publications(self) -> None:
-        self._clear_saliency_render_cache()
+        self._saliency_render_cache.clear()
         for attribute in ("tab_map", "tab_spectro", "tab_topo", "tab_3d"):
             view = getattr(self, attribute, None)
             invalidate = getattr(view, "invalidate_render_publication", None)
@@ -4038,8 +3728,7 @@ class VisualizationPanel(BasePanel):
         self.plan_combo.clear()
         self.plan_combo.setEnabled(False)
         self.run_combo.clear()
-        self._runs_by_plan = {}
-        self._cross_fold_choice_by_identity = {}
+        self._choices = SaliencyChoices()
         self._reset_subject_choices()
         self._sync_method_options({})
         self.plan_combo.blockSignals(False)

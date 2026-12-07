@@ -194,11 +194,13 @@ class Saliency3DEngine:
             scaling = np.ones(3) * self.mesh_scale_scalar
             head_scaled = cast(
                 pv.PolyData,
-                head_mesh.copy().scale(scaling, inplace=False),
+                head_mesh.scale(scaling, inplace=False),
             )
             brain_scaled = cast(
                 pv.PolyData,
-                brain_mesh.copy().scale(scaling * 0.001, inplace=False).triangulate(),
+                brain_mesh.scale(scaling * 0.001, inplace=False).triangulate(
+                    inplace=True
+                ),
             )
             assets = _StaticMeshAssets(
                 head_mesh=head_mesh,
@@ -211,18 +213,6 @@ class Saliency3DEngine:
                 self._mesh_cache.popitem(last=False)
             logger.info("3D Models loaded successfully.")
             return assets
-
-    @classmethod
-    def _clear_mesh_cache(cls) -> None:
-        """Release process-local static mesh references (used by lifecycle tests)."""
-        with cls._mesh_cache_lock:
-            cls._mesh_cache.clear()
-
-    @classmethod
-    def _clear_interpolation_cache(cls) -> None:
-        """Release process-local interpolation arrays (used by lifecycle tests)."""
-        with cls._interpolation_cache_lock:
-            cls._interpolation_cache.clear()
 
     def process_data(
         self,
@@ -350,7 +340,6 @@ class Saliency3DEngine:
 
         if self.head_mesh is None or self.brain_mesh is None:
             raise RuntimeError("Meshes not loaded")
-        self._ensure_scaled_meshes()
         self.saliency_cap = cast(
             pv.PolyData,
             channel_convex_hull(self.pos_on_3d).scale(
@@ -365,22 +354,6 @@ class Saliency3DEngine:
         self._prepare_interpolation_weights(neighbor=3)
 
         return self.saliency.shape[0]  # Number of channels
-
-    def _ensure_scaled_meshes(self) -> None:
-        """Prepare static meshes when tests or callers inject uncached assets."""
-        scaling = np.ones(3) * self.mesh_scale_scalar
-        if self.head_scaled is None:
-            if self.head_mesh is None:
-                raise RuntimeError("Head mesh not loaded")
-            self.head_scaled = self.head_mesh.copy().scale(scaling, inplace=False)
-        if self.brain_scaled is None:
-            if self.brain_mesh is None:
-                raise RuntimeError("Brain mesh not loaded")
-            self.brain_scaled = (
-                self.brain_mesh.copy()
-                .scale(scaling * 0.001, inplace=False)
-                .triangulate()
-            )
 
     @staticmethod
     def _build_time_axis_seconds(epoch_data, *, sample_count: int) -> np.ndarray:

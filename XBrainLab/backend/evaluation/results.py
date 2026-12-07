@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +42,16 @@ class EvaluationRunIdentity:
         ):
             raise ValueError("run_index must be a non-negative integer")
 
+    @classmethod
+    def from_payload(cls, value: object) -> EvaluationRunIdentity:
+        """Read exact integer indices from a serialized result identity."""
+        if not isinstance(value, Mapping):
+            raise TypeError("Evaluation run identity must be a mapping")
+        return cls(
+            EvaluationPlanIdentity(cast(int, value.get("plan_index"))),
+            cast(int, value.get("run_index")),
+        )
+
     def to_dict(self) -> dict[str, int]:
         return {
             "plan_index": self.plan.plan_index,
@@ -70,6 +80,16 @@ class EvaluationCrossFoldIdentity:
         run_indexes = {member.run_index for member in self.members}
         if len(run_indexes) != 1:
             raise ValueError("cross-fold members must reference the same run index")
+
+    @classmethod
+    def from_payload(cls, value: object) -> EvaluationCrossFoldIdentity:
+        """Decode the whole cohort without discarding or coercing members."""
+        members = value.get("members") if isinstance(value, Mapping) else None
+        if not isinstance(members, list):
+            raise TypeError("Evaluation cross-fold members must be a list")
+        return cls(
+            tuple(EvaluationRunIdentity.from_payload(member) for member in members)
+        )
 
     @property
     def run_index(self) -> int:
