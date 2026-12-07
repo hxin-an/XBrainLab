@@ -1591,6 +1591,30 @@ class TestAgentManagerMethods:
         visible = agent_mgr.chat_panel.set_turn_activity.call_args.args[0]
         assert visible.phase is ChatTurnPresentationPhase.STOPPING
 
+    @pytest.mark.parametrize("diagnostic", [False, True])
+    def test_mismatched_runtime_generation_releases_only_its_submission(
+        self, agent_mgr, diagnostic
+    ):
+        agent_mgr.chat_panel = MagicMock()
+        reply = RuntimeCommandAdmissionResult(
+            command_name="debug" if diagnostic else "submit",
+            status=RuntimeCommandAdmissionStatus.ACCEPTED,
+            turn_id=1,
+            generation=100,
+        )
+        if diagnostic:
+            agent_mgr._assistant_runtime.debug.side_effect = None
+            agent_mgr._assistant_runtime.debug.return_value = reply
+            agent_mgr._handle_debug_tool_requested("test_tool", {})
+            agent_mgr.chat_panel.reject_debug_step.assert_called_once()
+        else:
+            agent_mgr._assistant_runtime.submit.return_value = reply
+            assert not agent_mgr.handle_user_input("hello").accepted
+            agent_mgr.chat_panel.reject_composer_submission.assert_called_once()
+        agent_mgr.chat_controller.add_user_message.assert_not_called()
+        assert agent_mgr._assistant_turn_state.lease is None
+        assert agent_mgr._assistant_turn_state.submission is None
+
     def test_superseded_admission_preserves_newer_submission_without_transcript(
         self,
         agent_mgr,

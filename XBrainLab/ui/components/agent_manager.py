@@ -1,5 +1,6 @@
 """Qt composition and presentation adapter for the in-app assistant."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -67,6 +68,7 @@ from XBrainLab.ui.chat.presentation import (
 from XBrainLab.ui.chat.turn_state import (
     AssistantUiTurnPhase,
     AssistantUiTurnStateMachine,
+    AssistantUiTurnSubmission,
 )
 from XBrainLab.ui.components.agent_presentation_service import (
     AgentPresentationService,
@@ -718,39 +720,15 @@ class AgentManager(QObject):
             text,
             generation=submission.generation,
         )
-        if not isinstance(admission, RuntimeCommandAdmissionResult):
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant runtime returned an invalid admission result")
-            self._reject_user_submission(
-                text,
-                "The assistant could not accept this request. Try again.",
-            )
-            return AssistantTurnAdmissionResult()
-        if not admission.accepted:
-            self._assistant_turn_state.reject_admission(submission)
-            self._reject_user_submission(text, admission.message)
-            return AssistantTurnAdmissionResult()
-
-        correlation = admission.correlation
-        if correlation is None:
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant admission is missing exact turn correlation")
-            self._reject_user_submission(
-                text,
-                "The assistant could not correlate this request. Try again.",
-            )
-            return AssistantTurnAdmissionResult()
-
-        if not self._assistant_turn_state.complete_admission(
+        correlation = self._finish_submission(
             submission,
-            correlation,
-        ):
-            self._reject_user_submission(
-                text,
-                "The assistant could not correlate this request. Try again.",
-            )
+            admission,
+            lambda message: self._reject_user_submission(text, message),
+            invalid="The assistant could not accept this request. Try again.",
+            mismatched="The assistant could not correlate this request. Try again.",
+        )
+        if correlation is None:
             return AssistantTurnAdmissionResult()
-        self._prepare_admitted_transcript_turn()
         self.chat_controller.add_user_message(text)
         if self.chat_panel is not None:
             self.chat_panel.accept_composer_submission(text)
@@ -765,11 +743,7 @@ class AgentManager(QObject):
     ) -> None:
         """Admit one debug-script action through the normal correlated turn lease."""
         if self.agent_controller is None:
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The assistant runtime must be ready before running diagnostics."
-                )
-            self._show_low_priority_notice(
+            self._reject_debug_step(
                 "The assistant runtime must be ready before running diagnostics."
             )
             return
@@ -784,48 +758,48 @@ class AgentManager(QObject):
             dict(params),
             **debug_options,
         )
-        if not isinstance(admission, RuntimeCommandAdmissionResult):
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant debug runtime returned an invalid admission result")
-            self._show_low_priority_notice(
-                "The diagnostic action could not be started. Try again."
-            )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be started. Try again."
-                )
-            return
-        if not admission.accepted:
-            self._assistant_turn_state.reject_admission(submission)
-            self._show_low_priority_notice(admission.message)
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(admission.message)
-            return
-        correlation = admission.correlation
-        if correlation is None:
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant debug admission is missing exact turn correlation")
-            self._show_low_priority_notice(
-                "The diagnostic action could not be correlated. Try again."
-            )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be correlated. Try again."
-                )
-            return
-        if not self._assistant_turn_state.complete_admission(
+        self._finish_submission(
             submission,
-            correlation,
-        ):
-            self._show_low_priority_notice(
-                "The diagnostic action could not be correlated. Try again."
+            admission,
+            self._reject_debug_step,
+            invalid="The diagnostic action could not be started. Try again.",
+            mismatched="The diagnostic action could not be correlated. Try again.",
+        )
+
+    def _reject_debug_step(self, message: str) -> None:
+        self._show_low_priority_notice(message)
+        if self.chat_panel:
+            self.chat_panel.reject_debug_step(message)
+
+    def _finish_submission(
+        self,
+        submission: AssistantUiTurnSubmission,
+        admission: object,
+        reject: Callable[[str], None],
+        *,
+        invalid: str,
+        mismatched: str,
+    ) -> AssistantTurnCorrelation | None:
+        if not isinstance(admission, RuntimeCommandAdmissionResult):
+            logger.error("Assistant runtime returned an invalid admission result")
+            message = invalid
+        elif not admission.accepted:
+            message = admission.message
+        elif (
+            admission.correlation is None
+            or not self._assistant_turn_state.complete_admission(
+                submission, admission.correlation
             )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be correlated. Try again."
-                )
-            return
-        self._prepare_admitted_transcript_turn()
+        ):
+            logger.error("Assistant admission does not match the submitted turn")
+            message = mismatched
+        else:
+            self._prepare_admitted_transcript_turn()
+            return admission.correlation
+        # Rejecting an obsolete submission preserves a newer in-flight request.
+        self._assistant_turn_state.reject_admission(submission)
+        reject(message)
+        return None
 
     def _prepare_admitted_transcript_turn(self) -> None:
         """Establish one bounded transcript budget after runtime admission."""

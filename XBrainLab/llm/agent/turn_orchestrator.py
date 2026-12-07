@@ -10,7 +10,6 @@ from .turn import (
     AssistantGenerationDispatchPhase,
     AssistantGenerationEventPhase,
     AssistantTurnCorrelation,
-    AssistantTurnRequest,
 )
 
 
@@ -47,15 +46,8 @@ class AssistantTurnOrchestrator:
     def has_active_host_turn(self) -> bool:
         return self.host_turn_id is not None
 
-    def bind_host_turn(self, request: AssistantTurnRequest) -> None:
-        """Bind one typed host turn."""
-        if self.has_active_host_turn:
-            raise RuntimeError("An assistant host turn is already active.")
-        self.host_turn_id = request.turn_id
-        self.host_turn_generation = request.generation
-
     def bind_correlation(self, correlation: AssistantTurnCorrelation) -> None:
-        """Bind a host correlation for diagnostic requests."""
+        """Bind the request to its exact host turn."""
         if self.has_active_host_turn:
             raise RuntimeError("An assistant host turn is already active.")
         self.host_turn_id = correlation.turn_id

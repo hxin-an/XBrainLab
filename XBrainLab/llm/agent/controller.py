@@ -484,18 +484,37 @@ class LLMController(QObject):
         """Start one host-correlated request without replacing an active turn."""
         if not isinstance(payload, AssistantTurnRequest):
             raise TypeError("Assistant user turn must use AssistantTurnRequest.")
+        return self._deliver_host_turn(payload)
+
+    def _deliver_host_turn(
+        self,
+        payload: AssistantTurnRequest | AssistantDebugToolRequest,
+    ) -> AssistantTurnDeliveryAcknowledgement:
         try:
             rejection = self._reject_unavailable_host_turn(payload)
             if rejection is not None:
                 return rejection
-            self._turn_orchestrator.bind_host_turn(payload)
-            self._handle_admitted_user_input(payload.text)
+            self._turn_orchestrator.bind_correlation(payload.correlation)
+            if isinstance(payload, AssistantTurnRequest):
+                self._handle_admitted_user_input(payload.text)
+            else:
+                self._execute_admitted_debug_tool(
+                    payload.tool_name,
+                    payload.to_params(),
+                    confirmed=payload.confirmed,
+                    authorization_text=payload.authorization_text,
+                )
         except Exception as exc:
+            debug = isinstance(payload, AssistantDebugToolRequest)
             failure = safe_unexpected_failure(
                 logger,
                 exc,
-                boundary="assistant_turn_controller",
-                operation="deliver_host_turn",
+                boundary="assistant_debug_controller"
+                if debug
+                else "assistant_turn_controller",
+                operation=payload.tool_name
+                if isinstance(payload, AssistantDebugToolRequest)
+                else "deliver_host_turn",
             )
             self._finish_turn_delivery_error(payload)
             return AssistantTurnDeliveryAcknowledgement(
@@ -2191,34 +2210,7 @@ class LLMController(QObject):
         """Execute one host-correlated diagnostic tool request."""
         if not isinstance(payload, AssistantDebugToolRequest):
             raise TypeError("Assistant debug turns must use AssistantDebugToolRequest.")
-        try:
-            rejection = self._reject_unavailable_host_turn(payload)
-            if rejection is not None:
-                return rejection
-            self._turn_orchestrator.bind_correlation(payload.correlation)
-            self._execute_admitted_debug_tool(
-                payload.tool_name,
-                payload.to_params(),
-                confirmed=payload.confirmed,
-                authorization_text=payload.authorization_text,
-            )
-        except Exception as exc:
-            failure = safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_debug_controller",
-                operation=payload.tool_name,
-            )
-            self._finish_turn_delivery_error(payload)
-            return AssistantTurnDeliveryAcknowledgement(
-                correlation=payload.correlation,
-                phase=AssistantTurnDeliveryPhase.ERROR,
-                message=failure.message,
-            )
-        return AssistantTurnDeliveryAcknowledgement(
-            correlation=payload.correlation,
-            phase=AssistantTurnDeliveryPhase.ACCEPTED,
-        )
+        return self._deliver_host_turn(payload)
 
     def _execute_admitted_debug_tool(
         self,

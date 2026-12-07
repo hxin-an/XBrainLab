@@ -27,7 +27,7 @@ def test_turn_terminal_consumes_host_correlation_exactly_once() -> None:
     lifecycle = AssistantTurnOrchestrator()
     request = _request()
 
-    lifecycle.bind_host_turn(request)
+    lifecycle.bind_correlation(request.correlation)
 
     assert lifecycle.correlation == request.correlation
     assert lifecycle.finish_host_turn() == request.correlation
