@@ -1252,12 +1252,14 @@ class TestDownloadWorker:
         worker._child_start_confirmed = True
         worker._record_pending_failure("start failed")
         failures: list[str] = []
+        cleanup = []
+        worker.cleanup_state_changed.connect(cleanup.append)
         worker.download_failed.connect(failures.append)
 
         assert worker._finish_or_defer_terminal() is False
         assert failures == []
         assert worker._process is process
-        assert worker.cleanup_snapshot.phase is ProcessCleanupPhase.RECOVERY_REQUIRED
+        assert cleanup[-1].phase is ProcessCleanupPhase.RECOVERY_REQUIRED
 
         process.close.side_effect = None
         worker.retry_cleanup()

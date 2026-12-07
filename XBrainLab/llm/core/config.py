@@ -164,14 +164,9 @@ class LLMConfig:
             package for package in required if importlib.util.find_spec(package) is None
         ]
 
-    def _local_cache_candidates(self, model_name: str | None = None) -> list[str]:
-        """Return candidate cache paths for a local Hugging Face model."""
-        repo_id = model_name or self.model_name
-        return model_cache_candidates(self.cache_dir, repo_id)
-
     def local_cache_candidates(self, model_name: str | None = None) -> list[str]:
         """Return the supported cache layouts for a local Hugging Face model."""
-        return list(self._local_cache_candidates(model_name))
+        return model_cache_candidates(self.cache_dir, model_name or self.model_name)
 
     def has_local_model_cache(self, model_name: str | None = None) -> bool:
         """Return ``True`` only for a complete startup-usable model cache."""

@@ -37,7 +37,7 @@ from XBrainLab.llm.core.model_catalog import (
     local_model_policy_error,
     local_model_spec,
 )
-from XBrainLab.llm.tools.definitions.ui_control_def import BaseSwitchPanelTool
+from XBrainLab.llm.tools import tool_catalog
 
 _STRUCTURED_SMOKE_TOOL = "switch_panel"
 _STRUCTURED_SMOKE_PARAMETERS = {"panel_name": "dataset"}
@@ -349,7 +349,7 @@ def run_structured_output_smoke(config: LLMConfig) -> dict[str, Any]:
         }
 
     model_tools = AGENT_ACTION_CONTRACTS.tool_names()
-    switch_tool = BaseSwitchPanelTool()
+    switch_tool = tool_catalog()[_STRUCTURED_SMOKE_TOOL]
     if envelope.command is None:
         raise RuntimeError("Valid execute proposal lacks its required action")
     command_name, parameters = envelope.command

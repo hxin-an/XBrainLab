@@ -7,11 +7,6 @@ from typing import Any
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 
 from .base import BaseTool
-from .definitions.ui_control_def import (
-    ApplicationCommandTool,
-    BaseSwitchPanelTool,
-    WorkflowHandoffTool,
-)
 
 _TARGET_GUI_HANDOFF_DESCRIPTIONS = {
     "import_eeg_data": "Open Import EEG Data for the user to review and apply.",
@@ -50,7 +45,7 @@ def tool_catalog() -> dict[str, BaseTool]:
     """Build the approved tool set with independent schemas."""
     tools = [
         *(
-            WorkflowHandoffTool(
+            BaseTool(
                 name, description, requires_confirmation=name == "compute_saliency"
             )
             for name, description in _TARGET_GUI_HANDOFF_DESCRIPTIONS.items()
@@ -87,10 +82,46 @@ def tool_catalog() -> dict[str, BaseTool]:
             "stop_training", "Stop the active training run without starting a new run."
         ),
         *(
-            ApplicationCommandTool(name, description)
+            BaseTool(name, description)
             for name, description in _TARGET_LIFECYCLE_DESCRIPTIONS.items()
         ),
-        BaseSwitchPanelTool(),
+        BaseTool(
+            "switch_panel",
+            "Switch the main window view to a specific panel (e.g., to show results or "
+            "training status).",
+            {
+                "type": "object",
+                "properties": {
+                    "panel_name": {
+                        "type": "string",
+                        "enum": [
+                            "dataset",
+                            "preprocess",
+                            "training",
+                            "visualization",
+                            "evaluation",
+                        ],
+                        "description": "The name of the panel to switch to.",
+                    },
+                    "view_mode": {
+                        "type": "string",
+                        "enum": [
+                            "saliency_map",
+                            "spectrogram",
+                            "topographic_map",
+                            "3d_plot",
+                        ],
+                        "description": (
+                            "Optional sub-view to display. "
+                            "For 'visualization': ['saliency_map', 'spectrogram', "
+                            "'topographic_map', '3d_plot']."
+                        ),
+                    },
+                },
+                "required": ["panel_name"],
+                "additionalProperties": False,
+            },
+        ),
     ]
     AGENT_ACTION_CONTRACTS.validate_registered_tool_names([tool.name for tool in tools])
     return {tool.name: tool for tool in tools}

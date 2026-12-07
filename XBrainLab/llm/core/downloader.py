@@ -736,14 +736,6 @@ class DownloadWorker(QObject):
         if callable(emit):
             emit(snapshot)
 
-    @property
-    def cleanup_snapshot(self) -> ProcessCleanupSnapshot:
-        return getattr(
-            self,
-            "_cleanup_snapshot",
-            ProcessCleanupSnapshot(ProcessCleanupPhase.IDLE),
-        )
-
     def _reap_process(
         self,
         max_attempts: int = PROCESS_CLEANUP_MAX_ATTEMPTS,

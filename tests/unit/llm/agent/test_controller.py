@@ -77,9 +77,11 @@ from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchResolver,
     AssistantRuntimeLaunchSpec,
 )
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailabilityContext,
 )
+from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import (
     ToolCommandResult,
     UiRequest,
@@ -1435,25 +1437,14 @@ class TestExecuteToolNoLoop:
         assert not outcome.success
         assert "unavailable" in outcome.result.message
 
-    def test_success(self, ctrl):
-        mock_tool = MagicMock()
-        mock_tool.execute.return_value = ToolCommandResult(True, "switch_panel", "ok")
-        ctrl.registry.get.return_value = mock_tool
+    def test_navigation_returns_requested_panel(self, ctrl):
         _allow_prompt_tools(ctrl)
         outcome = ctrl._execute_tool_no_loop("switch_panel", {"panel_name": "dataset"})
         assert outcome.success
-        assert outcome.result.message == "ok"
-
-    def test_exception(self, ctrl):
-        mock_tool = MagicMock()
-        mock_tool.execute.side_effect = RuntimeError("fail")
-        ctrl.registry.get.return_value = mock_tool
-        _allow_prompt_tools(ctrl)
-        outcome = ctrl._execute_tool_no_loop("switch_panel", {"panel_name": "dataset"})
-        assert not outcome.success
-        assert outcome.result.raw_result is None
-        assert outcome.result.error_code == "unexpected_tool_failure"
-        assert outcome.result.diagnostics["incident_id"]
+        assert outcome.result == UiRequest(
+            kind=UiRequestKind.SWITCH_PANEL,
+            params={"panel": "dataset", "view_mode": None},
+        )
 
 
 # --- _handle_tool_result_logic ---
@@ -2506,8 +2497,6 @@ class TestExecuteDebugTool:
         ctrl.panel_navigation_requested.emit.assert_not_called()
 
     def test_unprovided_reference_method_never_executes(self, ctrl):
-        from XBrainLab.llm.tools import tool_catalog
-
         ctrl._append_history("user", "Set the EEG reference.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"set_reference"}),
@@ -2825,7 +2814,6 @@ class TestExecuteDebugTool:
     def test_debug_params_cannot_smuggle_host_confirmation(self, ctrl):
         from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import tool_catalog
 
         study = Study()
         service = get_application_service(study)
@@ -2879,7 +2867,6 @@ class TestExecuteDebugTool:
     ):
         from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import tool_catalog
 
         study = Study()
         service = get_application_service(study)
@@ -2912,7 +2899,6 @@ class TestExecuteDebugTool:
         caplog,
     ):
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import tool_catalog
 
         private_path = tmp_path / "private-subject-17"
         private_path.mkdir()
@@ -3194,7 +3180,7 @@ class TestOnUserConfirmed:
 
         study = Study()
         runtime_study = cast(Any, study)
-        runtime_study.loaded_data_list = [object()]
+        runtime_study.data_manager.loaded_data_list = [object()]
         epoch_data = MagicMock()
         epoch_data.__len__.return_value = 2
         epoch_data.data = None
@@ -4252,9 +4238,6 @@ class TestProcessToolCallsConfirmation:
         mock_tool.requires_confirmation = False
         ctrl.registry.get.return_value = mock_tool
 
-        mock_tool.execute.return_value = ToolCommandResult(
-            True, "apply_bandpass_filter", "done"
-        )
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._execute_tool_no_loop = MagicMock(return_value=_tool_outcome("done"))
         ctrl._handle_tool_result_logic = MagicMock(return_value=False)
@@ -4415,11 +4398,9 @@ class TestPipelineGate:
         from XBrainLab.backend.study import Study
 
         _use_execution_study(ctrl, Study())
-        mock_tool = MagicMock()
-        mock_tool.execute.side_effect = AssertionError(
-            "unregistered path should not run"
+        ctrl.registry.get.return_value = BaseTool(
+            "unregistered_tool", "Unregistered test tool."
         )
-        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop(
             "unregistered_tool",
@@ -4434,7 +4415,6 @@ class TestPipelineGate:
         assert result.error_code is None
         assert result.recoverable is False
         assert "canonical action registry" in result.message
-        mock_tool.execute.assert_not_called()
 
     def test_allowed_mapped_tool_missing_params_does_not_use_legacy_tool(self, ctrl):
         """Real Study mapped tools must not bypass ApplicationService on bad args."""
@@ -4444,9 +4424,7 @@ class TestPipelineGate:
         raw = MagicMock()
         ctrl.study.data_manager.loaded_data_list = [raw]
         ctrl.study.data_manager.preprocessed_data_list = []
-        mock_tool = MagicMock()
-        mock_tool.execute.side_effect = AssertionError("legacy path should not run")
-        ctrl.registry.get.return_value = mock_tool
+        ctrl.registry.get.return_value = tool_catalog()["apply_bandpass_filter"]
 
         outcome = ctrl._execute_tool_no_loop(
             "apply_bandpass_filter",
@@ -4459,7 +4437,6 @@ class TestPipelineGate:
         assert result.command_name == "preprocess"
         assert result.error_type == "input"
         assert "Required inputs" in result.message
-        mock_tool.execute.assert_not_called()
 
     def test_train_blocked_until_backend_ready(self, ctrl):
         """Train is blocked until raw data, split, model, and options exist."""

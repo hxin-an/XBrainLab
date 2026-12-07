@@ -27,11 +27,12 @@ from XBrainLab.llm.tools.application_surface import (
     TOOL_TO_COMMAND,
     UI_REQUEST_TOOLS,
     ToolAvailability,
+    ToolAvailabilityContext,
     _command_for_tool,
     build_agent_tool_policy,
+    checked_application_result,
     execute_application_tool_command,
     get_application_context,
-    normalize_tool_result,
 )
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
@@ -285,8 +286,12 @@ def test_normalization_preserves_complete_typed_result_without_rewriting_fields(
         changed_state={"preprocessed_changed": True},
     )
 
-    result = normalize_tool_result(
-        object(), "resample_data", raw, availability=availability, state=context_state
+    result = checked_application_result(
+        object(),
+        "resample_data",
+        raw,
+        ToolAvailabilityContext(availability, context_state, 7),
+        None,
     )
 
     assert result is raw
@@ -304,9 +309,12 @@ def test_normalization_rejects_unadapted_backend_command_result() -> None:
     raw = get_application_service(Study()).execute(QueryStateCommand())
     assert raw.ok is True
 
-    result = normalize_tool_result(
-        object(), "resample_data", raw, state={"state_reliable": True}
+    context = ToolAvailabilityContext(
+        ToolAvailability("resample_data", enabled=True, command_name="preprocess"),
+        state={"state_reliable": True},
+        generation=7,
     )
+    result = checked_application_result(object(), "resample_data", raw, context, None)
 
     assert isinstance(result, ToolCommandResult)
     assert result.ok is False

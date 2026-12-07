@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, NoReturn, Protocol
+from typing import Any, Protocol
 
 from XBrainLab.backend.application import StopTrainingCommand, get_application_service
 from XBrainLab.backend.training.state import TrainingRunIdentity
@@ -18,21 +18,23 @@ from XBrainLab.backend.utils.public_diagnostics import (
 )
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
+    AgentActionContract,
     AgentExecutionKind,
+    AgentUiAction,
 )
 from XBrainLab.llm.tools.application_surface import (
-    APPLICATION_COMMAND_TOOLS,
     TOOL_TO_COMMAND,
     ApplicationToolRuntime,
     ToolAvailabilityContext,
+    checked_application_result,
     execute_application_tool_command,
-    normalize_tool_result,
 )
 from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import (
     SafeUnexpectedFailure,
     ToolCommandResult,
     UiRequest,
+    UiRequestKind,
     recover_authoritative_failure_state,
     redact_public_text,
     safe_unexpected_failure,
@@ -63,8 +65,32 @@ def _public_tool_name(value: object) -> str:
     return f"{prefix}{PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER}"
 
 
-def _raise_invalid_application_result(message: str) -> NoReturn:
-    raise TypeError(message)
+def _ui_request(
+    contract: AgentActionContract, params: dict[str, Any]
+) -> ToolCommandResult | UiRequest:
+    if contract.action is AgentUiAction.NAVIGATE:
+        panel = params.get("panel_name")
+        if panel is None:
+            message = "A panel name is required."
+            return ToolCommandResult(
+                False,
+                contract.canonical_tool,
+                message,
+                error_type="input",
+                blocked_reason=message,
+            )
+        return UiRequest(
+            kind=UiRequestKind.SWITCH_PANEL,
+            params={"panel": panel, "view_mode": params.get("view_mode")},
+        )
+    return UiRequest(
+        kind=UiRequestKind.WORKFLOW_HANDOFF,
+        params={
+            "tool_name": contract.canonical_tool,
+            "command": contract.action.value,
+            "decision_fields": contract.ui_decision_fields,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -156,8 +182,7 @@ class ToolExecutionCoordinator:
             if expected_publication_generation is not None
             else None
         )
-        tool = self.registry.get(command_name)
-        if tool is None:
+        if self.registry.get(command_name) is None:
             self._record(command_name, False, 0, "unknown tool")
             self._emit_status(f"Unknown tool: {command_name}")
             return ToolExecutionOutcome(
@@ -199,57 +224,34 @@ class ToolExecutionCoordinator:
             return ToolExecutionOutcome(False, blocked_result)
 
         started_at = time.monotonic()
-        is_application_command = command_name in APPLICATION_COMMAND_TOOLS
+        is_application_command = (
+            contract.execution_kind is AgentExecutionKind.APPLICATION_COMMAND
+        )
         if is_application_command:
             self._emit_application_command_started()
         terminal_result: ToolCommandResult | None = None
         try:
-            raw_result = execute_application_tool_command(
-                self.study,
-                command_name,
-                params,
-                availability=availability,
-                state=context.state,
-                runtime=runtime,
-            )
-            if raw_result is None:
-                if is_application_command:
-                    _raise_invalid_application_result(
-                        "Mapped application command returned no result"
-                    )
-                if contract.execution_kind is not AgentExecutionKind.UI_REQUEST:
-                    _raise_invalid_application_result(
-                        "Tool execution kind cannot use direct execution"
-                    )
-                raw_result = tool.execute(self.study, **params)
-
             execution_result: ToolCommandResult | UiRequest
-            if type(raw_result) is UiRequest:
-                if is_application_command:
-                    _raise_invalid_application_result(
-                        "Application command returned an unexpected UI request"
-                    )
-                execution_result = raw_result
-                success = True
-            else:
-                normalized = normalize_tool_result(
+            if is_application_command:
+                raw_result = execute_application_tool_command(
                     self.study,
                     command_name,
-                    raw_result,
+                    params,
                     availability=availability,
                     state=context.state,
                     runtime=runtime,
                 )
-                execution_result = normalized
-                success = (
-                    normalized.ok if type(normalized) is ToolCommandResult else True
+                terminal_result = checked_application_result(
+                    self.study, command_name, raw_result, context, runtime
                 )
-                if is_application_command:
-                    if type(normalized) is not ToolCommandResult:
-                        _raise_invalid_application_result(
-                            "Application command did not produce a tool result"
-                        )
-                    terminal_result = normalized
+                execution_result = terminal_result
+            else:
+                execution_result = _ui_request(contract, params)
+            success = (
+                execution_result.ok
+                if type(execution_result) is ToolCommandResult
+                else True
+            )
 
             elapsed = (time.monotonic() - started_at) * 1000
             self._record(

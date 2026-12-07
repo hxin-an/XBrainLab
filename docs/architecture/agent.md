@@ -463,7 +463,7 @@ capture檢查全部prose區塊，而非只檢查第一段。Suggestion外觀與�
 | 操作 | 執行與完成條件 |
 | --- | --- |
 | 五個直接前處理，以及啟動／停止訓練、重設前處理、清除訓練歷史 | `ToolAttemptCoordinator` 根據當輪 publication 驗證工具、參數、capability 與必要確認。`execute_application_tool_command` 將操作交給同一個 Study 的 `ApplicationService`。由實際 CommandResult 建立具型別的結果。 |
-| 七個設定視窗 | 模型送出空參數，`WorkflowHandoffTool` 根據既有契約建立 `UiRequest`。GUI 回報對應要求的完成、取消、阻擋、不可用或失敗，才結束這次操作。例如取消 Electrode Layout 會保留原配置。 |
+| 七個設定視窗 | 模型送出空參數，`ToolExecutionCoordinator` 依 `AgentActionContract` 建立 `UiRequest`。GUI 回報對應要求的完成、取消、阻擋、不可用或失敗，才結束這次操作。例如取消 Electrode Layout 會保留原配置。 |
 | `switch_panel` | 主視窗完成建立指定頁面及子檢視後回報；中途的導覽通知只表示進度。 |
 | `compute_saliency` | Assistant 取得確認後透過 Visualization 使用目前的 run 與方法。資源不足時沿用 GUI 的資源確認；取得同一操作的 terminal 結果後完成。 |
 

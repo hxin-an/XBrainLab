@@ -1,102 +1,97 @@
-"""Real target-tool adapter contracts."""
+"""Approved Stable-v2 GUI handoff and exact runtime surface contracts."""
 
-import pytest
+from __future__ import annotations
 
+from XBrainLab.backend.application.commands import CommandName
+from XBrainLab.llm.agent.metrics import AgentMetricsTracker
+from XBrainLab.llm.agent.tool_attempt_coordinator import ToolAttemptCoordinator
+from XBrainLab.llm.agent.tool_execution_coordinator import ToolExecutionCoordinator
 from XBrainLab.llm.tools import tool_catalog
-from XBrainLab.llm.tools.application_surface import normalize_tool_result
-from XBrainLab.llm.tools.result_contract import (
-    ToolCommandResult,
-    UiRequest,
-    UiRequestKind,
+from XBrainLab.llm.tools.application_surface import (
+    ToolAvailability,
+    ToolAvailabilityContext,
 )
+from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
 
-
-def _tool(name: str):
-    return tool_catalog()[name]
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "message", "error_type", "recoverable"),
-    [
-        ("switch_panel", "A panel name is required.", "input", True),
-        (
-            "reset_preprocessing",
-            "reset_preprocessing must execute through ApplicationService.",
-            "contract",
-            False,
-        ),
-    ],
-)
-def test_direct_error_producers_preserve_public_failure(
-    tool_name, message, error_type, recoverable
-):
-    result = normalize_tool_result(
-        object(), tool_name, _tool(tool_name).execute(object())
-    )
-    assert isinstance(result, ToolCommandResult)
-    assert result.tool_name == tool_name
-    assert result.ok is False
-    assert result.message == message
-    assert result.blocked_reason == message
-    assert result.error_type == error_type
-    assert result.recoverable is recoverable
-
-
-@pytest.mark.parametrize(
-    "tool_name",
-    (
-        "import_eeg_data",
-        "select_channels",
-        "set_montage",
-        "create_epochs",
-        "configure_dataset_split",
-        "select_model",
-        "configure_training",
+_TARGET_GUI_HANDOFFS = {
+    "import_eeg_data": (CommandName.SCAN_SOURCE, ()),
+    "select_channels": (CommandName.PREPROCESS, ("channels",)),
+    "set_montage": (CommandName.APPLY_MONTAGE, ()),
+    "create_epochs": (CommandName.CREATE_EPOCH, ()),
+    "configure_dataset_split": (CommandName.CONFIGURE_DATASET_SPLIT, ()),
+    "select_model": (CommandName.CONFIGURE_TRAINING, ("model",)),
+    "configure_training": (
+        CommandName.CONFIGURE_TRAINING,
+        ("training_options",),
     ),
-)
-def test_gui_decision_tools_are_parameter_free_handoffs(tool_name: str) -> None:
-    tool = _tool(tool_name)
-
-    assert tool.parameters == {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": False,
-    }
-    result = tool.execute(object())
-    assert isinstance(result, UiRequest)
-    assert result.kind is UiRequestKind.WORKFLOW_HANDOFF
-    assert result.params["tool_name"] == tool_name
+    "compute_saliency": (CommandName.SALIENCY, ()),
+}
 
 
-def test_switch_panel_preserves_requested_visualization_subview() -> None:
-    tool = tool_catalog()["switch_panel"]
-    result = tool.execute(
+def _dispatch(tool_name, params):
+    def unexpected_publication(*_):
+        raise AssertionError(
+            "UI requests must not start or complete application commands"
+        )
+
+    coordinator = ToolExecutionCoordinator(
         object(),
-        panel_name="visualization",
-        view_mode="spectrogram",
+        tool_catalog(),
+        AgentMetricsTracker(),
+        block_policy=ToolAttemptCoordinator,
+        emit_status=lambda _: None,
+        emit_application_command_started=unexpected_publication,
+        emit_application_command_completed=unexpected_publication,
+    )
+    return coordinator.execute(
+        tool_name,
+        params,
+        context=ToolAvailabilityContext(
+            ToolAvailability(tool_name=tool_name, enabled=True),
+            state={},
+            generation=None,
+        ),
     )
 
-    assert isinstance(result, UiRequest)
-    assert result.kind is UiRequestKind.SWITCH_PANEL
-    assert result.params == {
-        "panel": "visualization",
-        "view_mode": "spectrogram",
-    }
+
+def test_target_gui_tools_are_zero_parameter_typed_handoffs() -> None:
+    tools = tool_catalog()
+
+    for tool_name, (command, decision_fields) in _TARGET_GUI_HANDOFFS.items():
+        tool = tools[tool_name]
+        assert tool.parameters == {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+        assert tool.requires_confirmation == (tool_name == "compute_saliency")
+        outcome = _dispatch(tool_name, {})
+        assert outcome.success
+        result = outcome.result
+        assert result == UiRequest(
+            kind=UiRequestKind.WORKFLOW_HANDOFF,
+            params={
+                "tool_name": tool_name,
+                "command": command.value,
+                "decision_fields": decision_fields,
+            },
+        )
 
 
-def test_switch_panel_without_a_panel_returns_input_failure() -> None:
-    tool = tool_catalog()["switch_panel"]
-
-    result = tool.execute(object())
-
-    assert isinstance(result, ToolCommandResult)
-    assert result.ok is False
-    assert result.error_type == "input"
-    assert result.message == "A panel name is required."
-
-
-def test_normalization_schema_rejects_unsupported_method() -> None:
-    assert _tool("normalize_data").parameters["properties"]["method"]["enum"] == [
-        "z-score",
-        "min-max",
-    ]
+def test_switch_panel_dispatches_optional_subview_and_rejects_missing_panel():
+    outcome = _dispatch(
+        "switch_panel", {"panel_name": "visualization", "view_mode": "spectrogram"}
+    )
+    assert outcome.success
+    assert outcome.result == UiRequest(
+        kind=UiRequestKind.SWITCH_PANEL,
+        params={"panel": "visualization", "view_mode": "spectrogram"},
+    )
+    failure = _dispatch("switch_panel", {})
+    assert not failure.success
+    assert failure.result.error_type == "input"
+    assert (
+        failure.result.message
+        == failure.result.blocked_reason
+        == "A panel name is required."
+    )

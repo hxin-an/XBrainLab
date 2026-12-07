@@ -3,8 +3,6 @@
 from collections.abc import Callable
 from dataclasses import replace
 from threading import Event
-from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,21 +14,15 @@ from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.llm.agent.metrics import AgentMetricsTracker
 from XBrainLab.llm.agent.tool_execution_coordinator import ToolExecutionCoordinator
 from XBrainLab.llm.agent.tool_feedback import format_tool_output
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     APPLICATION_COMMAND_TOOLS,
     TOOL_TO_COMMAND,
     ToolAvailability,
     ToolAvailabilityContext,
 )
+from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
-
-
-class _Registry:
-    def __init__(self, execute: MagicMock) -> None:
-        self.execute = execute
-
-    def get(self, command_name: str) -> object:
-        return SimpleNamespace(name=command_name, execute=self.execute)
 
 
 class _BlockPolicy:
@@ -109,15 +101,11 @@ def test_all_mapped_target_names_fail_closed_without_runtime(
 ) -> None:
     for tool_name in APPLICATION_COMMAND_TOOLS:
         command_name = TOOL_TO_COMMAND[tool_name]
-        direct_execute = MagicMock(
-            return_value=ToolCommandResult(True, tool_name, "Unexpected execution")
-        )
-        registry: Any = _Registry(direct_execute)
         starts: list[bool] = []
         completions: list[ToolCommandResult] = []
         coordinator = ToolExecutionCoordinator(
             study_factory(),
-            registry,
+            tool_catalog(),
             AgentMetricsTracker(),
             block_policy=_BlockPolicy(),
             emit_status=lambda _message: None,
@@ -137,7 +125,6 @@ def test_all_mapped_target_names_fail_closed_without_runtime(
         assert outcome.result.error_code == "application_tool_runtime_required", (
             tool_name
         )
-        direct_execute.assert_not_called()
         assert starts == [True]
         assert completions == [outcome.result]
 
@@ -150,10 +137,7 @@ def test_unclassified_tool_cannot_fall_through_to_direct_execution(
     tool_name: str,
 ) -> None:
     assert tool_name not in TOOL_TO_COMMAND
-    direct_execute = MagicMock(
-        return_value=ToolCommandResult(True, tool_name, "Unexpected execution")
-    )
-    registry: Any = _Registry(direct_execute)
+    registry = {tool_name: BaseTool(tool_name, "Unregistered test tool.")}
     starts: list[bool] = []
     completions: list[ToolCommandResult] = []
     coordinator = ToolExecutionCoordinator(
@@ -177,7 +161,6 @@ def test_unclassified_tool_cannot_fall_through_to_direct_execution(
     assert outcome.result.error_type == "contract"
     assert outcome.result.recoverable is False
     assert "not classified" in outcome.result.message
-    direct_execute.assert_not_called()
     assert starts == []
     assert completions == []
 
@@ -188,14 +171,12 @@ def test_execution_exception_completes_one_command_and_recovers_current_state(
     study = Study()
     service = get_application_service(study)
     publication = service.get_view_publication()
-    direct_execute = MagicMock()
-    registry: Any = _Registry(direct_execute)
     events: list[object] = []
     metrics = AgentMetricsTracker()
     turn = metrics.start_turn()
     coordinator = ToolExecutionCoordinator(
         study,
-        registry,
+        tool_catalog(),
         metrics,
         block_policy=_BlockPolicy(),
         emit_status=lambda _message: None,
@@ -225,7 +206,6 @@ def test_execution_exception_completes_one_command_and_recovers_current_state(
     assert outcome.result.diagnostics["refresh_required"] is False
     assert turn.tool_count == 1
     assert turn.tool_success_count == 0
-    direct_execute.assert_not_called()
 
 
 def test_stop_execution_carries_reviewed_run_and_rejects_replacement(monkeypatch):
@@ -260,7 +240,7 @@ def test_stop_execution_carries_reviewed_run_and_rejects_replacement(monkeypatch
     completed = []
     coordinator = ToolExecutionCoordinator(
         study,
-        _Registry(MagicMock()),
+        tool_catalog(),
         AgentMetricsTracker(),
         block_policy=_BlockPolicy(),
         emit_status=lambda _message: None,

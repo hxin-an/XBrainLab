@@ -362,47 +362,31 @@ def get_tool_availability(
     )
 
 
-def normalize_tool_result(
+def checked_application_result(
     study: Any,
     tool_name: str,
-    raw_result: Any,
-    availability: ToolAvailability | None = None,
-    state: dict[str, Any] | None = None,
-    *,
-    runtime: ApplicationToolRuntime | None = None,
-) -> result_contract.ToolCommandResult | UiRequest:
-    """Convert a real tool return value into a structured agent result."""
-    if type(raw_result) is result_contract.ToolCommandResult:
-        return raw_result
-    if type(raw_result) is UiRequest:
-        return raw_result
-
-    if availability is None:
-        try:
-            availability = get_tool_availability(
-                study,
-                tool_name,
-                runtime=runtime,
-            )
-        except CapabilityPolicyUnavailableError:
-            availability = None
-
-    capability = availability.to_dict() if availability else None
+    result: object,
+    context: ToolAvailabilityContext,
+    runtime: ApplicationToolRuntime | None,
+) -> result_contract.ToolCommandResult:
+    """Use the same availability snapshot for invocation and result validation."""
+    if type(result) is result_contract.ToolCommandResult:
+        return result
+    if result is None:
+        raise TypeError("Mapped application command returned no result")
+    if type(result) is UiRequest:
+        raise TypeError("Application command returned an unexpected UI request")
     return result_contract.ToolCommandResult.failure(
         tool_name,
         "The assistant tool returned an invalid result contract.",
-        command_name=(
-            availability.command_name
-            if availability
-            else _command_name_for_tool(tool_name)
-        ),
-        state=(
-            state if state is not None else _state_snapshot_dict(study, runtime=runtime)
-        ),
-        capability=capability,
+        command_name=context.availability.command_name,
+        state=context.state
+        if context.state is not None
+        else _state_snapshot_dict(study, runtime=runtime),
+        capability=context.availability.to_dict(),
         error_type="contract",
         recoverable=False,
-        diagnostics={"returned_type": _public_unsupported_result_type(raw_result)},
+        diagnostics={"returned_type": _public_unsupported_result_type(result)},
     )
 
 
@@ -654,11 +638,6 @@ def _from_capability(
             capability.blocks_downstream_until_confirmed
         ),
     )
-
-
-def _command_name_for_tool(tool_name: str) -> str | None:
-    command_name = TOOL_TO_COMMAND.get(tool_name)
-    return command_name.value if command_name else None
 
 
 def _state_snapshot_dict(
