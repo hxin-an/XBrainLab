@@ -341,7 +341,7 @@ def set_tree_cell(tree: QTreeWidget, item: Any, column: int, text: str) -> None:
         item.setText(column, text)
 
 
-def apply_replay_review_choices(
+def apply_review_choices(
     dialog: DataInterpretationPreviewDialog,
 ) -> dict[str, Any]:
     """Apply the review choices used by the Data Interpretation replay."""
@@ -387,12 +387,19 @@ def apply_replay_review_choices(
     value_editor = getattr(dialog, "event_value_editor", None)
     if value_editor is not None and value_editor.has_rows():
         class_names = {"left": "Left hand", "right": "Right hand"}
-        for raw_value in value_editor.unresolved_values():
+        unresolved = value_editor.unresolved_values()
+        unexpected = [value for value in unresolved if value not in class_names]
+        if unexpected:
+            raise RuntimeError(
+                "Walkthrough fixture exposed unexpected unresolved label value(s): "
+                + ", ".join(unexpected)
+            )
+        for raw_value in unresolved:
             value_editor.set_value_decision(
                 raw_value,
                 role="stimulus",
                 use="class",
-                class_name=class_names.get(raw_value, raw_value),
+                class_name=class_names[raw_value],
             )
 
     for index in range(dialog.event_tree.topLevelItemCount()):
@@ -407,6 +414,7 @@ def apply_replay_review_choices(
         ):
             set_tree_cell(dialog.event_tree, event_item, 2, "Class cue")
 
+    dialog._refresh_pairing_status()
     dialog_result = dialog.get_result()
     choices = dialog_result.get("choices", {})
     if not isinstance(choices, dict):

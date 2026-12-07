@@ -3,7 +3,6 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Mapping
 from contextlib import nullcontext
-from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -35,7 +34,6 @@ from PyQt6.QtWidgets import (
 
 import scripts.validation.capture_human_like_product_walkthrough as walkthrough_module
 import scripts.validation.human_like_walkthrough.capture as walkthrough_capture
-import scripts.validation.human_like_walkthrough.contract as walkthrough_contract
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
@@ -459,80 +457,6 @@ class _DatasetPanelStub(QWidget):
 class _WindowStub:
     def __init__(self) -> None:
         self.dataset_panel = _DatasetPanelStub()
-
-
-def test_required_phases_are_the_exact_unique_capture_sequence() -> None:
-    expected = (
-        "app_startup",
-        "main_window_initial_state",
-        "data_source_selection",
-        "data_interpretation_select_source",
-        "data_interpretation_scan_result",
-        "data_interpretation_preview",
-        "data_interpretation_confirm_metadata_labels",
-        "data_interpretation_review_and_import",
-        "data_interpretation_decisions",
-        "data_interpretation_apply",
-        "data_interpretation_save_recipe",
-        "data_interpretation_reload_recipe",
-        "data_interpretation_reapply_recipe",
-        "preprocessing_loaded",
-        "preprocessing",
-        "preprocessing_locked",
-        "epoch_creation",
-        "dataset_generation",
-        "training_readiness",
-        "evaluation_visualization_saliency_readiness",
-        "visualization_readiness",
-        *walkthrough_contract.ASSISTANT_REQUIRED_PHASES,
-        "reset_new_session_boundary",
-        "error_recovery",
-    )
-
-    assert len(expected) == 41
-    assert len(dict.fromkeys(expected)) == len(expected)
-    assert expected == REQUIRED_PHASES
-
-
-def test_product_walkthrough_screenshot_manifest_excludes_eval_dashboard() -> None:
-    assert "eval_dashboard" not in SCREENSHOT_NAMES
-    assert "20-eval-dashboard.png" not in SCREENSHOT_NAMES.values()
-
-
-@pytest.mark.parametrize("failure", [None, "undeclared", "missing", "mismatch"])
-def test_phase_alias_preserves_observations_and_rejects_unbacked_aliases(failure):
-    source = {
-        "phase": "data_source_selection",
-        "screenshot": "source.png",
-        "visible_text": ["Source"],
-        "button_state": [{"text": "Next", "enabled": True}],
-        "workflow_state": {"loaded": False},
-    }
-    phases = [] if failure == "missing" else [source]
-    original = deepcopy(phases)
-    phase = (
-        "unknown" if failure == "undeclared" else "data_interpretation_select_source"
-    )
-    screenshot = "other.png" if failure == "mismatch" else "source.png"
-    notes = {"active_step": "Select Source"}
-    expected = pytest.raises(RuntimeError) if failure else nullcontext()
-    with expected:
-        walkthrough_module.append_phase_alias(phases, phase, screenshot, notes)
-    if failure:
-        assert phases == original
-        return
-    assert phases == [
-        source,
-        {
-            **source,
-            "phase": phase,
-            "alias_of": "data_source_selection",
-            "notes": notes,
-        },
-    ]
-    alias = phases[-1]
-    for key in ("visible_text", "button_state", "workflow_state"):
-        assert alias[key] is not source[key]
 
 
 @pytest.mark.parametrize(
@@ -2559,7 +2483,7 @@ def test_workflow_contract_accepts_recipe_replay_with_a_cleared_session_boundary
 def test_workflow_contract_accepts_safe_review_with_skipped_unconfirmed_apply() -> None:
     phases = [
         {
-            "phase": "data_interpretation_decisions",
+            "phase": "data_interpretation_apply",
             "workflow_state": {},
             "notes": {
                 "reviewed_validation": {"decision": "safe"},
@@ -2573,7 +2497,7 @@ def test_workflow_contract_accepts_safe_review_with_skipped_unconfirmed_apply() 
 
     failures = build_workflow_contract_failures(phases)
 
-    assert not any("data_interpretation_decisions" in failure for failure in failures)
+    assert not any("unconfirmed Apply" in failure for failure in failures)
 
 
 @pytest.mark.parametrize(
@@ -2597,7 +2521,7 @@ def test_workflow_contract_rejects_safe_review_without_a_skipped_probe_marker(
         notes["unconfirmed_apply"] = unconfirmed_apply
     phases = [
         {
-            "phase": "data_interpretation_decisions",
+            "phase": "data_interpretation_apply",
             "workflow_state": {},
             "notes": notes,
         }
@@ -2613,7 +2537,7 @@ def test_workflow_contract_accepts_rejected_unconfirmed_apply_for_review_needing
 ):
     phases = [
         {
-            "phase": "data_interpretation_decisions",
+            "phase": "data_interpretation_apply",
             "workflow_state": {},
             "notes": {
                 "reviewed_validation": {"decision": "needs_confirmation"},
@@ -2630,7 +2554,7 @@ def test_workflow_contract_accepts_rejected_unconfirmed_apply_for_review_needing
 
     failures = build_workflow_contract_failures(phases)
 
-    assert not any("data_interpretation_decisions" in failure for failure in failures)
+    assert not any("confirmation_required Apply" in failure for failure in failures)
 
 
 def test_workflow_contract_requires_observed_training_completion() -> None:
@@ -3972,7 +3896,10 @@ def test_apply_review_choices_uses_visible_file_pairing_controls(qtbot) -> None:
     )
 
 
-def test_apply_review_choices_resolves_walkthrough_event_values(qtbot) -> None:
+@pytest.mark.parametrize("other_value", ["right", "movement-artifact"])
+def test_apply_review_choices_checks_walkthrough_event_values(
+    qtbot, other_value
+) -> None:
     label_path = "/tmp/source/events.tsv"
     dialog = DataInterpretationPreviewDialog(
         parent=None,
@@ -4005,11 +3932,11 @@ def test_apply_review_choices_resolves_walkthrough_event_values(qtbot) -> None:
                             "decision": "unresolved",
                             "count": 5,
                         },
-                        "right": {
+                        other_value: {
                             "role": "unknown",
                             "keep_event": None,
                             "use_as_class": None,
-                            "suggested_name": "right",
+                            "suggested_name": other_value,
                             "decision": "unresolved",
                             "count": 5,
                         },
@@ -4021,7 +3948,12 @@ def test_apply_review_choices_resolves_walkthrough_event_values(qtbot) -> None:
     )
     qtbot.addWidget(dialog)
     assert dialog.event_value_editor is not None
-    assert dialog.event_value_editor.unresolved_values() == ["left", "right"]
+    assert dialog.event_value_editor.unresolved_values() == ["left", other_value]
+    if other_value != "right":
+        with pytest.raises(RuntimeError, match=other_value):
+            apply_review_choices(dialog)
+        assert dialog.event_value_editor.unresolved_values() == ["left", other_value]
+        return
 
     apply_review_choices(dialog)
 

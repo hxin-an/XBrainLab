@@ -205,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
                     widget.deleteLater()
                     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
                     app.processEvents()
-            _write_readme(staging_dir)
+            _write_readme(staging_dir, selected_surfaces)
             source_identity_at_end = collect_source_identity(ROOT, refresh=True)
             if source_identity_at_start.get(
                 "source_digest"
@@ -2051,63 +2051,12 @@ def _visible_control_text(widget: QWidget) -> list[str]:
     return list(dict.fromkeys(texts))
 
 
-def _write_readme(output_dir: Path = DEFAULT_OUTPUT_DIR) -> None:
+def _write_readme(output_dir: Path, selected_surfaces: list[str]) -> None:
+    links = [f"- [{filename}]({filename})" for filename in selected_surfaces]
     (output_dir / "README.md").write_text(
         "# App Polish Screenshots\n\n"
-        "status: generated focused UI review evidence\n"
-        "generator: `scripts/validation/capture_ui_polish_surfaces.py`\n"
-        "platform and requested scale: see `app-polish-evidence.json`\n"
-        "supports: current visual state for adaptive assistant setup, active-turn, "
-        "and runtime recovery surfaces, plus model selection, data splitting, "
-        "and evaluation metrics table polish\n"
-        "does_not_support: end-to-end training quality, human desktop "
-        "acceptance, or long-running runtime behavior\n"
-        "next_human_or_runtime_gate: open the same dialogs in the Windows "
-        "desktop app during manual acceptance\n\n"
-        "Focused current screenshots for manual review of surfaces that are not "
-        "fully represented by the Data Import wizard artifacts. Regenerate the "
-        "complete set with:\n\n"
-        "```bash\n"
-        "QT_QPA_PLATFORM=offscreen poetry run -- python "
-        "scripts/validation/capture_ui_polish_surfaces.py\n"
-        "```\n\n"
-        "Regenerate only the narrow assistant evidence with:\n\n"
-        "```bash\n"
-        "QT_QPA_PLATFORM=offscreen poetry run -- python "
-        "scripts/validation/capture_ui_polish_surfaces.py "
-        "--only assistant-setup-required-narrow.png "
-        "--only assistant-active-turn-narrow.png "
-        "--only assistant-loading.png "
-        "--only assistant-failed.png "
-        "--only assistant-recovery-loading.png\n"
-        "```\n\n"
-        "- `model-selection-dialog.png`\n"
-        "- `training-setting-dialog.png`\n"
-        "- `preprocess-rereference-dialog.png`\n"
-        "- `preprocess-filtering-default.png`\n"
-        "- `preprocess-filtering-notch-only.png`\n"
-        "- `preprocess-epoching-internal-events-dialog.png`\n"
-        "- `preprocess-epoching-bids-interval-duration-dialog.png`\n"
-        "- `data-splitting-dialog.png` (product default size; scroll fallback)\n"
-        "- `data-splitting-dialog-narrow.png` (752 x 700 full reflow)\n"
-        "- `data-splitting-preview-dialog.png`\n"
-        "- `assistant-setup-required-narrow.png` (320 x 650, setup-required "
-        "recovery)\n"
-        "- `assistant-active-turn-narrow.png` (420 x 650, adaptive active-turn "
-        "processing)\n"
-        "- `assistant-loading.png` (420 x 650, inline runtime loading)\n"
-        "- `assistant-failed.png` (420 x 650, unavailable recovery action)\n"
-        "- `assistant-recovery-loading.png` (420 x 650, retry in progress)\n"
-        "- `saliency-setting-dialog.png`\n"
-        "- `saliency-setting-single-method.png`\n"
-        "- `saliency-setting-empty-state.png`\n"
-        "- `set-montage-dialog.png`\n"
-        "- `electrode-layout-bids-summary.png`\n"
-        "- `electrode-layout-bids-picker.png`\n"
-        "- `evaluation-controls-panel.png`\n"
-        "- `evaluation-metrics-table.png`\n"
-        "- `training-history-few-rows.png` (completed runs; Start enabled)\n"
-        "- `training-history-many-rows.png` (active run; Stop enabled)\n",
+        "The [capture manifest](app-polish-evidence.json) records the platform, "
+        "scale and checks for this run.\n\n" + "\n".join(links) + "\n",
         encoding="utf-8",
     )
 

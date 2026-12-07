@@ -61,7 +61,6 @@ nav:
       - Assistant 現況: architecture/agent.md
   - 驗證:
       - 驗證策略: validation/README.md
-      - Assistant 判分工程校準: validation/assistant_benchmark_calibration.md
   - 產品方向:
       - Roadmap: planning/roadmap.md
       - 目標總覽: target/README.md

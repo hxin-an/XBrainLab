@@ -138,6 +138,17 @@ def test_verified_capture_atomically_replaces_previous_directory(
         (
             reviews.build_assistant_dock_contract_review,
             "empty_state",
+            "open_close",
+            [
+                {"step": "open-1", "visible": True},
+                {"step": "close-1", "visible": True},
+                {"step": "open-2", "visible": True},
+                {"step": "close-2", "visible": False},
+            ],
+        ),
+        (
+            reviews.build_assistant_dock_contract_review,
+            "empty_state",
             "assistant_dock.dock_width",
             35,
         ),
@@ -259,6 +270,7 @@ def test_published_walkthrough_requires_the_observed_summary(
     ("mutation", "reason"),
     [
         ("phase-order", "phase sequence"),
+        ("reused-frame", "reused a screenshot"),
         ("failed-epoch", "did not succeed"),
         ("active-after-close", "Qt thread pool still active"),
         ("capture-fingerprint", "not bound to one source identity"),
@@ -275,6 +287,8 @@ def test_published_artifact_rejects_forged_claims(captured_run, mutation, reason
     run = deepcopy(captured_run)
     if mutation == "phase-order":
         run["phases"].reverse()
+    elif mutation == "reused-frame":
+        run["phases"][1]["screenshot"] = run["phases"][0]["screenshot"]
     elif mutation == "failed-epoch":
         phase = next(row for row in run["phases"] if row["phase"] == "epoch_creation")
         phase["notes"]["epoch"]["ok"] = False

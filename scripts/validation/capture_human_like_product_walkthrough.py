@@ -93,7 +93,7 @@ from scripts.validation.human_like_walkthrough.contract import (
     build_artifact_contract,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
-    apply_replay_review_choices,
+    apply_review_choices,
     geometry_int_list,
     pairing_rows,
     review_summary_rows,
@@ -258,21 +258,17 @@ REQUIRED_PHASES = (
     "app_startup",
     "main_window_initial_state",
     "data_source_selection",
-    "data_interpretation_select_source",
     "data_interpretation_scan_result",
     "data_interpretation_preview",
     "data_interpretation_confirm_metadata_labels",
     "data_interpretation_review_and_import",
-    "data_interpretation_decisions",
     "data_interpretation_apply",
-    "data_interpretation_save_recipe",
     "data_interpretation_reload_recipe",
     "data_interpretation_reapply_recipe",
     "preprocessing_loaded",
     "preprocessing",
     "preprocessing_locked",
     "epoch_creation",
-    "dataset_generation",
     "training_readiness",
     "evaluation_visualization_saliency_readiness",
     "visualization_readiness",
@@ -281,13 +277,6 @@ REQUIRED_PHASES = (
     "error_recovery",
 )
 
-PHASE_ALIASES = {
-    "data_interpretation_select_source": "data_source_selection",
-    "data_interpretation_apply": "data_interpretation_decisions",
-    "data_interpretation_save_recipe": "data_interpretation_decisions",
-    "dataset_generation": "epoch_creation",
-    "assistant_repeated_open_close": "assistant_empty_state",
-}
 
 ARTIFACT_CLAIMS = (
     "Automated Qt evidence covers the declared product workflow phases and visible state contracts.",
@@ -561,7 +550,6 @@ def _build_artifact_run_manifest(
             ],
         },
         "screenshots": screenshots,
-        "phase_aliases": dict(PHASE_ALIASES),
         "claims": list(ARTIFACT_CLAIMS),
         "limitations": list(ARTIFACT_LIMITATIONS),
         "screenshot_sha256": hashes,
@@ -859,15 +847,6 @@ def _run_walkthrough_steps(
             "eeg_files": len(scan_payload["scan_result"]["eeg_files"]),
             "label_carriers": len(scan_payload["scan_result"]["label_carriers"]),
             "ui_geometry": sanitize(wizard_tables(dialog, app)),
-        },
-    )
-    append_phase_alias(
-        phases,
-        "data_interpretation_select_source",
-        screenshots["source_selection"],
-        {
-            "active_step": active_dialog_step(dialog),
-            "selected_source": sanitize_path(str(source_path)),
         },
     )
     show_dialog_step(dialog, "Load Labels", app)
@@ -1174,33 +1153,19 @@ def _run_walkthrough_steps(
     open_workflow_panel(window, 0)
     app.processEvents()
     capture_step(
-        "data_interpretation_decisions",
+        "data_interpretation_apply",
         "applied",
         notes={
             "safe": safe_probe,
             "reviewed_validation": reviewed_validation_payload["validation_decision"],
             "blocked": blocked_probe,
             "unconfirmed_apply": unconfirmed_apply,
-            "ui_geometry": dataset_page_geometry(window),
-        },
-    )
-    append_phase_alias(
-        phases,
-        "data_interpretation_apply",
-        screenshots["applied"],
-        {
             "validation": command_summary(reviewed_validation),
             "applied": command_summary(apply_confirmed),
             "recipe": command_summary(save_recipe),
             "strict_review_handoff": reviewed_handoff,
             "ui_geometry": dataset_page_geometry(window),
         },
-    )
-    append_phase_alias(
-        phases,
-        "data_interpretation_save_recipe",
-        screenshots["applied"],
-        {"recipe": command_summary(save_recipe)},
     )
     reload_dialog = DataInterpretationPreviewDialog(
         window.dataset_panel,
@@ -1354,16 +1319,6 @@ def _run_walkthrough_steps(
             "split_handoff": split_handoff,
         },
     )
-    append_phase_alias(
-        phases,
-        "dataset_generation",
-        screenshots["dataset_ready"],
-        {
-            "dataset": command_summary(dataset),
-            "split_handoff": split_handoff,
-        },
-    )
-
     configure_training = execute_recorded(
         service,
         ConfigureTrainingCommand(
@@ -1570,29 +1525,6 @@ def run_chatpanel_walkthrough(
         tool_transcript,
         dependencies=dependencies,
     )
-
-
-def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
-    """Apply deterministic human-like review choices to the wizard."""
-    apply_replay_review_choices(dialog)
-    editor = dialog.event_value_editor
-    if editor is not None and editor.has_rows():
-        unresolved = set(editor.unresolved_values())
-        expected_values = {"left", "right"}
-        unexpected = sorted(unresolved - expected_values, key=str.casefold)
-        if unexpected:
-            raise RuntimeError(
-                "Walkthrough fixture exposed unexpected unresolved label value(s): "
-                + ", ".join(unexpected)
-            )
-        for raw_value in sorted(unresolved, key=str.casefold):
-            editor.set_value_decision(
-                raw_value,
-                role="stimulus",
-                use="class",
-                class_name=raw_value,
-            )
-    dialog._refresh_pairing_status()
 
 
 def active_dialog_step(dialog: DataInterpretationPreviewDialog) -> str:
@@ -1828,37 +1760,6 @@ def command_summary(result: CommandResult) -> dict[str, Any]:
         "changed_state": result.changed_state.to_dict(),
         "diagnostics_keys": sorted(result.diagnostics.keys()),
     }
-
-
-def append_phase_alias(
-    phases: list[dict[str, Any]],
-    phase: str,
-    screenshot: str,
-    notes: dict[str, Any],
-) -> None:
-    """Append an additional acceptance phase backed by an existing screenshot."""
-    alias_of = PHASE_ALIASES.get(phase)
-    if alias_of is None:
-        raise RuntimeError(f"Undeclared walkthrough phase alias: {phase}")
-    source_phase = next(
-        (item for item in phases if item.get("phase") == alias_of),
-        None,
-    )
-    if source_phase is None or source_phase.get("screenshot") != screenshot:
-        raise RuntimeError(
-            f"Walkthrough phase alias {phase} is not backed by {alias_of}."
-        )
-    phases.append(
-        {
-            "phase": phase,
-            "alias_of": alias_of,
-            "screenshot": screenshot,
-            "visible_text": list(source_phase.get("visible_text", [])),
-            "button_state": list(source_phase.get("button_state", [])),
-            "workflow_state": dict(source_phase.get("workflow_state", {})),
-            "notes": notes,
-        }
-    )
 
 
 def capture_named(window: QWidget, output_dir: Path, key: str) -> str:
@@ -3164,7 +3065,9 @@ def build_pass_fail_summary(
             failed.append(f"missing phase: {required}")
     if phase_names != REQUIRED_PHASES:
         failed.append("phase sequence does not match the canonical ordered tuple")
-    failed.extend(_phase_alias_failures(phases))
+    phase_screenshots = [phase.get("screenshot") for phase in phases]
+    if len(phase_screenshots) != len(set(phase_screenshots)):
+        failed.append("distinct walkthrough phases reused a screenshot")
     if ui_quality_review["automated_checks_passed"] is not True:
         failed.append("ui quality review did not pass")
     for row in ui_quality_review["screenshot_review"]:
@@ -3187,39 +3090,6 @@ def build_pass_fail_summary(
         "human_desktop_acceptance": "not performed",
         "resource_smoke": resource_smoke,
     }
-
-
-def _phase_alias_failures(phases: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Require shared screenshots to be represented as declared logical aliases."""
-    by_name = {str(item.get("phase") or ""): item for item in phases}
-    failures: list[str] = []
-    for alias, source in PHASE_ALIASES.items():
-        alias_phase = by_name.get(alias)
-        source_phase = by_name.get(source)
-        if alias_phase is None or source_phase is None:
-            continue
-        if alias_phase.get("alias_of") != source:
-            failures.append(f"{alias} is missing its declared phase alias: {source}")
-        if alias_phase.get("screenshot") != source_phase.get("screenshot"):
-            failures.append(f"{alias} does not reuse the {source} screenshot")
-        for field in ("visible_text", "button_state", "workflow_state"):
-            if alias_phase.get(field) != source_phase.get(field):
-                failures.append(f"{alias} does not reuse {source} {field}")
-
-    screenshot_owners: dict[str, str] = {}
-    for phase in phases:
-        phase_name = str(phase.get("phase") or "")
-        screenshot = str(phase.get("screenshot") or "")
-        if not screenshot:
-            continue
-        owner = screenshot_owners.setdefault(screenshot, phase_name)
-        if owner == phase_name:
-            continue
-        if PHASE_ALIASES.get(phase_name) != owner:
-            failures.append(
-                f"{phase_name} reuses {owner} screenshot without a declared alias"
-            )
-    return failures
 
 
 def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
@@ -3311,8 +3181,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
             "reapply",
         ),
         "preprocessing": ("preprocess",),
-        "epoch_creation": ("epoch",),
-        "dataset_generation": ("dataset",),
+        "epoch_creation": ("epoch", "dataset"),
         "training_readiness": ("training", "train"),
         "evaluation_visualization_saliency_readiness": (
             "evaluate",
@@ -3336,7 +3205,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
     require_strict_review_handoff("data_interpretation_reapply_recipe")
     require_recipe_replay_fresh_session("data_interpretation_reapply_recipe")
     require_state("epoch_creation", ("epoch", "exists"), "did not produce epochs")
-    split_phase = by_name.get("dataset_generation")
+    split_phase = by_name.get("epoch_creation")
     split_state = (
         split_phase.get("workflow_state", {}).get("dataset", {})
         if split_phase is not None
@@ -3364,8 +3233,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
     )
     if not split_saved:
         failures.append(
-            "dataset_generation did not preserve a previewed, saved, "
-            "unmaterialized split"
+            "epoch_creation did not preserve a previewed, saved, unmaterialized split"
         )
     require_state(
         "training_readiness",
@@ -3396,7 +3264,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
         "did not produce evaluation results",
     )
 
-    interpretation_phase = by_name.get("data_interpretation_decisions")
+    interpretation_phase = by_name.get("data_interpretation_apply")
     if interpretation_phase is not None:
         notes = interpretation_phase.get("notes") or {}
         reviewed_validation = notes.get("reviewed_validation")
@@ -3412,7 +3280,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
                 "status": "not_applicable",
             }:
                 failures.append(
-                    "data_interpretation_decisions safe review must record an "
+                    "data_interpretation_apply safe review must record an "
                     "unexecuted unconfirmed Apply marker"
                 )
         elif reviewed_decision == "needs_confirmation":
@@ -3424,17 +3292,17 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
                 != "confirmation_required"
             ):
                 failures.append(
-                    "data_interpretation_decisions needs_confirmation review did "
+                    "data_interpretation_apply needs_confirmation review did "
                     "not preserve the confirmation_required Apply boundary"
                 )
         elif reviewed_decision == "blocked":
             failures.append(
-                "data_interpretation_decisions recorded a blocked reviewed "
+                "data_interpretation_apply recorded a blocked reviewed "
                 "validation instead of stopping before Apply"
             )
         else:
             failures.append(
-                "data_interpretation_decisions is missing a supported reviewed "
+                "data_interpretation_apply is missing a supported reviewed "
                 "validation decision"
             )
 
@@ -4283,8 +4151,6 @@ def _validate_artifact_run_manifest(
         or not str(environment.get("scale_factor") or "")
     ):
         return False, "artifact run environment/viewport binding is incomplete"
-    if run.get("phase_aliases") != PHASE_ALIASES:
-        return False, "artifact run phase aliases do not match the walkthrough contract"
     if run.get("claims") != list(ARTIFACT_CLAIMS):
         return False, "artifact run claims are missing or unsupported"
     if run.get("limitations") != list(ARTIFACT_LIMITATIONS):

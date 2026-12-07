@@ -21,7 +21,7 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     walkthrough_recipe_source,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
-    apply_replay_review_choices,
+    apply_review_choices,
     pairing_rows,
     review_summary_rows,
     source_event_field_matches,
@@ -80,7 +80,7 @@ def test_source_projection_preserves_artifact_paths_and_scrubs_nested_fixture_ke
         assert "<walkthrough_recipe_bundle>" in clean["failure_reason"]
 
 
-def test_apply_replay_review_choices_only_changes_visible_matching_controls(
+def test_apply_review_choices_only_changes_visible_matching_controls(
     qtbot,
 ) -> None:
     dialog = DataInterpretationPreviewDialog(
@@ -115,7 +115,7 @@ def test_apply_replay_review_choices_only_changes_visible_matching_controls(
     assert isinstance(role_selector, QComboBox)
     assert role_selector.currentData() == "class label candidate"
 
-    apply_replay_review_choices(dialog)
+    apply_review_choices(dialog)
 
     visible_selector = dialog._eeg_label_widgets["sub-01_task-mi_run-2_raw.fif"]
     assert isinstance(visible_selector, QComboBox)
@@ -128,7 +128,7 @@ def test_apply_replay_review_choices_only_changes_visible_matching_controls(
     ]
     assert "target_file" not in label_choice
     assert dialog.get_result()["choices"].get("selected_eeg_files") is None
-    replay_choices = apply_replay_review_choices(dialog)
+    replay_choices = apply_review_choices(dialog)
     assert replay_choices["selected_eeg_files"] == [
         "/tmp/source/sub-01_task-mi_run-2_raw.fif"
     ]
@@ -139,7 +139,7 @@ def test_apply_replay_review_choices_only_changes_visible_matching_controls(
     assert dialog.get_result()["choices"].get("event_roles", {}) == {}
 
 
-def test_apply_replay_review_choices_completes_observed_label_values(qtbot) -> None:
+def test_apply_review_choices_completes_observed_label_values(qtbot) -> None:
     decisions = {
         value: {
             "role": "unknown",
@@ -176,7 +176,7 @@ def test_apply_replay_review_choices_completes_observed_label_values(qtbot) -> N
     )
     qtbot.addWidget(dialog)
 
-    replay_choices = apply_replay_review_choices(dialog)
+    replay_choices = apply_review_choices(dialog)
 
     value_decisions = replay_choices["label_carrier_choices"]["/tmp/source/events.tsv"][
         "value_decisions"

@@ -6,7 +6,7 @@ from typing import Any
 
 from XBrainLab.product_language import ASSISTANT_CANCELLED_MESSAGE
 
-ASSISTANT_EVIDENCE_CONTRACT_VERSION = 17
+ASSISTANT_EVIDENCE_CONTRACT_VERSION = 18
 ASSISTANT_STANDARD_DOCK_WIDTH = 420
 ASSISTANT_NARROW_DOCK_WIDTH = 320
 
@@ -79,7 +79,6 @@ ASSISTANT_REQUIRED_PHASES = (
     "assistant_runtime_recovery_loading",
     "assistant_runtime_ready",
     "assistant_empty_state",
-    "assistant_repeated_open_close",
     "assistant_normal_message",
     "assistant_processing_state",
     "assistant_idle_after_stop",

@@ -663,6 +663,25 @@ def build_assistant_dock_contract_review(
             findings.append(
                 "assistant_empty_state does not exclusively show the empty-state surface"
             )
+        if phase_name == "assistant_empty_state":
+            states = (phase.get("notes") or {}).get("open_close")
+            expected = (
+                ("open-1", True),
+                ("close-1", False),
+                ("open-2", True),
+                ("close-2", False),
+            )
+            if (
+                not isinstance(states, list)
+                or len(states) != len(expected)
+                or any(
+                    not isinstance(state, dict)
+                    or state.get("step") != step
+                    or state.get("visible") is not visible
+                    for state, (step, visible) in zip(states, expected, strict=True)
+                )
+            ):
+                findings.append("Assistant dock did not show and hide in both cycles")
         runtime = (phase.get("notes") or {}).get("assistant_runtime", {})
         runtime = runtime if isinstance(runtime, dict) else {}
         runtime_phase = str(runtime.get("phase") or "")

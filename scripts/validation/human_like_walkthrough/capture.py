@@ -444,7 +444,7 @@ def _capture_runtime_states(
         output_dir=output_dir,
         dependencies=dependencies,
     )
-    empty_screenshot = _capture_phase(
+    _capture_phase(
         "assistant_empty_state",
         "assistant_empty",
         {"open_close": open_close_states},
@@ -457,18 +457,6 @@ def _capture_runtime_states(
         output_dir=output_dir,
         dependencies=dependencies,
     )
-    repeated_open_close_phase = _chat_phase(
-        "assistant_repeated_open_close",
-        empty_screenshot,
-        panel,
-        service,
-        {"open_close": open_close_states},
-        dock=dock,
-        controller=controller,
-        dependencies=dependencies,
-    )
-    repeated_open_close_phase["alias_of"] = "assistant_empty_state"
-    phases.append(repeated_open_close_phase)
 
 
 def _drive_settings_recovery(
@@ -1108,7 +1096,7 @@ def _capture_phase(
     output_dir: Path,
     dependencies: AssistantCaptureDependencies,
     capture_target: QWidget | None = None,
-) -> str:
+) -> None:
     phase_notes = dict(notes)
     screenshot = _capture_screenshot(
         capture_target if capture_target is not None else dock,
@@ -1166,7 +1154,6 @@ def _capture_phase(
             dependencies=dependencies,
         )
     )
-    return screenshot
 
 
 def _observed_full_window_status(

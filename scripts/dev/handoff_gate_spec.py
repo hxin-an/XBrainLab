@@ -595,21 +595,6 @@ _GATE_SPECS = (
         required_artifact_paths=("ui/reviewer-fixes",),
     ),
     GateSpec(
-        check_id="dataset-narrow",
-        section="5",
-        argv=(
-            *_PRLIMIT,
-            *_POETRY_EXEC,
-            "python",
-            "scripts/validation/capture_dataset_narrow_walkthrough.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/dataset-narrow",
-        ),
-        timeout_seconds=900,
-        environment=_QT,
-        required_artifact_paths=("ui/dataset-narrow",),
-    ),
-    GateSpec(
         check_id="visualization-render",
         section="5",
         argv=(

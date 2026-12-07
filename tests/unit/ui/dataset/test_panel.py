@@ -19,6 +19,8 @@ from PyQt6.QtWidgets import (
 
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
+from XBrainLab.ui.chat.panel import ChatPanel
+from XBrainLab.ui.components.info_panel_service import InfoPanelService
 from XBrainLab.ui.panels.dataset.actions import (
     DatasetActionHandler,
     DatasetTableRowIdentity,
@@ -117,12 +119,14 @@ def dataset_publication(
 def dataset_shell_with_assistant(
     qtbot,
     *,
+    study: Study | None = None,
     shell_width: int = NARROW_FIXED_SIDEBAR_SHELL_WIDTH,
     shell_height: int = 800,
     assistant_width: int = 320,
 ) -> tuple[QMainWindow, DatasetPanel, QDockWidget]:
     window = QMainWindow()
-    cast(Any, window).study = MagicMock()
+    cast(Any, window).study = study
+    cast(Any, window).info_service = InfoPanelService()
 
     central_widget = QWidget(window)
     central_layout = QVBoxLayout(central_widget)
@@ -137,9 +141,11 @@ def dataset_shell_with_assistant(
     window.setCentralWidget(central_widget)
     status_bar = window.statusBar()
     assert status_bar is not None
-    status_bar.showMessage("Dataset")
+    status_bar.show()
     assistant_dock = QDockWidget("XBrainLab Assistant", window)
-    assistant_dock.setWidget(QWidget(assistant_dock))
+    chat_panel = ChatPanel()
+    chat_panel.set_runtime_state("ready")
+    assistant_dock.setWidget(chat_panel)
     assistant_dock.setFixedWidth(assistant_width)
     window.addDockWidget(
         Qt.DockWidgetArea.RightDockWidgetArea,
@@ -258,138 +264,97 @@ def assert_fixed_summary_sidebar(panel: DatasetPanel) -> None:
     )
 
 
-def test_dataset_panel_empty_state_fits_840_shell_with_320_assistant_dock(
-    qtbot,
-):
-    _window, panel, assistant_dock = dataset_shell_with_assistant(qtbot)
-
-    assert assistant_dock.isVisible()
-    assert assistant_dock.width() == 320
-    assert panel.data_surface.currentWidget() is panel.empty_state
-    assert_fixed_summary_sidebar(panel)
-    assert_widget_fits_panel(panel.content_column, panel)
-    assert_widget_fits_panel(panel.sidebar, panel)
-    assert_widget_fits_panel(panel.empty_state_title, panel)
-    assert_wrapped_label_fits(panel.empty_state_title)
-    for button in (
-        panel.sidebar.import_btn,
-        panel.sidebar.reload_recipe_btn,
-        panel.sidebar.chan_select_btn,
-    ):
-        assert button.isVisibleTo(panel)
-        assert_widget_fits_panel(button, panel)
-    assert_dataset_horizontal_scroll_is_absent(panel)
-
-
-def test_dataset_panel_loaded_summary_fits_840_shell_with_320_assistant_dock(
-    qtbot,
-):
-    _window, panel, assistant_dock = dataset_shell_with_assistant(qtbot)
-    data = loaded_data_stub("sub-01_task-mi_run-01_eeg.fif")
-    data.is_raw.return_value = False
-    data.get_epochs_length.return_value = 120
-    data.get_epoch_duration.return_value = 250
-    data.get_sfreq.return_value = 250
-    data.get_event_summary.return_value = {
-        "available": True,
-        "count": 120,
-        "labels": ["left", "right"],
-    }
-    panel.sidebar.info_panel.update_info(
-        preprocessed_data_list=[detached_summary_row()]
-    )
-    qtbot.wait(10)
-
-    assert assistant_dock.isVisible()
-    assert assistant_dock.width() == 320
-    assert_fixed_summary_sidebar(panel)
-    assert_widget_fits_panel(panel.content_column, panel)
-    assert_widget_fits_panel(panel.sidebar, panel)
-    assert_widget_fits_scroll_width(
-        panel.sidebar.info_panel,
-        panel.sidebar.scroll_area,
-    )
-    assert_info_cells_fit(panel.sidebar.info_panel)
-    assert_dataset_horizontal_scroll_is_absent(panel)
-
-
 @pytest.mark.parametrize(
     ("shell_width", "assistant_width"),
-    [
-        pytest.param(
-            NARROW_FIXED_SIDEBAR_SHELL_WIDTH,
-            320,
-            id="narrow-fixed-sidebar",
-        ),
-        pytest.param(1024, 420, id="standard-assistant-compact-workflow"),
-        pytest.param(1280, 420, id="standard-assistant-full-workflow"),
-    ],
+    [(840, 320), (960, 320), (1024, 420), (1280, 320), (1280, 420)],
 )
+@pytest.mark.parametrize("shell_height", [520, 800])
 @pytest.mark.parametrize("logical_scale", [1.0, 1.25, 1.5])
+@pytest.mark.parametrize("loaded", [False, True], ids=["empty", "loaded"])
 def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
-    qtbot,
-    shell_width,
-    assistant_width,
-    logical_scale,
+    qtbot, shell_width, assistant_width, shell_height, logical_scale, loaded
 ):
+    """Exercise the dock, table and summary with an actual Study publication."""
+    import mne
+    import numpy as np
+
+    from XBrainLab.backend.dataset.recording import Raw
+
+    study = Study()
+    filename = "sub-01_task-mi_run-01_eeg.fif"
+    if loaded:
+        epochs = mne.EpochsArray(
+            np.zeros((2, 2, 100)),
+            mne.create_info(["C3", "C4"], 250.0, ch_types="eeg"),
+            events=np.array([[100, 0, 1], [200, 0, 2]]),
+            event_id={"left": 1, "right": 2},
+            tmin=-0.2,
+            verbose="ERROR",
+        )
+        recording = Raw(filename, epochs)
+        recording.set_subject_name("S01")
+        recording.set_session_name("session-01")
+        study.set_loaded_data_list([recording], force_update=True)
+
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     original_font = QFont(app.font())
     scaled_font = QFont(original_font)
     scaled_font.setPointSizeF(original_font.pointSizeF() * logical_scale)
     app.setFont(scaled_font)
-    window = None
+    window = runtime = None
     try:
         window, panel, assistant_dock = dataset_shell_with_assistant(
             qtbot,
+            study=study,
             shell_width=shell_width,
+            shell_height=shell_height,
             assistant_width=assistant_width,
         )
+        runtime = application_ui_runtime(window)
+        assert runtime is not None
+        assert cast(Any, window).info_service.render_publication(
+            runtime.get_view_publication()
+        )
+        panel.update_panel()
+        assert assistant_dock.isVisible()
         assert assistant_dock.width() == assistant_width
+        chat = assistant_dock.widget()
+        assert isinstance(chat, ChatPanel)
+        assert chat.transcript_view.horizontalScrollBar().maximum() == 0
+        assert_fixed_summary_sidebar(panel)
         assert_widget_fits_panel(panel.content_column, panel)
         assert_widget_fits_panel(panel.sidebar, panel)
-        assert_widget_fits_panel(panel.empty_state_title, panel)
-        assert_wrapped_label_fits(panel.empty_state_title)
-
-        data = loaded_data_stub("sub-01_task-mi_run-01_eeg.fif")
-        data.is_raw.return_value = False
-        data.get_epochs_length.return_value = 120
-        data.get_epoch_duration.return_value = 250
-        data.get_sfreq.return_value = 250
-        data.get_event_summary.return_value = {
-            "available": True,
-            "count": 120,
-            "labels": ["left", "right"],
-        }
-        panel.sidebar.info_panel.update_info(
-            preprocessed_data_list=[detached_summary_row()]
-        )
-        panel.table.setRowCount(1)
-        for column, text in enumerate(
-            (
-                data.get_filename(),
-                data.get_subject_name(),
-                data.get_session_name(),
-                str(data.get_nchan()),
-                str(data.get_sfreq()),
-                str(data.get_epochs_length()),
-                "120",
+        assert panel.content_column.geometry().right() < panel.sidebar.geometry().left()
+        if loaded:
+            assert panel.data_surface.currentWidget() is panel.table
+            assert panel.table.rowCount() == 1
+            assert panel.table.item(0, 0).text() == filename
+            assert not panel.table.isColumnHidden(0)
+            viewport = panel.table.viewport()
+            qtbot.waitUntil(
+                lambda: abs(panel.table.horizontalHeader().length() - viewport.width())
+                <= 2
             )
-        ):
-            panel.table.setItem(0, column, QTableWidgetItem(text))
-        panel.data_surface.setCurrentWidget(panel.table)
-        panel._schedule_table_column_fit()
-        qtbot.wait(10)
-        active_info_panel = panel.sidebar.info_panel
-        qtbot.wait(10)
+            for column in range(panel.table.columnCount()):
+                if panel.table.isColumnHidden(column):
+                    continue
+                item = panel.table.item(0, column)
+                cell = panel.table.visualItemRect(item)
+                assert viewport.rect().contains(cell)
+                if (
+                    panel.table.fontMetrics().horizontalAdvance(item.text()) + 12
+                    > cell.width()
+                ):
+                    assert panel.table.textElideMode() == Qt.TextElideMode.ElideRight
+            summary = panel.sidebar.info_panel
+            assert summary.table.item(summary.row_map["Type"], 1).text() == "Epochs"
+            assert_info_cells_fit(summary)
+        else:
+            assert panel.data_surface.currentWidget() is panel.empty_state
+            assert_widget_fits_panel(panel.empty_state_title, panel)
+            assert_wrapped_label_fits(panel.empty_state_title)
 
-        assert_fixed_summary_sidebar(panel)
-        assert active_info_panel.isVisibleTo(panel)
-        assert_widget_fits_scroll_width(
-            active_info_panel,
-            panel.sidebar.scroll_area,
-        )
-        assert_info_cells_fit(active_info_panel)
         for button in (
             panel.sidebar.import_btn,
             panel.sidebar.reload_recipe_btn,
@@ -408,13 +373,14 @@ def test_dataset_panel_empty_and_loaded_summary_scale_matrix(
             vertical_scrollbar.setValue(vertical_scrollbar.maximum())
             qtbot.wait(0)
             assert_widget_fits_scroll_viewport(
-                panel.sidebar.chan_select_btn,
-                panel.sidebar.scroll_area,
+                panel.sidebar.chan_select_btn, panel.sidebar.scroll_area
             )
         assert_dataset_horizontal_scroll_is_absent(panel)
     finally:
         if window is not None:
             window.close()
+        if runtime is not None:
+            runtime.close()
         app.setFont(original_font)
         app.processEvents()
 
@@ -767,12 +733,6 @@ def test_dataset_panel_keeps_data_summary_at_sidebar_top_across_widths(
     mock_main_window.show()
     qtbot.wait(10)
 
-    data = loaded_data_stub("sub-01_task-mi_run-01_eeg.fif")
-    data.get_event_summary.return_value = {
-        "available": True,
-        "count": 4,
-        "labels": ["left"],
-    }
     panel.sidebar.info_panel.update_info(
         loaded_data_list=[
             detached_summary_row(
@@ -817,17 +777,6 @@ def test_dataset_summary_uses_one_vertical_scroll_owner_at_short_high_dpi_shell(
             shell_width=NARROW_FIXED_SIDEBAR_SHELL_WIDTH,
             shell_height=520,
         )
-        data = loaded_data_stub("sub-01_task-mi_run-01_eeg.fif")
-        data.is_raw.return_value = False
-        data.get_epochs_length.return_value = 120
-        data.get_epoch_duration.return_value = 250
-        data.get_sfreq.return_value = 250
-        data.get_event_summary.return_value = {
-            "available": True,
-            "count": 120,
-            "labels": ["left", "right"],
-        }
-
         panel.sidebar.info_panel.update_info(
             preprocessed_data_list=[detached_summary_row()]
         )

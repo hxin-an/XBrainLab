@@ -42,7 +42,6 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "rag-offline",
     "human-like-product",
     "ui-reviewer-fixes",
-    "dataset-narrow",
     "visualization-render",
     "chatpanel-dpi",
     "data-import-wizard-capture",

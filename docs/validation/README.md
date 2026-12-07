@@ -90,10 +90,6 @@ Git／CI identity、exit code、counts、widget可見／enabled、geometry與pix
 
 ## Evidence levels
 
-Assistant 的兩種決策／三層離線判分入口見
-[Benchmark scorer calibration](assistant_benchmark_calibration.md)。它只校準 agent-authored
-Development 合成觀察，不執行模型／工具，也不取代本頁的單輪 candidate gate 或產品驗收。
-
 Harness changes that claim fresh-agent readiness need native new-session evidence, without inherited
 chat or a prompt containing the intended answer. Check instruction/config/skill discovery, task takeover
 and validation selection; for substantial workflow changes also replay one bounded real repair in an

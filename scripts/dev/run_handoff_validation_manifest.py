@@ -58,7 +58,6 @@ _POST_REGRESSION_LANES = (
         "assistant-frontend-contract",
         "human-like-product",
         "ui-reviewer-fixes",
-        "dataset-narrow",
         "visualization-render",
         "chatpanel-dpi",
         "native-lifecycle-tests",

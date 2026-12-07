@@ -840,16 +840,17 @@ def test_app_polish_validator_accepts_cells_hidden_by_horizontal_scroll(
     assert ok is True, reason
 
 
-def test_capture_readme_can_be_written_outside_tracked_artifacts(tmp_path) -> None:
-    _write_readme(tmp_path)
+def test_partial_capture_index_links_only_to_selected_surfaces(tmp_path) -> None:
+    selected = [
+        "assistant-setup-required-narrow.png",
+        "assistant-active-turn-narrow.png",
+    ]
+    _write_readme(tmp_path, selected)
 
     readme = (tmp_path / "README.md").read_text(encoding="utf-8")
-    assert "App Polish Screenshots" in readme
-    assert "human desktop acceptance" in readme
-    assert all(f"`{filename}`" in readme for filename in APP_POLISH_SURFACES)
-    assert "(product default size; scroll fallback)" in readme
-    assert "environment: PyQt offscreen capture" not in readme
-    assert "platform and requested scale: see `app-polish-evidence.json`" in readme
+    assert [line for line in readme.splitlines() if line.startswith("- ")] == [
+        f"- [{name}]({name})" for name in selected
+    ]
 
 
 def test_capture_publish_replaces_manifest_only_after_screenshot_and_readme(
