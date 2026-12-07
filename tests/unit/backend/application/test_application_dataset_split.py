@@ -100,7 +100,8 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     partial_dataset = MagicMock(name="partial_dataset")
     partial_generator = MagicMock(name="partial_generator")
 
-    def fail_after_partial_publication(_datasets, _generator):
+    def fail_after_partial_publication(_datasets, *, force_update):
+        assert force_update
         service.study.data_manager.datasets = [partial_dataset]
         service.study.data_manager.dataset_generator = partial_generator
         raise RuntimeError("dataset publication failed")
@@ -116,8 +117,8 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
             issues=[],
         ),
     )
-    service.pipeline_transaction.publish_datasets = MagicMock(
-        side_effect=fail_after_partial_publication,
+    monkeypatch.setattr(
+        service.study.data_manager, "set_datasets", fail_after_partial_publication
     )
 
     saved = service.execute(

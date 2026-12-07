@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from .splitting.config import DataSplittingConfig
     from .training.model_holder import ModelHolder
     from .training.option import TrainingOption
-    from .training.state import PostTrainingSaliencyScheduleOutcome
     from .training.trainer import Trainer
 
 
@@ -151,33 +150,25 @@ class Study:
     def trainer(self, value: Trainer | None) -> None:
         self.training_manager.trainer = value
 
-    @property
-    def saliency_params(self) -> dict | None:
-        return self.training_manager.saliency_params
-
-    @saliency_params.setter
-    def saliency_params(self, value: dict | None) -> None:
-        self.training_manager.saliency_params = value
-
-    def backup_loaded_data(self) -> None:
-        """Backup the currently loaded data list via DataManager."""
-        self.data_manager.backup_loaded_data()
-
     def set_loaded_data_list(
         self,
         loaded_data_list: list[Raw],
         force_update: bool = False,
     ) -> None:
-        """Set loaded data list in DataManager.
+        """Release old training work only after the replacement EEG is valid."""
 
-        Cleans trainer first since new raw data invalidates it.
-        """
-        if (
-            self.training_manager.has_trainer()
-            or self.training_manager.has_active_saliency_work()
-        ):
-            self.clean_trainer(force_update=force_update)
-        self.data_manager.set_loaded_data_list(loaded_data_list, force_update)
+        def release_training() -> None:
+            if (
+                self.training_manager.has_trainer()
+                or self.training_manager.has_active_saliency_work()
+            ):
+                self.clean_trainer(force_update=force_update)
+
+        self.data_manager.set_loaded_data_list(
+            loaded_data_list,
+            force_update,
+            before_publish=release_training,
+        )
 
     # step 2 - preprocess
     def set_preprocessed_data_list(
@@ -216,12 +207,6 @@ class Study:
             raise ValueError("No valid epoch data is generated")
         validate_type(config, DataSplittingConfig, "config")
         return DatasetGenerator(self.epoch_data, config)
-
-    def set_datasets(self, datasets: list[Dataset], force_update: bool = False) -> None:
-        """Set datasets in DataManager and clean trainer."""
-        # Clean trainer is Study responsibility as it holds trainer
-        self.clean_trainer(force_update=force_update)
-        self.data_manager.set_datasets(datasets, force_update)
 
     # step 4 - training config
     def set_training_option(
@@ -299,13 +284,6 @@ class Study:
             )
         self.epoch_data.set_channels(chs, positions)
 
-    def set_saliency_params(
-        self,
-        saliency_params,
-    ) -> PostTrainingSaliencyScheduleOutcome | None:
-        """Set saliency parameters via TrainingManager."""
-        return self.training_manager.set_saliency_params(saliency_params)
-
     # --- Clean Workflow ---
     # Study extends DataManager's cleaning by adding trainer awareness.
 
@@ -319,13 +297,17 @@ class Study:
 
     def clean_raw_data(self, force_update: bool = True) -> None:
         """Clean raw data and all downstream state including trainer."""
-        self.clean_datasets(force_update=force_update)
-        self.data_manager.clean_raw_data(force_update)
+        if not force_update:
+            self.data_manager.require_empty_raw_data()
+        self.clean_trainer(force_update=force_update)
+        self.data_manager.clean_raw_data(force_update=True)
 
     def clean_datasets(self, force_update: bool = True) -> None:
         """Clean datasets and trainer."""
+        if not force_update:
+            self.data_manager.require_empty_datasets()
         self.clean_trainer(force_update=force_update)
-        self.data_manager.clean_datasets(force_update)
+        self.data_manager.clean_datasets(force_update=True)
 
     def clean_trainer(self, force_update: bool = True) -> None:
         """Clean the trainer via TrainingManager."""

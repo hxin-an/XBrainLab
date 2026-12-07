@@ -45,16 +45,6 @@ class _TrainingRuntime:
         self.calls.append(("commit", expected))
         return False
 
-    def commit_pipeline_replacement(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        *,
-        publish,
-    ) -> bool:
-        self.calls.append(("commit_replacement", expected))
-        publish()
-        return False
-
     def capture_startup_rollback_snapshot(self) -> Any:
         self.calls.append(("capture_startup", None))
         return self.startup_snapshot
@@ -113,43 +103,19 @@ def test_pipeline_transaction_delegates_typed_mutation_boundaries() -> None:
     ]
 
 
-def test_pipeline_transaction_publishes_datasets_without_training_mutation() -> None:
-    study = _study()
-    runtime = _TrainingRuntime()
-    transaction = PipelineStateTransaction(study, training_runtime=runtime)
-    trainer = study.training_manager.trainer
-    replacement = [object(), object()]
-    generator = object()
+def test_dataset_publication_validates_replacement_before_changing_study():
+    from XBrainLab.backend.study import Study
+    from XBrainLab.backend.training.trainer import Trainer
 
-    transaction.publish_datasets(replacement, generator)
-
-    assert study.data_manager.datasets == replacement
-    assert study.data_manager.dataset_generator is generator
-    assert study.training_manager.trainer is trainer
-    assert runtime.calls == []
-
-
-def test_pipeline_transaction_commits_dataset_publication_through_runtime() -> None:
-    study = _study()
-    runtime = _TrainingRuntime()
-    transaction = PipelineStateTransaction(study, training_runtime=runtime)
-    replacement = [object(), object()]
-    generator = object()
-
-    candidate = replace(
-        transaction.capture_dataset_publication(),
-        datasets=tuple(replacement),
-        dataset_generator=generator,
-    )
-    retired = transaction.commit_dataset_replacement(
-        candidate,
-        expected=runtime.boundary,
-    )
-
-    assert retired is False
-    assert study.data_manager.datasets == replacement
-    assert study.data_manager.dataset_generator is generator
-    assert runtime.calls == [("commit_replacement", runtime.boundary)]
+    study = Study()
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
+    transaction = PipelineStateTransaction(study)
+    before = transaction.capture_dataset_publication()
+    with pytest.raises(TypeError):
+        transaction.publish_dataset_candidate(replace(before, datasets=(object(),)))
+    assert transaction.capture_dataset_publication() == before
+    assert study.trainer is trainer
 
 
 def test_pipeline_transaction_delegates_complete_training_startup_rollback() -> None:

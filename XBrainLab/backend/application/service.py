@@ -70,9 +70,6 @@ from .commands import (
     VisualizeCommand,
     command_name,
 )
-from .data_interpretation_apply_preparation import (
-    InterpretationApplyPlan,
-)
 from .data_interpretation_discovery_preparation import (
     InterpretationDiscoveryPlan,
 )
@@ -2623,8 +2620,9 @@ class ApplicationService(Observable):
             except Exception as exc:
                 return self._state_read_failure_result(name.value, exc)
             if not publication.usable or publication.state != before:
-                return self._stale_prepared_interpretation_discovery_result(
+                return self._stale_prepared_result(
                     name=name,
+                    diagnostic="stale_prepared_interpretation_discovery",
                     publication=publication,
                     expected_generation=publication.generation,
                     expected_revision=publication.revision,
@@ -2692,8 +2690,14 @@ class ApplicationService(Observable):
                 current_state=current_state,
                 publication=current_publication,
             ):
-                return self._stale_prepared_interpretation_discovery_result(
+                return self._stale_prepared_result(
                     name=name,
+                    diagnostic="stale_prepared_interpretation_discovery",
+                    message=(
+                        "Application state changed while Data Import discovery "
+                        "was prepared. "
+                        "Review the current workflow and retry."
+                    ),
                     publication=current_publication,
                     expected_generation=plan.application.publication_generation,
                     expected_revision=plan.application.publication_revision,
@@ -2775,6 +2779,36 @@ class ApplicationService(Observable):
             self._mutation_in_progress = False
             self._release_publication_delivery_fence()
 
+    @staticmethod
+    def _stale_prepared_result(
+        *,
+        name: CommandName,
+        publication: ApplicationViewPublication,
+        expected_generation: int,
+        expected_revision: int,
+        diagnostic: str,
+        message: str,
+    ) -> CommandResult:
+        """Expose the current verified state when a prepared mutation is stale."""
+        return CommandResult.failure_result(
+            command_name=name.value,
+            message=message,
+            state=publication.state,
+            changed_state=ChangedState(),
+            error_type=ErrorType.PRECONDITION,
+            recoverable=True,
+            error_message=message,
+            diagnostics={
+                diagnostic: True,
+                "state_preserved": True,
+                "expected_publication_generation": expected_generation,
+                "current_publication_generation": publication.generation,
+                "expected_publication_revision": expected_revision,
+                "current_publication_revision": publication.revision,
+                "publication_usable": publication.usable,
+            },
+        )
+
     def _interpretation_discovery_boundary_matches(
         self,
         plan: InterpretationDiscoveryPlan,
@@ -2820,38 +2854,6 @@ class ApplicationService(Observable):
             recoverable=app_error.recoverable,
             error_message=message,
             diagnostics=diagnostics,
-        )
-
-    @staticmethod
-    def _stale_prepared_interpretation_discovery_result(
-        *,
-        name: CommandName,
-        publication: ApplicationViewPublication,
-        expected_generation: int,
-        expected_revision: int,
-        message: str | None = None,
-    ) -> CommandResult:
-        public_message = message or (
-            "Application state changed while Data Import discovery was prepared. "
-            "Review the current workflow and retry."
-        )
-        return CommandResult.failure_result(
-            command_name=name.value,
-            message=public_message,
-            state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=public_message,
-            diagnostics={
-                "stale_prepared_interpretation_discovery": True,
-                "state_preserved": True,
-                "expected_publication_generation": expected_generation,
-                "current_publication_generation": publication.generation,
-                "expected_publication_revision": expected_revision,
-                "current_publication_revision": publication.revision,
-                "publication_usable": publication.usable,
-            },
         )
 
     def _execute_apply_interpretation_two_phase(
@@ -2979,9 +2981,16 @@ class ApplicationService(Observable):
                     )
                 )
             ):
-                return self._stale_prepared_interpretation_apply_result(
-                    plan,
-                    current_publication,
+                return self._stale_prepared_result(
+                    name=name,
+                    diagnostic="stale_prepared_interpretation_apply",
+                    message=(
+                        "Application state changed while EEG recordings were prepared. "
+                        "Review the current Data Import choices and retry."
+                    ),
+                    publication=current_publication,
+                    expected_generation=plan.application.publication_generation,
+                    expected_revision=plan.application.publication_revision,
                 )
 
             return self._commit_prepared_mutation(
@@ -3062,8 +3071,9 @@ class ApplicationService(Observable):
             except Exception as exc:
                 return self._state_read_failure_result(name.value, exc)
             if not publication.usable or publication.state != before:
-                return self._stale_prepared_preprocess_result(
+                return self._stale_prepared_result(
                     name=name,
+                    diagnostic="stale_prepared_preprocess",
                     publication=publication,
                     expected_generation=publication.generation,
                     expected_revision=publication.revision,
@@ -3131,8 +3141,14 @@ class ApplicationService(Observable):
                 current_state=current_state,
                 publication=current_publication,
             ):
-                return self._stale_prepared_preprocess_result(
+                return self._stale_prepared_result(
                     name=name,
+                    diagnostic="stale_prepared_preprocess",
+                    message=(
+                        "Application state changed while EEG preprocessing was "
+                        "prepared. "
+                        "Review the current data and retry."
+                    ),
                     publication=current_publication,
                     expected_generation=plan.application.publication_generation,
                     expected_revision=plan.application.publication_revision,
@@ -3236,68 +3252,6 @@ class ApplicationService(Observable):
             electrode_layout=current.electrode_layout,
         )
         return normalized_expected == current
-
-    @staticmethod
-    def _stale_prepared_preprocess_result(
-        *,
-        name: CommandName,
-        publication: ApplicationViewPublication,
-        expected_generation: int,
-        expected_revision: int,
-        message: str | None = None,
-    ) -> CommandResult:
-        public_message = message or (
-            "Application state changed while EEG preprocessing was prepared. "
-            "Review the current data and retry."
-        )
-        return CommandResult.failure_result(
-            command_name=name.value,
-            message=public_message,
-            state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=public_message,
-            diagnostics={
-                "stale_prepared_preprocess": True,
-                "state_preserved": True,
-                "expected_publication_generation": expected_generation,
-                "current_publication_generation": publication.generation,
-                "expected_publication_revision": expected_revision,
-                "current_publication_revision": publication.revision,
-                "publication_usable": publication.usable,
-            },
-        )
-
-    @staticmethod
-    def _stale_prepared_interpretation_apply_result(
-        plan: InterpretationApplyPlan,
-        publication: ApplicationViewPublication,
-    ) -> CommandResult:
-        message = (
-            "Application state changed while EEG recordings were prepared. "
-            "Review the current Data Import choices and retry."
-        )
-        return CommandResult.failure_result(
-            command_name=CommandName.APPLY_INTERPRETATION.value,
-            message=message,
-            state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
-            diagnostics={
-                "stale_prepared_interpretation_apply": True,
-                "state_preserved": True,
-                "expected_publication_generation": (
-                    plan.application.publication_generation
-                ),
-                "current_publication_generation": publication.generation,
-                "expected_publication_revision": plan.application.publication_revision,
-                "current_publication_revision": publication.revision,
-                "publication_usable": publication.usable,
-            },
-        )
 
     def _retry_synchronous_training_terminal_delivery(
         self,

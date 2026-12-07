@@ -3,6 +3,7 @@
 from contextlib import closing
 
 import numpy as np
+import pytest
 
 from tests.integration.io.test_python_script_projection import _write_eeg
 from tests.interpretation_choices import class_value_decisions
@@ -14,6 +15,7 @@ from XBrainLab.backend.application.commands import (
     RemoveFilesCommand,
     UpdateMetadataCommand,
 )
+from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.scripting.execution import build_script_session
 
@@ -185,3 +187,30 @@ def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path)
             actual = replay.study.datasets[0].get_epoch_data().get_montage_position()
             assert expected is not None
             np.testing.assert_array_equal(actual, expected)
+
+
+def test_channel_selection_undo_and_replacement_use_the_current_recording(tmp_path):
+    paths = [tmp_path / f"sub-{number}-raw.fif" for number in ("01", "02")]
+    for path in paths:
+        _write_eeg(path)
+    with closing(Session()) as session:
+        session.import_data(paths[0], choices={"skip_labels": True}, confirmed=True)
+        manager = session.study.data_manager
+        before = manager.loaded_data_list[0].get_mne().get_data().copy()
+        session.select_channels(["C4", "C3"])
+        assert manager.loaded_data_list[0].get_mne().ch_names == ["C4", "C3"]
+        session.reset_preprocess(confirmed=True)
+        restored = manager.loaded_data_list[0].get_mne()
+        assert restored.ch_names == ["C3", "Cz", "C4"]
+        np.testing.assert_array_equal(restored.get_data(), before)
+        session.select_channels(["C3"])
+        with pytest.raises(ApplicationError, match="Reset preprocessing"):
+            session.import_data(paths[1], choices={"skip_labels": True}, confirmed=True)
+        assert manager.loaded_data_list[0].get_mne().ch_names == ["C3"]
+        session.reset_preprocess(confirmed=True)
+        session.import_data(paths[1], choices={"skip_labels": True}, confirmed=True)
+        session.reset_preprocess(confirmed=True)
+        assert [row.get_filepath() for row in manager.loaded_data_list] == [
+            str(paths[1])
+        ]
+        assert manager.loaded_data_list[0].get_mne().ch_names == ["C3", "Cz", "C4"]

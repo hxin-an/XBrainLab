@@ -124,16 +124,6 @@ class PipelineStateTransaction:
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
 
-    def publish_datasets(self, datasets: list[Any], generator: Any) -> None:
-        """Publish already-generated datasets without touching training runtime."""
-        data_manager = self._study.data_manager
-        setter = getattr(data_manager, "set_datasets", None)
-        if callable(setter):
-            setter(list(datasets), force_update=True)
-        else:
-            data_manager.datasets = list(datasets)
-        data_manager.dataset_generator = generator
-
     def publish_dataset_candidate(
         self,
         snapshot: DatasetPublicationSnapshot,
@@ -144,7 +134,8 @@ class PipelineStateTransaction:
             raise RuntimeError(
                 "Epoch data changed before the prepared dataset split was published."
             )
-        self.publish_datasets(list(snapshot.datasets), snapshot.dataset_generator)
+        data_manager.set_datasets(list(snapshot.datasets), force_update=True)
+        data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
         self._restore_dataset_sequence(snapshot)
 

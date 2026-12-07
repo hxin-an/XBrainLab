@@ -799,7 +799,7 @@ def test_preprocess_allows_background_montage_status_to_settle_during_prepare() 
     )
 
 
-def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
+def _two_channel_study() -> Study:
     study = Study()
     raw = Raw(
         "channels.fif",
@@ -810,6 +810,11 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
         ),
     )
     study.set_loaded_data_list([raw], force_update=True)
+    return study
+
+
+def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
+    study = _two_channel_study()
     service = ApplicationService(study)
     montage_status = [
         MontagePreparationSnapshot.pending(
@@ -862,16 +867,7 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
 
 
 def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
     reviewed_boundary = PreparedCommandBoundary(
@@ -901,16 +897,7 @@ def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> 
 
 
 def test_channel_selection_reviewed_boundary_rejects_unusable_publication() -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
     reviewed_boundary = PreparedCommandBoundary(
@@ -1132,16 +1119,7 @@ def test_preprocess_base_exception_survives_best_effort_rollback_failure(
 def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
     monkeypatch,
 ) -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     original_loaded = study.loaded_data_list
     original_preprocessed = study.preprocessed_data_list
@@ -1223,16 +1201,7 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
 def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
     monkeypatch,
 ) -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     processing_started = Event()
     release_processing = Event()
@@ -1286,16 +1255,7 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
 def test_channel_selection_commit_failure_restores_backup_and_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     snapshot = service.pipeline_transaction.capture()
     original_set = study.set_loaded_data_list

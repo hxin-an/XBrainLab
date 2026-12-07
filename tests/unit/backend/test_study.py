@@ -5,7 +5,6 @@ import mne
 import pytest
 import torch
 
-from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.config import DataSplittingConfig
@@ -14,7 +13,6 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.trainer import Trainer
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 @pytest.fixture
@@ -90,45 +88,19 @@ def test_study_get_datasets_generator(loaded_epoch_data_list):
     assert isinstance(study.get_datasets_generator(config), DatasetGenerator)
 
 
-def _test_study_set_datasets_raise(study, dataset, force_update):
-    if force_update:
-        study.set_datasets([dataset], force_update)
-    else:
-        with pytest.raises(ValueError):
-            study.set_datasets([dataset], force_update)
-        study.clean_datasets()
-        study.set_datasets([dataset], force_update)
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-@pytest.mark.parametrize(
-    "loaded_data_list_target", ["loaded_data_list", "loaded_epoch_data_list"]
-)
-@pytest.mark.parametrize(
-    "test_hook",
-    [
-        _test_study_set_loaded_data_list_raise,
-        _test_study_set_preprocessed_data_list_raise,
-    ],
-)
-def test_study_set_datasets(
-    loaded_data_list_target, force_update, loaded_epoch_data_list, test_hook, request
-):
-    loaded_data_list = request.getfixturevalue(loaded_data_list_target)
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[],
-        test_splitter_list=[],
-    )
+def test_invalid_epoch_replacement_preserves_existing_trainer(loaded_epoch_data_list):
     study = Study()
     study.set_loaded_data_list(loaded_epoch_data_list)
-    assert study.epoch_data is not None
-    dataset = Dataset(study.epoch_data, config)
-
-    study.set_datasets([dataset], force_update)
-    _test_study_set_datasets_raise(study, dataset, force_update)
-    test_hook(study, loaded_data_list, force_update)
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
+    incompatible = loaded_epoch_data_list[0].copy()
+    incompatible.get_mne().rename_channels({"test": "other"})
+    with pytest.raises(ValueError, match="channel"):
+        study.set_loaded_data_list(
+            [*loaded_epoch_data_list, incompatible], force_update=True
+        )
+    assert study.trainer is trainer
+    assert study.loaded_data_list is loaded_epoch_data_list
 
 
 class FakeTrainer:
@@ -449,20 +421,3 @@ def test_study_allows_position_update_for_same_channels_after_training():
     study.set_channels(["C3", "C4"], positions)
 
     assert fake_epoch_data.positions == positions
-
-
-def test_study_saliency_params():
-    study = Study()
-    params = {"method": {"param": 1}}
-    study.set_saliency_params(params)
-    assert study.training_manager.get_saliency_params() == params
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.train_record_list = []
-    holder._state_tracker = None
-    holder.saliency_params = {}
-    study.trainer = Trainer([holder])
-
-    study.set_saliency_params(params)
-
-    assert holder.saliency_params == params

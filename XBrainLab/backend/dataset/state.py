@@ -119,7 +119,6 @@ class DatasetLifecyclePort(Protocol):
 class DatasetChannelSelectionPort(Protocol):
     """Raw channel-selection mutation used by preprocess commands."""
 
-    def apply_channel_selection(self, selected_channels: Sequence[str]) -> bool: ...
     def prepare_channel_selection(
         self,
         selected_channels: Sequence[str],
@@ -545,14 +544,6 @@ class DatasetStateService:
                 self.reset_preprocess()
             return count
 
-    def apply_channel_selection(self, selected_channels: Sequence[str]) -> bool:
-        return self.commit_prepared_channel_selection(
-            self.prepare_channel_selection(
-                selected_channels,
-                source_data=self.get_loaded_data_list(),
-            )
-        )
-
     def prepare_channel_selection(
         self,
         selected_channels: Sequence[str],
@@ -607,25 +598,18 @@ class DatasetStateService:
                     "Loaded EEG state changed before channel selection could commit."
                 )
             manager = vars(self.study).get("data_manager")
-            backup_loaded_data = getattr(self.study, "backup_loaded_data", None)
-            backup_before_publish: Callable[[], Any] | None = None
             if manager is None:
-                if not callable(backup_loaded_data):
-                    raise RuntimeError("Channel selection backup owner is unavailable.")
-                backup_before_publish = backup_loaded_data
+                raise RuntimeError("Channel selection backup owner is unavailable.")
             owned_work_commit_boundary(
                 "Publishing selected EEG channels",
                 completed=len(prepared.selected_data),
                 total=len(prepared.selected_data),
             )
-            if backup_before_publish is not None:
-                backup_before_publish()
             self.study.set_loaded_data_list(
                 list(prepared.selected_data),
                 force_update=True,
             )
-            if manager is not None:
-                manager.backup_loaded_data_list = list(prepared.backup_data)
+            manager.backup_loaded_data_list = list(prepared.backup_data)
             self.study.lock_dataset()
             return True
 

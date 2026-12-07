@@ -108,10 +108,8 @@ class _DatasetStudy:
     def __init__(self) -> None:
         self.loaded_data_list: list[object] = []
         self.preprocessed_data_list: list[object] = []
-        self.backup_count = 0
         self.reset_count = 0
         self.cleaned = False
-        self.locked = False
 
     def set_loaded_data_list(
         self,
@@ -122,12 +120,6 @@ class _DatasetStudy:
         assert force_update is True
         self.loaded_data_list = list(rows)
         self.preprocessed_data_list = list(rows)
-
-    def backup_loaded_data(self) -> None:
-        self.backup_count += 1
-
-    def lock_dataset(self) -> None:
-        self.locked = True
 
     def reset_preprocess(self, *, force_update: bool) -> None:
         assert force_update is True
@@ -156,15 +148,6 @@ class _RawFactory:
 class _LabelService:
     def apply_labels_batch_checked(self, target_files, *_args) -> int:
         return len(target_files)
-
-
-class _ChannelSelection:
-    def __init__(self, data_list: list[object]) -> None:
-        self.data_list = data_list
-
-    def data_preprocess(self, channels: list[str]) -> list[object]:
-        assert channels == ["C3", "C4"]
-        return ["selected-channel-data"]
 
 
 @pytest.mark.parametrize("smart_parse", [False, True])
@@ -269,7 +252,7 @@ def test_dataset_state_smart_parse_and_remove_share_study_state_boundary() -> No
     assert study.loaded_data_list[0].session == retained.session
 
 
-def test_dataset_state_service_owns_import_label_channel_and_reset_mutations(
+def test_dataset_state_service_owns_import_label_and_reset_mutations(
     monkeypatch,
 ) -> None:
     study = _DatasetStudy()
@@ -278,10 +261,6 @@ def test_dataset_state_service_owns_import_label_channel_and_reset_mutations(
     )
     monkeypatch.setattr(
         "XBrainLab.backend.load_data.label_import.LabelImportService", _LabelService
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
-        _ChannelSelection,
     )
     state = DatasetStateService(study, recording_reader=_RawFactory.load)
 
@@ -295,55 +274,13 @@ def test_dataset_state_service_owns_import_label_channel_and_reset_mutations(
         {1: "left"},
         None,
     )
-    selected = state.apply_channel_selection(["C3", "C4"])
     state.reset_preprocess()
     state.clean_dataset()
 
     assert (prepared.success_count, prepared.errors) == (1, ())
     assert label_count == 1
-    assert selected is True
-    assert study.backup_count == 1
-    assert study.locked is True
     assert study.reset_count == 2
     assert study.cleaned is True
-
-
-def test_channel_selection_refuses_missing_backup_owner_before_publication(
-    monkeypatch,
-) -> None:
-    class _StudyWithoutBackup:
-        def __init__(self) -> None:
-            self.loaded_data_list = [_DatasetRaw("/data/source.fif")]
-            self.published: list[list[object]] = []
-            self.locked = False
-
-        def set_loaded_data_list(
-            self,
-            rows: list[object],
-            *,
-            force_update: bool,
-        ) -> None:
-            assert force_update is True
-            self.published.append(rows)
-            self.loaded_data_list = rows
-
-        def lock_dataset(self) -> None:
-            self.locked = True
-
-    study = _StudyWithoutBackup()
-    original = study.loaded_data_list
-    monkeypatch.setattr(
-        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
-        _ChannelSelection,
-    )
-    state = DatasetStateService(study)
-
-    with pytest.raises(RuntimeError, match="backup owner is unavailable"):
-        state.apply_channel_selection(["C3", "C4"])
-
-    assert study.loaded_data_list is original
-    assert study.published == []
-    assert study.locked is False
 
 
 def test_dataset_state_projects_label_targets_without_exposing_live_raw_objects() -> (

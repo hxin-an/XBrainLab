@@ -63,9 +63,9 @@ def _make_tiny_dataset(n_trials=12, n_channels=4, n_samples=168, n_classes=2):
     dataset.test_mask[10:] = True
     dataset.remaining_mask[:] = False
 
-    train = set(dataset.get_training_indices())
-    validation = set(dataset.get_val_indices())
-    test = set(dataset.get_test_indices())
+    train = set(np.flatnonzero(dataset.train_mask))
+    validation = set(np.flatnonzero(dataset.val_mask))
+    test = set(np.flatnonzero(dataset.test_mask))
     assert train.isdisjoint(validation)
     assert train.isdisjoint(test)
     assert validation.isdisjoint(test)
@@ -147,12 +147,6 @@ class TestStudyTrainingManagerDelegation:
         assert published.checkpoint_epoch == opt.checkpoint_epoch
         assert published.evaluation_option is opt.evaluation_option
         assert published.repeat_num == opt.repeat_num
-
-    def test_saliency_params_property(self):
-        study = Study()
-        params = {"SmoothGrad": {}}
-        study.saliency_params = params
-        assert study.training_manager.saliency_params == params
 
 
 class TestStudyGeneratePlan:
@@ -371,7 +365,7 @@ class TestSaliencyPropagation:
             "SmoothGrad_Squared": {"nt_samples": 5},
             "VarGrad": {"nt_samples": 5},
         }
-        study.set_saliency_params(params)
+        study.visualization_state_service.set_saliency_params(params)
 
         # Saliency params are stored by the retained manager owner.
         assert study.training_manager.get_saliency_params() == params
