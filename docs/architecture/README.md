@@ -9,6 +9,8 @@
 3. 領域模組接收需要的輸入並傳回資料或結果。DataManager 與 TrainingManager 管理 Study 內的資料與訓練生命週期。對外可見的異動由 Application 提交。
 4. 命令呼叫者收到成功、阻擋或錯誤結果。畫面依帶有 revision 的 `ApplicationViewPublication` 更新。訓練進度另行傳遞；訓練完成通知等對應版本可見後才送出。
 
+匯入與前處理在背景準備資料時，會記下已確認的 Study 版本。正式提交前由 Application 核對該版本。讀取 recipe 時，檔案清單可列出替代檔；採用替代檔須重新審核，確認後才會改動 Study。替換 EEG 時，DataManager 先驗證記錄並組裝 epochs，通過後 Study 才釋放舊 trainer。匯出 Python 時，產生器讀取已套用的匯入選擇、記錄與前處理歷史。
+
 ## 實作位置
 
 | 位置 | 負責的事 |
