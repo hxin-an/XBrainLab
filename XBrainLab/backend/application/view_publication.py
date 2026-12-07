@@ -20,7 +20,7 @@ from .capabilities import (
     build_capability_policy,
     fail_closed_capability_policy,
 )
-from .state import ApplicationStateSnapshot
+from .state import ApplicationStateSnapshot, PreparedCommandBoundary
 
 APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT = "view_publication_changed"
 PUBLIC_VIEW_UNAVAILABLE_CODE = "application_state_unavailable"
@@ -77,6 +77,14 @@ class ApplicationViewPublication:
     def usable(self) -> bool:
         """Return whether consumers may act on this publication."""
         return self.verified and not self.stale
+
+    def matches_boundary(self, boundary: PreparedCommandBoundary) -> bool:
+        """Check the captured generation, revision and study state."""
+        return (
+            self.generation == boundary.publication_generation
+            and self.revision == boundary.publication_revision
+            and self.state == boundary.state
+        )
 
     @property
     def diagnostic_error(self) -> str | None:

@@ -754,23 +754,6 @@ class EvaluationRenderPublisher:
         )
 
 
-def build_evaluation_model_summary_result(
-    training_runtime: TrainingProjectionReadPort,
-    identity: EvaluationSummaryIdentity,
-) -> EvaluationModelSummary:
-    """Build one model summary together with explicit readiness semantics."""
-    if not isinstance(identity, EvaluationSummaryIdentity):
-        raise TypeError("identity must be an EvaluationSummaryIdentity")
-    owned_work_checkpoint("Reading model summary plans")
-    plans = _iterable_items(
-        training_runtime.training_plan_holders(),
-        "Training plan collection",
-    )
-    owned_work_checkpoint("Model summary plans ready")
-    preparation = prepare_evaluation_model_summary(plans, identity)
-    return build_prepared_evaluation_model_summary(preparation)
-
-
 def prepare_evaluation_model_summary(
     plans: Iterable[Any],
     identity: EvaluationSummaryIdentity,
@@ -1088,7 +1071,6 @@ __all__ = [
     "EvaluationSelectionIdentity",
     "EvaluationSummaryIdentity",
     "build_evaluation_cross_fold_choices",
-    "build_evaluation_model_summary_result",
     "build_prepared_evaluation_model_summary",
     "prepare_evaluation_model_summary",
 ]

@@ -213,6 +213,9 @@ class RemoveFilesCommand:
         return CommandName.REMOVE_FILES
 
 
+TableEdit = UpdateMetadataCommand | ApplySmartParseCommand | RemoveFilesCommand
+
+
 @dataclass(frozen=True)
 class PreprocessCommand:
     """Apply a preprocessing operation to the active study."""

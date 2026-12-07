@@ -1,6 +1,5 @@
 """Training panel for configuring, running, and monitoring model training."""
 
-from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import cast
@@ -1104,37 +1103,9 @@ class TrainingPanel(BasePanel):
         self,
     ) -> dict[str, int | bool]:
         """Return exact backend preview ownership for desktop close accounting."""
-        query_port = self._query_port
-        get_snapshot = getattr(
-            query_port,
-            "training_resource_preview_background_work_snapshot",
-            None,
-        )
-        if not callable(get_snapshot):
+        if self._query_port is None:
             return {"idle": True, "remaining_workers": 0, "alive_workers": 0}
-        try:
-            snapshot = get_snapshot()
-        except Exception:
-            logger.exception("Could not verify Training resource preview cleanup.")
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        if not isinstance(snapshot, Mapping):
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        remaining = snapshot.get("remaining_workers", 0)
-        alive = snapshot.get("alive_workers", 0)
-        if (
-            isinstance(remaining, bool)
-            or not isinstance(remaining, int)
-            or remaining < 0
-            or isinstance(alive, bool)
-            or not isinstance(alive, int)
-            or alive < 0
-        ):
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        return {
-            "idle": remaining == 0,
-            "remaining_workers": remaining,
-            "alive_workers": alive,
-        }
+        return self._query_port.training_resource_preview_background_work_snapshot()
 
     def cleanup(self) -> None:
         """Cancel queued publication work and release observer bridges."""

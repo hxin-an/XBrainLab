@@ -121,7 +121,7 @@ def test_legacy_raw_handler_failure_invalidates_interpretation_fail_closed(
     tmp_path: Path,
 ) -> None:
     service, _raws = _service_with_applied_interpretation(tmp_path)
-    service.dataset_state.update_metadata_batch = MagicMock(
+    service.dataset.update_metadata_batch = MagicMock(
         side_effect=RuntimeError("metadata outcome is unknown")
     )
 

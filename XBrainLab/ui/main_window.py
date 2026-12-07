@@ -1875,75 +1875,30 @@ class MainWindow(QMainWindow):
         if callable(begin_shutdown):
             begin_shutdown()
 
-    def _training_resource_preview_background_work_snapshot(
-        self,
-    ) -> dict[str, int | bool]:
-        """Read exact Training preview worker ownership from the loaded panel."""
-        panel = getattr(self, "training_panel", None)
-        get_snapshot = getattr(
-            panel,
-            "training_resource_preview_background_work_snapshot",
-            None,
-        )
-        if not callable(get_snapshot):
-            return {"idle": True, "remaining_workers": 0, "alive_workers": 0}
+    @staticmethod
+    def _panel_workers(
+        read_snapshot: Callable[[], Mapping[str, Any]] | None,
+    ) -> tuple[int, bool]:
+        """Read worker count and terminal status from a materialized panel."""
+        if read_snapshot is None:
+            return 0, True
         try:
-            snapshot = get_snapshot()
-            if not isinstance(snapshot, Mapping):
-                logger.error("Training preview worker snapshot is not a mapping.")
-                return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-            remaining = snapshot.get("remaining_workers", 0)
-            alive = snapshot.get("alive_workers", 0)
+            snapshot = read_snapshot()
+            remaining = snapshot["remaining_workers"]
+            alive = snapshot["alive_workers"]
+            idle = snapshot["idle"]
         except Exception:
-            logger.exception("Could not verify Training resource preview cleanup.")
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
+            logger.exception("Could not verify panel worker ownership.")
+            return 1, False
         if (
-            isinstance(remaining, bool)
-            or not isinstance(remaining, int)
-            or remaining < 0
-            or isinstance(alive, bool)
-            or not isinstance(alive, int)
-            or alive < 0
+            type(remaining) is not int
+            or type(alive) is not int
+            or type(idle) is not bool
+            or not 0 <= alive <= remaining
         ):
-            logger.error("Training preview worker snapshot contains invalid counts.")
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        return {
-            "idle": remaining == 0,
-            "remaining_workers": remaining,
-            "alive_workers": alive,
-        }
-
-    def _evaluation_background_work_snapshot(self) -> dict[str, int | bool]:
-        """Read exact Evaluation worker ownership from the loaded panel."""
-        panel = getattr(self, "evaluation_panel", None)
-        get_snapshot = getattr(panel, "evaluation_background_work_snapshot", None)
-        if not callable(get_snapshot):
-            return {"idle": True, "remaining_workers": 0, "alive_workers": 0}
-        try:
-            snapshot = get_snapshot()
-            if not isinstance(snapshot, Mapping):
-                logger.error("Evaluation worker snapshot is not a mapping.")
-                return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-            remaining = snapshot.get("remaining_workers", 0)
-            alive = snapshot.get("alive_workers", 0)
-        except Exception:
-            logger.exception("Could not verify Evaluation render cleanup.")
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        if (
-            isinstance(remaining, bool)
-            or not isinstance(remaining, int)
-            or remaining < 0
-            or isinstance(alive, bool)
-            or not isinstance(alive, int)
-            or alive < 0
-        ):
-            logger.error("Evaluation worker snapshot contains invalid counts.")
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        return {
-            "idle": remaining == 0,
-            "remaining_workers": remaining,
-            "alive_workers": alive,
-        }
+            logger.error("Invalid panel worker counts or idle status.")
+            return 1, False
+        return remaining, idle and remaining == 0
 
     def background_work_snapshot(self) -> dict[str, int | bool]:
         """Expose non-blocking close ownership evidence to product diagnostics."""
@@ -1953,10 +1908,20 @@ class MainWindow(QMainWindow):
         )
         command_workers = application_command_registry().active_count()
         visualization_idle = self._visualization_native_render_idle()
-        evaluation_snapshot = self._evaluation_background_work_snapshot()
-        evaluation_workers = int(evaluation_snapshot["remaining_workers"])
-        preview_snapshot = self._training_resource_preview_background_work_snapshot()
-        training_preview_workers = int(preview_snapshot["remaining_workers"])
+        evaluation_workers, evaluation_idle = self._panel_workers(
+            getattr(
+                getattr(self, "evaluation_panel", None),
+                "evaluation_background_work_snapshot",
+                None,
+            )
+        )
+        training_preview_workers, preview_idle = self._panel_workers(
+            getattr(
+                getattr(self, "training_panel", None),
+                "training_resource_preview_background_work_snapshot",
+                None,
+            )
+        )
         application_idle = application_background_tasks_idle(self, timeout=0.0)
         remaining_subprocesses = self._assistant_owned_subprocess_count()
         remaining_workers = (
@@ -1971,6 +1936,8 @@ class MainWindow(QMainWindow):
         return {
             "idle": (
                 remaining_workers == 0
+                and evaluation_idle
+                and preview_idle
                 and remaining_subprocesses == 0
                 and application_idle
             ),

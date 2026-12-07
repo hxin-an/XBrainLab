@@ -565,6 +565,28 @@ class StateSnapshotService:
         prospective_device: str | None = None,
     ) -> TrainingRecommendation:
         """Build a recommendation from detached publication metadata only."""
+        if prospective_model_name is not None:
+            if not isinstance(prospective_model_name, str) or not (
+                prospective_model_name.strip()
+            ):
+                raise PreconditionError("Prospective model name is invalid.")
+            try:
+                prospective_model_params = dict(prospective_model_params or {})
+            except (TypeError, ValueError) as exc:
+                raise PreconditionError(
+                    "Prospective model parameters are invalid."
+                ) from exc
+            prospective_model_name = prospective_model_name.strip()
+        elif prospective_model_params:
+            raise PreconditionError(
+                "Prospective model parameters require a model name."
+            )
+        if prospective_device is not None:
+            if not isinstance(prospective_device, str) or not (
+                prospective_device.strip()
+            ):
+                raise PreconditionError("Prospective training device is invalid.")
+            prospective_device = prospective_device.strip()
         service = self.training_recommendation
         if service is None:
             raise PreconditionError("Training recommendations are unavailable.")
@@ -577,7 +599,7 @@ class StateSnapshotService:
             else snapshot_model_name(model_holder)
         )
         model_params = (
-            dict(prospective_model_params or {})
+            (prospective_model_params or {})
             if prospective_model_name is not None
             else model_params_snapshot(model_holder)
         )

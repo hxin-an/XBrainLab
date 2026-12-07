@@ -82,34 +82,12 @@ class ApplicationPublicationLifecycle:
             publish_training_analysis=self._training_events.publish_training_analysis,
             publish_saliency_changed=self.notify_saliency_publication_changed,
         )
-        self._observer_finalizer: Callable[[], Any] = self._inactive_cleanup
-        self._observers_started = False
-
-    @staticmethod
-    def _inactive_cleanup() -> None:
-        """Represent the lifecycle before external observers are installed."""
+        self._observer_finalizer: Callable[[], Any] | None = None
 
     def start(self) -> None:
         """Subscribe only after the owning ApplicationService is fully composed."""
-        if self._observers_started:
-            return
-        self._observer_finalizer = self._subscribe_lifecycle_observers()
-        self._observers_started = True
-
-    @property
-    def observer_finalizer(self) -> Callable[[], Any]:
-        """Return the active observer cleanup callable."""
-        return self._observer_finalizer
-
-    @observer_finalizer.setter
-    def observer_finalizer(self, cleanup: Callable[[], Any]) -> None:
-        """Allow lifecycle tests to fence observer cleanup deterministically."""
-        self._observer_finalizer = cleanup
-
-    @property
-    def saliency_notification_boundary(self) -> Any:
-        """Expose queue state for shutdown coordination and diagnostics."""
-        return self.coordinator.saliency_notification_boundary
+        if self._observer_finalizer is None:
+            self._observer_finalizer = self._subscribe_lifecycle_observers()
 
     def _subscribe_lifecycle_observers(self) -> Callable[[], Any]:
         """Bind callbacks without letting controller observers retain this owner."""
@@ -190,8 +168,9 @@ class ApplicationPublicationLifecycle:
 
     def close(self) -> None:
         """Idempotently release observers and retained delivery obligations."""
-        self._observer_finalizer()
-        self._observers_started = False
+        if self._observer_finalizer is not None:
+            self._observer_finalizer()
+            self._observer_finalizer = None
         self.coordinator.discard_pending()
 
     def publish_training_live_state(

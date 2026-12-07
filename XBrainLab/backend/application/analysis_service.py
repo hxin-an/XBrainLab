@@ -25,7 +25,6 @@ from .evaluation_render import (
     EvaluationModelSummaryPreparation,
     EvaluationSummaryIdentity,
     build_evaluation_cross_fold_choices,
-    build_evaluation_model_summary_result,
     build_prepared_evaluation_model_summary,
     prepare_evaluation_model_summary,
 )
@@ -75,33 +74,19 @@ class AnalysisCommandService:
     def handle_evaluate(self, command: Command) -> HandlerResult:
         if not isinstance(command, EvaluateCommand):
             raise TypeError("Invalid command for evaluate")
-        result, _plans = self._build_evaluation_catalog(command)
-        if command.summary_identity is None:
-            return result
-        model_summary = build_evaluation_model_summary_result(
-            self.training_runtime,
-            command.summary_identity,
-        )
-        return self.complete_prepared_evaluate(result, command, model_summary)
+        return self._build_evaluation_catalog(command, self._evaluation_plans())
+
+    def _evaluation_plans(self) -> list[Any]:
+        owned_work_checkpoint("Reading evaluation plans")
+        plans = list(self.training_runtime.training_plan_holders())
+        owned_work_checkpoint("Evaluation plans ready")
+        return plans
 
     def prepare_evaluate(
-        self,
-        command: Command,
-    ) -> tuple[
-        tuple[str, dict[str, Any]],
-        EvaluationModelSummaryPreparation | None,
-    ]:
-        """Capture an Evaluation catalog and lightweight summary target."""
-        if not isinstance(command, EvaluateCommand):
-            raise TypeError("Invalid command for evaluate")
-        result, plans = self._build_evaluation_catalog(command)
-        if command.summary_identity is None:
-            return result, None
-        preparation = prepare_evaluation_model_summary(
-            plans,
-            command.summary_identity,
-        )
-        return result, preparation
+        self, identity: EvaluationSummaryIdentity
+    ) -> EvaluationModelSummaryPreparation:
+        """Capture the selected model before releasing the command lock."""
+        return prepare_evaluation_model_summary(self._evaluation_plans(), identity)
 
     def revalidate_prepared_evaluate(
         self,
@@ -109,13 +94,13 @@ class AnalysisCommandService:
         preparation: EvaluationModelSummaryPreparation,
     ) -> tuple[str, dict[str, Any]] | None:
         """Return the fresh catalog only while the exact summary target remains."""
+        plans = self._evaluation_plans()
         try:
-            result, current = self.prepare_evaluate(command)
+            current = prepare_evaluation_model_summary(plans, preparation.identity)
         except (IndexError, PreconditionError):
             return None
         if (
-            current is None
-            or current.selected_plan is not preparation.selected_plan
+            current.selected_plan is not preparation.selected_plan
             or current.selected_run is not preparation.selected_run
             or current.dataset is not preparation.dataset
             or current.model_instance is not preparation.model_instance
@@ -123,7 +108,7 @@ class AnalysisCommandService:
             or current.terminal != preparation.terminal
         ):
             return None
-        return result
+        return self._build_evaluation_catalog(command, plans)
 
     @staticmethod
     def build_prepared_model_summary(
@@ -159,11 +144,9 @@ class AnalysisCommandService:
     def _build_evaluation_catalog(
         self,
         command: EvaluateCommand,
-    ) -> tuple[tuple[str, dict[str, Any]], list[Any]]:
-        """Build the lightweight Evaluation catalog without model inspection."""
-        owned_work_checkpoint("Reading evaluation plans")
-        plans = list(self.training_runtime.training_plan_holders())
-        owned_work_checkpoint("Evaluation plans ready")
+        plans: list[Any],
+    ) -> tuple[str, dict[str, Any]]:
+        """Build the display catalog from a single set of training plans."""
         summaries, evaluation_splits, finished_total = summarize_runs(
             plans, owned_work_checkpoint
         )
@@ -186,14 +169,7 @@ class AnalysisCommandService:
                 for choice in build_evaluation_cross_fold_choices(plans)
             ],
         }
-        if command.summary_identity is not None and not isinstance(
-            command.summary_identity,
-            EvaluationSummaryIdentity,
-        ):
-            raise TypeError(
-                "EvaluateCommand.summary_identity must be an EvaluationSummaryIdentity"
-            )
-        return (message, diagnostics), plans
+        return message, diagnostics
 
     def handle_visualize(self, command: Command) -> HandlerResult:
         if not isinstance(command, VisualizeCommand):

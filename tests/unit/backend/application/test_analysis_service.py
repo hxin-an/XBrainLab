@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -678,9 +677,7 @@ def test_analysis_service_rejects_stale_model_summary_identity() -> None:
     )
 
     with pytest.raises(PreconditionError, match="no longer available"):
-        service.handle_evaluate(
-            EvaluateCommand(summary_identity=stale_identity),
-        )
+        service.prepare_evaluate(stale_identity)
 
 
 @pytest.mark.parametrize("finished", [False, True], ids=["pending", "unavailable"])
@@ -698,8 +695,8 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
             run=EvaluationRunIdentity(plan=plan_identity, run_index=0),
         )
     )
-    _, preparation = service.prepare_evaluate(command)
-    assert preparation is not None
+    assert command.summary_identity is not None
+    preparation = service.prepare_evaluate(command.summary_identity)
     assert preparation.terminal == EvaluationModelSummary(
         status="unavailable" if finished else "pending"
     )
@@ -767,43 +764,6 @@ def test_analysis_service_never_returns_ui_evaluation_objects() -> None:
         "plan_index": 0,
         "run_index": 0,
     }
-
-
-def test_analysis_service_targets_requested_model_summary_only(monkeypatch) -> None:
-    plan_a = _Plan("Plan A", [_Run(finished=True), _Run(finished=True)])
-    plan_b = _Plan("Plan B", [_Run(finished=True)])
-    runtime = _TrainingRuntime([plan_a, plan_b])
-    service, _visualization = _service(training_runtime=runtime)
-    identity = EvaluationSummaryIdentity(
-        plan=EvaluationPlanIdentity(plan_index=1),
-        run=EvaluationRunIdentity(
-            plan=EvaluationPlanIdentity(plan_index=1),
-            run_index=0,
-        ),
-    )
-    summary_builder = MagicMock(
-        return_value=EvaluationModelSummary(
-            status="ready",
-            text="Plan B summary run",
-        )
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service.build_evaluation_model_summary_result",
-        summary_builder,
-    )
-
-    _message, diagnostics = _expect_payload(
-        service.handle_evaluate(
-            EvaluateCommand(summary_identity=identity),
-        ),
-    )
-
-    assert diagnostics["model_summary"] == {
-        "identity": {"plan_index": 1, "run_index": 0},
-        "status": "ready",
-        "text": "Plan B summary run",
-    }
-    summary_builder.assert_called_once_with(runtime, identity)
 
 
 def test_analysis_service_catalog_is_summary_only() -> None:

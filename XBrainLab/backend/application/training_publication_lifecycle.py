@@ -131,13 +131,6 @@ class TrainingPublicationLifecycleCoordinator:
             self.deliver_saliency_terminal
         )
 
-    @property
-    def saliency_notification_boundary(
-        self,
-    ) -> PostCommandSaliencyNotificationBoundary:
-        """Expose queue state for shutdown coordination and focused diagnostics."""
-        return self._saliency_boundary
-
     def publish_training_terminal(
         self,
         event: TrainingLifecycleEvent,

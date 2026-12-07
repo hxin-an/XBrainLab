@@ -208,7 +208,6 @@ def test_application_composes_the_study_training_service_without_controller() ->
     service = ApplicationService(study)
 
     assert service.training is study.training_state_service
-    assert service.training_lifecycle_events is study.training_state_service
     service.close()
 
 

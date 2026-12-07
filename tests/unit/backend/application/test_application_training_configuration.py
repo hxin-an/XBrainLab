@@ -260,7 +260,7 @@ def test_start_admission_rejects_stale_early_stopping_without_validation() -> No
     option.evaluation_option = TrainingEvaluation.VAL_LOSS
     option.early_stopping_enabled = True
     service.study.set_training_option(option)
-    service.study.datasets = []
+    service.study.data_manager.datasets = []
 
     with pytest.raises(PreconditionError, match="validation split"):
         service.training_commands._validate_early_stopping_admission()
@@ -450,7 +450,7 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
         side_effect=AssertionError("recommendation materialized epoch payload")
     )
     get_epoch_data = MagicMock(return_value=SimpleNamespace(get_data=epoch_get_data))
-    service.study.datasets = [
+    service.study.data_manager.datasets = [
         SimpleNamespace(name="payload-trap", get_epoch_data=get_epoch_data)
     ]
     unknown_vram = {

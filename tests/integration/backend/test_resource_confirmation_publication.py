@@ -124,7 +124,7 @@ def _install_minimal_training_epoch(service: ApplicationService) -> None:
         )
         for index in range(len(labels))
     )
-    service.study.epoch_data = epoch
+    service.study.data_manager.epoch_data = epoch
     service.get_state()
 
 

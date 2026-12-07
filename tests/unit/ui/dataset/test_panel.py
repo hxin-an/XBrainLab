@@ -459,7 +459,7 @@ def test_dataset_fixed_sidebar_ignores_wide_native_font_minimum_hints(qtbot):
 
 def test_update_panel_uses_typed_runtime_rows_without_compatibility_controller(qtbot):
     study = Study()
-    study.loaded_data_list = [loaded_data_stub("sub-01_task-mi_raw.fif")]
+    study.data_manager.loaded_data_list = [loaded_data_stub("sub-01_task-mi_raw.fif")]
 
     real_window = QMainWindow()
     cast(Any, real_window).study = study
@@ -481,7 +481,7 @@ def test_update_panel_uses_typed_runtime_rows_without_compatibility_controller(q
 
 def test_update_panel_refuses_real_study_query_none_controller_fallback(qtbot):
     study = Study()
-    study.loaded_data_list = [loaded_data_stub("sub-01_task-mi_raw.fif")]
+    study.data_manager.loaded_data_list = [loaded_data_stub("sub-01_task-mi_raw.fif")]
 
     real_window = QMainWindow()
     cast(Any, real_window).study = study
@@ -973,8 +973,8 @@ def test_dataset_panel_metadata_cells_use_backend_update_capability(qtbot):
             "is_labels_imported.return_value": False,
         },
     )
-    study.loaded_data_list = [mock_data]
-    study.epoch_data = MagicMock()
+    study.data_manager.loaded_data_list = [mock_data]
+    study.data_manager.epoch_data = MagicMock()
 
     panel = DatasetPanel(parent=window)
     qtbot.addWidget(panel)

@@ -25,12 +25,15 @@ from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
 
 from .commands import (
     Command,
+    CommandName,
     CreateEpochCommand,
     PreprocessCommand,
     PreprocessOperation,
 )
 from .epoch_context import (
+    EPOCH_DIALOG_CONTEXT_UNAVAILABLE_MESSAGE,
     EPOCH_HINT_KEY,
+    EpochDialogContext,
     build_epoch_confirmation_requirement,
     build_epoching_context,
     require_epoch_context_available,
@@ -54,6 +57,7 @@ from .state import (
     PreparedCommandBoundary,
 )
 from .training_runtime import is_stale_pipeline_boundary_error
+from .view_publication import ApplicationViewPublication
 
 HandlerResult = str | tuple[str, dict[str, Any]]
 
@@ -543,6 +547,44 @@ class PreprocessCommandService:
             }
         )
         return prepared, (message, diagnostics)
+
+    def epoch_dialog_context(
+        self, publication: ApplicationViewPublication, *, changing: bool
+    ) -> EpochDialogContext:
+        """Build a dialog only from the admitted publication and its EEG recordings."""
+        capability = publication.effective_capabilities.get(CommandName.CREATE_EPOCH)
+        if changing or not publication.usable:
+            return EpochDialogContext.unavailable(
+                reason=(
+                    publication.public_unavailable_reason
+                    or EPOCH_DIALOG_CONTEXT_UNAVAILABLE_MESSAGE
+                ),
+                capability=capability,
+                publication_generation=publication.generation,
+            )
+        state = publication.state
+        if (
+            not isinstance(state, ApplicationStateSnapshot)
+            or state.state_reliable is not True
+            or state.read_errors
+            or not isinstance(state.interpretation, InterpretationStateSnapshot)
+        ):
+            return EpochDialogContext.unavailable(
+                capability=capability,
+                publication_generation=publication.generation,
+            )
+        handoff, setup = self.build_epoch_setup(
+            state,
+            source_data=self.preprocess.get_preprocessed_data_list(),
+        )
+        return EpochDialogContext(
+            capability=capability,
+            epoch_handoff=handoff,
+            epoch_setup=setup,
+            publication_generation=publication.generation,
+            usable=True,
+            unavailable_reason=None,
+        )
 
     def build_epoch_setup(
         self,

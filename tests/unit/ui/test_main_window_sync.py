@@ -935,6 +935,36 @@ def test_background_snapshot_does_not_invent_worker_for_busy_application(
     assert snapshot["remaining_workers"] == 0
 
 
+@pytest.mark.parametrize(
+    "owner_snapshot",
+    [
+        {"idle": False, "remaining_workers": 0, "alive_workers": 0},
+        {"idle": True, "remaining_workers": 0, "alive_workers": 1},
+        {},
+    ],
+)
+def test_close_requires_explicit_terminal_panel_evidence(
+    main_window, monkeypatch, owner_snapshot
+):
+    main_window._startup_prewarm_worker = None
+    main_window._panel_prepare_workers = {}
+    main_window._panel_prepare_active_index = None
+    main_window._close_attempt_id = "pending-render"
+    monkeypatch.setattr(
+        main_window,
+        "evaluation_panel",
+        SimpleNamespace(evaluation_background_work_snapshot=lambda: owner_snapshot),
+    )
+    monkeypatch.setattr(main_window, "_visualization_native_render_idle", lambda: True)
+    monkeypatch.setattr(
+        "XBrainLab.ui.main_window.application_background_tasks_idle",
+        lambda *a, **kw: True,
+    )
+    assert not main_window.background_work_snapshot()["idle"]
+    assert not main_window._capture_pre_close_background_snapshot()
+    assert main_window._pre_close_background_snapshot is None
+
+
 def test_owned_background_snapshot_counts_exact_evaluation_workers(
     main_window,
 ) -> None:
@@ -987,15 +1017,6 @@ def test_owned_background_snapshot_counts_exact_training_preview_workers(
             main_window,
             "_visualization_native_render_idle",
             return_value=True,
-        ),
-        patch.object(
-            main_window,
-            "_evaluation_background_work_snapshot",
-            return_value={
-                "idle": True,
-                "remaining_workers": 0,
-                "alive_workers": 0,
-            },
         ),
         patch(
             "XBrainLab.ui.main_window.application_background_tasks_idle",

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from copy import copy
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
     ApplicationService,
     QueryStateCommand,
@@ -15,71 +16,6 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.study import Study
-
-
-class _MetadataRow:
-    def __init__(
-        self,
-        subject: str,
-        session: str,
-        *,
-        filepath: str,
-        fail_session: str | None = None,
-    ) -> None:
-        self.subject = subject
-        self.session = session
-        self.filepath = filepath
-        self.fail_session = fail_session
-
-    def __copy__(self) -> _MetadataRow:
-        return type(self)(
-            self.subject,
-            self.session,
-            filepath=self.filepath,
-            fail_session=self.fail_session,
-        )
-
-    def get_filepath(self) -> str:
-        return self.filepath
-
-    def set_subject_name(self, value: str) -> None:
-        self.subject = value
-
-    def set_session_name(self, value: str) -> None:
-        if value == self.fail_session:
-            raise RuntimeError("metadata setter failed")
-        self.session = value
-
-
-class _MetadataStudy:
-    def __init__(
-        self,
-        rows: list[_MetadataRow],
-        preprocessed: list[object],
-        *,
-        fail_reset: bool = False,
-    ) -> None:
-        self.loaded_data_list = rows
-        self.preprocessed_data_list = preprocessed
-        self.fail_reset = fail_reset
-        self.reset_count = 0
-
-    def reset_preprocess(self, *, force_update: bool) -> None:
-        assert force_update is True
-        self.reset_count += 1
-        self.preprocessed_data_list = list(self.loaded_data_list)
-        if self.fail_reset:
-            raise RuntimeError("reset failed")
-
-    def set_loaded_data_list(
-        self,
-        rows: list[_MetadataRow],
-        *,
-        force_update: bool,
-    ) -> None:
-        assert force_update is True
-        self.loaded_data_list = list(rows)
-        self.preprocessed_data_list = list(rows)
 
 
 class _DatasetRaw:
@@ -145,141 +81,69 @@ class _RawFactory:
         return cls.loaded
 
 
-class _LabelService:
-    def apply_labels_batch_checked(self, target_files, *_args) -> int:
-        return len(target_files)
-
-
 @pytest.mark.parametrize("smart_parse", [False, True])
-def test_dataset_state_metadata_batch_is_atomic_before_commit(smart_parse) -> None:
-    first = _MetadataRow("old-1", "run-1", filepath="/data/one.fif")
-    second = _MetadataRow(
-        "old-2",
-        "run-2",
-        filepath="/data/two.fif",
-        fail_session="bad-run",
-    )
-    original_rows = [first, second]
-    preprocessing_truth = [object()]
-    study = _MetadataStudy(original_rows, preprocessing_truth)
-    state = DatasetStateService(study)
-
-    with pytest.raises(RuntimeError, match="metadata setter failed"):
-        if smart_parse:
-            state.apply_smart_parse(
-                {
-                    "/data/one.fif": ("new-1", "new-run-1"),
-                    "/data/two.fif": ("new-2", "bad-run"),
-                }
-            )
-        else:
-            state.update_metadata_batch(
-                [(0, "new-1", "new-run-1"), (1, "new-2", "bad-run")]
-            )
-
-    assert study.loaded_data_list is original_rows
-    assert [(row.subject, row.session) for row in original_rows] == [
-        ("old-1", "run-1"),
-        ("old-2", "run-2"),
-    ]
-    assert study.preprocessed_data_list is preprocessing_truth
-    assert study.reset_count == 0
-
-
-def test_metadata_commit_reset_failure_restores_both_live_lists() -> None:
-    row = _MetadataRow("old", "run-1", filepath="/data/one.fif")
-    original_rows = [row]
-    original_preprocessed = [object()]
-    study = _MetadataStudy(original_rows, original_preprocessed, fail_reset=True)
-
-    with pytest.raises(RuntimeError, match="reset failed"):
-        DatasetStateService(study).update_metadata_batch([(0, "new", None)])
-
-    assert study.loaded_data_list is original_rows
-    assert study.preprocessed_data_list is original_preprocessed
-    assert (row.subject, row.session) == ("old", "run-1")
-
-
-def test_metadata_batch_publishes_detached_rows_after_all_updates() -> None:
-    rows = [
-        _MetadataRow("old-1", "run-1", filepath="/data/one.fif"),
-        _MetadataRow("old-2", "run-2", filepath="/data/two.fif"),
-    ]
-    study = _MetadataStudy(rows, [object()])
-
-    updated = DatasetStateService(study).update_metadata_batch(
-        [(0, "new-1", None), (1, None, "new-run-2")]
-    )
-
+def test_metadata_edits_publish_together_on_original_recordings(
+    smart_parse, tmp_path
+) -> None:
+    study = Study()
+    paths = [tmp_path / name for name in ("one.fif", "two.fif")]
+    originals = [_minimal_raw(path) for path in paths]
+    study.set_loaded_data_list(originals)
+    state = study.dataset_state_service
+    if smart_parse:
+        updated = state.apply_smart_parse(
+            {str(paths[0]): ("new", "-"), str(paths[1]): ("-", "run")}
+        )
+    else:
+        updated = state.update_metadata_batch([(0, "new", None), (1, None, "run")])
     assert updated == 2
-    assert study.loaded_data_list is not rows
     assert [(row.subject, row.session) for row in study.loaded_data_list] == [
-        ("new-1", "run-1"),
-        ("old-2", "new-run-2"),
+        ("new", "0"),
+        ("0", "run"),
     ]
-    assert [(row.subject, row.session) for row in rows] == [
-        ("old-1", "run-1"),
-        ("old-2", "run-2"),
-    ]
+    assert all(row.subject == row.session == "0" for row in originals)
+    assert all(
+        old.get_mne() is edited.get_mne()
+        for old, edited in zip(originals, study.loaded_data_list, strict=True)
+    )
     assert study.preprocessed_data_list == study.loaded_data_list
-    assert study.reset_count == 1
-
-
-def test_dataset_state_smart_parse_and_remove_share_study_state_boundary() -> None:
-    first = _MetadataRow("old-1", "run-1", filepath="/data/one.fif")
-    second = _MetadataRow("old-2", "run-2", filepath="/data/two.fif")
-    study = _MetadataStudy([first, second], [first, second])
-    state = DatasetStateService(study)
-
-    updated = state.apply_smart_parse(
-        {
-            "/data/one.fif": ("S01", "session-01"),
-            "/data/two.fif": ("-", "session-02"),
-        }
-    )
-
-    assert updated == 2
-    assert [(row.subject, row.session) for row in study.loaded_data_list] == [
-        ("S01", "session-01"),
-        ("old-2", "session-02"),
-    ]
-    retained = copy(study.loaded_data_list[1])
-
     state.remove_files([0])
+    assert [(row.get_filepath(), row.session) for row in study.loaded_data_list] == [
+        (str(paths[1]), "run")
+    ]
 
-    assert len(study.loaded_data_list) == 1
-    assert study.loaded_data_list[0].subject == retained.subject
-    assert study.loaded_data_list[0].session == retained.session
+
+def test_rejected_metadata_batch_preserves_both_live_lists(tmp_path) -> None:
+    study = Study()
+    original = [_minimal_raw(tmp_path / "one.fif")]
+    study.set_loaded_data_list(original)
+    processed = study.preprocessed_data_list
+    with pytest.raises(IndexError, match="out of range"):
+        study.dataset_state_service.update_metadata_batch(
+            [(0, "new", None), (1, "missing", None)]
+        )
+    assert study.loaded_data_list is original
+    assert study.preprocessed_data_list is processed
+    assert original[0].subject == "0"
 
 
-def test_dataset_state_service_owns_import_label_and_reset_mutations(
+def test_dataset_state_service_owns_import_and_reset_mutations(
     monkeypatch,
 ) -> None:
     study = _DatasetStudy()
     monkeypatch.setattr(
         "XBrainLab.backend.load_data.data_loader.RawDataLoader", _RawLoader
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.load_data.label_import.LabelImportService", _LabelService
-    )
     state = DatasetStateService(study, recording_reader=_RawFactory.load)
 
     prepared = state.prepare_replacement_import(["/data/new.fif"])
     assert study.loaded_data_list == []
     state.commit_prepared_import(prepared)
-    label_count = state.apply_labels_batch(
-        [_RawFactory.loaded],
-        {"labels.csv": [1]},
-        {"/data/new.fif": "labels.csv"},
-        {1: "left"},
-        None,
-    )
     state.reset_preprocess()
     state.clean_dataset()
 
     assert (prepared.success_count, prepared.errors) == (1, ())
-    assert label_count == 1
-    assert study.reset_count == 2
+    assert study.reset_count == 1
     assert study.cleaned is True
 
 
@@ -325,74 +189,27 @@ def test_dataset_state_projects_invalid_raw_event_shape_as_detached_error() -> N
     assert rows[0]["event_read_error"] == "raw event metadata has an invalid shape"
 
 
-def test_application_data_table_and_state_queries_use_study_port_not_controller() -> (
-    None
-):
-    service = ApplicationService(Study())
-
-    assert service.data_table.dataset is service.dataset_state
-    assert service.state_snapshot.dataset is service.dataset_state
-    assert service.query_state_commands.dataset is service.dataset_state
-
-    raw = MagicMock()
-    raw.get_filename.return_value = "sample.fif"
-    raw.get_filepath.return_value = "/data/sample.fif"
-    raw.get_subject_name.return_value = "S00"
-    raw.get_session_name.return_value = "session-00"
-    raw.get_nchan.return_value = 2
-    raw.get_sfreq.return_value = 100.0
-    raw.get_epochs_length.return_value = 0
-    raw.get_event_summary.return_value = {
-        "available": False,
-        "count": 0,
-        "labels": [],
-        "source": "none",
-        "scanned": True,
-    }
-    raw.get_mne.return_value.ch_names = ["Fz", "Cz"]
-    raw.is_raw.return_value = True
-    raw.is_labels_imported.return_value = False
-    raw.get_filter_range.return_value = (0.5, 40.0)
-    raw.get_runtime_signals.return_value = []
-    raw.get_gdf_duplicate_channel_detail.return_value = None
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-
-    def reset_preprocess(*, force_update: bool) -> None:
-        assert force_update is True
-        service.study.data_manager.preprocessed_data_list = list(
-            service.study.data_manager.loaded_data_list
-        )
-
-    service.study.reset_preprocess = MagicMock(side_effect=reset_preprocess)
-    query_result = service.execute(QueryStateCommand(query="data_lists"))
-    result = service.execute(UpdateMetadataCommand(index=0, subject="S01"))
-
-    assert query_result.ok is True
-    assert query_result.diagnostics["raw_rows"][0] == {
-        "filepath": "/data/sample.fif",
-        "filename": "sample.fif",
-        "subject": "S00",
-        "session": "session-00",
-        "n_channels": 2,
-        "sampling_frequency": 100.0,
-        "epochs_length": 0,
-        "is_raw": True,
-        "labels_imported": False,
-        "channels": ["Fz", "Cz"],
-        "event": {
-            "available": False,
-            "count": 0,
-            "labels": [],
-            "source": "none",
-            "scanned": True,
-        },
-        "tmin": None,
-        "epoch_duration_samples": None,
-        "highpass": 0.5,
-        "lowpass": 40.0,
-    }
-    assert result.ok is True
+def test_table_edit_updates_query_rows_without_changing_recording_samples(
+    tmp_path: Path,
+) -> None:
+    study = Study()
+    path = tmp_path / "sample.fif"
+    raw = _minimal_raw(path)
+    study.set_loaded_data_list([raw])
+    service = ApplicationService(study)
+    before = service.execute(QueryStateCommand(query="data_lists"))
+    assert before.ok
+    row = before.diagnostics["raw_rows"][0]
+    assert (row["filepath"], row["subject"], row["channels"]) == (
+        str(path),
+        "0",
+        ["Cz"],
+    )
+    assert service.execute(UpdateMetadataCommand(index=0, subject="S01")).ok
+    after = service.execute(QueryStateCommand(query="data_lists"))
+    assert after.ok
+    assert after.diagnostics["raw_rows"] == [{**row, "subject": "S01"}]
+    assert study.loaded_data_list[0].get_mne() is raw.get_mne()
 
 
 def test_real_application_reset_uses_dataset_state_service() -> None:
@@ -403,4 +220,3 @@ def test_real_application_reset_uses_dataset_state_service() -> None:
 
     assert result.ok is True
     assert result.message == "Session reset."
-    assert service.dataset is service.dataset_state

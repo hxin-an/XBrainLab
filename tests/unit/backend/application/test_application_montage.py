@@ -55,37 +55,28 @@ def test_apply_montage_command_routes_confirmed_positions():
     assert effective.channel_names == ("C3", "Cz", "C4")
 
 
-@pytest.mark.parametrize(
-    ("command", "name"),
-    [
-        (RemoveFilesCommand(indices=[0]), CommandName.REMOVE_FILES),
-    ],
-)
-def test_data_inventory_changes_refresh_optional_montage_preparation(
-    command,
-    name,
-) -> None:
+def test_removing_file_refreshes_montage_for_the_remaining_recording(monkeypatch):
     service = ApplicationService(Study())
-    raw = _raw_mock()
-    raw.get_mne.return_value.get_channel_types.return_value = ["eeg", "eeg"]
-    service.dataset.get_loaded_data_list = MagicMock(return_value=[raw])
-    coordinator = MagicMock()
-    coordinator.synchronize_loaded_recordings.return_value = (
-        MontagePreparationSnapshot.pending(
+    first, remaining = _raw_mock(), _raw_mock()
+    remaining.get_filepath.return_value = "/tmp/remaining.fif"
+    service.study.set_loaded_data_list([first, remaining])
+    admitted = []
+
+    def schedule(recordings):
+        admitted.extend(recordings)
+        return MontagePreparationSnapshot.pending(
             generation=1,
-            recording_paths=("/tmp/sample.fif",),
+            recording_paths=tuple(row.get_filepath() for row in recordings),
         )
-    )
-    service.bids_montage_preparation = coordinator
 
-    diagnostics = service._update_montage_preparation_after_command(
-        command=command,
-        name=name,
-        diagnostics={},
+    monkeypatch.setattr(
+        service.bids_montage_preparation, "synchronize_loaded_recordings", schedule
     )
+    result = service.execute(RemoveFilesCommand(indices=[0]))
 
-    coordinator.synchronize_loaded_recordings.assert_called_once_with([raw])
-    assert diagnostics["montage_preparation"]["state"] == "pending"
+    assert result.ok, result.message
+    assert admitted == [remaining]
+    assert result.diagnostics["montage_preparation"]["state"] == "pending"
 
 
 def test_clear_datasets_preserves_epoch_scoped_manual_montage() -> None:

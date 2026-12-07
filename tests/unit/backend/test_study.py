@@ -132,7 +132,7 @@ class FakeTrainer:
 @pytest.fixture
 def trainer_study():
     study = Study()
-    cast(Any, study).trainer = FakeTrainer()
+    cast(Any, study).training_manager.trainer = FakeTrainer()
     return study
 
 
@@ -199,45 +199,6 @@ def test_study_set_training_option_rejects_mutated_invalid_option():
     assert published.epoch == existing.epoch
 
 
-def test_study_compatibility_property_rejects_invalid_training_option():
-    study = Study()
-    existing = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        0.001,
-        0,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-    study.set_training_option(existing)
-
-    with pytest.raises(TypeError):
-        cast(Any, study).training_option = object()
-
-    published = study.training_option
-    assert published is not None
-    assert published.epoch == 1
-
-
-def test_study_compatibility_property_rejects_invalid_model_holder():
-    study = Study()
-    holder = ModelHolder(int, {})
-    study.set_model_holder(holder)
-
-    with pytest.raises(TypeError):
-        cast(Any, study).model_holder = object()
-
-    published = study.model_holder
-    assert published is not None
-    assert published is not holder
-    assert published.target_model is holder.target_model
-
-
 @pytest.mark.parametrize("force_update", [True, False])
 def test_study_set_model_holder(trainer_study, force_update):
     holder = ModelHolder(int, {})
@@ -261,7 +222,7 @@ def test_study_generate_plan(trainer_study, force_update):
             "XBrainLab.backend.training.trainer.Trainer.__init__", return_value=None
         ) as trainer_mock,
     ):
-        cast(Any, trainer_study).datasets = [1, 2, 3]
+        cast(Any, trainer_study).data_manager.datasets = [1, 2, 3]
         option = TrainingOption(
             "test",
             torch.optim.Adam,
@@ -299,39 +260,6 @@ def test_study_generate_plan(trainer_study, force_update):
         trainer_mock.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "missing_part, complain",
-    [
-        ["datasets", "dataset"],
-        ["training_option", "training option"],
-        ["model_holder", "model holder"],
-    ],
-)
-def test_study_generate_plan_missing_options(missing_part, complain):
-    study = Study()
-    cast(Any, study).datasets = [1, 2, 3]
-    study.set_training_option(
-        TrainingOption(
-            "test",
-            torch.optim.Adam,
-            {},
-            True,
-            None,
-            1,
-            1,
-            0.001,
-            0,
-            TrainingEvaluation.VAL_ACC,
-            1,
-        )
-    )
-    study.set_model_holder(ModelHolder(int, {}))
-    setattr(study, missing_part, None)
-
-    with pytest.raises(ValueError, match=rf".*{complain}.*"):
-        study.generate_plan()
-
-
 def test_study_training(trainer_study):
     assert not trainer_study.is_training()
     trainer_study.train(interact=True)
@@ -365,7 +293,7 @@ def test_study_set_channels():
 
     study = Study()
     fake_epoch_data = FakeEpochData()
-    cast(Any, study).epoch_data = fake_epoch_data
+    cast(Any, study).data_manager.epoch_data = fake_epoch_data
     study.set_channels(["Cz"], [(0.0, 0.0, 1.0)])
     assert fake_epoch_data.channels == ["Cz"]
     assert fake_epoch_data.channel_types == [(0.0, 0.0, 1.0)]
@@ -390,8 +318,8 @@ def test_study_blocks_channel_identity_change_after_dataset_generation():
 
     study = Study()
     fake_epoch_data = FakeEpochData()
-    cast(Any, study).epoch_data = fake_epoch_data
-    cast(Any, study).datasets = [object()]
+    cast(Any, study).data_manager.epoch_data = fake_epoch_data
+    cast(Any, study).data_manager.datasets = [object()]
 
     with pytest.raises(ValueError, match="before generating datasets"):
         study.set_channels(["C3"], [(0.0, 0.0, 1.0)])
@@ -414,8 +342,8 @@ def test_study_allows_position_update_for_same_channels_after_training():
 
     study = Study()
     fake_epoch_data = FakeEpochData()
-    cast(Any, study).epoch_data = fake_epoch_data
-    cast(Any, study).datasets = [object()]
+    cast(Any, study).data_manager.epoch_data = fake_epoch_data
+    cast(Any, study).data_manager.datasets = [object()]
     positions = [(0.0, 0.0, 1.0), (0.1, 0.0, 0.9)]
 
     study.set_channels(["C3", "C4"], positions)

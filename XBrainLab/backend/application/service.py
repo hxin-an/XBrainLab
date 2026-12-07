@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import cached_property
@@ -49,7 +49,6 @@ from .command_gate import ensure_command_allowed
 from .commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
-    ApplySmartParseCommand,
     Command,
     CommandName,
     CreateEpochCommand,
@@ -59,13 +58,12 @@ from .commands import (
     PreviewInterpretationCommand,
     QueryStateCommand,
     ReloadInterpretationRecipeCommand,
-    RemoveFilesCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
     ScanSourceCommand,
     StopTrainingCommand,
+    TableEdit,
     TrainCommand,
-    UpdateMetadataCommand,
     ValidateInterpretationCommand,
     VisualizeCommand,
     command_name,
@@ -82,7 +80,6 @@ from .dataset_split_preview import (
     DatasetSplitPreviewRequest,
 )
 from .epoch_context import (
-    EPOCH_DIALOG_CONTEXT_UNAVAILABLE_MESSAGE,
     EpochDialogContext,
 )
 from .errors import (
@@ -192,82 +189,6 @@ _SYNCHRONOUS_BACKGROUND_WAIT_SECONDS = 300.0
 _CONTEXT_READ_LOCK_WAIT_SECONDS = 0.1
 
 
-class _LegacyRawMutationLifecycleCoordinator:
-    """Keep legacy raw edits and Data Interpretation truth in one lifecycle."""
-
-    COMMAND_TYPES = (
-        UpdateMetadataCommand,
-        ApplySmartParseCommand,
-        RemoveFilesCommand,
-    )
-
-    def __init__(self, get_interpretation: Callable[[], Any | None]) -> None:
-        self._get_interpretation = get_interpretation
-
-    def _invalidate(self, edit: Command | None = None) -> bool:
-        interpretation = self._get_interpretation()
-        return bool(
-            interpretation is not None
-            and interpretation.invalidate_for_legacy_raw_mutation(edit)
-        )
-
-    @classmethod
-    def manages(cls, command: Command | Any) -> bool:
-        return isinstance(command, cls.COMMAND_TYPES)
-
-    def commit(
-        self,
-        *,
-        command: Command,
-        diagnostics: dict[str, Any],
-        empty_after_removal: bool,
-    ) -> dict[str, Any]:
-        """Invalidate interpretation only after a reported raw-data mutation."""
-        if not self.manages(command):
-            return diagnostics
-        success_count = diagnostics.get("success_count")
-        if isinstance(success_count, bool) or not isinstance(success_count, int):
-            self._invalidate()
-            raise RuntimeError(
-                "Legacy raw mutation handlers must report an integer success_count."
-            )
-        if success_count < 0:
-            self._invalidate()
-            raise RuntimeError(
-                "Legacy raw mutation handlers cannot report a negative success_count."
-            )
-        if success_count == 0:
-            return diagnostics
-        invalidated = self._invalidate(None if empty_after_removal else command)
-        return {
-            **diagnostics,
-            "interpretation_lifecycle": {
-                "invalidated": invalidated,
-                "reason": "legacy_raw_mutation",
-            },
-        }
-
-    def fail_closed(self, *, command: Command, error: Exception) -> None:
-        """Drop possibly stale truth unless the handler proves full rollback."""
-        if not self.manages(command):
-            return
-        diagnostics = getattr(error, "diagnostics", {})
-        if isinstance(diagnostics, dict) and (
-            diagnostics.get("rolled_back") is True
-            or diagnostics.get("state_preserved") is True
-        ):
-            return
-        if isinstance(error, ApplicationError) and error.error_type in {
-            ErrorType.CONFIRMATION_REQUIRED,
-            ErrorType.PRECONDITION,
-            ErrorType.VALIDATION,
-        }:
-            return
-        if isinstance(error, (TypeError, ValueError)):
-            return
-        self._invalidate()
-
-
 class ApplicationService(Observable):
     """Command spine composed from Study-owned domain ports."""
 
@@ -282,10 +203,8 @@ class ApplicationService(Observable):
         self._command_lock = command_lock
         self.training_runtime = StudyTrainingRuntime(self.study)
         self.dataset = self.study.dataset_state_service
-        self.dataset_state = self.dataset
         self.preprocess: PreprocessProductPort = self.study.preprocess_state_service
         self.training: TrainingProductPort = self.study.training_state_service
-        self.training_lifecycle_events = self.study.training_state_service
         self.visualization: VisualizationProductPort = (
             self.study.visualization_state_service
         )
@@ -303,10 +222,7 @@ class ApplicationService(Observable):
             self.study,
             training_runtime=self.training_runtime,
         )
-        self.legacy_raw_mutation_lifecycle = _LegacyRawMutationLifecycleCoordinator(
-            lambda: vars(self).get("interpretation"),
-        )
-        self.data_table = DataTableCommandService(dataset=self.dataset_state)
+        self.data_table = DataTableCommandService(dataset=self.dataset)
         self.preprocess_commands = PreprocessCommandService(
             preprocess=self.preprocess,
             dataset=self.dataset,
@@ -331,7 +247,7 @@ class ApplicationService(Observable):
         )
         self.state_snapshot = StateSnapshotService(
             study=self.study,
-            dataset=self.dataset_state,
+            dataset=self.dataset,
             preprocess=self.preprocess,
             training=self.training_state,
             training_runtime=self.training_runtime,
@@ -360,7 +276,7 @@ class ApplicationService(Observable):
             else ()
         )
         initial_data_summary_rows = (
-            tuple(self.dataset_state.get_active_data_rows())
+            tuple(self.dataset.get_active_data_rows())
             if initial_state.state_reliable and initial_training_boundary.stable
             else None
         )
@@ -372,7 +288,7 @@ class ApplicationService(Observable):
             initial_training_boundary=final_initial_training_boundary,
             build_state=lambda: self.state_snapshot.build(last_error=self._last_error),
             build_training_history=self.state_snapshot.training_history,
-            build_data_summary_rows=self.dataset_state.get_active_data_rows,
+            build_data_summary_rows=self.dataset.get_active_data_rows,
             capture_training_boundary=(
                 self.state_snapshot.capture_training_read_boundary
             ),
@@ -399,7 +315,7 @@ class ApplicationService(Observable):
             ),
         )
         self.publication_lifecycle = ApplicationPublicationLifecycle(
-            training_events=self.training_lifecycle_events,
+            training_events=self.study.training_state_service,
             training_runtime=self.training_runtime,
             visualization=self.visualization,
             state_snapshot=self.state_snapshot,
@@ -443,16 +359,16 @@ class ApplicationService(Observable):
             render=self.evaluation_render.publish,
         )
         self.preprocess_render = PreprocessRenderPublisher(
-            dataset=self.dataset_state,
+            dataset=self.dataset,
             get_publication=self._committed_view_publication,
         )
         self.dataset_split_preview = DatasetSplitPreviewPublisher(
-            dataset=self.dataset_state,
+            dataset=self.dataset,
             generator_factory=self.study.get_datasets_generator,
             get_publication=self._committed_view_publication,
         )
         self.query_state_commands = QueryStateCommandService(
-            dataset=self.dataset_state,
+            dataset=self.dataset,
             state_builder=self.state_snapshot,
             get_state=self.get_state,
         )
@@ -899,6 +815,17 @@ class ApplicationService(Observable):
             self._commit_python_study(source)
         self._publish_committed_view()
 
+    def _take_recording_services(self) -> dict[str, Any]:
+        """Detach cached handlers whose receipts belong to the outgoing recordings."""
+        handlers = vars(self)
+        names = (
+            "interpretation",
+            "dataset_generation",
+            "training_commands",
+            "analysis",
+        )
+        return {name: handlers.pop(name) for name in names if name in handlers}
+
     def _commit_python_study(self, source: ApplicationService) -> None:
         transaction = self.pipeline_transaction
         prior_pipeline = transaction.capture()
@@ -906,97 +833,75 @@ class ApplicationService(Observable):
         prior_publication = self._committed_view_publication()
         source_publication = source._committed_view_publication()
         prior_error = self._last_error
-        self._publication_delivery_fence_depth += 1
-        self._mutation_in_progress = True
-        try:
-            self._view_coordinator.mark_stale("Publishing the completed Python study.")
-            with (
-                source.training_runtime.replace_study_training() as completed,
-                self.training_runtime.replace_study_training(completed),
-                self.training_recommendation.adopt_for_new_session(
-                    source.training_recommendation
-                ),
-                source.interpretation.state.transfer_session_state() as source_review,
-                ExitStack() as rollback,
-            ):
-                # Import receipts and split previews belong to the old recordings.
-                previous_interpretation = vars(self).pop("interpretation", None)
-                previous_generation = 0
-                if previous_interpretation is not None:
+        with self._defer_publication_delivery():
+            self._mutation_in_progress = True
+            try:
+                self._view_coordinator.mark_stale(
+                    "Publishing the completed Python study."
+                )
+                source_state = source.interpretation.state
+                with (
+                    source.training_runtime.replace_study_training() as completed,
+                    self.training_runtime.replace_study_training(completed),
+                    self.training_recommendation.adopt_for_new_session(
+                        source.training_recommendation
+                    ),
+                    source_state.transfer_session_state() as source_review,
+                    ExitStack() as rollback,
+                ):
+                    previous_handlers = self._take_recording_services()
+                    # Restore old handlers after discarding any created during transfer.
+                    rollback.callback(vars(self).update, previous_handlers)
+                    rollback.callback(self._take_recording_services)
+                    previous_interpretation = previous_handlers.get("interpretation")
+                    previous_generation = (
+                        previous_interpretation.state.session_identity().session_generation
+                        if previous_interpretation is not None
+                        else 0
+                    )
+
+                    self.bids_montage_preparation.exchange_completed_layout(
+                        source.bids_montage_preparation
+                    )
                     rollback.callback(
-                        setattr, self, "interpretation", previous_interpretation
+                        self.bids_montage_preparation.exchange_completed_layout,
+                        source.bids_montage_preparation,
                     )
-                    identity = previous_interpretation.state.session_identity()
-                    previous_generation = identity.session_generation
-                else:
-                    rollback.callback(vars(self).pop, "interpretation", None)
-                # These cached handlers own receipts and speculative preparations
-                # scoped to the replaced recordings and trainer.
-                for name in ("dataset_generation", "training_commands", "analysis"):
-                    previous = vars(self).pop(name, None)
-                    if previous is None:
-                        rollback.callback(vars(self).pop, name, None)
-                    else:
-                        rollback.callback(setattr, self, name, previous)
-
-                self.bids_montage_preparation.exchange_completed_layout(
-                    source.bids_montage_preparation
-                )
-                rollback.callback(
-                    self.bids_montage_preparation.exchange_completed_layout,
-                    source.bids_montage_preparation,
-                )
-                new_review = replace(
-                    source_review, session_generation=previous_generation + 1
-                )
-
-                rollback.callback(transaction.replace_recordings, prior_pipeline)
-                transaction.replace_recordings(working_pipeline)
-                if "dataset_generation" in vars(source):
-                    self.dataset_generation.adopt_study_split(source.dataset_generation)
-                self.interpretation.state.publish_staged_session_state(new_review)
-                rollback.callback(
-                    source.pipeline_transaction.replace_recordings, working_pipeline
-                )
-                source.pipeline_transaction.replace_recordings(
-                    replace(
-                        working_pipeline,
-                        loaded_data=(),
-                        preprocessed_data=(),
-                        backup_loaded_data=None,
-                        epoch_data=None,
-                        datasets=(),
-                        dataset_generator=None,
-                        dataset_locked=False,
+                    new_review = replace(
+                        source_review, session_generation=previous_generation + 1
                     )
+
+                    rollback.callback(transaction.replace_recordings, prior_pipeline)
+                    transaction.replace_recordings(working_pipeline)
+                    if "dataset_generation" in vars(source):
+                        self.dataset_generation.adopt_study_split(
+                            source.dataset_generation
+                        )
+                    self.interpretation.state.publish_staged_session_state(new_review)
+                    rollback.callback(
+                        source.pipeline_transaction.replace_recordings, working_pipeline
+                    )
+                    source.study.data_manager.clean_raw_data()
+                    self._last_error = None
+                    source._view_coordinator.mark_stale(
+                        "The working session was transferred."
+                    )
+                    self._verify_script_replacement()
+                    rollback.pop_all()
+                source._take_recording_services()
+            except BaseException:
+                self._last_error = prior_error
+                _, restored = self._view_coordinator.restore_control_flow_if_unchanged(
+                    prior_publication
                 )
-                self._last_error = None
-                source._view_coordinator.mark_stale(
-                    "The working session was transferred."
+                if not restored:
+                    self._view_coordinator.refresh_opportunistic()
+                source._view_coordinator.restore_control_flow_if_unchanged(
+                    source_publication
                 )
-                self._verify_script_replacement()
-                rollback.pop_all()
-            for name in (
-                "interpretation",
-                "dataset_generation",
-                "training_commands",
-                "analysis",
-            ):
-                vars(source).pop(name, None)
-        except BaseException:
-            self._last_error = prior_error
-            _, restored = self._view_coordinator.restore_control_flow_if_unchanged(
-                prior_publication
-            )
-            if not restored:
-                self._view_coordinator.refresh_opportunistic()
-            source._view_coordinator.restore_control_flow_if_unchanged(
-                source_publication
-            )
-            raise
-        finally:
-            self._mutation_in_progress = False
-            self._release_publication_delivery_fence()
+                raise
+            finally:
+                self._mutation_in_progress = False
 
     def _verify_script_replacement(self) -> None:
         # Moving from the fenced, unavailable publication to verified EEG advances
@@ -1032,33 +937,33 @@ class ApplicationService(Observable):
         finally:
             self._command_lock.release()
 
+    @contextmanager
+    def _idle_query(
+        self, *, busy: str, changing: str, unavailable: str | None = None
+    ) -> Iterator[None]:
+        """Read one consistent application result without queuing behind a mutation."""
+        diagnostics = {unavailable: True, "retryable": True} if unavailable else {}
+        if not self._command_lock.acquire(blocking=False):
+            raise PreconditionError(busy, diagnostics=diagnostics)
+        try:
+            self._ensure_open()
+            if self._mutation_in_progress:
+                raise PreconditionError(changing, diagnostics=diagnostics)
+            yield
+        finally:
+            self._command_lock.release()
+
     def get_preprocess_render(
         self,
         request: PreprocessRenderRequest,
     ) -> PreprocessRenderPublication:
         """Return one bounded signal DTO without transferring mutable EEG objects."""
-        acquired = self._command_lock.acquire(blocking=False)
-        if not acquired:
-            raise PreconditionError(
-                "Signal preview is busy. Wait for the current action and retry.",
-                diagnostics={
-                    "preprocess_render_unavailable": True,
-                    "retryable": True,
-                },
-            )
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
-                raise PreconditionError(
-                    "Signal preview is changing. Wait for the action to finish.",
-                    diagnostics={
-                        "preprocess_render_unavailable": True,
-                        "retryable": True,
-                    },
-                )
+        with self._idle_query(
+            busy="Signal preview is busy. Wait for the current action and retry.",
+            changing="Signal preview is changing. Wait for the action to finish.",
+            unavailable="preprocess_render_unavailable",
+        ):
             return self.preprocess_render.publish(request)
-        finally:
-            self._command_lock.release()
 
     def get_epoch_dialog_context(self) -> EpochDialogContext:
         """Return one detached epoch setup bound to a committed publication."""
@@ -1075,40 +980,8 @@ class ApplicationService(Observable):
         try:
             self._ensure_open()
             publication = self._committed_view_publication()
-            capability = publication.effective_capabilities.get(
-                CommandName.CREATE_EPOCH
-            )
-            if self._mutation_in_progress or not publication.usable:
-                return EpochDialogContext.unavailable(
-                    reason=(
-                        publication.public_unavailable_reason
-                        or EPOCH_DIALOG_CONTEXT_UNAVAILABLE_MESSAGE
-                    ),
-                    capability=capability,
-                    publication_generation=publication.generation,
-                )
-            state = publication.state
-            if (
-                not isinstance(state, ApplicationStateSnapshot)
-                or state.state_reliable is not True
-                or state.read_errors
-                or not isinstance(state.interpretation, InterpretationStateSnapshot)
-            ):
-                return EpochDialogContext.unavailable(
-                    capability=capability,
-                    publication_generation=publication.generation,
-                )
-            handoff, setup = self.preprocess_commands.build_epoch_setup(
-                state,
-                source_data=self.dataset_state.get_preprocessed_data_list(),
-            )
-            return EpochDialogContext(
-                capability=capability,
-                epoch_handoff=handoff,
-                epoch_setup=setup,
-                publication_generation=publication.generation,
-                usable=True,
-                unavailable_reason=None,
+            return self.preprocess_commands.epoch_dialog_context(
+                publication, changing=self._mutation_in_progress
             )
         except PreconditionError as exc:
             publication = self._committed_view_publication()
@@ -1155,13 +1028,10 @@ class ApplicationService(Observable):
         prospective_device: str | None = None,
     ) -> TrainingRecommendation:
         """Return a metadata-only recommendation at the dialog boundary."""
-        acquired = self._command_lock.acquire(blocking=False)
-        if not acquired:
-            raise PreconditionError("Training recommendation is busy. Wait and retry.")
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
-                raise PreconditionError("Training context is changing. Wait and retry.")
+        with self._idle_query(
+            busy="Training recommendation is busy. Wait and retry.",
+            changing="Training context is changing. Wait and retry.",
+        ):
             publication = self._committed_view_publication()
             if (
                 expected_publication_generation is not None
@@ -1175,36 +1045,12 @@ class ApplicationService(Observable):
                     publication.public_unavailable_reason
                     or "Training recommendation is unavailable."
                 )
-            if prospective_model_name is not None:
-                if not isinstance(prospective_model_name, str) or not (
-                    prospective_model_name.strip()
-                ):
-                    raise PreconditionError("Prospective model name is invalid.")
-                try:
-                    prospective_model_params = dict(prospective_model_params or {})
-                except (TypeError, ValueError) as exc:
-                    raise PreconditionError(
-                        "Prospective model parameters are invalid."
-                    ) from exc
-                prospective_model_name = prospective_model_name.strip()
-            elif prospective_model_params:
-                raise PreconditionError(
-                    "Prospective model parameters require a model name."
-                )
-            if prospective_device is not None:
-                if not isinstance(prospective_device, str) or not (
-                    prospective_device.strip()
-                ):
-                    raise PreconditionError("Prospective training device is invalid.")
-                prospective_device = prospective_device.strip()
             return self.state_snapshot.refresh_training_recommendation(
                 publication.state,
                 prospective_model_name=prospective_model_name,
                 prospective_model_params=prospective_model_params,
                 prospective_device=prospective_device,
             )
-        finally:
-            self._command_lock.release()
 
     def get_training_resource_preview(
         self,
@@ -1242,32 +1088,8 @@ class ApplicationService(Observable):
                     publication.public_unavailable_reason
                     or "Training resource preview is unavailable."
                 )
-            epoch = publication.state.epoch
-            n_channels = epoch.n_channels
-            n_times = epoch.n_times
-            epoch_count = epoch.epoch_count
-            sampling_frequency = epoch.sfreq
-            if any(
-                value is None
-                for value in (
-                    n_channels,
-                    n_times,
-                    epoch_count,
-                    sampling_frequency,
-                )
-            ):
-                raise PreconditionError(
-                    "Training resource preview requires prepared EEG epochs."
-                )
-            event_ids = epoch.event_ids if isinstance(epoch.event_ids, dict) else {}
-            context = TrainingResourcePreviewContext(
-                input_shape=(
-                    int(cast(int, n_channels)),
-                    int(cast(int, n_times)),
-                ),
-                sample_count=int(cast(int, epoch_count)),
-                class_count=max(len(event_ids), len(epoch.event_names), 1),
-                sampling_frequency=float(cast(float, sampling_frequency)),
+            context = TrainingResourcePreviewContext.from_epochs(
+                publication.state.epoch
             )
             return self.training_resource_preview.submit(request, context)
 
@@ -1303,56 +1125,24 @@ class ApplicationService(Observable):
         request: DatasetSplitContextRequest,
     ) -> DatasetSplitContextPublication:
         """Return detached split choices without transferring live Epochs."""
-        acquired = self._command_lock.acquire(blocking=False)
-        if not acquired:
-            raise PreconditionError(
-                "Dataset splitting is busy. Wait for the current action and retry.",
-                diagnostics={
-                    "dataset_split_context_unavailable": True,
-                    "retryable": True,
-                },
-            )
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
-                raise PreconditionError(
-                    "Dataset splitting is changing. Wait for the action to finish.",
-                    diagnostics={
-                        "dataset_split_context_unavailable": True,
-                        "retryable": True,
-                    },
-                )
+        with self._idle_query(
+            busy="Dataset splitting is busy. Wait for the current action and retry.",
+            changing="Dataset splitting is changing. Wait for the action to finish.",
+            unavailable="dataset_split_context_unavailable",
+        ):
             return self.dataset_split_preview.publish_context(request)
-        finally:
-            self._command_lock.release()
 
     def get_dataset_split_preview(
         self,
         request: DatasetSplitPreviewRequest,
     ) -> DatasetSplitPreviewPublication:
         """Return detached speculative split rows under the command lock."""
-        acquired = self._command_lock.acquire(blocking=False)
-        if not acquired:
-            raise PreconditionError(
-                "Dataset split preview is busy. Wait and retry.",
-                diagnostics={
-                    "dataset_split_preview_unavailable": True,
-                    "retryable": True,
-                },
-            )
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
-                raise PreconditionError(
-                    "Dataset splitting is changing. Wait for the action to finish.",
-                    diagnostics={
-                        "dataset_split_preview_unavailable": True,
-                        "retryable": True,
-                    },
-                )
+        with self._idle_query(
+            busy="Dataset split preview is busy. Wait and retry.",
+            changing="Dataset splitting is changing. Wait for the action to finish.",
+            unavailable="dataset_split_preview_unavailable",
+        ):
             return self.dataset_split_preview.publish_preview(request)
-        finally:
-            self._command_lock.release()
 
     def cancel_dataset_split_preview(self, request_id: str) -> bool:
         """Cancel one preview without waiting on the command lock it occupies."""
@@ -1371,17 +1161,10 @@ class ApplicationService(Observable):
             InterpretationReviewIdentity,
         ):
             raise TypeError("Expected interpretation review identity must be typed.")
-        acquired = self._command_lock.acquire(blocking=False)
-        if not acquired:
-            raise PreconditionError(
-                "Data Import review is busy. Wait for the current action and retry."
-            )
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
-                raise PreconditionError(
-                    "Data Import review is changing. Wait for the action to finish."
-                )
+        with self._idle_query(
+            busy="Data Import review is busy. Wait for the current action and retry.",
+            changing="Data Import review is changing. Wait for the action to finish.",
+        ):
             publication = self._committed_view_publication()
             if expected_identity is not None:
                 current = publication.state.interpretation
@@ -1435,8 +1218,6 @@ class ApplicationService(Observable):
                         },
                     )
             return review
-        finally:
-            self._command_lock.release()
 
     def wait_for_background_tasks(
         self,
@@ -2119,14 +1900,14 @@ class ApplicationService(Observable):
         """Whether observers must wait for the active command to verify its view."""
         return self._mutation_in_progress or self._publication_delivery_fence_depth > 0
 
-    def _release_publication_delivery_fence(self) -> None:
-        """Release one command-owned publication delivery fence."""
-        self._publication_delivery_fence_depth -= 1
-        if self._publication_delivery_fence_depth < 0:
-            self._publication_delivery_fence_depth = 0
-            raise RuntimeError(
-                "Application publication delivery fence became unbalanced."
-            )
+    @contextmanager
+    def _defer_publication_delivery(self) -> Iterator[None]:
+        """Hold observer delivery until this command scope exits (scopes may nest)."""
+        self._publication_delivery_fence_depth += 1
+        try:
+            yield
+        finally:
+            self._publication_delivery_fence_depth -= 1
 
     def _publish_view_changed(
         self,
@@ -2365,10 +2146,12 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Capture a summary target, inspect its model unlocked, then verify."""
         name = CommandName.EVALUATE
+        identity = command.summary_identity
+        if identity is None:
+            raise TypeError("An evaluation summary requires a selected plan or run.")
         with self._command_lock:
             owned_work_checkpoint("Admitting Evaluation model summary")
-            self._publication_delivery_fence_depth += 1
-            try:
+            with self._defer_publication_delivery():
                 rejection = self._prepared_command_shutdown_rejection(command)
                 if rejection is not None:
                     return rejection
@@ -2390,42 +2173,14 @@ class ApplicationService(Observable):
                     training_boundary = (
                         self.state_snapshot.capture_training_read_boundary()
                     )
-                    if not training_boundary.stable:
-                        return self._handler_failure_result(
-                            name,
-                            before,
-                            before_publication,
-                            self._training_read_changed_error(
-                                training_boundary,
-                                None,
-                            ),
-                            read_only=True,
-                        )
-                    _, preparation = self.analysis.prepare_evaluate(command)
-                    if preparation is None:
-                        return self._handler_failure_result(
-                            name,
-                            before,
-                            before_publication,
-                            RuntimeError(
-                                "Evaluation model summary preparation was unavailable"
-                            ),
-                            read_only=True,
-                        )
+                    self._require_stable_training_read(training_boundary)
+                    preparation = self.analysis.prepare_evaluate(identity)
                     after_boundary = (
                         self.state_snapshot.capture_training_read_boundary()
                     )
-                    if after_boundary != training_boundary or not after_boundary.stable:
-                        return self._handler_failure_result(
-                            name,
-                            before,
-                            before_publication,
-                            self._training_read_changed_error(
-                                training_boundary,
-                                after_boundary,
-                            ),
-                            read_only=True,
-                        )
+                    self._require_stable_training_read(
+                        training_boundary, after_boundary
+                    )
                 except Exception as exc:
                     return self._handler_failure_result(
                         name,
@@ -2434,8 +2189,6 @@ class ApplicationService(Observable):
                         exc,
                         read_only=True,
                     )
-            finally:
-                self._release_publication_delivery_fence()
 
         summary: EvaluationModelSummary | None = None
         summary_error: Exception | None = None
@@ -2449,90 +2202,82 @@ class ApplicationService(Observable):
             summary_error = exc
 
         owned_work_checkpoint("Admitting Evaluation model summary publication")
-        with self._command_lock:
-            self._publication_delivery_fence_depth += 1
+        with self._command_lock, self._defer_publication_delivery():
+            rejection = self._prepared_command_shutdown_rejection(command)
+            if rejection is not None:
+                return rejection
+            current_publication = self._committed_view_publication()
             try:
-                rejection = self._prepared_command_shutdown_rejection(command)
-                if rejection is not None:
-                    return rejection
-                current_publication = self._committed_view_publication()
-                try:
-                    current_boundary = (
-                        self.state_snapshot.capture_training_read_boundary()
-                    )
-                except Exception as exc:
-                    return self._handler_failure_result(
-                        name,
-                        current_publication.state,
-                        current_publication,
-                        exc,
-                        read_only=True,
-                    )
-                if (
-                    not current_publication.usable
-                    or current_boundary.trainer_identity
-                    != training_boundary.trainer_identity
-                    or not current_boundary.stable
-                ):
-                    return self._stale_evaluation_summary_result(
-                        before_publication=before_publication,
-                        current_publication=current_publication,
-                        before_boundary=training_boundary,
-                        current_boundary=current_boundary,
-                    )
-                prepared_result = self.analysis.revalidate_prepared_evaluate(
-                    command, preparation
+                current_boundary = self.state_snapshot.capture_training_read_boundary()
+            except Exception as exc:
+                return self._handler_failure_result(
+                    name,
+                    current_publication.state,
+                    current_publication,
+                    exc,
+                    read_only=True,
                 )
-                if prepared_result is None:
-                    return self._stale_evaluation_summary_result(
-                        before_publication=before_publication,
-                        current_publication=current_publication,
-                        before_boundary=training_boundary,
-                        current_boundary=current_boundary,
-                    )
-                if summary_error is not None:
-                    return self._handler_failure_result(
-                        name,
-                        current_publication.state,
-                        current_publication,
-                        summary_error,
-                        read_only=True,
-                    )
-                if summary is None:
-                    return self._handler_failure_result(
-                        name,
-                        current_publication.state,
-                        current_publication,
-                        RuntimeError("Evaluation model summary result was unavailable"),
-                        read_only=True,
-                    )
-                message, diagnostics = self.analysis.complete_prepared_evaluate(
-                    prepared_result,
-                    command,
-                    summary,
+            if (
+                not current_publication.usable
+                or current_boundary.trainer_identity
+                != training_boundary.trainer_identity
+                or not current_boundary.stable
+            ):
+                return self._stale_evaluation_summary_result(
+                    before_publication=before_publication,
+                    current_publication=current_publication,
+                    before_boundary=training_boundary,
+                    current_boundary=current_boundary,
                 )
-                return CommandResult.success_result(
-                    command_name=name.value,
-                    message=message,
-                    state=current_publication.state,
-                    changed_state=ChangedState(),
-                    diagnostics={
-                        **diagnostics,
-                        "training_read_verified": True,
-                        "training_read_generation": current_boundary.token.generation,
-                        "training_read_trainer_identity": (
-                            current_boundary.trainer_identity
-                        ),
-                        "evaluation_publication_generation": (
-                            current_publication.generation
-                        ),
-                        "evaluation_publication_revision": (
-                            current_publication.revision
-                        ),
-                    },
+            prepared_result = self.analysis.revalidate_prepared_evaluate(
+                command, preparation
+            )
+            if prepared_result is None:
+                return self._stale_evaluation_summary_result(
+                    before_publication=before_publication,
+                    current_publication=current_publication,
+                    before_boundary=training_boundary,
+                    current_boundary=current_boundary,
                 )
-            finally:
-                self._release_publication_delivery_fence()
+            if summary_error is not None:
+                return self._handler_failure_result(
+                    name,
+                    current_publication.state,
+                    current_publication,
+                    summary_error,
+                    read_only=True,
+                )
+            if summary is None:
+                return self._handler_failure_result(
+                    name,
+                    current_publication.state,
+                    current_publication,
+                    RuntimeError("Evaluation model summary result was unavailable"),
+                    read_only=True,
+                )
+            message, diagnostics = self.analysis.complete_prepared_evaluate(
+                prepared_result,
+                command,
+                summary,
+            )
+            return CommandResult.success_result(
+                command_name=name.value,
+                message=message,
+                state=current_publication.state,
+                changed_state=ChangedState(),
+                diagnostics={
+                    **diagnostics,
+                    "training_read_verified": True,
+                    "training_read_generation": current_boundary.token.generation,
+                    "training_read_trainer_identity": (
+                        current_boundary.trainer_identity
+                    ),
+                    "evaluation_publication_generation": (
+                        current_publication.generation
+                    ),
+                    "evaluation_publication_revision": (current_publication.revision),
+                },
+            )
 
     @staticmethod
     def _stale_evaluation_summary_result(
@@ -2640,28 +2385,14 @@ class ApplicationService(Observable):
         try:
             prepared = self.interpretation.prepare_interpretation_discovery(plan)
         except Exception as exc:
-            with self._command_lock:
-                try:
-                    current_state = self.get_state()
-                except Exception as state_error:
-                    return self._state_read_failure_result(name.value, state_error)
-                current_publication = self._committed_view_publication()
-                if not self._interpretation_discovery_boundary_matches(
-                    plan,
-                    current_state=current_state,
-                    publication=current_publication,
-                ):
-                    return self._detached_prepare_failure_result(
-                        command=command,
-                        error=exc,
-                        publication=current_publication,
-                    )
-                return self._handler_failure_result(
-                    name,
-                    current_state,
-                    current_publication,
-                    exc,
-                )
+            return self._prepared_command_failed(
+                command,
+                exc,
+                is_current=lambda state,
+                publication: self._interpretation_discovery_boundary_matches(
+                    plan, current_state=state, publication=publication
+                ),
+            )
 
         with self._command_lock:
             owned_work_checkpoint("Checking selected EEG data")
@@ -2741,31 +2472,34 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Commit under the command lock and publish only the verified outcome."""
         name = command_name(command)
-        self._publication_delivery_fence_depth += 1
-        try:
-            self._view_coordinator.mark_stale(stale_reason)
-            self._mutation_in_progress = True
+        with self._defer_publication_delivery():
             try:
-                self._ensure_command_allowed(command, before)
-                result = commit()
-                if name is CommandName.CREATE_EPOCH:
-                    self._project_effective_montage_to_epoch()
-                message, diagnostics = self._normalize_handler_result(result)
-                if name is CommandName.APPLY_INTERPRETATION:
-                    diagnostics = self._update_montage_preparation_after_command(
-                        command=command, name=name, diagnostics=diagnostics
-                    )
-            except Exception as exc:
+                self._view_coordinator.mark_stale(stale_reason)
+                self._mutation_in_progress = True
+                try:
+                    self._ensure_command_allowed(command, before)
+                    result = commit()
+                    if name is CommandName.CREATE_EPOCH:
+                        self.bids_montage_preparation.project_to_epoch(
+                            self.study.epoch_data
+                        )
+                    message, diagnostics = self._normalize_handler_result(result)
+                    if name is CommandName.APPLY_INTERPRETATION:
+                        diagnostics = self.bids_montage_preparation.after_command(
+                            loaded_recordings=self.dataset.get_loaded_data_list,
+                            name=name,
+                            diagnostics=diagnostics,
+                        )
+                except Exception as exc:
+                    self._mutation_in_progress = False
+                    return self._handler_failure_result(name, before, publication, exc)
                 self._mutation_in_progress = False
-                return self._handler_failure_result(name, before, publication, exc)
-            self._mutation_in_progress = False
-            self._last_error = None
-            return self._result_after_mutation(
-                name=name, before=before, message=message, diagnostics=diagnostics
-            )
-        finally:
-            self._mutation_in_progress = False
-            self._release_publication_delivery_fence()
+                self._last_error = None
+                return self._result_after_mutation(
+                    name=name, before=before, message=message, diagnostics=diagnostics
+                )
+            finally:
+                self._mutation_in_progress = False
 
     @staticmethod
     def _stale_prepared_result(
@@ -2809,6 +2543,29 @@ class ApplicationService(Observable):
             and publication.state == current_state
             and self.interpretation.discovery_plan_is_current(plan)
         )
+
+    def _prepared_command_failed(
+        self,
+        command: Command,
+        error: Exception,
+        *,
+        is_current: Callable[
+            [ApplicationStateSnapshot, ApplicationViewPublication], bool
+        ],
+    ) -> CommandResult:
+        """Keep errors from superseded work out of the current study."""
+        name = command_name(command)
+        with self._command_lock:
+            try:
+                state = self.get_state()
+            except Exception as state_error:
+                return self._state_read_failure_result(name.value, state_error)
+            publication = self._committed_view_publication()
+            if not is_current(state, publication):
+                return self._detached_prepare_failure_result(
+                    command=command, error=error, publication=publication
+                )
+            return self._handler_failure_result(name, state, publication, error)
 
     def _detached_prepare_failure_result(
         self,
@@ -2915,31 +2672,12 @@ class ApplicationService(Observable):
             prepared = self.interpretation.prepare_apply_interpretation(plan)
             prepared = self.interpretation.verify_prepared_apply_content(prepared)
         except Exception as exc:
-            with self._command_lock:
-                try:
-                    current_state = self.get_state()
-                except Exception as state_error:
-                    return self._state_read_failure_result(name.value, state_error)
-                current_publication = self._committed_view_publication()
-                if (
-                    current_publication.generation
-                    != plan.application.publication_generation
-                    or current_publication.revision
-                    != plan.application.publication_revision
-                    or current_publication.state != plan.application.state
-                    or current_state != current_publication.state
-                ):
-                    return self._detached_prepare_failure_result(
-                        command=command,
-                        error=exc,
-                        publication=current_publication,
-                    )
-                return self._handler_failure_result(
-                    name,
-                    current_state,
-                    current_publication,
-                    exc,
-                )
+            return self._prepared_command_failed(
+                command,
+                exc,
+                is_current=lambda state, publication: state == publication.state
+                and publication.matches_boundary(plan.application),
+            )
 
         with self._command_lock:
             owned_work_checkpoint("Admitting prepared interpretation apply")
@@ -2952,16 +2690,11 @@ class ApplicationService(Observable):
                 return self._state_read_failure_result(name.value, exc)
             current_publication = self._committed_view_publication()
             boundary = plan.application
-            unchanged = (
-                current_publication.generation == boundary.publication_generation
-                and current_publication.revision == boundary.publication_revision
-                and current_publication.state == boundary.state
-            )
             if (
                 not current_publication.usable
                 or current_state != current_publication.state
                 or not (
-                    unchanged
+                    current_publication.matches_boundary(boundary)
                     or self._is_reviewed_montage_transition(
                         current_publication,
                         expected_publication_generation,
@@ -3091,28 +2824,14 @@ class ApplicationService(Observable):
         try:
             prepared = self.preprocess_commands.prepare_command(plan)
         except Exception as exc:
-            with self._command_lock:
-                try:
-                    current_state = self.get_state()
-                except Exception as state_error:
-                    return self._state_read_failure_result(name.value, state_error)
-                current_publication = self._committed_view_publication()
-                if not self._preprocess_application_boundary_matches(
-                    plan,
-                    current_state=current_state,
-                    publication=current_publication,
-                ):
-                    return self._detached_prepare_failure_result(
-                        command=command,
-                        error=exc,
-                        publication=current_publication,
-                    )
-                return self._handler_failure_result(
-                    name,
-                    current_state,
-                    current_publication,
-                    exc,
-                )
+            return self._prepared_command_failed(
+                command,
+                exc,
+                is_current=lambda state,
+                publication: self._preprocess_application_boundary_matches(
+                    plan, current_state=state, publication=publication
+                ),
+            )
 
         with self._command_lock:
             owned_work_checkpoint("Admitting prepared EEG preprocessing")
@@ -3199,11 +2918,7 @@ class ApplicationService(Observable):
         boundary = plan.application
         if not publication.usable or publication.state != current_state:
             return False
-        if (
-            publication.generation == boundary.publication_generation
-            and publication.revision == boundary.publication_revision
-            and current_state == boundary.state
-        ):
+        if publication.matches_boundary(boundary):
             return True
         return ApplicationService._only_montage_preparation_status_changed(
             boundary.state,
@@ -3275,8 +2990,7 @@ class ApplicationService(Observable):
         """Serialize command admission and its immediate backend mutation."""
         with self._command_lock:
             owned_work_checkpoint("Product command admitted")
-            self._publication_delivery_fence_depth += 1
-            try:
+            with self._defer_publication_delivery():
                 admission = self.shutdown_lifecycle.snapshot()
                 closed = admission.closed
                 rejected_by_shutdown = admission.fenced and not isinstance(
@@ -3302,8 +3016,6 @@ class ApplicationService(Observable):
                     )
                 else:
                     result = self._execute_serialized(command)
-            finally:
-                self._release_publication_delivery_fence()
         return result
 
     def _expected_publication_rejection(
@@ -3494,13 +3206,13 @@ class ApplicationService(Observable):
             if not self._is_training_history_query(command):
                 return publication.state
             boundary = self.state_snapshot.capture_training_read_boundary()
-            if boundary.stable and boundary == publication.training_boundary:
-                return publication.state
-            raise self._training_read_changed_error(
-                publication.training_boundary,
-                boundary,
-            )
+            self._require_stable_training_read(publication.training_boundary, boundary)
+            return publication.state
         return self.get_state()
+
+    def _invalidate_import_review(self, edit: TableEdit | None) -> bool:
+        review = vars(self).get("interpretation")
+        return bool(review and review.invalidate_for_legacy_raw_mutation(edit))
 
     def _execute_verified_command(
         self,
@@ -3511,8 +3223,8 @@ class ApplicationService(Observable):
         """Run an allowed handler and verify the complete post-command state."""
         self._ensure_command_allowed(command, before)
         training_boundary = self._training_read_boundary(command, name)
-        if training_boundary is not None and not training_boundary.stable:
-            raise self._training_read_changed_error(training_boundary, None)
+        if training_boundary is not None:
+            self._require_stable_training_read(training_boundary)
         read_only = self._is_read_only_command(command, name)
         if not read_only:
             self._view_coordinator.mark_stale(
@@ -3528,32 +3240,26 @@ class ApplicationService(Observable):
                     else self._execute_allowed(command, name)
                 )
                 message, diagnostics = self._normalize_handler_result(handler_result)
-                diagnostics = self.legacy_raw_mutation_lifecycle.commit(
-                    command=command,
-                    diagnostics=diagnostics,
-                    empty_after_removal=isinstance(command, RemoveFilesCommand)
-                    and not self.study.loaded_data_list,
-                )
-                diagnostics = self._update_montage_preparation_after_command(
-                    command=command,
+                if isinstance(command, TableEdit):
+                    diagnostics = self.data_table.record_edit(
+                        command, diagnostics, invalidate=self._invalidate_import_review
+                    )
+                diagnostics = self.bids_montage_preparation.after_command(
+                    loaded_recordings=self.dataset.get_loaded_data_list,
                     name=name,
                     diagnostics=diagnostics,
                 )
             except Exception as exc:
-                self.legacy_raw_mutation_lifecycle.fail_closed(
-                    command=command,
-                    error=exc,
-                )
+                if isinstance(
+                    command, TableEdit
+                ) and self.data_table.edit_may_have_applied(exc):
+                    self._invalidate_import_review(None)
                 raise
         finally:
             self._mutation_in_progress = False
         if training_boundary is not None:
             after_boundary = self.state_snapshot.capture_training_read_boundary()
-            if after_boundary != training_boundary or not after_boundary.stable:
-                raise self._training_read_changed_error(
-                    training_boundary,
-                    after_boundary,
-                )
+            self._require_stable_training_read(training_boundary, after_boundary)
             diagnostics = {
                 **diagnostics,
                 "training_read_verified": True,
@@ -3587,62 +3293,6 @@ class ApplicationService(Observable):
             diagnostics=diagnostics,
         )
 
-    def _update_montage_preparation_after_command(
-        self,
-        *,
-        command: Command,
-        name: CommandName,
-        diagnostics: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Advance advisory BIDS geometry without changing command success."""
-        try:
-            snapshot = None
-            if name is CommandName.APPLY_INTERPRETATION:
-                applied = diagnostics.get("applied_interpretation")
-                source_kind = (
-                    str(applied.get("source_kind") or "")
-                    if isinstance(applied, dict)
-                    else ""
-                )
-                snapshot = (
-                    self.bids_montage_preparation.synchronize_loaded_recordings(
-                        self.dataset.get_loaded_data_list() or ()
-                    )
-                    if source_kind == "bids"
-                    else self.bids_montage_preparation.reset()
-                )
-            elif name in {
-                CommandName.REMOVE_FILES,
-                CommandName.RESET_PREPROCESS,
-            }:
-                snapshot = self.bids_montage_preparation.synchronize_loaded_recordings(
-                    self.dataset.get_loaded_data_list() or ()
-                )
-            elif name in {CommandName.RESET_SESSION, CommandName.NEW_SESSION}:
-                snapshot = self.bids_montage_preparation.reset()
-            if snapshot is None:
-                return diagnostics
-            else:
-                return {
-                    **diagnostics,
-                    "montage_preparation": {
-                        "state": snapshot.state,
-                        "generation": snapshot.generation,
-                        "reason": snapshot.reason,
-                        "import_blocking": False,
-                    },
-                }
-        except Exception as exc:
-            logger.exception("Could not schedule optional BIDS montage preparation")
-            return {
-                **diagnostics,
-                "montage_preparation": {
-                    "state": "failed",
-                    "reason": public_exception_message(exc),
-                    "import_blocking": False,
-                },
-            }
-
     def _commit_bids_montage_publication(
         self,
         work: MontagePreparationWork,
@@ -3660,7 +3310,7 @@ class ApplicationService(Observable):
             )
             if not promoted:
                 return
-            self._project_effective_montage_to_epoch()
+            self.bids_montage_preparation.project_to_epoch(self.study.epoch_data)
             publication = self._committed_view_publication()
             if (
                 before.usable
@@ -3675,140 +3325,15 @@ class ApplicationService(Observable):
                 self._montage_only_publication_revision = publication.revision
         self._publish_view_changed(publication)
 
-    def _handle_apply_montage(
-        self,
-        command: Command,
-    ) -> HandlerResult:
-        """Commit a reviewed layout under the command lock, without preprocessing."""
+    def _handle_apply_montage(self, command: Command) -> HandlerResult:
         if not isinstance(command, ApplyMontageCommand):
             raise TypeError("Invalid command for apply_montage")
-        epoch_data = self.study.epoch_data
-        if epoch_data is not None:
-            epoch_names = epoch_data.get_channel_names()
-            get_data = getattr(epoch_data, "get_data", None)
-            channel_axis_matches = True
-            if callable(get_data):
-                epoch_array = get_data()
-                shape = getattr(epoch_array, "shape", None)
-                channel_axis_matches = (
-                    isinstance(shape, tuple)
-                    and len(shape) == 3
-                    and shape[1] == len(epoch_names)
-                )
-            if len(set(epoch_names)) != len(epoch_names) or not channel_axis_matches:
-                raise RuntimeError("Epoch channel identity is inconsistent.")
-        current_channels = (
-            tuple(epoch_data.get_channel_names())
-            if epoch_data is not None
-            else tuple(self.get_state().raw.channels)
+        return self.bids_montage_preparation.apply_layout(
+            command,
+            epoch_data=self.study.epoch_data,
+            raw_channels=lambda: self.get_state().raw.channels,
+            has_trainer=self.training_runtime.has_trainer,
         )
-        if command.restore_bids:
-            if (
-                command.channels
-                or command.positions
-                or command.montage_name is not None
-                or command.electrode_names is not None
-                or command.keep_bids_layout is not None
-            ):
-                raise ValueError(
-                    "Restoring BIDS electrode layout cannot include a manual layout."
-                )
-            if self.training_runtime.has_trainer():
-                raise ValueError(
-                    "Clear training before replacing an electrode layout used "
-                    "by model inputs."
-                )
-            snapshot = self.bids_montage_preparation.restore_bids(current_channels)
-            self._project_effective_montage_to_epoch()
-            effective = self.bids_montage_preparation.effective_montage()
-            if effective is None:
-                raise RuntimeError(
-                    "Restored BIDS electrode layout was not available for projection."
-                )
-            return "Restored the BIDS electrode layout.", {
-                "channel_count": len(effective.channel_names),
-                "montage_preparation": {
-                    "state": snapshot.state,
-                    "generation": snapshot.generation,
-                    "reason": snapshot.reason,
-                    "import_blocking": False,
-                },
-            }
-        manual_override = self.bids_montage_preparation.build_manual_override(
-            name=command.montage_name or "Manual montage",
-            selected_channel_names=current_channels,
-            channel_names=command.channels,
-            positions=command.positions,
-            electrode_names=command.electrode_names,
-        )
-        channels = manual_override.channel_names
-        electrodes = manual_override.electrode_names
-        positions = manual_override.positions_m
-        if self.training_runtime.has_trainer():
-            existing = self.bids_montage_preparation.effective_montage()
-            requested = (
-                channels,
-                electrodes,
-                positions,
-            )
-            current = (
-                (
-                    tuple(existing.channel_names),
-                    tuple(existing.electrode_names),
-                    tuple(existing.positions_m),
-                )
-                if existing is not None
-                else None
-            )
-            if current is not None and current != requested:
-                raise ValueError(
-                    "Clear training before replacing an electrode layout used "
-                    "by model inputs."
-                )
-            if current == requested:
-                return (
-                    "Electrode layout is already applied.",
-                    {"channel_count": len(channels), "layout_noop": True},
-                )
-        snapshot = self.bids_montage_preparation.select_manual(
-            manual_override, keep_bids_layout=command.keep_bids_layout
-        )
-        self._project_effective_montage_to_epoch()
-        message = (
-            f"Applied electrode layout '{command.montage_name}' to "
-            f"{len(channels)} channel(s)."
-            if command.montage_name
-            else f"Applied electrode layout to {len(channels)} channel(s)."
-        )
-        return message, {
-            "channel_count": len(channels),
-            "montage_preparation": {
-                "state": snapshot.state,
-                "generation": snapshot.generation,
-                "reason": snapshot.reason,
-                "import_blocking": False,
-            },
-        }
-
-    def _project_effective_montage_to_epoch(self) -> None:
-        """Project coordinator geometry without modifying Epoch identity."""
-        epoch_data = self.study.epoch_data
-        effective = self.bids_montage_preparation.effective_montage()
-        if epoch_data is None or effective is None:
-            return
-        set_channel_positions = getattr(epoch_data, "set_channel_positions", None)
-        if not callable(set_channel_positions):
-            return
-        positions_by_channel = {
-            channel: position
-            for channel, position in zip(
-                effective.channel_names,
-                effective.positions_m,
-                strict=True,
-            )
-            if channel in epoch_data.get_channel_names()
-        }
-        set_channel_positions(positions_by_channel)
 
     @staticmethod
     def _needs_training_read_guard(command: Command, name: CommandName) -> bool:
@@ -3834,11 +3359,13 @@ class ApplicationService(Observable):
         return self.state_snapshot.capture_training_read_boundary()
 
     @staticmethod
-    def _training_read_changed_error(
+    def _require_stable_training_read(
         before: TrainingReadBoundary,
-        after: TrainingReadBoundary | None,
-    ) -> PreconditionError:
-        return PreconditionError(
+        after: TrainingReadBoundary | None = None,
+    ) -> None:
+        if before.stable and (after is None or (after.stable and before == after)):
+            return
+        raise PreconditionError(
             "Training state changed while results were being read. Retry after "
             "the current training update finishes.",
             diagnostics={

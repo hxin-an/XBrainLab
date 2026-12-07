@@ -930,7 +930,9 @@ def test_saliency_stale_prepare_returns_retryable_precondition_without_commit(
 
     def mutate_after_prepare_started(*_args, **_kwargs):
         if tracked_change:
-            record.set_eval_record(cast(Any, newer_eval_record))
+            record.set_evaluation_records(
+                {"test": cast(Any, newer_eval_record)}, primary_split="test"
+            )
         else:
             record.eval_record = cast(Any, newer_eval_record)
         generation_after_race.append(trainer.get_state_generation())

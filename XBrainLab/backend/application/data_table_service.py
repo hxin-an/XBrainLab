@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from XBrainLab.backend.dataset.state import DatasetTablePort
@@ -11,9 +12,11 @@ from .commands import (
     Command,
     MetadataUpdate,
     RemoveFilesCommand,
+    TableEdit,
     UpdateMetadataCommand,
 )
-from .errors import PreconditionError
+from .errors import ApplicationError, PreconditionError
+from .results import ErrorType
 
 HandlerResult = str | tuple[str, dict[str, Any]]
 
@@ -84,6 +87,54 @@ class DataTableCommandService:
             f"Removed {removed} file(s).",
             {"success_count": removed, "requested_indices": command.indices},
         )
+
+    def record_edit(
+        self,
+        command: TableEdit,
+        diagnostics: dict[str, Any],
+        *,
+        invalidate: Callable[[TableEdit | None], bool],
+    ) -> dict[str, Any]:
+        """Keep reviewed EEG and replay choices in sync with committed table edits."""
+        count = diagnostics.get("success_count")
+        if type(count) is not int:
+            raise RuntimeError(
+                "Legacy raw mutation handlers must report an integer success_count."
+            )
+        if count < 0:
+            raise RuntimeError(
+                "Legacy raw mutation handlers cannot report a negative success_count."
+            )
+        if not count:
+            return diagnostics
+        empty = (
+            isinstance(command, RemoveFilesCommand)
+            and not self.dataset.get_loaded_data_list()
+        )
+        return {
+            **diagnostics,
+            "interpretation_lifecycle": {
+                "invalidated": invalidate(None if empty else command),
+                "reason": "legacy_raw_mutation",
+            },
+        }
+
+    @staticmethod
+    def edit_may_have_applied(error: Exception) -> bool:
+        """An uncertain write invalidates the reviewed data and its recipe."""
+        diagnostics = getattr(error, "diagnostics", {})
+        if isinstance(diagnostics, dict) and (
+            diagnostics.get("rolled_back") is True
+            or diagnostics.get("state_preserved") is True
+        ):
+            return False
+        if isinstance(error, ApplicationError) and error.error_type in {
+            ErrorType.CONFIRMATION_REQUIRED,
+            ErrorType.PRECONDITION,
+            ErrorType.VALIDATION,
+        }:
+            return False
+        return not isinstance(error, (TypeError, ValueError))
 
     @staticmethod
     def metadata_updates(command: UpdateMetadataCommand) -> list[MetadataUpdate]:

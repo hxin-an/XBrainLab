@@ -238,7 +238,7 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
         append: bool = False,
     ) -> None:
         del force_update, append
-        service.study.trainer = Trainer(
+        service.study.training_manager.trainer = Trainer(
             [cast(TrainingPlanHolder, _SynchronousFailingTrainingPlan(failure_message))]
         )
 

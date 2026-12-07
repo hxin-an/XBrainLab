@@ -6,7 +6,6 @@ command workflow.
 """
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import mne
 import numpy as np
@@ -18,7 +17,8 @@ from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
     EvaluationRunIdentity,
     EvaluationSummaryIdentity,
-    build_evaluation_model_summary_result,
+    build_prepared_evaluation_model_summary,
+    prepare_evaluation_model_summary,
 )
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
@@ -143,13 +143,14 @@ class TestTrainerModelIntegration:
         verify_real_training_artifacts(Path(record.target_path))
 
         plan_identity = EvaluationPlanIdentity(plan_index=0)
-        summary = build_evaluation_model_summary_result(
-            SimpleNamespace(training_plan_holders=lambda: (plan,)),
+        preparation = prepare_evaluation_model_summary(
+            [plan],
             EvaluationSummaryIdentity(
                 plan=plan_identity,
                 run=EvaluationRunIdentity(plan=plan_identity, run_index=0),
             ),
         )
+        summary = build_prepared_evaluation_model_summary(preparation)
         assert "=== Run: Repeat-0 ===" in summary.text
         assert "EEGNet" in summary.text
         assert "Total params" in summary.text

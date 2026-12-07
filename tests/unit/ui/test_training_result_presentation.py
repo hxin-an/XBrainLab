@@ -98,7 +98,7 @@ def _attach_running_history(study, epoch, value_type):
     trainer.get_training_plan_holders.return_value = [plan]
     trainer.is_running.return_value = True
     trainer.current_idx = 0
-    study.trainer = trainer
+    study.training_manager.trainer = trainer
 
 
 class TestTrainingPanelRealUsage:
@@ -233,7 +233,7 @@ class TestEvaluationPanelIntegration:
 
         mock_trainer.training_plan_holders = [mock_plan]
         mock_trainer.get_training_plan_holders.return_value = [mock_plan]
-        study.trainer = mock_trainer
+        study.training_manager.trainer = mock_trainer
 
         parent = cast(Any, QWidget())
         parent.study = study

@@ -61,26 +61,6 @@ class PreparedChannelSelection:
             raise ValueError("Prepared channel selection changed recording count.")
 
 
-class _DetachedInterpretationStudy:
-    """Minimal private holder used while metadata and labels are prepared."""
-
-    def __init__(self, loaded_data: Sequence[Any]) -> None:
-        self.loaded_data_list = list(loaded_data)
-        self.preprocessed_data_list = list(loaded_data)
-        self.epoch_data = None
-        self.datasets: list[Any] = []
-        self.dataset_generator = None
-        self.dataset_locked = False
-
-    def reset_preprocess(self, force_update: bool = False) -> None:
-        del force_update
-        self.preprocessed_data_list = list(self.loaded_data_list)
-        self.epoch_data = None
-        self.datasets = []
-        self.dataset_generator = None
-        self.dataset_locked = False
-
-
 class DatasetLoadedDataReadPort(Protocol):
     """Live loaded-data access restricted to application-owned services."""
 
@@ -95,18 +75,6 @@ class DatasetInterpretationPort(DatasetLoadedDataReadPort, Protocol):
         filepaths: Sequence[str],
     ) -> PreparedDatasetImport: ...
     def commit_prepared_import(self, prepared: PreparedDatasetImport) -> None: ...
-    def detached_interpretation_service(
-        self,
-        prepared: PreparedDatasetImport,
-    ) -> DatasetInterpretationPort: ...
-    def apply_labels_batch(
-        self,
-        target_files: Sequence[Any],
-        label_map: Mapping[str, Any],
-        file_mapping: Mapping[str, str],
-        mapping: Mapping[Any, str],
-        selected_event_names: Sequence[str] | set[str] | None,
-    ) -> int: ...
 
 
 class DatasetLifecyclePort(Protocol):
@@ -168,18 +136,6 @@ class DatasetStateReadPort(DatasetLoadedDataReadPort, Protocol):
         data: Any,
         target_count: int,
     ) -> list[int]: ...
-
-
-class DatasetProductPort(
-    DatasetInterpretationPort,
-    DatasetLifecyclePort,
-    DatasetChannelSelectionPort,
-    DatasetTablePort,
-    DatasetDetachedReadPort,
-    DatasetStateReadPort,
-    Protocol,
-):
-    """Complete Dataset command surface implemented by DatasetStateService."""
 
 
 def _read_recording(path: str) -> Any:
@@ -422,16 +378,6 @@ class DatasetStateService:
             errors=tuple(errors),
         )
 
-    def detached_interpretation_service(
-        self,
-        prepared: PreparedDatasetImport,
-    ) -> DatasetStateService:
-        """Return a locally locked Dataset service over prepared Raw holders."""
-        if not isinstance(prepared, PreparedDatasetImport):
-            raise TypeError("prepared must be a PreparedDatasetImport")
-        holder = _DetachedInterpretationStudy(prepared.loaded_data)
-        return DatasetStateService(holder, recording_reader=self._read_recording)
-
     def commit_prepared_import(self, prepared: PreparedDatasetImport) -> None:
         """Publish an admitted replacement import while the caller owns commit."""
         if not isinstance(prepared, PreparedDatasetImport):
@@ -494,7 +440,7 @@ class DatasetStateService:
                 if session is not None:
                     data.set_session_name(session)
 
-            self._commit_metadata_rows(working)
+            self.study.set_loaded_data_list(working, force_update=True)
             return len(changes)
 
     def apply_smart_parse(
@@ -521,28 +467,6 @@ class DatasetStateService:
                     )
                 )
             return self.update_metadata_batch(updates) if updates else 0
-
-    def apply_labels_batch(
-        self,
-        target_files: Sequence[Any],
-        label_map: Mapping[str, Any],
-        file_mapping: Mapping[str, str],
-        mapping: Mapping[Any, str],
-        selected_event_names: Sequence[str] | set[str] | None,
-    ) -> int:
-        from XBrainLab.backend.load_data.label_import import LabelImportService
-
-        with self._mutation_lock:
-            count = LabelImportService().apply_labels_batch_checked(
-                target_files,
-                label_map,
-                file_mapping,
-                mapping,
-                selected_event_names,
-            )
-            if count > 0:
-                self.reset_preprocess()
-            return count
 
     def prepare_channel_selection(
         self,
@@ -782,31 +706,3 @@ class DatasetStateService:
             return len(times)
         except (TypeError, OverflowError):
             return None
-
-    def _commit_metadata_rows(self, working: list[Any]) -> None:
-        original_loaded = self.study.loaded_data_list
-        original_preprocessed = self.study.preprocessed_data_list
-        manager = vars(self.study).get("data_manager")
-        manager_state = None
-        if manager is not None:
-            manager_state = {
-                "loaded_data_list": manager.loaded_data_list,
-                "backup_loaded_data_list": manager.backup_loaded_data_list,
-                "preprocessed_data_list": manager.preprocessed_data_list,
-                "epoch_data": manager.epoch_data,
-                "datasets": manager.datasets,
-                "dataset_generator": manager.dataset_generator,
-                "dataset_locked": manager.dataset_locked,
-            }
-
-        try:
-            self.study.loaded_data_list = working
-            self.study.reset_preprocess(force_update=True)
-        except Exception:
-            if manager_state is None:
-                self.study.loaded_data_list = original_loaded
-                self.study.preprocessed_data_list = original_preprocessed
-            else:
-                for name, value in manager_state.items():
-                    setattr(manager, name, value)
-            raise

@@ -12,7 +12,7 @@ from enum import Enum
 from importlib import import_module
 from itertools import islice
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.load_data import import_resource_estimation
 from XBrainLab.backend.utils.cuda_errors import (
@@ -30,6 +30,9 @@ from .resource_preflight import (
     ResourcePreflightView,
 )
 from .results import ErrorType
+
+if TYPE_CHECKING:
+    from .state import EpochStateSnapshot
 
 RISK_SAFE = "safe"
 RISK_WARNING = "warning"
@@ -262,6 +265,25 @@ class TrainingResourcePreviewContext:
     sample_count: int
     class_count: int
     sampling_frequency: float
+
+    @classmethod
+    def from_epochs(cls, epoch: EpochStateSnapshot) -> TrainingResourcePreviewContext:
+        if (
+            epoch.n_channels is None
+            or epoch.n_times is None
+            or epoch.epoch_count is None
+            or epoch.sfreq is None
+        ):
+            raise PreconditionError(
+                "Training resource preview requires prepared EEG epochs."
+            )
+        event_ids = epoch.event_ids if isinstance(epoch.event_ids, dict) else {}
+        return cls(
+            input_shape=(int(epoch.n_channels), int(epoch.n_times)),
+            sample_count=int(epoch.epoch_count),
+            class_count=max(len(event_ids), len(epoch.event_names), 1),
+            sampling_frequency=float(epoch.sfreq),
+        )
 
     def __post_init__(self) -> None:
         if (

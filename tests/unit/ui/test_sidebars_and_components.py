@@ -807,9 +807,9 @@ class TestPreprocessSidebar:
         study = Study()
         raw_data = MagicMock()
         raw_data.is_raw.return_value = True
-        study.loaded_data_list = [raw_data]
-        study.preprocessed_data_list = [MagicMock()]
-        study.epoch_data = MagicMock()
+        study.data_manager.loaded_data_list = [raw_data]
+        study.data_manager.preprocessed_data_list = [MagicMock()]
+        study.data_manager.epoch_data = MagicMock()
         sidebar.panel.main_window.study = study
         with (
             patch(

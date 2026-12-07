@@ -105,8 +105,8 @@ def test_preprocess_sidebar_fences_real_import_operations_until_terminal_refresh
             np.zeros((1, 100)), mne.create_info(["Cz"], 100.0, "eeg"), verbose="ERROR"
         ),
     )
-    study.loaded_data_list = [raw]
-    study.preprocessed_data_list = [raw]
+    study.data_manager.loaded_data_list = [raw]
+    study.data_manager.preprocessed_data_list = [raw]
     service = get_application_service(study)
     window = QMainWindow()
     window.study = study

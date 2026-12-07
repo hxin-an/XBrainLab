@@ -70,85 +70,41 @@ class Study:
 
         logger.info("Study initialized (with DataManager + TrainingManager)")
 
-    # --- DataManager Delegation Properties ---
-    # NOTE: Setters write directly to DataManager attributes for backward
-    # compatibility and test convenience. Production code should use the
-    # dedicated set_* / clean_* methods which include validation.
-
     @property
     def loaded_data_list(self) -> list[Raw]:
         return self.data_manager.loaded_data_list
-
-    @loaded_data_list.setter
-    def loaded_data_list(self, value: list[Raw]) -> None:
-        self.data_manager.loaded_data_list = value
 
     @property
     def preprocessed_data_list(self) -> list[Raw]:
         return self.data_manager.preprocessed_data_list
 
-    @preprocessed_data_list.setter
-    def preprocessed_data_list(self, value: list[Raw]) -> None:
-        self.data_manager.preprocessed_data_list = value
-
     @property
     def epoch_data(self) -> Epochs | None:
         return self.data_manager.epoch_data
-
-    @epoch_data.setter
-    def epoch_data(self, value: Epochs | None) -> None:
-        self.data_manager.epoch_data = value
 
     @property
     def datasets(self) -> list[Dataset]:
         return self.data_manager.datasets
 
-    @datasets.setter
-    def datasets(self, value: list[Dataset]) -> None:
-        self.data_manager.datasets = value
-
     @property
     def dataset_generator(self):
         return self.data_manager.dataset_generator
-
-    @dataset_generator.setter
-    def dataset_generator(self, value):
-        self.data_manager.dataset_generator = value
 
     @property
     def dataset_locked(self) -> bool:
         return self.data_manager.dataset_locked
 
-    # --- TrainingManager Delegation Properties ---
-    # Same backward-compat pattern as DataManager: direct attribute access
-    # delegated to TrainingManager so controllers/tests continue to work.
-
     @property
     def model_holder(self) -> ModelHolder | None:
         return self.training_manager.model_holder
-
-    @model_holder.setter
-    def model_holder(self, value: ModelHolder | None) -> None:
-        if value is None:
-            self.training_manager.model_holder = None
-            return
-        self.training_manager.set_model_holder(value)
 
     @property
     def training_option(self) -> TrainingOption | None:
         return self.training_manager.training_option
 
-    @training_option.setter
-    def training_option(self, value: TrainingOption | None) -> None:
-        self.training_manager.training_option = value
-
     @property
     def trainer(self) -> Trainer | None:
         return self.training_manager.trainer
-
-    @trainer.setter
-    def trainer(self, value: Trainer | None) -> None:
-        self.training_manager.trainer = value
 
     def set_loaded_data_list(
         self,

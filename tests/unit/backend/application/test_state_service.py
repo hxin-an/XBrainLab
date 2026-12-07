@@ -1323,7 +1323,7 @@ def test_state_snapshot_retries_record_transition_for_added_plan(
     build_thread.start()
 
     assert first_finished_read.wait(timeout=2.0)
-    record.set_eval_record(cast(Any, object()))
+    record.set_evaluation_records({"test": cast(Any, object())}, primary_split="test")
     allow_first_read_to_continue.set()
     build_thread.join(timeout=2.0)
 

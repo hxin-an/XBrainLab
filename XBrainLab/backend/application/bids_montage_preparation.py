@@ -224,6 +224,15 @@ class MontagePreparationSnapshot:
     )
     reason: str | None = None
 
+    def command_diagnostics(self) -> dict[str, object]:
+        """Public status of optional geometry following a successful command."""
+        return {
+            "state": self.state,
+            "generation": self.generation,
+            "reason": self.reason,
+            "import_blocking": False,
+        }
+
     def __post_init__(self) -> None:
         if (
             isinstance(self.generation, bool)
