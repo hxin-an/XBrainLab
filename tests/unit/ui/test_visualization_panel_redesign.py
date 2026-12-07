@@ -432,11 +432,12 @@ def test_medium_visualization_controls_do_not_include_reset_action(
                 occupied_cells[(cell_row, cell_column)] = control
 
 
-def test_sidebar_reset_view_follows_detail_and_3d_scene_context(qtbot) -> None:
-    panel = _make_panel(qtbot)
-
-    panel.saliency_combo.addItem("left", 0)
-    panel.saliency_combo.setCurrentIndex(1)
+def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
+    qtbot, subject_panel
+) -> None:
+    panel, _requests = subject_panel
+    panel.saliency_combo.setCurrentIndex(panel.saliency_combo.findData(0))
+    qtbot.waitUntil(lambda: panel.native_render_work_idle())
 
     assert not panel.sidebar.btn_reset_view.isHidden()
     panel.sidebar.btn_reset_view.click()
@@ -2052,8 +2053,16 @@ def test_visualization_panel_missing_publication_does_not_rebuild_eval_policy(qt
     assert coverage is None
 
 
-def test_visualization_panel_empty_publication_clears_run_selection(qtbot):
-    panel = _make_panel(qtbot)
+def test_visualization_panel_empty_publication_clears_run_selection(
+    qtbot, subject_panel
+):
+    panel, _requests = subject_panel
+    panel.subject_combo.setCurrentIndex(1)
+    qtbot.waitUntil(lambda: panel.native_render_work_idle())
+    assert panel.subject_combo.currentData() == 4
+    panel.saliency_combo.setCurrentIndex(panel.saliency_combo.findData(0))
+    qtbot.waitUntil(lambda: panel.native_render_work_idle())
+    assert panel.saliency_combo.currentData() == 0
     publication = ApplicationViewStore(
         ApplicationStateSnapshot.empty(),
         TrainingReadBoundary.no_trainer(),
@@ -2066,15 +2075,25 @@ def test_visualization_panel_empty_publication_clears_run_selection(qtbot):
         publication.state,
         ChangedState(),
     )
-    panel.refresh_combos()
     current_widget = _current_mock_widget(panel)
     current_widget.show_message.reset_mock()
     current_widget.update_plot.reset_mock()
 
-    panel.on_update()
+    panel.update_panel()
 
     current_widget.update_plot.assert_not_called()
-    current_widget.show_message.assert_called_with("Select a fold and run to continue.")
+    current_widget.show_message.assert_called_once_with(
+        "Select a fold and run to continue."
+    )
+    assert panel.saliency_combo.count() == 1
+    assert panel.saliency_combo.currentData() is None
+    assert panel.subject_combo.count() == 1
+    assert not panel.subject_combo.isEnabled()
+    assert not panel.sidebar.btn_saliency.isEnabled()
+    assert panel.plan_combo.count() == 0
+    assert not panel.plan_combo.isEnabled()
+    assert not panel.method_combo.isEnabled()
+    assert panel.method_combo.currentText() == "No results"
     assert panel.run_combo.count() == 0
     assert panel.saliency_action_bar.isHidden()
 

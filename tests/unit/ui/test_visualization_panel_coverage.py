@@ -633,6 +633,10 @@ def test_normalized_render_worker_claims_the_raw_operation_identity(view) -> Non
 
 
 def test_publication_runtime_composes_through_active_real_map_view(qtbot):
+    from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import (
+        SaliencyViewUnavailableError,
+    )
+
     result = _visualization_result(
         _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
     )
@@ -668,24 +672,23 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot):
                 request=request,
                 generation=publication.generation,
                 training_generation=1,
-                data=_render_data(),
+                data=replace(
+                    _render_data(),
+                    saliency_by_class={0: np.arange(12.0).reshape(2, 2, 3)},
+                ),
             )
 
     runtime = _PublicationRuntime()
     panel = _make_real_saliency_panel(qtbot, application_runtime=runtime)
 
-    panel.on_update()
-    panel.refresh_combos()
-    previous_figure = panel.tab_map.fig
     previous_canvas = panel.tab_map.canvas
-    panel.on_update()
+    panel.update_panel()
 
     qtbot.waitUntil(
         lambda: (
             panel.tab_map.native_render_work_idle()
             and panel.tab_map.fig is not None
             and panel.tab_map.canvas is not None
-            and panel.tab_map.fig is not previous_figure
             and panel.tab_map.canvas is not previous_canvas
             and bool(panel.tab_map.fig.axes)
             and panel.tab_map.error_label.isHidden()
@@ -693,10 +696,24 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot):
         timeout=5000,
     )
 
-    assert render_requests
+    axes = panel.tab_map.fig.axes[0]
+    np.testing.assert_array_equal(axes.images[0].get_array(), [[3, 4, 5], [6, 7, 8]])
+    assert len(render_requests) == 1
     assert render_requests[-1].publication_generation == publication.generation
     assert render_requests[-1].run == panel.run_combo.currentData()
     assert panel.tabs.currentWidget() is panel.tab_map
+
+    assert panel.tab_map.canvas.isVisibleTo(panel.tab_map)
+    panel.tab_map.require_complete_saliency_coverage("Gradient")
+    publication = replace(publication, stale=True)
+    assert not panel._refresh_application_publication()
+    assert not panel.tab_map.canvas.isVisibleTo(panel.tab_map)
+    assert not panel.tab_map.error_label.isHidden()
+    assert panel.tab_map.active_render_publication_generation is None
+    assert panel._current_saliency_render_task() is None
+    assert not panel._native_render_bindings
+    with pytest.raises(SaliencyViewUnavailableError, match="has not been published"):
+        panel.tab_map.require_complete_saliency_coverage("Gradient")
 
 
 def test_real_panel_close_ignores_global_pool_saturation_before_submission(
@@ -1516,7 +1533,7 @@ class TestRefreshCombos:
         assert panel.plan_combo.currentIndex() == -1
         assert not panel.plan_combo.isEnabled()
         assert panel.run_combo.count() == 0
-        assert panel.run_combo.count() == 0
+        assert not panel.subject_combo.isEnabled()
 
     def test_populates_sorted_typed_plan_and_run_identities(
         self,
@@ -1974,6 +1991,7 @@ class TestRefreshCombos:
                 run_index=0,
                 model_name="EEGNet",
             ),
+            evaluation_cross_fold_choices=(_finished_evaluation_choice(),),
         )
         accepted = _publish_panel_state(panel, result)
         rejected = replace(accepted, verified=verified, stale=stale)
@@ -1991,7 +2009,7 @@ class TestRefreshCombos:
         assert panel.plan_combo.placeholderText() == "Select a fold"
         assert not panel.plan_combo.isEnabled()
         assert panel.run_combo.count() == 0
-        assert panel.run_combo.count() == 0
+        assert not panel.subject_combo.isEnabled()
         for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d):
             cast(Any, view).invalidate_render_publication.assert_called_once_with()
 

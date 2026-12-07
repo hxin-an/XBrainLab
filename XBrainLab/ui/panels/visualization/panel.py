@@ -860,6 +860,7 @@ class VisualizationPanel(BasePanel):
 
         if self._application_query_blocks_display(self.last_application_query):
             self._clear_plan_controls()
+            self.on_update()
             return
 
         previous_plan = self.plan_combo.currentData()
@@ -867,37 +868,30 @@ class VisualizationPanel(BasePanel):
         previous_run = self.run_combo.currentData()
         previous_run_text = self.run_combo.currentText()
         publication = self._application_view_publication
-        coverage = (
-            publication.state.visualization.saliency_coverage
-            if publication is not None and publication.usable
-            else ()
-        )
         previous_cohorts = self._choices.evaluation_cohorts
-        self._choices = SaliencyChoices.from_publication(
-            coverage, self._visualization_query_payload()
+        self._choices = (
+            SaliencyChoices.from_publication(
+                publication.state.visualization.saliency_coverage,
+                self._visualization_query_payload(),
+            )
+            if publication is not None
+            else SaliencyChoices()
         )
-        self.plan_combo.blockSignals(True)
-        self.run_combo.blockSignals(True)
-        self.plan_combo.clear()
-        self.run_combo.clear()
-        self.plan_combo.setEnabled(
-            bool(self._choices.runs)
-            and not (self._saliency_command_busy or self._saliency_compute_in_progress)
-        )
-        for identity, label in self._choices.folds:
-            self.plan_combo.addItem(label, identity)
-        if not self._choices.runs:
-            self.plan_combo.blockSignals(False)
-            self.run_combo.blockSignals(False)
-            self.on_update()
-            return
+        with QSignalBlocker(self.plan_combo):
+            self.plan_combo.clear()
+            self.plan_combo.setEnabled(
+                bool(self._choices.runs)
+                and not (
+                    self._saliency_command_busy or self._saliency_compute_in_progress
+                )
+            )
+            for identity, label in self._choices.folds:
+                self.plan_combo.addItem(label, identity)
 
-        new_evaluation_identities = self._choices.evaluation_cohorts - previous_cohorts
-
-        # A newly admitted training round must not leave the user looking at a
-        # previous round's completed saliency. Prefer its aggregate Fold Set;
-        # if it is not cross-validation, select its first exact fold instead.
-        if self.plan_combo.count() > 0:
+            # Prefer a newly admitted training round over an older result.
+            new_evaluation_identities = (
+                self._choices.evaluation_cohorts - previous_cohorts
+            )
             selected_index = 0
             if new_evaluation_identities:
                 newest = max(
@@ -925,46 +919,41 @@ class VisualizationPanel(BasePanel):
                         selected_index = i
                         break
             self.plan_combo.setCurrentIndex(selected_index)
-            self.plan_combo.blockSignals(False)
-            self.run_combo.blockSignals(False)
-            # Explicitly call on_plan_changed to ensure run_combo is populated
-            self.on_plan_changed(
-                self.plan_combo.currentText(),
-                preferred_run=previous_run,
-                preferred_run_text=previous_run_text,
-            )
-        else:
-            self.plan_combo.blockSignals(False)
-            self.run_combo.blockSignals(False)
+        self.on_plan_changed(
+            self.plan_combo.currentText(),
+            preferred_run=previous_run,
+            preferred_run_text=previous_run_text,
+        )
 
     def on_plan_changed(self, text, preferred_run=None, preferred_run_text=""):
         """Update Run combo when Plan changes."""
         del text
-        self.run_combo.blockSignals(True)
-        self.run_combo.clear()
+        with QSignalBlocker(self.run_combo):
+            self.run_combo.clear()
 
-        plan_identity = self.plan_combo.currentData()
-        if isinstance(
-            plan_identity,
-            (SaliencyPlanIdentity, FoldGroup),
-        ):
-            for run_identity, run_label in self._choices.runs.get(plan_identity, ()):
-                self.run_combo.addItem(run_label, run_identity)
-
-        if self.run_combo.count() > 0:
-            selected_index = 0
-            for i in range(self.run_combo.count()):
-                if self.run_combo.itemData(i) == preferred_run:
-                    selected_index = i
-                    break
-                if (
-                    preferred_run_text
-                    and self.run_combo.itemText(i) == preferred_run_text
+            plan_identity = self.plan_combo.currentData()
+            if isinstance(
+                plan_identity,
+                (SaliencyPlanIdentity, FoldGroup),
+            ):
+                for run_identity, run_label in self._choices.runs.get(
+                    plan_identity, ()
                 ):
-                    selected_index = i
-                    break
-            self.run_combo.setCurrentIndex(selected_index)
-        self.run_combo.blockSignals(False)
+                    self.run_combo.addItem(run_label, run_identity)
+
+            if self.run_combo.count() > 0:
+                selected_index = 0
+                for i in range(self.run_combo.count()):
+                    if self.run_combo.itemData(i) == preferred_run:
+                        selected_index = i
+                        break
+                    if (
+                        preferred_run_text
+                        and self.run_combo.itemText(i) == preferred_run_text
+                    ):
+                        selected_index = i
+                        break
+                self.run_combo.setCurrentIndex(selected_index)
         if preferred_run != self.run_combo.currentData():
             self._reset_subject_choices()
         self._refresh_selection_actions()
@@ -977,6 +966,7 @@ class VisualizationPanel(BasePanel):
             self.subject_combo.setEnabled(False)
         for view in self._saliency_views():
             self._cancel_native_render_binding(view)
+            self._publish_saliency_view_coverage(view, coverage=None)
         self._invalidate_view_render_publications()
 
     def _on_run_changed(self, _text: str) -> None:
@@ -1249,18 +1239,7 @@ class VisualizationPanel(BasePanel):
 
         blocked_view_message = self._selected_view_blocked_message()
         if blocked_view_message:
-            method_coverage = self._published_coverage_for_selection()
-            if method_coverage is None:
-                self._sync_method_options({})
-            else:
-                method_name = self._sync_method_options(method_coverage)
-                selected_coverage = method_coverage.get(
-                    method_name,
-                    SaliencyMethodCoverageSnapshot(method=method_name),
-                )
-                self._sync_saliency_class_controls(selected_coverage)
-                if hasattr(self, "tab_3d"):
-                    self.tab_3d.select_class_key(self.saliency_combo.currentData())
+            self._sync_method_options(self._published_coverage_for_selection() or {})
             self._show_widget_message(current_widget, blocked_view_message)
             publication = self._application_view_publication
             if publication is not None and self._saliency_compute_awaits_current_render(
@@ -1327,14 +1306,14 @@ class VisualizationPanel(BasePanel):
             method_name,
             SaliencyMethodCoverageSnapshot(method=method_name),
         )
-        self._sync_saliency_class_controls(selected_coverage)
-        if hasattr(self, "tab_3d"):
-            self.tab_3d.select_class_key(self.saliency_combo.currentData())
         self._publish_saliency_view_coverage(
             current_widget,
             coverage=selected_coverage,
         )
-        if not selected_coverage.available:
+        if not selected_coverage.available or (
+            self.tabs.currentIndex() != VISUALIZATION_TAB_3D_PLOT
+            and not selected_coverage.complete
+        ):
             if self._should_surface_automatic_status(
                 automatic_status,
                 method_name,
@@ -1355,27 +1334,6 @@ class VisualizationPanel(BasePanel):
                     else f"{method_name} saliency has not been computed for this run. "
                     "Use Compute Saliency to continue."
                 ),
-            )
-            return
-        if (
-            self.tabs.currentIndex() != VISUALIZATION_TAB_3D_PLOT
-            and not selected_coverage.complete
-        ):
-            if self._should_surface_automatic_status(
-                automatic_status,
-                method_name,
-            ):
-                self._show_post_training_saliency_state(
-                    current_widget,
-                    method_name,
-                    selected_coverage,
-                    automatic_status,
-                )
-                return
-            self._show_saliency_action_bar(method_name, selected_coverage)
-            self._show_widget_message(
-                current_widget,
-                self._incomplete_saliency_message(selected_coverage),
             )
             return
 
@@ -1428,11 +1386,7 @@ class VisualizationPanel(BasePanel):
         ):
             self._application_summary_dirty = True
             self._clear_application_view_publication(
-                invalidate_render_publications=True,
-            )
-            self._show_widget_message(
-                current_widget,
-                "Visualization results changed. Refresh Visualization and try again.",
+                "Visualization results changed. Refresh Visualization and try again."
             )
             return
         self._saliency_render_cache.clear()
@@ -1513,6 +1467,8 @@ class VisualizationPanel(BasePanel):
                 )
             self.saliency_combo.setCurrentIndex(max(selected, 0))
         self._refresh_sidebar_view_controls()
+        if hasattr(self, "tab_3d"):
+            self.tab_3d.select_class_key(self.saliency_combo.currentData())
 
     def _on_saliency_combo_changed(self, _index: int) -> None:
         """Refresh the active view after a visible scope selection changes."""
@@ -1783,11 +1739,7 @@ class VisualizationPanel(BasePanel):
             )
             self._application_summary_dirty = True
             self._clear_application_view_publication(
-                invalidate_render_publications=True,
-            )
-            self._show_widget_message(
-                self.tabs.currentWidget(),
-                "Visualization results changed. Refresh Visualization and try again.",
+                "Visualization results changed. Refresh Visualization and try again."
             )
             return
         current_task = self._current_saliency_render_task()
@@ -2226,7 +2178,9 @@ class VisualizationPanel(BasePanel):
 
     def update_panel(self):
         """Refresh Visualization and commit a direct render only after success."""
-        self._update_panel_content()
+        if self._application_view_publication is None:
+            self._refresh_application_publication()
+        self.update_info()
         if (
             self._application_render_ledger.render_in_progress
             or self._application_summary_dirty
@@ -2235,17 +2189,6 @@ class VisualizationPanel(BasePanel):
         publication = self._application_view_publication
         if publication is not None:
             self._application_render_ledger.record_rendered(publication)
-
-    def _update_panel_content(self):
-        """Called when switching to this panel."""
-        if self._application_view_publication is None:
-            self._refresh_application_publication()
-        self.update_info()
-        if self._application_summary_dirty and self.last_application_query is None:
-            return
-        # Explicitly trigger update to ensure plot is shown even if signals were
-        # suppressed
-        self.on_update()
 
     def mark_refresh_dirty(self) -> None:
         """Invalidate cached ApplicationService visualization summaries."""
@@ -3193,9 +3136,17 @@ class VisualizationPanel(BasePanel):
         finally:
             self.method_combo.blockSignals(False)
         self._refresh_absolute_control()
-        if renderable_methods:
-            return self.method_combo.currentText()
-        return self._saliency_compute_method_name()
+        method_name = (
+            self.method_combo.currentText()
+            if renderable_methods
+            else self._saliency_compute_method_name()
+        )
+        self._sync_saliency_class_controls(
+            coverage.get(
+                method_name, SaliencyMethodCoverageSnapshot(method=method_name)
+            )
+        )
+        return method_name
 
     @staticmethod
     def _incomplete_saliency_message(
@@ -3307,14 +3258,10 @@ class VisualizationPanel(BasePanel):
     ) -> bool:
         """Accept only a verified, isolated Application read publication."""
         if not is_valid_application_view_publication(publication):
-            self._clear_application_view_publication(
-                invalidate_render_publications=True,
-            )
+            self._clear_application_view_publication()
             return False
         if not publication.usable or not publication.state.state_reliable:
-            self._clear_application_view_publication(
-                invalidate_render_publications=True,
-            )
+            self._clear_application_view_publication()
             return False
         previous = self._application_view_publication
         if previous is not None and previous.generation != publication.generation:
@@ -3501,25 +3448,22 @@ class VisualizationPanel(BasePanel):
                 invalidate()
 
     def _clear_application_view_publication(
-        self,
-        *,
-        invalidate_render_publications: bool = False,
+        self, message: str = _SALIENCY_PUBLICATION_UNAVAILABLE_MESSAGE
     ) -> None:
-        """Clear stale result truth and its visible provenance together."""
-        if invalidate_render_publications:
-            self._invalidate_view_render_publications()
+        """Discard the rejected publication, its controls and rendered data together."""
+        had_publication = self._application_view_publication is not None
         self._application_view_publication = None
-        if hasattr(self, "method_combo") and hasattr(self, "tabs"):
-            self._sync_method_options({})
-        self._refresh_explanation_context()
+        if hasattr(self, "tabs"):
+            self._clear_plan_controls()
+            if had_publication:
+                for view in self._saliency_views():
+                    self._show_widget_message(view, message)
 
     def _refresh_application_publication(self) -> bool:
         """Read the immutable publication without exposing backend domain objects."""
         query_port = self._query_port
         if query_port is None:
-            self._clear_application_view_publication(
-                invalidate_render_publications=True,
-            )
+            self._clear_application_view_publication()
             return False
         try:
             publication = query_port.get_view_publication()
@@ -3528,9 +3472,7 @@ class VisualizationPanel(BasePanel):
                 "Visualization Application publication is unavailable",
                 exc_info=True,
             )
-            self._clear_application_view_publication(
-                invalidate_render_publications=True,
-            )
+            self._clear_application_view_publication()
             return False
         return self._accept_application_publication(publication)
 
@@ -3733,6 +3675,7 @@ class VisualizationPanel(BasePanel):
         self._sync_method_options({})
         self.plan_combo.blockSignals(False)
         self.run_combo.blockSignals(False)
+        self._refresh_selection_actions()
         if hasattr(self, "tabs"):
             self._refresh_explanation_context()
 
