@@ -24,6 +24,9 @@ from scripts.validation.run_stable_assistant_model_eval import (
     DEFAULT_CASES,
     DEFAULT_CHALLENGES,
     DEFAULT_PRECISION_CASES,
+    PrecisionCase,
+    TargetChallengeCase,
+    TargetEvalCase,
     build_case_messages,
     build_product_rag_case_messages,
     load_challenge_cases,
@@ -74,33 +77,20 @@ def _source_identity() -> dict[str, Any]:
     }
 
 
-def _require_first_turn_case(case_id: str) -> None:
-    """Retired continuation IDs are historical evidence, not current prompts."""
-    historical = json.loads(
-        (
-            ROOT / "scripts/validation/stable_assistant_clarification_cases.json"
-        ).read_text(encoding="utf-8")
-    )
-    if any(case["id"] == case_id for case in historical):
-        raise ValueError(
-            f"Continuation {case_id!r} is retired; use its historical captured evidence."
-        )
-
-
-def _resolve_case_messages(case_id: str) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Resolve one checked-in synthetic case through the product assembler."""
-    _require_first_turn_case(case_id)
-    registry = tool_catalog()
-    precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
+def _first_turn_case(
+    case_id: str,
+) -> TargetEvalCase | TargetChallengeCase | PrecisionCase:
     for case in (
         *load_target_cases(DEFAULT_CASES),
         *load_challenge_cases(DEFAULT_CHALLENGES),
-        *precision_cases,
+        *load_precision_cases(DEFAULT_PRECISION_CASES),
     ):
         if case.case_id == case_id:
-            return asdict(case), build_case_messages(case, registry)
-
-    raise ValueError(f"Unknown synthetic Assistant case id: {case_id!r}.")
+            return case
+    raise ValueError(
+        f"Unknown first-turn case {case_id!r}. Continuations require their actual "
+        "captured controller trajectory."
+    )
 
 
 def _message_metrics(messages: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -160,12 +150,12 @@ def export_prompt_dossier(
     product_rag: bool = False,
 ) -> dict[str, Any]:
     """Write one reproducible prompt dossier without constructing a model."""
+    case = _first_turn_case(case_id)
     if product_rag:
-        _require_first_turn_case(case_id)
         lifecycle = ProcessRAGRetrieverLifecycle()
         try:
-            case, raw_messages, rag_evidence = build_product_rag_case_messages(
-                case_id,
+            raw_messages, rag_evidence = build_product_rag_case_messages(
+                case,
                 lifecycle=lifecycle,
             )
         finally:
@@ -182,7 +172,7 @@ def export_prompt_dossier(
             "context_sha256": rag_evidence.context_sha256,
         }
     else:
-        case, raw_messages = _resolve_case_messages(case_id)
+        raw_messages = build_case_messages(case, tool_catalog())
         rag_context = {
             "protocol": "synthetic_no_rag.v1",
             "status": "not_requested",
@@ -215,7 +205,7 @@ def export_prompt_dossier(
     dossier = {
         "source_identity": _source_identity(),
         "case_id": case_id,
-        "case": case,
+        "case": asdict(case),
         "rag_context": rag_context,
         "model": {"id": spec.repo_id, "revision": spec.revision},
         "raw_messages": raw_messages,

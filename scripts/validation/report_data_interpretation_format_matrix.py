@@ -9,19 +9,16 @@ import gc
 import io
 import json
 import logging
-import shutil
 import tempfile
-import time
 import warnings
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import mne
 import numpy as np
-import psutil
 from scipy.io import savemat
 
 if __package__:
@@ -47,10 +44,6 @@ from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.logger import logger as xbrainlab_logger
 
-ARTIFACT_DIR = ROOT / "build" / "dev-artifacts" / "data-interpretation"
-ARTIFACT_JSON = "format-capability-matrix.json"
-ARTIFACT_MARKDOWN = "format-capability-matrix.md"
-IMPORT_LOADING_PROFILE_JSON = "import-loading-profile.json"
 WORKFLOW_STAGES = ("scan", "preview", "validate", "apply")
 REQUIRED_PUBLIC_SOURCE_FAMILIES = frozenset(
     {
@@ -1115,25 +1108,23 @@ def capture_public_fixture_facts(
             ],
         }
     )
-    compared_fields = (
-        "sampling_frequency_hz",
-        "channel_count",
-        "channel_type_counts",
-        "channel_unit_counts",
-        "source_unit_counts",
-        "sample_count",
-        "embedded_event_count",
-        "embedded_event_labels",
-        "import_warnings",
-    )
-    mismatches = [
-        f"{field}: expected {contract[field]!r}, observed {result[field]!r}"
-        for field in compared_fields
-        if result[field] != contract[field]
-    ]
+    mismatches = public_fixture_fact_mismatches(contract, result)
     result["mismatches"] = mismatches
     result["status"] = "passed" if not mismatches else "failed"
     return result
+
+
+def public_fixture_fact_mismatches(
+    contract: Mapping[str, Any], facts: Mapping[str, Any]
+) -> list[str]:
+    """Compare pinned file facts. Interpretation event counts come from the workflow."""
+    return [
+        f"{field}: expected {expected!r}, observed {facts.get(field)!r}"
+        for field, expected in contract.items()
+        if field != "interpretation_event_count"
+        and json.dumps(facts.get(field), sort_keys=True)
+        != json.dumps(expected, sort_keys=True)
+    ]
 
 
 def _canonical_channel_unit(value: object) -> str:
@@ -1262,8 +1253,6 @@ def workflow_case_contract(case: RealWorkflowCase) -> dict[str, Any]:
 def run_real_workflow_case(
     case: RealWorkflowCase,
     repo_root: Path = ROOT,
-    *,
-    collect_timing: bool = False,
 ) -> dict[str, Any]:
     """Run one real file through scan, preview, validate, and apply."""
     source_path = _resolve_source_entry(case.source_entry, repo_root)
@@ -1292,39 +1281,10 @@ def run_real_workflow_case(
         return result
 
     service: ApplicationService | None = None
-    timings: dict[str, dict[str, int | float | None]] = {}
     with _suppress_application_info_logs(), mne.use_log_level("ERROR"):
         try:
             service = get_application_service(Study())
-            process = psutil.Process()
-
-            def _execute(stage: str, command: Any) -> Any:
-                if not collect_timing:
-                    return service.execute(command)
-                cpu_before = process.cpu_times()
-                io_before = process.io_counters()
-                started = time.perf_counter()
-                command_result = service.execute(command)
-                cpu_after = process.cpu_times()
-                io_after = process.io_counters()
-                timings[stage] = {
-                    "wall_seconds": round(time.perf_counter() - started, 6),
-                    "cpu_seconds": round(
-                        (cpu_after.user - cpu_before.user)
-                        + (cpu_after.system - cpu_before.system),
-                        6,
-                    ),
-                    "rss_bytes": process.memory_info().rss,
-                    "read_bytes": max(io_after.read_bytes - io_before.read_bytes, 0),
-                    "write_bytes": max(
-                        io_after.write_bytes - io_before.write_bytes,
-                        0,
-                    ),
-                }
-                return command_result
-
-            scan = _execute(
-                "scan",
+            scan = service.execute(
                 ScanSourceCommand(
                     source_path=str(source_path),
                     source_hint=case.source_hint,
@@ -1335,12 +1295,12 @@ def run_real_workflow_case(
                 return _failed_workflow_result(result, "scan", scan.message)
 
             choices = _workflow_choices(case, repo_root)
-            preview = _execute("preview", PreviewInterpretationCommand(choices=choices))
+            preview = service.execute(PreviewInterpretationCommand(choices=choices))
             stages["preview"] = _stage_evidence(preview)
             if not preview.ok:
                 return _failed_workflow_result(result, "preview", preview.message)
 
-            validation = _execute("validate", ValidateInterpretationCommand())
+            validation = service.execute(ValidateInterpretationCommand())
             stages["validate"] = _stage_evidence(validation)
             if not validation.ok:
                 return _failed_workflow_result(
@@ -1360,8 +1320,7 @@ def run_real_workflow_case(
                     + "; ".join(validation_payload.get("blocked_reasons", [])),
                 )
 
-            apply_result = _execute(
-                "apply",
+            apply_result = service.execute(
                 ApplyInterpretationCommand(confirmed=True),
             )
             stages["apply"] = _stage_evidence(apply_result)
@@ -1473,8 +1432,6 @@ def run_real_workflow_case(
                     "reason": "Real ApplicationService lifecycle passed.",
                 }
             )
-            if collect_timing:
-                result["timings"] = timings
         except Exception as exc:
             failed_stage = next(
                 (stage for stage in WORKFLOW_STAGES if not bool(stages[stage]["ok"])),
@@ -1542,85 +1499,6 @@ def build_real_workflow_snapshot(
             ),
         },
     }
-
-
-def build_import_loading_profile(repo_root: Path = ROOT) -> dict[str, Any]:
-    """Capture two fresh-service command-path samples for import triage.
-
-    The repeat sample is intentionally a second fresh ApplicationService in
-    the same process. It does not control OS page cache and must not be called
-    a cold/warm cache comparison; it only rules out a prior reviewed
-    interpretation being reused.
-    """
-    cases_by_id = {case.case_id: case for case in REAL_WORKFLOW_CASES}
-    file_case = cases_by_id["derived_edf"]
-    samples: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="xbrainlab-import-profile-") as temp_dir:
-        folder_root = Path(temp_dir)
-        folder_name = "single-recording-folder"
-        folder_source = folder_root / folder_name
-        folder_source.mkdir()
-        source_file = _resolve_source_entry(file_case.source_entry, repo_root)
-        shutil.copy2(source_file, folder_source / source_file.name)
-        cases = (
-            ("single_file", file_case, repo_root),
-            (
-                "folder",
-                replace(
-                    file_case,
-                    case_id="single_recording_folder",
-                    title="Single-recording folder import lifecycle",
-                    source_entry=folder_name,
-                    source_hint="folder",
-                ),
-                folder_root,
-            ),
-            ("bids", cases_by_id["public_mne_bids_eeg"], repo_root),
-        )
-        for source_shape, case, case_root in cases:
-            for pass_name in (
-                "first_fresh_service_pass",
-                "repeat_fresh_service_pass",
-            ):
-                sample = run_real_workflow_case(
-                    case,
-                    case_root,
-                    collect_timing=True,
-                )
-                samples.append(
-                    {
-                        "source_shape": source_shape,
-                        "pass": pass_name,
-                        "case_id": case.case_id,
-                        "status": sample["status"],
-                        "failed_stage": sample["failed_stage"],
-                        "timings": sample.get("timings", {}),
-                    }
-                )
-    return {
-        "kind": "data_import_loading_baseline",
-        "command_path": list(WORKFLOW_STAGES),
-        "repeat_pass_definition": "fresh ApplicationService in the same process",
-        "samples": samples,
-        "claim_boundary": (
-            "One-shot local baseline only. First/repeat fresh-service passes do "
-            "not control OS page cache, establish a performance budget, or justify "
-            "cache, loader, or EEG-semantic changes."
-        ),
-    }
-
-
-def write_import_loading_profile(
-    profile: Mapping[str, Any],
-    output_dir: Path,
-) -> Path:
-    """Write the ignored, local-only import loading baseline artifact."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / IMPORT_LOADING_PROFILE_JSON
-    path.write_text(
-        json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    return path
 
 
 def summarize_real_workflow_results(
@@ -2442,22 +2320,6 @@ def workflow_expectation_mismatches(
     return mismatches
 
 
-def write_artifacts(
-    snapshot: dict[str, Any],
-    output_dir: Path = ARTIFACT_DIR,
-) -> tuple[Path, Path]:
-    """Write JSON and Markdown artifacts for the current matrix."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    json_path = output_dir / ARTIFACT_JSON
-    markdown_path = output_dir / ARTIFACT_MARKDOWN
-    json_path.write_text(
-        json.dumps(snapshot, indent=2, ensure_ascii=False, sort_keys=True),
-        encoding="utf-8",
-    )
-    markdown_path.write_text(render_markdown(snapshot) + "\n", encoding="utf-8")
-    return json_path, markdown_path
-
-
 def render_markdown(snapshot: dict[str, Any]) -> str:
     """Render the format matrix in Markdown."""
     lines = [
@@ -2511,197 +2373,31 @@ def render_markdown(snapshot: dict[str, Any]) -> str:
         ]
     )
     real_workflows = snapshot.get("real_workflows")
-    if isinstance(real_workflows, dict):
-        real_summary = real_workflows["summary"]
+    if real_workflows:
         lines.extend(
             [
                 "",
-                "## Real Data Interpretation Workflows",
+                "## Real workflows",
                 "",
-                "Every row passes only after "
-                "`scan -> preview -> validate -> apply`. Public fixture workflows, "
-                "checked-in/derived formats, and generated parser contracts are "
-                "reported in separate evidence layers.",
+                "| Source | Format | Result |",
+                "| --- | --- | --- |",
             ]
         )
-        layer_sections = (
-            (
-                "Public dataset-source evidence",
-                {"public_source"},
-                "Hash-pinned public fixtures. These rows alone count toward public "
-                "dataset-source diversity.",
-            ),
-            (
-                "Checked-in and derived-format evidence",
-                {"checked_in_source", "derived_format"},
-                "Checked-in source data and compact format derivatives. Derived "
-                "formats add format coverage, not independent source diversity.",
-            ),
-            (
-                "Generated contract evidence",
-                {"generated_contract"},
-                "Generated valid EEG/label fixtures exercise declared parser and "
-                "placement contracts only. They are not public dataset, protocol, "
-                "or training evidence.",
-            ),
-        )
-        for heading, evidence_scopes, explanation in layer_sections:
-            lines.extend(
-                [
-                    "",
-                    f"### {heading}",
-                    "",
-                    explanation,
-                    "",
-                    "| Scope | Source family | Format | Evidence tier | Validation | Label apply | Epoch handoff | Status |",
-                    "| --- | --- | --- | --- | --- | --- | --- | --- |",
-                ]
+        for case in real_workflows["cases"]:
+            result = case["status"]
+            if result != "passed":
+                result = f"{result} at {case['failed_stage']}: {case['reason']}"
+            cells = (case["case_id"], case["format"], result)
+            lines.append(
+                "| " + " | ".join(_escape_markdown(value) for value in cells) + " |"
             )
-            for case in real_workflows["cases"]:
-                if case["evidence_scope"] not in evidence_scopes:
-                    continue
-                observations = case["observations"]
-                evidence_tier = observations.get(
-                    "reviewed_evidence_tier",
-                    "unreviewed_io",
-                )
-                if evidence_tier == "supervised":
-                    handoff = "supervised ready"
-                elif evidence_tier == "generated_supervised_contract":
-                    handoff = "generated contract only"
-                elif evidence_tier == "io_epoch_only":
-                    handoff = (
-                        "epoch ready"
-                        if observations.get("epoch_handoff_ready")
-                        else "epoch smoke separate"
-                    )
-                elif observations.get("epoch_handoff_ready"):
-                    handoff = "epoch handoff"
-                else:
-                    handoff = "raw/import only"
-                lines.append(
-                    "| {scope} | {source} | {format_name} | {evidence_tier} | "
-                    "{validation} | {label_apply} | {handoff} | {status} |".format(
-                        scope=_escape_markdown(case["evidence_scope"]),
-                        source=_escape_markdown(case["source_family"]),
-                        format_name=_escape_markdown(case["format"]),
-                        evidence_tier=_escape_markdown(evidence_tier),
-                        validation=_escape_markdown(
-                            observations.get("validation_decision", "not run"),
-                        ),
-                        label_apply=_escape_markdown(
-                            observations.get("label_apply_status", "not run"),
-                        ),
-                        handoff=_escape_markdown(handoff),
-                        status=_escape_markdown(case["status"]),
-                    )
-                )
         lines.extend(
             [
                 "",
-                "### Real workflow summary",
+                real_workflows["claim_boundary"]["supports"],
+                real_workflows["claim_boundary"]["does_not_support"],
                 "",
-                "- Public fixture workflow layer: "
-                f"`{real_summary['evidence_layers']['public_source_workflows']['passed_required_case_count']} / "
-                f"{real_summary['evidence_layers']['public_source_workflows']['required_case_count']}`",
-                "- Checked-in and derived-format layer: "
-                f"`{real_summary['evidence_layers']['checked_in_and_derived_formats']['passed_required_case_count']} / "
-                f"{real_summary['evidence_layers']['checked_in_and_derived_formats']['required_case_count']}`",
-                "- Generated contract layer: "
-                f"`{real_summary['evidence_layers']['generated_contracts']['passed_required_case_count']} / "
-                f"{real_summary['evidence_layers']['generated_contracts']['required_case_count']}` "
-                "(excluded from public source diversity)",
-                "- Required cases: "
-                f"`{real_summary['passed_required_case_count']} / "
-                f"{real_summary['required_case_count']}` passed",
-                "- Public source families completing the lifecycle: "
-                f"`{real_summary['public_source_family_count']}` "
-                + ", ".join(real_summary["public_source_families"]),
-                "- Required formats completing the lifecycle: "
-                f"`{real_summary['passed_required_format_count']} / "
-                f"{real_summary['required_format_count']}`",
-                "- Cross-layer external label placement contracts: "
-                f"`{real_summary['passed_external_label_contract_count']} / "
-                f"{real_summary['required_external_label_contract_count']}`",
-                "- Reviewed public internal-event profiles: "
-                f"`{real_summary['passed_internal_event_profile_count']} / "
-                f"{real_summary['required_internal_event_profile_count']}`",
-                "- Fixed cross-layer reviewed-label/event workflows: "
-                f"`{real_summary['passed_required_reviewed_label_case_count']} / "
-                f"{real_summary['required_reviewed_label_case_count']}`",
-                "- Pinned public fixture fact contracts: "
-                f"`{real_summary['passed_public_fixture_fact_count']} / "
-                f"{real_summary['required_public_fixture_fact_count']}`",
-                "- Strict real-workflow result: "
-                f"`{real_summary['all_required_passed']}`",
-            ]
-        )
-        public_fact_cases = [
-            case
-            for case in real_workflows["cases"]
-            if case.get("fixture_facts", {}).get("status") != "not_applicable"
-        ]
-        if public_fact_cases:
-            lines.extend(
-                [
-                    "",
-                    "### Pinned public fixture facts",
-                    "",
-                    "| Case ID | Hz | Channels / types | Canonical / source units | Samples | Embedded events | Import warnings | Status |",
-                    "| --- | --- | --- | --- | --- | --- | --- | --- |",
-                ]
-            )
-            for case in public_fact_cases:
-                facts = case["fixture_facts"]
-                warning_count = sum(
-                    int(item["count"]) for item in facts.get("import_warnings", [])
-                )
-                lines.append(
-                    "| {case_id} | {sfreq} | {channels} / {types} | {units} / "
-                    "{source_units} | {samples} | {events} | {warnings} | "
-                    "{status} |".format(
-                        case_id=_escape_markdown(case["case_id"]),
-                        sfreq=_escape_markdown(
-                            facts.get("sampling_frequency_hz", "not loaded")
-                        ),
-                        channels=_escape_markdown(
-                            facts.get("channel_count", "not loaded")
-                        ),
-                        types=_escape_markdown(
-                            json.dumps(
-                                facts.get("channel_type_counts", {}),
-                                sort_keys=True,
-                            )
-                        ),
-                        units=_escape_markdown(
-                            json.dumps(
-                                facts.get("channel_unit_counts", {}),
-                                sort_keys=True,
-                            )
-                        ),
-                        source_units=_escape_markdown(
-                            json.dumps(
-                                facts.get("source_unit_counts", {}),
-                                sort_keys=True,
-                            )
-                        ),
-                        samples=_escape_markdown(
-                            facts.get("sample_count", "not loaded")
-                        ),
-                        events=_escape_markdown(
-                            facts.get("embedded_event_count", "not loaded")
-                        ),
-                        warnings=warning_count,
-                        status=_escape_markdown(facts["status"]),
-                    )
-                )
-        lines.extend(
-            [
-                "",
-                "### Real workflow claim boundary",
-                "",
-                f"- Supports: {real_workflows['claim_boundary']['supports']}",
-                f"- Does not support: {real_workflows['claim_boundary']['does_not_support']}",
+                "Use `--format json` for per-stage results, fixture hashes, label choices and observations.",
             ]
         )
     return "\n".join(lines)
@@ -2917,41 +2613,9 @@ def main() -> int:
             "scan/preview/validate/apply workflows pass."
         ),
     )
-    parser.add_argument(
-        "--write-artifacts",
-        action="store_true",
-        help="Write the JSON and Markdown matrix artifacts.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=ARTIFACT_DIR,
-        help="Artifact output directory when --write-artifacts is set.",
-    )
-    parser.add_argument(
-        "--profile-import-loading",
-        action="store_true",
-        help=(
-            "Write one first and one repeat fresh-service Data Import baseline for the "
-            "single-file, folder, and BIDS real command paths."
-        ),
-    )
     args = parser.parse_args()
 
-    if args.profile_import_loading:
-        profile_path = write_import_loading_profile(
-            build_import_loading_profile(),
-            args.output_dir,
-        )
-        print(f"Wrote {profile_path}")
-        return 0
-
     snapshot = build_data_interpretation_validation_snapshot()
-    if args.write_artifacts:
-        json_path, markdown_path = write_artifacts(snapshot, args.output_dir)
-        print(f"Wrote {json_path}")
-        print(f"Wrote {markdown_path}")
-        return 0 if not args.strict or snapshot["strict_validation"]["ok"] else 1
     if args.format == "json":
         print(json.dumps(snapshot, indent=2, ensure_ascii=False, sort_keys=True))
     else:

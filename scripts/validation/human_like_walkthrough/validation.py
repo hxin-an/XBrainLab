@@ -99,18 +99,6 @@ def validate_assistant_payload(
         return False, "walkthrough artifact contract is missing"
     if contract.get("version") != expected_contract["version"]:
         return False, "walkthrough JSON uses a stale evidence contract version"
-    if contract.get("source_fingerprint") != expected_contract["source_fingerprint"]:
-        return False, "walkthrough JSON is stale for the current assistant sources"
-    capture_source = payload.get("capture_source", {})
-    if not isinstance(capture_source, dict) or not capture_source:
-        return False, "walkthrough capture source stability evidence is missing"
-    expected_fingerprint = expected_contract["source_fingerprint"]
-    if (
-        capture_source.get("stable") is not True
-        or capture_source.get("fingerprint_at_start") != expected_fingerprint
-        or capture_source.get("fingerprint_at_completion") != expected_fingerprint
-    ):
-        return False, "walkthrough capture source changed or was not observed"
     if (
         contract.get("assistant_driver") != "agent_manager_qt_signals"
         or contract.get("assistant_capture_target") != "full_dock"

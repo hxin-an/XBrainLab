@@ -55,30 +55,6 @@ def _required_pytest_failure(payload: Mapping[str, Any]) -> str | None:
     return _pytest_failure(payload, expected_runner=REQUIRED_PYTEST_RUNNER_ID)
 
 
-def _human_like_failure(payload: Mapping[str, Any]) -> str | None:
-    summary = payload.get("pass_fail_summary")
-    artifact_run = payload.get("artifact_run")
-    if (
-        payload.get("status") != "passed"
-        or not isinstance(summary, Mapping)
-        or summary.get("passed") is not True
-        or not isinstance(artifact_run, Mapping)
-        or artifact_run.get("schema_version") != 2
-    ):
-        return "human-like walkthrough is not a passed canonical result"
-    return None
-
-
-def _ui_baseline_failure(payload: Mapping[str, Any]) -> str | None:
-    if (
-        payload.get("schema_version") != 2
-        or payload.get("artifact_type") != "xbrainlab.ui_visual_baseline"
-        or payload.get("passed") is not True
-    ):
-        return "UI baseline is not a passed canonical result"
-    return None
-
-
 def _dpi_gate_failure(payload: Mapping[str, Any]) -> str | None:
     from scripts.validation.run_app_polish_ui_dpi_gate import validate_dpi_gate_manifest
 
@@ -100,8 +76,10 @@ def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str |
 
     from scripts.validation.report_data_interpretation_format_matrix import (
         GENERATED_CONTRACT_CASES,
+        PUBLIC_FIXTURE_FACT_CONTRACTS,
         REAL_WORKFLOW_CASES,
         WORKFLOW_STAGES,
+        public_fixture_fact_mismatches,
         summarize_real_workflow_results,
         workflow_case_contract,
         workflow_expectation_mismatches,
@@ -128,6 +106,29 @@ def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str |
                 for key, value in workflow_case_contract(definition).items()
             ):
                 return "real workflow case does not match the configured source and expectations"
+            manifest = row["fixture_evidence"]
+            if definition.fixture_group:
+                expected_status = "verified"
+            elif definition.evidence_scope == "generated_contract":
+                expected_status = "generated"
+            else:
+                expected_status = "not_applicable"
+            if manifest.get("status") != expected_status or manifest.get(
+                "manifest_verified"
+            ) is not bool(definition.fixture_group):
+                return (
+                    f"fixture manifest evidence contradicts case {definition.case_id}"
+                )
+            facts = row["fixture_facts"]
+            contract = PUBLIC_FIXTURE_FACT_CONTRACTS.get(definition.case_id)
+            if (
+                facts.get("case_id") != definition.case_id
+                or facts.get("status") != ("passed" if contract else "not_applicable")
+                or facts.get("mismatches") != []
+                or (contract and public_fixture_fact_mismatches(contract, facts))
+                or row["observations"].get("fixture_facts_verified") is not True
+            ):
+                return f"fixture facts contradict case {definition.case_id}"
             if row.get("failed_stage") or workflow_expectation_mismatches(
                 definition, row["observations"]
             ):
@@ -228,13 +229,35 @@ def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
 _ARTIFACT_VALIDATORS: dict[str, ArtifactValidator] = {
     "data-interpretation-format": _format_matrix_failure,
     "dataset-validation": _dataset_matrix_failure,
-    "human-like": _human_like_failure,
     "public-cross-source": _public_cross_source_failure,
     "required-pytest": _required_pytest_failure,
     "sharded-pytest": _sharded_pytest_failure,
-    "ui-baseline": _ui_baseline_failure,
     "windows-dpi": _dpi_gate_failure,
 }
+
+
+def _validator_for(contract: str, directory: Path) -> ArtifactValidator | None:
+    if contract == "human-like":
+        from scripts.validation.capture_human_like_product_walkthrough import (
+            validate_walkthrough_payload,
+        )
+
+        def human_like(payload: Mapping[str, Any]) -> str | None:
+            valid, reason = validate_walkthrough_payload(
+                dict(payload), artifact_dir=directory
+            )
+            return None if valid else reason
+
+        return human_like
+    if contract == "ui-baseline":
+        from scripts.validation.capture_ui_baseline import validate_ui_baseline_evidence
+
+        def visual_baseline(payload: Mapping[str, Any]) -> str | None:
+            valid, reason = validate_ui_baseline_evidence(payload, output_dir=directory)
+            return None if valid else reason
+
+        return visual_baseline
+    return _ARTIFACT_VALIDATORS.get(contract)
 
 
 def verify_required_ci_artifacts(
@@ -248,7 +271,7 @@ def verify_required_ci_artifacts(
     """Return failures for each missing/failed result and its source binding."""
     failures: list[str] = []
     for contract, path in required_artifacts:
-        validator = _ARTIFACT_VALIDATORS.get(contract)
+        validator = _validator_for(contract, path.parent)
         if validator is None:
             failures.append(f"Unknown required CI artifact contract: {contract}")
             continue

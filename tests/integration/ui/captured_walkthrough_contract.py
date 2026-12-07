@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from copy import deepcopy
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from PIL import Image
 
 from scripts.validation.capture_human_like_product_walkthrough import (
     DEFAULT_OUTPUT_DIR,
+    _relocate_artifact_payload,
+    publish_artifact_run,
     validate_walkthrough_payload,
 )
 from scripts.validation.human_like_walkthrough import validation as reviews
@@ -24,8 +27,37 @@ def captured_run() -> dict:
 
 
 def test_published_walkthrough_validates_against_observed_files(captured_run):
-    ok, reason = validate_walkthrough_payload(captured_run)
+    ok, reason = validate_walkthrough_payload(
+        captured_run, artifact_dir=DEFAULT_OUTPUT_DIR
+    )
     assert ok, reason
+
+
+def test_verified_capture_atomically_replaces_previous_directory(
+    captured_run, tmp_path
+):
+    staging = tmp_path / "staging"
+    latest = tmp_path / "latest"
+    latest.mkdir()
+    (latest / "obsolete.png").write_bytes(b"previous run")
+    shutil.copytree(DEFAULT_OUTPUT_DIR, staging)
+    recorded_directory = Path(next(iter(captured_run["screenshots"].values()))).parent
+    record = _relocate_artifact_payload(captured_run, recorded_directory, staging)
+    published = publish_artifact_run(
+        staging_dir=staging, output_dir=latest, payload=record, run_id="republication"
+    )
+    assert published == latest, record.get("failure_reason")
+    assert not (latest / "obsolete.png").exists()
+    saved = json.loads(
+        (latest / "human-like-walkthrough.json").read_text(encoding="utf-8")
+    )
+    valid, reason = validate_walkthrough_payload(saved, artifact_dir=latest)
+    assert valid, reason
+
+    first = next(iter(saved["screenshots"]))
+    saved["screenshots"][first] = captured_run["screenshots"][first]
+    valid, reason = validate_walkthrough_payload(saved, artifact_dir=latest)
+    assert not valid and "outside the published run" in reason
 
 
 @pytest.mark.parametrize(
@@ -206,12 +238,32 @@ def test_observed_assistant_phases_reject_mutated_evidence(
 
 
 @pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("passed", "false"),
+        ("passed", 1),
+        ("failed_checks", ["epoch failed"]),
+        ("screenshot_count", 0),
+    ],
+)
+def test_published_walkthrough_requires_the_observed_summary(
+    captured_run, field, invalid
+):
+    run = deepcopy(captured_run)
+    run["pass_fail_summary"][field] = invalid
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and "summary" in reason
+
+
+@pytest.mark.parametrize(
     ("mutation", "reason"),
     [
         ("phase-order", "phase sequence"),
-        ("capture-fingerprint", "capture source"),
+        ("failed-epoch", "did not succeed"),
+        ("active-after-close", "Qt thread pool still active"),
+        ("capture-fingerprint", "not bound to one source identity"),
         ("contract-version", "stale evidence contract"),
-        ("source-fingerprint", "stale for the current"),
+        ("source-fingerprint", "source identity"),
         ("missing-screenshot", "screenshot"),
         ("raw-tool-transcript", "internal text"),
         ("forged-ui-pass", "ui quality review"),
@@ -223,12 +275,20 @@ def test_published_artifact_rejects_forged_claims(captured_run, mutation, reason
     run = deepcopy(captured_run)
     if mutation == "phase-order":
         run["phases"].reverse()
+    elif mutation == "failed-epoch":
+        phase = next(row for row in run["phases"] if row["phase"] == "epoch_creation")
+        phase["notes"]["epoch"]["ok"] = False
+    elif mutation == "active-after-close":
+        note = next(
+            row for row in run["resource_notes"] if row["label"] == "after_close"
+        )
+        note["qt_active_threads"] = 1
     elif mutation == "capture-fingerprint":
-        run["capture_source"]["stable"] = False
+        run["artifact_run"]["capture_session"]["source_digest_at_start"] = "stale"
     elif mutation == "contract-version":
         run["artifact_contract"]["version"] = -1
     elif mutation == "source-fingerprint":
-        run["artifact_contract"]["source_fingerprint"] = "stale"
+        run["artifact_run"]["source_identity"]["source_digest"] = "stale"
     elif mutation == "missing-screenshot":
         del run["screenshots"]["assistant_loading"]
     elif mutation == "raw-tool-transcript":

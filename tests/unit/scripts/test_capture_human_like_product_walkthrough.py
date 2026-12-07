@@ -55,7 +55,6 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     _assert_step_navigation_rendered,
     _data_import_visual_evidence_failures,
     _grab_widget_to_path,
-    _record_capture_source_stability,
     _required_command_payload,
     _ru_maxrss_kb,
     _use_native_window_capture,
@@ -93,7 +92,6 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_CONFIRM_CONFIRMATION_REQUEST,
     ASSISTANT_CONFIRMED_TERMINAL_MESSAGE,
     ASSISTANT_EXISTING_UI_REQUEST,
-    ASSISTANT_FINGERPRINT_PATHS,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_STOPPED_MESSAGE,
@@ -537,46 +535,6 @@ def test_phase_alias_preserves_observations_and_rejects_unbacked_aliases(failure
         assert alias[key] is not source[key]
 
 
-def test_capture_source_stability_records_current_source() -> None:
-    payload = {
-        "status": "passed",
-        "failure_reason": "",
-        "pass_fail_summary": {"passed": True, "failed_checks": []},
-    }
-
-    result = _record_capture_source_stability(
-        payload,
-        started="current-source",
-        completed="current-source",
-    )
-
-    assert result["status"] == "passed"
-    assert result["capture_source"] == {
-        "fingerprint_at_start": "current-source",
-        "fingerprint_at_completion": "current-source",
-        "stable": True,
-    }
-
-
-def test_capture_source_stability_rejects_source_drift() -> None:
-    payload = {
-        "status": "passed",
-        "failure_reason": "",
-        "pass_fail_summary": {"passed": True, "failed_checks": []},
-    }
-
-    result = _record_capture_source_stability(
-        payload,
-        started="before-source",
-        completed="after-source",
-    )
-
-    assert result["status"] == "failed"
-    assert result["capture_source"]["stable"] is False
-    assert "discard this run" in result["failure_reason"]
-    assert result["pass_fail_summary"]["passed"] is False
-
-
 @pytest.mark.parametrize(
     "text",
     [
@@ -720,7 +678,6 @@ def test_assistant_artifact_contract_names_manager_signal_evidence() -> None:
     assert len(ASSISTANT_REQUIRED_SCREENSHOTS) == len(
         set(ASSISTANT_REQUIRED_SCREENSHOTS)
     )
-    assert len(contract["source_fingerprint"]) == 64
 
 
 def test_assistant_main_window_evidence_measures_visible_product_geometry(
@@ -772,96 +729,6 @@ def test_assistant_main_window_evidence_measures_visible_product_geometry(
     assert evidence["main_navigation_visible_count"] == 1
     assert evidence["out_of_window_widgets"] == []
     assert evidence["overlapping_widgets"] == []
-
-
-def test_walkthrough_fingerprint_includes_product_and_evidence_sources() -> None:
-    expected = {
-        "XBrainLab/backend/application/application_publication_lifecycle.py",
-        "XBrainLab/backend/application/service.py",
-        "XBrainLab/backend/application/view_event_publisher.py",
-        "XBrainLab/backend/application/view_publication.py",
-        "XBrainLab/backend/visualization/saliency_map.py",
-        "XBrainLab/chat_contract.py",
-        "XBrainLab/llm/agent/assistant_activity.py",
-        "XBrainLab/llm/agent/confirmation.py",
-        "XBrainLab/llm/agent/execution_policy.py",
-        "XBrainLab/llm/agent/response_presentation.py",
-        "XBrainLab/llm/agent/tool_feedback.py",
-        "XBrainLab/llm/agent/turn.py",
-        "XBrainLab/llm/core/model_download_lifecycle.py",
-        "XBrainLab/ui/chat/action_card.py",
-        "XBrainLab/ui/chat/composer.py",
-        "XBrainLab/ui/chat/controller.py",
-        "XBrainLab/ui/chat/presentation.py",
-        "XBrainLab/ui/chat/segmented_control.py",
-        "XBrainLab/ui/chat/status_presenter.py",
-        "XBrainLab/ui/chat/suggestion_card.py",
-        "XBrainLab/ui/chat/transcript_view.py",
-        "XBrainLab/ui/chat/turn_state.py",
-        "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
-        "XBrainLab/ui/components/assistant_runtime_coordinator.py",
-        "XBrainLab/ui/components/assistant_runtime_lifecycle.py",
-        "XBrainLab/ui/components/assistant_status_projection.py",
-        "XBrainLab/ui/components/workflow_ui_handoff_host.py",
-        "XBrainLab/ui/core/observer_bridge.py",
-        "XBrainLab/ui/dialogs/dataset/data_interpretation_preview_dialog.py",
-        "XBrainLab/ui/dialogs/model_settings_dialog.py",
-        "XBrainLab/ui/dialogs/training/model_selection_dialog.py",
-        "XBrainLab/ui/dialogs/visualization/saliency_setting_dialog.py",
-        "XBrainLab/ui/panels/evaluation/confusion_matrix.py",
-        "XBrainLab/ui/panels/evaluation/metrics_table.py",
-        "XBrainLab/ui/panels/evaluation/panel.py",
-        "XBrainLab/ui/panels/training/components.py",
-        "XBrainLab/ui/panels/training/history_table.py",
-        "XBrainLab/ui/panels/visualization/panel.py",
-        "XBrainLab/ui/panels/visualization/saliency_views/plot_3d_view.py",
-        "XBrainLab/ui/styles/stylesheets.py",
-        "poetry.lock",
-        "pyproject.toml",
-        "scripts/validation/active_checkout.py",
-        "scripts/validation/human_like_walkthrough/readiness.py",
-    }
-    observed = {
-        path.relative_to(walkthrough_contract.ROOT).as_posix()
-        for path in ASSISTANT_FINGERPRINT_PATHS
-    }
-    assert expected <= observed
-
-
-@pytest.mark.parametrize(
-    "relative_path",
-    [
-        "XBrainLab/ui/chat/assistant_dock.py",
-        "XBrainLab/ui/chat/transcript_view.py",
-        "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
-    ],
-)
-def test_assistant_fingerprint_changes_when_owner_source_changes(
-    monkeypatch, relative_path
-):
-    before = walkthrough_contract.walkthrough_source_fingerprint()
-    read_bytes = Path.read_bytes
-    dock = walkthrough_contract.ROOT / relative_path
-
-    def changed_dock(path):
-        content = read_bytes(path)
-        return content + b"\n# changed dock source\n" if path == dock else content
-
-    monkeypatch.setattr(Path, "read_bytes", changed_dock)
-
-    assert walkthrough_contract.walkthrough_source_fingerprint() != before
-
-
-def test_fingerprint_discovers_publication_owner_in_selected_root(
-    tmp_path: Path,
-) -> None:
-    publisher = (
-        tmp_path / "XBrainLab" / "backend" / "application" / "view_event_publisher.py"
-    )
-    publisher.parent.mkdir(parents=True)
-    publisher.write_text("# future publication publisher\n", encoding="utf-8")
-
-    assert publisher in walkthrough_contract.assistant_fingerprint_paths(tmp_path)
 
 
 def test_narrow_walkthrough_uses_the_product_minimum_window_size() -> None:
@@ -2361,9 +2228,11 @@ def test_failed_markdown_surfaces_manifest_fingerprint_and_dirty_evidence() -> N
         "artifact_run": {
             "run_id": "run-failed",
             "generated_at_utc": "2026-07-16T00:00:00+00:00",
-            "git_revision": "abc123",
-            "working_tree_dirty": True,
-            "source_fingerprint": "source-sha256",
+            "source_identity": {
+                "commit_sha": "abc123",
+                "dirty": True,
+                "source_digest": "source-sha256",
+            },
             "screenshot_sha256": {},
         },
         "phases": [],
@@ -2415,7 +2284,7 @@ def test_failed_current_artifact_run_is_saved_beside_current(
     assert (published / "new.png").read_bytes() == b"new-screenshot"
 
 
-def test_successful_artifact_run_replaces_latest_as_one_directory(
+def test_self_reported_success_cannot_replace_verified_latest(
     tmp_path,
     source_identity_snapshot: Mapping[str, Any],
 ) -> None:
@@ -2442,11 +2311,11 @@ def test_successful_artifact_run_replaces_latest_as_one_directory(
         source_identity_at_completion=source_identity_snapshot,
     )
 
-    assert published == latest
-    assert (latest / "current.png").read_bytes() == b"current"
-    assert not (latest / "stale.png").exists()
-    assert payload["screenshots"]["current"] == str(latest / "current.png")
-    assert payload["artifact_run"]["status"] == "passed"
+    assert published != latest
+    assert (latest / "stale.png").read_bytes() == b"stale"
+    assert (published / "current.png").read_bytes() == b"current"
+    assert payload["artifact_run"]["status"] == payload["status"] == "failed"
+    assert "phase sequence" in payload["failure_reason"]
 
 
 @pytest.mark.parametrize("status", ["passed", "failed"])

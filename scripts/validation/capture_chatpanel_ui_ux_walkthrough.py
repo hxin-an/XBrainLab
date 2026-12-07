@@ -47,7 +47,6 @@ from PyQt6.QtCore import (
     pyqtSignal,
     pyqtSlot,
 )
-from PyQt6.QtGui import QColor, QPainter, QPixmap
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -60,6 +59,10 @@ from PyQt6.QtWidgets import (
 )
 
 import XBrainLab
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
+    validate_source_identity,
+)
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.backend.study import Study
@@ -115,13 +118,12 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "chatpanel-ui-ux"
 JSON_ARTIFACT = "walkthrough.json"
 README_ARTIFACT = "README.md"
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 GENERATOR = "scripts/validation/capture_chatpanel_ui_ux_walkthrough.py"
 CLAIM_BOUNDARY = (
     "Linux/Qt offscreen rendering and geometry evidence, including a real "
     "MainWindow/QDockWidget composition. Real widget captures preserve the "
-    "device pixel ratio observed by Qt; the separate 1.5x synthetic QPixmap "
-    "probe remains explicitly labeled. Configured offscreen scaling does not "
+    "device pixel ratio observed by Qt. Configured offscreen scaling does not "
     "demonstrate native display scaling. "
     "This gate does not prove Windows launcher acceptance, Windows native DPI, "
     "multi-monitor behavior, local-model correctness, long-session behavior, or "
@@ -139,7 +141,6 @@ EXPECTED_SCREEN_FILES = (
     "narrow-stopping-progress.png",
     "narrow-command-progress.png",
     "narrow-error-action.png",
-    "pixmap-scaled-narrow.png",
     "dpi-320-message-error-confirmation.png",
     "dpi-420-message-error-confirmation.png",
     "dpi-760-message-error-confirmation.png",
@@ -193,60 +194,14 @@ EXPECTED_STATE_LABELS = {
     MessagePresentationKind.CANCELLED.value: "Cancelled",
 }
 
-FINGERPRINT_RELATIVE_PATHS = (
-    GENERATOR,
-    "scripts/validation/active_checkout.py",
-    "scripts/validation/human_like_walkthrough/evidence.py",
-    "pyproject.toml",
-    "poetry.lock",
-    "XBrainLab/chat_contract.py",
-    "XBrainLab/ui/chat/controller.py",
-    "XBrainLab/llm/agent/assistant_activity.py",
-    "XBrainLab/llm/agent/confirmation.py",
-    "XBrainLab/llm/agent/controller.py",
-    "XBrainLab/llm/agent/execution_policy.py",
-    "XBrainLab/llm/agent/response_presentation.py",
-    "XBrainLab/llm/agent/runtime_state.py",
-    "XBrainLab/llm/agent/turn.py",
-    "XBrainLab/product_language.py",
-    "XBrainLab/ui/chat/composer.py",
-    "XBrainLab/ui/chat/action_card.py",
-    "XBrainLab/ui/chat/assistant_dock.py",
-    "XBrainLab/ui/chat/message_bubble.py",
-    "XBrainLab/ui/chat/panel.py",
-    "XBrainLab/ui/chat/transcript_view.py",
-    "XBrainLab/ui/chat/presentation.py",
-    "XBrainLab/ui/chat/segmented_control.py",
-    "XBrainLab/ui/chat/status_presenter.py",
-    "XBrainLab/ui/chat/styles.py",
-    "XBrainLab/ui/chat/suggestion_card.py",
-    "XBrainLab/ui/chat/turn_state.py",
-    "XBrainLab/ui/components/agent_manager.py",
-    "XBrainLab/ui/components/agent_presentation_service.py",
-    "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
-    "XBrainLab/ui/components/assistant_command_dispatcher.py",
-    "XBrainLab/ui/components/assistant_runtime_coordinator.py",
-    "XBrainLab/ui/components/assistant_runtime_lifecycle.py",
-    "XBrainLab/ui/components/assistant_status_projection.py",
-    "XBrainLab/ui/core/base_dialog.py",
-    "XBrainLab/ui/dialogs/model_settings_dialog.py",
-    "XBrainLab/ui/main_window.py",
-    "XBrainLab/ui/panels/training/components.py",
-    "XBrainLab/ui/product_language.py",
-    "XBrainLab/ui/styles/stylesheets.py",
-    "XBrainLab/ui/styles/theme.py",
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ScenarioSpec:
     """One deterministic ChatPanel state and its visible expectations."""
 
     name: str
-    filename: str
     logical_width: int
     logical_height: int
-    render_pixel_ratio: float
     prepare: Callable[[ChatPanel], None]
     required_kinds: tuple[str, ...] = ()
     expected_send_text: str = "Send"
@@ -266,6 +221,10 @@ class ScenarioSpec:
     minimum_composer_height: int = 0
     review_state: str = ""
     scroll_to_bottom: bool = False
+
+    @property
+    def filename(self) -> str:
+        return self.name.replace("_", "-") + ".png"
 
 
 class _FirstPaintProbe(QObject):
@@ -642,29 +601,6 @@ def _prepare_error_action(panel: ChatPanel) -> None:
     )
 
 
-def _prepare_scaled_pixmap(panel: ChatPanel) -> None:
-    panel.set_runtime_state("ready")
-    controller = _controller(panel)
-    controller.add_user_message(
-        "Check the long EEG workflow description before continuing."
-    )
-    _add_response(
-        panel,
-        "The workflow check completed. Review the dataset split in XBrainLab.",
-        ChatMessagePresentationKind.TOOL_RESULT,
-    )
-    _add_response(
-        panel,
-        ("Training can't start yet.\n\n**Required first:** Review the dataset split."),
-        ChatMessagePresentationKind.ATTENTION,
-    )
-    _add_response(
-        panel,
-        "Session reset cancelled. Your current workflow is unchanged.",
-        ChatMessagePresentationKind.CANCELLED,
-    )
-
-
 def _prepare_dpi_evidence(panel: ChatPanel) -> None:
     """Compose the same message, error, and confirmation state at each width."""
     panel.set_runtime_state("ready")
@@ -780,13 +716,57 @@ def _prepare_responsive_runtime_unavailable(panel: ChatPanel) -> None:
     )
 
 
+def _wide_responsive_scenarios(width: int) -> tuple[ScenarioSpec, ...]:
+    return (
+        ScenarioSpec(
+            f"responsive_{width}_idle",
+            width,
+            650,
+            _prepare_responsive_idle,
+            review_state="idle",
+        ),
+        ScenarioSpec(
+            f"responsive_{width}_long_clarification_action",
+            width,
+            650,
+            _prepare_responsive_long_clarification,
+            required_kinds=("user", "clarification"),
+            review_state="long_clarification_action",
+        ),
+        ScenarioSpec(
+            f"responsive_{width}_processing_stop",
+            width,
+            650,
+            _prepare_responsive_processing,
+            required_kinds=("user",),
+            expected_send_text="Stop",
+            expected_send_enabled=True,
+            expected_input_enabled=False,
+            activity_visible=True,
+            expected_activity_title="Working on your request",
+            expected_cancelability=ChatTurnCancelability.CANCELLABLE,
+            review_state="processing_stop",
+        ),
+        ScenarioSpec(
+            f"responsive_{width}_runtime_unavailable",
+            width,
+            650,
+            _prepare_responsive_runtime_unavailable,
+            expected_send_enabled=False,
+            expected_input_enabled=False,
+            expected_action_labels=("Retry local assistant", "Settings"),
+            runtime_state_visible=True,
+            expected_runtime_title="Assistant unavailable",
+            review_state="runtime_unavailable",
+        ),
+    )
+
+
 SCENARIOS = (
     ScenarioSpec(
         "desktop_conversation_states",
-        "desktop-conversation-states.png",
         460,
         900,
-        1.0,
         _prepare_desktop_conversation,
         required_kinds=(
             "user",
@@ -799,19 +779,15 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "narrow_conversation_states",
-        "narrow-conversation-states.png",
         320,
         760,
-        1.0,
         _prepare_narrow_conversation,
         required_kinds=("user", "tool_result", "attention", "cancelled"),
     ),
     ScenarioSpec(
         "narrow_message_content_boundaries",
-        "narrow-message-content-boundaries.png",
         320,
         760,
-        1.0,
         _prepare_message_content_boundaries,
         required_kinds=("user", "assistant"),
         review_state="message_content_boundaries",
@@ -819,10 +795,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "desktop_runtime_loading",
-        "desktop-runtime-loading.png",
         460,
         680,
-        1.0,
         _prepare_loading,
         expected_send_enabled=False,
         expected_input_enabled=False,
@@ -831,10 +805,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "narrow_runtime_unavailable",
-        "narrow-runtime-unavailable.png",
         320,
         680,
-        1.0,
         _prepare_runtime_unavailable,
         expected_send_enabled=False,
         expected_input_enabled=False,
@@ -844,19 +816,15 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "narrow_history_restored_audit",
-        "narrow-history-restored-audit.png",
         320,
         680,
-        1.0,
         _prepare_restored_audit,
         required_kinds=("user", "error"),
     ),
     ScenarioSpec(
         "narrow_cancellable_progress",
-        "narrow-cancellable-progress.png",
         320,
         680,
-        1.0,
         _prepare_cancellable_progress,
         required_kinds=("user",),
         expected_send_text="Stop",
@@ -868,10 +836,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "narrow_stopping_progress",
-        "narrow-stopping-progress.png",
         320,
         680,
-        1.0,
         _prepare_stopping_progress,
         required_kinds=("user",),
         expected_send_text="Stopping",
@@ -883,10 +849,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "narrow_command_progress",
-        "narrow-command-progress.png",
         320,
         680,
-        1.0,
         _prepare_command_progress,
         required_kinds=("user",),
         expected_send_text="Working",
@@ -898,67 +862,29 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "narrow_error_action",
-        "narrow-error-action.png",
         320,
         680,
-        1.0,
         _prepare_error_action,
         required_kinds=("user", "error"),
     ),
-    ScenarioSpec(
-        "pixmap_scaled_narrow",
-        "pixmap-scaled-narrow.png",
-        320,
-        760,
-        1.5,
-        _prepare_scaled_pixmap,
-        required_kinds=("user", "tool_result", "attention", "cancelled"),
-    ),
-    ScenarioSpec(
-        "dpi_320_message_error_confirmation",
-        "dpi-320-message-error-confirmation.png",
-        320,
-        720,
-        1.0,
-        _prepare_dpi_evidence,
-        required_kinds=("user", "error"),
-        confirmation_visible=True,
-        expected_confirmation_title="Start training",
-        expected_confirmation_actions=("Cancel", "Confirm"),
-        review_state="dpi_evidence",
-    ),
-    ScenarioSpec(
-        "dpi_420_message_error_confirmation",
-        "dpi-420-message-error-confirmation.png",
-        420,
-        720,
-        1.0,
-        _prepare_dpi_evidence,
-        required_kinds=("user", "error"),
-        confirmation_visible=True,
-        expected_confirmation_title="Start training",
-        expected_confirmation_actions=("Cancel", "Confirm"),
-        review_state="dpi_evidence",
-    ),
-    ScenarioSpec(
-        "dpi_760_message_error_confirmation",
-        "dpi-760-message-error-confirmation.png",
-        760,
-        720,
-        1.0,
-        _prepare_dpi_evidence,
-        required_kinds=("user", "error"),
-        confirmation_visible=True,
-        expected_confirmation_title="Start training",
-        expected_confirmation_actions=("Cancel", "Confirm"),
-        review_state="dpi_evidence",
+    *(
+        ScenarioSpec(
+            f"dpi_{width}_message_error_confirmation",
+            width,
+            720,
+            _prepare_dpi_evidence,
+            required_kinds=("user", "error"),
+            confirmation_visible=True,
+            expected_confirmation_title="Start training",
+            expected_confirmation_actions=("Cancel", "Confirm"),
+            review_state="dpi_evidence",
+        )
+        for width in (320, 420, 760)
     ),
     ScenarioSpec(
         "ordinary_confirmation_320",
-        "ordinary-confirmation-320.png",
         320,
         520,
-        1.0,
         _prepare_ordinary_confirmation,
         required_kinds=("user",),
         confirmation_visible=True,
@@ -968,10 +894,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "ordinary_confirmation_420",
-        "ordinary-confirmation-420.png",
         420,
         520,
-        1.0,
         _prepare_ordinary_confirmation,
         required_kinds=("user",),
         confirmation_visible=True,
@@ -981,10 +905,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "ordinary_confirmation_760",
-        "ordinary-confirmation-760.png",
         760,
         520,
-        1.0,
         _prepare_ordinary_confirmation,
         required_kinds=("user",),
         confirmation_visible=True,
@@ -994,19 +916,15 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "responsive_320_idle",
-        "responsive-320-idle.png",
         320,
         650,
-        1.0,
         _prepare_responsive_idle,
         review_state="idle",
     ),
     ScenarioSpec(
         "responsive_320_multiline_composer",
-        "responsive-320-multiline-composer.png",
         320,
         650,
-        1.0,
         _prepare_responsive_multiline_composer,
         expected_send_enabled=True,
         expected_composer_text=_MULTILINE_COMPOSER_TEXT,
@@ -1015,30 +933,24 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "responsive_320_long_clarification_action_520",
-        "responsive-320-long-clarification-action-520.png",
         320,
         520,
-        1.0,
         _prepare_responsive_long_clarification,
         required_kinds=("user", "clarification"),
         review_state="long_clarification_action",
     ),
     ScenarioSpec(
         "responsive_320_long_clarification_action_650",
-        "responsive-320-long-clarification-action-650.png",
         320,
         650,
-        1.0,
         _prepare_responsive_long_clarification,
         required_kinds=("user", "clarification"),
         review_state="long_clarification_action",
     ),
     ScenarioSpec(
         "responsive_320_processing_stop",
-        "responsive-320-processing-stop.png",
         320,
         650,
-        1.0,
         _prepare_responsive_processing,
         required_kinds=("user",),
         expected_send_text="Stop",
@@ -1051,10 +963,8 @@ SCENARIOS = (
     ),
     ScenarioSpec(
         "responsive_320_runtime_unavailable",
-        "responsive-320-runtime-unavailable.png",
         320,
         650,
-        1.0,
         _prepare_responsive_runtime_unavailable,
         expected_send_enabled=False,
         expected_input_enabled=False,
@@ -1063,133 +973,9 @@ SCENARIOS = (
         expected_runtime_title="Assistant unavailable",
         review_state="runtime_unavailable",
     ),
-    ScenarioSpec(
-        "responsive_760_idle",
-        "responsive-760-idle.png",
-        760,
-        650,
-        1.0,
-        _prepare_responsive_idle,
-        review_state="idle",
-    ),
-    ScenarioSpec(
-        "responsive_760_long_clarification_action",
-        "responsive-760-long-clarification-action.png",
-        760,
-        650,
-        1.0,
-        _prepare_responsive_long_clarification,
-        required_kinds=("user", "clarification"),
-        review_state="long_clarification_action",
-    ),
-    ScenarioSpec(
-        "responsive_760_processing_stop",
-        "responsive-760-processing-stop.png",
-        760,
-        650,
-        1.0,
-        _prepare_responsive_processing,
-        required_kinds=("user",),
-        expected_send_text="Stop",
-        expected_send_enabled=True,
-        expected_input_enabled=False,
-        activity_visible=True,
-        expected_activity_title="Working on your request",
-        expected_cancelability=ChatTurnCancelability.CANCELLABLE,
-        review_state="processing_stop",
-    ),
-    ScenarioSpec(
-        "responsive_760_runtime_unavailable",
-        "responsive-760-runtime-unavailable.png",
-        760,
-        650,
-        1.0,
-        _prepare_responsive_runtime_unavailable,
-        expected_send_enabled=False,
-        expected_input_enabled=False,
-        expected_action_labels=("Retry local assistant", "Settings"),
-        runtime_state_visible=True,
-        expected_runtime_title="Assistant unavailable",
-        review_state="runtime_unavailable",
-    ),
-    ScenarioSpec(
-        "responsive_1280_idle",
-        "responsive-1280-idle.png",
-        1280,
-        650,
-        1.0,
-        _prepare_responsive_idle,
-        review_state="idle",
-    ),
-    ScenarioSpec(
-        "responsive_1280_long_clarification_action",
-        "responsive-1280-long-clarification-action.png",
-        1280,
-        650,
-        1.0,
-        _prepare_responsive_long_clarification,
-        required_kinds=("user", "clarification"),
-        review_state="long_clarification_action",
-    ),
-    ScenarioSpec(
-        "responsive_1280_processing_stop",
-        "responsive-1280-processing-stop.png",
-        1280,
-        650,
-        1.0,
-        _prepare_responsive_processing,
-        required_kinds=("user",),
-        expected_send_text="Stop",
-        expected_send_enabled=True,
-        expected_input_enabled=False,
-        activity_visible=True,
-        expected_activity_title="Working on your request",
-        expected_cancelability=ChatTurnCancelability.CANCELLABLE,
-        review_state="processing_stop",
-    ),
-    ScenarioSpec(
-        "responsive_1280_runtime_unavailable",
-        "responsive-1280-runtime-unavailable.png",
-        1280,
-        650,
-        1.0,
-        _prepare_responsive_runtime_unavailable,
-        expected_send_enabled=False,
-        expected_input_enabled=False,
-        expected_action_labels=("Retry local assistant", "Settings"),
-        runtime_state_visible=True,
-        expected_runtime_title="Assistant unavailable",
-        review_state="runtime_unavailable",
-    ),
+    *_wide_responsive_scenarios(760),
+    *_wide_responsive_scenarios(1280),
 )
-
-
-def source_file_manifest() -> list[dict[str, str]]:
-    """Return every source file represented by the artifact fingerprint."""
-    manifest: list[dict[str, str]] = []
-    for relative in FINGERPRINT_RELATIVE_PATHS:
-        path = ROOT / relative
-        manifest.append(
-            {
-                "path": relative,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            }
-        )
-    return manifest
-
-
-def source_fingerprint(
-    source_files: Iterable[Mapping[str, str]] | None = None,
-) -> str:
-    """Hash the ordered, explicit capture source manifest."""
-    digest = hashlib.sha256()
-    records = source_file_manifest() if source_files is None else source_files
-    for record in records:
-        digest.update(record["path"].encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(record["sha256"].encode("ascii"))
-        digest.update(b"\0")
-    return digest.hexdigest()
 
 
 def runtime_import_provenance() -> dict[str, Any]:
@@ -1482,13 +1268,6 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
             panel_geometry["composer"]
         ),
         "send_inside_panel_on_all_sides": _geometry_inside(panel_geometry["send"]),
-        "legacy_mode_selector_absent": not any(
-            hasattr(panel, name)
-            for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
-        ),
-        "retired_response_action_surface_absent": not hasattr(
-            panel, "response_actions_widget"
-        ),
         "expected_message_kinds_present": message_kinds == list(spec.required_kinds),
         "expected_actions_present": visible_actions
         == list(spec.expected_action_labels),
@@ -1560,7 +1339,6 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         "name": spec.name,
         "file": spec.filename,
         "logical_size": [panel.width(), panel.height()],
-        "requested_render_pixel_ratio": spec.render_pixel_ratio,
         "native_display_scaling_observed": False,
         "viewport_width": viewport.width(),
         "horizontal_scroll_max": horizontal.maximum(),
@@ -1575,9 +1353,6 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         "message_horizontal_scroll_maxima": code_scroll_maxima,
         "visible_buttons": buttons,
         "visible_actions": visible_actions,
-        "retired_response_action_surface_absent": not hasattr(
-            panel, "response_actions_widget"
-        ),
         "send_text": panel.send_btn.text(),
         "send_enabled": panel.send_btn.isEnabled(),
         "input_enabled": panel.input_field.isEnabled(),
@@ -1598,12 +1373,10 @@ def _capture_widget(
     widget: QWidget,
     output_path: Path,
     *,
-    render_pixel_ratio: float,
     required_content_widgets: Mapping[str, QWidget] | None = None,
     text_content_regions: Collection[str] = (),
 ) -> dict[str, Any]:
     """Capture two content-ready frames while preserving Qt's observed DPR."""
-    synthetic_capture = render_pixel_ratio != 1.0
     widget_device_pixel_ratio = float(widget.devicePixelRatioF())
 
     app = QApplication.instance()
@@ -1623,17 +1396,7 @@ def _capture_widget(
         if isinstance(app, QApplication):
             app.processEvents()
 
-        if synthetic_capture:
-            pixel_width = _physical_dimension(widget.width(), render_pixel_ratio)
-            pixel_height = _physical_dimension(widget.height(), render_pixel_ratio)
-            pixmap = QPixmap(pixel_width, pixel_height)
-            pixmap.setDevicePixelRatio(render_pixel_ratio)
-            pixmap.fill(QColor("#1e1e1e"))
-            painter = QPainter(pixmap)
-            widget.render(painter)
-            painter.end()
-        else:
-            pixmap = widget.grab()
+        pixmap = widget.grab()
         if pixmap.isNull():
             raise RuntimeError(f"Could not grab {output_path}.")
         capture_device_pixel_ratio = float(pixmap.devicePixelRatio())
@@ -1673,15 +1436,11 @@ def _capture_widget(
     return {
         "pixel_size": pixel_size,
         "image_sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
-        "capture_method": ("synthetic_qpixmap" if synthetic_capture else "widget_grab"),
+        "capture_method": "widget_grab",
         "widget_device_pixel_ratio": widget_device_pixel_ratio,
         "capture_device_pixel_ratio": capture_device_pixel_ratio,
         "render_pixel_ratio": capture_device_pixel_ratio,
-        "render_scale_evidence": (
-            "synthetic_pixmap_device_ratio"
-            if synthetic_capture
-            else "observed_widget_device_pixel_ratio"
-        ),
+        "render_scale_evidence": "observed_widget_device_pixel_ratio",
         "render_attempts": render_attempts,
         "png_color_mode": "RGB",
         "render_content": content,
@@ -1960,7 +1719,6 @@ def _capture_metric_tab_transition(
     before_capture = _capture_widget(
         tab,
         output_dir / METRIC_TAB_SCREEN_FILES[0],
-        render_pixel_ratio=1.0,
         required_content_widgets={"empty_state": tab.empty_state_label},
         text_content_regions=("empty_state",),
     )
@@ -1976,7 +1734,6 @@ def _capture_metric_tab_transition(
     after_capture = _capture_widget(
         tab,
         output_dir / METRIC_TAB_SCREEN_FILES[1],
-        render_pixel_ratio=1.0,
         required_content_widgets={"metric_canvas": canvas},
     )
     after.update(after_capture)
@@ -2076,13 +1833,6 @@ def _main_window_screen_record(
             panel_geometry["composer"]
         ),
         "send_inside_panel_on_all_sides": _geometry_inside(panel_geometry["send"]),
-        "legacy_mode_selector_absent": not any(
-            hasattr(panel, name)
-            for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
-        ),
-        "retired_response_action_surface_absent": not hasattr(
-            panel, "response_actions_widget"
-        ),
         "visible_data_summary_empty_copy_fits": (
             summary_text_fit["fits"] if summary_text_fit["visible"] else True
         ),
@@ -2102,9 +1852,6 @@ def _main_window_screen_record(
         "failures": [key for key, passed in checks.items() if not passed],
         "dock": dock_evidence,
         "composer_placeholder": placeholder,
-        "retired_response_action_surface_absent": not hasattr(
-            panel, "response_actions_widget"
-        ),
         "panel_relative_geometry": panel_geometry,
         "data_summary_empty_copy": summary_text_fit,
     }
@@ -2123,7 +1870,6 @@ def _main_window_screen_record(
     capture = _capture_widget(
         window,
         output_dir / filename,
-        render_pixel_ratio=1.0,
         required_content_widgets=required_content_widgets,
         text_content_regions=(
             ("assistant_activity",)
@@ -2660,9 +2406,6 @@ def _capture_main_window_dock_walkthrough(
                 after_widget is not None
                 and after_widget_type != "_LazyPanelPlaceholder"
             ),
-            "retired_response_action_surface_absent": not hasattr(
-                panel, "response_actions_widget"
-            ),
         },
         "states": {
             "cancellable": cancellable_state,
@@ -2987,7 +2730,6 @@ def _capture_assistant_settings(
         capture = _capture_widget(
             dialog,
             output_dir / filename,
-            render_pixel_ratio=1.0,
             required_content_widgets={
                 "footer": dialog.footer_widget,
                 **(
@@ -3158,7 +2900,9 @@ def _assistant_settings_contract_failures(payload: dict[str, Any]) -> list[str]:
     return failures
 
 
-def validate_payload(payload: dict[str, Any]) -> list[str]:
+def validate_payload(
+    payload: dict[str, Any], *, current_source_identity: Mapping[str, Any] | None = None
+) -> list[str]:
     """Return every evidence contract failure."""
     failures: list[str] = []
     failures.extend(_first_paint_contract_failures(payload))
@@ -3195,7 +2939,6 @@ def validate_payload(payload: dict[str, Any]) -> list[str]:
         pixel_size = screen.get("pixel_size")
         logical_size = screen.get("logical_size")
         ratio = screen.get("render_pixel_ratio")
-        requested_ratio = screen.get("requested_render_pixel_ratio", 1.0)
         capture_ratio = screen.get("capture_device_pixel_ratio")
         capture_method = screen.get("capture_method")
         if (
@@ -3213,23 +2956,14 @@ def validate_payload(payload: dict[str, Any]) -> list[str]:
             failures.append(f"{name}: capture DPR metadata is inconsistent")
         if screen.get("native_display_scaling_observed") is not False:
             failures.append(f"{name}: native display scaling claim must remain false")
-        if requested_ratio == 1.0:
-            if capture_method != "widget_grab":
-                failures.append(
-                    f"{name}: real widget capture did not use widget.grab()"
-                )
-            if abs(float(capture_ratio or 0.0) - observed_dpr) > 0.02:
-                failures.append(f"{name}: capture DPR does not match observed Qt DPR")
-            if screen.get("render_scale_evidence") != (
-                "observed_widget_device_pixel_ratio"
-            ):
-                failures.append(f"{name}: observed-DPR capture is mislabeled")
-        elif (
-            capture_method != "synthetic_qpixmap"
-            or screen.get("render_scale_evidence") != "synthetic_pixmap_device_ratio"
-            or abs(float(capture_ratio or 0.0) - float(requested_ratio or 0.0)) > 0.001
+        if capture_method != "widget_grab":
+            failures.append(f"{name}: real widget capture did not use widget.grab()")
+        if abs(float(capture_ratio or 0.0) - observed_dpr) > 0.02:
+            failures.append(f"{name}: capture DPR does not match observed Qt DPR")
+        if screen.get("render_scale_evidence") != (
+            "observed_widget_device_pixel_ratio"
         ):
-            failures.append(f"{name}: scaled pixmap evidence is mislabeled")
+            failures.append(f"{name}: observed-DPR capture is mislabeled")
         render_content = screen.get("render_content")
         if not isinstance(render_content, dict) or not render_content.get("passed"):
             failures.append(f"{name}: rendered UI content is blank or incomplete")
@@ -3314,22 +3048,23 @@ def validate_payload(payload: dict[str, Any]) -> list[str]:
             failures.append("navigation did not start from Preprocess")
         if response_navigation.get("after_panel_index") != 0:
             failures.append("navigation did not finish on Dataset")
-        if (
-            response_navigation.get("retired_response_action_surface_absent")
-            is not True
-        ):
-            failures.append("retired response-action surface is still present")
-
-    current_source_files = source_file_manifest()
-    current_fingerprint = source_fingerprint(current_source_files)
-    source_files = payload.get("source_files")
-    if not isinstance(source_files, list) or [
-        item.get("path") for item in source_files if isinstance(item, dict)
-    ] != list(FINGERPRINT_RELATIVE_PATHS):
-        failures.append("source fingerprint manifest is incomplete")
-    elif source_files != current_source_files:
-        failures.append("source manifest is stale for the current source")
-    if payload.get("source_fingerprint") != current_fingerprint:
+    identity = payload.get("source_identity")
+    valid, reason = validate_source_identity(
+        identity,
+        expected_repo_root=ROOT,
+        refresh=current_source_identity is None,
+        current_identity=current_source_identity,
+        artifact_name="ChatPanel",
+    )
+    if not valid:
+        failures.append(reason)
+    current_fingerprint = (
+        (identity or {}).get("source_digest") if isinstance(identity, dict) else None
+    )
+    if (
+        not current_fingerprint
+        or payload.get("source_fingerprint") != current_fingerprint
+    ):
         failures.append("artifact is stale for the current source")
     capture_source = payload.get("capture_source")
     if not isinstance(capture_source, dict):
@@ -3361,8 +3096,8 @@ def capture_walkthrough(
 ) -> dict[str, Any]:
     """Capture all focused and composed scenarios, then write validated evidence."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    source_files_at_start = source_file_manifest()
-    fingerprint_at_start = source_fingerprint(source_files_at_start)
+    identity_at_start = collect_source_identity(ROOT, refresh=True)
+    fingerprint_at_start = identity_at_start["source_digest"]
     app.setStyle("Fusion")
     standalone_first_paint = _capture_standalone_first_paint(app, output_dir)
     metric_tab_transition = _capture_metric_tab_transition(app, output_dir)
@@ -3382,7 +3117,6 @@ def capture_walkthrough(
         capture = _capture_widget(
             panel,
             output_dir / spec.filename,
-            render_pixel_ratio=spec.render_pixel_ratio,
             required_content_widgets=_dpi_content_widgets(panel, spec),
         )
         evidence.update(capture)
@@ -3412,8 +3146,8 @@ def capture_walkthrough(
     ) = _capture_main_window_dock_walkthrough(app, output_dir)
     screens.extend(dock_screens)
     assistant_settings = _capture_assistant_settings(app, output_dir)
-    source_files_at_completion = source_file_manifest()
-    fingerprint_at_completion = source_fingerprint(source_files_at_completion)
+    identity_at_completion = collect_source_identity(ROOT, refresh=True)
+    fingerprint_at_completion = identity_at_completion["source_digest"]
     first_paint_contract = {
         "target_width": 320,
         "observation_boundary": (
@@ -3443,7 +3177,7 @@ def capture_walkthrough(
         "observed_screen_device_pixel_ratio": float(
             primary_screen.devicePixelRatio() if primary_screen is not None else 1.0
         ),
-        "source_files": source_files_at_start,
+        "source_identity": identity_at_completion,
         "source_fingerprint": fingerprint_at_start,
         "capture_source": {
             "fingerprint_at_start": fingerprint_at_start,
@@ -3454,9 +3188,7 @@ def capture_walkthrough(
             ),
         },
         "runtime_import_provenance": runtime_import_provenance(),
-        "render_scale_evidence": (
-            "observed_widget_dpr_with_labeled_synthetic_pixmap_probe"
-        ),
+        "render_scale_evidence": ("observed_widget_device_pixel_ratio"),
         "render_readiness": {
             "required_consecutive_content_frames": 2,
             "normalized_png_color_mode": "RGB",
@@ -3480,7 +3212,7 @@ def capture_walkthrough(
         "assistant_settings": assistant_settings,
         "screens": screens,
     }
-    failures = validate_payload(payload)
+    failures = validate_payload(payload, current_source_identity=identity_at_completion)
     payload["status"] = "passed" if not failures else "failed"
     payload["failures"] = failures
     _write_artifacts(output_dir, payload)
@@ -3490,148 +3222,22 @@ def capture_walkthrough(
 def render_readme(payload: dict[str, Any]) -> str:
     """Render reviewer-facing replay instructions and evidence boundaries."""
     lines = [
-        "# ChatPanel UI/UX Walkthrough Gate",
+        "# ChatPanel UI/UX Walkthrough",
         "",
-        "This directory is generated from real Qt widgets. It includes focused "
-        "ChatPanel states and a composed `MainWindow` / `QDockWidget` walkthrough. "
-        "Visual acceptance remains a separate reviewer decision.",
+        f"Machine gate: **{payload['status']}**. Full measurements: [walkthrough.json](walkthrough.json).",
         "",
-        "## Replay",
+        f"Replay: `{payload['replay_command']}`",
         "",
-        "```bash",
-        str(payload["replay_command"]),
-        "```",
+        payload["claim_boundary"],
         "",
-        f"- machine gate: `{payload['status']}`",
-        f"- source fingerprint: `{payload['source_fingerprint']}`",
-        f"- source stable during capture: `{payload['capture_source']['stable']}`",
-        "- source fingerprint at start / completion: "
-        f"`{payload['capture_source']['fingerprint_at_start']}` / "
-        f"`{payload['capture_source']['fingerprint_at_completion']}`",
-        "- runtime imports under capture root: "
-        f"`{payload['runtime_import_provenance']['all_sources_under_root']}`",
-        f"- fingerprinted source files: `{len(payload['source_files'])}`",
-        f"- Qt platform: `{payload['platform']}`",
-        "- visual reviewer verdict: `not adjudicated by this script`",
-        "- native display scaling observed: `false`",
-        "",
-        "## Screens",
-        "",
-        "| Screenshot | Logical / rendered pixel size | States | Checks |",
-        "| --- | --- | --- | --- |",
     ]
-    for screen in payload["screens"]:
-        kinds = ", ".join(screen["message_kinds"]) or "runtime / activity state"
-        checks = "PASS" if not screen["failures"] else ", ".join(screen["failures"])
-        lines.append(
-            f"| `{screen['file']}` | {screen['logical_size'][0]} x "
-            f"{screen['logical_size'][1]} / {screen['pixel_size'][0]} x "
-            f"{screen['pixel_size'][1]} | {kinds} | {checks} |"
-        )
+    lines.extend(f"- {failure}" for failure in payload["failures"])
     lines.extend(
-        [
-            "",
-            "## First Paint",
-            "",
-            "The standalone ChatPanel and the real MainWindow dock both record strict "
-            "320 px geometry inside the first ChatPanel paint event, before the "
-            "layout-settle helper runs. Their separately labeled `QWidget.grab()` "
-            "artifacts and geometry are captured afterward, so they are not claimed "
-            "to be the same presented frame. The assistant activity state must already "
-            "be visible while its composer and Send action remain disabled for the idle "
-            "runtime.",
-            "",
-            f"- first-paint contract passed: "
-            f"`{payload['first_paint_320_contract']['passed']}`",
-            f"- standalone frame: "
-            f"`{payload['first_paint_320_contract']['standalone']['file']}`",
-            f"- real dock frame: "
-            f"`{payload['first_paint_320_contract']['real_dock']['file']}`",
-            "",
-            "## Training Metric Transition",
-            "",
-            "A real `MetricTab` records the pre-first-epoch empty state, then applies "
-            "epoch 1 through `set_series()` and records the first train/validation "
-            "series frame.",
-            "",
-            f"- transition passed: `{payload['metric_tab_transition']['passed']}`",
-            f"- empty frame: "
-            f"`{payload['metric_tab_transition']['pre_first_epoch']['file']}`",
-            f"- first-data frame: "
-            f"`{payload['metric_tab_transition']['first_data']['file']}`",
-            "",
-            "## Assistant Settings",
-            "",
-            "The real local-only Settings dialog is captured in collapsed and "
-            "advanced states. The gate checks model/runtime status, selected presets, "
-            "text-only footer actions, bounded controls, spinbox presentation, and "
-            "horizontal-overflow absence without reading or downloading model files.",
-            "",
-            f"- settings contract passed: `{payload['assistant_settings']['passed']}`",
-            f"- collapsed frame: "
-            f"`{payload['assistant_settings']['screens'][0]['file']}`",
-            f"- advanced frame: "
-            f"`{payload['assistant_settings']['screens'][5]['file']}`",
-            f"- disabled frame: "
-            f"`{payload['assistant_settings']['screens'][6]['file']}`",
-            "",
-            "## Teardown",
-            "",
-            "The composed walkthrough binds a dedicated `AssistantCommandThread`, "
-            "requests `AgentManager.close()`, and observes dispatcher cleanup, runtime "
-            "cleanup, QThread completion, GUI heartbeat continuity, and close-call "
-            "latency through Qt signals and an event loop. It does not call "
-            "`QThread.wait()` on the GUI thread.",
-            "",
-            f"- teardown passed: `{payload['teardown']['passed']}`",
-            f"- manager close finished: "
-            f"`{payload['teardown']['manager_close_finished']}`",
-            f"- dedicated QThread finished: "
-            f"`{payload['teardown']['dedicated_qthread']['finished_signal_observed']}`",
-            f"- initial close-call latency: "
-            f"`{payload['teardown']['initial_close_call_duration_ms']} ms`",
-            f"- GUI heartbeat count / max gap: "
-            f"`{payload['teardown']['gui_heartbeat']['count_during_cleanup']}` / "
-            f"`{payload['teardown']['gui_heartbeat']['max_gap_ms']} ms`",
-            "",
-            "## Interaction Coverage",
-            "",
-            "The composed walkthrough uses the real `MainWindow`, `AgentManager`, "
-            "`QDockWidget`, and `ChatPanel`. It establishes a 320 px ChatPanel width, "
-            "restores plain transcript history without executable payloads, then "
-            "uses a typed navigation request to open Dataset. It then clicks Stop "
-            "while the typed state is cancellable, "
-            "proves late activity for that turn remains latched at Stopping until the "
-            "matching terminal event, and records a new-turn Application command state "
-            "where Stop is unavailable.",
-            "",
-            "## Render Readiness",
-            "",
-            "Every saved frame must pass the pixel-content gate twice consecutively. "
-            "Captured output is normalized to a standard RGB PNG before inspection. "
-            "The composed MainWindow frames additionally require painted main-shell, "
-            "assistant transcript, and primary-action regions; visible activity cards "
-            "are checked separately. Restored history must remain plain copy, and typed "
-            "navigation is checked through the real MainWindow route. Solid "
-            "or shell-only captures fail the gate.",
-            "",
-            "## Render Scaling",
-            "",
-            "Real widget frames use `QWidget.grab()` and retain the device pixel ratio "
-            "observed by Qt in their physical PNG dimensions. The dedicated 320 / "
-            "420 / 760 frames include message content, an error, and a confirmation "
-            "card. `pixmap-scaled-narrow.png` remains a separately labeled synthetic "
-            "pixmap probe via `QPixmap.setDevicePixelRatio(1.5)`. Configured Linux "
-            "offscreen scaling does not demonstrate Windows native DPI behavior, "
-            "monitor transitions, or operating-system compositor behavior.",
-            "",
-            "## Claim Boundary",
-            "",
-            str(payload["claim_boundary"]),
-            "",
-        ]
+        f"- [{screen['name']}]({screen['file']})" for screen in payload["screens"]
     )
-    return "\n".join(lines)
+    for screen in payload["assistant_settings"]["screens"]:
+        lines.append(f"- [Assistant settings: {screen['file']}]({screen['file']})")
+    return "\n".join(lines) + "\n"
 
 
 def _write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:

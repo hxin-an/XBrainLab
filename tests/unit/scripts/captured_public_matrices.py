@@ -41,6 +41,11 @@ def test_matrix_reader_rejects_damage_to_the_published_report(
         "wrong-source",
         "empty-inventory",
         "forged-observation",
+        "unverified-fixture",
+        "contradictory-facts",
+        "forged-sample-count",
+        "borrowed-facts",
+        "unverified-generated",
         "missing-detail",
         "bad-detail",
     ):
@@ -61,6 +66,28 @@ def test_matrix_reader_rejects_damage_to_the_published_report(
             workflow["summary"]["required_case_count"] = 1
         elif damage == "wrong-source":
             cases[0]["source_entry"] = "a-different-recording.gdf"
+        elif damage == "unverified-generated":
+            generated = next(
+                c for c in cases if c["evidence_scope"] == "generated_contract"
+            )
+            generated["fixture_evidence"]["status"] = "verified"
+        elif damage in {
+            "unverified-fixture",
+            "contradictory-facts",
+            "forged-sample-count",
+            "borrowed-facts",
+        }:
+            public = next(
+                c for c in cases if c["case_id"] == "public_physionet_rest_edf"
+            )
+            if damage == "unverified-fixture":
+                public["fixture_evidence"]["status"] = "invalid"
+            elif damage == "contradictory-facts":
+                public["fixture_facts"]["mismatches"] = ["EEG length mismatch"]
+            elif damage == "forged-sample-count":
+                public["fixture_facts"]["sample_count"] += 1
+            else:
+                public["fixture_facts"]["case_id"] = "public_physionet_motor_edf"
         elif damage == "empty-inventory":
             payload["rows"].clear()
         elif damage == "forged-observation":

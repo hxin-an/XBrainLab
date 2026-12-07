@@ -15,7 +15,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -92,7 +91,6 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_STANDARD_DOCK_WIDTH,
     ASSISTANT_SUCCESS_REQUEST,
     build_artifact_contract,
-    walkthrough_source_fingerprint,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
     apply_replay_review_choices,
@@ -211,7 +209,6 @@ __all__ = (
     "build_assistant_stage_copy_review",
     "chat_panel_geometry",
     "install_walkthrough_assistant",
-    "walkthrough_source_fingerprint",
 )
 
 try:
@@ -408,25 +405,9 @@ def main() -> int:
             source_identity_at_completion=source_identity_at_completion,
             capture_started_at=capture_started_at,
         )
-        integrity_ok, integrity_reason = validate_walkthrough_payload(payload)
-        if not integrity_ok and payload.get("status") == "passed":
-            payload["status"] = "failed"
-            payload["failure_reason"] = integrity_reason
-            summary = dict(payload.get("pass_fail_summary", {}))
-            summary["passed"] = False
-            summary["failed_checks"] = [
-                integrity_reason,
-                *[
-                    str(item)
-                    for item in summary.get("failed_checks", [])
-                    if str(item) != integrity_reason
-                ],
-            ]
-            payload["pass_fail_summary"] = summary
-            write_artifacts(published_dir, payload)
         print(f"Wrote {published_dir / JSON_ARTIFACT}")
         print(f"Wrote {published_dir / MD_ARTIFACT}")
-        return 0 if payload["status"] == "passed" and integrity_ok else 1
+        return 0 if payload["status"] == "passed" else 1
 
 
 def _new_artifact_run_id() -> str:
@@ -455,27 +436,41 @@ def publish_artifact_run(
     product evidence. A successful run replaces the whole latest directory, so
     screenshots and reports cannot come from different executions.
     """
-    passed = payload.get("status") == "passed"
-    destination = output_dir if passed else _failed_artifact_run_dir(output_dir, run_id)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    relocated = _relocate_artifact_payload(payload, staging_dir, destination)
-    relocated["artifact_run"] = _build_artifact_run_manifest(
-        relocated,
-        staging_dir=staging_dir,
-        run_id=run_id,
-        source_identity_at_start=source_identity_at_start,
-        source_identity_at_completion=source_identity_at_completion,
-        capture_started_at=capture_started_at,
-    )
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    publication_dir = _copy_artifact_publication(staging_dir, output_dir, run_id=run_id)
+    try:
+        candidate = _relocate_artifact_payload(payload, staging_dir, publication_dir)
+        candidate["artifact_run"] = _build_artifact_run_manifest(
+            candidate,
+            staging_dir=publication_dir,
+            run_id=run_id,
+            source_identity_at_start=source_identity_at_start,
+            source_identity_at_completion=source_identity_at_completion,
+            capture_started_at=capture_started_at,
+        )
+        if candidate.get("status") == "passed":
+            verified, reason = validate_walkthrough_payload(
+                candidate, artifact_dir=publication_dir
+            )
+            if not verified:
+                candidate["status"] = candidate["artifact_run"]["status"] = "failed"
+                candidate["failure_reason"] = reason
+                summary = candidate.setdefault("pass_fail_summary", {})
+                summary["passed"] = False
+                summary.setdefault("failed_checks", []).append(reason)
+        destination = (
+            output_dir
+            if candidate.get("status") == "passed"
+            else _failed_artifact_run_dir(output_dir, run_id)
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        published = _relocate_artifact_payload(candidate, publication_dir, destination)
+        write_artifacts(publication_dir, published)
+        _replace_artifact_directory(publication_dir, destination, run_id=run_id)
+    finally:
+        shutil.rmtree(publication_dir, ignore_errors=True)
     payload.clear()
-    payload.update(relocated)
-    write_artifacts(staging_dir, payload)
-    publication_dir = _copy_artifact_publication(
-        staging_dir,
-        destination,
-        run_id=run_id,
-    )
-    _replace_artifact_directory(publication_dir, destination, run_id=run_id)
+    payload.update(published)
     shutil.rmtree(staging_dir, ignore_errors=True)
     return destination
 
@@ -569,9 +564,6 @@ def _build_artifact_run_manifest(
         "phase_aliases": dict(PHASE_ALIASES),
         "claims": list(ARTIFACT_CLAIMS),
         "limitations": list(ARTIFACT_LIMITATIONS),
-        "source_fingerprint": walkthrough_source_fingerprint(),
-        "git_revision": completion_identity.get("commit_sha") or _git_revision(),
-        "working_tree_dirty": completion_identity.get("dirty"),
         "screenshot_sha256": hashes,
     }
 
@@ -617,20 +609,6 @@ def _replace_artifact_directory(
         shutil.rmtree(backup)
 
 
-def _git_revision() -> str:
-    git_executable = shutil.which("git")
-    if git_executable is None:
-        return "unknown"
-    completed = subprocess.run(  # noqa: S603 - executable resolved from PATH
-        [git_executable, "rev-parse", "HEAD"],
-        cwd=ROOT,
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    return completed.stdout.strip() if completed.returncode == 0 else "unknown"
-
-
 @contextmanager
 def walkthrough_recipe_source(output_dir: Path) -> Iterator[Path]:
     """Retain each saved recipe and its exact inputs together at their original paths."""
@@ -647,7 +625,6 @@ def walkthrough_recipe_source(output_dir: Path) -> Iterator[Path]:
 def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
     """Run the walkthrough and return the artifact payload."""
     started_at = time.monotonic()
-    source_fingerprint_at_start = walkthrough_source_fingerprint()
     result: dict[str, Any] = {"payload": None}
 
     def run() -> None:
@@ -700,37 +677,7 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
                 "failed_checks": ["payload missing"],
             },
         }
-    payload = _record_capture_source_stability(
-        payload,
-        started=source_fingerprint_at_start,
-        completed=walkthrough_source_fingerprint(),
-    )
     return finalize_walkthrough_after_close(app, payload, started_at=started_at)
-
-
-def _record_capture_source_stability(
-    payload: dict[str, Any],
-    *,
-    started: str,
-    completed: str,
-) -> dict[str, Any]:
-    """Fail a run whose loaded capture sources changed during Qt replay."""
-    payload["capture_source"] = {
-        "fingerprint_at_start": started,
-        "fingerprint_at_completion": completed,
-        "stable": bool(started and started == completed),
-    }
-    if started and started == completed:
-        return payload
-    reason = "Product source changed during human-like capture; discard this run."
-    payload["status"] = "failed"
-    payload["failure_reason"] = reason
-    summary = dict(payload.get("pass_fail_summary", {}))
-    failed_checks = [str(item) for item in summary.get("failed_checks", [])]
-    summary["passed"] = False
-    summary["failed_checks"] = [reason, *failed_checks]
-    payload["pass_fail_summary"] = summary
-    return payload
 
 
 def finalize_walkthrough_after_close(
@@ -3218,7 +3165,7 @@ def build_pass_fail_summary(
     if phase_names != REQUIRED_PHASES:
         failed.append("phase sequence does not match the canonical ordered tuple")
     failed.extend(_phase_alias_failures(phases))
-    if not ui_quality_review["automated_checks_passed"]:
+    if ui_quality_review["automated_checks_passed"] is not True:
         failed.append("ui quality review did not pass")
     for row in ui_quality_review["screenshot_review"]:
         if not row["exists"]:
@@ -3285,7 +3232,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
         if phase is None:
             return
         result = (phase.get("notes") or {}).get(note_name)
-        if not isinstance(result, dict) or not bool(result.get("ok")):
+        if not isinstance(result, dict) or result.get("ok") is not True:
             command_name = (
                 str(result.get("command") or note_name)
                 if isinstance(result, dict)
@@ -4204,21 +4151,37 @@ def _revalidate_saved_screenshot_evidence(
     return True, ""
 
 
-def validate_walkthrough_payload(payload: dict[str, Any]) -> tuple[bool, str]:
+def validate_walkthrough_payload(
+    payload: dict[str, Any], *, artifact_dir: Path | None = None
+) -> tuple[bool, str]:
     """Validate the product artifact and delegate assistant contracts."""
     if payload.get("status") != "passed":
         return False, str(payload.get("failure_reason") or "status is not passed")
     summary = payload.get("pass_fail_summary", {})
-    if not summary.get("passed"):
-        return False, "; ".join(summary.get("failed_checks", []))
+    if not isinstance(summary, dict) or summary.get("passed") is not True:
+        return False, "walkthrough summary did not pass"
+    if summary.get("failed_checks") != []:
+        return False, "walkthrough summary reports failed checks"
     phase_sequence = tuple(
         str(phase.get("phase") or "") for phase in payload.get("phases", [])
     )
     if phase_sequence != REQUIRED_PHASES:
         return False, "walkthrough phase sequence does not match the canonical order"
-    alias_failures = _phase_alias_failures(payload.get("phases", []))
-    if alias_failures:
-        return False, alias_failures[0]
+    phases = payload["phases"]
+    screenshots = payload.get("screenshots")
+    review = payload.get("ui_quality_review")
+    if not isinstance(screenshots, dict) or not isinstance(review, dict):
+        return False, "walkthrough screenshot manifest or ui quality review is missing"
+    try:
+        observed = build_pass_fail_summary(
+            phases, screenshots, review, resource_notes=payload.get("resource_notes")
+        )
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False, "walkthrough phase or review evidence is malformed"
+    if observed["failed_checks"]:
+        return False, "; ".join(observed["failed_checks"])
+    if any(summary.get(key) != value for key, value in observed.items()):
+        return False, "walkthrough summary disagrees with the observed evidence"
 
     assistant_ok, assistant_reason = validate_assistant_payload(
         payload,
@@ -4227,11 +4190,10 @@ def validate_walkthrough_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     if not assistant_ok:
         return False, assistant_reason
 
-    screenshots = payload.get("screenshots", {})
-    if not isinstance(screenshots, dict):
-        return False, "walkthrough screenshot manifest is missing"
     for path_value in screenshots.values():
         path = Path(str(path_value))
+        if artifact_dir is not None and path.resolve().parent != artifact_dir.resolve():
+            return False, f"screenshot is outside the published run: {path}"
         if not path.is_file():
             return False, f"missing screenshot file: {path}"
         if path.suffix.lower() != ".png":
@@ -4245,10 +4207,13 @@ def validate_walkthrough_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     if set(recorded_hashes) != set(screenshots):
         return False, "screenshot hash manifest is incomplete"
     decoded_screenshots: dict[str, dict[str, object]] = {}
+    file_metadata: dict[str, dict[str, Any]] = {}
     for key, path in screenshots.items():
         screenshot_path = Path(path)
-        observed_hash = hashlib.sha256(screenshot_path.read_bytes()).hexdigest()
-        if recorded_hashes.get(key) != observed_hash:
+        metadata = inspect_screenshot_artifact(screenshot_path)
+        metadata["path"] = screenshot_path.name
+        file_metadata[key] = metadata
+        if recorded_hashes.get(key) != metadata["sha256"]:
             return False, f"screenshot hash mismatch: {key}"
         try:
             decoded_screenshots[str(key)] = inspect_png_artifact(screenshot_path)
@@ -4262,23 +4227,15 @@ def validate_walkthrough_payload(payload: dict[str, Any]) -> tuple[bool, str]:
     if not evidence_ok:
         return False, evidence_reason
     manifest_ok, manifest_reason = _validate_artifact_run_manifest(
-        payload,
-        screenshots={str(key): str(path) for key, path in screenshots.items()},
+        payload, file_metadata
     )
     if not manifest_ok:
         return False, manifest_reason
-    ui_quality_review = payload.get("ui_quality_review")
-    if not isinstance(ui_quality_review, dict):
-        return False, "ui quality review is missing"
-    if not ui_quality_review.get("automated_checks_passed"):
-        return False, "ui quality review did not pass"
-    recorded_ok, recorded_reason = validate_recorded_assistant_reviews(
-        ui_quality_review
-    )
+    recorded_ok, recorded_reason = validate_recorded_assistant_reviews(review)
     if not recorded_ok:
         return False, recorded_reason
-    geometry_review = ui_quality_review.get("table_geometry_review", {})
-    if not geometry_review.get("passed"):
+    geometry_review = review.get("table_geometry_review", {})
+    if geometry_review.get("passed") is not True:
         return False, "table geometry review did not pass"
     if "not human Windows desktop acceptance" not in payload.get(
         "claim_boundary",
@@ -4290,8 +4247,7 @@ def validate_walkthrough_payload(payload: dict[str, Any]) -> tuple[bool, str]:
 
 def _validate_artifact_run_manifest(
     payload: Mapping[str, Any],
-    *,
-    screenshots: Mapping[str, str],
+    file_metadata: Mapping[str, dict[str, Any]],
 ) -> tuple[bool, str]:
     run_value = payload.get("artifact_run")
     run = run_value if isinstance(run_value, Mapping) else {}
@@ -4336,14 +4292,10 @@ def _validate_artifact_run_manifest(
 
     metadata_value = run.get("screenshots")
     metadata = metadata_value if isinstance(metadata_value, Mapping) else {}
-    if set(metadata) != set(screenshots):
+    if set(metadata) != set(file_metadata):
         return False, "artifact run screenshot metadata manifest is incomplete"
-    for key, path_text in screenshots.items():
-        recorded_value = metadata.get(key)
-        recorded = recorded_value if isinstance(recorded_value, Mapping) else {}
-        observed = inspect_screenshot_artifact(path_text)
-        observed["path"] = Path(path_text).name
-        if dict(recorded) != observed:
+    for key, observed in file_metadata.items():
+        if metadata[key] != observed:
             return False, f"artifact run screenshot metadata/hash mismatch: {key}"
     return True, ""
 
@@ -4557,164 +4509,31 @@ def claim_boundary() -> str:
 
 def render_markdown(payload: dict[str, Any]) -> str:
     """Render a compact Markdown report."""
-    contract = payload.get("artifact_contract", {})
     run = payload.get("artifact_run", {})
-    if not isinstance(contract, dict):
-        contract = {}
-    if not isinstance(run, dict):
-        run = {}
-    source_fingerprint = contract.get("source_fingerprint") or run.get(
-        "source_fingerprint",
-        "",
-    )
+    source = run.get("source_identity", {})
     lines = [
         "# Human-Like Product Walkthrough",
         "",
         f"- status: `{payload.get('status')}`",
         f"- run ID: `{run.get('run_id', '')}`",
-        f"- generated at: `{run.get('generated_at_utc', '')}`",
-        f"- Git revision: `{run.get('git_revision', '')}`",
-        f"- working tree dirty: `{run.get('working_tree_dirty', '')}`",
-        f"- screenshot hashes: `{len(run.get('screenshot_sha256', {}))}`",
+        f"- Git revision: `{source.get('commit_sha', '')}`",
+        f"- working tree dirty: `{source.get('dirty', '')}`",
+        f"- source fingerprint: `{source.get('source_digest', '')}`",
         f"- failure reason: {payload.get('failure_reason') or 'none'}",
-        f"- claim boundary: {payload.get('claim_boundary')}",
-        f"- evidence contract: `{contract.get('version', '')}`",
-        f"- assistant driver: `{contract.get('assistant_driver', '')}`",
-        f"- source fingerprint: `{source_fingerprint}`",
-        f"- elapsed seconds: `{payload.get('elapsed_seconds', 0)}`",
-        f"- source: `{payload.get('source_path', '')}`",
-        f"- recipe: `{payload.get('recipe_path', '')}`",
         "",
-        "## Pass / Fail",
+        payload.get("claim_boundary", ""),
         "",
+        f"[Full report with phase, thread, memory and capture evidence]({JSON_ARTIFACT})",
     ]
-    summary = payload.get("pass_fail_summary", {})
-    lines.extend(
-        [
-            f"- passed: `{summary.get('passed')}`",
-            f"- phases: `{summary.get('observed_phase_count')}` / `{summary.get('required_phase_count')}`",
-            f"- screenshots: `{summary.get('screenshot_count')}`",
-            f"- human desktop acceptance: `{summary.get('human_desktop_acceptance')}`",
-        ]
-    )
-    resource_smoke = summary.get("resource_smoke", {})
-    if resource_smoke:
-        lines.extend(
-            [
-                f"- resource smoke passed: `{resource_smoke.get('passed')}`",
-                f"- current RSS growth: `{resource_smoke.get('rss_growth_kb', 'n/a')}` KB / limit `{resource_smoke.get('rss_limit_kb', 'n/a')}` KB",
-                f"- max RSS high-water growth: `{resource_smoke.get('max_rss_growth_kb', 'n/a')}` KB",
-            ]
-        )
-    failures = summary.get("failed_checks", [])
-    if failures:
-        lines.extend(["", "## Failed Checks", ""])
-        lines.extend(f"- {failure}" for failure in failures)
-    lines.extend(["", "## Screenshots", ""])
-    for key, path in payload.get("screenshots", {}).items():
-        lines.append(f"- {key}: `{path}`")
-    quality = payload.get("ui_quality_review", {})
-    lines.extend(["", "## UI Quality Review", ""])
-    lines.extend(
-        [
-            f"- automated checks passed: `{quality.get('automated_checks_passed')}`",
-            f"- phase snapshot coverage: `{quality.get('phase_snapshot_coverage')}`",
-            f"- forbidden visible text findings: `{len(quality.get('forbidden_visible_text', []))}`",
-            f"- human review boundary: {quality.get('human_design_review_boundary', '')}",
-        ]
-    )
-    table_geometry = quality.get("table_geometry_review", {})
-    if table_geometry:
-        lines.extend(
-            [
-                f"- table geometry passed: `{table_geometry.get('passed')}`",
-                f"- checked table/tree widgets: `{table_geometry.get('checked_widgets')}`",
-                f"- table geometry findings: `{len(table_geometry.get('findings', []))}`",
-                f"- clipped row findings: `{len(table_geometry.get('clipped_row_findings', []))}`",
-            ]
-        )
-    chat_geometry = quality.get("chat_geometry_review", {})
-    if chat_geometry:
-        lines.extend(
-            [
-                f"- chat geometry passed: `{chat_geometry.get('passed')}`",
-                f"- checked ChatPanel phases: `{chat_geometry.get('checked_widgets')}`",
-                f"- chat geometry findings: `{len(chat_geometry.get('findings', []))}`",
-            ]
-        )
-    processing_review = quality.get("assistant_processing_contract_review", {})
-    if processing_review:
-        processing_evidence = processing_review.get("evidence", {})
-        turn_activity = processing_evidence.get("turn_activity", {})
-        primary_status = turn_activity.get("primary_status", {})
-        stopping_state = processing_evidence.get("stopping_state", {})
-        stopping_activity = stopping_state.get("turn_activity", {})
-        stop_button = processing_evidence.get("stop_button", {})
-        lines.extend(
-            [
-                f"- assistant processing contract passed: `{processing_review.get('passed')}`",
-                f"- processing status: `{primary_status.get('text', '')}`; "
-                f"visible `{primary_status.get('visible')}`; "
-                f"fits `{primary_status.get('fits_height')}`",
-                f"- processing action: `{stop_button.get('text', '')}`; visible `{stop_button.get('visible')}`; enabled `{stop_button.get('enabled')}`",
-                f"- stopping state: `{stopping_activity.get('phase', '')}`; "
-                f"cancelability `{stopping_activity.get('cancelability', '')}`",
-                f"- composer enabled while processing: `{processing_evidence.get('composer_input_enabled')}`",
-            ]
-        )
-    for label, key in (
-        ("assistant runtime", "assistant_runtime_contract_review"),
-        ("assistant full dock", "assistant_dock_contract_review"),
-        ("assistant notices", "assistant_notice_contract_review"),
-        ("assistant signal path", "assistant_signal_path_review"),
-        ("assistant error sanitization", "assistant_error_contract_review"),
-        ("assistant backend claims", "assistant_claim_contract_review"),
-        ("assistant interactions", "assistant_interaction_contract_review"),
-        ("assistant settings recovery", "assistant_settings_recovery_review"),
-    ):
-        review = quality.get(key, {})
-        if review:
-            lines.append(f"- {label} passed: `{review.get('passed')}`")
-    lines.extend(["", "## Phases", ""])
-    for phase in payload.get("phases", []):
-        lines.append(f"- `{phase.get('phase')}` -> `{phase.get('screenshot')}`")
-    lines.extend(["", "## User-Facing Transcript", ""])
-    for message in payload.get("user_facing_message_transcript", []):
-        lines.append(f"- {message.get('role')}: {message.get('text')}")
-    lines.extend(["", "## Command / Tool Transcript", ""])
-    for item in payload.get("tool_transcript", []):
-        status = "ok" if item.get("ok") else "failed"
-        lines.append(f"- `{item.get('command')}`: `{status}` - {item.get('message')}")
-    lines.extend(["", "## Resource Notes", ""])
-    if resource_smoke:
-        lines.extend(
-            [
-                f"- smoke checked: `{resource_smoke.get('checked')}`",
-                f"- smoke passed: `{resource_smoke.get('passed')}`",
-                "- limited-introspection OS threads: "
-                f"`{resource_smoke.get('limited_introspection_os_thread_ids', [])}` "
-                f"/ cap `{resource_smoke.get('limited_introspection_os_thread_limit', 'n/a')}`",
-                f"- boundary: {resource_smoke.get('boundary', '')}",
-            ]
-        )
-    for note in payload.get("resource_notes", []):
+    smoke = payload.get("pass_fail_summary", {}).get("resource_smoke", {})
+    if smoke.get("limited_introspection_os_thread_ids"):
         lines.append(
-            f"- {note.get('label')}: threads `{note.get('python_threads')}`, "
-            f"qt active `{note.get('qt_active_threads')}`, "
-            f"current rss `{note.get('current_rss_kb')}` KB, "
-            f"max rss `{note.get('max_rss_kb')}` KB"
+            f"- limited-introspection OS threads: `{smoke['limited_introspection_os_thread_ids']}` "
+            f"/ cap `{smoke.get('limited_introspection_os_thread_limit')}`"
         )
-    lines.extend(
-        [
-            "",
-            "## Remaining Human Verification",
-            "",
-            "- Windows desktop launcher click-through",
-            "- dual-monitor and DPI behavior",
-            "- long real local-model desktop session",
-        ]
-    )
-    return "\n".join(lines).rstrip() + "\n"
+    for name, path in payload.get("screenshots", {}).items():
+        lines.append(f"- [{name}]({Path(path).name})")
+    return "\n".join(lines) + "\n"
 
 
 def write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:

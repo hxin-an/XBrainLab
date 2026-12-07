@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
 from typing import Any
 
 from XBrainLab.product_language import ASSISTANT_CANCELLED_MESSAGE
 
-ROOT = Path(__file__).resolve().parents[3]
-
-ASSISTANT_EVIDENCE_CONTRACT_VERSION = 16
+ASSISTANT_EVIDENCE_CONTRACT_VERSION = 17
 ASSISTANT_STANDARD_DOCK_WIDTH = 420
 ASSISTANT_NARROW_DOCK_WIDTH = 320
 
@@ -120,123 +116,11 @@ ASSISTANT_REQUIRED_SCREENSHOTS = tuple(
     )
 )
 
-_ASSISTANT_HELPER_PATHS = (
-    Path(__file__).resolve(),
-    Path(__file__).with_name("driver.py"),
-    Path(__file__).with_name("evidence.py"),
-    Path(__file__).with_name("capture.py"),
-    Path(__file__).with_name("data_interpretation.py"),
-    Path(__file__).with_name("validation.py"),
-    Path(__file__).with_name("readiness.py"),
-)
-
-_ASSISTANT_FINGERPRINT_BASE_PATHS = (
-    ROOT / "scripts/validation/capture_human_like_product_walkthrough.py",
-    ROOT / "scripts/validation/active_checkout.py",
-    *_ASSISTANT_HELPER_PATHS,
-    ROOT / "pyproject.toml",
-    ROOT / "poetry.lock",
-    ROOT / "XBrainLab/chat_contract.py",
-    ROOT / "XBrainLab/ui/chat/controller.py",
-    ROOT / "XBrainLab/backend/application/service.py",
-    ROOT / "XBrainLab/backend/application/view_publication.py",
-    ROOT / "XBrainLab/backend/application/application_publication_lifecycle.py",
-    ROOT / "XBrainLab/ui/chat/panel.py",
-    ROOT / "XBrainLab/ui/chat/transcript_view.py",
-    ROOT / "XBrainLab/ui/chat/composer.py",
-    ROOT / "XBrainLab/ui/chat/action_card.py",
-    ROOT / "XBrainLab/ui/chat/assistant_dock.py",
-    ROOT / "XBrainLab/ui/chat/message_bubble.py",
-    ROOT / "XBrainLab/ui/chat/presentation.py",
-    ROOT / "XBrainLab/ui/chat/segmented_control.py",
-    ROOT / "XBrainLab/ui/chat/status_presenter.py",
-    ROOT / "XBrainLab/ui/chat/styles.py",
-    ROOT / "XBrainLab/ui/chat/suggestion_card.py",
-    ROOT / "XBrainLab/ui/chat/turn_state.py",
-    ROOT / "XBrainLab/ui/main_window.py",
-    ROOT / "XBrainLab/ui/product_language.py",
-    ROOT / "XBrainLab/ui/styles/stylesheets.py",
-    ROOT / "XBrainLab/ui/styles/import_wizard.py",
-    ROOT / "XBrainLab/ui/styles/__init__.py",
-    ROOT / "XBrainLab/product_language.py",
-    ROOT / "XBrainLab/ui/components/agent_manager.py",
-    ROOT / "XBrainLab/ui/components/agent_presentation_service.py",
-    ROOT / "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
-    ROOT / "XBrainLab/ui/components/assistant_command_dispatcher.py",
-    ROOT / "XBrainLab/ui/components/assistant_runtime_coordinator.py",
-    ROOT / "XBrainLab/ui/components/assistant_runtime_lifecycle.py",
-    ROOT / "XBrainLab/ui/components/assistant_status_projection.py",
-    ROOT / "XBrainLab/ui/components/workflow_surface_router.py",
-    ROOT / "XBrainLab/ui/components/workflow_ui_handoff_host.py",
-    ROOT / "XBrainLab/ui/core/observer_bridge.py",
-    ROOT / "XBrainLab/ui/dialogs/model_settings_dialog.py",
-    ROOT / "XBrainLab/ui/dialogs/dataset/data_interpretation_preview_dialog.py",
-    ROOT / "XBrainLab/ui/dialogs/training/model_selection_dialog.py",
-    ROOT / "XBrainLab/ui/dialogs/visualization/saliency_setting_dialog.py",
-    ROOT / "XBrainLab/ui/panels/training/components.py",
-    ROOT / "XBrainLab/ui/panels/training/history_table.py",
-    ROOT / "XBrainLab/ui/panels/evaluation/confusion_matrix.py",
-    ROOT / "XBrainLab/ui/panels/evaluation/metrics_bar_chart.py",
-    ROOT / "XBrainLab/ui/panels/evaluation/metrics_table.py",
-    ROOT / "XBrainLab/ui/panels/evaluation/panel.py",
-    ROOT / "XBrainLab/ui/panels/visualization/control_sidebar.py",
-    ROOT / "XBrainLab/ui/panels/visualization/panel.py",
-    ROOT / "XBrainLab/ui/panels/visualization/saliency_views/base_saliency_view.py",
-    ROOT / "XBrainLab/ui/panels/visualization/saliency_views/plot_3d_view.py",
-    ROOT / "XBrainLab/backend/visualization/base.py",
-    ROOT / "XBrainLab/backend/visualization/saliency_3d_engine.py",
-    ROOT / "XBrainLab/backend/visualization/saliency_map.py",
-    ROOT / "XBrainLab/backend/visualization/saliency_spectrogram_map.py",
-    ROOT / "XBrainLab/backend/visualization/saliency_topomap.py",
-    ROOT / "XBrainLab/llm/agent/controller.py",
-    ROOT / "XBrainLab/llm/agent/assistant_activity.py",
-    ROOT / "XBrainLab/llm/agent/confirmation.py",
-    ROOT / "XBrainLab/llm/agent/execution_policy.py",
-    ROOT / "XBrainLab/llm/agent/response_presentation.py",
-    ROOT / "XBrainLab/llm/agent/turn.py",
-    ROOT / "XBrainLab/llm/agent/runtime_state.py",
-    ROOT / "XBrainLab/llm/agent/tool_feedback.py",
-    ROOT / "XBrainLab/llm/agent/ui_handoff.py",
-    ROOT / "XBrainLab/llm/core/model_download_lifecycle.py",
-)
-
-
-def assistant_fingerprint_paths(root: Path = ROOT) -> tuple[Path, ...]:
-    """Return deterministic capture inputs, including publication publishers."""
-    remapped = (
-        root / path.relative_to(ROOT) for path in _ASSISTANT_FINGERPRINT_BASE_PATHS
-    )
-    publication_sources = sorted(
-        {
-            *root.glob("XBrainLab/backend/application/**/*publication*.py"),
-            *root.glob("XBrainLab/backend/application/**/*publisher*.py"),
-        },
-        key=lambda path: path.as_posix(),
-    )
-    return tuple(dict.fromkeys((*remapped, *publication_sources)))
-
-
-ASSISTANT_FINGERPRINT_PATHS = assistant_fingerprint_paths()
-
-
-def walkthrough_source_fingerprint() -> str:
-    """Hash the capture contract and assistant sources used by the artifact."""
-    digest = hashlib.sha256()
-    for path in ASSISTANT_FINGERPRINT_PATHS:
-        relative = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path.name
-        relative_text = relative.as_posix() if isinstance(relative, Path) else relative
-        digest.update(str(relative_text).encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
-
 
 def build_artifact_contract() -> dict[str, Any]:
     """Return the contract that makes stale walkthrough JSON detectable."""
     return {
         "version": ASSISTANT_EVIDENCE_CONTRACT_VERSION,
-        "source_fingerprint": walkthrough_source_fingerprint(),
         "assistant_driver": "agent_manager_qt_signals",
         "assistant_capture_target": "full_dock",
         "assistant_state_capture_target": "full_dock_and_full_main_window",

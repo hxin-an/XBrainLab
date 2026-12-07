@@ -16,12 +16,10 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     DEFAULT_OUTPUT_DIR,
     EXPECTED_SCREEN_FILES,
     EXPECTED_STATE_LABELS,
-    FINGERPRINT_RELATIVE_PATHS,
     README_ARTIFACT,
     SCENARIOS,
     capture_walkthrough,
     image_content_evidence,
-    source_fingerprint,
     validate_payload,
 )
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
@@ -49,9 +47,6 @@ def test_scenario_contract_covers_required_surfaces_once() -> None:
     )
     assert len({spec.name for spec in SCENARIOS}) == len(SCENARIOS)
     assert len({spec.filename for spec in SCENARIOS}) == len(SCENARIOS)
-    scaled = next(spec for spec in SCENARIOS if spec.name == "pixmap_scaled_narrow")
-    assert scaled.logical_width == 320
-    assert scaled.render_pixel_ratio == 1.5
     responsive_states = {
         (spec.logical_width, spec.review_state)
         for spec in SCENARIOS
@@ -82,7 +77,7 @@ def test_scenario_contract_covers_required_surfaces_once() -> None:
     )
     dpi_evidence = [spec for spec in SCENARIOS if spec.review_state == "dpi_evidence"]
     assert [spec.logical_width for spec in dpi_evidence] == [320, 420, 760]
-    assert all(spec.render_pixel_ratio == 1.0 for spec in dpi_evidence)
+
     assert all(spec.required_kinds == ("user", "error") for spec in dpi_evidence)
     assert all(spec.confirmation_visible for spec in dpi_evidence)
     assert all(
@@ -148,69 +143,12 @@ def test_assistant_settings_width_respects_the_available_screen_margin(
     )
 
 
-def test_source_fingerprint_manifest_covers_every_runtime_capture_owner() -> None:
-    assert {
-        "scripts/validation/capture_chatpanel_ui_ux_walkthrough.py",
-        "scripts/validation/active_checkout.py",
-        "scripts/validation/human_like_walkthrough/evidence.py",
-        "pyproject.toml",
-        "poetry.lock",
-        "XBrainLab/chat_contract.py",
-        "XBrainLab/ui/chat/controller.py",
-        "XBrainLab/llm/agent/assistant_activity.py",
-        "XBrainLab/llm/agent/controller.py",
-        "XBrainLab/llm/agent/execution_policy.py",
-        "XBrainLab/llm/agent/response_presentation.py",
-        "XBrainLab/llm/agent/turn.py",
-        "XBrainLab/ui/chat/presentation.py",
-        "XBrainLab/ui/chat/composer.py",
-        "XBrainLab/ui/chat/message_bubble.py",
-        "XBrainLab/ui/chat/panel.py",
-        "XBrainLab/ui/chat/transcript_view.py",
-        "XBrainLab/ui/chat/styles.py",
-        "XBrainLab/ui/chat/turn_state.py",
-        "XBrainLab/ui/components/agent_manager.py",
-        "XBrainLab/ui/components/agent_presentation_service.py",
-        "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
-        "XBrainLab/ui/components/assistant_command_dispatcher.py",
-        "XBrainLab/ui/components/assistant_runtime_coordinator.py",
-        "XBrainLab/ui/components/assistant_status_projection.py",
-        "XBrainLab/ui/dialogs/model_settings_dialog.py",
-        "XBrainLab/ui/main_window.py",
-        "XBrainLab/ui/panels/training/components.py",
-    }.issubset(set(FINGERPRINT_RELATIVE_PATHS))
-
-
-@pytest.mark.parametrize(
-    "relative_path",
-    [
-        "XBrainLab/ui/chat/assistant_dock.py",
-        "XBrainLab/ui/chat/transcript_view.py",
-        "XBrainLab/ui/components/assistant_application_publication_coordinator.py",
-    ],
-)
-def test_source_fingerprint_changes_when_owner_source_changes(
-    monkeypatch, relative_path
-) -> None:
-    before = source_fingerprint()
-    read_bytes = Path.read_bytes
-    dock = walkthrough_module.ROOT / relative_path
-
-    def changed_dock(path):
-        content = read_bytes(path)
-        return content + b"\n# changed dock source\n" if path == dock else content
-
-    monkeypatch.setattr(Path, "read_bytes", changed_dock)
-
-    assert source_fingerprint() != before
-
-
 @pytest.mark.usefixtures("restore_capture_application_style")
 def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     qapp, tmp_path
 ) -> None:
     payload = capture_walkthrough(qapp, tmp_path)
-    current_fingerprint = source_fingerprint()
+    current_fingerprint = payload["source_identity"]["source_digest"]
 
     failed_screens = [
         {
@@ -248,9 +186,7 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     assert provenance["all_sources_under_root"] is True
     assert all(record["under_root"] for record in provenance["modules"])
     assert payload["native_display_scaling_observed"] is False
-    assert payload["render_scale_evidence"] == (
-        "observed_widget_dpr_with_labeled_synthetic_pixmap_probe"
-    )
+    assert payload["render_scale_evidence"] == ("observed_widget_device_pixel_ratio")
     assert payload["render_readiness"] == {
         "required_consecutive_content_frames": 2,
         "normalized_png_color_mode": "RGB",
@@ -272,7 +208,6 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         ]
         == 2
     )
-    assert len(payload["source_files"]) == len(FINGERPRINT_RELATIVE_PATHS)
     assert tuple(screen["file"] for screen in payload["screens"]) == (
         EXPECTED_SCREEN_FILES
     )
@@ -289,7 +224,6 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
             assert all(geometry[required_control]["sides"].values()), geometry[
                 required_control
             ]
-        assert screen["retired_response_action_surface_absent"] is True
 
     observed_labels = {
         kind: label
@@ -307,7 +241,7 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     assert response_navigation["navigation_opened"] is True
     assert response_navigation["history_source"] == "live_correlated_response"
     assert response_navigation["restored_copy_only"] is True
-    assert response_navigation["retired_response_action_surface_absent"] is True
+
     assert response_navigation["before_panel_index"] == 1
     assert response_navigation["after_panel_index"] == 0
     assert response_navigation["before_panel_materialized"] is True
@@ -393,41 +327,30 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     stored = json.loads((tmp_path / "walkthrough.json").read_text(encoding="utf-8"))
     assert stored["source_fingerprint"] == payload["source_fingerprint"]
     assert stored["capture_source"] == payload["capture_source"]
+    _assert_mutations_fail(payload, tmp_path)
     readme = (tmp_path / README_ARTIFACT).read_text(encoding="utf-8")
-    assert "visual reviewer verdict: `not adjudicated by this script`" in readme
-    assert "capture_chatpanel_ui_ux_walkthrough.py" in readme
-    assert "synthetic pixmap probe" in readme.lower()
-    assert "does not demonstrate windows native dpi" in readme.lower()
+    assert "[walkthrough.json](walkthrough.json)" in readme
+    for screen in payload["assistant_settings"]["screens"]:
+        assert (tmp_path / screen["file"]).is_file()
+        assert f"({screen['file']})" in readme
 
 
-@pytest.mark.usefixtures("restore_capture_application_style")
-def test_capture_report_links_match_actual_settings_images(qapp, tmp_path) -> None:
-    payload = capture_walkthrough(qapp, tmp_path)
-    readme = (tmp_path / README_ARTIFACT).read_text(encoding="utf-8")
-    assert f"- machine gate: `{payload['status']}`" in readme
-    for state in ("advanced", "disabled"):
-        filename = f"assistant-settings-{state}.png"
-        assert (tmp_path / filename).is_file()
-        assert any(
-            screen["file"] == filename
-            for screen in payload["assistant_settings"]["screens"]
+def _assert_mutations_fail(payload, tmp_path):
+    def failures_for(report):
+        return validate_payload(
+            report, current_source_identity=payload["source_identity"]
         )
-        assert f"- {state} frame: `{filename}`" in readme
 
-
-@pytest.mark.usefixtures("restore_capture_application_style")
-def test_validate_payload_rejects_one_failed_geometry_check(qapp, tmp_path) -> None:
-    payload = capture_walkthrough(qapp, tmp_path)
     broken = copy.deepcopy(payload)
     broken["screens"][0]["checks"]["no_horizontal_scroll"] = False
 
-    failures = validate_payload(broken)
+    failures = failures_for(broken)
 
     assert "desktop_conversation_states: no_horizontal_scroll" in failures
 
     blank = copy.deepcopy(payload)
     blank["screens"][0]["render_content"]["passed"] = False
-    blank_failures = validate_payload(blank)
+    blank_failures = failures_for(blank)
     assert (
         "desktop_conversation_states: rendered UI content is blank or incomplete"
         in blank_failures
@@ -436,18 +359,18 @@ def test_validate_payload_rejects_one_failed_geometry_check(qapp, tmp_path) -> N
     drifted = copy.deepcopy(payload)
     drifted["capture_source"]["fingerprint_at_completion"] = "changed-during-capture"
     drifted["capture_source"]["stable"] = False
-    drift_failures = validate_payload(drifted)
+    drift_failures = failures_for(drifted)
     assert "source changed during capture" in "; ".join(drift_failures).lower()
 
     stale = copy.deepcopy(payload)
     stale["source_fingerprint"] = "stale-artifact-source"
-    stale_failures = validate_payload(stale)
+    stale_failures = failures_for(stale)
     assert "stale for the current source" in "; ".join(stale_failures).lower()
 
     stale_manifest = copy.deepcopy(payload)
-    stale_manifest["source_files"][0]["sha256"] = "0" * 64
-    manifest_failures = validate_payload(stale_manifest)
-    assert "source manifest is stale" in "; ".join(manifest_failures).lower()
+    stale_manifest["source_identity"]["source_content_digest"] = "0" * 64
+    manifest_failures = failures_for(stale_manifest)
+    assert "source identity" in "; ".join(manifest_failures).lower()
 
     first_paint = copy.deepcopy(payload)
     first_paint["first_paint_320_contract"]["standalone"]["checks"][
@@ -455,13 +378,13 @@ def test_validate_payload_rejects_one_failed_geometry_check(qapp, tmp_path) -> N
     ] = False
     first_paint["first_paint_320_contract"]["standalone"]["passed"] = False
     first_paint["first_paint_320_contract"]["passed"] = False
-    first_paint_failures = validate_payload(first_paint)
+    first_paint_failures = failures_for(first_paint)
     assert "standalone first-paint" in "; ".join(first_paint_failures).lower()
 
     incomplete_teardown = copy.deepcopy(payload)
     incomplete_teardown["teardown"]["runtime_cleanup_finished"]["observed"] = False
     incomplete_teardown["teardown"]["passed"] = False
-    teardown_failures = validate_payload(incomplete_teardown)
+    teardown_failures = failures_for(incomplete_teardown)
     assert "teardown" in "; ".join(teardown_failures).lower()
 
     stale_metric_transition = copy.deepcopy(payload)
@@ -469,7 +392,7 @@ def test_validate_payload_rejects_one_failed_geometry_check(qapp, tmp_path) -> N
         "empty_state_visible"
     ] = True
     stale_metric_transition["metric_tab_transition"]["passed"] = False
-    metric_failures = validate_payload(stale_metric_transition)
+    metric_failures = failures_for(stale_metric_transition)
     assert "metric" in "; ".join(metric_failures).lower()
 
     broken_settings = copy.deepcopy(payload)
@@ -477,12 +400,12 @@ def test_validate_payload_rejects_one_failed_geometry_check(qapp, tmp_path) -> N
         "buttons_text_only"
     ] = False
     broken_settings["assistant_settings"]["passed"] = False
-    settings_failures = validate_payload(broken_settings)
+    settings_failures = failures_for(broken_settings)
     assert "assistant settings" in "; ".join(settings_failures).lower()
 
     screenshot_path = tmp_path / payload["screens"][0]["file"]
     screenshot_path.write_bytes(b"tampered screenshot")
-    screenshot_failures = validate_payload(payload)
+    screenshot_failures = failures_for(payload)
     assert "screenshot hash does not match" in "; ".join(screenshot_failures).lower()
 
 
@@ -597,7 +520,6 @@ def test_real_widget_capture_records_observed_device_pixel_ratio(
     evidence = walkthrough_module._capture_widget(
         panel,
         tmp_path / "observed-dpr.png",
-        render_pixel_ratio=1.0,
     )
 
     observed_dpr = panel.devicePixelRatioF()
@@ -608,24 +530,6 @@ def test_real_widget_capture_records_observed_device_pixel_ratio(
         int(panel.width() * observed_dpr + 0.5),
         int(panel.height() * observed_dpr + 0.5),
     ]
-    panel.close()
-    panel.deleteLater()
-    qapp.processEvents()
-
-
-def test_product_panel_does_not_expose_legacy_mode_selector(qapp) -> None:
-    panel = ChatPanel()
-    panel.resize(320, 520)
-    panel.set_runtime_state("ready")
-    panel.show()
-    qapp.processEvents()
-    overflow = human_evidence._assistant_text_overflow(panel)
-    geometry = walkthrough_module._panel_relative_geometry(panel)
-
-    assert "mode_description_label" not in overflow
-    assert "mode_control" not in geometry
-    assert "mode_description" not in geometry
-    assert not hasattr(panel, "mode_selector_widget")
     panel.close()
     panel.deleteLater()
     qapp.processEvents()

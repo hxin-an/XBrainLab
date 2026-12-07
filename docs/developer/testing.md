@@ -121,18 +121,11 @@ poetry run python scripts/dev/run_basedpyright_regression.py
 修改 user guide、工程文件、`mkdocs.yml` 或 portal builder 時，依序執行：
 
 ```bash
-poetry run python scripts/dev/validate_user_site.py
 poetry run python scripts/dev/build_docs_portal.py
-poetry run python scripts/dev/validate_user_site.py \
-  --built-dir build/dev-artifacts/docs-portal-review/guide
 ```
 
-三條命令分別檢查：
-
-1. User guide 的來源檔案與導覽結構。
-2. 工程站和 user guide 能否以 strict mode 建置，且本機連結、Material assets 與 search index
-   是否完整。
-3. 建置後的 `/guide/` 輸出是否仍符合 user-site contract。
+同一個指令以 strict mode 建置工程站和 user guide，再驗證導覽、使用說明、案例收據與 HTML。
+兩站的本機連結、Material assets 與搜尋索引也須通過，才會取代上一次的合併網站。
 
 若修改的是 `AGENTS.md`、repo-local skills 或 workflows，另外執行：
 
@@ -190,8 +183,8 @@ timeout 30m prlimit --core=0 -- \
 
 ```bash
 poetry run python scripts/validation/export_assistant_prompt.py \
-  --case-id clarify_notch_en \
-  --out build/dev-artifacts/assistant-prompt-review/clarify_notch_en.md
+  --case-id missing_bandpass_en \
+  --out build/dev-artifacts/assistant-prompt-review/missing_bandpass_en.md
 ```
 
 每份dossier都標記HEAD SHA與clean/dirty source state；dirty prompt不可以被誤稱為該HEAD的exact artifact。

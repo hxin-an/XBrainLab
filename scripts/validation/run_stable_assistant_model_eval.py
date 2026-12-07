@@ -1275,29 +1275,13 @@ def build_case_messages(
 
 
 def build_product_rag_case_messages(
-    case_id: str,
+    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
     *,
     lifecycle: ProcessRAGRetrieverLifecycle,
-) -> tuple[dict[str, Any], list[dict[str, str]], ProductRAGContextEvidence]:
-    """Build one first-turn evaluator/export prompt through product RAG.
-
-    Continuations require their actual admitted request and trajectory; this
-    standalone export accepts only first-turn cases.
-    """
-    registry = tool_catalog()
-    for case in (
-        *load_target_cases(DEFAULT_CASES),
-        *load_challenge_cases(DEFAULT_CHALLENGES),
-        *load_precision_cases(DEFAULT_PRECISION_CASES),
-    ):
-        if case.case_id != case_id:
-            continue
-        builder = _ProductRAGCaseMessages(registry, lifecycle)
-        return asdict(case), builder.messages(case), builder.evidence_for(case)
-    raise ValueError(
-        "Product-RAG prompt export supports first-turn evaluator cases only; "
-        "continuations must be captured from their actual controller trajectory."
-    )
+) -> tuple[list[dict[str, str]], ProductRAGContextEvidence]:
+    """Assemble a checked-in first-turn case through the product retriever."""
+    builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)
+    return builder.messages(case), builder.evidence_for(case)
 
 
 def _build_recovery_case_messages(

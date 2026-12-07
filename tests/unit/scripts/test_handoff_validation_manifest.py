@@ -53,7 +53,6 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "fetch-required-ci",
     "verify-required-ci",
     "dataset-validation-matrix",
-    "data-interpretation-matrix",
     "real-data-interpretation-training",
     "moabb-import-conformance",
     "wizard-format-matrix",

@@ -287,7 +287,7 @@ def test_required_ci_artifacts_reject_unknown_contract(verify, tmp_path):
 
 @pytest.mark.parametrize(
     ("contract", "payload"),
-    (
+    [
         (
             "human-like",
             {
@@ -304,54 +304,20 @@ def test_required_ci_artifacts_reject_unknown_contract(verify, tmp_path):
                 "passed": True,
             },
         ),
-        (
-            "windows-dpi",
-            _dpi_payload(),
-        ),
-    ),
+    ],
 )
-def test_required_ci_artifact_contract_accepts_successful_payload(
+def test_visual_artifacts_cannot_pass_with_only_success_flags(
     verify, tmp_path, contract, payload
 ):
     path = tmp_path / "result.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
-    assert verify([(contract, path)]) == ()
+    assert verify([(contract, path)])
 
 
-@pytest.mark.parametrize(
-    "payload",
-    (
-        {
-            "schema_version": 1,
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": True,
-        },
-        {
-            "schema_version": 3,
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": True,
-        },
-        {
-            "schema_version": "2",
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": True,
-        },
-        {
-            "schema_version": 2,
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": False,
-        },
-        {
-            "schema_version": 2,
-            "artifact_type": "wrong-artifact-type",
-            "passed": True,
-        },
-    ),
-)
-def test_ui_baseline_contract_fails_closed_for_noncanonical_payload(payload) -> None:
-    assert verifier._ui_baseline_failure(payload) == (
-        "UI baseline is not a passed canonical result"
-    )
+def test_windows_dpi_artifact_accepts_successful_payload(verify, tmp_path):
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(_dpi_payload()), encoding="utf-8")
+    assert verify([("windows-dpi", path)]) == ()
 
 
 @pytest.mark.parametrize(

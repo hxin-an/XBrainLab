@@ -17,15 +17,6 @@ from XBrainLab.llm.core.backends.local import LocalBackend
 def test_continuation_export_requires_real_capture_before_retrieval_or_tokenizer(
     tmp_path, product_rag
 ):
-    import json
-
-    from scripts.validation.run_stable_assistant_model_eval import ROOT
-
-    cases = json.loads(
-        (
-            ROOT / "scripts/validation/stable_assistant_clarification_cases.json"
-        ).read_text()
-    )
     output = tmp_path / "continuation.md"
     with (
         patch(
@@ -35,9 +26,9 @@ def test_continuation_export_requires_real_capture_before_retrieval_or_tokenizer
             "scripts.validation.export_assistant_prompt._load_pinned_tokenizer"
         ) as tokenizer,
     ):
-        for case in cases:
-            with pytest.raises(ValueError, match="is retired"):
-                export_prompt_dossier(case["id"], output, product_rag=product_rag)
+        for case_id in ("clarify_notch_en", "not-in-any-case-list"):
+            with pytest.raises(ValueError, match="Unknown first-turn case"):
+                export_prompt_dossier(case_id, output, product_rag=product_rag)
     rag.assert_not_called()
     tokenizer.assert_not_called()
     assert not output.exists()
@@ -139,7 +130,6 @@ def test_exporter_marks_product_rag_context_when_requested(tmp_path: Path) -> No
         patch(
             "scripts.validation.export_assistant_prompt.build_product_rag_case_messages",
             return_value=(
-                {"case_id": "case", "user_input": "load data"},
                 [{"role": "user", "content": "load data"}],
                 evidence,
             ),
@@ -155,7 +145,7 @@ def test_exporter_marks_product_rag_context_when_requested(tmp_path: Path) -> No
             return_value="<fitted>",
         ),
     ):
-        dossier = export_prompt_dossier("case", output, product_rag=True)
+        dossier = export_prompt_dossier("missing_bandpass_en", output, product_rag=True)
 
     assert build_rag.call_count == 1
     assert dossier["rag_context"]["protocol"] == "product_process_rag.v1"
