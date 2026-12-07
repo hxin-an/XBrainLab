@@ -79,8 +79,7 @@ class StateSnapshotService:
         preprocess: PreprocessStateReadPort,
         training: Any,
         training_runtime: TrainingStateReadPort,
-        evaluation: Any,
-        dataset_split_state: Callable[[list[Any]], dict[str, Any]],
+        dataset_split_state: Callable[[list[Any]], DatasetStateSnapshot],
         interpretation_snapshot: Callable[[], InterpretationStateSnapshot],
         saliency_coverage_projector: SaliencyCoverageProjector,
         training_recommendation: TrainingRecommendationService | None = None,
@@ -93,7 +92,6 @@ class StateSnapshotService:
         self.preprocess = preprocess
         self.training_runtime = training_runtime
         self.training_state = training
-        self.evaluation_state = evaluation
         self._dataset_split_state = dataset_split_state
         self._interpretation_snapshot = interpretation_snapshot
         self.saliency_coverage_projector = saliency_coverage_projector
@@ -110,12 +108,12 @@ class StateSnapshotService:
         """Return a snapshot that did not straddle a training transition."""
         latest: ApplicationStateSnapshot | None = None
         for _attempt in range(_BACKGROUND_SNAPSHOT_ATTEMPTS):
-            before = self._training_snapshot_token()
+            before = self.capture_training_read_boundary()
             latest = self._build_once(
                 last_error=last_error,
                 training_read_generation=before.token.generation,
             )
-            after = self._training_snapshot_token()
+            after = self.capture_training_read_boundary()
             if before == after and after.token.stable:
                 identity_error = self._training_identity_error(latest, after)
                 if identity_error is not None:
@@ -285,24 +283,13 @@ class StateSnapshotService:
             event_ids=self._epoch_event_ids(epoch_data),
             channel_names=self._epoch_channel_names(epoch_data),
         )
-        split_state = self._dataset_split_state(datasets)
-        dataset = DatasetStateSnapshot(
+        dataset = replace(
+            self._dataset_split_state(datasets),
             available=bool(datasets),
             count=len(datasets),
             names=[self._dataset_name(item, idx) for idx, item in enumerate(datasets)],
             locked=raw.locked,
             generator_exists=getattr(self.study, "dataset_generator", None) is not None,
-            split_spec_saved=bool(split_state["split_spec_saved"]),
-            split_specification=dict(split_state["split_specification"]),
-            split_specification_fingerprint=split_state[
-                "split_specification_fingerprint"
-            ],
-            split_epoch_revision=split_state["split_epoch_revision"],
-            split_preview_summary=dict(split_state["split_preview_summary"]),
-            split_lifecycle=split_state["split_lifecycle"],
-            split_materialized=bool(split_state["split_materialized"]),
-            active_split_summary=dict(split_state["active_split_summary"]),
-            last_split_attempt=dict(split_state["last_split_attempt"]),
         )
         model_name = snapshot_model_name(model_holder)
         model_params = model_params_snapshot(model_holder)
@@ -703,50 +690,13 @@ class StateSnapshotService:
 
     def capture_training_read_boundary(self) -> TrainingReadBoundary:
         """Return the identity/generation guarding an object-bearing read."""
-        return self._training_snapshot_token()
-
-    def _training_snapshot_token(self) -> TrainingReadBoundary:
-        """Return trainer identity/generation around one snapshot attempt."""
         return self.training_runtime.capture_read_boundary()
-
-    def data_summary_from_state(
-        self,
-        state: ApplicationStateSnapshot,
-    ) -> dict[str, Any]:
-        data_list = self._read_optional_list(
-            self.dataset.get_loaded_data_list,
-            label="dataset.loaded_data_summary",
-        )
-        summary = self.data_summary_from_published_state(state)
-        if data_list:
-            summary.update(
-                {
-                    "count": len(data_list),
-                    "files": [self.data_filename(item) for item in data_list],
-                    "formats": self._raw_formats(data_list),
-                    "channels": self._raw_channels(data_list),
-                    "metadata": self._raw_metadata(data_list),
-                }
-            )
-        summary.update(
-            self._read_optional_dict(
-                self.dataset.get_event_info,
-                label="dataset.event_summary",
-            )
-        )
-        summary.update(state.raw.diagnostics)
-        return summary
 
     @staticmethod
     def data_summary_from_published_state(
         state: ApplicationStateSnapshot,
     ) -> dict[str, Any]:
-        """Project one dataset summary from already verified publication truth.
-
-        Unlike ``data_summary_from_state``, this path never re-reads mutable EEG
-        objects. It is therefore safe while an advisory background publication
-        (for example BIDS montage preparation) owns the command lock.
-        """
+        """Read only the already-verified publication, even during a mutation."""
         summary: dict[str, Any] = {
             "count": state.raw.count,
             "files": list(state.raw.files),
@@ -903,7 +853,7 @@ class StateSnapshotService:
     ) -> tuple[EvaluationStateSnapshot, list[SaliencyRunCoverageSnapshot]]:
         """Read evaluation truth once and record every plan/run read failure."""
         try:
-            plans = list(self.evaluation_state.get_plans() or [])
+            plans = self.training_runtime.training_plan_holders()
         except Exception as exc:
             read_errors.append(f"evaluation.plans: {exc}")
             plans = []
@@ -1234,20 +1184,6 @@ class StateSnapshotService:
             logger.debug("Optional state read %s failed: %s", label, exc)
             return {}
         return value if isinstance(value, dict) else {}
-
-    @staticmethod
-    def _read_optional_list(
-        call: Callable[[], Any],
-        *,
-        label: str,
-    ) -> list[Any]:
-        """Read a best-effort query summary that does not drive capabilities."""
-        try:
-            value = call()
-        except Exception as exc:
-            logger.debug("Optional state read %s failed: %s", label, exc)
-            return []
-        return list(value) if value is not None else []
 
     @staticmethod
     def _read_authoritative_list(

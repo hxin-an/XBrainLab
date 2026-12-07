@@ -56,7 +56,7 @@ def build_saved_split_runtime(
 def install_materialized_candidate(study: Study, epoch: Epochs) -> None:
     """Provide the candidate that Start Training may materialize and audit."""
     generator = MagicMock()
-    generator.prepare_result.return_value = [_materialized_dataset(epoch)]
+    generator.generate.return_value = [_materialized_dataset(epoch)]
     study.get_datasets_generator = MagicMock(return_value=generator)
 
 

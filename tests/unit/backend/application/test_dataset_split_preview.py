@@ -127,13 +127,13 @@ class _BlockingDatasetGenerator(DatasetGenerator):
         self._started = started
         self._release = release
 
-    def _populate_pending_datasets(self) -> None:
+    def generate(self) -> list[Dataset]:
         self._started.set()
         if not self._release.wait(timeout=1.0):
             raise TimeoutError("Timed out waiting to continue the preview")
         if self.interrupted:
             raise KeyboardInterrupt
-        super()._populate_pending_datasets()
+        return super().generate()
 
 
 class _CompletingDatasetGenerator(DatasetGenerator):
@@ -233,7 +233,43 @@ def test_context_publication_represents_missing_epochs_without_live_payload() ->
     assert publication.context.trial_count == 0
 
 
-def test_real_preview_success_preserves_epoch_data_and_dataset_sequence(
+def test_other_study_split_does_not_invalidate_prepared_preprocessing(monkeypatch):
+    from pathlib import Path
+
+    from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+    from XBrainLab.backend.application import ApplicationService, PreprocessCommand
+    from XBrainLab.backend.study import Study
+
+    recording = Study()
+    recording.set_loaded_data_list(
+        [_minimal_raw(Path("signals.fif"))], force_update=True
+    )
+    other = Study()
+    other.data_manager.epoch_data = _real_epoch_data()
+    service = ApplicationService(recording)
+    prepare = service.preprocess.prepare_filter
+
+    def prepare_during_split(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        folds = other.get_datasets_generator(_specification().to_config()).generate()
+        assert len(folds) == 2
+        return prepared
+
+    monkeypatch.setattr(service.preprocess, "prepare_filter", prepare_during_split)
+    try:
+        result = service.execute(
+            PreprocessCommand("bandpass", low_freq=1, high_freq=30)
+        )
+        assert result.ok, result.message
+        assert (
+            "Filtering"
+            in recording.preprocessed_data_list[0].get_preprocess_history()[-1]
+        )
+    finally:
+        service.close()
+
+
+def test_real_preview_success_preserves_epoch_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     epoch_data = _real_epoch_data()
@@ -242,7 +278,6 @@ def test_real_preview_success_preserves_epoch_data_and_dataset_sequence(
         for name in ("data", "label", "subject", "session", "idx", "trial_group")
     }
     original_provenance = epoch_data.epoch_window_provenance
-    monkeypatch.setattr(Dataset, "SEQ", 41)
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
@@ -258,7 +293,6 @@ def test_real_preview_success_preserves_epoch_data_and_dataset_sequence(
     )
 
     assert publication.rows
-    assert Dataset.SEQ == 41
     for name, original in original_arrays.items():
         np.testing.assert_array_equal(getattr(epoch_data, name), original)
     assert epoch_data.epoch_window_provenance is original_provenance
@@ -269,7 +303,6 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
 ) -> None:
     """The UI receives evidence derived from the real generated masks, not defaults."""
     epoch_data = _real_epoch_data()
-    monkeypatch.setattr(Dataset, "SEQ", 42)
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
@@ -320,11 +353,10 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
     assert row.saliency_source == "test"
 
 
-def test_real_preview_failure_preserves_dataset_sequence(
+def test_real_preview_rejects_invalid_split_amount(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     epoch_data = _real_epoch_data()
-    monkeypatch.setattr(Dataset, "SEQ", 73)
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
@@ -355,8 +387,6 @@ def test_real_preview_failure_preserves_dataset_sequence(
             )
         )
 
-    assert Dataset.SEQ == 73
-
 
 def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train(
     monkeypatch: pytest.MonkeyPatch,
@@ -369,7 +399,6 @@ def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train(
         replace(item, source_coordinates_verified=False)
         for item in epoch_data.get_epoch_window_provenance()
     )
-    monkeypatch.setattr(Dataset, "SEQ", 91)
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
@@ -408,11 +437,10 @@ def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train(
         )
 
 
-def test_real_preview_cancel_preserves_dataset_sequence(
+def test_real_preview_cancel_stops_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     epoch_data = _real_epoch_data()
-    monkeypatch.setattr(Dataset, "SEQ", 109)
     started = threading.Event()
     release = threading.Event()
     publisher = DatasetSplitPreviewPublisher(
@@ -453,7 +481,6 @@ def test_real_preview_cancel_preserves_dataset_sequence(
     assert len(errors) == 1
     assert isinstance(errors[0], PreconditionError)
     assert "cancelled" in str(errors[0]).casefold()
-    assert Dataset.SEQ == 109
 
 
 def test_real_preview_cancel_inside_allocator_rolls_back_generator_state(
@@ -461,7 +488,6 @@ def test_real_preview_cancel_inside_allocator_rolls_back_generator_state(
 ) -> None:
     """Cancellation at a real allocator checkpoint rolls its transaction back."""
     epoch_data = _real_epoch_data()
-    monkeypatch.setattr(Dataset, "SEQ", 111)
     entered_allocator = threading.Event()
     release_allocator = threading.Event()
     generators: list[DatasetGenerator] = []
@@ -524,14 +550,12 @@ def test_real_preview_cancel_inside_allocator_rolls_back_generator_state(
     assert "cancelled" in str(errors[0]).casefold()
     assert len(generators) == 1
     assert generators[0].datasets == []
-    assert Dataset.SEQ == 111
 
 
 def test_real_preview_does_not_publish_when_cancelled_just_after_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     epoch_data = _real_epoch_data()
-    monkeypatch.setattr(Dataset, "SEQ", 110)
     publisher: DatasetSplitPreviewPublisher | None = None
 
     def cancel_after_generate() -> None:

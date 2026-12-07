@@ -62,9 +62,7 @@ class _EpochData:
 
 class _Dataset:
     def __init__(self) -> None:
-        self.dataset_id = 7
         self.name = "dataset-7"
-        self.is_selected = True
         self.epoch_data = _EpochData()
         self.train_mask = _ExplodingBytesArray(dtype="bool")
         self.val_mask = _ExplodingBytesArray(dtype="bool")
@@ -185,10 +183,6 @@ def test_training_fingerprint_never_materializes_array_bytes_and_is_bounded() ->
                 dataset.epoch_data.labels.size + 1,
             ),
             id="count",
-        ),
-        pytest.param(
-            lambda dataset: setattr(dataset, "is_selected", False),
-            id="dataset-selection",
         ),
     ],
 )

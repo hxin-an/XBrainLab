@@ -135,12 +135,12 @@ from .saliency_render import (
 from .saliency_render_work import SaliencyRenderWorkController
 from .state import (
     ApplicationStateSnapshot,
-    DatasetSplitLifecycle,
+    DatasetStateSnapshot,
     ErrorSnapshot,
     InterpretationStateSnapshot,
     PreparedCommandBoundary,
 )
-from .state_read_models import EvaluationStateReadModel, TrainingStateReadModel
+from .state_read_models import TrainingStateReadModel
 from .state_service import StateSnapshotService
 from .synchronous_training_lifecycle import (
     SynchronousTrainingLifecycleCoordinator,
@@ -209,7 +209,6 @@ class ApplicationService(Observable):
             self.study.visualization_state_service
         )
         self.training_state = TrainingStateReadModel(self.training_runtime)
-        self.evaluation_state = EvaluationStateReadModel(self.training_runtime)
         self._last_error: ErrorSnapshot | None = None
         self._command_admission_lock = Lock()
         self.owned_work = OwnedWorkRegistry()
@@ -251,7 +250,6 @@ class ApplicationService(Observable):
             preprocess=self.preprocess,
             training=self.training_state,
             training_runtime=self.training_runtime,
-            evaluation=self.evaluation_state,
             dataset_split_state=self._dataset_split_state,
             interpretation_snapshot=lambda: (
                 self.interpretation.snapshot()
@@ -370,7 +368,6 @@ class ApplicationService(Observable):
         self.query_state_commands = QueryStateCommandService(
             dataset=self.dataset,
             state_builder=self.state_snapshot,
-            get_state=self.get_state,
         )
         self.lifecycle = LifecycleCommandService(
             dataset=self.dataset,
@@ -471,21 +468,11 @@ class ApplicationService(Observable):
             resource_refinement_provider=self.training_resource_preview.refinements_for_configuration,
         )
 
-    def _dataset_split_state(self, datasets: list[Any]) -> dict[str, Any]:
+    def _dataset_split_state(self, datasets: list[Any]) -> DatasetStateSnapshot:
         service = vars(self).get("dataset_generation")
-        if service is not None:
-            return service.dataset_split_state(datasets)
-        return {
-            "split_spec_saved": False,
-            "split_specification": {},
-            "split_specification_fingerprint": None,
-            "split_epoch_revision": None,
-            "split_preview_summary": {},
-            "split_lifecycle": DatasetSplitLifecycle.UNCONFIGURED,
-            "split_materialized": False,
-            "active_split_summary": {},
-            "last_split_attempt": {},
-        }
+        if service is None:
+            return DatasetStateSnapshot()
+        return service.dataset_split_state(datasets)
 
     @cached_property
     def analysis(self) -> AnalysisCommandService:
@@ -871,15 +858,15 @@ class ApplicationService(Observable):
                         source_review, session_generation=previous_generation + 1
                     )
 
-                    rollback.callback(transaction.replace_recordings, prior_pipeline)
-                    transaction.replace_recordings(working_pipeline)
+                    rollback.callback(transaction.restore, prior_pipeline)
+                    transaction.restore(working_pipeline)
                     if "dataset_generation" in vars(source):
                         self.dataset_generation.adopt_study_split(
                             source.dataset_generation
                         )
                     self.interpretation.state.publish_staged_session_state(new_review)
                     rollback.callback(
-                        source.pipeline_transaction.replace_recordings, working_pipeline
+                        source.pipeline_transaction.restore, working_pipeline
                     )
                     source.study.data_manager.clean_raw_data()
                     self._last_error = None
@@ -1994,34 +1981,28 @@ class ApplicationService(Observable):
         closed = self._closed_command_result_if_any(command)
         if closed is not None:
             return closed, None
-        if self._is_published_state_query(command):
-            return (
-                self.query_published_state(
+        if isinstance(command, QueryStateCommand):
+            query = str(command.query or "state").lower()
+            if query == "state":
+                result = self.query_published_state(
+                    expected_publication_generation=expected_publication_generation
+                )
+            elif query == "data_summary":
+                result = self.query_published_data_summary(
+                    expected_publication_generation=expected_publication_generation
+                )
+            else:
+                result = self._execute_query_without_wait(
+                    command,
                     expected_publication_generation=expected_publication_generation,
-                ),
-                None,
-            )
+                )
+            return result, None
         if self._uses_prepared_preprocess(command):
             return (
                 self._execute_preprocess_two_phase(
                     cast(PreprocessCommand | CreateEpochCommand, command),
                     expected_publication_generation=(expected_publication_generation),
                     reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-                ),
-                None,
-            )
-        if self._is_published_data_summary_query(command):
-            return (
-                self.query_published_data_summary(
-                    expected_publication_generation=expected_publication_generation,
-                ),
-                None,
-            )
-        if isinstance(command, QueryStateCommand):
-            return (
-                self._execute_query_without_wait(
-                    command,
-                    expected_publication_generation=expected_publication_generation,
                 ),
                 None,
             )
@@ -3076,21 +3057,6 @@ class ApplicationService(Observable):
                 "view_verified": publication.verified,
                 "view_stale": publication.stale,
             },
-        )
-
-    @staticmethod
-    def _is_published_state_query(command: Command | Any) -> bool:
-        """Whether a query can use the immutable last-committed read model."""
-        return (
-            isinstance(command, QueryStateCommand)
-            and str(command.query or "state").lower() == "state"
-        )
-
-    @staticmethod
-    def _is_published_data_summary_query(command: Command | Any) -> bool:
-        """Whether a dataset summary is already detached in the publication."""
-        return isinstance(command, QueryStateCommand) and (
-            str(command.query or "").lower() == "data_summary"
         )
 
     def _execute_query_without_wait(

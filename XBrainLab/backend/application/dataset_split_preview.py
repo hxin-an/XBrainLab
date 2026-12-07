@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 
-from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.splitting.audit import (
     audit_dataset_splits,
     blocking_split_audit_issues,
@@ -436,85 +435,79 @@ class DatasetSplitPreviewPublisher:
                         "Dataset split preview was cancelled.",
                         diagnostics={"request_id": request.request_id},
                     )
-                dataset_sequence = int(Dataset.SEQ)
                 try:
-                    try:
-                        generated = generator.generate()
-                    except ValueError as exc:
-                        if active.cancelled:
-                            raise PreconditionError(
-                                "Dataset split preview was cancelled.",
-                                diagnostics={"request_id": request.request_id},
-                            ) from exc
+                    generated = generator.generate()
+                except ValueError as exc:
+                    if active.cancelled:
                         raise PreconditionError(
-                            f"Dataset split preview is infeasible: {exc}"
+                            "Dataset split preview was cancelled.",
+                            diagnostics={"request_id": request.request_id},
                         ) from exc
-                    datasets = (
-                        list(generated)
-                        if isinstance(generated, Sequence)
-                        else list(getattr(generator, "datasets", []) or [])
+                    raise PreconditionError(
+                        f"Dataset split preview is infeasible: {exc}"
+                    ) from exc
+                datasets = (
+                    list(generated)
+                    if isinstance(generated, Sequence)
+                    else list(getattr(generator, "datasets", []) or [])
+                )
+                if active.cancelled:
+                    raise PreconditionError(
+                        "Dataset split preview was cancelled.",
+                        diagnostics={"request_id": request.request_id},
                     )
-                    if active.cancelled:
-                        raise PreconditionError(
-                            "Dataset split preview was cancelled.",
-                            diagnostics={"request_id": request.request_id},
-                        )
-                    protocols = split_protocols_for_config(config)
-                    audit = audit_dataset_splits(
-                        datasets,
-                        protocol=protocols["test"],
-                        protocols=protocols,
+                protocols = split_protocols_for_config(config)
+                audit = audit_dataset_splits(
+                    datasets,
+                    protocol=protocols["test"],
+                    protocols=protocols,
+                )
+                required_empty_splits = {"train", "test"}
+                if request.specification.val_splitters:
+                    required_empty_splits.add("validation")
+                blocking_issues = blocking_split_audit_issues(
+                    audit,
+                    required_empty_splits=required_empty_splits,
+                )
+                if blocking_issues:
+                    raise PreconditionError(
+                        "Dataset split preview is infeasible: "
+                        + blocking_issues[0].message,
                     )
-                    required_empty_splits = {"train", "test"}
-                    if request.specification.val_splitters:
-                        required_empty_splits.add("validation")
-                    blocking_issues = blocking_split_audit_issues(
-                        audit,
-                        required_empty_splits=required_empty_splits,
+                row_payloads = split_preview_rows(
+                    datasets,
+                    test_rule=request.specification.test_splitters[0],
+                    validation_rule=(
+                        request.specification.val_splitters[0]
+                        if request.specification.val_splitters
+                        else None
+                    ),
+                )
+                detached_rows = [
+                    DatasetSplitPreviewRow(
+                        **{
+                            **row,
+                            "test_missing_class_names": tuple(
+                                row["test_missing_class_names"]
+                            ),
+                            "validation_missing_class_names": tuple(
+                                row["validation_missing_class_names"]
+                            ),
+                        }
                     )
-                    if blocking_issues:
-                        raise PreconditionError(
-                            "Dataset split preview is infeasible: "
-                            + blocking_issues[0].message,
-                        )
-                    row_payloads = split_preview_rows(
-                        datasets,
-                        test_rule=request.specification.test_splitters[0],
-                        validation_rule=(
-                            request.specification.val_splitters[0]
-                            if request.specification.val_splitters
-                            else None
-                        ),
+                    for row in row_payloads
+                ]
+                rows = tuple(detached_rows)
+                total_count = len(detached_rows)
+                train_count = sum(row.train_count for row in detached_rows)
+                validation_count = sum(row.validation_count for row in detached_rows)
+                test_count = sum(row.test_count for row in detached_rows)
+                digest = materialization_digest(datasets)
+                if active.cancelled:
+                    raise PreconditionError(
+                        "Dataset split preview was cancelled.",
+                        diagnostics={"request_id": request.request_id},
                     )
-                    detached_rows = [
-                        DatasetSplitPreviewRow(
-                            **{
-                                **row,
-                                "test_missing_class_names": tuple(
-                                    row["test_missing_class_names"]
-                                ),
-                                "validation_missing_class_names": tuple(
-                                    row["validation_missing_class_names"]
-                                ),
-                            }
-                        )
-                        for row in row_payloads
-                    ]
-                    rows = tuple(detached_rows)
-                    total_count = len(detached_rows)
-                    train_count = sum(row.train_count for row in detached_rows)
-                    validation_count = sum(
-                        row.validation_count for row in detached_rows
-                    )
-                    test_count = sum(row.test_count for row in detached_rows)
-                    digest = materialization_digest(datasets)
-                    if active.cancelled:
-                        raise PreconditionError(
-                            "Dataset split preview was cancelled.",
-                            diagnostics={"request_id": request.request_id},
-                        )
-                finally:
-                    Dataset.SEQ = dataset_sequence
             after = self._get_publication()
             self._validate_stable_generation(
                 request.publication_generation,

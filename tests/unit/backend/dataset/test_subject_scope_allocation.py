@@ -127,11 +127,9 @@ def test_oversized_ratio_pair_is_rejected_without_silent_shrink():
         validation=DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO),
     )
     generator = DatasetGenerator(epochs, specification)
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError):
         generator.generate()
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize(
@@ -155,11 +153,9 @@ def test_full_failure_names_infeasible_subject_and_rolls_back():
     epochs = scoped_epochs()
     epochs.trial_group[epochs.subject == 4] = 999
     generator = DatasetGenerator(epochs, config())
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError, match="S05"):
         generator.generate()
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize("cv", [False, True])
@@ -533,12 +529,10 @@ def test_cancellation_during_paired_repair_rolls_back(monkeypatch):
     monkeypatch.setattr(
         generator, "_validation_mask", cancel_before_repaired_validation
     )
-    sequence = Dataset.SEQ
     with pytest.raises(KeyboardInterrupt):
         generator.generate()
     assert repair_reached
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
     assert generator.interrupted
     assert generator.preview_failed
 
@@ -549,11 +543,9 @@ def test_paired_repair_rejects_impossible_train_without_partial_publication():
     # retaining one Train group cannot meet the exact requested counts.
     epochs.label[(epochs.trial_group == 5) & (epochs.label == 0)] = 1
     generator = DatasetGenerator(epochs, specification)
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError, match="requested group counts"):
         generator.generate()
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
     assert generator.preview_failed
 
 
@@ -592,10 +584,8 @@ def test_impossible_train_class_capacity_does_not_repeat_validation_search(
         return original_validation(scope, test_mask)
 
     monkeypatch.setattr(generator, "_validation_mask", count_validation_attempts)
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError, match="requested group counts"):
         generator.generate()
     assert validation_attempts == ordinary_attempts
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
     assert generator.preview_failed

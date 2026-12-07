@@ -96,7 +96,7 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     replacement_dataset.val_mask = np.array([False, False, True, True, False, False])
     replacement_dataset.test_mask = np.array([False, False, False, False, True, True])
     replacement_generator = MagicMock(name="replacement_generator")
-    replacement_generator.prepare_result.return_value = [replacement_dataset]
+    replacement_generator.generate.return_value = [replacement_dataset]
     partial_dataset = MagicMock(name="partial_dataset")
     partial_generator = MagicMock(name="partial_generator")
 
@@ -181,7 +181,7 @@ def test_training_split_preparation_fails_for_empty_or_leaking_splits():
     leaking.test_mask = np.zeros(6, dtype=bool)
     leaking.get_epoch_data.return_value = epoch_data
     generator = MagicMock()
-    generator.prepare_result.return_value = [leaking]
+    generator.generate.return_value = [leaking]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
 
     saved = service.execute(
@@ -224,7 +224,7 @@ def test_training_split_preparation_rolls_back_stale_apply(monkeypatch):
         return [replacement_dataset]
 
     generator = MagicMock()
-    generator.prepare_result.side_effect = prepare_after_new_trainer_started
+    generator.generate.side_effect = prepare_after_new_trainer_started
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     monkeypatch.setattr(
         "XBrainLab.backend.application.dataset_generation_service.audit_dataset_splits",
@@ -261,7 +261,7 @@ def test_training_split_preparation_audits_custom_trial_protocol():
     dataset.val_mask = np.array([False, False, True, True, False, False])
     dataset.test_mask = np.array([False, False, False, False, True, True])
     generator = MagicMock()
-    generator.prepare_result.return_value = [dataset]
+    generator.generate.return_value = [dataset]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     saved = service.execute(
         SaveDatasetSplitCommand(

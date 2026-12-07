@@ -146,7 +146,7 @@ def test_individual_subject_folds_finish_and_reload_from_nested_output(
         [DataSplitter(SplitByType.TRIAL, "5", SplitUnit.KFOLD, True)],
         seed=173,
     )
-    datasets = DatasetGenerator(epochs, config).prepare_result()
+    datasets = DatasetGenerator(epochs, config).generate()
     assert len(datasets) == 15
     monkeypatch.chdir(tmp_path)
     output = tmp_path / ("o" * (145 - len(str(tmp_path)) - 1))
@@ -226,7 +226,6 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     for left, right in combinations(split_indices.values(), 2):
         assert left.isdisjoint(right)
     assert set().union(*split_indices.values()) == set(range(len(EXPECTED_CLASSES)))
-    assert not dataset.get_remaining_mask().any()
 
     output_root = tmp_path / "training-output"
     option = TrainingOption(

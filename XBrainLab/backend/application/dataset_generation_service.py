@@ -39,7 +39,7 @@ from .pipeline_transaction import (
     PipelineStateTransaction,
 )
 from .results import ErrorType
-from .state import DatasetSplitLifecycle
+from .state import DatasetSplitLifecycle, DatasetStateSnapshot
 from .training_runtime import is_stale_pipeline_boundary_error
 
 HandlerResult = str | tuple[str, dict[str, Any]]
@@ -251,7 +251,6 @@ class DatasetGenerationCommandService:
             if replacement_required
             else _DatasetReplacementMode.CREATE
         )
-        speculative_snapshot = self._pipeline_transaction.capture()
         candidate_publication: DatasetPublicationSnapshot | None = None
         self._materializing_key = (epoch_revision, saved.fingerprint)
         try:
@@ -292,7 +291,7 @@ class DatasetGenerationCommandService:
                 required_empty_splits=required_empty_splits,
             )
             candidate_publication = replace(
-                self._pipeline_transaction.capture_dataset_publication(),
+                previous_publication,
                 datasets=tuple(datasets),
                 dataset_generator=generator,
             )
@@ -305,7 +304,6 @@ class DatasetGenerationCommandService:
             )
         finally:
             self._materializing_key = None
-            self._pipeline_transaction.restore(speculative_snapshot)
 
         if blocking_issues:
             bounded_audit = self._bounded_audit(audit)
@@ -590,10 +588,7 @@ class DatasetGenerationCommandService:
 
     @staticmethod
     def _prepare_datasets(generator: Any) -> list[Any]:
-        prepare_result = getattr(generator, "prepare_result", None)
-        if not callable(prepare_result):
-            raise RuntimeError("Dataset generator cannot prepare a speculative result.")
-        prepared = prepare_result()
+        prepared = generator.generate()
         if not isinstance(prepared, list):
             raise RuntimeError("Dataset generator returned an invalid prepared result.")
         return list(prepared)
@@ -638,22 +633,14 @@ class DatasetGenerationCommandService:
             return {}
         return deepcopy(active.summary)
 
-    def dataset_split_state(self, datasets: list[Any]) -> dict[str, Any]:
+    def dataset_split_state(self, datasets: list[Any]) -> DatasetStateSnapshot:
         """Return detached saved/materialized state for ApplicationService snapshots."""
         epoch_revision = self._observe_epoch()
         saved = self._saved_split
         if saved is None or saved.epoch_revision != epoch_revision:
-            return {
-                "split_spec_saved": False,
-                "split_specification": {},
-                "split_specification_fingerprint": None,
-                "split_epoch_revision": None,
-                "split_preview_summary": {},
-                "split_lifecycle": DatasetSplitLifecycle.UNCONFIGURED,
-                "split_materialized": False,
-                "active_split_summary": self.active_split_summary(datasets),
-                "last_split_attempt": {},
-            }
+            return DatasetStateSnapshot(
+                active_split_summary=self.active_split_summary(datasets)
+            )
         materialized = self._active_matches(
             fingerprint=saved.fingerprint,
             epoch_revision=saved.epoch_revision,
@@ -666,17 +653,17 @@ class DatasetGenerationCommandService:
             lifecycle = DatasetSplitLifecycle.FAILED
         elif materialized:
             lifecycle = DatasetSplitLifecycle.VERIFIED
-        return {
-            "split_spec_saved": True,
-            "split_specification": saved.specification.to_payload(),
-            "split_specification_fingerprint": saved.fingerprint,
-            "split_epoch_revision": saved.epoch_revision,
-            "split_preview_summary": deepcopy(saved.preview_summary),
-            "split_lifecycle": lifecycle,
-            "split_materialized": materialized,
-            "active_split_summary": self.active_split_summary(datasets),
-            "last_split_attempt": deepcopy(self._last_split_attempt),
-        }
+        return DatasetStateSnapshot(
+            split_spec_saved=True,
+            split_specification=saved.specification.to_payload(),
+            split_specification_fingerprint=saved.fingerprint,
+            split_epoch_revision=saved.epoch_revision,
+            split_preview_summary=deepcopy(saved.preview_summary),
+            split_lifecycle=lifecycle,
+            split_materialized=materialized,
+            active_split_summary=self.active_split_summary(datasets),
+            last_split_attempt=deepcopy(self._last_split_attempt),
+        )
 
     def _specification_from_command(
         self,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
@@ -25,25 +24,23 @@ class QueryStateCommandService:
         *,
         dataset: DatasetDetachedReadPort,
         state_builder: StateSnapshotService,
-        get_state: Callable[[], ApplicationStateSnapshot],
     ) -> None:
         self.dataset = dataset
         self.state_builder = state_builder
-        self.get_state = get_state
 
     def handle_query_state(
         self,
         command: Command,
         *,
-        state: ApplicationStateSnapshot | None = None,
+        state: ApplicationStateSnapshot,
     ) -> HandlerResult:
         if not isinstance(command, QueryStateCommand):
             raise TypeError("Invalid command for query_state")
 
         query = str(command.query or "state").lower()
-        if query == "state":
+        if query in {"state", "data_summary"}:
             raise PreconditionError(
-                "State queries must use ApplicationService publication routing.",
+                "Published queries must use ApplicationService publication routing.",
             )
         if query == "data_lists":
             loaded_rows = self.dataset.get_loaded_data_rows()
@@ -84,13 +81,7 @@ class QueryStateCommandService:
                     "targets": rows,
                 },
             )
-        if query == "data_summary":
-            state = state if state is not None else self.get_state()
-            return "Dataset summary ready.", self.state_builder.data_summary_from_state(
-                state,
-            )
         if query == "preprocess_diagnostics":
-            state = state if state is not None else self.get_state()
             return (
                 "Preprocess diagnostics ready.",
                 dict(state.preprocessed.diagnostics),

@@ -2571,7 +2571,7 @@ def test_saliency_render_rejects_a_commit_that_crosses_the_copy_barrier(
 
     from XBrainLab.backend.application import saliency_render
 
-    original_copy = saliency_render._copy_array_readonly
+    original_copy = saliency_render.readonly_array
     commit_count = 0
 
     def commit_during_first_copy(value):
@@ -2583,7 +2583,7 @@ def test_saliency_render_rejects_a_commit_that_crosses_the_copy_barrier(
 
     monkeypatch.setattr(
         saliency_render,
-        "_copy_array_readonly",
+        "readonly_array",
         commit_during_first_copy,
     )
 
@@ -2609,6 +2609,8 @@ def test_saliency_render_arrays_are_readonly_and_detached() -> None:
     copied = render.data.saliency_by_class[0]
 
     assert copied.flags.writeable is False
+    with pytest.raises(ValueError):
+        copied.setflags(write=True)
     with pytest.raises(ValueError):
         source_record.gradient[0].fill(9.0)
     assert np.all(copied == 1.0)

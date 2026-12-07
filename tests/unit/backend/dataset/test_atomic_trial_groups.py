@@ -187,7 +187,6 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
 ) -> None:
     """A real generator must cooperate with cancellation at a bounded scope edge."""
     epoch_data = _multi_subject_kfold_epochs()
-    initial_sequence = Dataset.SEQ
     generator = DatasetGenerator(
         epoch_data,
         DataSplittingConfig(
@@ -197,23 +196,22 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
             [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.NUMBER)],
         ),
     )
-    original_handle = generator.handle
+    original_validate = generator._validate_partition
     completed_scopes = 0
 
     def interrupt_after_first_scope(*args, **kwargs) -> None:
         nonlocal completed_scopes
-        original_handle(*args, **kwargs)
+        original_validate(*args, **kwargs)
         completed_scopes += 1
         generator.set_interrupt()
 
-    monkeypatch.setattr(generator, "handle", interrupt_after_first_scope)
+    monkeypatch.setattr(generator, "_validate_partition", interrupt_after_first_scope)
 
     with pytest.raises(KeyboardInterrupt):
         generator.generate()
 
     assert completed_scopes == 1
     assert generator.datasets == []
-    assert initial_sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])

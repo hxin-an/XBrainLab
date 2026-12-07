@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.application import saliency_render
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.saliency_render import (
     SaliencyCrossFoldIdentity,
@@ -265,7 +264,6 @@ def _manual_geometry_publisher(
 @pytest.mark.parametrize("normalize", [False, True])
 @pytest.mark.parametrize("scale", [0.0, 2.0])
 def test_single_run_render_preserves_values_and_detaches_source(
-    monkeypatch: pytest.MonkeyPatch,
     normalize: bool,
     scale: float,
 ) -> None:
@@ -274,15 +272,6 @@ def test_single_run_render_preserves_values_and_detaches_source(
         np.full((1, 4, 4), scale / 2, dtype=np.float32),
     )
     publisher, identity = _manual_geometry_publisher((), values=values)
-    copied_bytes: list[int] = []
-    original_copy = saliency_render._copy_array_readonly
-
-    def counted_copy(value: np.ndarray) -> np.ndarray:
-        copied_bytes.append(value.nbytes)
-        return original_copy(value)
-
-    monkeypatch.setattr(saliency_render, "_copy_array_readonly", counted_copy)
-
     render = publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -293,15 +282,14 @@ def test_single_run_render_preserves_values_and_detaches_source(
     )
 
     assert render.data.normalized is normalize
-    assert sum(copied_bytes) == (
-        0 if normalize else sum(value.nbytes for value in values)
-    )
     for index, source in enumerate(values):
         result = render.data.saliency_by_class[index]
         expected = source / scale if normalize and scale else source
         np.testing.assert_array_equal(result, expected)
         assert result.dtype == np.float32
         assert not result.flags.writeable
+        with pytest.raises(ValueError):
+            result.setflags(write=True)
         assert not np.shares_memory(result, source)
         source.fill(999)
         assert not np.any(result == 999)
@@ -652,9 +640,7 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     assert [holder._run.record.validation_calls for holder in holders] == [1, 1]
 
 
-def test_cross_fold_render_does_not_recopy_owned_pooled_arrays(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_cross_fold_render_keeps_immutable_shared_storage() -> None:
     holders = _fold_holders()
     choice = build_saliency_cross_fold_choices(holders)[0]
     boundary = TrainingReadBoundary.no_trainer()
@@ -677,20 +663,6 @@ def test_cross_fold_render_does_not_recopy_owned_pooled_arrays(
         get_publication=lambda: publication,
         capture_training_boundary=lambda: boundary,
     )
-    copy_calls = 0
-
-    def _count_copy(value: object) -> np.ndarray:
-        nonlocal copy_calls
-        copy_calls += 1
-        copied = np.array(value, copy=True)
-        copied.setflags(write=False)
-        return copied
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.saliency_render._copy_array_readonly",
-        _count_copy,
-    )
-
     render = publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -699,11 +671,14 @@ def test_cross_fold_render_does_not_recopy_owned_pooled_arrays(
         )
     )
 
-    assert copy_calls == 0
-    assert all(
-        values.flags.owndata and not values.flags.writeable
-        for values in render.data.saliency_by_class.values()
-    )
+    for key, values in render.data.saliency_by_class.items():
+        second_read = render.data.saliency_by_class[key]
+        assert np.shares_memory(values, second_read)
+        with pytest.raises(ValueError):
+            values.setflags(write=True)
+        original_shape = values.shape
+        values.shape = (values.size,)
+        assert render.data.saliency_by_class[key].shape == original_shape
 
 
 def test_cross_fold_request_identity_requires_canonical_distinct_folds() -> None:
@@ -744,6 +719,15 @@ def test_normalize_saliency_store_preserves_float32_storage() -> None:
     assert {values.dtype for values in normalized.values()} == {np.dtype(np.float32)}
     np.testing.assert_allclose(normalized[0], [[[-0.5, 0.25]]])
     np.testing.assert_allclose(normalized[1], [[[1.0, -0.25]]])
+
+
+def test_normalizing_strided_signed_integer_extrema_preserves_scale_and_immutable_bytes():
+    source = np.array([[-32768, 7, 16384, 8]], dtype=np.int16)[:, ::2]
+    values = _normalize_saliency_store({0: source})[0]
+    np.testing.assert_array_equal(values, [[-1.0, 0.5]])
+    assert isinstance(values.base, bytes)
+    with pytest.raises(ValueError):
+        values.setflags(write=True)
 
 
 def test_normalized_render_publication_preserves_source_and_global_scale() -> None:

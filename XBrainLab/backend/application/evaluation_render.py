@@ -33,6 +33,7 @@ from .owned_work import (
     OwnedOperationCancelledError,
     owned_work_checkpoint,
 )
+from .render_arrays import readonly_array
 from .training_runtime import TrainingProjectionReadPort
 from .view_publication import ApplicationViewPublication
 
@@ -148,14 +149,6 @@ class EvaluationRenderRequest:
 
 MetricScalar = int | float
 EvaluationMetrics = Mapping[int | str, Mapping[str, MetricScalar]]
-
-
-def _copy_array_readonly(value: Any) -> np.ndarray:
-    source = np.asarray(value)
-    if source.dtype.hasobject:
-        raise TypeError("Evaluation render arrays must not contain Python objects")
-    immutable_buffer = source.tobytes(order="C")
-    return np.frombuffer(immutable_buffer, dtype=source.dtype).reshape(source.shape)
 
 
 def _metric_scalar(value: Any) -> MetricScalar:
@@ -322,9 +315,9 @@ class EvaluationRenderData:
 
     def __post_init__(self) -> None:
         owned_work_checkpoint("Copying evaluation labels")
-        labels = _copy_array_readonly(self.labels)
+        labels = readonly_array(self.labels, field_name="Evaluation render arrays")
         owned_work_checkpoint("Copying evaluation predictions")
-        outputs = _copy_array_readonly(self.outputs)
+        outputs = readonly_array(self.outputs, field_name="Evaluation render arrays")
         if labels.ndim != 1:
             raise ValueError("Evaluation labels must be one-dimensional")
         if outputs.ndim != 2:

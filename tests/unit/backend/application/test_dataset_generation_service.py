@@ -20,7 +20,6 @@ from XBrainLab.backend.application.dataset_generation_service import (
 )
 from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
 from XBrainLab.backend.application.results import ErrorType
-from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import EpochWindowProvenance
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.splitting.config import DataSplittingConfig
@@ -212,7 +211,7 @@ class _Generator:
         self.before_prepare = before_prepare
         self.prepare_count = 0
 
-    def prepare_result(self) -> list[Any]:
+    def generate(self) -> list[Any]:
         self.prepare_count += 1
         if self.before_prepare is not None:
             self.before_prepare()
@@ -545,7 +544,7 @@ def test_failed_split_audit_snapshot_diagnostics_are_bounded(
     service.handle_save_dataset_split(SaveDatasetSplitCommand(split_strategy="trial"))
     with pytest.raises(ApplicationError):
         service.prepare_saved_split_candidate()
-    snapshot = service.dataset_split_state([])["last_split_attempt"]["audit"]
+    snapshot = service.dataset_split_state([]).last_split_attempt["audit"]
 
     assert len(snapshot["issues"]) == 20
     assert snapshot["truncated_issue_count"] == 10
@@ -553,66 +552,28 @@ def test_failed_split_audit_snapshot_diagnostics_are_bounded(
     assert all(len(issue["details"]["samples"]) == 10 for issue in snapshot["issues"])
 
 
-def test_failed_split_audit_restores_dataset_sequence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_split_preparation_cannot_restore_superseded_epochs(monkeypatch) -> None:
     service, study, _training = _service()
-    shared_epoch = SimpleNamespace()
-    study.data_manager.epoch_data = shared_epoch
-    monkeypatch.setattr(Dataset, "SEQ", 41)
-    candidate = _Dataset(
-        train=[True, False, False],
-        val=[False, False, False],
-        test=[False, True, False],
-    )
-
-    def mutate_shared_generation_state() -> None:
-        Dataset.SEQ = 1
-
-    generator = _Generator(
-        [candidate],
-        before_prepare=mutate_shared_generation_state,
-    )
-    monkeypatch.setattr(study, "get_datasets_generator", lambda _config: generator)
-
-    service.handle_save_dataset_split(SaveDatasetSplitCommand(split_strategy="trial"))
-    with pytest.raises(ApplicationError):
-        service.prepare_saved_split_candidate()
-
-    assert Dataset.SEQ == 41
-
-
-def test_successful_split_commit_publishes_dataset_sequence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, study, _training = _service()
-    shared_epoch = SimpleNamespace()
-    study.data_manager.epoch_data = shared_epoch
-    monkeypatch.setattr(Dataset, "SEQ", 41)
+    old_epochs = object()
+    new_epochs = object()
+    study.data_manager.epoch_data = old_epochs
     replacement = _Dataset(
         train=[True, True, False, False],
         val=[False, False, True, False],
         test=[False, False, False, True],
     )
-
-    def publish_candidate_sequence() -> None:
-        Dataset.SEQ = 3
-
     generator = _Generator(
         [replacement],
-        before_prepare=publish_candidate_sequence,
+        before_prepare=lambda: setattr(study.data_manager, "epoch_data", new_epochs),
     )
     monkeypatch.setattr(study, "get_datasets_generator", lambda _config: generator)
-
     service.handle_save_dataset_split(SaveDatasetSplitCommand(split_strategy="trial"))
+
     candidate = service.prepare_saved_split_candidate()
-
-    assert Dataset.SEQ == 41
-
-    service.commit_prepared_split(candidate)
-
-    assert study.data_manager.datasets == [replacement]
-    assert Dataset.SEQ == 3
+    assert study.data_manager.epoch_data is new_epochs
+    with pytest.raises(ApplicationError):
+        service.commit_prepared_split(candidate)
+    assert not study.data_manager.datasets
 
 
 def test_failed_deferred_audit_preserves_concrete_saliency_terminal_state() -> None:

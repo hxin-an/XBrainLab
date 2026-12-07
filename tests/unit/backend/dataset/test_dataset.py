@@ -18,7 +18,6 @@ def test_dataset(
     epochs,  # noqa: F811
 ):
     config = DataSplittingConfig(TrainingType.IND, False, [], [])
-    Dataset.SEQ = 0
     dataset = Dataset(epochs, config)
 
     assert dataset.get_epoch_data() == epochs
@@ -28,7 +27,6 @@ def test_dataset(
     dataset.set_name("test")
     assert dataset.get_name() == "test"
 
-    assert dataset.get_remaining_mask().all()
     assert dataset.get_train_len() == 0
     assert dataset.get_val_len() == 0
     assert dataset.get_test_len() == 0
@@ -45,15 +43,12 @@ def test_dataset_set_test_mask(
     # set test
     mask[:3] = True
     dataset.set_test(mask)
-    assert sum(dataset.get_remaining_mask()) == (total - 3)
 
     # set val
     mask[3:9] = True
     dataset.set_val(mask)
-    assert sum(dataset.get_remaining_mask()) == (total - 9)
     # set train
     dataset.set_remaining_to_train()
-    assert not dataset.get_remaining_mask().any()
 
     assert dataset.get_train_len() == (total - 9)
     assert dataset.get_val_len() == 6
@@ -80,14 +75,16 @@ def test_dataset_resource_fingerprint_revision_tracks_split_mutations(
         assert dataset.get_resource_fingerprint_revision() == expected_revision
 
 
-def test_dataset_set_remaining_by_subject_idx(
+def test_dataset_keeps_its_fold_scope_when_caller_reuses_the_mask(
     epochs,  # noqa: F811
 ):
     config = DataSplittingConfig(TrainingType.IND, False, [], [])
-    dataset = Dataset(epochs, config)
-    dataset.set_remaining_by_subject_idx(0)
-    assert dataset.get_remaining_mask()[: block_size * len(session_list)].all()
-    assert not dataset.get_remaining_mask()[block_size * len(session_list) :].any()
+    scope = epochs.pick_subject_mask_by_idx(0)
+    expected = scope.copy()
+    dataset = Dataset(epochs, config, scope=scope)
+    scope[:] = True
+    dataset.set_remaining_to_train()
+    np.testing.assert_array_equal(dataset.train_mask, expected)
 
 
 subject_count = block_size * len(session_list)
@@ -106,7 +103,6 @@ def test_dataset_get_data(
     mask[subject_count : subject_count * 2] = True
     dataset.set_val(mask)
 
-    dataset.set_remaining_by_subject_idx(2)
     dataset.set_remaining_to_train()
 
     expected_labels = np.tile(np.arange(n_class).repeat(n_trial), len(session_list))

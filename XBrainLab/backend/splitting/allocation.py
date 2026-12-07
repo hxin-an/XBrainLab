@@ -1,6 +1,6 @@
 """Dataset generator module for creating train/val/test splits from epoch data."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from itertools import islice, product
 from typing import NoReturn
 from uuid import uuid4
@@ -26,98 +26,36 @@ MAX_PAIRED_LOCAL_REPAIR_ATTEMPTS = 256
 
 
 class DatasetGenerator:
-    """Generator for creating datasets from epoch data and splitting configuration.
+    """Publish the reviewed folds only after every training scope succeeds."""
 
-    Orchestrates the full dataset generation pipeline including test/validation
-    splitting, cross-validation fold management, and Individual/Full schemes.
-
-    Attributes:
-        epoch_data: Epoch data to be split.
-        config: Splitting configuration defining train/val/test partitioning.
-        datasets: List of generated datasets.
-        interrupted: Whether the dataset generation was interrupted.
-        preview_failed: Whether the preview generation failed.
-
-    """
-
-    def __init__(
-        self,
-        epoch_data: Epochs,
-        config: DataSplittingConfig,
-        datasets: list[Dataset] | None = None,
-    ):
-        """Initialize the dataset generator.
-
-        Args:
-            epoch_data: Epoch data to split into datasets.
-            config: Splitting configuration for partitioning.
-            datasets: Initial list of datasets. Must be empty or None.
-
-        Raises:
-            ValueError: If datasets list is non-empty.
-
-        """
+    def __init__(self, epoch_data: Epochs, config: DataSplittingConfig):
         validate_type(epoch_data, Epochs, "epoch_data")
         validate_type(config, DataSplittingConfig, "config")
-        if datasets is None:
-            datasets = []
-        elif len(datasets) != 0:
-            raise ValueError("Initial datasets list must be empty or None")
         self.epoch_data = epoch_data
         self.config = config
-
-        self.datasets = datasets
+        self.datasets: list[Dataset] = []
         self.interrupted = False
         self.preview_failed = False
-        self.done = False
 
-    def handle_ind(self) -> None:
-        """Wrapper for generating datasets for individual scheme.
-        Called by :func:`generate`.
-        """
-        subject_names = [
-            self.epoch_data.get_subject_name(subject_idx)
-            for subject_idx in range(len(self.epoch_data.get_subject_index_list()))
-        ]
-        for subject_name in subject_names:
-            validate_filesystem_metadata(subject_name, field="subject metadata")
+    def _generate_folds(self) -> Iterator[Dataset]:
+        if self.config.train_type == TrainingType.FULL:
+            scope = np.ones(self.epoch_data.get_data_length(), dtype=bool)
+            yield from self._folds_for_scope("Fold", scope)
+        elif self.config.train_type == TrainingType.IND:
+            for subject_idx in self.epoch_data.get_subject_index_list():
+                self._raise_if_interrupted()
+                name = self.epoch_data.get_subject_name(subject_idx)
+                validate_filesystem_metadata(name, field="subject metadata")
+                scope = self.epoch_data.pick_subject_mask_by_idx(subject_idx)
+                yield from self._folds_for_scope(f"Subject-{name}", scope)
+        else:
+            raise NotImplementedError
 
-        for subject_idx, subject_name in enumerate(subject_names):
-            self._raise_if_interrupted()
-            name_prefix = f"Subject-{subject_name}"
-
-            def hook(dataset, subject_idx=subject_idx):
-                dataset.set_remaining_by_subject_idx(subject_idx)
-
-            self.handle(name_prefix, hook)
-
-    def handle_full(self) -> None:
-        """Wrapper for generating datasets for full scheme.
-        Called by :func:`generate`.
-        """
-        name_prefix = "Fold"
-        self.handle(name_prefix)
-
-    def handle(self, name_prefix: str, dataset_hook: Callable | None = None) -> None:
-        """Generate datasets for a given name prefix and optional hook.
-
-        Creates one or more datasets depending on whether cross-validation
-        is enabled. Each dataset is split into test, validation, and train
-        partitions.
-
-        Args:
-            name_prefix: Prefix for naming generated datasets (e.g. ``"Fold"``).
-            dataset_hook: Optional callable applied to each dataset before
-                splitting, used to filter epochs for specific schemes
-                (e.g. restricting to a single subject).
-
-        """
+    def _folds_for_scope(
+        self, name_prefix: str, scope: np.ndarray
+    ) -> Iterator[Dataset]:
+        """Materialize every fold within a single training scope."""
         self._raise_if_interrupted()
-        scope = np.ones(self.epoch_data.get_data_length(), dtype=bool)
-        if dataset_hook is not None:
-            probe = Dataset(self.epoch_data, self.config)
-            dataset_hook(probe)
-            scope = probe.get_remaining_mask()
         if not scope.any():
             raise ValueError("Split scope is empty")
         test_splitter = self.config.test_rule
@@ -135,7 +73,8 @@ class DatasetGenerator:
             raise ValueError("Validation must use the same or a finer unit than Test")
         scopes = (
             [scope]
-            if test_splitter.split_type == SplitByType.SUBJECT
+            if self.config.train_type == TrainingType.IND
+            or test_splitter.split_type == SplitByType.SUBJECT
             else self._subject_scopes(scope)
         )
         combined_folds: list[tuple[np.ndarray, np.ndarray]] = []
@@ -157,18 +96,16 @@ class DatasetGenerator:
         )
         for group_idx, (test_mask, validation_mask) in enumerate(combined_folds):
             self._raise_if_interrupted()
-            dataset = Dataset(self.epoch_data, self.config)
+            dataset = Dataset(self.epoch_data, self.config, scope=scope)
             dataset.set_name(f"{name_prefix}_{group_idx}")
             if cross_validation_cohort_id is not None:
                 dataset.set_cross_validation_cohort_id(cross_validation_cohort_id)
-            if dataset_hook:
-                dataset_hook(dataset)
             dataset.set_test(test_mask)
             if validation_mask.any():
                 dataset.set_val(validation_mask)
             dataset.set_remaining_to_train()
             self._validate_partition(dataset, scope)
-            self.datasets.append(dataset)
+            yield dataset
 
     def _subject_scopes(self, scope: np.ndarray) -> Iterator[np.ndarray]:
         subjects = self.epoch_data.get_subject_list()
@@ -637,54 +574,23 @@ class DatasetGenerator:
             raise ValueError("Training split is missing one or more classes")
 
     def generate(self) -> list[Dataset]:
-        """Execute the dataset generation pipeline.
-
-        Delegates to the appropriate handler based on the training type
-        (individual or full-data scheme).
-
-        Returns:
-            List of generated datasets.
-
-        Raises:
-            ValueError: If the generator is not clean or no datasets were created.
-            NotImplementedError: If an unsupported training type is encountered.
-
-        """
-        if not self.is_clean():
+        """Return a complete split, or retain the empty result on failure."""
+        if self.preview_failed:
             raise ValueError(
-                "Dataset generation is not clean. Reset the generator and try again.",
+                "Dataset generation is not clean. Reset the generator and try again."
             )
-        if self.datasets:
-            return self.datasets
-        committed_datasets = self.datasets
-        pending_datasets: list[Dataset] = []
-        initial_dataset_sequence = Dataset.SEQ
-        self.datasets = pending_datasets
-        try:
-            Dataset.SEQ = 0
-            self._raise_if_interrupted()
-            self._populate_pending_datasets()
-        except BaseException:
-            self.datasets = committed_datasets
-            Dataset.SEQ = initial_dataset_sequence
-            self.preview_failed = True
-            raise
-        else:
-            committed_datasets.extend(pending_datasets)
-            self.datasets = committed_datasets
-
-        return self.datasets
-
-    def _populate_pending_datasets(self) -> None:
-        """Populate the transaction-local dataset list or fail before commit."""
-        if self.config.train_type == TrainingType.IND:
-            self.handle_ind()
-        elif self.config.train_type == TrainingType.FULL:
-            self.handle_full()
-        else:
-            raise NotImplementedError
         if not self.datasets:
-            raise ValueError("No datasets were generated.")
+            try:
+                self._raise_if_interrupted()
+                folds = list(self._generate_folds())
+                self._raise_if_interrupted()
+                if not folds:
+                    raise ValueError("No datasets were generated.")  # noqa: TRY301
+            except BaseException:
+                self.preview_failed = True
+                raise
+            self.datasets = folds
+        return self.datasets
 
     def set_interrupt(self) -> None:
         """Set the interrupt flag to break the dataset generation."""
@@ -695,32 +601,3 @@ class DatasetGenerator:
         """Stop at bounded allocation boundaries after an owner cancellation."""
         if self.interrupted:
             raise KeyboardInterrupt
-
-    def prepare_result(self) -> list:
-        """Generate datasets and filter out unselected ones.
-
-        Returns:
-            List of selected datasets.
-
-        Raises:
-            ValueError: If no valid datasets remain after filtering.
-
-        """
-        self.generate()
-        # Filter out unselected datasets efficiently
-        self.datasets = [d for d in self.datasets if d.is_selected]
-
-        # check if dataset is empty
-        if len(self.datasets) == 0:
-            raise ValueError("No valid dataset is generated")
-        self.done = True
-        return self.datasets
-
-    def is_clean(self) -> bool:
-        """Check whether the generator is in a clean state for generation.
-
-        Returns:
-            True if the generator has completed or has not been interrupted.
-
-        """
-        return self.done or (not self.interrupted and not self.preview_failed)

@@ -118,9 +118,7 @@ def _dataset_descriptor(dataset: Any, *, index: int) -> dict[str, Any]:
         "index": index,
         "type": _type_name(dataset),
         "object_id": id(dataset),
-        "dataset_id": getattr(dataset, "dataset_id", None),
         "name": _safe_call(dataset, "get_name"),
-        "selected": getattr(dataset, "is_selected", None),
         "revision": _resource_fingerprint_revision(dataset),
         "epoch": {
             "type": _type_name(epoch_data),

@@ -972,7 +972,7 @@ def test_recommendation_preserves_only_manual_fields_across_split_transition(
     materialized.train_mask[:8] = True
     materialized.test_mask[8:] = True
     generator = MagicMock()
-    generator.prepare_result.return_value = [materialized]
+    generator.generate.return_value = [materialized]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -1019,7 +1019,7 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
 
     dataset = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [dataset]
+    generator.generate.return_value = [dataset]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -1067,13 +1067,13 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
 
     assert first.ok is True
     assert second.ok is True
-    assert generator.prepare_result.call_count == 1
+    assert generator.generate.call_count == 1
     assert audit_calls == 1
     assert first.diagnostics["split_preparation"]["materialized"] is True
     assert second.diagnostics["split_preparation"]["cache_reused"] is True
     assert unchanged.ok is True
     assert unchanged.state.dataset.split_materialized is True
-    assert direct_state["split_materialized"] is True
+    assert direct_state.split_materialized is True
     assert (
         first_snapshot.dataset.active_split_summary
         == second_snapshot.dataset.active_split_summary
@@ -1097,7 +1097,7 @@ def test_changed_split_spec_invalidates_materialized_masks_without_regeneration(
     )
     _configure_training(service)
     generator = MagicMock()
-    generator.prepare_result.return_value = [_materialized_dataset(epoch)]
+    generator.generate.return_value = [_materialized_dataset(epoch)]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -1131,7 +1131,7 @@ def test_changed_split_spec_invalidates_materialized_masks_without_regeneration(
     assert changed.state.dataset.active_split_summary == previous_summary
     assert service.study.datasets == previous_datasets
     assert service.study.training_manager.trainer is previous_trainer
-    assert generator.prepare_result.call_count == 1
+    assert generator.generate.call_count == 1
 
 
 def test_train_blocks_existing_datasets_without_saved_split_specification(
@@ -1262,7 +1262,7 @@ def test_commands_save_split_then_train_materializes_once(
 ) -> None:
     service, epoch = service_factory()
     generator = MagicMock()
-    generator.prepare_result.return_value = [_materialized_dataset(epoch)]
+    generator.generate.return_value = [_materialized_dataset(epoch)]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -1293,7 +1293,7 @@ def test_commands_save_split_then_train_materializes_once(
     assert saved.state.dataset.available is False
     assert configured.ok is True
     assert trained.ok is True
-    assert generator.prepare_result.call_count == 1
+    assert generator.generate.call_count == 1
 
 
 def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_state(
@@ -1322,7 +1322,7 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
 
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     issues = [
         SimpleNamespace(
@@ -1414,7 +1414,7 @@ def test_training_resource_block_preserves_active_dataset_and_trainer(
     )
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock()
     monkeypatch.setattr(
@@ -1436,7 +1436,7 @@ def test_training_resource_block_preserves_active_dataset_and_trainer(
     assert result.diagnostics["resource_preflight"]["dataset_ids"] == [id(candidate)]
     assert service.study.datasets[0] is old_dataset
     assert service.study.training_manager.trainer is old_trainer
-    assert generator.prepare_result.call_count == 1
+    assert generator.generate.call_count == 1
     assert service.dataset_generation.discard_prepared_split() is False
     service.training.start_training.assert_not_called()
 
@@ -1453,7 +1453,7 @@ def test_training_start_failure_restores_active_dataset_trainer_and_history(
 
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     failed_replacement_trainer = MagicMock(name="failed_replacement_trainer")
 
@@ -1500,7 +1500,7 @@ def test_split_commit_cleanup_failure_restores_trainer_and_dataset(
     old_generator = service.study.data_manager.dataset_generator
     candidate_dataset = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate_dataset]
+    generator.generate.return_value = [candidate_dataset]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     candidate = service.dataset_generation.prepare_saved_split_candidate()
     original_clean = old_trainer.clean
@@ -1639,7 +1639,7 @@ def test_training_restart_failure_restores_verified_split_history(
     _save_split_and_configure_training(service, epoch)
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     monkeypatch.setattr(
         "XBrainLab.backend.application.training_service.check_training_resource_preflight",
@@ -1692,7 +1692,7 @@ def test_real_append_restart_failure_removes_only_new_training_plans(
     _save_split_and_configure_training(service, epoch)
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     monkeypatch.setattr(
         "XBrainLab.backend.application.training_service.check_training_resource_preflight",
@@ -1740,7 +1740,7 @@ def test_cleanup_failure_keeps_candidate_dataset_and_trainer_paired(
     )
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     failed_trainer = MagicMock(name="failed_trainer")
     failed_trainer.clean.side_effect = RuntimeError("cleanup failed")
@@ -1778,7 +1778,7 @@ def test_training_resource_warning_and_cancel_preserve_active_identity(
     old_dataset, old_trainer, history = _install_existing_training_state(service, epoch)
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock()
     monkeypatch.setattr(
@@ -1830,7 +1830,7 @@ def test_training_resource_warning_and_cancel_preserve_active_identity(
     assert state_after_warning.dataset.split_materialized is False
     assert state_after_cancel.dataset.active_split_summary == active_summary_before
     assert state_after_cancel.dataset.split_materialized is False
-    assert generator.prepare_result.call_count == 2
+    assert generator.generate.call_count == 2
     service.training.start_training.assert_not_called()
 
 
@@ -1845,7 +1845,7 @@ def test_confirmed_resource_retry_reuses_candidate_and_commits_once(
     )
     candidate = _materialized_dataset(epoch)
     generator = MagicMock()
-    generator.prepare_result.return_value = [candidate]
+    generator.generate.return_value = [candidate]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -1877,7 +1877,7 @@ def test_confirmed_resource_retry_reuses_candidate_and_commits_once(
 
     assert warning.failed is True
     assert confirmed.ok is True
-    assert generator.prepare_result.call_count == 1
+    assert generator.generate.call_count == 1
     assert commit.call_count == 1
     assert service.study.datasets[0] is candidate
     assert service.study.training_manager.trainer is not old_trainer

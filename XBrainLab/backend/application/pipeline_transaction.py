@@ -22,7 +22,6 @@ class PipelineStateSnapshot:
     datasets: tuple[Any, ...]
     dataset_generator: Any | None
     dataset_locked: bool
-    dataset_sequence: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +35,6 @@ class PipelineStateIdentity:
     datasets: tuple[int, ...]
     dataset_generator: int | None
     dataset_locked: bool
-    dataset_sequence: int
 
     @classmethod
     def from_snapshot(cls, snapshot: PipelineStateSnapshot) -> PipelineStateIdentity:
@@ -56,7 +54,6 @@ class PipelineStateIdentity:
                 else id(snapshot.dataset_generator)
             ),
             dataset_locked=snapshot.dataset_locked,
-            dataset_sequence=snapshot.dataset_sequence,
         )
 
 
@@ -67,7 +64,6 @@ class DatasetPublicationSnapshot:
     datasets: tuple[Any, ...]
     dataset_generator: Any | None
     dataset_locked: bool
-    dataset_sequence: int
     epoch_data: Any | None
 
 
@@ -87,7 +83,6 @@ class PipelineStateTransaction:
         data_manager = self._study.data_manager
         backup = getattr(data_manager, "backup_loaded_data_list", None)
         epoch_data = getattr(data_manager, "epoch_data", None)
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
 
         return PipelineStateSnapshot(
             loaded_data=tuple(getattr(data_manager, "loaded_data_list", []) or []),
@@ -99,18 +94,10 @@ class PipelineStateTransaction:
             datasets=tuple(getattr(data_manager, "datasets", []) or []),
             dataset_generator=getattr(data_manager, "dataset_generator", None),
             dataset_locked=bool(getattr(data_manager, "dataset_locked", False)),
-            dataset_sequence=int(Dataset.SEQ),
         )
 
     def restore(self, snapshot: PipelineStateSnapshot) -> None:
         """Restore previously captured data without rewriting training runtime."""
-        self.replace_recordings(snapshot)
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
-
-        Dataset.SEQ = snapshot.dataset_sequence
-
-    def replace_recordings(self, snapshot: PipelineStateSnapshot) -> None:
-        """Install study data while preserving the global dataset sequence."""
         data_manager = self._study.data_manager
         data_manager.loaded_data_list = list(snapshot.loaded_data)
         data_manager.backup_loaded_data_list = (
@@ -128,7 +115,7 @@ class PipelineStateTransaction:
         self,
         snapshot: DatasetPublicationSnapshot,
     ) -> None:
-        """Publish one prepared split with its dataset sequence."""
+        """Publish the prepared split for its original epoch data."""
         data_manager = self._study.data_manager
         if getattr(data_manager, "epoch_data", None) is not snapshot.epoch_data:
             raise RuntimeError(
@@ -137,19 +124,16 @@ class PipelineStateTransaction:
         data_manager.set_datasets(list(snapshot.datasets), force_update=True)
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
-        self._restore_dataset_sequence(snapshot)
 
     def capture_dataset_publication(self) -> DatasetPublicationSnapshot:
         """Capture dataset identities without copying epochs, masks, or history."""
         data_manager = self._study.data_manager
         epoch_data = getattr(data_manager, "epoch_data", None)
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
 
         return DatasetPublicationSnapshot(
             datasets=tuple(getattr(data_manager, "datasets", []) or []),
             dataset_generator=getattr(data_manager, "dataset_generator", None),
             dataset_locked=bool(getattr(data_manager, "dataset_locked", False)),
-            dataset_sequence=int(Dataset.SEQ),
             epoch_data=epoch_data,
         )
 
@@ -166,14 +150,6 @@ class PipelineStateTransaction:
         data_manager.datasets = list(snapshot.datasets)
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
-        self._restore_dataset_sequence(snapshot)
-
-    @staticmethod
-    def _restore_dataset_sequence(snapshot: DatasetPublicationSnapshot) -> None:
-        """Restore the dataset naming sequence."""
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
-
-        Dataset.SEQ = snapshot.dataset_sequence
 
     def commit_dataset_replacement(
         self,
