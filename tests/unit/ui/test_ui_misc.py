@@ -441,33 +441,48 @@ class TestDatasetActionHandler:
             "Data interpretation availability is unavailable right now.",
         )
 
-    @patch("PyQt6.QtWidgets.QFileDialog")
-    @patch("XBrainLab.ui.components.modal_presentation.show_warning")
-    def test_reload_interpretation_recipe_uses_reload_capability_gate(
-        self,
-        mock_mb,
-        mock_fd,
-        handler,
+    @pytest.mark.parametrize(
+        ("has_publication", "expected_reason"),
+        [
+            (True, "Recipe reload is unavailable."),
+            (False, "Data interpretation availability is unavailable right now."),
+        ],
+    )
+    def test_blocked_recipe_reload_explains_reason_before_file_selection(
+        self, handler, has_publication, expected_reason
     ):
         from XBrainLab.backend.application import CommandName
+        from XBrainLab.backend.application.capabilities import CommandCapability
 
-        def fake_capability(_panel, command_name):
-            if command_name == CommandName.RELOAD_INTERPRETATION_RECIPE:
-                return SimpleNamespace(
-                    enabled=False,
-                    reasons=["Recipe reload is unavailable."],
-                )
-            return SimpleNamespace(enabled=True, reasons=[])
-
-        with patch(
-            "XBrainLab.ui.application_capabilities.get_command_capability",
-            side_effect=fake_capability,
+        name = CommandName.RELOAD_INTERPRETATION_RECIPE
+        publication = (
+            SimpleNamespace(
+                generation=3,
+                effective_capabilities={
+                    name: CommandCapability(
+                        name, enabled=False, reasons=[expected_reason]
+                    )
+                },
+            )
+            if has_publication
+            else None
+        )
+        with (
+            patch(
+                "XBrainLab.ui.application_capabilities.get_application_view_publication",
+                return_value=publication,
+            ),
+            patch("PyQt6.QtWidgets.QFileDialog.getOpenFileName") as select_file,
+            patch(
+                "XBrainLab.ui.components.modal_presentation.show_warning"
+            ) as show_warning,
         ):
             handler.reload_interpretation_recipe()
 
-        mock_mb.assert_called_once()
-        assert "Recipe reload is unavailable" in mock_mb.call_args.args[2]
-        mock_fd.getOpenFileName.assert_not_called()
+        show_warning.assert_called_once_with(
+            handler.panel, "Recipe Reload Blocked", expected_reason
+        )
+        select_file.assert_not_called()
 
     def test_apply_interpretation_real_study_keeps_qt_event_loop_responsive(
         self,

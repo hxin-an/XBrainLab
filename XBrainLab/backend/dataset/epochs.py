@@ -742,15 +742,6 @@ class Epochs:
         """
         return self.label[mask]
 
-    def get_idx_list_by_mask(self, mask: np.ndarray) -> np.ndarray:
-        """Return list of epoch index of each epoch by mask.
-
-        Args:
-            mask: Mask to filter out remaining epochs. 1D np.ndarray of bool.
-
-        """
-        return self.idx[mask]
-
     def get_epoch_window_provenance(
         self,
     ) -> tuple[EpochWindowProvenance, ...]:
@@ -789,15 +780,6 @@ class Epochs:
 
         """
         return self.session_map[idx]
-
-    def get_label_name(self, idx: int) -> str:
-        """Return label name by label index.
-
-        Args:
-            idx: Label index.
-
-        """
-        return self.label_map[idx]
 
     ## get map
     def get_subject_map(self) -> dict:

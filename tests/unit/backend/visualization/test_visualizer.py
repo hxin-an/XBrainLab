@@ -106,7 +106,8 @@ def _bound_eval_record(epochs, labels, outputs, gradient, *other_stores) -> Eval
 
 
 def _render_data(record, epochs, method="Gradient") -> SaliencyRenderData:
-    context = record.validate_saliency_context(epochs)
+    context = record.saliency_context
+    assert context is not None
     return SaliencyRenderData(
         method=method,
         saliency_by_class=getattr(record, SALIENCY_METHOD_STORE_NAMES[method]),

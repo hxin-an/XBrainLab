@@ -78,10 +78,6 @@ class AdmittedResourceReader:
             lexical_key
         ) or self.path_identity_scope.identity(resource_path)
 
-    def canonical_value(self, path: str | Path) -> str:
-        """Return one admitted canonical spelling without another filesystem walk."""
-        return self.path_identity_scope.value(path)
-
     def admits(self, path: str | Path) -> bool:
         """Return whether this exact resolved file belongs to the admitted scope."""
         return self.canonical_key(path) in self.admitted_files

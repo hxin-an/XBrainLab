@@ -217,11 +217,6 @@ class DataInterpretationActionCoordinator:
         if dialog is not None:
             dialog.deleteLater()
 
-    def cancel_active_operation(self) -> bool:
-        """Request cancellation from the visible Dataset action surface."""
-        presenter = self._operation_presenter
-        return presenter.request_cancel() if presenter is not None else False
-
     @property
     def is_busy(self) -> bool:
         """Whether the shared async import lease still fences Dataset mutations."""

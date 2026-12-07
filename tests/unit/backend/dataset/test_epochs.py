@@ -843,7 +843,7 @@ def test_epochs_get_by_mask(epochs):
     assert np.allclose(
         epochs.get_label_list_by_mask(mask), np.arange(n_class).repeat(n_trial)
     )
-    assert np.allclose(epochs.get_idx_list_by_mask(mask), np.arange(block_size))
+    assert np.allclose(epochs.idx[mask], np.arange(block_size))
 
     mask &= False
     count = block_size * len(session_list)
@@ -858,8 +858,7 @@ def test_epochs_get_by_index(epochs):
     for idx, name in enumerate(session_list):
         assert epochs.get_session_name(idx) == name
 
-    for idx, name in enumerate(event_id):
-        assert epochs.get_label_name(idx) == name
+    assert epochs.get_label_map() == dict(enumerate(event_id))
 
 
 def test_epochs_info(epochs):

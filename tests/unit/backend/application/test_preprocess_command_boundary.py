@@ -349,14 +349,16 @@ def test_prepared_epoch_uses_reviewed_display_aliases_and_rejects_unreviewed_tar
             epoch_data = service.study.epoch_data
             assert epoch_data is not None
             assert epoch_data.get_data_length() == 3
-            assert epoch_data.get_label_map() == {
+            label_map = epoch_data.get_label_map()
+            assert label_map == {
                 0: "Left hand",
                 1: "Right hand",
             }
-            assert [
-                epoch_data.get_label_name(int(label))
-                for label in epoch_data.get_label_list()
-            ] == ["Left hand", "Right hand", "Left hand"]
+            assert [label_map[int(label)] for label in epoch_data.get_label_list()] == [
+                "Left hand",
+                "Right hand",
+                "Left hand",
+            ]
             assert np.bincount(epoch_data.get_label_list()).tolist() == [2, 1]
             assert service.study.is_locked() is True
         else:

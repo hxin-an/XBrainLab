@@ -136,10 +136,6 @@ class Raw:
             return None
         return copy.deepcopy(self.runtime_details[name])
 
-    def get_runtime_details(self) -> dict[str, Any]:
-        """Return all structured runtime details."""
-        return copy.deepcopy(self.runtime_details)
-
     def set_source_content_identity(self, identity: dict[str, Any]) -> None:
         """Bind the reviewed source-file content identity to this wrapper."""
         self.set_runtime_detail(

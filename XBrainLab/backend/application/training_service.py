@@ -547,11 +547,6 @@ class TrainingCommandService:
             )
         return run.trainer_id
 
-    def get_resource_preflight(self) -> ResourcePreflightResult:
-        """Check the current application-owned training configuration."""
-        context = self._resource_preflight_context()
-        return self._build_resource_preflight(TrainCommand(), context)
-
     def get_resource_preview(
         self,
         request: TrainingResourcePreviewRequest,

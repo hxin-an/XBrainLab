@@ -124,7 +124,6 @@ from .preprocess_render import (
 from .preprocess_service import PreprocessCommandService
 from .query_state_service import QueryStateCommandService
 from .resource_guard import (
-    ResourcePreflightResult,
     TrainingResourcePreviewContext,
     TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
@@ -1360,17 +1359,6 @@ class ApplicationService(Observable):
         if self.shutdown_lifecycle.is_closed:
             return False
         return self.dataset_split_preview.cancel_preview(request_id)
-
-    def get_training_resource_preflight(self) -> ResourcePreflightResult | None:
-        """Check current training resources without waiting on an active command."""
-        acquired = self._command_lock.acquire(blocking=False)
-        if not acquired:
-            return None
-        try:
-            self._ensure_open()
-            return self.training_commands.get_resource_preflight()
-        finally:
-            self._command_lock.release()
 
     def get_interpretation_review(
         self,

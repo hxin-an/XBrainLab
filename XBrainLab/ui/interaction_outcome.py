@@ -310,11 +310,6 @@ class InteractionCompletionSession:
         with self._lock:
             return self._terminal_event is not None
 
-    @property
-    def terminal_event(self) -> InteractionCompletionEvent | None:
-        with self._lock:
-            return self._terminal_event
-
     def prepare_command(
         self,
         *,

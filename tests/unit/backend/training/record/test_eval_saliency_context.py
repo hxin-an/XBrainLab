@@ -236,12 +236,14 @@ def test_runtime_context_binds_once_and_rejects_later_channel_reordering() -> No
         record.bind_saliency_context(epoch_data)
 
 
-def test_runtime_context_validation_never_binds_missing_identity() -> None:
+def test_render_rejects_missing_context_without_binding_it() -> None:
     epoch_data = _EpochContext()
     record = _record(context=None)
 
-    with pytest.raises(SaliencyContextError, match="not bound"):
-        record.validate_saliency_context(epoch_data)
+    with pytest.raises(SaliencyContextError, match="not sealed"):
+        record.validate_sealed_saliency_render_snapshot(
+            epoch_data, producer_identity=_producer_identity()
+        )
 
     assert record.saliency_context is None
 
@@ -298,10 +300,7 @@ def test_validation_rejects_each_producer_identity_mismatch(
         SaliencyContextError,
         match=rf"{expected_detail}.*Recompute saliency",
     ):
-        record.validate_saliency_context(
-            epoch_data,
-            producer_identity=_producer_identity(**changed),
-        )
+        record.validate_saliency_producer_identity(_producer_identity(**changed))
 
 
 @pytest.mark.parametrize(
@@ -332,7 +331,9 @@ def test_load_rejects_expected_producer_mismatch_without_losing_metrics(
     assert expected_detail in (loaded.saliency_recompute_reason or "")
     np.testing.assert_array_equal(loaded.label, np.array([0, 1]))
     with pytest.raises(SaliencyContextError, match=expected_detail):
-        loaded.validate_saliency_context(epoch_data)
+        loaded.validate_sealed_saliency_render_snapshot(
+            epoch_data, producer_identity=_producer_identity()
+        )
 
 
 def test_legacy_context_schema_artifact_is_rejected_as_unsafe(
@@ -382,7 +383,9 @@ def test_previous_bounded_hash_artifact_keeps_metrics_but_saliency_fails_closed(
     assert loaded.saliency_context_status == "incompatible"
     assert "schema version 2" in (loaded.saliency_recompute_reason or "")
     with pytest.raises(SaliencyContextError, match=r"schema version 2"):
-        loaded.validate_saliency_context(epoch_data)
+        loaded.validate_sealed_saliency_render_snapshot(
+            epoch_data, producer_identity=_producer_identity()
+        )
 
 
 def test_current_schema_missing_producer_field_fails_closed(tmp_path) -> None:
@@ -428,7 +431,9 @@ def test_tampered_producer_fingerprint_fails_closed(tmp_path) -> None:
     assert loaded.saliency_context_status == "incompatible"
     assert "integrity" in (loaded.saliency_recompute_reason or "").lower()
     with pytest.raises(SaliencyContextError, match=r"integrity.*Recompute saliency"):
-        loaded.validate_saliency_context(epoch_data)
+        loaded.validate_sealed_saliency_render_snapshot(
+            epoch_data, producer_identity=_producer_identity()
+        )
 
 
 def test_sealed_saliency_detaches_aliases_and_public_array_metadata() -> None:
@@ -491,7 +496,7 @@ def test_sealed_render_validation_skips_eeg_and_payload_hashes(monkeypatch) -> N
         original_fingerprint,
     )
     with pytest.raises(SaliencyContextError, match="EEG"):
-        record.validate_saliency_context(
+        record.bind_saliency_context(
             epoch_data,
             producer_identity=context.producer_identity,
         )

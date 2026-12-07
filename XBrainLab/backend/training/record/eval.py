@@ -449,31 +449,6 @@ class EvalRecord:
             return current
         return self._validate_saliency_context(current)
 
-    def validate_saliency_context(
-        self,
-        epoch_data: Any,
-        *,
-        producer_identity: SaliencyProducerIdentity | None = None,
-    ) -> SaliencyArtifactContext:
-        """Validate an existing artifact identity without mutating the record."""
-        self._raise_saliency_context_error()
-        if self.saliency_context is None:
-            if self._loaded_from_artifact:
-                raise SaliencyContextError(
-                    "This legacy saliency artifact does not contain identity "
-                    "context. Recompute saliency for the current dataset."
-                )
-            raise SaliencyContextError(
-                "Saliency identity context is not bound. Recompute saliency "
-                "before rendering."
-            )
-        return self._validate_saliency_context(
-            self._build_saliency_context(
-                epoch_data,
-                producer_identity=producer_identity,
-            )
-        )
-
     def _build_saliency_context(
         self,
         epoch_data: Any,
