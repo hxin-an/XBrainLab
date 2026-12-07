@@ -265,9 +265,14 @@ def test_resource_calibration_is_generated_then_preserved_for_dashboard() -> Non
     )
     assert dashboard.required_artifact_paths == (
         "resource-calibration.json",
-        "dashboard",
+        "dashboard/history.jsonl",
+        "dashboard/latest.json",
+        "dashboard/latest.md",
     )
-    assert dashboard.preserved_input_artifact_paths == ("resource-calibration.json",)
+    assert dashboard.preserved_input_artifact_paths == (
+        "resource-calibration.json",
+        "dashboard/history.jsonl",
+    )
     assert REQUIRED_HANDOFF_CHECK_IDS[-4:] == (
         "resource-calibration",
         "startup-smoke",

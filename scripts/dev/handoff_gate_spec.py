@@ -17,6 +17,8 @@ from scripts.dev.pytest_completion_attestation import (
 EVIDENCE_ROOT_TOKEN: Final = "{evidence_root}"  # noqa: S105 - path placeholder
 MODEL_CACHE_DIR_TOKEN: Final = "{model_cache_dir}"  # noqa: S105 - path placeholder
 RAG_CACHE_DIR_TOKEN: Final = "{rag_cache_dir}"  # noqa: S105 - path placeholder
+DASHBOARD_LATEST_PATHS: Final = ("dashboard/latest.json", "dashboard/latest.md")
+_DASHBOARD_PRESERVED_PATHS = ("resource-calibration.json", "dashboard/history.jsonl")
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 _SAFE_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _PYTEST_FORBIDDEN = (
@@ -944,8 +946,8 @@ _GATE_SPECS = (
             f"{EVIDENCE_ROOT_TOKEN}/handoff-evidence.json",
         ),
         timeout_seconds=7200,
-        required_artifact_paths=("resource-calibration.json", "dashboard"),
-        preserved_input_artifact_paths=("resource-calibration.json",),
+        required_artifact_paths=(*_DASHBOARD_PRESERVED_PATHS, *DASHBOARD_LATEST_PATHS),
+        preserved_input_artifact_paths=_DASHBOARD_PRESERVED_PATHS,
     ),
     GateSpec(
         check_id="desktop-source-handoff-dashboard",
@@ -966,8 +968,8 @@ _GATE_SPECS = (
             f"{EVIDENCE_ROOT_TOKEN}/handoff-evidence.json",
         ),
         timeout_seconds=7200,
-        required_artifact_paths=("resource-calibration.json", "dashboard"),
-        preserved_input_artifact_paths=("resource-calibration.json",),
+        required_artifact_paths=(*_DASHBOARD_PRESERVED_PATHS, *DASHBOARD_LATEST_PATHS),
+        preserved_input_artifact_paths=_DASHBOARD_PRESERVED_PATHS,
     ),
 )
 

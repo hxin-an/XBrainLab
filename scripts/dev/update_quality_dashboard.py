@@ -22,6 +22,7 @@ from scripts.dev.handoff_evidence_recorder import (
     HandoffEvidenceError,
     read_checkout_identity,
     validate_evidence_root,
+    withdraw_dashboard_latest,
 )
 from scripts.dev.handoff_gate_spec import (
     HANDOFF_GATE_SPECS,
@@ -112,8 +113,7 @@ def write_summary(args: argparse.Namespace) -> None:
             raise HandoffEvidenceError("Dashboard is recorded. Rerun the manifest.")
     finally:
         if not sealed:
-            for name in ("latest.json", "latest.md"):
-                (output / name).unlink(missing_ok=True)
+            withdraw_dashboard_latest(dossier_root)
     if before.get("dirty") is not False or not before.get("source_digest"):
         raise HandoffEvidenceError("Handoff requires a verified clean source.")
     branch = args.expected_branch or before["branch"]
@@ -188,8 +188,7 @@ def write_summary(args: argparse.Namespace) -> None:
                 history.write(json.dumps(report) + "\n")
                 history.flush()
             except OSError:
-                for name in ("latest.json", "latest.md"):
-                    (output / name).unlink(missing_ok=True)
+                withdraw_dashboard_latest(dossier_root)
                 raise
 
 

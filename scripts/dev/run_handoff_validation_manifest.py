@@ -22,6 +22,7 @@ from scripts.dev.handoff_evidence_recorder import (
     persist_handoff_records,
     record_handoff_command,
     validate_handoff_dossier,
+    withdraw_dashboard_latest,
 )
 from scripts.dev.handoff_gate_spec import (
     HANDOFF_GATE_SPECS,
@@ -264,6 +265,8 @@ def run_handoff_manifest(
         allow_external_evidence_root=allow_external_evidence_root,
         release_profile=release_profile,
     )
+    if not ok:
+        withdraw_dashboard_latest(output_root)
     return {
         "ok": ok,
         "reason": reason,
@@ -281,23 +284,24 @@ def _execution_plan_for_profile(
 ]:
     if profile not in HANDOFF_RELEASE_PROFILES:
         raise HandoffManifestError(f"Unsupported handoff release profile: {profile!r}.")
-    if profile == "handoff":
-        return (
-            _SERIAL_GATE_IDS,
-            _DEFERRED_PREREQUISITE_IDS,
-            _POST_REGRESSION_LANES,
-            _FINAL_GATE_IDS,
-        )
-    replacements = dict(
-        zip(
-            HANDOFF_RELEASE_PROFILES["handoff"],
-            HANDOFF_RELEASE_PROFILES[profile],
-            strict=True,
-        )
+    required = handoff_profile_check_ids(profile)
+    order = {check_id: index for index, check_id in enumerate(required)}
+    replacements = (
+        {}
+        if profile == "handoff"
+        else dict(zip(HANDOFF_RELEASE_PROFILES["handoff"], required, strict=True))
     )
 
     def replace_ids(values: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(replacements.get(value, value) for value in values)
+        # Lanes choose which gates may share a worker. The release registry owns
+        # the order within every worker, including profile-specific replacements.
+        ids = (replacements.get(value, value) for value in values)
+        try:
+            return tuple(sorted(ids, key=order.__getitem__))
+        except KeyError as error:
+            raise HandoffManifestError(
+                "Fixed handoff plan includes an unregistered gate."
+            ) from error
 
     return (
         replace_ids(_SERIAL_GATE_IDS),
@@ -332,15 +336,6 @@ def _validate_fixed_execution_plan(
         raise HandoffManifestError(
             "Fixed handoff execution plan drifted from the required gate registry."
         )
-    registry_index = {
-        check_id: index for index, check_id in enumerate(required_check_ids)
-    }
-    for sequence in sequences:
-        indexes = tuple(registry_index[check_id] for check_id in sequence)
-        if indexes != tuple(sorted(indexes)):
-            raise HandoffManifestError(
-                "A fixed handoff lane drifted from registry order."
-            )
 
 
 def _failed_result(

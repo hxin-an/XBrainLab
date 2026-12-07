@@ -6,10 +6,13 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
+import scripts.dev.handoff_evidence_recorder as recorder
 import scripts.dev.update_quality_dashboard as dashboard
+from scripts.dev.run_handoff_validation_manifest import run_handoff_manifest
 
 
 @pytest.fixture
@@ -40,17 +43,18 @@ def source(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def dossier(source, monkeypatch):
+def dossier(source, monkeypatch, request):
+    profile = getattr(request, "param", "handoff")
     identity = dashboard.collect_source_identity(source, refresh=True)
     folder = source / "build" / identity["commit_sha"]
     folder.mkdir(parents=True)
-    prior = dashboard.handoff_profile_check_ids("handoff")[:-1]
+    prior = dashboard.handoff_profile_check_ids(profile)[:-1]
     payload = {
         "schema_version": dashboard.SCHEMA_VERSION,
         "checkout": dashboard.read_checkout_identity(
             source, expected_branch="candidate", require_upstream=True
         ),
-        "profile": "handoff",
+        "profile": profile,
         "evidence_root_policy": {
             "kind": "repo-ignored",
             "relative_path": folder.relative_to(source).as_posix(),
@@ -236,3 +240,90 @@ def test_publishing_never_writes_through_an_existing_output_link(dossier, source
     os.link(independent, output / name)
     assert _run(dossier) == (1 if name == "history.jsonl" else 0)
     assert independent.read_bytes() == original
+
+
+@pytest.mark.parametrize("dossier", ["handoff", "desktop-source"], indirect=True)
+def test_manifest_rerun_withdraws_previous_pass_before_first_command(
+    dossier, source, monkeypatch
+):
+    path = dossier / dashboard.DOSSIER_NAME
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    profile = payload["profile"]
+    assert _run(dossier, "--handoff-profile", profile) == 0
+    output = dossier / "dashboard"
+    history = (output / "history.jsonl").read_bytes()
+    final = dashboard.handoff_profile_check_ids(profile)[-1]
+    payload["checks"][final] = {"check_id": final, "passed": True}
+    payload["execution_order"].append(final)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    (source / "settings.json").write_text('{"local": true}   \n', encoding="utf-8")
+    run_command = recorder._run_bounded_command
+    observed = []
+
+    def observe(*args, **kwargs):
+        assert {item.name for item in output.iterdir()} == {"history.jsonl"}
+        assert final not in json.loads(path.read_text(encoding="utf-8"))["checks"]
+        observed.append(args[0])
+        return run_command(*args, **kwargs)
+
+    monkeypatch.setattr(recorder, "_run_bounded_command", observe)
+    # The six Git gates receive registered cache paths and never open them.
+    drive = Path("D:/" if os.name == "nt" else "/mnt/d") / "XBrainLabCache"
+    result = run_handoff_manifest(
+        repo_root=source,
+        evidence_root=dossier,
+        model_cache_dir=drive / "models",
+        rag_cache_dir=drive / "rag",
+        expected_branch="candidate",
+        release_profile=profile,
+    )
+    assert not result["ok"] and result["completed_check_ids"][-1] == "git-diff-check"
+    assert len(observed) == len(result["completed_check_ids"])
+    assert (
+        json.loads(path.read_text(encoding="utf-8"))["checks"]["git-diff-check"][
+            "return_code"
+        ]
+        == 2
+    )
+    assert {item.name for item in output.iterdir()} == {"history.jsonl"}
+    assert (output / "history.jsonl").read_bytes() == history
+
+
+@pytest.mark.parametrize("outcome", ["pass", "error", "interrupted"])
+def test_final_recorder_preserves_history_and_only_publishes_a_passing_run(
+    dossier, source, monkeypatch, outcome
+):
+    assert _run(dossier) == 0
+    output = dossier / "dashboard"
+    previous = (output / "history.jsonl").read_bytes()
+
+    def run_final(*args, **kwargs):
+        assert {item.name for item in output.iterdir()} == {"history.jsonl"}
+        assert (output / "history.jsonl").read_bytes() == previous
+        assert _run(dossier) == 0
+        if outcome == "interrupted":
+            raise OSError("interrupted before recording")
+        return (0 if outcome == "pass" else 1), "", "", False
+
+    monkeypatch.setattr(recorder, "_run_bounded_command", run_final)
+    spec = dashboard.HANDOFF_GATE_SPECS[
+        dashboard.handoff_profile_check_ids("handoff")[-1]
+    ]
+    args = {
+        "repo_root": source,
+        "evidence_root": dossier,
+        "section": spec.section,
+        "check_id": spec.check_id,
+        "command": spec.resolve_argv(dossier),
+        "timeout_seconds": spec.timeout_seconds,
+        "expected_branch": "candidate",
+        "release_profile": "handoff",
+    }
+    if outcome == "interrupted":
+        with pytest.raises(OSError, match="interrupted"):
+            recorder.record_handoff_command(**args)
+    else:
+        assert recorder.record_handoff_command(**args)["passed"] == (outcome == "pass")
+    assert (output / "latest.json").exists() == (outcome == "pass")
+    assert (output / "latest.md").exists() == (outcome == "pass")
+    assert (output / "history.jsonl").read_bytes().startswith(previous)
