@@ -89,6 +89,35 @@ def _use_runtime_factory(monkeypatch, factory):
     )
 
 
+@pytest.fixture
+def paused_worker(qtbot, request):
+    """Hold the backend until a GUI event runs and the result is still pending."""
+    ui_thread = threading.current_thread()
+    worker_thread = None
+    entered = threading.Event()
+    release = threading.Event()
+    request.addfinalizer(release.set)
+
+    def hold():
+        nonlocal worker_thread
+        worker_thread = threading.current_thread()
+        entered.set()
+        # A synchronous dispatch must fail the thread assertion without deadlocking Qt.
+        if worker_thread is not ui_thread and not release.wait(timeout=15):
+            raise TimeoutError("GUI never released the paused command")
+
+    def resume_after_heartbeat(completed: Callable[[], bool]):
+        qtbot.waitUntil(entered.is_set)
+        assert worker_thread is not ui_thread, "Backend work ran on the GUI thread"
+        heartbeat = threading.Event()
+        QTimer.singleShot(0, heartbeat.set)
+        qtbot.waitUntil(heartbeat.is_set)
+        assert not completed(), "Completion was delivered while the backend was paused"
+        release.set()
+
+    return hold, resume_after_heartbeat
+
+
 def _use_preview_dialog(monkeypatch, dialog_type):
     monkeypatch.setattr(
         data_interpretation_preview_dialog,
@@ -3121,6 +3150,7 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
 def test_real_study_command_returns_immediately_and_continues_on_result(
     qtbot,
     monkeypatch,
+    paused_worker,
 ):
     panel = QWidget()
     qtbot.addWidget(panel)
@@ -3128,43 +3158,30 @@ def test_real_study_command_returns_immediately_and_continues_on_result(
     busy_states: list[bool] = []
     cast(Any, panel).set_busy = lambda busy: busy_states.append(bool(busy))
     handler = DatasetActionHandler(panel)
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    worker_threads: list[int] = []
+    hold_worker, resume_after_heartbeat = paused_worker
     results: list[CommandResult] = []
-    heartbeat: list[bool] = []
     expected = _success_result("query_state")
 
     class _Service:
         def execute(self, command):
             assert isinstance(command, QueryStateCommand)
-            worker_threads.append(threading.get_ident())
-            worker_started.set()
-            assert worker_release.wait(timeout=2.0)
+            hold_worker()
             return expected
 
     _use_runtime_factory(monkeypatch, _Service)
 
-    started_at = time.monotonic()
     started = handler._data_interpretation._execute_interpretation_command_async(
         QueryStateCommand(),
         on_result=results.append,
         error_title="Review failed",
     )
-    elapsed = time.monotonic() - started_at
 
     assert started is not None
     assert started.status is InteractionStatus.ACCEPTED
-    assert elapsed < 0.1
-    assert worker_started.wait(timeout=1.0)
-    assert results == []
-    QTimer.singleShot(0, lambda: heartbeat.append(True))
-    qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
 
-    worker_release.set()
+    resume_after_heartbeat(lambda: bool(results))
     qtbot.waitUntil(lambda: results == [expected], timeout=1000)
 
-    assert worker_threads != [threading.get_ident()]
     assert busy_states == [True, False]
     assert application_command_registry().active_count(panel) == 0
 
@@ -3248,12 +3265,11 @@ def test_worker_exception_cleans_up_and_reports_without_nested_wait(
 def test_save_recipe_returns_before_worker_and_completes_via_callback(
     qtbot,
     monkeypatch,
+    paused_worker,
 ):
     handler = _real_study_dataset_handler(qtbot)
-    worker_started = threading.Event()
-    worker_release = threading.Event()
+    hold_worker, resume_after_heartbeat = paused_worker
     completions: list[str] = []
-    heartbeat: list[bool] = []
     expected = _success_result("save_interpretation_recipe")
 
     class _Service:
@@ -3265,8 +3281,7 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
         ):
             assert isinstance(command, SaveInterpretationRecipeCommand)
             assert expected_publication_generation == 13
-            worker_started.set()
-            assert worker_release.wait(timeout=2.0)
+            hold_worker()
             return expected
 
     _use_runtime_factory(monkeypatch, _Service)
@@ -3290,24 +3305,19 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
         lambda *_args: ("/tmp/import_recipe.json", ""),
     )
 
-    started_at = time.monotonic()
     started = handler._data_interpretation._save_interpretation_recipe(
         on_complete=completions.append
     )
-    elapsed = time.monotonic() - started_at
 
     assert started is True
-    assert elapsed < 0.1
-    assert worker_started.wait(timeout=1.0)
-    assert completions == []
-    QTimer.singleShot(0, lambda: heartbeat.append(True))
-    qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
 
-    worker_release.set()
+    resume_after_heartbeat(lambda: bool(completions))
     qtbot.waitUntil(lambda: completions == ["Recipe saved."], timeout=1000)
 
 
-def test_review_flow_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
+def test_review_flow_uses_slow_worker_without_blocking_gui(
+    qtbot, monkeypatch, paused_worker
+):
     panel = QWidget()
     qtbot.addWidget(panel)
     cast(Any, panel).study = Study()
@@ -3354,9 +3364,7 @@ def test_review_flow_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
         "_continue_data_interpretation_import",
         continue_flow,
     )
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    heartbeat: list[bool] = []
+    hold_worker, resume_after_heartbeat = paused_worker
     result = _success_result(
         "review_interpretation",
         scan_result={"scan_id": "scan-1"},
@@ -3368,8 +3376,7 @@ def test_review_flow_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
     class _Service:
         def execute(self, command):
             assert isinstance(command, ReviewInterpretationCommand)
-            worker_started.set()
-            assert worker_release.wait(timeout=2.0)
+            hold_worker()
             return result
 
         def get_view_publication(self):
@@ -3377,27 +3384,21 @@ def test_review_flow_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
 
     _use_runtime_factory(monkeypatch, _Service)
 
-    started_at = time.monotonic()
     started = handler._data_interpretation._start_interpretation_review_async(
         "/tmp/sub-01_raw.fif",
         "auto",
         {},
         [],
     )
-    elapsed = time.monotonic() - started_at
 
     assert started is not None
     assert started.status is InteractionStatus.ACCEPTED
     assert statuses == ["Preparing selected EEG data..."]
-    assert elapsed < 0.1
     assert len(loading_dialogs) == 1
     assert loading_dialogs[0].visible is True
-    assert worker_started.wait(timeout=1.0)
-    QTimer.singleShot(0, lambda: heartbeat.append(True))
-    qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
 
     loading_token = handler._data_interpretation._loading_session.token
-    worker_release.set()
+    resume_after_heartbeat(lambda: continue_flow.called)
     qtbot.waitUntil(lambda: continue_flow.call_count == 1, timeout=1000)
     assert loading_dialogs[0].closed is False
     assert continue_flow.call_args.kwargs["loading_token"] is loading_token
@@ -4276,7 +4277,9 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
     assert commands[2].candidate_id == state.candidate_id
 
 
-def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
+def test_reload_recipe_uses_slow_worker_without_blocking_gui(
+    qtbot, monkeypatch, paused_worker
+):
     handler = _real_study_dataset_handler(qtbot)
     continue_reload = MagicMock()
     monkeypatch.setattr(
@@ -4289,9 +4292,7 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch)
         "getOpenFileName",
         lambda *_args: ("/tmp/import_recipe.json", ""),
     )
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    heartbeat: list[bool] = []
+    hold_worker, resume_after_heartbeat = paused_worker
     result = _success_result("reload_interpretation_recipe")
 
     class _Service:
@@ -4303,8 +4304,7 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch)
         ):
             assert isinstance(command, ReloadInterpretationRecipeCommand)
             assert expected_publication_generation == 23
-            worker_started.set()
-            assert worker_release.wait(timeout=2.0)
+            hold_worker()
             return result
 
     _use_runtime_factory(monkeypatch, _Service)
@@ -4320,16 +4320,9 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch)
         ),
     )
 
-    started_at = time.monotonic()
     handler.reload_interpretation_recipe()
-    elapsed = time.monotonic() - started_at
 
-    assert elapsed < 0.1
-    assert worker_started.wait(timeout=1.0)
-    QTimer.singleShot(0, lambda: heartbeat.append(True))
-    qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
-
-    worker_release.set()
+    resume_after_heartbeat(lambda: continue_reload.called)
     qtbot.waitUntil(lambda: continue_reload.call_count == 1, timeout=1000)
 
 
