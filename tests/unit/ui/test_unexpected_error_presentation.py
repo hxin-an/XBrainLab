@@ -321,8 +321,10 @@ def test_recipe_reload_worker_failure_is_private_and_logged(
         user_error_presentation, "show_alert", _record_shared_alert(critical)
     )
     monkeypatch.setattr(
-        "XBrainLab.ui.application_capabilities.get_command_capability",
-        lambda *_args: SimpleNamespace(enabled=True, reasons=[]),
+        "XBrainLab.ui.application_capabilities.get_command_review_context",
+        lambda *_args: SimpleNamespace(
+            capability=SimpleNamespace(enabled=True), publication_generation=1
+        ),
     )
     monkeypatch.setattr(
         QtWidgets.QFileDialog,

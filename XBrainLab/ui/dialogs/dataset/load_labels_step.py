@@ -378,10 +378,7 @@ class LoadLabelsStepMixin(WizardStepHost):
                     self.label_source_mode_combo.setItemText(index, loaded_label)
 
     def _select_loaded_label_source_if_available(self) -> None:
-        if (
-            not hasattr(self, "label_source_mode_combo")
-            or not self._label_carrier_items
-        ):
+        if not hasattr(self, "label_source_mode_combo") or not self._carrier_plans:
             return
         self._set_combo_current_data(
             self.label_source_mode_combo,

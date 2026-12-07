@@ -171,17 +171,6 @@ class EventValueDecisionEditor(QWidget):
             key=str.casefold,
         )
 
-    def coverage_text(self, raw_value: str) -> str:
-        matching = [
-            str(
-                row.coverage_label.property("fullCoverageText")
-                or row.coverage_label.text()
-            )
-            for row in self._rows
-            if row.raw_value == str(raw_value)
-        ]
-        return " · ".join(matching)
-
     def set_advanced_visible(self, visible: bool) -> None:
         """Show backend role and source evidence only on explicit request."""
         self._advanced_visible = bool(visible)
@@ -307,7 +296,6 @@ class EventValueDecisionEditor(QWidget):
         full_coverage_text = f"{count} occurrences · {file_count}/{total_files} files"
         coverage_label = QLabel(f"{count} · {file_count}/{total_files}")
         coverage_label.setObjectName("DataImportValueDecisionCoverage")
-        coverage_label.setProperty("fullCoverageText", full_coverage_text)
         coverage_label.setToolTip(full_coverage_text)
         coverage_label.setWordWrap(True)
         coverage_label.setSizePolicy(

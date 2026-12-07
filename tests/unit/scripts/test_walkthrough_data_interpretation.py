@@ -322,16 +322,6 @@ def test_replay_records_visible_six_row_import_review(qtbot) -> None:
     assert "candidate:candidate-1" not in flat_rows
 
 
-def test_capture_scripts_never_use_hidden_label_tree_as_ui_evidence() -> None:
-    root = Path(__file__).resolve().parents[3]
-    for relative_path in (
-        "scripts/validation/human_like_walkthrough/data_interpretation.py",
-        "scripts/validation/capture_human_like_product_walkthrough.py",
-    ):
-        source = (root / relative_path).read_text(encoding="utf-8")
-        assert "label_carrier_tree" not in source, relative_path
-
-
 def table_item(text: str) -> QTableWidgetItem:
     return QTableWidgetItem(text)
 

@@ -97,6 +97,12 @@ def _use_preview_dialog(monkeypatch, dialog_type):
     )
 
 
+def _submit_preview_dialog(monkeypatch, result):
+    """Stand in for the modal boundary when testing coordinator continuations."""
+    dialog = SimpleNamespace(exec=lambda: True, get_result=lambda: result)
+    _use_preview_dialog(monkeypatch, lambda *_args, **_kwargs: dialog)
+
+
 class _InterpretationReviewRuntime:
     def __init__(
         self,
@@ -1141,22 +1147,8 @@ def test_confirmed_direct_apply_immediately_publishes_owned_status(
     _window, handler, status = _visible_apply_handler(qtbot)
     runtime = _BlockingVisibleApplyRuntime("direct-apply-operation")
 
-    class _ConfirmedDialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": {}, "save_recipe": False}
-
-    monkeypatch.setattr(
-        data_interpretation_preview_dialog,
-        "DataInterpretationPreviewDialog",
-        _ConfirmedDialog,
+    _submit_preview_dialog(
+        monkeypatch, {"confirmed": True, "choices": {}, "save_recipe": False}
     )
     monkeypatch.setattr(
         application_capabilities,
@@ -1432,23 +1424,10 @@ def test_label_field_repreview_reopens_match_labels_instead_of_applying(
         "label_carrier_choices": {"/data/sub-01_events.tsv": {"label_field": "value"}}
     }
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {
-                "confirmed": False,
-                "choices": revised_choices,
-                "resume_step": "Match Labels",
-            }
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(
+        monkeypatch,
+        {"confirmed": False, "choices": revised_choices, "resume_step": "Match Labels"},
+    )
     repreview = MagicMock(
         return_value=InteractionOutcome.accepted("Preview refresh scheduled.")
     )
@@ -1503,23 +1482,10 @@ def test_complete_match_draft_repreviews_before_first_final_review(monkeypatch) 
         "class_map": {"769": "left", "770": "right"},
     }
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {
-                "confirmed": True,
-                "choices": choices,
-                "resume_step": "Review and Import",
-            }
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(
+        monkeypatch,
+        {"confirmed": True, "choices": choices, "resume_step": "Review and Import"},
+    )
     repreview = MagicMock(return_value=InteractionOutcome.accepted("refresh"))
     apply_review = MagicMock()
     monkeypatch.setattr(coordinator, "_repreview_interpretation_async", repreview)
@@ -1559,22 +1525,7 @@ def test_confirm_import_does_not_mask_owned_status_before_async_revalidation(
     }
     statuses: list[tuple[str, int]] = []
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {
-                "confirmed": True,
-                "choices": revised_choices,
-            }
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
     monkeypatch.setattr(
         handler._data_interpretation,
         "_show_status",
@@ -1734,19 +1685,7 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
     monkeypatch.setattr(modal_presentation, "show_warning", warning)
     handler = DatasetActionHandler(panel)
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": revised_choices}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
     monkeypatch.setattr(
         handler._data_interpretation,
         "_show_status",
@@ -1788,19 +1727,7 @@ def test_confirm_import_resource_check_cancel_replaces_preparing_status(
     revised_choices = {"class_map": {"1": "Target"}}
     statuses: list[tuple[str, int]] = []
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": revised_choices}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
     monkeypatch.setattr(
         handler._data_interpretation,
         "_show_status",
@@ -1855,19 +1782,7 @@ def test_confirm_import_revalidation_cancel_reopens_edited_review_without_failur
     revised_choices = {"class_map": {"1": "Target"}}
     statuses: list[tuple[str, int]] = []
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": revised_choices}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
     monkeypatch.setattr(
         handler._data_interpretation,
         "_show_status",
@@ -1967,19 +1882,7 @@ def test_reopened_revalidation_cancel_cannot_apply_unvalidated_edited_choices(
     review_state = _review_state(publication_generation=17)
     revised_choices = {"class_map": {"1": "Target"}}
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": revised_choices}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
     revalidate = MagicMock(
         return_value=InteractionOutcome.accepted("revalidation scheduled")
     )
@@ -2162,76 +2065,34 @@ def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
         service.close()
 
 
-def test_final_changed_choices_with_fresh_confirmation_reopen_review(
+@pytest.mark.parametrize("decision", ["needs_confirmation", "safe"])
+def test_final_changed_choices_require_a_fresh_review(
     monkeypatch,
+    decision,
 ) -> None:
-    """A stale Confirm cannot apply a revalidated needs-confirmation draft."""
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    coordinator = handler._data_interpretation
-    previous_state = _review_state(publication_generation=17)
-    refreshed_state = replace(
-        previous_state,
-        decision={
-            "candidate_id": "candidate-1",
-            "decision": "needs_confirmation",
-            "action_items": [
-                {
-                    "target_step": "Match Labels",
-                    "issue": "Confirm the selected EEG events.",
-                    "impact": "Training labels remain ambiguous.",
-                    "next_action": "Review Match Labels.",
-                    "severity": "needs_confirmation",
-                }
-            ],
-        },
-    )
-    choices = {"metadata_overrides": {"A01T.gdf": {"subject": "01"}}}
-    reopen = MagicMock(return_value=InteractionOutcome.accepted("review reopened"))
-    apply_review = MagicMock()
-
-    def _validate(**kwargs):
-        return kwargs["on_validated"](refreshed_state)
-
-    monkeypatch.setattr(
-        coordinator, "_preview_and_validate_interpretation_async", _validate
-    )
-    monkeypatch.setattr(coordinator, "_continue_data_interpretation_import", reopen)
-    monkeypatch.setattr(coordinator, "_apply_interpretation_async", apply_review)
-
-    outcome = coordinator._review_interpretation_for_apply_async(
-        source_path="/data/A01T.gdf",
-        source_hint="file",
-        choices=choices,
-        validated_choices={},
-        label_sources=[],
-        review_state=previous_state,
-        dialog_result={"confirmed": True, "choices": choices},
-    )
-
-    assert outcome is not None
-    assert outcome.status is InteractionStatus.ACCEPTED
-    reopen.assert_called_once_with(
-        source_path="/data/A01T.gdf",
-        source_hint="file",
-        choices=choices,
-        label_sources=[],
-        review_state=refreshed_state,
-        initial_step="Review and Import",
-        validated_choices=choices,
-    )
-    apply_review.assert_not_called()
-
-
-def test_final_changed_choices_with_fresh_safe_review_reopen_before_apply(
-    monkeypatch,
-) -> None:
-    """A stale Confirm cannot apply even when the refreshed draft is safe."""
+    """A stale Confirm never authorizes applying the refreshed choices."""
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
     coordinator = handler._data_interpretation
     previous_state = _review_state(publication_generation=17)
     refreshed_state = _review_state(publication_generation=18)
+    if decision == "needs_confirmation":
+        refreshed_state = replace(
+            refreshed_state,
+            decision={
+                "candidate_id": "candidate-1",
+                "decision": "needs_confirmation",
+                "action_items": [
+                    {
+                        "target_step": "Match Labels",
+                        "issue": "Confirm the selected EEG events.",
+                        "impact": "Training labels remain ambiguous.",
+                        "next_action": "Review Match Labels.",
+                        "severity": "needs_confirmation",
+                    }
+                ],
+            },
+        )
     choices = {"metadata_overrides": {"A01T.gdf": {"subject": "01"}}}
     reopen = MagicMock(return_value=InteractionOutcome.accepted("review reopened"))
     apply_review = MagicMock()
@@ -2273,19 +2134,7 @@ def test_blocked_review_closes_without_a_second_error_dialog(monkeypatch) -> Non
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": False, "choices": {}}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(monkeypatch, {"confirmed": False, "choices": {}})
     present_error = MagicMock(
         return_value=(
             "XBrainLab could not prepare the Data Import review. "
@@ -3231,19 +3080,9 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
     handler = DatasetActionHandler(panel)
     review_state = _review_state(publication_generation=17)
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": {}, "save_recipe": False}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
+    _submit_preview_dialog(
+        monkeypatch, {"confirmed": True, "choices": {}, "save_recipe": False}
+    )
     apply_review = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -4079,14 +3918,9 @@ def test_reload_warning_confirmation_retries_with_receipt_and_same_continuation(
     handler = _real_study_dataset_handler(qtbot)
     continue_reload = MagicMock()
     monkeypatch.setattr(
-        handler._data_interpretation._recipe_reload,
+        handler._data_interpretation,
         "_continue_reloaded_interpretation_recipe",
         continue_reload,
-    )
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_can_start_interpretation",
-        lambda *_args, **_kw: True,
     )
     monkeypatch.setattr(
         QtWidgets.QFileDialog,
@@ -4203,11 +4037,7 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
     )
     try:
         panel.action_handler.reload_interpretation_recipe()
-        qtbot.waitUntil(
-            lambda: bool(reviews)
-            and application_command_registry().active_count(panel) == 0,
-            timeout=5000,
-        )
+        qtbot.waitUntil(lambda: len(reviews) == 2, timeout=5000)
 
         assert len(reviews) == 2
         (_, skipped_scan), (step, restored_scan) = reviews
@@ -4226,101 +4056,148 @@ def test_restore_labels_in_skipped_recipe_reopens_original_source_before_apply(
         runtime.close()
 
 
-def test_reloaded_preview_warning_retries_with_receipt_and_same_continuation(
-    qtbot,
-    monkeypatch,
+@pytest.mark.parametrize("accept_replacement", [False, True])
+def test_recipe_remap_requires_review_of_replacement_before_import(
+    qtbot, monkeypatch, tmp_path, accept_replacement
+):
+    from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
+    from XBrainLab.backend.load_data.recipe import ImportRecipe
+
+    source = tmp_path / "recordings"
+    source.mkdir()
+    eeg = source / "sub-01_task-rest_raw.fif"
+    mne.io.RawArray(
+        np.zeros((1, 128)),
+        mne.create_info(["Cz"], sfreq=128, ch_types="eeg"),
+        verbose=False,
+    ).save(eeg, verbose=False)
+    previous_eeg = str(source / "missing_raw.fif")
+    recipe = tmp_path / "remap.json"
+    ImportRecipe(
+        recipe_id="moved",
+        interpretation_id="previous",
+        source_path=str(source),
+        source_kind="folder",
+        selected_eeg_files=[previous_eeg],
+        skip_labels=True,
+    ).write_json(str(recipe))
+
+    reviews = []
+
+    class Review(data_interpretation_preview_dialog.DataInterpretationPreviewDialog):
+        def exec(self):
+            reviews.append(self.decision)
+            if len(reviews) == 1:
+                self._go_to_step(self._step_titles.index("Review and Import"))
+                selector = next(iter(self._eeg_file_remap_widgets.values()))
+                assert Path(selector.currentData()) == eeg
+                assert self.apply_button.text() == "Apply Remap"
+                assert self.apply_button.isEnabled()
+                self.apply_button.click()
+            else:
+                assert (
+                    self._step_titles[self.step_stack.currentIndex()]
+                    == "Review and Import"
+                )
+                assert not host.study.loaded_data_list
+                assert self.preview["selected_eeg_files"] == [str(eeg)]
+                if accept_replacement:
+                    assert self.apply_button.isEnabled()
+                    self.apply_button.click()
+                else:
+                    self.reject()
+            return self.result()
+
+    host, panel, runtime = build_dataset_panel(qtbot)
+    _use_preview_dialog(monkeypatch, Review)
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getOpenFileName", lambda *_: (str(recipe), "")
+    )
+    try:
+        panel.action_handler.reload_interpretation_recipe()
+        qtbot.waitUntil(
+            lambda: len(reviews) >= 2 or bool(host.study.loaded_data_list), timeout=5000
+        )
+        assert len(reviews) == 2
+        assert reviews[0] == "blocked"
+        assert reviews[1] in {"safe", "needs_confirmation"}
+        if accept_replacement:
+            qtbot.waitUntil(lambda: bool(host.study.loaded_data_list), timeout=5000)
+            assert [
+                Path(raw.get_filepath()) for raw in host.study.loaded_data_list
+            ] == [eeg]
+        else:
+            assert not host.study.loaded_data_list
+            assert runtime.get_interpretation_review()["choices"]["eeg_file_remap"] == {
+                previous_eeg: str(eeg)
+            }
+    finally:
+        runtime.close()
+
+
+def test_changed_choices_repreview_retries_with_receipt_before_validation(
+    qtbot, monkeypatch
 ):
     handler = _real_study_dataset_handler(qtbot)
+    coordinator = handler._data_interpretation
     expected_receipt = "preview-receipt-1"
-    commands: list[PreviewInterpretationCommand] = []
-    success = _success_result("preview_interpretation")
-    continue_preview = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation._recipe_reload,
-        "_continue_reloaded_recipe_preview",
-        continue_preview,
-    )
+    commands = []
+    state = _review_state(publication_generation=22)
 
-    class _Dialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {
-                "confirmed": True,
-                "choices": {"skip_labels": True},
-            }
-
-    class _Service:
-        def execute(
-            self,
-            command,
-            *,
-            expected_publication_generation=None,
-        ):
-            assert isinstance(command, PreviewInterpretationCommand)
+    class Service:
+        def execute(self, command, *, expected_publication_generation=None):
             assert expected_publication_generation == 22
             commands.append(command)
-            return (
-                _review_resource_confirmation_result(
-                    expected_receipt,
-                    command_name="preview_interpretation",
+            if len(commands) == 1:
+                return _review_resource_confirmation_result(
+                    expected_receipt, command_name="preview_interpretation"
                 )
-                if len(commands) == 1
-                else success
+            if isinstance(command, PreviewInterpretationCommand):
+                return _success_result(
+                    "preview_interpretation", candidate=state.candidate
+                )
+            assert isinstance(command, ValidateInterpretationCommand)
+            return _success_result(
+                "validate_interpretation", validation_decision=state.decision
             )
 
-    _use_preview_dialog(monkeypatch, _Dialog)
-    _use_runtime_factory(monkeypatch, _Service)
+    _use_runtime_factory(monkeypatch, Service)
+    monkeypatch.setattr(coordinator, "_review_state_from_parts", lambda **_: state)
     monkeypatch.setattr(
-        handler._data_interpretation,
-        "_review_state_from_parts",
-        lambda **_kwargs: _review_state(publication_generation=22),
-    )
-    monkeypatch.setattr(
-        modal_presentation,
-        "ask_confirmation",
-        lambda *_args, **_kwargs: True,
-    )
-    single_shot = MagicMock(side_effect=lambda _delay, callback: callback())
-    monkeypatch.setattr(QtCore.QTimer, "singleShot", single_shot)
-    reload_result = _success_result(
-        "reload_interpretation_recipe",
-        scan_result={"scan_id": "scan-1"},
-        preview={},
-        candidate={"candidate_id": "candidate-1", "choices": {}},
-        validation_decision={"decision": "safe"},
+        modal_presentation, "ask_confirmation", lambda *_args, **_kwargs: True
     )
 
-    handler._data_interpretation._recipe_reload._continue_reloaded_interpretation_recipe(
-        reload_result
-    )
+    accepted = []
 
-    qtbot.waitUntil(lambda: len(commands) == 2, timeout=2000)
-    qtbot.waitUntil(lambda: continue_preview.call_count == 1, timeout=2000)
+    def finish(validated):
+        accepted.append(validated)
+        return InteractionOutcome.accepted("reviewed")
+
+    coordinator._preview_and_validate_interpretation_async(
+        choices={"skip_labels": True},
+        review_state=state,
+        on_validated=finish,
+        error_title="Interpretation preview failed",
+    )
+    qtbot.waitUntil(lambda: bool(accepted), timeout=3000)
+    assert accepted == [state]
+    assert [type(command) for command in commands] == [
+        PreviewInterpretationCommand,
+        PreviewInterpretationCommand,
+        ValidateInterpretationCommand,
+    ]
     assert commands[1].resource_preflight_confirmed is True
     assert commands[1].resource_preflight_token == expected_receipt
-    assert single_shot.call_count == 0
-    assert continue_preview.call_args.kwargs["scan"] == {"scan_id": "scan-1"}
+    assert commands[2].candidate_id == state.candidate_id
 
 
 def test_reload_recipe_uses_slow_worker_without_blocking_gui(qtbot, monkeypatch):
     handler = _real_study_dataset_handler(qtbot)
     continue_reload = MagicMock()
     monkeypatch.setattr(
-        handler._data_interpretation._recipe_reload,
+        handler._data_interpretation,
         "_continue_reloaded_interpretation_recipe",
         continue_reload,
-    )
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_can_start_interpretation",
-        lambda *_args, **_kw: True,
     )
     monkeypatch.setattr(
         QtWidgets.QFileDialog,
@@ -4678,11 +4555,6 @@ def test_recipe_reload_fails_before_chooser_when_product_review_disappears(
     handler = _real_study_dataset_handler(qtbot)
     chooser = MagicMock(return_value=("", ""))
     warning = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_can_start_interpretation",
-        lambda *_args, **_kwargs: True,
-    )
     monkeypatch.setattr(
         application_capabilities,
         "get_command_review_context",

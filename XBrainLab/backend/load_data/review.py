@@ -75,6 +75,7 @@ def build_interpretation_preview(
     preview_id: str,
     candidate: Any,
     scan: Any | None = None,
+    remap_scan: Any | None = None,
     recipe: Any | None = None,
     resource_preflight: dict[str, Any] | None = None,
 ) -> InterpretationPreview:
@@ -124,6 +125,7 @@ def build_interpretation_preview(
         recipe_reload_summary=_recipe_reload_summary(
             getattr(candidate, "choices", {}),
             scan=scan,
+            remap_scan=remap_scan,
             recipe=recipe,
             candidate=candidate,
         ),
@@ -534,6 +536,7 @@ def _recipe_reload_summary(
     choices: dict[str, Any],
     *,
     scan: Any | None = None,
+    remap_scan: Any | None = None,
     recipe: Any | None = None,
     candidate: Any | None = None,
 ) -> dict[str, Any]:
@@ -571,11 +574,11 @@ def _recipe_reload_summary(
         "diff_rows": diff_rows,
         "eeg_file_remap_options": _eeg_file_remap_options(
             recipe=recipe,
-            scan=scan,
+            scan=remap_scan or scan,
         ),
         "label_carrier_remap_options": _label_carrier_remap_options(
             recipe=recipe,
-            scan=scan,
+            scan=remap_scan or scan,
         ),
     }
 

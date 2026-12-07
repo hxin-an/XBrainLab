@@ -338,7 +338,7 @@ class ReviewImportStepMixin(WizardStepHost):
             recipe_action = "Save recipe"
         else:
             recipe_status = "Not saved"
-            recipe_summary = self._review_recipe_note_text()
+            recipe_summary = recipe_note()
             recipe_action = "Save recipe"
 
         rows = [
@@ -426,8 +426,7 @@ class ReviewImportStepMixin(WizardStepHost):
         )
         label_paths = set()
         if use_label_files:
-            for tree_item, carrier in self._label_carrier_items:
-                key = self._label_carrier_key(tree_item, carrier)
+            for key in self._carrier_plans:
                 if key and not self._is_label_carrier_excluded(key):
                     label_paths.add(normalized_path_identity(key))
         associated_paths = eeg_paths | label_paths
@@ -538,10 +537,9 @@ class ReviewImportStepMixin(WizardStepHost):
             and not self._label_sources.skip_labels
         ):
             return
-        for tree_item, carrier in self._label_carrier_items:
+        for path, carrier in self._carrier_plans.items():
             if carrier.get("format") != "BIDS events":
                 continue
-            path = self._label_carrier_key(tree_item, carrier)
             if self._is_label_carrier_excluded(path):
                 continue
             name = str(carrier.get("name") or Path(path).name)
@@ -608,7 +606,7 @@ class ReviewImportStepMixin(WizardStepHost):
             return False
         if self._label_source_mode() == "internal_events":
             if not self._internal_event_preview_payload():
-                return not bool(self._class_map_items or self._event_role_items)
+                return not bool(self._original_class_names or self._event_role_items)
             selection = self._current_internal_event_selection()
             selected = set(selection["label_event_codes"])
             not_selected = set(selection["not_label_event_codes"])
@@ -632,21 +630,21 @@ class ReviewImportStepMixin(WizardStepHost):
                     return True
                 if self._is_bids_source():
                     return False
-        if not hasattr(self, "rule_placement_method_combo"):
+        if not hasattr(self, "_placement_method"):
             return False
         label_field = self._combo_current_data(self.rule_label_field_combo)
         use_as = self._combo_current_data(self.rule_use_as_combo)
-        granularity = self._combo_current_data(self.rule_label_unit_combo)
-        placement_method = self._combo_current_data(self.rule_placement_method_combo)
+        granularity = self._label_granularity
+        placement_method = self._placement_method
         if not all((label_field, use_as, granularity, placement_method)):
             return True
         if placement_method == "eeg_event":
             return not bool(self._event_order_target_codes())
-        anchor = self._combo_current_data(self.rule_alignment_combo)
+        anchor = self._placement_alignment()
         if not anchor:
             return True
         if placement_method == "interval":
-            return not bool(self._combo_current_data(self.rule_duration_field_combo))
+            return not bool(self._combo_current_data(self.interval_duration_combo))
         if placement_method == "time_field":
             return not bool(self._combo_current_data(self.rule_time_model_combo))
         return placement_method not in {"event_code"}
@@ -657,16 +655,12 @@ class ReviewImportStepMixin(WizardStepHost):
 
     def _loaded_label_pairing_result(self) -> LabelPairingResult:
         plans: list[dict[str, Any]] = []
-        for item, original in self._label_carrier_items:
-            carrier_key = self._label_carrier_key(item, original)
+        for carrier_key, original in self._carrier_plans.items():
             if self._is_label_carrier_excluded(carrier_key):
                 continue
             plan = dict(original)
             plan["path"] = carrier_key
-            plan["selected_target_file"] = self._label_carrier_choice_text(
-                "target_file",
-                self._label_carrier_item_text(item, 1),
-            )
+            plan["selected_target_file"] = self._carrier_targets[carrier_key]
             plans.append(plan)
         return resolve_label_file_pairing(plans, self._selected_eeg_file_names())
 
@@ -789,7 +783,7 @@ class ReviewImportStepMixin(WizardStepHost):
             return "Labels explicitly skipped"
         return label_source_summary(
             source_mode=self._label_source_mode(),
-            internal_candidate_count=len(self._class_map_items)
+            internal_candidate_count=len(self._original_class_names)
             or len(self._event_role_items),
             active_carrier_count=self._active_label_carrier_count(),
             has_bids_events=self._has_bids_events(),
@@ -804,7 +798,7 @@ class ReviewImportStepMixin(WizardStepHost):
             )
         if self._label_source_mode() == "internal_events":
             return internal_label_placement_summary(
-                selected_class_count=len(self._class_map_items),
+                selected_class_count=len(self._original_class_names),
                 event_role_count=len(self._event_role_items),
             )
         if self._active_label_carrier_count() <= 0:
@@ -821,40 +815,34 @@ class ReviewImportStepMixin(WizardStepHost):
         editor = self.event_value_editor
         if editor is not None and editor.has_rows() and self._is_bids_source():
             field = self.rule_label_field_combo.currentText().strip() or "Label field"
-            method = (
-                self.rule_placement_method_combo.currentText().strip()
-                or "Placement needs review"
-            )
+            method = self._placement_method_text().strip() or "Placement needs review"
             unresolved = editor.unresolved_values()
             if unresolved:
                 return f"{len(unresolved)} event values need review"
             return f"{field} · {method} · {editor.row_count()} event values reviewed"
-        if not hasattr(self, "rule_placement_method_combo"):
+        if not hasattr(self, "_placement_method"):
             return self._label_rule_status_text()
 
         field = self.rule_label_field_combo.currentText().strip() or "Label field"
-        method = self._combo_current_data(self.rule_placement_method_combo)
-        method_text = self.rule_placement_method_combo.currentText().strip()
+        method = self._placement_method
+        method_text = self._placement_method_text().strip()
         if method == "eeg_event":
             targets = self._event_code_list_text(self._event_order_target_codes())
             if targets:
                 return f"{field} · {method_text} · target EEG events {targets}"
             return f"{field} · {method_text} · target EEG events need review"
         if method == "time_field":
-            time_field = self.rule_alignment_combo.currentText().strip()
+            time_field = self._placement_alignment_text().strip()
             time_model = self.rule_time_model_combo.currentText().strip()
             return f"{field} · {method_text} · {time_field} · {time_model}"
         if method == "interval":
-            start = self.rule_alignment_combo.currentText().strip()
-            duration = self.rule_duration_field_combo.currentText().strip()
+            start = self._placement_alignment_text().strip()
+            duration = self.interval_duration_combo.currentText().strip()
             return f"{field} · {method_text} · start {start} · duration/end {duration}"
         if method == "event_code":
-            code_field = self.rule_alignment_combo.currentText().strip()
+            code_field = self._placement_alignment_text().strip()
             return f"{field} · {method_text} · event code field {code_field}"
         return self._label_rule_status_text()
-
-    def _review_recipe_note_text(self) -> str:
-        return recipe_note()
 
     def _resource_check_status_row(self) -> dict[str, str]:
         preflight = self._current_resource_preflight()
@@ -930,14 +918,12 @@ class ReviewImportStepMixin(WizardStepHost):
     def _active_label_carrier_count(self) -> int:
         return sum(
             1
-            for item, original in self._label_carrier_items
-            if not self._is_label_carrier_excluded(
-                self._label_carrier_key(item, original)
-            )
+            for carrier_key in self._carrier_plans
+            if not self._is_label_carrier_excluded(carrier_key)
         )
 
     def _populate_review_action_cards(self) -> None:
-        rows = self._merged_review_rows(self._primary_review_rows())
+        rows = merge_review_rows(self._primary_review_rows())
         if not rows:
             if self.decision == "blocked" and not self._review_ready_for_recheck():
                 rows = [self._default_review_action_row()]
@@ -1154,8 +1140,8 @@ class ReviewImportStepMixin(WizardStepHost):
         if target_step == "Match Labels" and hasattr(self, "placement_card"):
             self.placement_card.setFocus(Qt.FocusReason.OtherFocusReason)
             return
-        if target_step == "Load Labels" and hasattr(self, "label_carrier_tree"):
-            self.label_carrier_tree.setFocus(Qt.FocusReason.OtherFocusReason)
+        if target_step == "Load Labels":
+            self.add_label_file_btn.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _build_recipe_replacements(self, layout: QVBoxLayout) -> None:
         """Keep selectors mounted below Recipe while the six status rows refresh."""
@@ -1306,17 +1292,15 @@ class ReviewImportStepMixin(WizardStepHost):
         )
         eeg_options = self._eeg_file_remap_options()
         label_options = self._label_carrier_remap_options()
-        if eeg_options and len(self._eeg_file_remap_choices()) == len(eeg_options):
+        if eeg_options and len(
+            self._remap_choices(self._eeg_file_remap_widgets)
+        ) == len(eeg_options):
             resolved.add("Choose EEG Data")
-        if label_options and len(self._label_carrier_remap_choices()) == len(
-            label_options
-        ):
+        if label_options and len(
+            self._remap_choices(self._label_carrier_remap_widgets)
+        ) == len(label_options):
             resolved.update({"Load Labels", "Match Labels"})
         return [self._current_review_row(row) for row in rows if row[0] not in resolved]
-
-    @staticmethod
-    def _merged_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
-        return merge_review_rows(rows)
 
     def _confirmation_text(self) -> str:
         if self.decision == "blocked":

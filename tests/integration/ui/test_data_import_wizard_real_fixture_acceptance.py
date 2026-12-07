@@ -1201,11 +1201,15 @@ def test_physionet_r04_staged_review_restores_t1_t2_choices(qtbot: Any) -> None:
 
         dialog._go_to_step(dialog._step_titles.index("Match Labels"))
         qtbot.wait(0)
-        visible_class_map = {
-            code: dialog._class_map_item_text(item)
-            for item, code, _original in dialog._class_map_items
-        }
-        assert visible_class_map == class_map
+        table = dialog.event_group.findChild(QFrame, "DataImportInternalLabelsTable")
+        assert table is not None and table.isVisibleTo(dialog)
+        grid = table.layout()
+        assert {
+            grid.itemAtPosition(row, 0).widget().text(): grid.itemAtPosition(row, 3)
+            .widget()
+            .currentText()
+            for row in range(1, grid.rowCount())
+        } == {"T1": "Left fist", "T2": "Right fist"}
         restored = dialog.get_result()["choices"]
         assert restored["class_map"] == class_map
         assert restored["internal_event_selection"] == {
@@ -1950,13 +1954,21 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
             for label in modal.review_actions_panel.findChildren(QLabel)
             if label.text().strip()
         )
+        table = editor.findChild(QFrame, "DataImportValueDecisionTable")
+        grid = table.layout()
+        coverage_by_value = {}
+        for row in range(1, grid.rowCount()):
+            value_cell = grid.itemAtPosition(row, 0).widget()
+            raw_value = value_cell.findChild(
+                QLabel, "DataImportValueDecisionValue"
+            ).accessibleName()
+            coverage_by_value[raw_value] = (
+                grid.itemAtPosition(row, 3).widget().toolTip()
+            )
         reopened_snapshots.append(
             {
                 "step": modal._step_titles[modal.step_stack.currentIndex()],
-                "coverage": {
-                    raw_value: editor.coverage_text(raw_value)
-                    for raw_value in expected_counts
-                },
+                "coverage": coverage_by_value,
                 "evidence": {row["event_value"]: row for row in editor.evidence_rows()},
                 "recheck": modal._event_value_decisions_ready_for_recheck(),
                 "action_text": action_text,

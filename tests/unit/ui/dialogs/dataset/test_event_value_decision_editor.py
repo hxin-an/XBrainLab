@@ -251,8 +251,8 @@ def test_editor_groups_identical_values_across_files_and_preserves_output(
     qtbot.addWidget(editor)
 
     assert editor.row_count() == 1
-    assert "7 occurrences" in editor.coverage_text("left")
-    assert "2/2 files" in editor.coverage_text("left")
+    coverage = editor.findChild(QLabel, "DataImportValueDecisionCoverage")
+    assert coverage.toolTip() == "7 occurrences · 2/2 files"
     assert [
         label.text()
         for label in editor.findChildren(QLabel, "DataImportValueDecisionValue")

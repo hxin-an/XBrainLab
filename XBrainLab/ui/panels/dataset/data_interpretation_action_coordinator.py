@@ -15,6 +15,7 @@ from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     CommandName,
     PreviewInterpretationCommand,
+    ReloadInterpretationRecipeCommand,
     ReviewInterpretationCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
@@ -52,9 +53,6 @@ from XBrainLab.ui.interaction_outcome import (
     reserve_interaction_continuation,
 )
 from XBrainLab.ui.owned_operation_presenter import OwnedOperationPresenter
-from XBrainLab.ui.panels.dataset.data_interpretation_recipe_reload_coordinator import (
-    DataInterpretationRecipeReloadCoordinator,
-)
 from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
     decision_reason,
     diagnostic_payload,
@@ -122,7 +120,6 @@ class DataInterpretationActionCoordinator:
         self._operation_presenter: OwnedOperationPresenter | None = None
         self._busy_control_states: list[tuple[Any, bool]] = []
         self._is_busy = False
-        self._recipe_reload = DataInterpretationRecipeReloadCoordinator(self)
 
     _loading_dialog_class = staticmethod(_default_loading_dialog_class)
 
@@ -686,38 +683,115 @@ class DataInterpretationActionCoordinator:
             "Data interpretation review could not be started."
         )
 
-    def reload_interpretation_recipe(self):
-        """Delegate recipe reload to its focused workflow owner."""
-        return self._recipe_reload.reload_interpretation_recipe()
-
-    def _can_start_interpretation(
-        self,
-        command_name: CommandName = CommandName.SCAN_SOURCE,
-        *,
-        blocked_title: str = "Interpretation Blocked",
-        fallback_reason: str = "Data interpretation is not available right now.",
-    ) -> bool:
-        """Return whether the UI can start a Data Interpretation source flow."""
-        capability = capabilities.get_command_capability(self.panel, command_name)
-        if capability is not None and not capability.enabled:
+    def reload_interpretation_recipe(self) -> None:
+        """Reload a saved import recipe, preview it, and apply after review."""
+        review_context = capabilities.get_command_review_context(
+            self.panel,
+            CommandName.RELOAD_INTERPRETATION_RECIPE,
+        )
+        if review_context is None or review_context.capability is None:
             modal_presentation.show_warning(
                 self.panel,
-                blocked_title,
-                capabilities.blocked_reason(
-                    capability,
-                    fallback_reason,
-                ),
-            )
-            return False
-
-        if capability is None:
-            modal_presentation.show_warning(
-                self.panel,
-                blocked_title,
+                "Recipe Reload Blocked",
                 _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
             )
-            return False
-        return True
+            return
+        if not review_context.capability.enabled:
+            modal_presentation.show_warning(
+                self.panel,
+                "Recipe Reload Blocked",
+                capabilities.blocked_reason(
+                    review_context.capability,
+                    "Recipe reload is not available right now.",
+                ),
+            )
+            return
+        recipe_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self.panel,
+            "Choose Import Recipe",
+            "",
+            "Import Recipe (*.json);;JSON (*.json)",
+        )
+        if not recipe_path:
+            return
+
+        def _handle_reload_result(result: Any) -> InteractionOutcome | None:
+            resource_outcome = self._preview_resource_preflight_outcome(
+                result,
+                retry=lambda token: _dispatch(
+                    resource_preflight_confirmed=True,
+                    resource_preflight_token=token,
+                ),
+            )
+            if resource_outcome is not None:
+                return resource_outcome
+            return self._continue_reloaded_interpretation_recipe(result)
+
+        def _dispatch(
+            *,
+            resource_preflight_confirmed: bool = False,
+            resource_preflight_token: str | None = None,
+        ) -> InteractionOutcome | None:
+            return self._execute_interpretation_command_async(
+                ReloadInterpretationRecipeCommand(
+                    recipe_path=recipe_path,
+                    resource_preflight_confirmed=resource_preflight_confirmed,
+                    resource_preflight_token=resource_preflight_token,
+                ),
+                on_result=_handle_reload_result,
+                error_title="Recipe reload failed",
+                expected_publication_generation=review_context.publication_generation,
+                unexpected_error_context=(
+                    UnexpectedErrorContext.DATA_IMPORT_RECIPE_RELOAD
+                ),
+            )
+
+        started = _dispatch()
+        if not started:
+            modal_presentation.show_error(
+                self.panel,
+                "Recipe reload unavailable",
+                "Data Interpretation command service is unavailable.",
+            )
+
+    def _continue_reloaded_interpretation_recipe(
+        self, reload_result: Any
+    ) -> InteractionOutcome | None:
+        """Open the recipe review after its backend state is ready."""
+        if self._result_failed(reload_result, "Recipe reload failed"):
+            return
+
+        scan = diagnostic_payload(reload_result, "scan_result")
+        preview = diagnostic_payload(reload_result, "preview")
+        candidate = diagnostic_payload(reload_result, "candidate")
+        decision = diagnostic_payload(reload_result, "validation_decision")
+        raw_base_choices = candidate.get("choices")
+        base_choices: dict[str, Any] = (
+            {str(key): value for key, value in raw_base_choices.items()}
+            if isinstance(raw_base_choices, dict)
+            else {}
+        )
+        try:
+            review_state = self._review_state_from_parts(
+                scan=scan,
+                preview=preview,
+                candidate=candidate,
+                decision=decision,
+            )
+        except (ApplicationError, ControllerCompatibilityUnavailableError) as exc:
+            modal_presentation.show_warning(
+                self.panel,
+                "Import review changed",
+                str(exc),
+            )
+            return
+        return self._continue_data_interpretation_import(
+            source_path=scan["source_path"],
+            source_hint=scan["source_hint"],
+            label_sources=list(scan["label_sources"]),
+            choices=base_choices,
+            review_state=review_state,
+        )
 
     def _run_data_interpretation_import(
         self,

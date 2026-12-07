@@ -2049,6 +2049,9 @@ class DataInterpretationCommandService:
             preview_id=preview_id,
             candidate=candidate,
             scan=scan,
+            # Discovery may also contain siblings the recipe never selected.
+            # Offer them as replacements without reporting them as changes.
+            remap_scan=admission.scan_preflight_scope,
             recipe=recipe,
             resource_preflight=admission.to_diagnostics(),
         )

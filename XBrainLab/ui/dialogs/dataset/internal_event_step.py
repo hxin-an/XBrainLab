@@ -11,7 +11,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -136,15 +135,13 @@ class InternalEventStepMixin(WizardStepHost):
             if column == 5:
                 self._register_match_advanced_widget(label)
 
-        item_by_code = {code: item for item, code, _original in self._class_map_items}
         for row_index, row in enumerate(rows, start=1):
             code = str(row.get("code") or "").strip()
             self._grid_text(grid, row_index, 0, code, primary=True)
             self._grid_text(grid, row_index, 1, "Training class")
             self._grid_text(grid, row_index, 2, str(row.get("coverage") or ""))
-            item = item_by_code.get(code)
-            if item is not None:
-                selector = self._clone_class_map_selector(item, table)
+            if code in self._original_class_names:
+                selector = self._class_name_editor(code, table)
                 selector.setMinimumHeight(28)
                 grid.addWidget(selector, row_index, 3)
             else:
@@ -284,21 +281,13 @@ class InternalEventStepMixin(WizardStepHost):
         code = str(code).strip()
         if not code:
             return
-        self._remember_internal_class_name_edits()
+        self._internal_class_name_edits.update(self._current_class_names())
         self._internal_event_user_roles[code] = role
         self._refresh_event_detail_view()
         if hasattr(self, "event_group"):
             self.event_group.setVisible(True)
-        if hasattr(self, "rule_status_label"):
-            self.rule_status_label.setText(self._label_rule_status_text())
         self._sync_apply_state()
         self._sync_scroll_policy()
-
-    def _remember_internal_class_name_edits(self) -> None:
-        for tree_item, code, _original in self._class_map_items:
-            value = self._class_map_item_text(tree_item).strip()
-            if value:
-                self._internal_class_name_edits[code] = value
 
     def _internal_event_selection_preview_text(
         self,
@@ -399,7 +388,7 @@ class InternalEventStepMixin(WizardStepHost):
             )
         carriers.extend(
             dict(original)
-            for _item, original in self._label_carrier_items
+            for original in self._carrier_plans.values()
             if str(original.get("format") or "") == "BIDS events"
         )
         unique: dict[str, dict[str, Any]] = {}
@@ -465,7 +454,7 @@ class InternalEventStepMixin(WizardStepHost):
                 "Use Refresh label preview to read events from the selected EEG "
                 "files, then confirm which events become training labels."
             )
-        if self._event_role_items or self._class_map_items:
+        if self._event_role_items or self._original_class_names:
             return (
                 "Detected event or class information inside the EEG import preview. "
                 "Use the confirmation rows below to keep the choices and names clear."
@@ -489,7 +478,7 @@ class InternalEventStepMixin(WizardStepHost):
             parts.append(pattern_status)
         elif self._internal_candidate_label_event_rows():
             parts.append("Event pattern ready for review")
-        elif self._event_role_items or self._class_map_items:
+        elif self._event_role_items or self._original_class_names:
             parts.append("Internal event information available")
         else:
             parts.append("No internal label events detected yet")
@@ -758,25 +747,14 @@ class InternalEventStepMixin(WizardStepHost):
         self,
         rows: list[dict[str, str]],
     ) -> None:
-        if self._class_map_items:
+        if self._original_class_names:
             return
         # Replacing the event tree destroys its embedded role selectors. Clear
         # the matching Python registries first so later review serialization
         # cannot retain deleted Qt wrappers.
         self._event_role_items.clear()
         self._event_role_widgets.clear()
-        self._class_map_widgets.clear()
         self.event_tree.clear()
-        staged_class_map = self._staged_class_map()
-        for row in rows:
-            code = str(row.get("code") or "").strip()
-            if not code:
-                continue
-            class_name = str(row.get("class_name") or "").strip()
-            tree_item = QTreeWidgetItem([code, "class name", class_name])
-            self._class_map_items.append((tree_item, code, class_name))
-            self.event_tree.addTopLevelItem(tree_item)
-            self._install_class_map_selector(
-                tree_item,
-                staged_class_map.get(code, class_name),
-            )
+        self._original_class_names.update(
+            (row["code"], str(row.get("class_name") or "").strip()) for row in rows
+        )

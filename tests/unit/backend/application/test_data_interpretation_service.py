@@ -1527,6 +1527,43 @@ def test_current_review_returns_exact_serialized_review_without_rescanning(
     assert review["validation_decision"] == payload["validation_decision"]
 
 
+def test_recipe_reload_compares_only_the_reviewed_recordings(tmp_path: Path) -> None:
+    import mne
+    import numpy as np
+
+    from XBrainLab.backend.load_data.recipe import ImportRecipe
+
+    eeg = tmp_path / "sub-01_raw.fif"
+    other_eeg = tmp_path / "sub-02_raw.fif"
+    raw = mne.io.RawArray(
+        np.zeros((1, 128)),
+        mne.create_info(["Cz"], 128, "eeg"),
+        verbose=False,
+    )
+    raw.save(eeg, verbose=False)
+    raw.save(other_eeg, verbose=False)
+    recipe_path = tmp_path / "subject-01.json"
+    ImportRecipe(
+        recipe_id="subset",
+        interpretation_id="reviewed",
+        source_path=str(tmp_path),
+        source_kind="folder",
+        selected_eeg_files=[str(eeg)],
+        skip_labels=True,
+    ).write_json(str(recipe_path))
+
+    service, _ = _service()
+    _, payload = _expect_payload(
+        service.handle_reload_interpretation_recipe(
+            ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
+        )
+    )
+    summary = payload["preview"]["recipe_reload_summary"]
+    assert payload["preview"]["selected_eeg_files"] == [str(eeg)]
+    assert summary["status"] == "matched", summary["diff_rows"]
+    assert summary["eeg_file_remap_options"] == []
+
+
 def test_reload_skip_label_recipe_does_not_rescan_external_label_sources(
     tmp_path: Path,
 ) -> None:
