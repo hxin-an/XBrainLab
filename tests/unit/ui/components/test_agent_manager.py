@@ -810,77 +810,6 @@ class TestAgentManagerMethods:
             "The diagnostic action could not be correlated. Try again."
         )
 
-    def test_rejected_runtime_submission_does_not_enter_processing(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.REJECTED,
-                message="Assistant runtime is shutting down.",
-            )
-        )
-
-        agent_mgr.handle_user_input("hello")
-
-        agent_mgr.chat_controller.set_processing.assert_not_called()
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
-        agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
-            "hello",
-            "Assistant runtime is shutting down.",
-        )
-
-    def test_runtime_phase_rejection_is_owned_by_lifecycle(self, agent_mgr):
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr._assistant_runtime.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.LOADING,
-            initialized=False,
-        )
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.REJECTED,
-                message="Assistant runtime is loading.",
-            )
-        )
-
-        agent_mgr.handle_user_input("request during loading")
-
-        agent_mgr._assistant_runtime.submit.assert_called_once_with(
-            "request during loading",
-            generation=1,
-        )
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
-        agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
-            "request during loading",
-            "Assistant runtime is loading.",
-        )
-
-    def test_busy_admission_uses_runtime_truth_without_orphan_user_turn(
-        self,
-        agent_mgr,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr.chat_controller.is_processing = False
-        agent_mgr._assistant_runtime.submit.return_value = (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.BUSY,
-                message="The assistant is still processing the previous request.",
-            )
-        )
-
-        agent_mgr.handle_user_input("second request")
-
-        agent_mgr._assistant_runtime.submit.assert_called_once_with(
-            "second request",
-            generation=1,
-        )
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
-        agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
-            "second request",
-            "The assistant is still processing the previous request.",
-        )
-
     def test_stale_chat_processing_projection_cannot_reject_admitted_turn(
         self,
         agent_mgr,
@@ -934,47 +863,61 @@ class TestAgentManagerMethods:
 
         incomplete_controller.close.assert_called_once_with()
 
-    def test_invalid_runtime_admission_does_not_leave_an_orphaned_user_turn(
-        self,
-        agent_mgr,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr._assistant_runtime.submit.return_value = None
-
-        agent_mgr.handle_user_input("hello")
-
-        agent_mgr.chat_controller.add_user_message.assert_not_called()
-        agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
-            "hello",
-            "The assistant could not accept this request. Try again.",
-        )
-
     @pytest.mark.parametrize(
-        "admission",
-        (
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.REJECTED,
-                message="Assistant runtime is shutting down.",
+        ("status", "reason", "phase", "expected_notice"),
+        [
+            (
+                RuntimeCommandAdmissionStatus.REJECTED,
+                "Assistant runtime is shutting down.",
+                AssistantRuntimePhase.READY,
+                None,
             ),
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.BUSY,
-                message="The assistant is still processing.",
+            (
+                RuntimeCommandAdmissionStatus.REJECTED,
+                "Assistant runtime is loading.",
+                AssistantRuntimePhase.LOADING,
+                None,
             ),
-            None,
-            RuntimeCommandAdmissionResult(
-                command_name="submit",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
+            (
+                RuntimeCommandAdmissionStatus.BUSY,
+                "The assistant is still processing the previous request.",
+                AssistantRuntimePhase.READY,
+                None,
             ),
-        ),
-        ids=("rejected", "busy", "invalid", "missing-correlation"),
+            (
+                None,
+                "",
+                AssistantRuntimePhase.READY,
+                "The assistant could not accept this request. Try again.",
+            ),
+            (
+                RuntimeCommandAdmissionStatus.ACCEPTED,
+                "",
+                AssistantRuntimePhase.READY,
+                "The assistant could not correlate this request. Try again.",
+            ),
+        ],
+        ids=("shutting-down", "loading", "busy", "invalid", "missing-correlation"),
     )
     def test_unadmitted_full_history_is_byte_stable_and_does_not_rebuild_ui(
         self,
         agent_mgr,
-        admission: RuntimeCommandAdmissionResult | None,
+        status,
+        reason,
+        phase,
+        expected_notice,
     ) -> None:
+        admission = (
+            RuntimeCommandAdmissionResult(
+                command_name="submit", status=status, message=reason
+            )
+            if status is not None
+            else None
+        )
+        agent_mgr._assistant_runtime.current = AssistantRuntimeSnapshot(
+            phase=phase,
+            initialized=phase is AssistantRuntimePhase.READY,
+        )
         controller = ChatController()
         for index in range(499):
             controller.add_user_message(f"History row {index}")
@@ -994,8 +937,14 @@ class TestAgentManagerMethods:
         )
         controller.message_record_added.connect(lambda _record: ui_events.append("add"))
 
-        result = agent_mgr.handle_user_input("This turn must not be admitted.")
+        text = "This turn must not be admitted."
+        result = agent_mgr.handle_user_input(text)
 
+        agent_mgr._assistant_runtime.submit.assert_called_once_with(text, generation=1)
+        agent_mgr.chat_panel.reject_composer_submission.assert_called_once_with(
+            text, expected_notice or reason
+        )
+        assert not controller.is_processing
         assert result.accepted is False
         assert result.correlation is None
         assert (

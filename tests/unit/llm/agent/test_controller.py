@@ -2112,9 +2112,9 @@ class TestStopGeneration:
         ctrl.processing_finished.emit.assert_called_once_with()
         ctrl.response_presentation_ready.emit.assert_called_once()
 
-    def test_finish_before_stop_ack_publishes_only_one_cancelled_terminal(
-        self,
-        ctrl,
+    @pytest.mark.parametrize("first", ["finish", "error"])
+    def test_worker_event_before_stop_ack_publishes_one_cancelled_terminal(
+        self, ctrl, first
     ):
         ctrl.is_processing = True
         ctrl._turn_orchestrator.host_turn_generation = 1
@@ -2126,28 +2126,30 @@ class TestStopGeneration:
         stopping_activity = ctrl.activity_changed.emit.call_args.args[0]
         assert stopping_activity.phase is AssistantTurnActivityPhase.STOPPING
         assert stopping_activity.turn_id == 105
-        ctrl._on_generation_finished(5, [])
+
+        def finish():
+            ctrl._on_generation_finished(5, [])
+
+        def error():
+            ctrl._on_generation_error(5, "failure during generation stop")
+
+        first_event, second_event = (
+            (finish, error) if first == "finish" else (error, finish)
+        )
+        first_event()
 
         assert ctrl._turn_orchestrator.active_generation_id == 5
+        ctrl.error_occurred.emit.assert_not_called()
         ctrl.generation_event.emit.assert_not_called()
         ctrl.response_presentation_ready.emit.assert_not_called()
         ctrl.processing_finished.emit.assert_not_called()
         ctrl.turn_finished.emit.assert_not_called()
 
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=5,
-                stopped=True,
-            )
-        )
-        ctrl._on_generation_finished(5, [])
-        ctrl._on_generation_error(5, "late generation failure")
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=5,
-                stopped=True,
-            )
-        )
+        ack = AssistantGenerationStopAcknowledgement(generation_id=5, stopped=True)
+        ctrl._on_generation_stop_finished(ack)
+        first_event()
+        second_event()
+        ctrl._on_generation_stop_finished(ack)
 
         ctrl.generation_event.emit.assert_called_once_with(
             AssistantGenerationEvent(
@@ -2167,62 +2169,6 @@ class TestStopGeneration:
         ctrl.turn_finished.emit.assert_called_once_with(
             AssistantTurnTerminal(
                 correlation=AssistantTurnCorrelation(generation=1, turn_id=105),
-                outcome="cancelled",
-            )
-        )
-
-    def test_error_before_stop_ack_publishes_only_one_cancelled_terminal(
-        self,
-        ctrl,
-    ):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.host_turn_generation = 1
-        ctrl._turn_orchestrator.host_turn_id = 106
-        ctrl._turn_orchestrator.active_generation_id = 6
-
-        ctrl.stop_generation()
-        ctrl._on_generation_error(6, "generation failed while stopping")
-
-        assert ctrl._turn_orchestrator.active_generation_id == 6
-        ctrl.generation_event.emit.assert_not_called()
-        ctrl.error_occurred.emit.assert_not_called()
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        ctrl.processing_finished.emit.assert_not_called()
-        ctrl.turn_finished.emit.assert_not_called()
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=6,
-                stopped=True,
-            )
-        )
-        ctrl._on_generation_error(6, "late generation failure")
-        ctrl._on_generation_finished(6, [])
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=6,
-                stopped=True,
-            )
-        )
-
-        ctrl.generation_event.emit.assert_called_once_with(
-            AssistantGenerationEvent(
-                generation_id=6,
-                phase=AssistantGenerationEventPhase.CANCELLED,
-            )
-        )
-        ctrl.response_presentation_ready.emit.assert_called_once()
-        presentation = ctrl.response_presentation_ready.emit.call_args.args[0]
-        assert presentation.kind is AssistantResponseKind.CANCELLED
-        assert presentation.text == (
-            "Request cancelled. You can revise it or ask something else."
-        )
-        assert ctrl.history == [{"role": "assistant", "content": presentation.text}]
-        ctrl.error_occurred.emit.assert_not_called()
-        ctrl.processing_finished.emit.assert_called_once_with()
-        ctrl.turn_finished.emit.assert_called_once_with(
-            AssistantTurnTerminal(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=106),
                 outcome="cancelled",
             )
         )
@@ -2353,13 +2299,6 @@ class TestStopGeneration:
 
 # --- set_model ---
 class TestSetModel:
-    def test_emits_reinit(self, ctrl):
-        spec = _runtime_launch_spec()
-
-        ctrl.set_model(spec)
-
-        ctrl.sig_reinit.emit.assert_called_once_with(spec)
-
     def test_preserves_approved_local_model_identifier(self, ctrl):
         spec = _runtime_launch_spec(LLMConfig.default_local_model_id())
 
