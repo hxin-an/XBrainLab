@@ -150,6 +150,7 @@ _PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/unit/ui/chat/test_chat_panel.py",
             "tests/unit/ui/chat/test_message_bubble.py",
             "tests/unit/ui/components/test_info_panel.py",
+            "tests/unit/ui/dataset/test_data_interpretation_ui_payload.py",
             "tests/unit/ui/dataset/test_interpretation_async_flow.py",
             "tests/unit/ui/dataset/test_import_latency.py",
             "tests/unit/ui/dataset/test_panel.py",
