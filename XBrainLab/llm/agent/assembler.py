@@ -51,18 +51,13 @@ class PromptToolPublication:
     """Exact tool names exposed to one model generation."""
 
     tool_names: frozenset[str]
-    workflow_stage: str = "unavailable"
     backend_generation: int | None = None
     blocked_reasons: tuple[tuple[str, str], ...] = ()
     training_run: TrainingRunIdentity | None = None
 
     @classmethod
     def empty(cls) -> PromptToolPublication:
-        return cls(
-            tool_names=frozenset(),
-            workflow_stage="unavailable",
-            backend_generation=None,
-        )
+        return cls(tool_names=frozenset())
 
     def permits(self, tool_name: str) -> bool:
         return tool_name in self.tool_names
@@ -348,7 +343,6 @@ Each parameters schema describes the complete arguments needed to execute an act
         )
         self._latest_tool_publication = PromptToolPublication(
             tool_names=frozenset(allowed_tools),
-            workflow_stage=workflow_stage,
             backend_generation=policy_read.backend_generation,
             blocked_reasons=tuple(unavailable_actions.items()),
             training_run=(

@@ -6,17 +6,12 @@ from enum import Enum
 
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.training.state import TrainingOutcomeState
-from XBrainLab.llm.agent.assistant_activity import (
-    AssistantTurnActivity,
-    AssistantTurnActivityPhase,
-)
 from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
     running_training_identity,
 )
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
 from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
-from XBrainLab.ui.product_language import tool_action_label
 
 
 class _RuntimeIssue(str, Enum):
@@ -167,26 +162,6 @@ class AgentPresentationService:
         if "disabled" in normalized:
             return _RuntimeIssue.DISABLED
         return _RuntimeIssue.UNKNOWN
-
-    @staticmethod
-    def workflow_status(activity: AssistantTurnActivity) -> str:
-        """Render turn-local activity without inferring backend workflow state."""
-        if not isinstance(activity, AssistantTurnActivity):
-            raise TypeError("Workflow status requires typed assistant turn activity.")
-
-        if activity.phase is AssistantTurnActivityPhase.RUNNING_COMMAND:
-            if activity.command_name:
-                return f"Running: {tool_action_label(activity.command_name)}"
-            return "Running workflow step"
-
-        return {
-            AssistantTurnActivityPhase.IDLE: "",
-            AssistantTurnActivityPhase.PREPARING: "Checking data",
-            AssistantTurnActivityPhase.THINKING: "Thinking",
-            AssistantTurnActivityPhase.WAITING_FOR_DECISION: ("Waiting for decision"),
-            AssistantTurnActivityPhase.STOPPING: "Stopping",
-            AssistantTurnActivityPhase.NEEDS_ATTENTION: "Needs attention",
-        }[activity.phase]
 
     @staticmethod
     def raw_status_diagnostic(raw_status: str) -> str:

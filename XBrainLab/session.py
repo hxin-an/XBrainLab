@@ -113,6 +113,15 @@ class Session:
     def _execute(self, command: Command) -> CommandResult:
         return _require_success(get_application_service(self.study).execute(command))
 
+    def _execute_on_current_publication(self, command: Command) -> CommandResult:
+        service = get_application_service(self.study)
+        return _require_success(
+            service.execute(
+                command,
+                expected_publication_generation=service.get_view_publication().generation,
+            )
+        )
+
     def import_data(
         self,
         source: str | Path,
@@ -145,14 +154,8 @@ class Session:
 
     def set_recording_metadata(self, updates: Sequence[dict[str, Any]]) -> None:
         """Edit subject or session for zero-based rows in the current recording list."""
-        service = get_application_service(self.study)
-        _require_success(
-            service.execute(
-                UpdateMetadataCommand(
-                    updates=[MetadataUpdate(**item) for item in updates]
-                ),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        self._execute_on_current_publication(
+            UpdateMetadataCommand(updates=[MetadataUpdate(**item) for item in updates]),
         )
 
     def apply_filename_metadata(self, results: dict[str, list[str]]) -> None:
@@ -161,12 +164,8 @@ class Session:
 
     def remove_recordings(self, indices: Sequence[int]) -> None:
         """Remove zero-based rows from the study. Source files stay on disk."""
-        service = get_application_service(self.study)
-        _require_success(
-            service.execute(
-                RemoveFilesCommand(list(indices)),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        self._execute_on_current_publication(
+            RemoveFilesCommand(list(indices)),
         )
 
     def select_channels(self, channels: Sequence[str]) -> None:
@@ -233,12 +232,8 @@ class Session:
 
     def restore_bids_layout(self) -> None:
         """Restore a prepared automatic BIDS layout after a manual override."""
-        service = get_application_service(self.study)
-        _require_success(
-            service.execute(
-                ApplyMontageCommand(restore_bids=True),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        self._execute_on_current_publication(
+            ApplyMontageCommand(restore_bids=True),
         )
 
     def load_recipe(self, path: str | Path, *, confirmed: bool = False) -> None:
@@ -307,8 +302,7 @@ class Session:
             raise ValueError(
                 "event_names must contain one or more reviewed event names."
             )
-        service = get_application_service(self.study)
-        result = service.execute(
+        self._execute_on_current_publication(
             CreateEpochCommand(
                 t_min=start_s,
                 t_max=end_s,
@@ -316,9 +310,7 @@ class Session:
                 event_ids=event_codes if event_names is None else list(event_names),
                 confirmation_receipt=confirmation_receipt,
             ),
-            expected_publication_generation=service.get_view_publication().generation,
         )
-        _require_success(result)
 
     def split_data(
         self,

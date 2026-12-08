@@ -4,15 +4,10 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderData,
     SaliencyRenderPublication,
 )
-from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.visualization.saliency_topomap import SaliencyTopoMapViz
 from XBrainLab.ui.styles.theme import Theme
 
-from .base_saliency_view import (
-    SALIENCY_PREPARATION_FAILED_TEXT,
-    BaseSaliencyView,
-    SaliencyViewUnavailableError,
-)
+from .base_saliency_view import BaseSaliencyView
 
 
 class SaliencyTopographicMapWidget(BaseSaliencyView):
@@ -31,49 +26,29 @@ class SaliencyTopographicMapWidget(BaseSaliencyView):
         )
         self.error_label.show()
 
-    def update_plot(
+    _plot_context = "topographic saliency map"
+
+    def _figure_task(
         self,
         publication: SaliencyRenderPublication,
-        absolute: bool,
-        *,
-        selected_label_key: object | None = None,
-        display_mode: str = "all",
-    ) -> None:
-        if not isinstance(publication, SaliencyRenderPublication):
-            message = "saliency render publication is invalid"
-            logger.error("Error preparing topomap: %s", message)
-            self.show_error(message)
-            return
-        try:
-            data = publication.data
-            method = data.method
-            self.require_complete_saliency_coverage(method)
-
-            # Montage Check
-            positions = data.channel_positions
-            if positions is None or len(positions) == 0:
-                self.show_warning(
-                    "Please Set Montage First\n(Go to Configuration -> Set Montage)",
-                )
-                return
-
-            self._render_figure_async(
-                partial(
-                    SaliencyTopographicMapWidget._render_plot,
-                    data,
-                    absolute,
-                    selected_label_key,
-                    display_mode,
-                ),
-                error_context="topographic saliency map",
-                publication_generation=publication.generation,
+        absolute,
+        selected_label_key,
+        display_mode,
+        display_normalized,
+    ):
+        positions = publication.data.channel_positions
+        if positions is None or len(positions) == 0:
+            self.show_warning(
+                "Please Set Montage First\n(Go to Configuration -> Set Montage)"
             )
-
-        except SaliencyViewUnavailableError as exc:
-            self.show_error(str(exc))
-        except Exception as e:
-            logger.error("Error preparing topomap: %s", e, exc_info=True)
-            self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
+            return None
+        return partial(
+            self._render_plot,
+            publication.data,
+            absolute,
+            selected_label_key,
+            display_mode,
+        )
 
     @staticmethod
     def _render_plot(

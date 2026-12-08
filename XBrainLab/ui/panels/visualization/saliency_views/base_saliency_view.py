@@ -15,7 +15,6 @@ from typing import Any, cast
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backend_bases import Event, MouseEvent
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, Qt, QThread, QThreadPool, pyqtSignal, pyqtSlot
@@ -28,7 +27,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.application.saliency_render import SaliencyRenderPublication
 from XBrainLab.backend.application.state import SaliencyMethodCoverageSnapshot
+from XBrainLab.ui.core.figure_canvas import OwnedDrawFigureCanvas as FigureCanvas
 from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.styles.theme import Theme
 
@@ -970,6 +971,54 @@ class BaseSaliencyView(QWidget):
     ) -> None:
         """Receive coverage from the parent Application publication."""
         self._saliency_coverage = _checked_saliency_coverage(coverage)
+
+    def update_plot(
+        self,
+        publication: SaliencyRenderPublication,
+        absolute: bool,
+        *,
+        selected_label_key: object | None = None,
+        display_mode: str = "all",
+        display_normalized: bool | None = None,
+    ) -> None:
+        """Dispatch only a complete, detached publication to the figure worker."""
+        if not isinstance(publication, SaliencyRenderPublication):
+            message = "saliency render publication is invalid"
+            logger.error("Error preparing %s: %s", self._plot_context, message)
+            self.show_error(message)
+            return
+        try:
+            self.require_complete_saliency_coverage(publication.data.method)
+            render = self._figure_task(
+                publication,
+                absolute,
+                selected_label_key,
+                display_mode,
+                display_normalized,
+            )
+            if render is not None:
+                self._render_figure_async(
+                    render,
+                    error_context=self._plot_context,
+                    publication_generation=publication.generation,
+                )
+        except SaliencyViewUnavailableError as exc:
+            self.show_error(str(exc))
+        except Exception:
+            logger.exception("Error preparing %s", self._plot_context)
+            self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
+
+    _plot_context: str
+
+    def _figure_task(
+        self,
+        publication: SaliencyRenderPublication,
+        absolute: bool,
+        selected_label_key: object | None,
+        display_mode: str,
+        display_normalized: bool | None,
+    ) -> Callable[[], Figure | None] | None:
+        raise NotImplementedError
 
     def require_complete_saliency_coverage(
         self,

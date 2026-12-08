@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.application.commands import (
     ApplySmartParseCommand,
+    ConfigureTrainingCommand,
     CreateEpochCommand,
     PreprocessCommand,
     PreprocessOperation,
@@ -33,6 +34,7 @@ from XBrainLab.backend.saliency.policy import (
 from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
 from XBrainLab.backend.splitting.options import SplitUnit
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
+from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 from XBrainLab.scripting.render import (
     render_import_call,
@@ -615,17 +617,20 @@ def _training_arguments(
         device=options["device"],
         output_dir=options["output_dir"],
     )
-    for key, default in (
-        ("repeat", 1),
-        ("evaluation_option", "Last Epoch"),
-        ("optimizer_params", {}),
-        ("class_weight_mode", "off"),
-        ("custom_class_weights", {}),
-        ("early_stopping_enabled", False),
-        ("early_stopping_patience", 3),
-        ("early_stopping_min_delta", 0.0),
+    defaults = ConfigureTrainingCommand(
+        evaluation_option=TrainingEvaluation.LAST_EPOCH.value
+    )
+    for key in (
+        "repeat",
+        "evaluation_option",
+        "optimizer_params",
+        "class_weight_mode",
+        "custom_class_weights",
+        "early_stopping_enabled",
+        "early_stopping_patience",
+        "early_stopping_min_delta",
     ):
-        if options[key] != default:
+        if options[key] != getattr(defaults, key):
             args[key] = options[key]
     if options["checkpoint_epoch"]:
         args["save_checkpoints_every"] = options["checkpoint_epoch"]

@@ -2268,11 +2268,8 @@ class LLMController(QObject):
             return
 
         context = self._tool_attempt_coordinator.context_for(tool_name)
-        state = context.state if isinstance(context.state, dict) else {}
-        workflow_stage = str(state.get("pipeline_stage") or "unavailable")
         publication = PromptToolPublication(
             tool_names=frozenset({tool_name}),
-            workflow_stage=workflow_stage,
             backend_generation=context.generation,
             training_run=(
                 running_training_identity(context.state)

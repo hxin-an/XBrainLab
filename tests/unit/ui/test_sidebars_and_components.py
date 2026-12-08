@@ -1795,8 +1795,9 @@ class TestTrainingSidebar:
             TrainingEvaluation.LAST_EPOCH,
             1,
         )
-        study.training_manager.model_holder = existing_model
-        study.training_manager.training_option = existing_option
+        study.training_manager.apply_configuration(
+            model_holder=existing_model, training_option=existing_option
+        )
         before_model = study.training_manager.model_holder
         before_option = study.training_manager.training_option
         sidebar.panel.main_window.study = study

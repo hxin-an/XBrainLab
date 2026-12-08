@@ -357,6 +357,7 @@ def test_two_field_action_cannot_execute_after_same_stage_publication_changes(
     starts = []
     controller.application_command_started.connect(lambda: starts.append(True))
 
+    prior = service.get_view_publication()
     product_harness.send("Resample to 64 Hz.")
     product_harness.wait_for_generation_start()
     publication = controller._turn_orchestrator.active_publication
@@ -367,7 +368,7 @@ def test_two_field_action_cannot_execute_after_same_stage_publication_changes(
         PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=96)
     ).success
     changed = service.get_view_publication()
-    assert changed.state.pipeline_stage == publication.workflow_stage
+    assert changed.state.pipeline_stage == prior.state.pipeline_stage
     assert changed.generation != publication.backend_generation
 
     controller.current_response = _tool_json("resample_data", {"rate": 64})
@@ -447,7 +448,6 @@ def test_training_wizard_schema_boundary_has_no_backend_side_effect(
     controller._turn_orchestrator.set_active_publication(
         PromptToolPublication(
             tool_names=frozenset({"configure_training"}),
-            workflow_stage="empty",
             backend_generation=context.generation,
         )
     )

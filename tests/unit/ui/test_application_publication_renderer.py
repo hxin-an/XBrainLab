@@ -290,8 +290,6 @@ def test_shutdown_pause_retains_publication_without_render_retry_or_rejection(
         generation=initial.generation + 1,
         revision=initial.revision + 1,
     )
-    reject = MagicMock(wraps=service.reject_view_publication_delivery)
-    service.reject_view_publication_delivery = reject
 
     renderer.pause_for_shutdown()
 
@@ -299,7 +297,6 @@ def test_shutdown_pause_retains_publication_without_render_retry_or_rejection(
     qtbot.wait(50)
 
     render.assert_not_called()
-    reject.assert_not_called()
     assert renderer.pending_publication == publication
     assert renderer.retry_timer.isActive() is False
 

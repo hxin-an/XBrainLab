@@ -6,13 +6,13 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.ui.panels.evaluation.confusion_matrix import _ResponsiveFigureCanvas
 from XBrainLab.ui.styles.theme import Theme
+
+from .chart_canvas import EvaluationChartCanvas
 
 
 class MetricsBarChartWidget(QWidget):
@@ -50,9 +50,9 @@ class MetricsBarChartWidget(QWidget):
 
         # Initial Placeholder
         figure = Figure(figsize=(5, 4), dpi=100)
-        canvas = _ResponsiveFigureCanvas(figure)
+        canvas = EvaluationChartCanvas(figure)
         self.fig: Figure | None = figure
-        self.canvas: FigureCanvas | None = canvas
+        self.canvas: EvaluationChartCanvas | None = canvas
         self.ax: Any = figure.add_subplot(111)
 
         Theme.apply_matplotlib_dark_theme(self.fig, ax=self.ax)
@@ -194,10 +194,7 @@ class MetricsBarChartWidget(QWidget):
         if self.canvas is None:
             return
         with suppress(RuntimeError):
-            if isinstance(self.canvas, _ResponsiveFigureCanvas):
-                self.canvas.fit_layout()
-            else:
-                self.canvas.draw()
+            self.canvas.fit_layout()
 
     def _release_canvas(self) -> None:
         if self.canvas is None:

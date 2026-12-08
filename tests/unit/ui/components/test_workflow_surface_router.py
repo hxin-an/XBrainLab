@@ -83,7 +83,6 @@ def test_completed_dialog_is_the_only_verified_workflow_completion():
         "create_epoch",
         "Epoch settings were applied.",
     )
-    assert outcome.routed is True
     assert outcome.is_verified_completion is True
     assert navigator.targets == [WorkflowPanel.PREPROCESS]
     assert dialog.opened == 1
@@ -117,7 +116,6 @@ def test_scheduled_dialog_outcome_does_not_claim_verified_completion():
     outcome = router.open("create_epoch")
 
     assert outcome.status is WorkflowSurfaceStatus.ACCEPTED
-    assert outcome.routed is True
     assert outcome.is_verified_completion is False
 
 
@@ -139,7 +137,6 @@ def test_dialog_exit_without_completion_is_not_reported_as_completed(status, mes
 
     assert outcome.status is status
     assert outcome.message == message
-    assert outcome.routed is True
     assert outcome.is_verified_completion is False
 
 
@@ -168,7 +165,6 @@ def test_navigation_failure_does_not_open_dialog_or_leak_exception_details():
     outcome = router.open("create_epoch")
 
     assert outcome.status is WorkflowSurfaceStatus.FAILED
-    assert outcome.routed is False
     assert outcome.is_verified_completion is False
     assert "/tmp/subject.gdf" not in outcome.message
     assert dialog.opened == 0
@@ -184,7 +180,6 @@ def test_dialog_failure_is_typed_and_does_not_leak_exception_details():
     outcome = router.open("create_epoch")
 
     assert outcome.status is WorkflowSurfaceStatus.FAILED
-    assert outcome.routed is False
     assert outcome.is_verified_completion is False
     assert "/tmp/subject.gdf" not in outcome.message
     assert dialog.opened == 1
@@ -219,7 +214,6 @@ def test_unknown_surface_is_typed_unavailable():
     outcome = router.open("unknown_tool")
 
     assert outcome.status is WorkflowSurfaceStatus.UNAVAILABLE
-    assert outcome.routed is False
     assert outcome.is_verified_completion is False
 
 

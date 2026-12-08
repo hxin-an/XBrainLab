@@ -112,9 +112,9 @@ class TestTrainingPanelRealUsage:
         # Setup study with real option
 
         study = Study()
-        study.set_training_option(real_training_option)
+        study.training_manager.apply_configuration(training_option=real_training_option)
         model_holder = ModelHolder(SCCNet, {})
-        study.set_model_holder(model_holder)
+        study.training_manager.apply_configuration(model_holder=model_holder)
 
         # Create panel
         parent = cast(Any, QMainWindow())
@@ -155,9 +155,9 @@ class TestTrainingPanelRealUsage:
         """Verify that update_loop handles type conversions correctly."""
 
         study = Study()
-        study.set_training_option(real_training_option)
+        study.training_manager.apply_configuration(training_option=real_training_option)
         model_holder = ModelHolder(SCCNet, {})
-        study.set_model_holder(model_holder)
+        study.training_manager.apply_configuration(model_holder=model_holder)
 
         parent = cast(Any, QWidget())
         parent.study = study
@@ -353,9 +353,9 @@ class TestTrainingWorkflowWithUI:
         """Test that update_loop handles string metrics from trainer correctly."""
 
         study = Study()
-        study.set_training_option(real_training_option)
+        study.training_manager.apply_configuration(training_option=real_training_option)
         model_holder = ModelHolder(SCCNet, {})
-        study.set_model_holder(model_holder)
+        study.training_manager.apply_configuration(model_holder=model_holder)
 
         parent = cast(Any, QWidget())
         parent.study = study

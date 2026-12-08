@@ -758,7 +758,6 @@ def test_operation_choice_guidance_follows_published_tools_not_stage(
     )[0]["content"]
 
     publish_preprocessing = registered and backend_enabled
-    assert assembler.latest_tool_publication.workflow_stage == "data_loaded"
     assert (
         "apply_bandpass_filter" in assembler.latest_tool_publication.tool_names
     ) is publish_preprocessing

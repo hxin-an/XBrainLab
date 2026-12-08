@@ -535,19 +535,6 @@ def _make_real_signal_controller(
 
 
 @pytest.fixture
-def _mock_qt():
-    """Patch Qt imports so controller module loads without a running QApp."""
-    with patch.dict(
-        "sys.modules",
-        {
-            "PyQt6": MagicMock(),
-            "PyQt6.QtCore": MagicMock(),
-        },
-    ):
-        yield
-
-
-@pytest.fixture
 def ctrl():
     """Build an LLMController with all heavy deps mocked.
 
@@ -2362,7 +2349,6 @@ class TestExecuteDebugTool:
         )
         publication = PromptToolPublication(
             tool_names=frozenset({"switch_panel"}),
-            workflow_stage="data_loaded",
             backend_generation=42,
         )
         ctrl.assembler.latest_tool_publication = publication
@@ -2500,7 +2486,6 @@ class TestExecuteDebugTool:
         ctrl._append_history("user", "Set the EEG reference.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"set_reference"}),
-            workflow_stage="data_loaded",
             backend_generation=17,
         )
         ctrl.registry.get.return_value = next(
@@ -2524,7 +2509,6 @@ class TestExecuteDebugTool:
         ctrl._append_history("user", "Import an EEG dataset and create epochs.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"import_eeg_data"}),
-            workflow_stage="empty",
             backend_generation=17,
         )
         _set_context_reader(
@@ -2550,7 +2534,6 @@ class TestExecuteDebugTool:
         ctrl._append_history("user", "Resample then apply a notch filter.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"resample_data", "apply_notch_filter"}),
-            workflow_stage="data_loaded",
             backend_generation=17,
         )
         ctrl.current_response = (

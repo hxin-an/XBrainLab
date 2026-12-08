@@ -245,7 +245,6 @@ class TestPromptContent:
                 )
             state_card = json.loads(messages[-1]["content"])["application_state"]
             assert state_card["workflow_stage"] == stage.value
-            assert assembler.latest_tool_publication.workflow_stage == stage.value
             assert (
                 f"Current backend workflow stage: {stage.value}\n"
                 in messages[0]["content"]

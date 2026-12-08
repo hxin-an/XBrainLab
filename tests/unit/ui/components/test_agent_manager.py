@@ -658,7 +658,6 @@ class TestAgentManagerMethods:
         agent_mgr.application_service.acknowledge_view_publication_delivery = (
             MagicMock()
         )
-        agent_mgr.application_service.reject_view_publication_delivery = MagicMock()
 
         assert (
             agent_mgr._application_publication_coordinator.deliver(publication) is False
@@ -678,7 +677,6 @@ class TestAgentManagerMethods:
         (
             agent_mgr.application_service.acknowledge_view_publication_delivery
         ).assert_not_called()
-        agent_mgr.application_service.reject_view_publication_delivery.assert_not_called()
 
     def test_publication_recovers_after_fast_retry_window_is_exhausted(
         self,
@@ -694,7 +692,6 @@ class TestAgentManagerMethods:
         agent_mgr.application_service.acknowledge_view_publication_delivery = (
             MagicMock()
         )
-        agent_mgr.application_service.reject_view_publication_delivery = MagicMock()
 
         assert (
             agent_mgr._application_publication_coordinator.deliver(publication) is False
@@ -712,7 +709,6 @@ class TestAgentManagerMethods:
             == 5
         )
         agent_mgr.application_service.acknowledge_view_publication_delivery.assert_not_called()
-        agent_mgr.application_service.reject_view_publication_delivery.assert_not_called()
         assert (
             agent_mgr._application_publication_coordinator._pending_publication is None
         )
@@ -736,7 +732,6 @@ class TestAgentManagerMethods:
         agent_mgr.application_service.acknowledge_view_publication_delivery = (
             MagicMock()
         )
-        agent_mgr.application_service.reject_view_publication_delivery = MagicMock()
 
         assert agent_mgr._application_publication_coordinator.deliver(first) is False
         assert agent_mgr._application_publication_coordinator.deliver(second) is False
@@ -748,7 +743,6 @@ class TestAgentManagerMethods:
         assert rendered_revisions == [8, 9, 9]
         assert agent_mgr.assistant_status_projection.publication_revision == 9
         agent_mgr.application_service.acknowledge_view_publication_delivery.assert_not_called()
-        agent_mgr.application_service.reject_view_publication_delivery.assert_not_called()
 
     def test_close_cancels_pending_publication_retry(self, agent_mgr, qtbot):
         agent_mgr.chat_panel = MagicMock()
@@ -760,7 +754,6 @@ class TestAgentManagerMethods:
         agent_mgr.application_service.acknowledge_view_publication_delivery = (
             MagicMock()
         )
-        agent_mgr.application_service.reject_view_publication_delivery = MagicMock()
 
         assert (
             agent_mgr._application_publication_coordinator.deliver(publication) is False
@@ -3445,7 +3438,6 @@ class TestAgentManagerProductChatFlow:
         service = manager.application_service
         publication = service.get_view_publication()
         service.acknowledge_view_publication_delivery = MagicMock()
-        service.reject_view_publication_delivery = MagicMock()
 
         delivery = service.notify_delivery(
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -3454,7 +3446,6 @@ class TestAgentManagerProductChatFlow:
 
         assert delivery is ObserverDeliveryStatus.UNACKNOWLEDGED
         service.acknowledge_view_publication_delivery.assert_not_called()
-        service.reject_view_publication_delivery.assert_not_called()
         assert manager.assistant_status_projection is not None
         assert (
             manager.assistant_status_projection.publication_revision
@@ -3558,7 +3549,6 @@ class TestAgentManagerProductChatFlow:
             service.get_view_publication(),
         )
 
-        assert projection.recommended_command == "scan_source"
         assert "Suggested next action:" in projection.tooltip
         assert "load_data" not in projection.tooltip
         assert "attach_labels" not in projection.tooltip
@@ -3591,8 +3581,8 @@ class TestAgentManagerProductChatFlow:
             )
         )
 
-        assert projection.recommended_command is None
-        assert projection.decision_fields == ()
+        assert "Suggested next action: none" in projection.tooltip
+        assert "Required choices:" not in projection.tooltip
 
     def test_normal_chat_response_product_flow(self, qtbot):
         manager, fake = _make_real_manager_with_fake_controller(qtbot, "normal")

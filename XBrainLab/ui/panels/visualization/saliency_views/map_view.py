@@ -6,14 +6,9 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderData,
     SaliencyRenderPublication,
 )
-from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.visualization.saliency_map import SaliencyMapViz
 
-from .base_saliency_view import (
-    SALIENCY_PREPARATION_FAILED_TEXT,
-    BaseSaliencyView,
-    SaliencyViewUnavailableError,
-)
+from .base_saliency_view import BaseSaliencyView
 
 
 class SaliencyMapWidget(BaseSaliencyView):
@@ -24,39 +19,23 @@ class SaliencyMapWidget(BaseSaliencyView):
     class_selected = pyqtSignal(object)
     _scrollable_canvas = True
 
-    def update_plot(
+    _plot_context = "saliency map"
+
+    def _figure_task(
         self,
         publication: SaliencyRenderPublication,
-        absolute: bool,
-        *,
-        selected_label_key: object | None = None,
-        display_mode: str = "all",
-    ) -> None:
-        if not isinstance(publication, SaliencyRenderPublication):
-            message = "saliency render publication is invalid"
-            logger.error("Error preparing saliency map: %s", message)
-            self.show_error(message)
-            return
-        try:
-            data = publication.data
-            method = data.method
-            self.require_complete_saliency_coverage(method)
-            self._render_figure_async(
-                partial(
-                    SaliencyMapWidget._render_plot,
-                    data,
-                    absolute,
-                    selected_label_key,
-                    display_mode,
-                ),
-                error_context="saliency map",
-                publication_generation=publication.generation,
-            )
-        except SaliencyViewUnavailableError as exc:
-            self.show_error(str(exc))
-        except Exception as e:
-            logger.error("Error preparing saliency map: %s", e, exc_info=True)
-            self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
+        absolute,
+        selected_label_key,
+        display_mode,
+        display_normalized,
+    ):
+        return partial(
+            self._render_plot,
+            publication.data,
+            absolute,
+            selected_label_key,
+            display_mode,
+        )
 
     @staticmethod
     def _render_plot(

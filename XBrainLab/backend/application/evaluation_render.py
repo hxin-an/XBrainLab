@@ -208,14 +208,12 @@ def _freeze_class_labels(
     return MappingProxyType(copied)
 
 
-def _require_finite_real_array(value: np.ndarray, *, field_name: str) -> None:
+def _require_real_array(value: np.ndarray, *, field_name: str) -> None:
     if not (
         np.issubdtype(value.dtype, np.integer)
         or np.issubdtype(value.dtype, np.floating)
     ):
         raise TypeError(f"Evaluation {field_name} must contain real numeric values")
-    if not bool(np.isfinite(value).all()):
-        raise ValueError(f"Evaluation {field_name} must contain only finite values")
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,7 +272,7 @@ class EvaluationNumericSummary:
         count = int(value.size)
         finite_count = int(np.count_nonzero(np.isfinite(value)))
         if count < 1 or finite_count != count:
-            raise ValueError("Evaluation numeric summary requires finite values")
+            raise ValueError("Evaluation outputs must contain only finite values")
         minimum = float(np.min(value))
         maximum = float(np.max(value))
         if not math.isfinite(minimum) or not math.isfinite(maximum):
@@ -326,8 +324,11 @@ class EvaluationRenderData:
             raise ValueError("Evaluation labels and outputs must have matching samples")
         if outputs.shape[1] < 1:
             raise ValueError("Evaluation outputs must contain at least one class")
-        _require_finite_real_array(labels, field_name="labels")
-        _require_finite_real_array(outputs, field_name="outputs")
+        _require_real_array(labels, field_name="labels")
+        if not bool(np.isfinite(labels).all()):
+            raise ValueError("Evaluation labels must contain only finite values")
+        _require_real_array(outputs, field_name="outputs")
+        output_summary = EvaluationNumericSummary.from_finite_array(outputs)
         if np.issubdtype(labels.dtype, np.floating) and not bool(
             np.equal(labels, np.trunc(labels)).all()
         ):
@@ -356,11 +357,7 @@ class EvaluationRenderData:
             ),
         )
         object.__setattr__(self, "evaluation_split", evaluation_split)
-        object.__setattr__(
-            self,
-            "output_numeric_summary",
-            EvaluationNumericSummary.from_finite_array(outputs),
-        )
+        object.__setattr__(self, "output_numeric_summary", output_summary)
         owned_work_checkpoint("Freezing evaluation render")
 
 
