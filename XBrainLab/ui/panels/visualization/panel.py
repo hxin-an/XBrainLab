@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QThread
 from PyQt6.QtWidgets import (
@@ -546,13 +546,14 @@ class VisualizationPanel(BasePanel):
                     )
                 )
             )
-            view.render_terminal.connect(
+            # PyQt's bundled stub omits the optional connection type.
+            cast(Any, view.render_terminal).connect(
                 lambda generation, publication_generation, phase, owned_view=view: (
                     self._on_native_render_terminal(
                         owned_view, generation, publication_generation, phase
                     )
                 ),
-                type=Qt.ConnectionType.QueuedConnection,
+                Qt.ConnectionType.QueuedConnection,
             )
         self._last_active_saliency_view = self.tab_map
 
