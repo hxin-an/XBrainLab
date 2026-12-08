@@ -18,8 +18,6 @@ from ..saliency.policy import (
 )
 from .commands import CommandName, SaliencyCommand
 from .resource_guard import (
-    DEFAULT_ACTIVATION_FACTOR,
-    MODEL_ACTIVATION_FACTORS,
     RAM_BLOCKING_RATIO,
     RAM_WARNING_RATIO,
     RISK_BLOCKING,
@@ -34,6 +32,7 @@ from .resource_guard import (
     ResourceChecker,
     ResourceCheckResult,
     ResourcePreflightResult,
+    model_activation_factor,
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
@@ -258,9 +257,9 @@ def estimate_saliency_resources(
     )
     tensor_workspace_bytes = expanded_batch_bytes * tensor_copy_count
     activation_factor = (
-        max(_activation_factor(holder.model_holder) for holder in retained_holders)
+        max(model_activation_factor(holder.model_holder) for holder in retained_holders)
         if retained_holders
-        else _activation_factor(model_holder)
+        else model_activation_factor(model_holder)
     )
     activation_bytes = int(expanded_batch_bytes * activation_factor)
     device_before_margin_bytes = int(
@@ -686,15 +685,6 @@ def _mask_count(
             f"{label} split for dataset {dataset_index + 1}."
         )
     return count
-
-
-def _activation_factor(model_holder: Any) -> float:
-    target_model = getattr(model_holder, "target_model", None)
-    name = str(getattr(target_model, "__name__", "") or "").lower()
-    for key, factor in MODEL_ACTIVATION_FACTORS.items():
-        if key in name:
-            return factor
-    return DEFAULT_ACTIVATION_FACTOR
 
 
 def _gpu_index(option: Any) -> int | None:

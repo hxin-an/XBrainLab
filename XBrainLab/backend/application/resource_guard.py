@@ -1289,7 +1289,7 @@ def _estimate_gpu_working_set(
     # Final evaluation creates a second model while the archived training model
     # and optimizer still exist. Folds and repeats themselves execute serially.
     evaluation_model_bytes = model_parameter_bytes
-    activation_factor = _activation_factor(model_holder)
+    activation_factor = model_activation_factor(model_holder)
     activation_bytes = int(peak_batch_bytes * activation_factor)
     logits_bytes = int(
         peak_batch_samples * class_count * TRAINING_INPUT_DTYPE_BYTES * 3
@@ -1843,7 +1843,8 @@ def _optimizer_state_multiplier(optim: Any) -> float:
     return 1.5
 
 
-def _activation_factor(model_holder: Any | None) -> float:
+def model_activation_factor(model_holder: Any | None) -> float:
+    """Look up the activation multiplier by model identity or factory name."""
     target_model = getattr(model_holder, "target_model", None)
     name = " ".join(
         str(value or "")
