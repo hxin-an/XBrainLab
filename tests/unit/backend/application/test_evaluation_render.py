@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.evaluation_render import (
@@ -1237,7 +1238,7 @@ def test_model_summary_preparation_defers_model_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     constructed_with: list[dict[str, int]] = []
-    model = SimpleNamespace(parameters=list)
+    model = torch.nn.Identity()
     plan = SimpleNamespace(
         dataset=_Dataset(),
         model_holder=SimpleNamespace(

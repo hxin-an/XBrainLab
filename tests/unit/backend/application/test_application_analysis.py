@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -38,8 +40,10 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.evaluation_render import (
+    EvaluationModelSummaryPreparation,
     EvaluationPlanIdentity,
     EvaluationSummaryIdentity,
+    build_prepared_evaluation_model_summary,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
@@ -146,6 +150,39 @@ def test_evaluate_command_returns_typed_service_backed_summary():
     assert result.state.last_error is None
 
 
+def test_model_summary_preserves_cpu_model_and_releases_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise the installed torchinfo on CPU-only CI as well as on GPU hosts.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    model = torch.nn.Sequential(
+        torch.nn.BatchNorm1d(2), torch.nn.Flatten(), torch.nn.Linear(32, 2)
+    )
+    model[0].eval()
+    model_ref = weakref.ref(model)
+    dataset = SimpleNamespace(
+        get_epoch_data=lambda: SimpleNamespace(get_data=lambda: np.empty((8, 2, 16)))
+    )
+    rng = torch.get_rng_state()
+    result = build_prepared_evaluation_model_summary(
+        EvaluationModelSummaryPreparation(
+            identity=EvaluationSummaryIdentity(
+                plan=EvaluationPlanIdentity(plan_index=0)
+            ),
+            selected_plan=None,
+            dataset=dataset,
+            model_instance=model,
+        )
+    )
+    assert "Total params: 70" in result.text
+    assert model.training and not model[0].training
+    assert next(model.parameters()).device.type == "cpu"
+    assert torch.equal(torch.get_rng_state(), rng)
+    del model
+    gc.collect()
+    assert model_ref() is None
+
+
 def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -160,7 +197,7 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
         get_data=lambda: SimpleNamespace(shape=(8, 2, 16)),
     )
     dataset = SimpleNamespace(get_epoch_data=lambda: epoch_data)
-    model = SimpleNamespace(parameters=list)
+    model = torch.nn.Identity()
     run = MagicMock()
     run.is_finished.return_value = True
     run.get_name.return_value = "Repeat-0"
@@ -269,7 +306,7 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
         get_data=lambda: SimpleNamespace(shape=(8, 2, 16)),
     )
     dataset = SimpleNamespace(get_epoch_data=lambda: epoch_data)
-    model = SimpleNamespace(parameters=list)
+    model = torch.nn.Identity()
     constructor_started = Event()
     release_constructor = Event()
 

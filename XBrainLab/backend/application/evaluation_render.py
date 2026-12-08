@@ -844,18 +844,37 @@ def build_prepared_evaluation_model_summary(
     owned_work_checkpoint("Model summary input shape ready")
     try:
         owned_work_checkpoint("Loading detailed model summary")
+        import torch  # noqa: PLC0415
         from torchinfo import summary  # noqa: PLC0415
+        from torchinfo.torchinfo import clear_cached_forward_pass  # noqa: PLC0415
 
         try:
             owned_work_checkpoint("Building detailed model summary")
-            summary_text = str(
-                summary(
-                    cast("nn.Module", model_instance),
-                    input_size=input_shape,
-                    mode="eval",
-                    verbose=0,
-                )
+            model = cast("nn.Module", model_instance)
+            tensor = next(model.parameters(), None)
+            if tensor is None:
+                tensor = next(model.buffers(), None)
+            # With only input_size, torchinfo moves the live model to CUDA when
+            # available. Supplying an input leaves the model on its own device.
+            sample = torch.zeros(
+                input_shape,
+                device=tensor.device if tensor is not None else "cpu",
+                dtype=tensor.dtype
+                if tensor is not None and tensor.is_floating_point()
+                else torch.float32,
             )
+            # torchinfo restores only the top-level mode, which would turn
+            # deliberately frozen BatchNorm layers back to training mode.
+            modes = [(layer, layer.training) for layer in model.modules()]
+            try:
+                summary_text = str(
+                    summary(model, input_data=sample, mode="eval", verbose=0)
+                )
+            finally:
+                for layer, training in modes:
+                    layer.training = training
+                # torchinfo 1.8 retains the model even with cache reads off.
+                clear_cached_forward_pass()
             owned_work_checkpoint("Detailed model summary ready")
         except OwnedOperationCancelledError:
             raise
