@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import gc
 import inspect
 import os
 from pathlib import Path, PureWindowsPath
@@ -47,6 +49,37 @@ def test_directory_snapshot_rejects_same_path_replacement(tmp_path: Path) -> Non
 
     with pytest.raises(FilesystemIdentityError, match="identity changed"):
         retain_directory_identity(target, expected=snapshot)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Windows native handle queries")
+def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> None:
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b"data")
+    snapshot = capture_directory_identity(tmp_path)
+
+    def read_artifact() -> None:
+        with (
+            retain_directory_identity(tmp_path, expected=snapshot) as identity,
+            identity.open_existing_binary(artifact) as stream,
+        ):
+            assert stream.read() == b"data"
+
+    def live_native_types() -> int:
+        gc.collect()
+        return sum(
+            1
+            for obj in gc.get_objects()
+            if isinstance(obj, type)
+            and obj.__module__ == filesystem_identity.__name__
+            and issubclass(obj, ctypes.Structure)
+        )
+
+    read_artifact()
+    initial = live_native_types()
+    for _ in range(4):
+        read_artifact()
+    assert live_native_types() == initial
 
 
 @pytest.mark.platform_contract

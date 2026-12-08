@@ -549,45 +549,53 @@ def _close_windows_handle(handle: int) -> None:
         raise _windows_error(_get_windows_last_error())
 
 
+class _ByHandleFileInformation(ctypes.Structure):
+    _fields_ = (
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    )
+
+
+class _FileId128(ctypes.Structure):
+    _fields_ = (("identifier", ctypes.c_ubyte * 16),)
+
+
+class _FileIdInformation(ctypes.Structure):
+    _fields_ = (
+        ("volume_serial_number", ctypes.c_ulonglong),
+        ("file_id", _FileId128),
+    )
+
+
+def _windows_file_information(kernel32: Any, handle: int) -> _ByHandleFileInformation:
+    get_information = kernel32.GetFileInformationByHandle
+    get_information.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(_ByHandleFileInformation),
+    )
+    get_information.restype = wintypes.BOOL
+    information = _ByHandleFileInformation()
+    if not get_information(handle, ctypes.byref(information)):
+        raise _windows_error(_get_windows_last_error())
+    return information
+
+
 def _windows_handle_identity(
     path: Path,
     handle: _WindowsDirectoryHandle,
 ) -> FilesystemEntryIdentity:
     file_attribute_directory = 0x0010
 
-    class ByHandleFileInformation(ctypes.Structure):
-        _fields_ = (
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        )
-
-    class FileId128(ctypes.Structure):
-        _fields_ = (("identifier", ctypes.c_ubyte * 16),)
-
-    class FileIdInformation(ctypes.Structure):
-        _fields_ = (
-            ("volume_serial_number", ctypes.c_ulonglong),
-            ("file_id", FileId128),
-        )
-
     kernel32 = _load_windows_dll("kernel32")
-    get_information = kernel32.GetFileInformationByHandle
-    get_information.argtypes = (
-        wintypes.HANDLE,
-        ctypes.POINTER(ByHandleFileInformation),
-    )
-    get_information.restype = wintypes.BOOL
-    information = ByHandleFileInformation()
-    if not get_information(handle.value, ctypes.byref(information)):
-        raise _windows_error(_get_windows_last_error())
+    information = _windows_file_information(kernel32, handle.value)
     if not information.dwFileAttributes & file_attribute_directory:
         raise NotADirectoryError(str(path))
 
@@ -599,7 +607,7 @@ def _windows_handle_identity(
         wintypes.DWORD,
     )
     get_information_ex.restype = wintypes.BOOL
-    file_id_information = FileIdInformation()
+    file_id_information = _FileIdInformation()
     if not get_information_ex(
         handle.value,
         18,  # FileIdInfo
@@ -691,20 +699,6 @@ def _open_windows_artifact_descriptor(
     file_flag_open_reparse_point = 0x00200000
     file_attribute_directory = 0x0010
 
-    class ByHandleFileInformation(ctypes.Structure):
-        _fields_ = (
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        )
-
     kernel32 = _load_windows_dll("kernel32")
     create_file = kernel32.CreateFileW
     create_file.argtypes = (
@@ -737,15 +731,7 @@ def _open_windows_artifact_descriptor(
 
     owned_handle = _WindowsDirectoryHandle(int(handle))
     try:
-        get_information = kernel32.GetFileInformationByHandle
-        get_information.argtypes = (
-            wintypes.HANDLE,
-            ctypes.POINTER(ByHandleFileInformation),
-        )
-        get_information.restype = wintypes.BOOL
-        information = ByHandleFileInformation()
-        if not get_information(owned_handle.value, ctypes.byref(information)):
-            raise _windows_error(_get_windows_last_error())
+        information = _windows_file_information(kernel32, owned_handle.value)
         if information.dwFileAttributes & (
             file_attribute_directory | _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
         ):
