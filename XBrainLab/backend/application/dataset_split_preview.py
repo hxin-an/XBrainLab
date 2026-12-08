@@ -462,12 +462,8 @@ class DatasetSplitPreviewPublisher:
                     protocol=protocols["test"],
                     protocols=protocols,
                 )
-                required_empty_splits = {"train", "test"}
-                if request.specification.val_splitters:
-                    required_empty_splits.add("validation")
                 blocking_issues = blocking_split_audit_issues(
-                    audit,
-                    required_empty_splits=required_empty_splits,
+                    audit, validation_enabled=bool(request.specification.val_splitters)
                 )
                 if blocking_issues:
                     raise PreconditionError(

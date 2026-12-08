@@ -401,16 +401,6 @@ def check_saliency_resource_preflight(
         default=None,
     )
 
-    issues: list[str] = []
-    warnings: list[str] = []
-    unknowns: list[str] = []
-    for result in results:
-        if result.blocking:
-            issues.append(result.message)
-        elif result.warning:
-            warnings.append(result.message)
-        elif result.risk_level == RISK_UNKNOWN:
-            unknowns.append(result.message)
     diagnostics = {
         **estimate,
         "ram_risk_level": ram_result.risk_level,
@@ -422,12 +412,7 @@ def check_saliency_resource_preflight(
         "vram_checks": [result.to_diagnostics() for result in vram_results],
         "suggestions": list(SALIENCY_MEMORY_SUGGESTIONS),
     }
-    return ResourcePreflightResult(
-        issues=tuple(issues),
-        diagnostics=diagnostics,
-        warnings=tuple(warnings),
-        unknowns=tuple(unknowns),
-    )
+    return ResourcePreflightResult.from_checks(diagnostics, *results)
 
 
 def _noise_partition_details(

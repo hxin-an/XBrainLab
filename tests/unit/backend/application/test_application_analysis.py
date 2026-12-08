@@ -452,11 +452,13 @@ def test_training_history_query_fails_when_generation_changes_mid_read() -> None
 def test_visualize_and_saliency_commands_return_typed_query_payloads():
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = MagicMock()
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
 
     visualize = service.execute(VisualizeCommand(view="summary"))
     saliency = service.execute(SaliencyCommand())
@@ -479,11 +481,13 @@ def test_visualize_and_saliency_commands_return_typed_query_payloads():
 def test_visualize_query_fails_when_training_generation_changes_mid_read() -> None:
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = MagicMock()
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
     trainer = Trainer([])
     service.study.training_manager.trainer = trainer
 
@@ -509,11 +513,13 @@ def test_visualize_query_fails_when_training_generation_changes_mid_read() -> No
 
 def test_saliency_command_can_configure_params():
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
 
     result = service.execute(SaliencyCommand(params={"method": "Gradient"}))
 
@@ -529,11 +535,13 @@ def test_saliency_command_can_configure_params():
 
 def test_manual_saliency_configuration_retries_failed_batched_view_delivery() -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
     attempts = 0
 
     def fail_once() -> None:
@@ -554,11 +562,13 @@ def test_manual_saliency_configuration_reports_persistent_view_delivery_failure(
     None
 ):
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
     attempts = 0
 
     def always_fail() -> None:
@@ -582,11 +592,13 @@ def test_concurrent_manual_saliency_commands_own_their_observer_acknowledgements
 ) -> None:
     """A waiting command must not join or erase another command's view batch."""
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
     first_in_handler = Event()
     release_first = Event()
     second_batch_entered = Event()
@@ -668,11 +680,13 @@ def test_concurrent_manual_saliency_commands_own_their_observer_acknowledgements
 
 def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
     target = PostTrainingSaliencyTarget(
         run=TrainingRunIdentity(trainer_id="retired-trainer", run_id=1),
         finished_runs_after=1,
@@ -755,8 +769,9 @@ def _saliency_recompute_service() -> tuple[
     holder.get_eval_pair = MagicMock(return_value=(object(), test_loader))
 
     trainer = Trainer([holder])
-    service.study.training_manager.model_holder = model_holder
-    service.study.training_manager.set_training_option(option)
+    service.study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     service.study.training_manager.trainer = trainer
     service.study.training_manager.saliency_params = holder.saliency_params
     return service, trainer, holder, record, old_eval_record
@@ -1152,11 +1167,13 @@ def test_oversized_saliency_is_rejected_before_evaluator(
 
 def test_reconfiguring_saliency_marks_visualization_changed() -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
     first = service.execute(
         SaliencyCommand(method="SmoothGrad", params={"nt_samples": 2}),
     )
@@ -1225,11 +1242,13 @@ def test_reapplying_montage_with_new_positions_marks_visualization_changed() -> 
 
 def test_saliency_command_applies_exact_requested_params_to_authoritative_state():
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
 
     result = service.execute(
         SaliencyCommand(
@@ -1271,11 +1290,13 @@ def test_saliency_command_returns_typed_validation_failure_for_unsupported_reque
     params: dict[str, object] | None,
 ) -> None:
     service = ApplicationService(Study())
-    service.study.training_manager.model_holder = ModelHolder(
-        type("EEGNet", (), {}),
-        {},
+    service.study.training_manager.apply_configuration(
+        model_holder=ModelHolder(
+            type("EEGNet", (), {}),
+            {},
+        ),
+        training_option=_valid_training_option(),
     )
-    service.study.training_manager.set_training_option(_valid_training_option())
 
     result = service.execute(SaliencyCommand(method=method, params=params))
 

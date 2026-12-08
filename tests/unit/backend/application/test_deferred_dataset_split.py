@@ -164,8 +164,8 @@ def _service_with_epoch(
     study.data_manager.loaded_data_list = [raw]
     study.data_manager.preprocessed_data_list = [raw]
     study.data_manager.epoch_data = epoch
-    study.set_training_option(
-        TrainingOption(
+    study.training_manager.apply_configuration(
+        training_option=TrainingOption(
             output_dir="./test-output",
             optim=torch.optim.Adam,
             optim_params={},
@@ -1027,6 +1027,12 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
 
     import XBrainLab.backend.application.dataset_generation_service as split_service
 
+    def unexpected_digest(_datasets):
+        pytest.fail(
+            "A split saved without a preview receipt must not hash epoch labels"
+        )
+
+    monkeypatch.setattr(split_service, "materialization_digest", unexpected_digest)
     real_audit = split_service.audit_dataset_splits
     audit_calls = 0
 

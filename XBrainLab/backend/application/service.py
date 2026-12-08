@@ -125,7 +125,13 @@ from .resource_guard import (
     TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
 )
-from .results import ChangedState, CommandResult, ErrorType
+from .results import (
+    ChangedState,
+    CommandResult,
+    ErrorType,
+    HandlerResult,
+    unpack_handler_result,
+)
 from .saliency_coverage import SaliencyCoverageProjector
 from .saliency_render import (
     SaliencyRenderPublication,
@@ -145,7 +151,6 @@ from .state_service import StateSnapshotService
 from .synchronous_training_lifecycle import (
     SynchronousTrainingLifecycleCoordinator,
 )
-from .training_configuration_reset import TrainingConfigurationResetService
 from .training_operation_monitor import TrainingOperationMonitor
 from .training_recommendation import (
     TrainingRecommendation,
@@ -178,7 +183,6 @@ if TYPE_CHECKING:
     from .dataset_generation_service import DatasetGenerationCommandService
     from .training_service import TrainingCommandService
 
-HandlerResult = str | tuple[str, dict[str, Any]]
 _CLOSED_SERVICE_MESSAGE = (
     "This XBrainLab application service is closed. Use the current application "
     "service instance."
@@ -228,11 +232,6 @@ class ApplicationService(Observable):
             pipeline_transaction=self.pipeline_transaction,
         )
         self.training_recommendation = TrainingRecommendationService()
-        self.training_configuration_reset = TrainingConfigurationResetService(
-            training=self.training,
-            training_runtime=self.training_runtime,
-            recommendation=self.training_recommendation,
-        )
         self.training_resource_preview = TrainingResourcePreviewCoordinator(
             estimate=lambda request,
             context: self.training_commands.get_resource_preview(request, context),
@@ -371,9 +370,7 @@ class ApplicationService(Observable):
         )
         self.lifecycle = LifecycleCommandService(
             dataset=self.dataset,
-            clear_training_configuration=lambda: (
-                self.training_configuration_reset.clear()
-            ),
+            clear_training_configuration=self._clear_training_configuration,
             clear_interpretation=lambda: (
                 self.interpretation.clear() if "interpretation" in vars(self) else None
             ),
@@ -987,6 +984,10 @@ class ApplicationService(Observable):
             )
         finally:
             self._command_lock.release()
+
+    def _clear_training_configuration(self) -> None:
+        self.training_runtime.clear_configuration()
+        self.training_recommendation.clear()
 
     def get_training_model_signal_context(self) -> dict[str, Any] | None:
         """Return detached epoch metadata used to admit model selections."""
@@ -1926,15 +1927,6 @@ class ApplicationService(Observable):
         """Claim desktop-visible acknowledgement ownership from now on."""
         self._view_event_publisher.require_acknowledging_subscriber(owner)
 
-    def reject_view_publication_delivery(
-        self,
-        publication: ApplicationViewPublication,
-        *,
-        owner: object | None = None,
-    ) -> bool:
-        """Release one deferred publication after a visible render failure."""
-        return self._view_event_publisher.reject(publication, owner=owner)
-
     def _retry_failed_manual_saliency_delivery(
         self,
         command: Command | Any,
@@ -2411,9 +2403,7 @@ class ApplicationService(Observable):
                             prepared
                         )
                     )
-                    message, diagnostics = self._normalize_handler_result(
-                        handler_result
-                    )
+                    message, diagnostics = unpack_handler_result(handler_result)
                 except Exception as exc:
                     return self._handler_failure_result(
                         name,
@@ -2464,7 +2454,7 @@ class ApplicationService(Observable):
                         self.bids_montage_preparation.project_to_epoch(
                             self.study.epoch_data
                         )
-                    message, diagnostics = self._normalize_handler_result(result)
+                    message, diagnostics = unpack_handler_result(result)
                     if name is CommandName.APPLY_INTERPRETATION:
                         diagnostics = self.bids_montage_preparation.after_command(
                             loaded_recordings=self.dataset.get_loaded_data_list,
@@ -3205,7 +3195,7 @@ class ApplicationService(Observable):
                     and isinstance(command, QueryStateCommand)
                     else self._execute_allowed(command, name)
                 )
-                message, diagnostics = self._normalize_handler_result(handler_result)
+                message, diagnostics = unpack_handler_result(handler_result)
                 if isinstance(command, TableEdit):
                     diagnostics = self.data_table.record_edit(
                         command, diagnostics, invalidate=self._invalidate_import_review
@@ -3752,12 +3742,6 @@ class ApplicationService(Observable):
                 "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
             )
         ensure_command_allowed(command, state)
-
-    @staticmethod
-    def _normalize_handler_result(result: HandlerResult) -> tuple[str, dict[str, Any]]:
-        if isinstance(result, tuple):
-            return result
-        return result, {}
 
     def _unsupported_command_result(
         self,

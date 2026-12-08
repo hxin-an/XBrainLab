@@ -137,81 +137,6 @@ def trainer_study():
 
 
 @pytest.mark.parametrize("force_update", [True, False])
-def test_study_set_training_option(trainer_study, force_update):
-    option = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        1,
-        1,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-
-    trainer_study.set_training_option(option, force_update)
-
-    published = trainer_study.training_option
-    assert published is not None
-    assert published is not option
-    assert published.epoch == option.epoch
-
-
-def test_study_set_training_option_rejects_mutated_invalid_option():
-    study = Study()
-    existing = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        0.001,
-        0,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-    invalid = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        0.001,
-        0,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-    cast(Any, invalid).repeat_num = 1.5
-    study.set_training_option(existing)
-
-    with pytest.raises(ValueError):
-        study.set_training_option(invalid)
-
-    published = study.training_option
-    assert published is not None
-    assert published.epoch == existing.epoch
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-def test_study_set_model_holder(trainer_study, force_update):
-    holder = ModelHolder(int, {})
-
-    trainer_study.set_model_holder(holder, force_update)
-
-    published = trainer_study.model_holder
-    assert published is not None
-    assert published is not holder
-    assert published.target_model is holder.target_model
-
-
-@pytest.mark.parametrize("force_update", [True, False])
 def test_study_generate_plan(trainer_study, force_update):
     with (
         patch(
@@ -237,8 +162,9 @@ def test_study_generate_plan(trainer_study, force_update):
             1,
         )
         holder = ModelHolder(int, {})
-        trainer_study.set_training_option(option)
-        trainer_study.set_model_holder(holder)
+        trainer_study.training_manager.apply_configuration(
+            training_option=option, model_holder=holder
+        )
         if force_update:
             trainer_study.generate_plan(force_update=force_update)
         else:

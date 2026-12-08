@@ -70,8 +70,9 @@ def real_saliency_service(tmp_path, request):
     trainer.run(interact=False)
     assert all(holder.get_plans()[0].is_finished() for holder in holders)
     study = Study()
-    study.training_manager.set_model_holder(model_holder)
-    study.training_manager.set_training_option(option)
+    study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
     try:

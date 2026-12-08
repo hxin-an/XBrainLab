@@ -30,6 +30,7 @@ from .evaluation_render import (
 )
 from .owned_work import owned_work_checkpoint
 from .resource_guard import ResourcePreflightResult
+from .results import HandlerResult
 from .saliency_render import visualization_cross_fold_choices
 from .saliency_resource import (
     SaliencyResourceAdmission,
@@ -37,8 +38,6 @@ from .saliency_resource import (
 )
 from .state import ApplicationStateSnapshot
 from .training_runtime import TrainingProjectionReadPort
-
-HandlerResult = str | tuple[str, dict[str, Any]]
 
 
 def _strict_saliency_params_equal(left: Any, right: Any) -> bool:

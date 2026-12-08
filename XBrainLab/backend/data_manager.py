@@ -191,12 +191,3 @@ class DataManager:
         """Unlock the dataset to allow modification."""
         self.dataset_locked = False
         logger.info("Dataset unlocked")
-
-    def is_locked(self) -> bool:
-        """Check if the dataset is locked.
-
-        Returns:
-            bool: True if locked, False otherwise.
-
-        """
-        return self.dataset_locked

@@ -107,8 +107,9 @@ class TestStudyGeneratePlan:
     def ready_study(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
         return study
 
     def test_generate_plan_creates_trainer(self, ready_study):
@@ -118,22 +119,25 @@ class TestStudyGeneratePlan:
 
     def test_generate_plan_no_datasets_raises(self, tmp_path):
         study = Study()
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
         with pytest.raises(ValueError, match="No valid dataset"):
             study.generate_plan()
 
     def test_generate_plan_no_option_raises(self):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(model_holder=ModelHolder(EEGNet, {}))
         with pytest.raises(ValueError, match="training option"):
             study.generate_plan()
 
     def test_generate_plan_no_model_raises(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path)
+        )
         with pytest.raises(ValueError, match="model holder"):
             study.generate_plan()
 
@@ -152,8 +156,10 @@ class TestStudyTrainCycle:
     def test_full_cycle_eegnet(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=2))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=2),
+            model_holder=ModelHolder(EEGNet, {}),
+        )
 
         self._run_training(study)
 
@@ -175,8 +181,10 @@ class TestStudyTrainCycle:
     def test_full_cycle_sccnet(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=1))
-        study.set_model_holder(ModelHolder(SCCNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=1),
+            model_holder=ModelHolder(SCCNet, {}),
+        )
 
         self._run_training(study)
 
@@ -186,8 +194,10 @@ class TestStudyTrainCycle:
     def test_multi_repeat(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=1, repeat=2))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=1, repeat=2),
+            model_holder=ModelHolder(EEGNet, {}),
+        )
 
         self._run_training(study)
 
@@ -197,8 +207,10 @@ class TestStudyTrainCycle:
     def test_multi_datasets(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset(), _make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=1))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=1),
+            model_holder=ModelHolder(EEGNet, {}),
+        )
 
         self._run_training(study)
 
@@ -214,8 +226,9 @@ class TestAppendPlan:
     def test_append_doubles_plans(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset(), _make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
 
         study.generate_plan(force_update=True)
         first_round = study.trainer.get_training_plan_holders()
@@ -307,8 +320,9 @@ class TestSaliencyPropagation:
     def test_propagation_through_study(self, tmp_path):
         study = Study()
         study.data_manager.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
 
         study.generate_plan(force_update=True)
         params = {

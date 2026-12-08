@@ -401,7 +401,7 @@ class TestSetTrainingOption:
     def test_sets_valid_option(self):
         tm = TrainingManager()
         option = _valid_training_option()
-        tm.set_training_option(option)
+        tm.apply_configuration(training_option=option)
         published = tm.training_option
         assert published is not None
         assert published is not option
@@ -410,7 +410,7 @@ class TestSetTrainingOption:
     def test_rejects_invalid_type(self):
         tm = TrainingManager()
         with pytest.raises(TypeError):
-            tm.set_training_option(cast(Any, "not_an_option"))
+            tm.apply_configuration(training_option=cast(Any, "not_an_option"))
 
     @pytest.mark.parametrize(
         ("field", "invalid_value"),
@@ -433,11 +433,11 @@ class TestSetTrainingOption:
         tm = TrainingManager()
         existing = _valid_training_option()
         candidate = _valid_training_option()
-        tm.set_training_option(existing)
+        tm.apply_configuration(training_option=existing)
         setattr(candidate, field, invalid_value)
 
         with pytest.raises(ValueError):
-            tm.set_training_option(candidate)
+            tm.apply_configuration(training_option=candidate)
 
         published = tm.training_option
         assert published is not None
@@ -447,7 +447,7 @@ class TestSetTrainingOption:
         tm = TrainingManager()
         option = _valid_training_option()
 
-        tm.set_training_option(option)
+        tm.apply_configuration(training_option=option)
         cast(Any, option).epoch = 1.5
 
         published = tm.training_option
@@ -457,7 +457,7 @@ class TestSetTrainingOption:
 
     def test_returned_option_cannot_mutate_manager_state(self):
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
+        tm.apply_configuration(training_option=_valid_training_option())
 
         published = tm.training_option
         assert published is not None
@@ -472,7 +472,7 @@ class TestSetModelHolder:
     def test_sets_valid_holder(self):
         tm = TrainingManager()
         holder = ModelHolder(int, {})
-        tm.set_model_holder(holder)
+        tm.apply_configuration(model_holder=holder)
         published = tm.model_holder
         assert published is not holder
         assert published is not None
@@ -483,7 +483,7 @@ class TestSetModelHolder:
         params = {"dropout": 0.25}
         holder = ModelHolder(int, params)
 
-        tm.set_model_holder(holder)
+        tm.apply_configuration(model_holder=holder)
         params["dropout"] = 0.9
 
         published = tm.model_holder
@@ -493,7 +493,7 @@ class TestSetModelHolder:
 
     def test_returned_holder_cannot_mutate_manager_state(self):
         tm = TrainingManager()
-        tm.set_model_holder(ModelHolder(int, {"nested": {"depth": 2}}))
+        tm.apply_configuration(model_holder=ModelHolder(int, {"nested": {"depth": 2}}))
 
         published = tm.model_holder
         assert published is not None
@@ -509,7 +509,7 @@ class TestSetModelHolder:
     def test_rejects_invalid_type(self):
         tm = TrainingManager()
         with pytest.raises(TypeError):
-            tm.set_model_holder(cast(Any, "not_a_holder"))
+            tm.apply_configuration(model_holder=cast(Any, "not_a_holder"))
 
 
 class TestApplyConfiguration:
@@ -521,8 +521,6 @@ class TestApplyConfiguration:
         tm.apply_configuration(
             model_holder=holder,
             training_option=option,
-            update_model=True,
-            update_option=True,
         )
 
         published_holder = tm.model_holder
@@ -538,15 +536,14 @@ class TestApplyConfiguration:
         tm = TrainingManager()
         existing_holder = ModelHolder(str, {})
         existing_option = _valid_training_option()
-        tm.model_holder = existing_holder
-        tm.training_option = existing_option
+        tm.apply_configuration(
+            model_holder=existing_holder, training_option=existing_option
+        )
 
         with pytest.raises(TypeError):
             tm.apply_configuration(
                 model_holder=ModelHolder(int, {}),
                 training_option=cast(Any, "not-an-option"),
-                update_model=True,
-                update_option=True,
             )
 
         published_holder = tm.model_holder
@@ -562,15 +559,14 @@ class TestApplyConfiguration:
         existing_option = _valid_training_option()
         invalid_option = _valid_training_option()
         invalid_option.lr = float("nan")
-        tm.model_holder = existing_holder
-        tm.training_option = existing_option
+        tm.apply_configuration(
+            model_holder=existing_holder, training_option=existing_option
+        )
 
         with pytest.raises(ValueError):
             tm.apply_configuration(
                 model_holder=ModelHolder(int, {}),
                 training_option=invalid_option,
-                update_model=True,
-                update_option=True,
             )
 
         published_holder = tm.model_holder
@@ -584,8 +580,9 @@ class TestApplyConfiguration:
 class TestGeneratePlan:
     def test_no_datasets_raises(self):
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         with pytest.raises(ValueError, match="No valid dataset"):
             tm.generate_plan(datasets=[])
 
@@ -593,8 +590,9 @@ class TestGeneratePlan:
         tm = TrainingManager()
         existing_trainer = MagicMock()
         tm.trainer = existing_trainer
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
 
         with pytest.raises(ValueError, match="No valid dataset"):
             tm.generate_plan(datasets=[], force_update=True)
@@ -604,13 +602,13 @@ class TestGeneratePlan:
 
     def test_no_training_option_raises(self):
         tm = TrainingManager()
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(model_holder=ModelHolder(int, {}))
         with pytest.raises(ValueError, match="training option"):
             tm.generate_plan(datasets=[MagicMock()])
 
     def test_no_model_holder_raises(self):
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
+        tm.apply_configuration(training_option=_valid_training_option())
         with pytest.raises(ValueError, match="model holder"):
             tm.generate_plan(datasets=[MagicMock()])
 
@@ -621,8 +619,9 @@ class TestGeneratePlan:
         release_construction = Event()
         errors: list[BaseException] = []
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         existing_trainer = MagicMock()
         tm.trainer = existing_trainer
 
@@ -666,8 +665,9 @@ class TestGeneratePlan:
         _mock_plan_holder,
     ) -> None:
         manager = TrainingManager()
-        manager.set_training_option(_valid_training_option())
-        manager.set_model_holder(ModelHolder(int, {}))
+        manager.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         existing_trainer = MagicMock()
         manager.trainer = existing_trainer
 
@@ -686,8 +686,9 @@ class TestGeneratePlan:
         mock_plan_holder,
     ) -> None:
         manager = TrainingManager()
-        manager.set_training_option(_valid_training_option())
-        manager.set_model_holder(ModelHolder(int, {}))
+        manager.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         existing_trainer = MagicMock()
         existing_trainer.add_training_plan_holders.side_effect = RuntimeError(
             "append failed",

@@ -8,12 +8,11 @@ from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
 
 from .commands import Command, QueryStateCommand
 from .errors import PreconditionError
+from .results import HandlerResult
 from .state import ApplicationStateSnapshot
 
 if TYPE_CHECKING:
     from .state_service import StateSnapshotService
-
-HandlerResult = str | tuple[str, dict[str, Any]]
 
 
 class QueryStateCommandService:

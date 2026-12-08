@@ -16,9 +16,7 @@ from .commands import (
     UpdateMetadataCommand,
 )
 from .errors import ApplicationError, PreconditionError
-from .results import ErrorType
-
-HandlerResult = str | tuple[str, dict[str, Any]]
+from .results import ErrorType, HandlerResult
 
 
 class DataTableCommandService:

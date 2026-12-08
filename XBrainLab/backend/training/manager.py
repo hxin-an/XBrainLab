@@ -7,7 +7,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from threading import Event, Lock, RLock, Thread, Timer, current_thread
+from threading import Event, Lock, RLock, Thread, current_thread
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -22,6 +22,7 @@ from ..utils.check import validate_type
 from ..utils.cuda_errors import is_cuda_oom_error, release_cuda_cache
 from ..utils.logger import logger
 from ..utils.observer import Observable
+from .saliency_delivery_retry import SaliencyDeliveryRetry
 from .state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
@@ -54,7 +55,6 @@ _POST_TRAINING_SALIENCY_OOM_MESSAGE = (
     "Saliency could not finish because GPU memory was exhausted."
 )
 _POST_TRAINING_SALIENCY_TERMINAL_EVENT = "post_training_saliency_terminal"
-_POST_TRAINING_SALIENCY_TERMINAL_RETRY_SECONDS = 0.05
 _POST_TRAINING_SALIENCY_SCHEDULE_MESSAGES = {
     PostTrainingSaliencyScheduleReason.TRAINER_UNAVAILABLE: (
         "Saliency was not scheduled because its trainer is no longer available."
@@ -346,11 +346,14 @@ class TrainingManager:
         self._saliency_terminal_delivery_active = False
         self._saliency_terminal_pending: dict[int, PostTrainingSaliencyStatus] = {}
         self._saliency_terminal_delivered_generation = 0
-        self._saliency_terminal_retry_timer: Timer | None = None
-        self._saliency_terminal_retry_fallback_thread: Thread | None = None
-        self._saliency_terminal_retry_unavailable = False
         self._saliency_terminal_delivery_idle = Event()
         self._saliency_terminal_delivery_idle.set()
+        self._delivery_retry = SaliencyDeliveryRetry(
+            self._saliency_terminal_delivery_lock,
+            self._saliency_terminal_delivery_idle,
+            lambda: bool(self._saliency_terminal_pending),
+            self._resume_saliency_delivery,
+        )
         self._saliency_terminal_boundary = _PostTrainingSaliencyTerminalBoundary(
             self._deliver_post_training_saliency_terminal,
         )
@@ -362,60 +365,10 @@ class TrainingManager:
         """Return an isolated snapshot of the published model configuration."""
         return deepcopy(self._model_holder)
 
-    @model_holder.setter
-    def model_holder(self, value: ModelHolder | None) -> None:
-        """Keep compatibility writes on the validated publication boundary."""
-        if value is None:
-            self._model_holder = None
-            return
-        self.set_model_holder(value)
-
     @property
     def training_option(self) -> TrainingOption | None:
         """Return an isolated snapshot of the published training option."""
         return deepcopy(self._training_option)
-
-    @training_option.setter
-    def training_option(self, value: TrainingOption | None) -> None:
-        """Keep compatibility writes on the validated publication boundary."""
-        if value is None:
-            self._training_option = None
-            return
-        self.set_training_option(value)
-
-    def set_training_option(
-        self,
-        training_option: TrainingOption,
-        force_update: bool = False,
-    ) -> None:
-        """Set training option.
-
-        Args:
-            training_option: The training option to set.
-            force_update: Whether to force update.
-
-        """
-        validated_option = self._validated_training_option_copy(training_option)
-        # Do not clean trainer here to allow multi-experiment history
-        self._training_option = validated_option
-
-    def set_model_holder(
-        self,
-        model_holder: ModelHolder,
-        force_update: bool = False,
-    ) -> None:
-        """Set model holder.
-
-        Args:
-            model_holder: The model holder to set.
-            force_update: Whether to force update.
-
-        """
-        from .model_holder import ModelHolder  # noqa: PLC0415
-
-        validate_type(model_holder, ModelHolder, "model_holder")
-        # Do not clean trainer here to allow multi-experiment history
-        self._model_holder = deepcopy(model_holder)
 
     @contextmanager
     def replace_study_training(
@@ -462,25 +415,26 @@ class TrainingManager:
     def apply_configuration(
         self,
         *,
-        model_holder: ModelHolder | None,
-        training_option: TrainingOption | None,
-        update_model: bool,
-        update_option: bool,
+        model_holder: ModelHolder | None = None,
+        training_option: TrainingOption | None = None,
     ) -> None:
-        """Atomically apply a validated model/training configuration."""
-        validated_model_holder = None
-        if update_model:
-            from .model_holder import ModelHolder as ModelHolderType  # noqa: PLC0415
+        """Validate all supplied fields before publishing either."""
+        if model_holder is not None:
+            from .model_holder import ModelHolder  # noqa: PLC0415
 
-            validate_type(model_holder, ModelHolderType, "model_holder")
-            validated_model_holder = deepcopy(model_holder)
-        validated_option = None
-        if update_option:
-            validated_option = self._validated_training_option_copy(training_option)
-        if update_model:
-            self._model_holder = validated_model_holder
-        if update_option:
-            self._training_option = validated_option
+            validate_type(model_holder, ModelHolder, "model_holder")
+            model_holder = deepcopy(model_holder)
+        if training_option is not None:
+            training_option = self._validated_training_option_copy(training_option)
+        if model_holder is not None:
+            self._model_holder = model_holder
+        if training_option is not None:
+            self._training_option = training_option
+
+    def clear_configuration(self) -> None:
+        self._model_holder = None
+        self._training_option = None
+        self.saliency_params = None
 
     @staticmethod
     def _validated_training_option_copy(
@@ -805,11 +759,8 @@ class TrainingManager:
                 pending_generations=pending_generations,
                 active_generation=active_generation,
                 delivered_generation=(self._saliency_terminal_delivered_generation),
-                retry_owner_active=(
-                    self._saliency_terminal_retry_timer is not None
-                    or self._saliency_terminal_retry_fallback_thread is not None
-                ),
-                retry_unavailable=self._saliency_terminal_retry_unavailable,
+                retry_owner_active=self._delivery_retry.active,
+                retry_unavailable=self._delivery_retry.unavailable,
             )
 
     def subscribe_post_training_saliency_terminal(
@@ -1757,14 +1708,10 @@ class TrainingManager:
                 return
             self._saliency_terminal_pending[status.generation] = status
             self._saliency_terminal_delivery_idle.clear()
-            if (
-                self._saliency_terminal_delivery_active
-                or self._saliency_terminal_retry_timer is not None
-                or self._saliency_terminal_retry_fallback_thread is not None
-            ):
+            if self._saliency_terminal_delivery_active or self._delivery_retry.active:
                 return
             self._saliency_terminal_delivery_active = True
-            self._saliency_terminal_retry_unavailable = False
+            self._delivery_retry.unavailable = False
 
         self._drain_post_training_saliency_terminals()
 
@@ -1786,7 +1733,7 @@ class TrainingManager:
                 ]
                 if not pending_generations:
                     self._saliency_terminal_delivery_active = False
-                    self._saliency_terminal_retry_unavailable = False
+                    self._delivery_retry.unavailable = False
                     self._saliency_terminal_delivery_idle.set()
                     return
                 generation = min(pending_generations)
@@ -1805,7 +1752,7 @@ class TrainingManager:
             if delivered is False:
                 with self._saliency_terminal_delivery_lock:
                     self._saliency_terminal_delivery_active = False
-                self._schedule_post_training_saliency_terminal_retry()
+                self._delivery_retry.schedule()
                 return
 
             with self._saliency_terminal_delivery_lock:
@@ -1815,98 +1762,24 @@ class TrainingManager:
                 ):
                     self._saliency_terminal_pending.pop(generation, None)
                     self._saliency_terminal_delivered_generation = generation
-                    self._saliency_terminal_retry_unavailable = False
+                    self._delivery_retry.unavailable = False
 
-    def _schedule_post_training_saliency_terminal_retry(self) -> None:
-        """Own one delayed retry after an observer handoff failure."""
-        try:
-            with self._saliency_terminal_delivery_lock:
-                if not self._saliency_terminal_pending:
-                    self._saliency_terminal_retry_unavailable = False
-                    self._saliency_terminal_delivery_idle.set()
-                    return
-                if (
-                    self._saliency_terminal_retry_timer is not None
-                    or self._saliency_terminal_retry_fallback_thread is not None
-                ):
-                    return
-                timer = Timer(
-                    _POST_TRAINING_SALIENCY_TERMINAL_RETRY_SECONDS,
-                    self._retry_post_training_saliency_terminal_delivery,
-                )
-                timer.daemon = True
-                self._saliency_terminal_retry_timer = timer
-        except Exception:
-            logger.exception("Could not construct terminal saliency delivery retry")
-            self._schedule_post_training_saliency_terminal_retry_fallback()
-            return
-        try:
-            timer.start()
-        except Exception:
-            with self._saliency_terminal_delivery_lock:
-                if self._saliency_terminal_retry_timer is timer:
-                    self._saliency_terminal_retry_timer = None
-            logger.exception("Could not schedule terminal saliency delivery retry")
-            self._schedule_post_training_saliency_terminal_retry_fallback()
+    def retry_post_training_saliency_terminal_delivery(self) -> None:
+        """Retry retained notifications without waiting for an external state change."""
+        self._resume_saliency_delivery()
 
-    def _schedule_post_training_saliency_terminal_retry_fallback(self) -> None:
-        """Use one sleeping daemon worker when Timer.start itself fails."""
-        try:
-            with self._saliency_terminal_delivery_lock:
-                if not self._saliency_terminal_pending:
-                    self._saliency_terminal_retry_unavailable = False
-                    self._saliency_terminal_delivery_idle.set()
-                    return
-                if self._saliency_terminal_retry_fallback_thread is not None:
-                    return
-                thread = Thread(
-                    target=self._run_post_training_saliency_terminal_retry_fallback,
-                    name="xbrainlab-saliency-terminal-retry",
-                    daemon=True,
-                )
-                self._saliency_terminal_retry_fallback_thread = thread
-        except Exception:
-            self._mark_post_training_saliency_terminal_retry_unavailable()
-            logger.exception("Could not construct terminal saliency retry fallback")
-            return
-        try:
-            thread.start()
-        except Exception:
-            with self._saliency_terminal_delivery_lock:
-                if self._saliency_terminal_retry_fallback_thread is thread:
-                    self._saliency_terminal_retry_fallback_thread = None
-            self._mark_post_training_saliency_terminal_retry_unavailable()
-            logger.exception("Could not start terminal saliency retry fallback")
-
-    def _run_post_training_saliency_terminal_retry_fallback(self) -> None:
-        self._saliency_terminal_delivery_idle.wait(
-            _POST_TRAINING_SALIENCY_TERMINAL_RETRY_SECONDS
-        )
+    def _resume_saliency_delivery(self, worker: Thread | None = None) -> None:
         with self._saliency_terminal_delivery_lock:
-            if self._saliency_terminal_retry_fallback_thread is current_thread():
-                self._saliency_terminal_retry_fallback_thread = None
-        self._retry_post_training_saliency_terminal_delivery()
-
-    def _mark_post_training_saliency_terminal_retry_unavailable(self) -> None:
-        """Keep pending/non-idle truth when no retry primitive can own delivery."""
-        with self._saliency_terminal_delivery_lock:
-            if self._saliency_terminal_pending:
-                self._saliency_terminal_retry_unavailable = True
-                self._saliency_terminal_delivery_idle.clear()
-
-    def _retry_post_training_saliency_terminal_delivery(self) -> None:
-        """Resume a retained generation once after the bounded retry delay."""
-        with self._saliency_terminal_delivery_lock:
-            if self._saliency_terminal_retry_timer is current_thread():
-                self._saliency_terminal_retry_timer = None
+            if worker is not None and not self._delivery_retry.claim_locked(worker):
+                return
             if self._saliency_terminal_delivery_active:
                 return
             if not self._saliency_terminal_pending:
-                self._saliency_terminal_retry_unavailable = False
+                self._delivery_retry.unavailable = False
                 self._saliency_terminal_delivery_idle.set()
                 return
             self._saliency_terminal_delivery_active = True
-            self._saliency_terminal_retry_unavailable = False
+            self._delivery_retry.unavailable = False
         self._drain_post_training_saliency_terminals()
 
     def wait_for_saliency_terminal_delivery(
@@ -1916,22 +1789,13 @@ class TrainingManager:
         """Wait for retryable terminal observer handoffs in lifecycle tests."""
         return self._saliency_terminal_delivery_idle.wait(timeout=timeout)
 
-    def retry_post_training_saliency_terminal_delivery(self) -> None:
-        """Retry one retained terminal generation without another state event."""
-        self._retry_post_training_saliency_terminal_delivery()
-
     def discard_post_training_saliency_terminal_delivery(self) -> None:
         """Release retained terminal delivery work during permanent shutdown."""
         with self._saliency_terminal_delivery_lock:
-            timer = self._saliency_terminal_retry_timer
-            self._saliency_terminal_retry_timer = None
-            self._saliency_terminal_retry_fallback_thread = None
+            self._delivery_retry.discard_locked()
             self._saliency_terminal_pending.clear()
             self._saliency_terminal_delivery_active = False
-            self._saliency_terminal_retry_unavailable = False
             self._saliency_terminal_delivery_idle.set()
-        if timer is not None:
-            timer.cancel()
 
     def _cancel_post_training_saliency(
         self,

@@ -225,8 +225,9 @@ def test_training_manager_installs_each_fold_and_appends_without_losing_previous
     assert len(datasets) == 3
     training_option.repeat_num = 1
     manager = TrainingManager()
-    manager.set_training_option(training_option)
-    manager.set_model_holder(model_holder)
+    manager.apply_configuration(
+        training_option=training_option, model_holder=model_holder
+    )
     manager.generate_plan(datasets[:2])
     trainer = manager.trainer
     assert trainer is not None

@@ -40,10 +40,8 @@ from .epoch_context import (
     validated_epoch_handoff,
 )
 from .errors import (
-    ApplicationError,
     ConfirmationRequiredError,
     PreconditionError,
-    map_exception,
 )
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateTransaction
 from .preprocess_preparation import (
@@ -51,15 +49,13 @@ from .preprocess_preparation import (
     PreprocessMutationPlan,
 )
 from .resource_guard import RISK_UNKNOWN, ResourceChecker
+from .results import HandlerResult, unpack_handler_result
 from .state import (
     ApplicationStateSnapshot,
     InterpretationStateSnapshot,
     PreparedCommandBoundary,
 )
-from .training_runtime import is_stale_pipeline_boundary_error
 from .view_publication import ApplicationViewPublication
-
-HandlerResult = str | tuple[str, dict[str, Any]]
 
 EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO = 0.01
 
@@ -152,7 +148,7 @@ class PreprocessCommandService:
         for source, recording in zip(inputs, outputs, strict=True):
             if isinstance(recording, Raw) and isinstance(source, Raw):
                 recording.record_preprocess_command(source, plan.command)
-        message, diagnostics = self._normalize_handler_result(handler_result)
+        message, diagnostics = unpack_handler_result(handler_result)
         return PreparedPreprocessCommand.create(
             plan=plan,
             prepared_data=prepared_data,
@@ -208,49 +204,16 @@ class PreprocessCommandService:
             else:
                 self.preprocess.commit_prepared(prepared.prepared_data)
 
-        try:
-            trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(
-                plan.training,
-                publish=publish,
-            )
-        except BaseException as exc:
-            if is_stale_pipeline_boundary_error(exc):
-                raise
-            if not isinstance(exc, Exception):
-                with suppress(BaseException):
-                    self._pipeline_transaction.restore_training_startup_snapshot(
-                        plan.training_startup_snapshot,
-                    )
-                with suppress(BaseException):
-                    self._pipeline_transaction.restore(plan.pipeline_snapshot)
-                raise
-            rollback_errors: list[str] = []
-            try:
-                self._pipeline_transaction.restore_training_startup_snapshot(
-                    plan.training_startup_snapshot,
-                )
-            except Exception as rollback_exc:
-                rollback_errors.append(map_exception(rollback_exc).message)
-            try:
-                self._pipeline_transaction.restore(plan.pipeline_snapshot)
-            except Exception as rollback_exc:
-                rollback_errors.append(map_exception(rollback_exc).message)
-            if rollback_errors:
-                mapped = map_exception(exc)
-                raise ApplicationError(
-                    message=mapped.message,
-                    error_type=mapped.error_type,
-                    recoverable=mapped.recoverable,
-                    diagnostics={
-                        **mapped.diagnostics,
-                        "state_preserved": False,
-                        "rollback_failed": True,
-                        "rollback_errors": rollback_errors,
-                    },
-                ) from exc
-            raise
-        message, diagnostics = self._normalize_handler_result(prepared.handler_result())
-        return message, {**diagnostics, "trainer_cleared": trainer_retired}
+        trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(
+            plan.training,
+            publish=publish,
+            training_snapshot=plan.training_startup_snapshot,
+            pipeline_snapshot=plan.pipeline_snapshot,
+        )
+        return prepared.message, {
+            **prepared.diagnostics,
+            "trainer_cleared": trainer_retired,
+        }
 
     def handle_preprocess(self, command: Command) -> HandlerResult:
         if not isinstance(command, PreprocessCommand):
@@ -600,14 +563,6 @@ class PreprocessCommandService:
         )
         require_epoch_context_available(epoch_context)
         return handoff, epoch_context
-
-    @staticmethod
-    def _normalize_handler_result(
-        value: HandlerResult,
-    ) -> tuple[str, dict[str, Any]]:
-        if isinstance(value, tuple):
-            return str(value[0]), dict(value[1])
-        return str(value), {}
 
     def _event_ids_for_epoch_command(
         self,

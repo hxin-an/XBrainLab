@@ -172,8 +172,8 @@ class TestCleaning:
 # ---------------------------------------------------------------------------
 class TestLocking:
     def test_lock_unlock(self, dm):
-        assert dm.is_locked() is False
+        assert dm.dataset_locked is False
         dm.lock_dataset()
-        assert dm.is_locked() is True
+        assert dm.dataset_locked is True
         dm.unlock_dataset()
-        assert dm.is_locked() is False
+        assert dm.dataset_locked is False

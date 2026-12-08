@@ -164,16 +164,19 @@ def split_preview_rows(
 def blocking_split_audit_issues(
     audit: SplitAuditResult,
     *,
-    required_empty_splits: set[str],
+    validation_enabled: bool,
 ) -> list[SplitAuditIssue]:
     """Return the same materialization-blocking issues for preview and Train."""
+    required_splits = (
+        ("train", "test", "validation") if validation_enabled else ("train", "test")
+    )
     return [
         issue
         for issue in audit.issues
         if issue.severity == "error"
         or any(
             f"{split_name} split is empty" in issue.message.lower()
-            for split_name in required_empty_splits
+            for split_name in required_splits
         )
     ]
 

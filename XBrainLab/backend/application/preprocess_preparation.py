@@ -85,17 +85,15 @@ class PreparedPreprocessCommand:
             prepared_data=prepared_data,
             message=normalized_message,
             diagnostics_json=json.dumps(
-                deepcopy(diagnostics or {}),
+                diagnostics or {},
                 sort_keys=True,
                 separators=(",", ":"),
             ),
         )
 
-    def handler_result(self) -> str | tuple[str, dict[str, Any]]:
-        diagnostics = json.loads(self.diagnostics_json)
-        if not diagnostics:
-            return self.message
-        return self.message, diagnostics
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        return json.loads(self.diagnostics_json)
 
 
 __all__ = [

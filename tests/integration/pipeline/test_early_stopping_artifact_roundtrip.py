@@ -185,8 +185,6 @@ def test_failure_then_fresh_real_training_preserves_failed_history(
     manager.apply_configuration(
         model_holder=model_holder,
         training_option=option,
-        update_model=True,
-        update_option=True,
     )
     manager.generate_plan([dataset])
     failed_holder = manager.get_training_plan_holders_snapshot()[0]

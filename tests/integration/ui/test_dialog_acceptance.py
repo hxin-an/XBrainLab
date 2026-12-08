@@ -819,8 +819,8 @@ def test_training_setting_dialog_uses_real_saved_split_recommendation(qtbot):
 
     study = Study()
     study.data_manager.epoch_data = epoch_data
-    study.set_training_option(
-        TrainingOption(
+    study.training_manager.apply_configuration(
+        training_option=TrainingOption(
             output_dir="/tmp/training-recommendation-output",
             optim=torch.optim.Adam,
             optim_params={},

@@ -40,6 +40,9 @@ from XBrainLab.backend.application.state import (
     ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
 )
+from XBrainLab.backend.application.training_recommendation import (
+    TrainingRecommendationContext,
+)
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.study import Study
@@ -260,34 +263,42 @@ def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
     ids=["lazy", "materialized"],
 )
 def test_session_reset_uses_one_training_configuration_owner_regardless_of_laziness(
-    monkeypatch: pytest.MonkeyPatch,
     command_type: type[ResetSessionCommand] | type[NewSessionCommand],
     materialize_training_service: bool,
 ) -> None:
     study = Study()
     service = ApplicationService(study)
     manager = study.training_manager
-    manager.set_model_holder(_valid_model_holder())
-    manager.set_training_option(_valid_training_option())
+    manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     manager.saliency_params = {"SmoothGrad": {"nt_samples": 5}}
     if materialize_training_service:
         assert service.training_commands is not None
 
-    reset_owner = service.training_configuration_reset
-    original_clear = reset_owner.clear
-    clear_count = 0
-
-    def record_clear() -> None:
-        nonlocal clear_count
-        clear_count += 1
-        original_clear()
-
-    monkeypatch.setattr(reset_owner, "clear", record_clear)
-
+    context = TrainingRecommendationContext(
+        model_name="braindecode.eegnet",
+        model_params={},
+        epoch_count=64,
+        n_channels=4,
+        n_times=128,
+        dataset_count=1,
+        training_sample_count=40,
+        validation_sample_count=12,
+        device="cpu",
+    )
+    before = service.training_recommendation.recommend(context)
+    assert (
+        service.training_recommendation.for_state_snapshot(context, current_option=None)
+        is before
+    )
     result = service.execute(command_type(confirmed=True))
 
     assert result.ok is True
-    assert clear_count == 1
+    assert (
+        service.training_recommendation.for_state_snapshot(context, current_option=None)
+        is None
+    )
     assert manager.model_holder is None
     assert manager.training_option is None
     assert manager.saliency_params is None

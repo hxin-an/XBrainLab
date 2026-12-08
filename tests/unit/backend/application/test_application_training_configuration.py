@@ -259,7 +259,7 @@ def test_start_admission_rejects_stale_early_stopping_without_validation() -> No
     option = _valid_training_option()
     option.evaluation_option = TrainingEvaluation.VAL_LOSS
     option.early_stopping_enabled = True
-    service.study.set_training_option(option)
+    service.study.training_manager.apply_configuration(training_option=option)
     service.study.data_manager.datasets = []
 
     with pytest.raises(PreconditionError, match="validation split"):
@@ -591,8 +591,9 @@ def test_train_resource_warning_is_returned_before_training_starts(monkeypatch):
     service = ApplicationService(Study())
     option = _valid_training_option(batch_size=4)
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(option)
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=option
+    )
     service.training.start_training = MagicMock(return_value=1)
     monkeypatch.setattr(
         "XBrainLab.backend.application.resource_guard.available_ram_bytes",

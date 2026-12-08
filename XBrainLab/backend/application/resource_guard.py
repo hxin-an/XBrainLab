@@ -404,6 +404,20 @@ class ResourcePreflightResult:
     warnings: tuple[str, ...] = ()
     unknowns: tuple[str, ...] = ()
 
+    @classmethod
+    def from_checks(
+        cls, diagnostics: dict[str, Any], *checks: ResourceCheckResult
+    ) -> ResourcePreflightResult:
+        """Collect component messages in their inspection order for each severity."""
+        return cls(
+            issues=tuple(check.message for check in checks if check.blocking),
+            warnings=tuple(check.message for check in checks if check.warning),
+            unknowns=tuple(
+                check.message for check in checks if check.risk_level == RISK_UNKNOWN
+            ),
+            diagnostics=diagnostics,
+        )
+
     @property
     def risk_level(self) -> ResourceRiskLevel:
         """Return one deterministic aggregate risk for all checked resources."""
@@ -1066,22 +1080,7 @@ def check_training_resource_preflight(
         "gpu_index": _gpu_index(training_option),
         "uses_cpu": _uses_cpu(training_option),
     }
-    issues = []
-    warnings = []
-    unknowns = []
-    for result in (dataset_result, vram_result):
-        if result.blocking:
-            issues.append(result.message)
-        elif result.warning:
-            warnings.append(result.message)
-        elif result.risk_level == RISK_UNKNOWN:
-            unknowns.append(result.message)
-    return ResourcePreflightResult(
-        tuple(issues),
-        diagnostics,
-        tuple(warnings),
-        tuple(unknowns),
-    )
+    return ResourcePreflightResult.from_checks(diagnostics, dataset_result, vram_result)
 
 
 def check_import_resource_preflight(paths: Iterable[str]) -> ResourcePreflightResult:
@@ -1096,10 +1095,7 @@ def check_import_resource_preflight(paths: Iterable[str]) -> ResourcePreflightRe
             "available_ram_bytes": result.available_memory_bytes,
         }
     )
-    issues = (result.message,) if result.blocking else ()
-    warnings = (result.message,) if result.warning else ()
-    unknowns = (result.message,) if result.risk_level == RISK_UNKNOWN else ()
-    return ResourcePreflightResult(issues, diagnostics, warnings, unknowns)
+    return ResourcePreflightResult.from_checks(diagnostics, result)
 
 
 def check_model_load_resource_preflight(
@@ -1112,11 +1108,7 @@ def check_model_load_resource_preflight(
         required_memory_bytes,
         device=device,
     )
-    diagnostics = result.to_diagnostics()
-    issues = (result.message,) if result.blocking else ()
-    warnings = (result.message,) if result.warning else ()
-    unknowns = (result.message,) if result.risk_level == RISK_UNKNOWN else ()
-    return ResourcePreflightResult(issues, diagnostics, warnings, unknowns)
+    return ResourcePreflightResult.from_checks(result.to_diagnostics(), result)
 
 
 def _resource_risk_levels(diagnostics: dict[str, Any]) -> set[ResourceRiskLevel]:
@@ -1155,6 +1147,7 @@ def estimate_training_resources(
         1,
     )
     class_count = 1
+    model_args: dict[str, Any] | None = None
 
     for dataset_index, dataset in enumerate(dataset_list):
         owned_work_checkpoint(
@@ -1166,6 +1159,10 @@ def estimate_training_resources(
         epoch_data = _safe_call(dataset, "get_epoch_data")
         if epoch_data is None:
             continue
+        if model_holder is not None and model_args is None:
+            args = _safe_call(epoch_data, "get_model_args")
+            if isinstance(args, dict):
+                model_args = dict(args)
         data = _safe_call(epoch_data, "get_data")
         labels = _safe_call(epoch_data, "get_label_list")
         data_bytes = _nbytes(data)
@@ -1197,36 +1194,15 @@ def estimate_training_resources(
             validation_batch_samples,
         )
 
-    owned_work_checkpoint("Estimating training preview model parameters")
-    model_estimate = _estimate_model_parameter_memory(
-        model_holder,
-        dataset_list,
+    gpu = _estimate_gpu_working_set(
+        model_holder=model_holder,
+        model_args=model_args or {},
+        optimizer=getattr(option, "optim", None),
+        peak_batch_bytes=max(peak_input_batch_bytes, peak_validation_batch_bytes),
+        peak_batch_samples=peak_batch_samples,
+        class_count=class_count,
     )
-    owned_work_checkpoint("Training preview model parameters ready")
-    model_parameter_bytes = model_estimate.bytes
-    gradient_bytes = model_parameter_bytes
-    optimizer_state_multiplier = _optimizer_state_multiplier(option)
-    optimizer_state_bytes = int(model_parameter_bytes * optimizer_state_multiplier)
-    # Final evaluation creates a second model while the archived training model
-    # and optimizer still exist. Folds and repeats themselves execute serially.
-    evaluation_model_bytes = model_parameter_bytes
-    peak_batch_bytes = max(peak_input_batch_bytes, peak_validation_batch_bytes)
-    activation_factor = _activation_factor(model_holder)
-    activation_bytes = int(peak_batch_bytes * activation_factor)
-    logits_bytes = int(
-        peak_batch_samples * class_count * TRAINING_INPUT_DTYPE_BYTES * 3
-    )
-    estimated_gpu_before_margin = int(
-        model_parameter_bytes
-        + gradient_bytes
-        + optimizer_state_bytes
-        + evaluation_model_bytes
-        + peak_batch_bytes
-        + activation_bytes
-        + logits_bytes
-        + TRAINING_RUNTIME_WORKSPACE_BYTES
-    )
-    estimated_gpu = int(estimated_gpu_before_margin * VRAM_SAFETY_MARGIN)
+    model_parameter_bytes = gpu["model_parameter_bytes"]
     fold_count = len(dataset_list)
     training_record_count = fold_count * repeat_count
     dataset_ram_working_set_bytes = int(
@@ -1238,7 +1214,9 @@ def estimate_training_resources(
         * TRAINING_RETAINED_GRADIENT_COPIES
         * training_record_count
     )
-    retained_optimizer_state_bytes = optimizer_state_bytes * training_record_count
+    retained_optimizer_state_bytes = (
+        gpu["optimizer_state_bytes"] * training_record_count
+    )
     retained_checkpoint_bytes = (
         model_parameter_bytes * TRAINING_BEST_CHECKPOINT_COPIES * training_record_count
     )
@@ -1278,6 +1256,48 @@ def estimate_training_resources(
         ),
         "peak_input_batch_bytes": int(peak_input_batch_bytes),
         "peak_validation_batch_bytes": int(peak_validation_batch_bytes),
+        "batch_size": int(batch_size),
+        **gpu,
+    }
+
+
+def _estimate_gpu_working_set(
+    *,
+    model_holder: Any | None,
+    model_args: dict[str, Any],
+    optimizer: Any,
+    peak_batch_bytes: int,
+    peak_batch_samples: int,
+    class_count: int,
+) -> dict[str, Any]:
+    """Apply the same VRAM formula to draft dimensions and materialized splits."""
+    owned_work_checkpoint("Estimating training preview model parameters")
+    model_estimate = _estimate_model_parameter_memory(model_holder, model_args)
+    owned_work_checkpoint("Training preview model parameters ready")
+    model_parameter_bytes = model_estimate.bytes
+    gradient_bytes = model_parameter_bytes
+    optimizer_state_multiplier = _optimizer_state_multiplier(optimizer)
+    optimizer_state_bytes = int(model_parameter_bytes * optimizer_state_multiplier)
+    # Final evaluation creates a second model while the archived training model
+    # and optimizer still exist. Folds and repeats themselves execute serially.
+    evaluation_model_bytes = model_parameter_bytes
+    activation_factor = _activation_factor(model_holder)
+    activation_bytes = int(peak_batch_bytes * activation_factor)
+    logits_bytes = int(
+        peak_batch_samples * class_count * TRAINING_INPUT_DTYPE_BYTES * 3
+    )
+    estimated_gpu_before_margin = int(
+        model_parameter_bytes
+        + gradient_bytes
+        + optimizer_state_bytes
+        + evaluation_model_bytes
+        + peak_batch_bytes
+        + activation_bytes
+        + logits_bytes
+        + TRAINING_RUNTIME_WORKSPACE_BYTES
+    )
+    estimated_gpu = int(estimated_gpu_before_margin * VRAM_SAFETY_MARGIN)
+    return {
         "peak_batch_bytes": int(peak_batch_bytes),
         "peak_batch_samples": int(peak_batch_samples),
         "model_parameter_bytes": int(model_parameter_bytes),
@@ -1293,7 +1313,6 @@ def estimate_training_resources(
         "logits_bytes": int(logits_bytes),
         "runtime_workspace_bytes": TRAINING_RUNTIME_WORKSPACE_BYTES,
         "class_count": int(class_count),
-        "batch_size": int(batch_size),
         "training_dtype": "float32",
         "training_dtype_bytes": TRAINING_INPUT_DTYPE_BYTES,
         "mixed_precision_applied": False,
@@ -1306,62 +1325,6 @@ def estimate_training_resources(
             "safety_margin"
         ),
     }
-
-
-@dataclass(slots=True)
-class _DraftArray:
-    nbytes: int
-    shape: tuple[int, ...]
-
-
-@dataclass(slots=True)
-class _DraftEpochData:
-    context: TrainingResourcePreviewContext
-
-    def get_data(self) -> _DraftArray:
-        channels, samples = self.context.input_shape
-        return _DraftArray(
-            nbytes=(
-                self.context.sample_count
-                * channels
-                * samples
-                * TRAINING_INPUT_DTYPE_BYTES
-            ),
-            shape=(self.context.sample_count, channels, samples),
-        )
-
-    def get_label_list(self) -> _DraftArray:
-        return _DraftArray(
-            nbytes=self.context.sample_count * TRAINING_INPUT_DTYPE_BYTES,
-            shape=(self.context.sample_count,),
-        )
-
-    def get_label_number(self) -> int:
-        return self.context.class_count
-
-    def get_model_args(self) -> dict[str, int | float]:
-        channels, samples = self.context.input_shape
-        return {
-            "n_classes": self.context.class_count,
-            "channels": channels,
-            "samples": samples,
-            "sfreq": self.context.sampling_frequency,
-        }
-
-
-@dataclass(slots=True)
-class _DraftDataset:
-    epoch_data: _DraftEpochData
-
-    def get_epoch_data(self) -> _DraftEpochData:
-        return self.epoch_data
-
-
-@dataclass(slots=True)
-class _DraftTrainingOption:
-    bs: int
-    optim: str
-    repeat_num: int = 1
 
 
 def preview_training_resources(
@@ -1395,16 +1358,24 @@ def preview_training_resources(
         )
 
     owned_work_checkpoint("Preparing training resource estimate")
-    dataset = _DraftDataset(_DraftEpochData(context))
-    option = _DraftTrainingOption(
-        bs=request.batch_size,
-        optim=request.optimizer,
-    )
+    channels, samples = context.input_shape
+    batch_samples = min(request.batch_size, context.sample_count)
     owned_work_checkpoint("Estimating training resource working set")
-    estimate = estimate_training_resources(
-        [dataset],
-        option,
+    estimate = _estimate_gpu_working_set(
         model_holder=model_holder,
+        model_args={
+            "channels": channels,
+            "samples": samples,
+            "n_classes": context.class_count,
+            "sfreq": context.sampling_frequency,
+        },
+        optimizer=request.optimizer,
+        peak_batch_bytes=batch_samples
+        * channels
+        * samples
+        * TRAINING_INPUT_DTYPE_BYTES,
+        peak_batch_samples=batch_samples,
+        class_count=context.class_count,
     )
     owned_work_checkpoint("Training resource working set ready")
     estimated_vram = int(estimate["estimated_gpu_batch_working_set_bytes"])
@@ -1818,7 +1789,7 @@ def _epoch_class_count(epoch_data: Any, labels: Any) -> int:
 
 def _estimate_model_parameter_memory(
     model_holder: Any | None,
-    datasets: list[Any],
+    args: dict[str, Any],
 ) -> _ModelParameterMemoryEstimate:
     if model_holder is None:
         return _ModelParameterMemoryEstimate(
@@ -1826,20 +1797,6 @@ def _estimate_model_parameter_memory(
             source="unavailable",
             reliable=False,
         )
-    args: dict[str, Any] = {}
-    for dataset_index, dataset in enumerate(datasets):
-        owned_work_checkpoint(
-            (f"Reading preview model inputs {dataset_index + 1} of {len(datasets)}"),
-            completed=dataset_index,
-            total=len(datasets),
-        )
-        epoch_data = _safe_call(dataset, "get_epoch_data")
-        if epoch_data is None:
-            continue
-        model_args = _safe_call(epoch_data, "get_model_args")
-        if isinstance(model_args, dict):
-            args = dict(model_args)
-            break
     try:
         owned_work_checkpoint("Instantiating training preview model")
         model = model_holder.get_model(args)
@@ -1866,8 +1823,7 @@ def _estimate_model_parameter_memory(
         )
 
 
-def _optimizer_state_multiplier(option: Any) -> float:
-    optim = getattr(option, "optim", None)
+def _optimizer_state_multiplier(optim: Any) -> float:
     name = str(getattr(optim, "__name__", optim) or "").lower()
     if "adam" in name:
         return 2.0

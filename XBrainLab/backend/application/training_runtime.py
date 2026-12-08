@@ -132,9 +132,9 @@ class TrainingCommandRuntimePort(Protocol):
 
     def terminal_outcome(self) -> TrainingTerminalOutcome: ...
 
-
-class TrainingConfigurationControlPort(Protocol):
-    """Sole application mutation used by configuration reset."""
+    def apply_configuration(
+        self, *, model_holder: Any | None, training_option: Any | None
+    ) -> None: ...
 
     def clear_configuration(self) -> None: ...
 
@@ -202,7 +202,6 @@ class TrainingRuntimePort(
     TrainingStateReadPort,
     TrainingProjectionReadPort,
     TrainingCommandRuntimePort,
-    TrainingConfigurationControlPort,
     TrainingPipelineMutationPort,
     PostTrainingSaliencyRuntimePort,
     Protocol,
@@ -312,11 +311,15 @@ class StudyTrainingRuntime:
         """Return typed terminal truth from the current trainer."""
         return self._manager.get_training_terminal_outcome()
 
+    def apply_configuration(
+        self, *, model_holder: Any | None, training_option: Any | None
+    ) -> None:
+        self._manager.apply_configuration(
+            model_holder=model_holder, training_option=training_option
+        )
+
     def clear_configuration(self) -> None:
-        """Clear model, optimizer, and saliency choices at their runtime owner."""
-        self._manager.model_holder = None
-        self._manager.training_option = None
-        self._manager.saliency_params = None
+        self._manager.clear_configuration()
 
     def begin_raw_replacement(self) -> TrainingPipelineMutationBoundary:
         """Require an empty, stable training runtime before raw data changes."""
@@ -503,7 +506,6 @@ __all__ = [
     "SaliencyTerminalCallback",
     "StudyTrainingRuntime",
     "TrainingCommandRuntimePort",
-    "TrainingConfigurationControlPort",
     "TrainingConfigurationSnapshot",
     "TrainingPipelineMutationPort",
     "TrainingProjectionReadPort",

@@ -91,10 +91,6 @@ class Study:
         return self.data_manager.dataset_generator
 
     @property
-    def dataset_locked(self) -> bool:
-        return self.data_manager.dataset_locked
-
-    @property
     def model_holder(self) -> ModelHolder | None:
         return self.training_manager.model_holder
 
@@ -165,38 +161,6 @@ class Study:
         return DatasetGenerator(self.epoch_data, config)
 
     # step 4 - training config
-    def set_training_option(
-        self,
-        training_option: TrainingOption,
-        force_update: bool = False,
-    ) -> None:
-        """Set training option via TrainingManager."""
-        self.training_manager.set_training_option(training_option, force_update)
-
-    def set_model_holder(
-        self,
-        model_holder: ModelHolder,
-        force_update: bool = False,
-    ) -> None:
-        """Set model holder via TrainingManager."""
-        self.training_manager.set_model_holder(model_holder, force_update)
-
-    def apply_training_configuration(
-        self,
-        *,
-        model_holder: ModelHolder | None,
-        training_option: TrainingOption | None,
-        update_model: bool,
-        update_option: bool,
-    ) -> None:
-        """Atomically apply a validated training configuration."""
-        self.training_manager.apply_configuration(
-            model_holder=model_holder,
-            training_option=training_option,
-            update_model=update_model,
-            update_option=update_option,
-        )
-
     def generate_plan(self, force_update: bool = False, append: bool = False) -> None:
         """Generate training plan via TrainingManager.
 
@@ -249,7 +213,7 @@ class Study:
 
     def is_locked(self) -> bool:
         """Check if dataset is locked via DataManager."""
-        return self.data_manager.is_locked()
+        return self.data_manager.dataset_locked
 
     def clean_raw_data(self, force_update: bool = True) -> None:
         """Clean raw data and all downstream state including trainer."""

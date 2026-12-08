@@ -52,7 +52,7 @@ def test_study_set_training_option_updates_training_manager(tmp_path):
     study = Study()
     option = _training_option(tmp_path)
 
-    study.set_training_option(option)
+    study.training_manager.apply_configuration(training_option=option)
 
     published = study.training_option
     manager_published = study.training_manager.training_option

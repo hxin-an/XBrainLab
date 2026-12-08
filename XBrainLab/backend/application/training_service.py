@@ -54,7 +54,7 @@ from .resource_guard import (
     check_training_resource_preflight,
     preview_training_resources,
 )
-from .results import ErrorType
+from .results import ErrorType, HandlerResult
 from .state import ApplicationStateSnapshot
 from .training_recommendation import TrainingRecommendationService
 from .training_resource_receipt import (
@@ -80,8 +80,6 @@ from .training_submission import (
 
 if TYPE_CHECKING:
     from .dataset_generation_service import DatasetGenerationCommandService
-
-HandlerResult = str | tuple[str, dict[str, Any]]
 
 
 class TrainingCommandService:
@@ -191,11 +189,9 @@ class TrainingCommandService:
                 signal_context=self._model_signal_context(),
             )
 
-        self.training.apply_configuration(
+        self.training_runtime.apply_configuration(
             model_holder=holder,
             training_option=option,
-            update_model=holder is not None,
-            update_option=option is not None,
         )
         if option is not None and self._recommendation is not None:
             refinements = ()

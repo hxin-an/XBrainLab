@@ -38,11 +38,10 @@ from .pipeline_transaction import (
     DatasetPublicationSnapshot,
     PipelineStateTransaction,
 )
-from .results import ErrorType
+from .results import ErrorType, HandlerResult
 from .state import DatasetSplitLifecycle, DatasetStateSnapshot
 from .training_runtime import is_stale_pipeline_boundary_error
 
-HandlerResult = str | tuple[str, dict[str, Any]]
 _UNOBSERVED_EPOCH = object()
 _MAX_FAILED_AUDIT_ISSUES = 20
 _MAX_FAILED_AUDIT_INDICES = 10
@@ -175,7 +174,6 @@ class DatasetGenerationCommandService:
         ):
             self._prepared_candidate = None
         self._last_split_attempt = {}
-        self._notify_dataset_generation()
         return (
             "Data splitting specification saved.",
             {
@@ -257,20 +255,6 @@ class DatasetGenerationCommandService:
             config = saved.specification.to_config()
             generator = self.study.get_datasets_generator(config)
             datasets = self._prepare_datasets(generator)
-            expected_digest = str(
-                saved.preview_summary.get("materialization_digest") or ""
-            )
-            actual_digest = materialization_digest(datasets)
-            if expected_digest and expected_digest != actual_digest:
-                raise PreconditionError(  # noqa: TRY301
-                    "Dataset split materialization differs from its reviewed preview. "
-                    "Review the split again before training.",
-                    diagnostics={
-                        "expected_materialization_digest": expected_digest,
-                        "actual_materialization_digest": actual_digest,
-                        "state_preserved": True,
-                    },
-                )
             protocols = split_protocols_for_config(config)
             protocol = protocols["test"]
             self._require_preview_evidence_matches(
@@ -283,12 +267,8 @@ class DatasetGenerationCommandService:
                 protocol=protocol,
                 protocols=protocols,
             )
-            required_empty_splits = {"train", "test"}
-            if saved.specification.val_splitters:
-                required_empty_splits.add("validation")
             blocking_issues = blocking_split_audit_issues(
-                audit,
-                required_empty_splits=required_empty_splits,
+                audit, validation_enabled=bool(saved.specification.val_splitters)
             )
             candidate_publication = replace(
                 previous_publication,
@@ -478,7 +458,6 @@ class DatasetGenerationCommandService:
         )
         self._prepared_candidate = None
         self._last_split_attempt = {}
-        self._notify_dataset_generation()
         return self._preparation_diagnostics(
             candidate,
             materialized=True,
@@ -512,7 +491,6 @@ class DatasetGenerationCommandService:
         self._prepared_candidate = None
         self._materializing_key = None
         self._last_split_attempt = {}
-        self._notify_dataset_generation()
 
     def handle_clear_datasets(self, command: Command) -> HandlerResult:
         if not isinstance(command, ClearDatasetsCommand):
@@ -576,15 +554,6 @@ class DatasetGenerationCommandService:
             "split_specification_fingerprint": candidate.fingerprint,
             "split_summary": deepcopy(candidate.summary),
         }
-
-    def _notify_dataset_generation(self) -> None:
-        notify = getattr(self.training, "notify", None)
-        if not callable(notify):
-            return
-        try:
-            notify("config_changed")
-        except Exception:
-            logger.debug("Dataset generation notification failed", exc_info=True)
 
     @staticmethod
     def _prepare_datasets(generator: Any) -> list[Any]:
@@ -711,7 +680,7 @@ class DatasetGenerationCommandService:
                 "Dataset split preview receipt lacks a canonical materialization "
                 "digest. Review the split again."
             )
-        return deepcopy(receipt.summary_payload())
+        return receipt.summary_payload()
 
     def _observe_epoch(self) -> int:
         epoch = getattr(getattr(self.study, "data_manager", None), "epoch_data", None)
@@ -893,6 +862,19 @@ class DatasetGenerationCommandService:
         datasets: list[Any],
         config: DataSplittingConfig,
     ) -> None:
+        expected_digest = preview_summary.get("materialization_digest")
+        if expected_digest:
+            actual_digest = materialization_digest(datasets)
+            if expected_digest != actual_digest:
+                raise PreconditionError(
+                    "Dataset split materialization differs from its reviewed preview. "
+                    "Review the split again before training.",
+                    diagnostics={
+                        "expected_materialization_digest": expected_digest,
+                        "actual_materialization_digest": actual_digest,
+                        "state_preserved": True,
+                    },
+                )
         expected_rows = preview_summary.get("rows")
         if not expected_rows:
             return

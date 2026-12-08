@@ -1699,6 +1699,64 @@ def test_cuda_oom_detection_matches_common_runtime_errors(monkeypatch) -> None:
     assert calls == ["empty"]
 
 
+@pytest.mark.parametrize("batch_size", [4, 64])
+def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
+    monkeypatch, batch_size
+):
+    import numpy as np
+    import torch
+
+    from XBrainLab.backend.training.model_holder import ModelHolder
+
+    context = resource_guard.TrainingResourcePreviewContext(
+        input_shape=(2, 32), sample_count=9, class_count=3, sampling_frequency=128.0
+    )
+    model_args = {"channels": 2, "samples": 32, "n_classes": 3, "sfreq": 128.0}
+    calls = []
+
+    def model_factory(**kwargs):
+        calls.append(kwargs)
+        return torch.nn.Linear(kwargs["samples"], kwargs["n_classes"])
+
+    class Epoch(_EpochData):
+        def get_model_args(self):
+            return model_args
+
+    holder = ModelHolder(model_factory, {})
+    dataset = _Dataset(Epoch(np.zeros((9, 2, 32)), np.arange(9) % 3))
+    dataset.train_mask = [True] * 9
+    dataset.val_mask = dataset.test_mask = [False] * 9
+    estimate = resource_guard.estimate_training_resources(
+        [dataset, dataset],
+        SimpleNamespace(bs=batch_size, repeat_num=5, optim="Adam"),
+        model_holder=holder,
+    )
+    request = resource_guard.TrainingResourcePreviewRequest(
+        request_generation=1,
+        publication_generation=2,
+        model_name=None,
+        model_params={},
+        device="cuda:0",
+        batch_size=batch_size,
+        optimizer="Adam",
+    )
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker,
+        "get_gpu_vram_status",
+        lambda _: _gpu_status(available_bytes=10**12),
+    )
+    preview = resource_guard.preview_training_resources(
+        request, context, model_holder=holder
+    )
+
+    assert calls == [model_args, model_args]
+    assert preview.model_parameter_estimate_reliable
+    assert (
+        preview.estimated_vram_bytes
+        == estimate["estimated_gpu_batch_working_set_bytes"]
+    )
+
+
 def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(
     monkeypatch,
 ) -> None:

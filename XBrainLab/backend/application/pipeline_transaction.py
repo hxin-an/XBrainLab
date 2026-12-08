@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 
-from .training_runtime import StudyTrainingRuntime, TrainingPipelineMutationPort
+from .errors import ApplicationError, map_exception
+from .training_runtime import (
+    StudyTrainingRuntime,
+    TrainingPipelineMutationPort,
+    is_stale_pipeline_boundary_error,
+)
 
 
 @dataclass(frozen=True)
@@ -191,11 +198,48 @@ class PipelineStateTransaction:
         expected: TrainingPipelineMutationBoundary,
         *,
         publish: Callable[[], None],
+        training_snapshot: Any,
+        pipeline_snapshot: PipelineStateSnapshot,
+        restore_session: Callable[[], None] | None = None,
     ) -> bool:
-        """Publish prepared raw state under the training-runtime mutation lease."""
-        if not callable(publish):
-            raise TypeError("publish must be callable")
-        return self._training_runtime.commit_pipeline_replacement(
-            expected,
-            publish=publish,
-        )
+        """Publish a prepared replacement, restoring captured owners on failure."""
+        try:
+            return self._training_runtime.commit_pipeline_replacement(
+                expected,
+                publish=publish,
+            )
+        except BaseException as exc:
+            if is_stale_pipeline_boundary_error(exc):
+                raise  # The newer generation owns the state now.
+            restores: list[Callable[[], None]] = [
+                partial(self.restore_training_startup_snapshot, training_snapshot)
+            ]
+            if restore_session is not None:
+                restores.append(restore_session)
+            restores.append(partial(self.restore, pipeline_snapshot))
+            if not isinstance(exc, Exception):
+                for restore in restores:
+                    with suppress(BaseException):
+                        restore()
+                raise
+
+            errors = []
+            for restore in restores:
+                try:
+                    restore()
+                except Exception as rollback_exc:
+                    errors.append(map_exception(rollback_exc).message)
+            if errors:
+                mapped = map_exception(exc)
+                raise ApplicationError(
+                    message=mapped.message,
+                    error_type=mapped.error_type,
+                    recoverable=mapped.recoverable,
+                    diagnostics={
+                        **mapped.diagnostics,
+                        "state_preserved": False,
+                        "rollback_failed": True,
+                        "rollback_errors": errors,
+                    },
+                ) from exc
+            raise

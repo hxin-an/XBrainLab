@@ -18,6 +18,14 @@ from XBrainLab.backend.utils.public_diagnostics import (
 
 from .state import ApplicationStateSnapshot
 
+HandlerResult = str | tuple[str, dict[str, Any]]
+
+
+def unpack_handler_result(result: HandlerResult) -> tuple[str, dict[str, Any]]:
+    """Unpack the optional diagnostics returned by application command handlers."""
+    return result if isinstance(result, tuple) else (result, {})
+
+
 _UNSAFE_VALUE = object()
 _SAFE_PATH_TYPES = (PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
 
