@@ -1072,41 +1072,6 @@ def _new_moabb_record(
     return record
 
 
-def _sync_moabb_cases(source: dict[str, Any]) -> None:
-    datasets = _moabb_dataset_map(source, [])
-    MOABB_SITE_COPY.parent.mkdir(parents=True, exist_ok=True)
-    MOABB_SITE_COPY.write_bytes(MOABB_SOURCE.read_bytes())
-    for dataset_id, metadata in MOABB_CASES.items():
-        dataset = datasets[dataset_id]
-        record_path = MANIFEST_DIR / f"{metadata['case_id']}.yml"
-        existing = None
-        if record_path.is_file():
-            loaded = yaml.safe_load(record_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        if existing and existing.get("publication_status") == "bounded":
-            publication_failures: list[str] = []
-            _check_moabb_publication_record(
-                existing,
-                record_path,
-                dataset_id=dataset_id,
-                source_digest=_source_digest(MOABB_SOURCE),
-                failures=publication_failures,
-            )
-            if publication_failures:
-                raise EvidencePublicationError("; ".join(publication_failures))
-        record = _new_moabb_record(source, dataset, existing)
-        record_path.write_text(
-            yaml.safe_dump(record, sort_keys=False, allow_unicode=False),
-            encoding="utf-8",
-        )
-        page_path = DOCS_DIR / metadata["page"]
-        page_path.write_text(
-            _render_moabb_page(source, dataset, record),
-            encoding="utf-8",
-        )
-
-
 def _check_moabb_publication_record(
     record: dict[str, Any],
     record_path: Path,
@@ -1488,7 +1453,6 @@ class _PublicationFileTransaction:
         self._entries = entries
         self._docs_root = docs_root
         self._created_assets = created_assets
-        self._committed: list[_PublicationFileEntry] = []
         self._state = "prepared"
 
     @classmethod
@@ -1562,7 +1526,7 @@ class _PublicationFileTransaction:
                         copy.flush()
                         os.fsync(copy.fileno())
                     shutil.copystat(target, backup)
-        except Exception:
+        except BaseException:
             cls._cleanup_paths(
                 [entry.staged for entry in entries]
                 + [entry.backup for entry in entries if entry.backup is not None]
@@ -1577,9 +1541,8 @@ class _PublicationFileTransaction:
         try:
             for entry in self._entries:
                 os.replace(entry.staged, entry.target)
-                self._committed.append(entry)
             self._state = "committed"
-        except Exception as exc:
+        except BaseException as exc:
             try:
                 self._restore_committed()
             except Exception as rollback_exc:
@@ -1615,7 +1578,11 @@ class _PublicationFileTransaction:
         self._state = "finished"
 
     def _restore_committed(self) -> None:
-        for entry in reversed(self._committed):
+        for entry in reversed(self._entries):
+            # The rename moved this staging file even if interruption followed
+            # immediately, before Python regained control.
+            if entry.staged.exists():
+                continue
             if entry.existed:
                 if entry.backup is None or not entry.backup.is_file():
                     raise EvidencePublicationError(
@@ -1624,7 +1591,6 @@ class _PublicationFileTransaction:
                 os.replace(entry.backup, entry.target)
             else:
                 entry.target.unlink(missing_ok=True)
-        self._committed.clear()
 
     def _cleanup_staging(self) -> None:
         self._cleanup_paths(
@@ -1680,20 +1646,40 @@ def _write_bytes_durable(path: Path, content: bytes, *, mode: int | None) -> Non
         path.chmod(mode)
 
 
-def _publish_moabb_cases(
-    source: dict[str, Any], capture_manifest: Path
-) -> _PublicationFileTransaction:
-    publication = publish_capture_manifest(
-        capture_manifest_path=capture_manifest,
-        registry_path=MOABB_SOURCE,
-        docs_dir=DOCS_DIR,
-        case_map=MOABB_CASES,
+def _validate_existing_moabb_record(
+    record: dict[str, Any], record_path: Path, dataset_id: str
+) -> None:
+    failures: list[str] = []
+    _check_moabb_publication_record(
+        record,
+        record_path,
+        dataset_id=dataset_id,
+        source_digest=_source_digest(MOABB_SOURCE),
+        failures=failures,
     )
+    if failures:
+        raise EvidencePublicationError("; ".join(failures))
+
+
+def _write_moabb_cases(
+    source: dict[str, Any], capture_manifest: Path | None
+) -> _PublicationFileTransaction:
+    """Stage all case documents before replacing any of the current site."""
     datasets = _moabb_dataset_map(source, [])
     outputs: list[tuple[Path, str]] = []
-    created_assets = [
-        Path(path) for path in publication.pop("_created_asset_paths", [])
-    ]
+    created_assets: list[Path] = []
+    published = None
+    if capture_manifest is None:
+        outputs.append((MOABB_SITE_COPY, MOABB_SOURCE.read_bytes().decode("utf-8")))
+    else:
+        publication = publish_capture_manifest(
+            capture_manifest_path=capture_manifest,
+            registry_path=MOABB_SOURCE,
+            docs_dir=DOCS_DIR,
+            case_map=MOABB_CASES,
+        )
+        created_assets = [Path(path) for path in publication["_created_asset_paths"]]
+        published = publication["datasets"]
     try:
         for dataset_id, metadata in MOABB_CASES.items():
             record_path = MANIFEST_DIR / f"{metadata['case_id']}.yml"
@@ -1702,11 +1688,17 @@ def _publish_moabb_cases(
                 loaded = yaml.safe_load(record_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     existing = loaded
+            if (
+                published is None
+                and existing
+                and existing.get("publication_status") == "bounded"
+            ):
+                _validate_existing_moabb_record(existing, record_path, dataset_id)
             record = _new_moabb_record(
                 source,
                 datasets[dataset_id],
                 existing,
-                published=publication["datasets"][dataset_id],
+                published=published[dataset_id] if published is not None else None,
             )
             outputs.append(
                 (
@@ -1726,7 +1718,7 @@ def _publish_moabb_cases(
             created_assets=created_assets,
         )
         transaction.commit()
-    except Exception:
+    except BaseException:
         _PublicationFileTransaction._remove_created_assets(
             created_assets,
             docs_root=DOCS_DIR.resolve(),
@@ -1792,52 +1784,35 @@ def main(argv: list[str] | None = None) -> int:
     if failures:
         return _print_failures(failures)
 
-    if args.publish_run_manifest is not None:
-        preflight = _run_site_checks(source, built_dir=None)
-        if preflight:
-            return _print_failures(preflight)
-        transaction: _PublicationFileTransaction | None = None
-        try:
-            transaction = _publish_moabb_cases(source, args.publish_run_manifest)
-            post_write_failures = _run_site_checks(
-                source,
-                built_dir=args.built_dir,
-            )
-            if post_write_failures:
-                transaction.rollback()
-                return _print_failures(
-                    [
-                        *post_write_failures,
-                        "evidence publication was rolled back",
-                    ]
-                )
-            transaction.finish()
-        except Exception as exc:
-            rollback_failure = None
+    transaction = None
+    try:
+        if args.publish_run_manifest is not None:
+            preflight = _run_site_checks(source, built_dir=None)
+            if preflight:
+                return _print_failures(preflight)
+        if args.sync_moabb or args.publish_run_manifest is not None:
+            transaction = _write_moabb_cases(source, args.publish_run_manifest)
+        failures = _run_site_checks(source, built_dir=args.built_dir)
+        if failures:
             if transaction is not None:
-                try:
-                    transaction.rollback()
-                except Exception as rollback_exc:
-                    rollback_failure = rollback_exc
-            detail = f"evidence publication rejected: {exc}"
-            if rollback_failure is not None:
-                detail += f"; rollback failed: {rollback_failure}"
-            return _print_failures([detail])
-        print(
-            "User site validation passed: IA, run instructions, fail-closed evidence "
-            "receipts, bounded observations, user language, and local links are consistent."
-        )
-        return 0
-    elif args.sync_moabb:
-        try:
-            _sync_moabb_cases(source)
-        except (EvidencePublicationError, OSError, KeyError, ValueError) as exc:
-            return _print_failures([f"MOABB sync rejected: {exc}"])
+                transaction.rollback()
+                failures.append("evidence publication was rolled back")
+            return _print_failures(failures)
+    except BaseException as exc:
+        detail = f"evidence publication rejected: {exc}"
+        if transaction is None and not (args.sync_moabb or args.publish_run_manifest):
+            raise
+        if transaction is not None:
+            try:
+                transaction.rollback()
+            except Exception as rollback_exc:
+                detail += f"; rollback failed: {rollback_exc}"
+        if not isinstance(exc, Exception):
+            raise
+        return _print_failures([detail])
 
-    failures = _run_site_checks(source, built_dir=args.built_dir)
-    if failures:
-        return _print_failures(failures)
-
+    if transaction is not None:
+        transaction.finish()
     print(
         "User site validation passed: IA, run instructions, fail-closed evidence "
         "receipts, bounded observations, user language, and local links are consistent."

@@ -636,7 +636,9 @@ def test_normal_site_validation_rehashes_published_receipts(
     assert any("artifact integrity failed" in failure for failure in failures)
 
 
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
 def test_publication_file_transaction_rolls_back_after_later_replace_failure(
+    failure,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -660,12 +662,14 @@ def test_publication_file_transaction_rolls_back_after_later_replace_failure(
         nonlocal replace_calls
         replace_calls += 1
         if replace_calls == 2:
-            raise OSError("injected later replacement failure")
+            if failure is KeyboardInterrupt:
+                real_replace(source, target)
+            raise failure("injected later replacement failure")
         real_replace(source, target)
 
     monkeypatch.setattr(user_site.os, "replace", fail_second_replace)
 
-    with pytest.raises(OSError, match="injected later replacement failure"):
+    with pytest.raises(failure, match="injected later replacement failure"):
         transaction.commit()
 
     assert [target.read_text(encoding="utf-8") for target in targets] == [
@@ -733,7 +737,7 @@ def test_publication_cli_rolls_back_when_post_write_site_validation_fails(
         user_site, "_run_site_checks", lambda source, built_dir: next(checks)
     )
     monkeypatch.setattr(
-        user_site, "_publish_moabb_cases", publish_then_return_transaction
+        user_site, "_write_moabb_cases", publish_then_return_transaction
     )
 
     result = user_site.main(
@@ -743,3 +747,37 @@ def test_publication_cli_rolls_back_when_post_write_site_validation_fails(
     assert result == 1
     assert target.read_text(encoding="utf-8") == "unverified\n"
     assert not created_asset.exists()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_sync_rejection_restores_registry_pages_and_case_records(
+    tmp_path, monkeypatch, interrupt
+):
+    docs = tmp_path / "user_docs"
+    manifests = docs / "case-studies" / "manifests"
+    manifests.mkdir(parents=True)
+    registry = docs / "assets" / "manifests" / "moabb-datasets-v1.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_bytes(b"previous registry\r\n")
+    page = docs / next(iter(user_site.MOABB_CASES.values()))["page"]
+    page.write_bytes(b"previous case page\r\n")
+    monkeypatch.setattr(user_site, "DOCS_DIR", docs)
+    monkeypatch.setattr(user_site, "MANIFEST_DIR", manifests)
+    monkeypatch.setattr(user_site, "MOABB_SITE_COPY", registry)
+
+    def reject_rendered_site(source, *, built_dir):
+        assert registry.read_bytes() == user_site.MOABB_SOURCE.read_bytes()
+        assert page.read_bytes() != b"previous case page\r\n"
+        if interrupt:
+            raise KeyboardInterrupt
+        return ["rendered site failed validation"]
+
+    monkeypatch.setattr(user_site, "_run_site_checks", reject_rendered_site)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            user_site.main(["--sync-moabb"])
+    else:
+        assert user_site.main(["--sync-moabb"]) == 1
+    assert registry.read_bytes() == b"previous registry\r\n"
+    assert page.read_bytes() == b"previous case page\r\n"
+    assert {p for p in docs.rglob("*") if p.is_file()} == {registry, page}
