@@ -83,6 +83,21 @@ def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> 
 
 
 @pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory sharing contract")
+def test_windows_directory_can_be_renamed_after_lease_closes(tmp_path: Path) -> None:
+    target = tmp_path / "original"
+    moved = tmp_path / "moved"
+    target.mkdir()
+    snapshot = capture_directory_identity(target)
+    with retain_directory_identity(target, expected=snapshot):
+        with pytest.raises(PermissionError) as error:
+            target.rename(moved)
+        assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
+    target.rename(moved)
+    assert moved.is_dir()
+
+
+@pytest.mark.platform_contract
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory identity contract")
 def test_non_windows_directory_identity_revalidates_normally(tmp_path: Path) -> None:
     with retain_directory_identity(tmp_path) as identity:

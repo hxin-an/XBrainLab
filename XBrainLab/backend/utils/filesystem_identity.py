@@ -504,6 +504,7 @@ def _open_windows_directory_handle(
     prevent_replacement: bool,
 ) -> _WindowsDirectoryHandle:
     file_read_attributes = 0x0080
+    file_traverse = 0x0020
     file_share_read = 0x0001
     file_share_write = 0x0002
     file_share_delete = 0x0004
@@ -522,12 +523,16 @@ def _open_windows_directory_handle(
         wintypes.HANDLE,
     )
     create_file.restype = wintypes.HANDLE
+    access = file_read_attributes
     share_mode = file_share_read | file_share_write
-    if not prevent_replacement:
+    if prevent_replacement:
+        # Metadata-only handles do not participate in Windows sharing checks.
+        access |= file_traverse
+    else:
         share_mode |= file_share_delete
     handle = create_file(
         _windows_extended_path(path),
-        file_read_attributes,
+        access,
         share_mode,
         None,
         open_existing,
