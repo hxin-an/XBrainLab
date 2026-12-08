@@ -407,7 +407,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
 
     first_selector = _visible_class_editors(dialog)["769"]
     first_selector.setCurrentText("Left hand")
-    metadata_item, _metadata_original = dialog._metadata_items[0]
+    metadata_item = dialog.file_tree.topLevelItem(0)
     metadata_item.setText(1, "01")
     qtbot.wait(0)
 
@@ -629,7 +629,7 @@ def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
         "test_raw.fif"
     ] * 2
     assert [dialog.file_tree.topLevelItem(i).text(1) for i in range(2)] == ["first", ""]
-    dialog._apply_smart_parse_results({eeg[1]: {"subject": "second"}})
+    dialog.file_tree.apply_parsed_values({eeg[1]: ("second", "-", "-", "-")})
     assert dialog.get_result()["choices"]["metadata_overrides"] == {
         eeg[0]: {"subject": "first"},
         eeg[1]: {"subject": "second"},
@@ -1586,7 +1586,7 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
     assert "Needs review" in review_text
     assert not dialog.apply_button.isEnabled()
 
-    metadata_item, _original_metadata = dialog._metadata_items[0]
+    metadata_item = dialog.file_tree.topLevelItem(0)
     metadata_item.setText(3, "updated-task")
     dialog._sync_apply_state()
 

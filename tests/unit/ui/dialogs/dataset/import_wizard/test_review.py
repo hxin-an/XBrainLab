@@ -641,6 +641,12 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
     _click_button(dialog, "Edit Metadata")
 
     assert dialog._step_titles[dialog.step_stack.currentIndex()] == "Review Metadata"
+    dialog.file_tree.topLevelItem(0).setText(1, "")
+    _show_step(dialog, "Review and Import")
+    assert (
+        "Missing: subject · 1 file affected"
+        in dialog._review_summary_value_labels["Metadata"].text()
+    )
 
 
 def test_review_and_import_status_badges_share_geometry(qtbot):

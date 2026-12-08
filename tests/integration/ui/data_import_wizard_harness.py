@@ -79,43 +79,6 @@ def build_dataset_panel(qtbot: Any) -> tuple[DatasetHost, DatasetPanel, Any]:
     return host, panel, runtime
 
 
-def build_dataset_panel_for_runner() -> tuple[
-    QApplication, DatasetHost, DatasetPanel, Any
-]:
-    app = QApplication.instance() or QApplication([])
-    host = DatasetHost(Study())
-    panel = DatasetPanel(parent=host)
-    host.dataset_panel = panel
-    host.stack.addWidget(panel)
-    host.resize(1180, 760)
-    host.show()
-    panel.update_panel()
-    app.processEvents()
-    runtime = application_ui_runtime(panel)
-    assert runtime is not None
-    return app, host, panel, runtime
-
-
-@dataclass
-class Heartbeat:
-    timer: QTimer = field(default_factory=QTimer)
-    ticks: list[float] = field(default_factory=list)
-
-    def start(self, interval_ms: int = 50) -> None:
-        self.timer.setInterval(interval_ms)
-        self.timer.timeout.connect(self._record)
-        self._record()
-        self.timer.start()
-
-    def stop(self) -> list[float]:
-        if self.timer.isActive():
-            self.timer.stop()
-        return list(self.ticks)
-
-    def _record(self) -> None:
-        self.ticks.append(time.perf_counter())
-
-
 def select_combo_data(combo: QComboBox, value: str) -> None:
     index = combo.findData(value)
     if index < 0:
@@ -180,9 +143,7 @@ def complete_required_metadata(dialog: DataInterpretationPreviewDialog) -> None:
             item.setText(1, f"subject-{index + 1:02d}")
         if not item.text(3).strip():
             item.setText(3, "rest")
-    missing = dialog._metadata_required_missing_fields(
-        dialog._metadata_completion_counts()[1]
-    )
+    missing = dialog.file_tree.has_missing_subject()
     if missing:
         raise AssertionError(f"Required metadata remains incomplete: {missing!r}")
 
@@ -242,73 +203,6 @@ def complete_bbci_internal_event_choices(
     QApplication.processEvents()
     if not dialog.next_button.isEnabled():
         raise AssertionError("Complete BBCI Match Labels did not enable Next.")
-
-
-@dataclass
-class BbciWizardDriver:
-    modal_getter: Any
-    timer: QTimer = field(default_factory=QTimer)
-    phase: int = 0
-    errors: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
-
-    def start(self) -> None:
-        self.timer.setInterval(20)
-        self.timer.timeout.connect(self._poll)
-        self.timer.start()
-
-    def stop(self) -> None:
-        self.timer.stop()
-
-    def _fail(self, message: str, modal: QWidget | None) -> None:
-        self.errors.append(message)
-        self.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
-
-    def _poll(self) -> None:
-        modal = self.modal_getter()
-        if isinstance(modal, EegSourceChooserDialog):
-            QTest.mouseClick(modal.choose_files_button, Qt.MouseButton.LeftButton)
-            button = modal.button_box.button(QDialogButtonBox.StandardButton.Ok)
-            if button is None or not button.isEnabled():
-                self._fail("Import Data did not retain the selected BBCI file.", modal)
-                return
-            self.chooser_accepted_at = time.perf_counter()
-            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-            return
-        if not isinstance(modal, DataInterpretationPreviewDialog):
-            return
-        try:
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
-            if modal.step_stack.currentIndex() != self.phase:
-                return
-            if self.phase == 0:
-                self.phase = 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 1:
-                self.phase = 2
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 2:
-                complete_required_metadata(modal)
-                self.phase = 3
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 3:
-                complete_bbci_internal_event_choices(modal)
-                self.phase = 4
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 4:
-                if not modal.apply_button.isEnabled():
-                    self._fail("Reviewed BBCI import did not enable Apply.", modal)
-                    return
-                self.apply_clicked_at = time.perf_counter()
-                self.phase = 5
-                QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
-        except Exception as exc:
-            self._fail(f"{type(exc).__name__}: {exc}", modal)
 
 
 @dataclass

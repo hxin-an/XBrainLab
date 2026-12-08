@@ -797,7 +797,7 @@ def test_data_interpretation_preview_dialog_applies_smart_parse_task_and_run(qtb
         validation_decision={"decision": "needs_confirmation"},
     )
 
-    dialog._apply_smart_parse_results(
+    dialog.file_tree.apply_parsed_values(
         {
             "sub-01_task-mi_run-02_raw.fif": (
                 "01",

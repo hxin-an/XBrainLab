@@ -25,7 +25,6 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
     ChangedState,
-    CommandName,
     CommandResult,
     ErrorType,
     PreviewInterpretationCommand,
@@ -574,8 +573,10 @@ def _review_publication(
     )
 
 
+@pytest.mark.parametrize("validated_candidate", ["candidate-2", "superseded"])
 def test_review_current_import_reopens_published_candidate_at_requested_step(
     monkeypatch,
+    validated_candidate,
 ) -> None:
     panel = MagicMock()
     handler = DatasetActionHandler(panel)
@@ -588,7 +589,7 @@ def test_review_current_import_reopens_published_candidate_at_requested_step(
         "candidate": {"candidate_id": "candidate-2"},
         "preview": {"preview_id": "preview-3"},
         "validation_decision": {
-            "candidate_id": "candidate-2",
+            "candidate_id": validated_candidate,
             "decision": "needs_confirmation",
         },
     }
@@ -605,8 +606,13 @@ def test_review_current_import_reopens_published_candidate_at_requested_step(
         continue_review,
     )
 
+    monkeypatch.setattr(modal_presentation, "show_warning", MagicMock())
     outcome = handler.review_current_import(initial_step="Match Labels")
 
+    if validated_candidate != "candidate-2":
+        assert outcome.status is InteractionStatus.BLOCKED
+        continue_review.assert_not_called()
+        return
     assert outcome.status is InteractionStatus.COMPLETED
     continue_review.assert_called_once()
     kwargs = continue_review.call_args.kwargs
@@ -619,9 +625,8 @@ def test_review_current_import_reopens_published_candidate_at_requested_step(
         scan=publication["scan_result"],
         preview=publication["preview"],
         candidate=publication["candidate"],
-        candidate_id="candidate-2",
+        identity=InterpretationReviewIdentity(9, "scan-1", "candidate-2"),
         decision=publication["validation_decision"],
-        publication_generation=9,
     )
 
 
@@ -671,7 +676,7 @@ def test_review_current_import_opens_identity_checked_runtime_publication(
     assert runtime.review_reads == 1
     continue_review.assert_called_once()
     assert (
-        continue_review.call_args.kwargs["review_state"].publication_generation
+        continue_review.call_args.kwargs["review_state"].identity.publication_generation
         == identity.publication_generation
     )
 
@@ -1031,15 +1036,16 @@ def _resource_confirmation_without_challenge_result(
 
 def _review_state(
     *,
-    publication_generation: int | None = None,
+    publication_generation: int = 0,
 ) -> _InterpretationReviewState:
     return _InterpretationReviewState(
         scan={"scan_id": "scan-1"},
         preview={},
         candidate={"candidate_id": "candidate-1"},
-        candidate_id="candidate-1",
+        identity=InterpretationReviewIdentity(
+            publication_generation, "scan-1", "candidate-1"
+        ),
         decision={"candidate_id": "candidate-1", "decision": "safe"},
-        publication_generation=publication_generation,
     )
 
 
@@ -1806,7 +1812,7 @@ def test_confirm_import_revalidation_cancel_reopens_edited_review_without_failur
     preview_state = replace(
         review_state,
         preview={"summary": "ready"},
-        publication_generation=18,
+        identity=replace(review_state.identity, publication_generation=18),
     )
     revised_choices = {"class_map": {"1": "Target"}}
     statuses: list[tuple[str, int]] = []
@@ -2082,7 +2088,10 @@ def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
             ErrorType.CANCELLED
         ]
         assert len(dialogs) == 2, "The resumed draft must receive a fresh review"
-        assert dialogs[-1]["publication_generation"] > review.publication_generation
+        assert (
+            dialogs[-1]["publication_generation"]
+            > review.identity.publication_generation
+        )
         assert dialogs[-1]["validation_decision"]["decision"] == "safe"
         assert results[-1].ok and results[-1].command_name == "apply_interpretation"
         events_array, event_ids = service.study.loaded_data_list[0].get_event_list()
@@ -2334,7 +2343,7 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
     loading.cancelled_by_user = False
     coordinator._loading_dialog_class = lambda: lambda *_args, **_kwargs: loading
     previous_state = _review_state(publication_generation=17)
-    preview_state = replace(previous_state, publication_generation=18)
+    preview_state = _review_state(publication_generation=18)
     blocked_state = replace(
         preview_state,
         decision={
@@ -2653,6 +2662,9 @@ def test_apply_uses_the_generation_reviewed_by_the_user(qtbot, monkeypatch):
         "expected_generations",
     ),
     [
+        pytest.param(
+            "before-chooser", True, False, [], id="replacement-before-chooser"
+        ),
         pytest.param("chooser", False, False, [5, 6], id="completion-during-chooser"),
         pytest.param(
             "admission", False, False, [5, 6], id="completion-before-admission"
@@ -2695,15 +2707,6 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
             montage_preparation_state="ready",
         )
 
-    def _review_context(*_args, **_kwargs) -> CommandReviewContext:
-        publication = current["publication"]
-        return CommandReviewContext(
-            capability=publication.effective_capabilities.get(
-                CommandName.SAVE_INTERPRETATION_RECIPE,
-            ),
-            publication_generation=publication.generation,
-        )
-
     def _choose_recipe_path(*_args, **_kwargs) -> tuple[str, str]:
         if completion_point == "chooser":
             _settle_montage()
@@ -2713,6 +2716,8 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
         command, *, on_result, expected_publication_generation=None, **_kwargs
     ):
         if isinstance(command, ApplyInterpretationCommand):
+            if completion_point == "before-chooser":
+                _settle_montage()
             on_result(
                 _success_result(
                     "apply_interpretation",
@@ -2738,17 +2743,13 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
                 on_result(_success_result("save_interpretation_recipe"))
         return InteractionOutcome.accepted("scheduled")
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "get_command_review_context",
-        _review_context,
-    )
+    chooser = MagicMock(side_effect=_choose_recipe_path)
     monkeypatch.setattr(
         application_capabilities,
         "get_application_view_publication",
         lambda _panel: current["publication"],
     )
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", _choose_recipe_path)
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", chooser)
     monkeypatch.setattr(modal_presentation, "show_warning", warning)
     monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", _execute)
 
@@ -2758,6 +2759,7 @@ def test_chained_recipe_save_retries_only_same_interpretation_after_stale(
     )
 
     assert outcome.status is InteractionStatus.ACCEPTED
+    assert chooser.call_count == int(completion_point != "before-chooser")
     assert save_generations == expected_generations
     assert saved_paths == (
         ["/tmp/import_recipe.json"] if not identity_changes and not retry_stales else []
@@ -2823,20 +2825,6 @@ def test_chained_recipe_save_stale_retry_keeps_interaction_session_open(
                 )
             return _success_result("save_interpretation_recipe")
 
-    def _review_context(*_args, **_kwargs) -> CommandReviewContext:
-        publication = current["publication"]
-        return CommandReviewContext(
-            capability=publication.effective_capabilities.get(
-                CommandName.SAVE_INTERPRETATION_RECIPE,
-            ),
-            publication_generation=publication.generation,
-        )
-
-    monkeypatch.setattr(
-        application_capabilities,
-        "get_command_review_context",
-        _review_context,
-    )
     monkeypatch.setattr(
         application_capabilities,
         "get_application_view_publication",
@@ -3262,14 +3250,13 @@ def test_worker_exception_cleans_up_and_reports_without_nested_wait(
     assert cast(Any, panel).set_busy.call_args_list == [((True,),), ((False,),)]
 
 
-def test_save_recipe_returns_before_worker_and_completes_via_callback(
+def test_save_recipe_keeps_gui_responsive_until_worker_finishes(
     qtbot,
     monkeypatch,
     paused_worker,
 ):
     handler = _real_study_dataset_handler(qtbot)
     hold_worker, resume_after_heartbeat = paused_worker
-    completions: list[str] = []
     expected = _success_result("save_interpretation_recipe")
 
     class _Service:
@@ -3287,17 +3274,8 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
     _use_runtime_factory(monkeypatch, _Service)
     monkeypatch.setattr(
         application_capabilities,
-        "get_command_review_context",
-        lambda *_args, **_kwargs: CommandReviewContext(
-            capability=CommandCapability(
-                command_name="save_interpretation_recipe",
-                enabled=True,
-            ),
-            publication_generation=13,
-        ),
-    )
-    monkeypatch.setattr(
-        handler._data_interpretation, "_recipe_save_block_reason", lambda: None
+        "get_application_view_publication",
+        lambda _panel: _review_publication(generation=13, interpretation_id="applied"),
     )
     monkeypatch.setattr(
         QtWidgets.QFileDialog,
@@ -3305,14 +3283,13 @@ def test_save_recipe_returns_before_worker_and_completes_via_callback(
         lambda *_args: ("/tmp/import_recipe.json", ""),
     )
 
-    started = handler._data_interpretation._save_interpretation_recipe(
-        on_complete=completions.append
+    handler._data_interpretation._save_interpretation_recipe(
+        expected_scan_id="scan-1",
+        expected_candidate_id="candidate-2",
+        expected_interpretation_id="applied",
     )
-
-    assert started is True
-
-    resume_after_heartbeat(lambda: bool(completions))
-    qtbot.waitUntil(lambda: completions == ["Recipe saved."], timeout=1000)
+    registry = application_command_registry()
+    resume_after_heartbeat(lambda: registry.active_count(handler.panel) == 0)
 
 
 def test_review_flow_uses_slow_worker_without_blocking_gui(
@@ -4293,7 +4270,7 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
     ]
     assert commands[1].resource_preflight_confirmed is True
     assert commands[1].resource_preflight_token == expected_receipt
-    assert commands[2].candidate_id == state.candidate_id
+    assert commands[2].candidate_id == state.identity.candidate_id
 
 
 def test_reload_recipe_uses_slow_worker_without_blocking_gui(
@@ -4355,7 +4332,8 @@ def test_apply_warning_confirmation_resubmits_trusted_receipt_async(
     expected_receipt = "receipt-1"
 
     class _Service:
-        def execute(self, command):
+        def execute(self, command, *, expected_publication_generation):
+            assert expected_publication_generation == 0
             assert isinstance(command, ApplyInterpretationCommand)
             commands.append(command)
             if len(commands) == 1:
@@ -4398,7 +4376,8 @@ def test_apply_warning_handoff_ack_completes_without_result_refresh(
     applied = _success_result("apply_interpretation", applied_interpretation={})
 
     class _Service:
-        def execute(self, command):
+        def execute(self, command, *, expected_publication_generation):
+            assert expected_publication_generation == 0
             assert isinstance(command, ApplyInterpretationCommand)
             commands.append(command)
             if len(commands) == 1:
@@ -4445,7 +4424,8 @@ def test_apply_warning_handoff_refusal_reports_only_cancelled(
     terminal = []
 
     class _Service:
-        def execute(self, command):
+        def execute(self, command, *, expected_publication_generation):
+            assert expected_publication_generation == 0
             assert isinstance(command, ApplyInterpretationCommand)
             commands.append(command)
             return _resource_confirmation_result("declined-receipt")
@@ -4490,7 +4470,8 @@ def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
     terminal = []
 
     class _Service:
-        def execute(self, command):
+        def execute(self, command, *, expected_publication_generation):
+            assert expected_publication_generation == 0
             assert isinstance(command, ApplyInterpretationCommand)
             commands.append(command)
             return _resource_confirmation_result("start-failure-receipt")
@@ -4546,7 +4527,8 @@ def test_apply_resource_callback_is_dropped_after_owner_deletion(qtbot, monkeypa
     question = MagicMock()
 
     class _Service:
-        def execute(self, command):
+        def execute(self, command, *, expected_publication_generation):
+            assert expected_publication_generation == 0
             assert isinstance(command, ApplyInterpretationCommand)
             worker_started.set()
             assert worker_release.wait(timeout=2.0)
@@ -4580,7 +4562,8 @@ def test_apply_blocking_resource_result_is_presented_without_resubmit(
     commands: list[ApplyInterpretationCommand] = []
 
     class _Service:
-        def execute(self, command):
+        def execute(self, command, *, expected_publication_generation):
+            assert expected_publication_generation == 0
             assert isinstance(command, ApplyInterpretationCommand)
             commands.append(command)
             return _resource_blocking_result()
@@ -4611,13 +4594,6 @@ def _real_study_dataset_handler(qtbot) -> DatasetActionHandler:
     return DatasetActionHandler(panel)
 
 
-def _missing_capability_review(generation: int = 31) -> SimpleNamespace:
-    return SimpleNamespace(
-        capability=None,
-        publication_generation=generation,
-    )
-
-
 def test_recipe_save_fails_before_chooser_when_review_capability_is_missing(
     qtbot,
     monkeypatch,
@@ -4628,8 +4604,10 @@ def test_recipe_save_fails_before_chooser_when_review_capability_is_missing(
     warning = MagicMock()
     monkeypatch.setattr(
         application_capabilities,
-        "get_command_review_context",
-        lambda *_args: _missing_capability_review(),
+        "get_application_view_publication",
+        lambda *_args: replace(
+            _review_publication(interpretation_id="applied"), capabilities={}
+        ),
     )
     monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", chooser)
     monkeypatch.setattr(
@@ -4637,9 +4615,11 @@ def test_recipe_save_fails_before_chooser_when_review_capability_is_missing(
     )
     monkeypatch.setattr(modal_presentation, "show_warning", warning)
 
-    started = handler._data_interpretation._save_interpretation_recipe()
-
-    assert started is True
+    handler._data_interpretation._save_interpretation_recipe(
+        expected_scan_id="scan-1",
+        expected_candidate_id="candidate-2",
+        expected_interpretation_id="applied",
+    )
     chooser.assert_not_called()
     execute.assert_not_called()
     warning.assert_called_once()

@@ -85,9 +85,20 @@ class _InterpretationReviewState:
     scan: dict[str, Any]
     preview: dict[str, Any]
     candidate: dict[str, Any]
-    candidate_id: str | None
     decision: dict[str, Any]
-    publication_generation: int | None = None
+    identity: InterpretationReviewIdentity
+
+    def __post_init__(self) -> None:
+        validated_candidate = optional_payload_id(self.decision, "candidate_id")
+        if (
+            validated_candidate is not None
+            and validated_candidate != self.identity.candidate_id
+        ):
+            raise PreconditionError(
+                "The validation decision belongs to a different import candidate. "
+                "Review the current import again.",
+                diagnostics={"stale_interpretation_review": True},
+            )
 
 
 @dataclass(frozen=True)
@@ -380,33 +391,15 @@ class DataInterpretationActionCoordinator:
         if selection is None or not selection.paths:
             return InteractionOutcome.cancelled("No EEG source was selected.")
 
-        if selection.kind != "files":
-            source_path = str(selection.paths[0])
-            try:
-                outcome = self._start_source_classification_async(source_path)
-                if outcome is not None:
-                    return outcome
-                message = "Data Interpretation command service is unavailable."
-                modal_presentation.show_error(
-                    self.panel,
-                    "Interpretation unavailable",
-                    message,
-                )
-                return InteractionOutcome.failed(message)
-            except Exception:
-                message = present_unexpected_error(
-                    self.panel,
-                    UnexpectedErrorContext.DATA_IMPORT,
-                )
-                return InteractionOutcome.failed(message)
-
-        filepaths = list(selection.paths)
-
         try:
-            outcome = self._run_data_interpretation_import(
-                filepaths,
-                source_hint="file",
-            )
+            if selection.kind == "files":
+                outcome = self._run_data_interpretation_import(
+                    list(selection.paths), source_hint="file"
+                )
+            else:
+                outcome = self._start_source_classification_async(
+                    str(selection.paths[0])
+                )
             if outcome is not None:
                 return outcome
             message = "Data Interpretation command service is unavailable."
@@ -460,6 +453,18 @@ class DataInterpretationActionCoordinator:
             ]
             source_path = str(publication["source_path"])
             source_hint = str(publication.get("source_hint") or "auto")
+            review_state = _InterpretationReviewState(
+                scan=scan,
+                preview=preview,
+                candidate=candidate,
+                decision=decision,
+                identity=published_review.identity,
+            )
+        except PreconditionError as exc:
+            modal_presentation.show_warning(
+                self.panel, "Import review unavailable", str(exc)
+            )
+            return InteractionOutcome.blocked(str(exc))
         except (KeyError, TypeError, ValueError):
             message = present_unexpected_error(
                 self.panel,
@@ -467,14 +472,6 @@ class DataInterpretationActionCoordinator:
             )
             return InteractionOutcome.failed(message)
 
-        review_state = _InterpretationReviewState(
-            scan=scan,
-            preview=preview,
-            candidate=candidate,
-            candidate_id=optional_payload_id(candidate, "candidate_id"),
-            decision=decision,
-            publication_generation=published_review.identity.publication_generation,
-        )
         return self._continue_data_interpretation_import(
             source_path=source_path,
             source_hint=source_hint,
@@ -833,7 +830,7 @@ class DataInterpretationActionCoordinator:
             "preview": review_state.preview,
             "validation_decision": review_state.decision,
             "choices": dict(choices),
-            "publication_generation": review_state.publication_generation,
+            "publication_generation": review_state.identity.publication_generation,
         }
         # The public summary abbreviates file names. Use the same candidate's
         # metadata rows for editing so same-named recordings retain their identities.
@@ -957,7 +954,7 @@ class DataInterpretationActionCoordinator:
             def _retry_cancelled_apply() -> InteractionOutcome:
                 return self.review_current_import(
                     initial_step="Review and Import",
-                    expected_identity=self._review_identity(review_state),
+                    expected_identity=review_state.identity,
                 )
 
             return self._apply_interpretation_async(
@@ -1046,7 +1043,7 @@ class DataInterpretationActionCoordinator:
                 initial_step=resume_step,
                 expected_publication_generation=(
                     pending_review_state or review_state
-                ).publication_generation,
+                ).identity.publication_generation,
             ) or InteractionOutcome.blocked(
                 "Data interpretation review could not be started."
             )
@@ -1113,9 +1110,6 @@ class DataInterpretationActionCoordinator:
                 title=error_title,
             )
 
-        def _deliver_result(result) -> InteractionOutcome | None:
-            return on_result(result)
-
         def _bind_loading_operation(operation_id: str) -> None:
             presenter = self._ensure_operation_presenter()
             if presenter is not None:
@@ -1140,7 +1134,7 @@ class DataInterpretationActionCoordinator:
         if capabilities.execute_application_command_async(
             self.panel,
             command,
-            on_result=_deliver_result,
+            on_result=on_result,
             on_error=_handle_error,
             # The coordinator's narrow busy surface fences every Dataset
             # mutation while keeping the visible owned-operation Cancel button
@@ -1378,19 +1372,7 @@ class DataInterpretationActionCoordinator:
             _terminal(InteractionOutcome.failed(message))
 
         scan = dict(review_state.scan)
-        scan_id = optional_payload_id(scan, "scan_id")
-        if scan_id is None:
-            message = (
-                "The Data Import scan identity is unavailable. Reopen the source "
-                "and try again."
-            )
-            if loading_token is not None:
-                self._show_loading_error(loading_token, message)
-            else:
-                modal_presentation.show_warning(
-                    self.panel, "Import review changed", message
-                )
-            return _terminal(InteractionOutcome.blocked(message))
+        scan_id = review_state.identity.scan_id
 
         def _handle_validation(
             validation_result,
@@ -1480,7 +1462,6 @@ class DataInterpretationActionCoordinator:
                 )
             preview = diagnostic_payload(preview_result, "preview")
             candidate = diagnostic_payload(preview_result, "candidate")
-            candidate_id = optional_payload_id(candidate, "candidate_id")
             try:
                 preview_state = self._review_state_from_parts(
                     scan=scan,
@@ -1502,7 +1483,9 @@ class DataInterpretationActionCoordinator:
                     )
                 return _terminal(InteractionOutcome.blocked(str(exc)))
             started = self._execute_interpretation_command_async(
-                ValidateInterpretationCommand(candidate_id=candidate_id),
+                ValidateInterpretationCommand(
+                    candidate_id=preview_state.identity.candidate_id
+                ),
                 on_result=lambda result: _handle_validation(
                     result,
                     preview=preview,
@@ -1510,7 +1493,9 @@ class DataInterpretationActionCoordinator:
                     preview_state=preview_state,
                 ),
                 error_title="Interpretation validation failed",
-                expected_publication_generation=(preview_state.publication_generation),
+                expected_publication_generation=(
+                    preview_state.identity.publication_generation
+                ),
                 on_error=lambda error: _handle_async_error(
                     error,
                     "The import preview could not be validated.",
@@ -1543,7 +1528,9 @@ class DataInterpretationActionCoordinator:
                 ),
                 on_result=_handle_preview_result,
                 error_title=error_title,
-                expected_publication_generation=(review_state.publication_generation),
+                expected_publication_generation=(
+                    review_state.identity.publication_generation
+                ),
                 on_error=lambda error: _handle_async_error(
                     error,
                     "The import preview could not be updated.",
@@ -1790,10 +1777,6 @@ class DataInterpretationActionCoordinator:
         retry_cancelled_apply: Callable[[], InteractionOutcome] | None = None,
     ) -> InteractionOutcome:
         """Apply one reviewed candidate and continue to optional recipe saving."""
-        candidate_id = (
-            optional_payload_id(review_state.decision, "candidate_id")
-            or review_state.candidate_id
-        )
 
         def _handle_apply_result(apply_result) -> InteractionOutcome:
             error_type = getattr(
@@ -1916,28 +1899,15 @@ class DataInterpretationActionCoordinator:
 
             self._show_status(apply_result.message)
 
-            def _finish(recipe_message: str = "") -> None:
-                del recipe_message
-
-            if bool(dialog_result.get("save_recipe", False)):
-                if not self._save_interpretation_recipe(
-                    on_complete=_finish,
-                    expected_scan_id=optional_payload_id(
-                        review_state.scan,
-                        "scan_id",
-                    ),
-                    expected_candidate_id=review_state.candidate_id,
+            if dialog_result.get("save_recipe"):
+                applied = diagnostic_payload(apply_result, "applied_interpretation")
+                self._save_interpretation_recipe(
+                    expected_scan_id=review_state.identity.scan_id,
+                    expected_candidate_id=review_state.identity.candidate_id,
                     expected_interpretation_id=optional_payload_id(
-                        diagnostic_payload(
-                            apply_result,
-                            "applied_interpretation",
-                        ),
-                        "interpretation_id",
+                        applied, "interpretation_id"
                     ),
-                ):
-                    _finish()
-                return InteractionOutcome.completed(apply_result.message)
-            _finish()
+                )
             return InteractionOutcome.completed(apply_result.message)
 
         def _dispatch_apply(
@@ -1946,7 +1916,7 @@ class DataInterpretationActionCoordinator:
             resource_preflight_token: str | None = None,
         ) -> InteractionOutcome:
             apply_command = ApplyInterpretationCommand(
-                candidate_id=candidate_id,
+                candidate_id=review_state.identity.candidate_id,
                 confirmed=dialog_result.get("confirmed") is True,
                 resource_preflight_confirmed=resource_preflight_confirmed,
                 resource_preflight_token=resource_preflight_token,
@@ -1966,7 +1936,9 @@ class DataInterpretationActionCoordinator:
                 on_result=_handle_apply_result,
                 error_title="Interpretation apply failed",
                 on_error=_handle_apply_error,
-                expected_publication_generation=(review_state.publication_generation),
+                expected_publication_generation=(
+                    review_state.identity.publication_generation
+                ),
                 unexpected_error_context=(
                     UnexpectedErrorContext.DATA_INTERPRETATION_APPLY
                 ),
@@ -1979,29 +1951,6 @@ class DataInterpretationActionCoordinator:
             )
 
         return _dispatch_apply()
-
-    @staticmethod
-    def _review_identity(
-        review_state: _InterpretationReviewState,
-    ) -> InterpretationReviewIdentity:
-        publication_generation = review_state.publication_generation
-        scan_id = str(review_state.scan.get("scan_id") or "").strip()
-        candidate_id = str(review_state.candidate_id or "").strip()
-        if (
-            type(publication_generation) is not int
-            or publication_generation < 0
-            or not scan_id
-            or not candidate_id
-        ):
-            raise PreconditionError(
-                "The preserved Data Import review identity is incomplete. "
-                "Review the current import again."
-            )
-        return InterpretationReviewIdentity(
-            publication_generation=publication_generation,
-            scan_id=scan_id,
-            candidate_id=candidate_id,
-        )
 
     @staticmethod
     def _resource_preflight_view(result: Any) -> ResourcePreflightView | None:
@@ -2117,9 +2066,8 @@ class DataInterpretationActionCoordinator:
             scan=scan,
             preview=preview,
             candidate=candidate,
-            candidate_id=candidate_id,
+            identity=identity,
             decision=decision,
-            publication_generation=identity.publication_generation,
         )
 
     def _result_failed(self, result, title: str, *, present: bool = True) -> bool:
@@ -2163,61 +2111,53 @@ class DataInterpretationActionCoordinator:
     def _save_interpretation_recipe(
         self,
         *,
-        on_complete: Callable[[str], None] | None = None,
-        review_context: CommandReviewContext | None = None,
-        review_context_resolved: bool = False,
-        expected_scan_id: str | None = None,
-        expected_candidate_id: str | None = None,
-        expected_interpretation_id: str | None = None,
-    ) -> bool:
-        """Persist the current recipe and report completion asynchronously."""
-        complete = on_complete or (lambda _message: None)
-        if not review_context_resolved:
-            review_context = capabilities.get_command_review_context(
-                self.panel,
-                CommandName.SAVE_INTERPRETATION_RECIPE,
+        expected_scan_id: str | None,
+        expected_candidate_id: str | None,
+        expected_interpretation_id: str | None,
+    ) -> None:
+        """Save the applied recording choices, including after advisory BIDS updates."""
+
+        def current_context() -> CommandReviewContext | None:
+            publication = capabilities.get_application_view_publication(self.panel)
+            if publication is None or not publication.usable:
+                return None
+            current = publication.state.interpretation
+            if not (
+                expected_scan_id
+                and expected_scan_id == current.latest_scan_id
+                and expected_candidate_id
+                and expected_candidate_id == current.latest_candidate_id
+                and expected_interpretation_id
+                and expected_interpretation_id == current.latest_interpretation_id
+            ):
+                return None
+            return CommandReviewContext(
+                capability=publication.effective_capabilities.get(
+                    CommandName.SAVE_INTERPRETATION_RECIPE
+                ),
+                publication_generation=publication.generation,
             )
-        if review_context is None and capabilities.has_real_application_context(
-            self.panel
-        ):
+
+        context = current_context()
+        if context is None:
             modal_presentation.show_warning(
                 self.panel,
-                "Recipe Save Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+                "Review Recipe Save Again",
+                "The applied interpretation is no longer available. "
+                "Review the current import again.",
             )
-            complete("")
-            return True
-        save_capability = (
-            getattr(review_context, "capability", None)
-            if review_context is not None
-            else None
-        )
-        if review_context is not None and save_capability is None:
-            modal_presentation.show_warning(
-                self.panel,
-                "Recipe Save Blocked",
-                _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE,
+            return
+        if context.capability is None or not context.capability.enabled:
+            reason = (
+                capabilities.blocked_reason(
+                    context.capability,
+                    "Apply an interpretation before saving a recipe.",
+                )
+                if context.capability is not None
+                else _DATA_INTERPRETATION_AVAILABILITY_UNAVAILABLE
             )
-            complete("")
-            return True
-        recipe_block_reason = (
-            capabilities.blocked_reason(
-                save_capability,
-                "Apply an interpretation before saving a recipe.",
-            )
-            if save_capability is not None and not save_capability.enabled
-            else self._recipe_save_block_reason()
-            if review_context is None
-            else None
-        )
-        if recipe_block_reason is not None:
-            modal_presentation.show_warning(
-                self.panel,
-                "Recipe Save Blocked",
-                recipe_block_reason,
-            )
-            complete("")
-            return True
+            modal_presentation.show_warning(self.panel, "Recipe Save Blocked", reason)
+            return
 
         recipe_path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self.panel,
@@ -2225,84 +2165,38 @@ class DataInterpretationActionCoordinator:
             "import_recipe.json",
             "JSON (*.json)",
         )
+        command = SaveInterpretationRecipeCommand(recipe_path=recipe_path or None)
 
-        retry_attempted = False
-
-        def _retry_context_after_stale() -> CommandReviewContext | None:
-            if not all(
-                (expected_scan_id, expected_candidate_id, expected_interpretation_id)
-            ):
-                return None
-            publication = capabilities.get_application_view_publication(self.panel)
-            if not isinstance(publication, ApplicationViewPublication):
-                return None
-            interpretation = publication.state.interpretation
-            if not (
-                publication.usable
-                and interpretation.latest_scan_id == expected_scan_id
-                and interpretation.latest_candidate_id == expected_candidate_id
-                and interpretation.latest_interpretation_id
-                == expected_interpretation_id
-            ):
-                return None
-            return CommandReviewContext(
-                capability=publication.effective_capabilities.get(
-                    CommandName.SAVE_INTERPRETATION_RECIPE,
-                ),
-                publication_generation=publication.generation,
-            )
-
-        def _dispatch_save(context: CommandReviewContext | None) -> bool:
-            def _handle_result(result) -> InteractionOutcome | None:
-                nonlocal retry_attempted
-                if result.failed:
-                    if not retry_attempted and capabilities.is_stale_publication_result(
-                        result
+        def dispatch(
+            review: CommandReviewContext, *, allow_retry: bool
+        ) -> InteractionOutcome | None:
+            def finished(result) -> InteractionOutcome | None:
+                if not result.failed:
+                    return None
+                stale = capabilities.is_stale_publication_result(result)
+                if allow_retry and stale:
+                    updated = current_context()
+                    if (
+                        updated is not None
+                        and updated.capability is not None
+                        and updated.capability.enabled
                     ):
-                        retry_context = _retry_context_after_stale()
-                        if retry_context is not None:
-                            retry_attempted = True
-                            if _dispatch_save(retry_context):
-                                # Keep the shared interaction session open for retry.
-                                return InteractionOutcome.accepted()
-                    title = (
-                        "Review Recipe Save Again"
-                        if capabilities.is_stale_publication_result(result)
-                        else "Recipe not saved"
-                    )
-                    modal_presentation.show_warning(self.panel, title, result.message)
-                    complete("")
-                    return
-                complete(
-                    "Recipe saved." if recipe_path else "Recipe kept in this session."
-                )
+                        outcome = dispatch(updated, allow_retry=False)
+                        if outcome is not None:
+                            return outcome
+                title = "Review Recipe Save Again" if stale else "Recipe not saved"
+                modal_presentation.show_warning(self.panel, title, result.message)
+                return None
 
-            outcome = self._execute_interpretation_command_async(
-                SaveInterpretationRecipeCommand(recipe_path=recipe_path or None),
-                on_result=_handle_result,
+            return self._execute_interpretation_command_async(
+                command,
+                on_result=finished,
                 error_title="Recipe save failed",
-                expected_publication_generation=(
-                    context.publication_generation if context is not None else None
-                ),
-                unexpected_error_context=(
-                    UnexpectedErrorContext.DATA_IMPORT_RECIPE_SAVE
-                ),
+                expected_publication_generation=review.publication_generation,
+                unexpected_error_context=UnexpectedErrorContext.DATA_IMPORT_RECIPE_SAVE,
             )
-            return outcome is not None
 
-        return _dispatch_save(review_context)
-
-    def _recipe_save_block_reason(self) -> str | None:
-        save_capability = capabilities.get_command_capability(
-            self.panel,
-            CommandName.SAVE_INTERPRETATION_RECIPE,
-        )
-        if save_capability is not None and not save_capability.enabled:
-            return capabilities.blocked_reason(
-                save_capability,
-                "Apply an interpretation before saving a recipe.",
-            )
-        return None
+        dispatch(context, allow_retry=True)
 
     @staticmethod
     def _interpretation_source_and_choices(

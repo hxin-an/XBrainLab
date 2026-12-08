@@ -43,9 +43,6 @@ from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     project_submission,
     recipe_note,
 )
-from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
-    metadata_summary as metadata_review_summary_text,
-)
 from XBrainLab.ui.dialogs.dataset.review_presenter import (
     ReviewRow,
     compact_review_rows,
@@ -258,50 +255,11 @@ class ReviewImportStepMixin(WizardStepHost):
         return button
 
     def _review_import_status_rows(self) -> list[dict[str, str]]:
-        complete_count, missing_fields = self._metadata_completion_counts()
-        missing_required = self._metadata_required_missing_fields(missing_fields)
-        missing_notes = set(missing_fields) & {"session", "task", "run"}
-        metadata_file_count = self.file_tree.topLevelItemCount()
-        if missing_required:
-            metadata_status = "Needs review"
-            metadata_row_summary = self._metadata_missing_text(missing_required)
-            if metadata_file_count:
-                file_word = "file" if metadata_file_count == 1 else "files"
-                metadata_row_summary = (
-                    f"{metadata_row_summary} · "
-                    f"{metadata_file_count} {file_word} affected"
-                )
-            metadata_action = "Edit Metadata"
-        elif missing_notes:
-            metadata_status = "Ready with notes"
-            field_word = "field" if len(missing_notes) == 1 else "fields"
-            ordered_notes = [
-                field for field in ("session", "task", "run") if field in missing_notes
-            ]
-            metadata_row_summary = (
-                f"Optional {field_word} missing: {', '.join(ordered_notes)}"
+        metadata_status, metadata_row_summary, metadata_action = (
+            self.file_tree.review_status(
+                bids=self._is_bids_source(),
             )
-            affected_count = self._metadata_affected_file_count(missing_notes)
-            if affected_count > 1:
-                file_word = "file" if affected_count == 1 else "files"
-                metadata_row_summary = (
-                    f"{metadata_row_summary} · {affected_count} {file_word} affected"
-                )
-            metadata_action = "Edit Metadata"
-        else:
-            metadata_status = "Ready"
-            metadata_row_summary = metadata_review_summary_text(
-                row_count=metadata_file_count,
-                complete_count=complete_count,
-                missing_fields=missing_required,
-                is_bids_source=self._is_bids_source(),
-                fallback_summary=self._metadata_review_summary(
-                    complete_count,
-                    missing_required,
-                ),
-            )
-            metadata_action = ""
-
+        )
         label_source_status = "Ready"
         if (
             not self._label_sources.skip_labels
@@ -572,21 +530,6 @@ class ReviewImportStepMixin(WizardStepHost):
     def _pending_recipe_action_text(self, checked: bool) -> str:
         return "Cancel save" if checked else "Save recipe"
 
-    def _metadata_affected_file_count(self, fields: set[str]) -> int:
-        """Count rows missing at least one requested metadata field."""
-        field_columns = {
-            "subject": 1,
-            "session": 2,
-            "task": 3,
-            "run": 4,
-        }
-        columns = [field_columns[field] for field in fields if field in field_columns]
-        return sum(
-            1
-            for item, _original in self._metadata_items
-            if any(not item.text(column).strip() for column in columns)
-        )
-
     def _has_review_action_for_step(self, target_step: str) -> bool:
         return self._validation_review.requires_action_at(target_step)
 
@@ -650,8 +593,7 @@ class ReviewImportStepMixin(WizardStepHost):
         return resolve_label_file_pairing(plans, self._selected_eeg_file_names())
 
     def _has_unresolved_required_decisions(self) -> bool:
-        _complete_count, missing_fields = self._metadata_completion_counts()
-        if self._metadata_required_missing_fields(missing_fields):
+        if self.file_tree.has_missing_subject():
             return True
         if self._file_count() <= 0:
             return True

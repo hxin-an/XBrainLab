@@ -140,7 +140,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
     review_state = handler._data_interpretation._review_state_from_review_result(
         review_result
     )
-    candidate_id = review_state.candidate_id
+    candidate_id = review_state.identity.candidate_id
     assert candidate_id
 
     host.resize(640, 480)

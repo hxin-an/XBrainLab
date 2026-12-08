@@ -8,7 +8,6 @@ from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     eeg_data_summary,
     internal_label_placement_summary,
     label_source_summary,
-    metadata_summary,
     project_submission,
     recipe_note,
 )
@@ -246,29 +245,6 @@ def test_eeg_data_summary_keeps_scope_and_preview_separate():
             preview_text="A01T.gdf, A02T.gdf",
         )
         == "2 EEG files · A01T.gdf, A02T.gdf"
-    )
-
-
-def test_metadata_summary_hides_optional_session_run_noise():
-    assert (
-        metadata_summary(
-            row_count=3,
-            complete_count=3,
-            missing_fields=set(),
-            is_bids_source=True,
-            fallback_summary="3/3 rows reviewed",
-        )
-        == "BIDS entities reviewed · 3 files"
-    )
-    assert (
-        metadata_summary(
-            row_count=0,
-            complete_count=0,
-            missing_fields={"subject"},
-            is_bids_source=False,
-            fallback_summary="unused",
-        )
-        == "No metadata rows detected."
     )
 
 

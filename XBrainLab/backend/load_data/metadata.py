@@ -22,6 +22,9 @@ from .path_identity import (
     resolved_path_identity,
 )
 
+# Recording fields in review and recipe order, paired with their BIDS entities.
+RECORDING_ENTITIES = {"subject": "sub", "session": "ses", "task": "task", "run": "run"}
+
 SAFE = "safe"
 NEEDS_CONFIRMATION = "needs_confirmation"
 BIDS_METADATA_READ_BUDGET_BYTES = 1_048_576
@@ -101,12 +104,7 @@ def field_resolution(
     is_bids: bool,
 ) -> MetadataFieldResolution:
     """Resolve one metadata field from BIDS entities or filename rules."""
-    bids_key = {
-        "subject": "sub",
-        "session": "ses",
-        "task": "task",
-        "run": "run",
-    }[field_name]
+    bids_key = RECORDING_ENTITIES[field_name]
     value = extract_bids_entity(rel_text, bids_key)
     if value is not None:
         return MetadataFieldResolution(

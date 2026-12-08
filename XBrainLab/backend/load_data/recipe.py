@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
 from .metadata import (
+    RECORDING_ENTITIES,
     FileMetadataResolution,
     file_metadata_from_dict,
 )
@@ -342,7 +343,7 @@ def _metadata_overrides_from_recipe(
     for item in metadata:
         file_key = keys[item.file]
         fields: dict[str, str] = {}
-        for field_name in ("subject", "session", "task", "run"):
+        for field_name in RECORDING_ENTITIES:
             field_value = getattr(item, field_name)
             value = field_value.override
             if value is None and field_value.source == "user_override":

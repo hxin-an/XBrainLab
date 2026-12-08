@@ -36,8 +36,6 @@ from XBrainLab.backend.load_data.pairing import (
 )
 from XBrainLab.backend.load_data.path_identity import (
     bind_file_choices,
-    file_choice_keys,
-    path_basename,
 )
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
@@ -47,6 +45,7 @@ from XBrainLab.ui.dialogs.dataset.internal_event_step import InternalEventStepMi
 from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
 from XBrainLab.ui.dialogs.dataset.label_placement_step import LabelPlacementStepMixin
 from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStepMixin
+from XBrainLab.ui.dialogs.dataset.recording_metadata_table import RecordingMetadataTable
 from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     adapt_serialized_validation_decision,
 )
@@ -381,7 +380,7 @@ class DataInterpretationPreviewDialog(
         self.class_map_rows_widget: QWidget | None = None
         self.event_value_editor: EventValueDecisionEditor | None = None
         self.save_recipe_check: QPushButton
-        self.file_tree: QTreeWidget
+        self.file_tree: RecordingMetadataTable
         self.event_group: QGroupBox
         self.event_tree: QTreeWidget
         self.review_actions_panel: QWidget
@@ -407,7 +406,6 @@ class DataInterpretationPreviewDialog(
             "Match",
             "Review",
         ]
-        self._metadata_items: list[tuple[QTreeWidgetItem, dict[str, Any]]] = []
         self._carrier_plans: dict[str, CarrierPlacementDraft] = {}
         self._eeg_label_widgets: dict[str, QComboBox] = {}
         self._eeg_label_status_widgets: dict[str, QLabel] = {}
@@ -614,23 +612,17 @@ class DataInterpretationPreviewDialog(
         )
         self.smart_parse_btn.setObjectName("DataImportToolButton")
         self.smart_parse_btn.clicked.connect(self._run_smart_parse)
-        self.file_tree = QTreeWidget()
-        self.file_tree.setHeaderLabels(
-            ["File", "Subject", "Session", "Task", "Run"],
+        self.file_tree = RecordingMetadataTable(
+            self.preview.get("metadata_preview"),
+            self.preview.get("selected_eeg_files", self.scan_result.get("eeg_files"))
+            or [],
+            self._initial_choices.get("metadata_overrides"),
         )
-        self.file_tree.setMinimumHeight(160)
-        self.file_tree.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed,
-        )
-        self._populate_files()
         self._fit_tree_columns(
             self.file_tree,
             (260, 110, 120, 150, 70),
         )
         self._fit_compact_tree_height(self.file_tree, min_height=86)
-        complete_count, missing_fields = self._metadata_completion_counts()
-        missing_fields = self._metadata_required_missing_fields(missing_fields)
         metadata_table_card = QFrame()
         metadata_table_card.setObjectName("DataImportCard")
         metadata_table_card.setSizePolicy(
@@ -658,9 +650,7 @@ class DataInterpretationPreviewDialog(
         metadata_tool_layout.addWidget(self.smart_parse_btn)
         metadata_title_layout.addWidget(metadata_tool_holder)
         metadata_table_layout.addLayout(metadata_title_layout)
-        metadata_summary = QLabel(
-            self._metadata_review_summary(complete_count, missing_fields)
-        )
+        metadata_summary = QLabel(self.file_tree.metadata_caption())
         metadata_summary.setObjectName("DataImportSummaryValue")
         metadata_summary.setWordWrap(False)
         metadata_summary.setSizePolicy(
@@ -1888,7 +1878,7 @@ class DataInterpretationPreviewDialog(
             self.accept()
 
     def _run_smart_parse(self) -> None:
-        filepaths = self._metadata_filepaths_for_smart_parse()
+        filepaths = self.file_tree.recording_paths()
         if not filepaths:
             return
         dialog = SmartParserDialog(filepaths, self)
@@ -1897,39 +1887,7 @@ class DataInterpretationPreviewDialog(
         results = dialog.get_result()
         if not isinstance(results, dict):
             return
-        self._apply_smart_parse_results(results)
-
-    def _metadata_filepaths_for_smart_parse(self) -> list[str]:
-        return [
-            original["source_file"]
-            for _, original in self._metadata_items
-            if original["source_file"]
-        ]
-
-    def _apply_smart_parse_results(self, results: dict[Any, Any]) -> None:
-        by_path = bind_file_choices(results, self._metadata_filepaths_for_smart_parse())
-        for tree_item, original in self._metadata_items:
-            parsed = by_path.get(original["source_file"])
-            parsed_fields = self._normalized_smart_parse_fields(parsed)
-            if not parsed_fields:
-                continue
-            for offset, field in enumerate(("subject", "session", "task", "run"), 1):
-                value = parsed_fields.get(field, "")
-                if value and value != "-":
-                    tree_item.setText(offset, value)
-
-    @staticmethod
-    def _normalized_smart_parse_fields(parsed: Any) -> dict[str, str]:
-        if isinstance(parsed, dict):
-            return {
-                field: str(parsed.get(field) or "").strip()
-                for field in ("subject", "session", "task", "run")
-            }
-        if not isinstance(parsed, (tuple, list)) or len(parsed) < 2:
-            return {}
-        values = [str(value or "").strip() for value in parsed[:4]]
-        values.extend([""] * (4 - len(values)))
-        return dict(zip(("subject", "session", "task", "run"), values, strict=False))
+        self.file_tree.apply_parsed_values(results)
 
     def _fit_tree_columns(
         self,
@@ -2164,59 +2122,6 @@ class DataInterpretationPreviewDialog(
             return scan_files[:file_count]
         return scan_files
 
-    def _metadata_completion_counts(self) -> tuple[int, set[str]]:
-        fields = ("subject", "session", "task", "run")
-        complete_count = 0
-        missing_fields: set[str] = set()
-        for tree_item, _original in self._metadata_items:
-            row_complete = True
-            for column, field in enumerate(fields, start=1):
-                if not tree_item.text(column).strip():
-                    row_complete = False
-                    missing_fields.add(field)
-            if row_complete:
-                complete_count += 1
-        return complete_count, missing_fields
-
-    def _metadata_required_missing_fields(self, missing_fields: set[str]) -> set[str]:
-        required = set(missing_fields)
-        required.discard("session")
-        required.discard("run")
-        required.discard("task")
-        return required
-
-    @staticmethod
-    def _metadata_missing_text(missing_fields: set[str]) -> str:
-        if not missing_fields:
-            return "No missing metadata fields."
-        ordered = [
-            field
-            for field in ("subject", "session", "task", "run")
-            if field in missing_fields
-        ]
-        return "Missing: " + ", ".join(ordered)
-
-    def _metadata_review_summary(
-        self,
-        complete_count: int,
-        missing_fields: set[str],
-    ) -> str:
-        file_count = self.file_tree.topLevelItemCount()
-        file_label = "file" if file_count == 1 else "files"
-        if not missing_fields:
-            return f"{file_count} {file_label} · Metadata complete"
-        ordered = [
-            field
-            for field in ("subject", "session", "task", "run")
-            if field in missing_fields
-        ]
-        missing_text = ", ".join(ordered)
-        parts = [f"{file_count} {file_label}"]
-        if file_count > 1:
-            parts.append(f"{complete_count} complete")
-        parts.append(f"Missing {missing_text}")
-        return " · ".join(parts)
-
     def _source_selection_text(self) -> str:
         selection = str(self.preview.get("source_selection") or "").strip()
         if selection:
@@ -2252,53 +2157,6 @@ class DataInterpretationPreviewDialog(
         if self.decision == "safe":
             return "Ready to apply."
         return "Review status is unavailable."
-
-    def _populate_files(self) -> None:
-        previews = self.preview.get("metadata_preview") or []
-        rows = (
-            [row for row in previews if isinstance(row, dict)]
-            if isinstance(previews, list)
-            else []
-        )
-        files = (
-            self.preview.get("selected_eeg_files", self.scan_result.get("eeg_files"))
-            or []
-        )
-        if not rows:
-            rows = [{"file": str(path)} for path in files]
-        # Older previews contain only names; resolve them only when unique.
-        keys = file_choice_keys(str(path) for path in files)
-        by_key = {short: path for path, short in keys.items()}
-        paths = [
-            by_key.get(str(row.get("file") or ""), str(row.get("file") or ""))
-            for row in rows
-        ]
-        export_keys = file_choice_keys(paths)
-        raw = self._initial_choices.get("metadata_overrides")
-        overrides = raw if isinstance(raw, dict) else {}
-        existing_keys = bind_file_choices({key: key for key in overrides}, paths)
-        for row, path in zip(rows, paths, strict=True):
-            file_key = existing_keys.get(path, export_keys[path])
-            fields = overrides.get(file_key)
-            fields = fields if isinstance(fields, dict) else {}
-            field_names = ("subject", "session", "task", "run")
-            tree_item = QTreeWidgetItem(
-                [
-                    path_basename(path),
-                    *(
-                        str(fields.get(field) or "").strip()
-                        or self._field_value(row.get(field))
-                        for field in field_names
-                    ),
-                ]
-            )
-            tree_item.setFlags(tree_item.flags() | Qt.ItemFlag.ItemIsEditable)
-            for column in range(1, 5):
-                tree_item.setToolTip(column, self._field_tooltip(row, column))
-            self._metadata_items.append(
-                (tree_item, {**row, "file": file_key, "source_file": path})
-            )
-            self.file_tree.addTopLevelItem(tree_item)
 
     def _populate_event_tree(self) -> None:
         class_map = self._class_map_for_current_label_source()
@@ -2474,29 +2332,9 @@ class DataInterpretationPreviewDialog(
                 )
             self._carrier_plans[key] = draft
 
-    @staticmethod
-    def _field_value(value: Any) -> str:
-        if not isinstance(value, dict):
-            return ""
-        resolved = value.get("override") or value.get("value")
-        if resolved in (None, ""):
-            return ""
-        return str(resolved)
-
-    @staticmethod
-    def _field_tooltip(item: dict[str, Any], column: int) -> str:
-        field = ("subject", "session", "task", "run")[column - 1]
-        value = item.get(field)
-        if not isinstance(value, dict):
-            return ""
-        source = str(value.get("source") or "unknown")
-        decision = str(value.get("decision") or "unknown")
-        reason = str(value.get("reason") or "")
-        return " - ".join(part for part in [source, decision, reason] if part)
-
     def _edited_choices(self) -> dict[str, Any]:
         choices: dict[str, Any] = {}
-        metadata_overrides = self._metadata_overrides()
+        metadata_overrides = self.file_tree.edited_fields()
         if metadata_overrides:
             choices["metadata_overrides"] = metadata_overrides
         eeg_file_remap = self._remap_choices(self._eeg_file_remap_widgets)
@@ -2644,23 +2482,6 @@ class DataInterpretationPreviewDialog(
         if mode == "internal_events" and has_internal_evidence:
             return "embedded_events"
         return ""
-
-    def _metadata_overrides(self) -> dict[str, dict[str, str]]:
-        overrides: dict[str, dict[str, str]] = {}
-        fields = ("subject", "session", "task", "run")
-        for tree_item, original in self._metadata_items:
-            file_key = str(original.get("file") or tree_item.text(0)).strip()
-            if not file_key:
-                continue
-            changed: dict[str, Any] = {}
-            for column, field in enumerate(fields, start=1):
-                current = tree_item.text(column).strip()
-                original_value = self._field_value(original.get(field))
-                if current and current != original_value:
-                    changed[field] = current
-            if changed:
-                overrides[file_key] = changed
-        return overrides
 
     def _class_map_overrides(self) -> dict[str, str]:
         names = self._current_class_names()
