@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from threading import Event
-from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtCore import QTimer, pyqtSignal
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application import (
@@ -168,67 +167,15 @@ class _VisualizationApplicationPort(Observable):
         super().unsubscribe(event_name, callback)
 
 
-class _SaliencyWidgetStub(QWidget):
-    class_selected = pyqtSignal(object)
-
-
-def _widget_factory(parent=None):
-    widget = cast(Any, _SaliencyWidgetStub(parent))
-    widget.show_error = MagicMock()
-    widget.show_message = MagicMock()
-    widget.set_saliency_coverage = MagicMock()
-    widget.update_plot = MagicMock()
-    widget.select_class_key = MagicMock()
-    widget.invalidate_render_publication = MagicMock()
-    widget.begin_render_shutdown = MagicMock()
-    widget.cancel_render_shutdown = MagicMock()
-    widget.native_render_work_idle = MagicMock(return_value=True)
-    widget.finalize_native_render_resources = MagicMock(return_value=True)
-    widget.native_render_resources_finalized = MagicMock(return_value=True)
-    return widget
-
-
-class _SidebarStub(QWidget):
-    def __init__(self, *args, **kwargs):
-        super().__init__()
-        self.update_info = MagicMock()
-        self.refresh_view_controls = MagicMock()
-
-
 def _panel(
     qtbot,
     port: _VisualizationApplicationPort,
     *,
     parent: QWidget | None = None,
 ) -> VisualizationPanel:
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.ControlSidebar",
-            _SidebarStub,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencySpectrogramWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyTopographicMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.Saliency3DPlotWidget",
-            side_effect=_widget_factory,
-        ),
-    ):
-        panel = VisualizationPanel(
-            parent=parent,
-            query_port=port,
-            publication_port=port,
-            action_port=port,
-        )
+    panel = VisualizationPanel(
+        parent=parent, query_port=port, publication_port=port, action_port=port
+    )
     qtbot.addWidget(panel)
     return panel
 
@@ -435,9 +382,9 @@ def test_visualization_summary_start_refusal_settles_once_publicly(
     assert panel.last_application_query is not None
     assert panel.last_application_query.failed
     assert panel._application_summary_dirty is False
-    current_widget = panel.tabs.currentWidget()
-    assert current_widget is not None
-    current_widget.show_message.assert_called()
+    assert panel.tabs.currentWidget() is panel.tab_map
+    assert not panel.tab_map.error_label.isHidden()
+    assert panel.tab_map.error_label.text() == panel.last_application_query.message
     qtbot.wait(100)
     assert attempts == 1
 
@@ -471,9 +418,9 @@ def test_visualization_summary_worker_error_settles_once_publicly(
         and panel.last_application_query.failed
         and panel._application_summary_dirty is False,
     )
-    current_widget = panel.tabs.currentWidget()
-    assert current_widget is not None
-    current_widget.show_message.assert_called()
+    assert panel.tabs.currentWidget() is panel.tab_map
+    assert not panel.tab_map.error_label.isHidden()
+    assert panel.tab_map.error_label.text() == panel.last_application_query.message
     qtbot.wait(100)
     assert attempts == 1
 

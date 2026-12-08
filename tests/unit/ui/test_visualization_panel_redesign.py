@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QSignalBlocker, QTimer, pyqtSignal
+from PyQt6.QtCore import QSignalBlocker, QTimer
 from PyQt6.QtWidgets import (
     QGroupBox,
     QLabel,
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.unit.ui.visualization.render_view_spy import isolated_render_views
 from XBrainLab.backend.application import (
     SaliencyCommand,
     SaliencyPlanIdentity,
@@ -52,29 +53,10 @@ from XBrainLab.ui.interaction_outcome import (
 )
 
 
-class _SaliencyWidgetStub(QWidget):
-    class_selected = pyqtSignal(object)
-    render_terminal = pyqtSignal(int, int, str)
-
-
 class StudyHost(QWidget):
     def __init__(self):
         super().__init__()
         self.study = Study()
-
-
-def _widget_factory(parent=None):
-    widget = _SaliencyWidgetStub(parent)
-    mock_widget = cast(Any, widget)
-    mock_widget.show_error = MagicMock()
-    mock_widget.show_message = MagicMock()
-    mock_widget.set_saliency_coverage = MagicMock()
-    mock_widget.set_render_commit_guard = MagicMock()
-    mock_widget.update_plot = MagicMock()
-    mock_widget.select_class_key = MagicMock()
-    mock_widget.repaint = MagicMock()
-    mock_widget.reset_view = MagicMock()
-    return widget
 
 
 def _info_panel_factory(*args, **kwargs):
@@ -108,10 +90,6 @@ def _show_background_status(qtbot, phase):
 
 
 def _make_panel(qtbot, *, parent=None, real_3d=False):
-    from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
-        Saliency3DPlotWidget,
-    )
-
     fallback_port = Observable()
     fallback_runtime = cast(Any, fallback_port)
     fallback_runtime.get_view_publication = MagicMock(return_value=None)
@@ -162,22 +140,7 @@ def _make_panel(qtbot, *, parent=None, real_3d=False):
             "XBrainLab.ui.panels.visualization.control_sidebar.AggregateInfoPanel",
             side_effect=_info_panel_factory,
         ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencySpectrogramWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyTopographicMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.Saliency3DPlotWidget",
-            side_effect=Saliency3DPlotWidget if real_3d else _widget_factory,
-        ),
+        isolated_render_views(real_3d=real_3d),
     ):
         from XBrainLab.ui.panels.visualization.panel import (
             VisualizationPanel,

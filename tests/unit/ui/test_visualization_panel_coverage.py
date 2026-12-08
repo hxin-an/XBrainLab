@@ -15,6 +15,7 @@ from matplotlib.figure import Figure
 from PyQt6.QtCore import QRunnable, Qt, QThreadPool
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
+from tests.unit.ui.visualization.render_view_spy import isolated_render_views
 from XBrainLab.backend.application import (
     ApplicationViewPublication,
     SaliencyCrossFoldIdentity,
@@ -303,23 +304,6 @@ def _make_panel(
     runtime_port.get_saliency_render = MagicMock(return_value=None)
     _install_owned_render_runtime(runtime_port)
 
-    def _widget_factory(parent=None):
-        widget = cast(Any, QWidget(parent))
-        widget.class_selected = MagicMock()
-        widget.select_class_key = MagicMock()
-        widget.show_error = MagicMock()
-        widget.show_message = MagicMock()
-        widget.set_saliency_coverage = MagicMock()
-        widget.update_plot = MagicMock()
-        widget.invalidate_render_publication = MagicMock()
-        widget.begin_render_shutdown = MagicMock()
-        widget.cancel_render_shutdown = MagicMock()
-        widget.native_render_work_idle = MagicMock(return_value=True)
-        widget.finalize_native_render_resources = MagicMock(return_value=True)
-        widget.native_render_resources_finalized = MagicMock(return_value=True)
-        widget.repaint = MagicMock()
-        return widget
-
     class _SidebarStub(QWidget):
         def __init__(self, *args, **kwargs):
             super().__init__()
@@ -331,22 +315,7 @@ def _make_panel(
             "XBrainLab.ui.panels.visualization.panel.ControlSidebar",
             _SidebarStub,
         ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencySpectrogramWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyTopographicMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.Saliency3DPlotWidget",
-            side_effect=_widget_factory,
-        ),
+        isolated_render_views(),
     ):
         from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
 
