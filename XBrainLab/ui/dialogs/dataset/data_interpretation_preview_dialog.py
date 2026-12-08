@@ -321,7 +321,6 @@ class DataInterpretationPreviewDialog(
         validation_decision: dict[str, Any] | None = None,
         initial_step: str | None = None,
         choices: dict[str, Any] | None = None,
-        publication_generation: int | None = None,
     ):
         self.scan_result = dict(scan_result or {})
         self.preview = dict(preview or {})
@@ -334,11 +333,9 @@ class DataInterpretationPreviewDialog(
             self._initial_choices.get("class_map")
         )
         self._initial_step = str(initial_step or "")
-        self._publication_generation = publication_generation
         self._resume_step_after_accept = ""
         self._working_step_height: int | None = None
         self.step_labels: list[QLabel]
-        self.decision_label: QLabel
         self.confirmation_label: QLabel
         self.label_sources_label: QLabel
         self.label_source_rows_widget: QWidget
@@ -491,10 +488,6 @@ class DataInterpretationPreviewDialog(
         self.step_stack = _CurrentStepStackedWidget(self)
         self.step_stack.setObjectName("DataImportWizardSteps")
 
-        decision_text = self._decision_text()
-        self.decision_label = QLabel(decision_text)
-        self.decision_label.setObjectName("InterpretationDecision")
-        self.decision_label.setWordWrap(True)
         source_panel, source_panel_layout = self._step_panel()
         source_panel_layout.addWidget(
             self._panel_header(
@@ -812,17 +805,6 @@ class DataInterpretationPreviewDialog(
             else "Confirm and Import"
         )
         self.apply_button.setObjectName("DataImportConfirmButton")
-        self.apply_button.setProperty(
-            "reviewSessionIdentity",
-            {
-                "scan_id": str(self.scan_result.get("scan_id") or "").strip(),
-                "candidate_id": str(
-                    self.validation_decision.get("candidate_id") or ""
-                ).strip(),
-                "preview_id": str(self.preview.get("preview_id") or "").strip(),
-                "publication_generation": self._publication_generation,
-            },
-        )
         self.apply_button.setStyleSheet(self._primary_button_style())
         self.apply_button.setEnabled(self.can_submit_for_backend_review())
         self.apply_button.clicked.connect(self.accept)
@@ -1475,17 +1457,12 @@ class DataInterpretationPreviewDialog(
             return
         current = self.step_stack.currentIndex()
         total = len(self._step_titles)
-        title = self._step_titles[current] if current < total else "Review"
         self._sync_step_labels(current)
         self.back_button.setEnabled(current > 0)
         final_step = current == total - 1
         self.next_button.setVisible(not final_step)
         if not final_step and current + 1 < total:
             self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
-        self.next_button.setProperty(
-            "eventClassMapping",
-            self._event_semantic_evidence() if title == "Match Labels" else [],
-        )
         self._sync_next_button_state()
         self.apply_button.setVisible(final_step)
         self.confirmation_label.setVisible(
@@ -2141,23 +2118,6 @@ class DataInterpretationPreviewDialog(
             return "Not detected"
         return f"{self._bids_entities_summary_text()} · {self._bids_event_count_text()}"
 
-    def _decision_text(self) -> str:
-        if self.decision == "blocked":
-            has_eeg_remap = bool(self._recipe_remap_options("eeg_file"))
-            has_label_remap = bool(self._recipe_remap_options("label_carrier"))
-            if has_eeg_remap and has_label_remap:
-                return "Choose replacement recipe files before applying."
-            if has_eeg_remap:
-                return "Choose the replacement EEG file before applying."
-            if has_label_remap:
-                return "Choose the replacement label/event carrier before applying."
-            return "This source cannot be applied yet. Review the blocked items below."
-        if self.decision == "needs_confirmation":
-            return "Review these choices before applying."
-        if self.decision == "safe":
-            return "Ready to apply."
-        return "Review status is unavailable."
-
     def _populate_event_tree(self) -> None:
         class_map = self._class_map_for_current_label_source()
         if class_map:
@@ -2418,52 +2378,6 @@ class DataInterpretationPreviewDialog(
             "class_map": class_names,
         }
 
-    def _event_semantic_evidence(self) -> list[dict[str, Any]]:
-        """Project the exact semantic choices visible on Match Labels."""
-        if self._label_sources.skip_labels:
-            return []
-        editor = getattr(self, "event_value_editor", None)
-        if (
-            self._label_source_mode() != "internal_events"
-            and editor is not None
-            and editor.has_rows()
-        ):
-            return editor.evidence_rows()
-
-        class_names = self._current_class_names()
-        evidence: list[dict[str, Any]] = []
-        for row in self._internal_candidate_label_event_rows():
-            event_value = str(row.get("code") or "").strip()
-            class_name = class_names.get(
-                event_value,
-                str(row.get("class_name") or "").strip(),
-            )
-            if event_value:
-                evidence.append(
-                    {
-                        "event_value": event_value,
-                        "event_role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": class_name,
-                        "sources": ["embedded_events"],
-                    }
-                )
-        for row in self._internal_not_used_event_rows():
-            event_value = str(row.get("code") or "").strip()
-            if event_value:
-                evidence.append(
-                    {
-                        "event_value": event_value,
-                        "event_role": "unknown",
-                        "keep_event": True,
-                        "use_as_class": False,
-                        "class_name": "",
-                        "sources": ["embedded_events"],
-                    }
-                )
-        return evidence
-
     def _label_carrier_source_choice(self) -> str:
         if self._label_sources.skip_labels:
             return ""
@@ -2709,11 +2623,6 @@ class DataInterpretationPreviewDialog(
         return [draft.reviewed for draft in self._carrier_plans.values()]
 
     def _handle_event_value_decisions_changed(self) -> None:
-        if hasattr(self, "next_button"):
-            self.next_button.setProperty(
-                "eventClassMapping",
-                self._event_semantic_evidence(),
-            )
         self._sync_apply_state()
         if (
             not hasattr(self, "step_stack")

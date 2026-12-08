@@ -1491,14 +1491,11 @@ def test_single_recipe_replacement_can_be_applied(
     dialog.show()
     assert dialog.apply_button.isEnabled()
     assert dialog.apply_button.text() == "Apply Remap"
-    assert (
-        dialog.decision_label.text()
-        == f"Choose the replacement {description} before applying."
-    )
     assert f"replacement {description}" in dialog.confirmation_label.text()
     assert "cannot be applied" not in dialog.confirmation_label.text()
     _show_step(dialog, "Review and Import")
-    assert dialog.decision_label.text() == "Ready to apply remap."
+    assert dialog.confirmation_label.isVisibleTo(dialog)
+    assert "Replacement files selected" in dialog.confirmation_label.text()
     assert Path(saved).name in _visible_step_text(dialog, "Review and Import")
     [selector] = [
         widget
@@ -1661,7 +1658,8 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
     )
 
     assert dialog.apply_button.isEnabled()
-    assert dialog.decision_label.text() == "Ready to apply remap."
+    assert dialog.confirmation_label.isVisibleTo(dialog)
+    assert "Replacement files selected" in dialog.confirmation_label.text()
     assert review_rows["Recipe"]["status"] == "Not saved"
     assert review_rows["Recipe"]["action"] == "Save recipe"
     assert "Resolve blocking items" not in review_rows["Recipe"]["summary"]
@@ -1704,7 +1702,6 @@ def test_data_interpretation_preview_dialog_blocks_apply(qtbot):
     ok_button = dialog.apply_button
     assert not ok_button.isEnabled()
     assert not dialog.save_recipe_check.isEnabled()
-    assert "blocked" in dialog.decision_label.text().lower()
     empty_event_item = dialog.event_tree.topLevelItem(0)
     assert empty_event_item is not None
     assert empty_event_item.text(0) == "No label/event carrier detected"

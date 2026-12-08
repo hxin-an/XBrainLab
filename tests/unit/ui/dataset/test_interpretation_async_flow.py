@@ -2052,10 +2052,13 @@ def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
 
         monkeypatch.setattr(DataInterpretationCommandService, phase_method, cancel_once)
         results = []
+        apply_generations = []
 
         def execute(
             command, *, on_result, expected_publication_generation=None, **_kwargs
         ):
+            if isinstance(command, ApplyInterpretationCommand):
+                apply_generations.append(expected_publication_generation)
             result = service.execute(
                 command,
                 expected_publication_generation=expected_publication_generation,
@@ -2088,10 +2091,8 @@ def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
             ErrorType.CANCELLED
         ]
         assert len(dialogs) == 2, "The resumed draft must receive a fresh review"
-        assert (
-            dialogs[-1]["publication_generation"]
-            > review.identity.publication_generation
-        )
+        [applied_generation] = apply_generations
+        assert applied_generation > review.identity.publication_generation
         assert dialogs[-1]["validation_decision"]["decision"] == "safe"
         assert results[-1].ok and results[-1].command_name == "apply_interpretation"
         events_array, event_ids = service.study.loaded_data_list[0].get_event_list()

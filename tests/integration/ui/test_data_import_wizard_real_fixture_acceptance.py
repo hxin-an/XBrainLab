@@ -1724,6 +1724,32 @@ def test_visible_bids_wizard_reviews_embedded_labels_with_or_without_sidecar(
     assert {path: path.read_bytes() for path in source_bytes} == source_bytes
 
 
+def _observe_real_apply(monkeypatch, service):
+    submitted = []
+    execute = service.execute
+
+    def observe(command, *args, **kwargs):
+        if isinstance(command, ApplyInterpretationCommand):
+            submitted.append(
+                (command.candidate_id, kwargs["expected_publication_generation"])
+            )
+        return execute(command, *args, **kwargs)
+
+    monkeypatch.setattr(service, "execute", observe)
+    return submitted
+
+
+def _event_class_controls(editor: QWidget) -> dict[str, tuple[str, str, str]]:
+    values = editor.findChildren(QLabel, "DataImportValueDecisionValue")
+    uses = editor.findChildren(QComboBox, "EventValueUseSelector")
+    names = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
+    counts = editor.findChildren(QLabel, "DataImportValueDecisionCoverage")
+    return {
+        value.accessibleName(): (use.currentData(), name.text(), count.toolTip())
+        for value, use, name, count in zip(values, uses, names, counts, strict=True)
+    }
+
+
 def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -1757,7 +1783,6 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
         "scan_id": review_before["scan_result"]["scan_id"],
         "candidate_id": review_before["candidate"]["candidate_id"],
         "preview_id": review_before["preview"]["preview_id"],
-        "publication_generation": before.generation,
     }
     presenter = panel.action_handler._data_interpretation._operation_presenter
     assert presenter is not None
@@ -1772,7 +1797,8 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     }
 
     reopened_identities: list[dict[str, Any]] = []
-    reopened_class_evidence: list[list[dict[str, Any]]] = []
+    submitted = _observe_real_apply(monkeypatch, service)
+    reopened_classes = []
     retry_timer = QTimer()
 
     def _accept_reopened_review() -> None:
@@ -1780,11 +1806,15 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
         if not isinstance(modal, DataInterpretationPreviewDialog):
             return
         reopened_identities.append(
-            dict(modal.apply_button.property("reviewSessionIdentity") or {})
+            {
+                "scan_id": modal.scan_result["scan_id"],
+                "candidate_id": modal.validation_decision["candidate_id"],
+                "preview_id": modal.preview["preview_id"],
+            }
         )
         editor = modal.event_value_editor
         assert editor is not None
-        reopened_class_evidence.append(editor.evidence_rows())
+        reopened_classes.append(_event_class_controls(editor)["show_stimulus"][:2])
         assert modal.apply_button.isEnabled()
         QTEST.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
         retry_timer.stop()
@@ -1806,13 +1836,7 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
         timeout=20_000,
     )
     assert reopened_identities == [expected_identity]
-    assert reopened_class_evidence
-    assert any(
-        choice["event_value"] == "show_stimulus"
-        and choice["use_as_class"] is True
-        and choice["class_name"] == "show stimulus"
-        for choice in reopened_class_evidence[0]
-    )
+    assert reopened_classes == [("class", "show stimulus")]
     assert runtime.get_view_publication() == before
     assert runtime.get_interpretation_review() == review_before
     assert host.study.loaded_data_list == []
@@ -1835,6 +1859,7 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     assert service.get_owned_operation(cancelled_operation_id).phase is (
         OwnedWorkPhase.CANCELLED
     )
+    assert submitted == [(expected_identity["candidate_id"], before.generation)]
     assert service.get_owned_operation(retry_operation_id).phase is (
         OwnedWorkPhase.COMPLETED
     )
@@ -1924,7 +1949,8 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     assert not panel.sidebar.import_cancel_btn.isVisibleTo(panel)
 
     reopened_snapshots: list[dict[str, Any]] = []
-    fresh_reviews: list[dict[str, Any]] = []
+    submitted = _observe_real_apply(monkeypatch, get_application_service(host.study))
+    fresh_reviews = []
     reopen_timer = QTimer()
 
     def _inspect_and_confirm_reopened_review() -> None:
@@ -1935,13 +1961,11 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
             assert modal.decision == "safe"
             assert modal.apply_button.isEnabled()
             assert host.study.loaded_data_list == []
-            identity = dict(modal.apply_button.property("reviewSessionIdentity") or {})
-            assert (
-                identity["publication_generation"]
-                == runtime.get_view_publication().generation
-            )
-            assert identity["publication_generation"] > publication_before.generation
-            fresh_reviews.append(identity)
+            current = runtime.get_view_publication()
+            assert current.generation > publication_before.generation
+            candidate_id = modal.validation_decision["candidate_id"]
+            assert candidate_id == current.state.interpretation.latest_candidate_id
+            fresh_reviews.append((candidate_id, current.generation))
             capture_teacher_ui(modal, f"bids-{cancelled_phase}-cancel-fresh-review.png")
             QTEST.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
             reopen_timer.stop()
@@ -1954,22 +1978,10 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
             for label in modal.review_actions_panel.findChildren(QLabel)
             if label.text().strip()
         )
-        table = editor.findChild(QFrame, "DataImportValueDecisionTable")
-        grid = table.layout()
-        coverage_by_value = {}
-        for row in range(1, grid.rowCount()):
-            value_cell = grid.itemAtPosition(row, 0).widget()
-            raw_value = value_cell.findChild(
-                QLabel, "DataImportValueDecisionValue"
-            ).accessibleName()
-            coverage_by_value[raw_value] = (
-                grid.itemAtPosition(row, 3).widget().toolTip()
-            )
         reopened_snapshots.append(
             {
                 "step": modal._step_titles[modal.step_stack.currentIndex()],
-                "coverage": coverage_by_value,
-                "evidence": {row["event_value"]: row for row in editor.evidence_rows()},
+                "classes": _event_class_controls(editor),
                 "recheck": modal._event_value_decisions_ready_for_recheck(),
                 "action_text": action_text,
                 "apply_enabled": modal.apply_button.isEnabled(),
@@ -1997,10 +2009,8 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     reopened = reopened_snapshots[0]
     assert reopened["step"] == "Review and Import"
     for raw_value, count in expected_counts.items():
-        assert f"{count} occurrences" in reopened["coverage"][raw_value]
-    evidence = reopened["evidence"]
-    assert evidence["show_stimulus"]["use_as_class"] is True
-    assert evidence["show_stimulus"]["class_name"] == "show stimulus"
+        assert f"{count} occurrences" in reopened["classes"][raw_value][2]
+    assert reopened["classes"]["show_stimulus"][:2] == ("class", "show stimulus")
     assert reopened["recheck"] is True
     assert "Cannot import yet" not in reopened["action_text"]
     assert reopened["apply_enabled"] is True
@@ -2009,6 +2019,7 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
         timeout=45_000,
     )
     assert len(fresh_reviews) == 1
+    assert submitted == fresh_reviews
     assert runtime.get_view_publication().state.interpretation.class_map == {
         "show_stimulus": "show stimulus",
     }

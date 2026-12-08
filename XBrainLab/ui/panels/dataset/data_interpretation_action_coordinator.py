@@ -830,7 +830,6 @@ class DataInterpretationActionCoordinator:
             "preview": review_state.preview,
             "validation_decision": review_state.decision,
             "choices": dict(choices),
-            "publication_generation": review_state.identity.publication_generation,
         }
         # The public summary abbreviates file names. Use the same candidate's
         # metadata rows for editing so same-named recordings retain their identities.

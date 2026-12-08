@@ -26,10 +26,6 @@ QLabel {{
     background-color: transparent;
     border: none;
 }}
-QLabel#InterpretationDecision {{
-    color: {Theme.TEXT_MUTED};
-    padding: 2px 0 8px 0;
-}}
 QLabel#InterpretationConfirmation {{
     color: {Theme.TEXT_SECONDARY};
     padding-top: 2px;

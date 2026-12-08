@@ -325,22 +325,6 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
     class_selector.setCurrentText("Left hand")
     second_selector = _visible_class_editors(dialog)["770"]
     second_selector.setCurrentText("Right hand")
-    dialog._sync_step_state()
-
-    semantic_rows = dialog.next_button.property("eventClassMapping")
-    assert [row["event_value"] for row in semantic_rows] == [
-        "769",
-        "770",
-        "768",
-        "1023",
-    ]
-    assert [row["class_name"] for row in semantic_rows[:2]] == [
-        "left hand",
-        "right hand",
-    ]
-    assert all(row["use_as_class"] is True for row in semantic_rows[:2])
-    assert all(row["use_as_class"] is False for row in semantic_rows[2:])
-
     assert dialog.get_result()["choices"]["class_map"] == {
         "769": "left hand",
         "770": "right hand",
@@ -1742,43 +1726,6 @@ def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
         "label_carrier": "ignored",
         "trial_type": "class cue",
     }
-
-
-def test_data_interpretation_preview_dialog_uses_user_facing_decision_copy(qtbot):
-    needs_review = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={"source_path": "/tmp/source"},
-        preview={},
-        validation_decision={"decision": "needs_confirmation"},
-    )
-    ready = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={"source_path": "/tmp/source"},
-        preview={},
-        validation_decision={"decision": "safe"},
-    )
-    blocked = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={"source_path": "/tmp/source"},
-        preview={},
-        validation_decision={
-            "decision": "blocked",
-            "blocked_reasons": ["No supported EEG data files were found."],
-        },
-    )
-    qtbot.addWidget(needs_review)
-    qtbot.addWidget(ready)
-    qtbot.addWidget(blocked)
-
-    assert needs_review.decision_label.text() == (
-        "Review these choices before applying."
-    )
-    assert ready.decision_label.text() == "Ready to apply."
-    assert blocked.decision_label.text() == (
-        "This source cannot be applied yet. Review the blocked items below."
-    )
-    assert "Validation" not in needs_review.decision_label.text()
-    assert "safe" not in ready.decision_label.text().lower()
 
 
 def _tree_text(tree) -> str:

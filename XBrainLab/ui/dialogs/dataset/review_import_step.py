@@ -1149,19 +1149,16 @@ class ReviewImportStepMixin(WizardStepHost):
         self._refresh_review_import_summary()
 
     def _sync_review_status_copy(self) -> None:
-        if not hasattr(self, "decision_label"):
+        if not hasattr(self, "confirmation_label"):
             return
         recheck_kind = self._submission_projection().recheck_kind
         if recheck_kind == "remap":
-            self.decision_label.setText("Ready to apply remap.")
             self.confirmation_label.setText(
                 "Replacement files selected. Apply remap to recheck this recipe."
             )
         elif recheck_kind in {"event_values", "interpretation_choices"}:
-            self.decision_label.setText("Ready to recheck and import.")
             self.confirmation_label.clear()
         else:
-            self.decision_label.setText(self._decision_text())
             self.confirmation_label.setText(self._confirmation_text())
         if hasattr(self, "step_stack"):
             final_step = self.step_stack.currentIndex() == len(self._step_titles) - 1

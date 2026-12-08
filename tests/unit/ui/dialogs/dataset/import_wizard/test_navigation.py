@@ -150,7 +150,6 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     )
     assert "Labels inside EEG files" in event_group_text
     assert dialog.findChild(QLabel, "InterpretationSummary") is None
-    assert "Review these choices" in dialog.decision_label.text()
     scope_text = _group_text(dialog, "Choose EEG Data")
     assert "Selected scope" in scope_text
     assert "Single file" in scope_text
@@ -191,26 +190,6 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
         "confirmed": True,
         "save_recipe": False,
         "choices": {"label_carrier": "embedded_events"},
-    }
-
-
-def test_import_confirm_exposes_exact_backend_review_session_identity(qtbot) -> None:
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={"scan_id": "scan-1", "eeg_files": ["/data/run.edf"]},
-        preview={"preview_id": "preview-2"},
-        validation_decision={
-            "candidate_id": "candidate-3",
-            "decision": "safe",
-        },
-        publication_generation=17,
-    )
-
-    assert dialog.apply_button.property("reviewSessionIdentity") == {
-        "scan_id": "scan-1",
-        "candidate_id": "candidate-3",
-        "preview_id": "preview-2",
-        "publication_generation": 17,
     }
 
 
