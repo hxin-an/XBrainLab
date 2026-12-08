@@ -558,11 +558,12 @@ def _prepare_restored_audit(panel: ChatPanel) -> None:
     panel.connect_controller(restored)
 
 
-def _prepare_cancellable_progress(panel: ChatPanel) -> None:
+def _prepare_cancellable_progress(
+    panel: ChatPanel,
+    message: str = "Check the selected EEG data before choosing the next step.",
+) -> None:
     panel.set_runtime_state("ready")
-    _controller(panel).add_user_message(
-        "Check the selected EEG data before choosing the next step."
-    )
+    _controller(panel).add_user_message(message)
     panel.set_turn_activity(
         ChatTurnPresentation(
             phase=ChatTurnPresentationPhase.WORKING,
@@ -693,18 +694,8 @@ def _prepare_responsive_long_clarification(panel: ChatPanel) -> None:
 
 
 def _prepare_responsive_processing(panel: ChatPanel) -> None:
-    panel.set_runtime_state("ready")
-    _controller(panel).add_user_message(
-        "Check the current EEG workflow before taking the next action."
-    )
-    panel.set_turn_activity(
-        ChatTurnPresentation(
-            phase=ChatTurnPresentationPhase.WORKING,
-            primary_status="Working on your request",
-            step="Checking the current EEG workflow",
-            cancelability=ChatTurnCancelability.CANCELLABLE,
-            cancelability_text="You can stop before an XBrainLab action starts.",
-        )
+    _prepare_cancellable_progress(
+        panel, "Check the current EEG workflow before taking the next action."
     )
 
 
