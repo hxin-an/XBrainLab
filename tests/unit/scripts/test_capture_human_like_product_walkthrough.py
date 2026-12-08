@@ -100,6 +100,7 @@ from scripts.validation.human_like_walkthrough.driver import (
     install_walkthrough_assistant,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
+    _evaluation_scroll_reachability,
     _overlapping_x_tick_labels,
     aggregate_info_readability_evidence,
     assistant_main_window_evidence,
@@ -345,6 +346,50 @@ def test_evaluation_readability_measures_visible_viewport(qtbot, class_count):
     QApplication.processEvents()
     assert not evaluation_plot_readability_evidence(window)["fully_visible"]
     assert not evaluation_plot_readability_evidence(window)["readable_reachable"]
+
+
+@pytest.mark.parametrize("fault", ["initial_layout", "covered_at_one_endpoint"])
+def test_scrollbar_evidence_matches_the_canvas_at_each_endpoint(qtbot, fault) -> None:
+    scroll = QScrollArea()
+    qtbot.addWidget(scroll)
+    scroll.resize(200, 200)
+    canvas = QWidget()
+    canvas.setFixedSize(400, 400)
+    scroll.setWidget(canvas)
+    with qtbot.waitExposed(scroll):
+        scroll.show()
+    hbar, vbar = scroll.horizontalScrollBar(), scroll.verticalScrollBar()
+    assert hbar.maximum() > 0 and vbar.maximum() > 0
+
+    if fault == "initial_layout":
+        hbar.setEnabled(False)
+        QTimer.singleShot(0, lambda: hbar.setEnabled(True))
+    else:
+        cover = QWidget(hbar.parentWidget())
+        cover.setGeometry(hbar.geometry())
+        cover.raise_()
+
+        def place_cover():
+            cover.setVisible(
+                hbar.value() == hbar.maximum() and vbar.value() == vbar.minimum()
+            )
+
+        hbar.valueChanged.connect(place_cover)
+        vbar.valueChanged.connect(place_cover)
+        place_cover()
+
+    result = _evaluation_scroll_reachability(canvas, scroll)
+
+    assert result["reachable"] is (fault == "initial_layout")
+    assert result["initial_controls"]["horizontal"]["enabled"] is (
+        fault != "initial_layout"
+    )
+    observed = [e["controls"]["horizontal"]["unobscured"] for e in result["endpoints"]]
+    assert observed == [True, fault != "covered_at_one_endpoint", True, True]
+    assert all(
+        e["corner_visible"] and e["viewport_unobscured"] for e in result["endpoints"]
+    )
+    assert result["original_position"] == result["restored_position"]
 
 
 @pytest.mark.parametrize(

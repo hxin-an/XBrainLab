@@ -387,15 +387,29 @@ def _evaluation_scroll_reachability(
             current = parent
         return visible
 
-    controls_reachable = all(
-        bar.maximum() == bar.minimum()
-        or (
-            bar.isVisible()
-            and bar.isEnabled()
-            and QRegion(bar.rect()).subtracted(unobscured_region(bar)).isEmpty()
-        )
-        for bar in bars
-    )
+    def measure_controls() -> dict[str, dict[str, Any]]:
+        controls = {}
+        for axis, bar in zip(("horizontal", "vertical"), bars, strict=True):
+            rect = bar.rect()
+            exposed = unobscured_region(bar).intersected(QRegion(rect))
+            visible = bar.isVisible()
+            enabled = bar.isEnabled()
+            unobscured = (
+                not rect.isEmpty() and QRegion(rect).subtracted(exposed).isEmpty()
+            )
+            controls[axis] = {
+                "range": [bar.minimum(), bar.maximum()],
+                "rect": list(rect.getRect()),
+                "exposed_bounds": list(exposed.boundingRect().getRect()),
+                "visible": visible,
+                "enabled": enabled,
+                "unobscured": unobscured,
+                "reachable": bar.minimum() == bar.maximum()
+                or (visible and enabled and unobscured),
+            }
+        return controls
+
+    initial_controls = measure_controls()
     endpoints = []
     try:
         for right, bottom in (
@@ -425,6 +439,7 @@ def _evaluation_scroll_reachability(
                     "horizontal": horizontal.value(),
                     "vertical": vertical.value(),
                     "corner": [corner.x(), corner.y()],
+                    "controls": measure_controls(),
                     "corner_visible": visible.contains(corner),
                     "viewport_unobscured": (
                         not expected.isEmpty()
@@ -436,6 +451,11 @@ def _evaluation_scroll_reachability(
         for bar, value in zip(bars, original, strict=True):
             bar.setValue(value)
         QApplication.processEvents()
+    controls_reachable = all(
+        control["reachable"]
+        for endpoint in endpoints
+        for control in endpoint["controls"].values()
+    )
     return {
         "reachable": bool(
             canvas.isVisible()
@@ -446,6 +466,7 @@ def _evaluation_scroll_reachability(
             )
         ),
         "controls_reachable": controls_reachable,
+        "initial_controls": initial_controls,
         "original_position": list(original),
         "restored_position": [bar.value() for bar in bars],
         "endpoints": endpoints,
