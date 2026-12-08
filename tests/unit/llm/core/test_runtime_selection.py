@@ -27,18 +27,10 @@ def _runtime_config(
     ready = ready_models or {config.model_name}
     monkeypatch.setattr(
         config,
-        "local_backend_ready",
+        "has_local_model_cache",
         lambda candidate=None: (candidate or config.model_name) in ready,
     )
-    monkeypatch.setattr(
-        config,
-        "local_backend_status_message",
-        lambda candidate=None: (
-            "Local runtime ready."
-            if (candidate or config.model_name) in ready
-            else f"Model cache not found for {candidate or config.model_name}."
-        ),
-    )
+    monkeypatch.setattr(config, "missing_local_runtime_packages", list)
     monkeypatch.setattr(config, "local_backend_cpu_fallback_reason", lambda: None)
     return config
 
@@ -107,15 +99,6 @@ def test_resolver_makes_cuda_to_cpu_fallback_explicit_before_launch(
         "local_backend_cpu_fallback_reason",
         lambda: "CUDA is not available",
     )
-    monkeypatch.setattr(
-        config,
-        "local_backend_status_message",
-        lambda candidate=None: (
-            "Local runtime ready. GPU execution is unavailable in this "
-            "environment, so startup will fall back to CPU and disable "
-            "4-bit loading."
-        ),
-    )
 
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
 
@@ -158,20 +141,11 @@ def test_resolver_fails_visibly_without_checking_catalog_fallbacks(
         ready_models={unsupported_cached_model},
     )
     readiness_calls: list[str | None] = []
-    status_calls: list[str | None] = []
     monkeypatch.setattr(
         config,
-        "local_backend_ready",
+        "has_local_model_cache",
         lambda candidate=None: (
             readiness_calls.append(candidate) or candidate == unsupported_cached_model
-        ),
-    )
-    monkeypatch.setattr(
-        config,
-        "local_backend_status_message",
-        lambda candidate=None: (
-            status_calls.append(candidate)
-            or f"Model cache not found for {candidate or config.model_name}."
         ),
     )
 
@@ -187,7 +161,6 @@ def test_resolver_fails_visibly_without_checking_catalog_fallbacks(
     assert primary in resolution.failure.message
     assert unsupported_cached_model not in resolution.failure.message
     assert readiness_calls == [primary]
-    assert status_calls == [primary]
 
 
 @pytest.mark.parametrize(
@@ -248,7 +221,7 @@ def test_resolver_typed_fails_unknown_model_ids_before_readiness(
     readiness_calls: list[str | None] = []
     monkeypatch.setattr(
         config,
-        "local_backend_ready",
+        "has_local_model_cache",
         lambda candidate=None: readiness_calls.append(candidate) or True,
     )
 

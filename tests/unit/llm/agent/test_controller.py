@@ -92,13 +92,11 @@ from XBrainLab.product_language import tool_action_label
 
 def _runtime_launch_spec(model_id: str | None = None) -> AssistantRuntimeLaunchSpec:
     selected_model = model_id or LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=selected_model)
-    config.local_backend_ready = lambda candidate=None: (  # type: ignore[method-assign]
+    config = LLMConfig(model_name=selected_model, device="cpu")
+    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
         candidate == selected_model
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: "Local runtime ready."
-    )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
     assert resolution.launch_spec is not None
     return resolution.launch_spec

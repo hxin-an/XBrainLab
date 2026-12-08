@@ -394,13 +394,8 @@ class TestModelSettingsInit:
             ),
             patch.object(
                 config,
-                "local_backend_ready",
+                "inspect_local_backend",
                 side_effect=AssertionError("runtime probe ran in constructor"),
-            ),
-            patch.object(
-                config,
-                "local_backend_status_message",
-                side_effect=AssertionError("runtime status ran in constructor"),
             ),
         ):
             from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog

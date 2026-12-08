@@ -184,12 +184,11 @@ def inspect_model_status(
             effective_request.model_name,
             effective_request.cache_dir,
         )
-        installed = config.has_local_model_cache(effective_request.model_name)
-        runtime_ready = config.local_backend_ready(
-            model_name=effective_request.model_name
-        )
-        runtime_message = config.local_backend_status_message(
-            model_name=effective_request.model_name
+        installed = preflight.cache_complete
+        if installed is None:
+            installed = config.has_local_model_cache(effective_request.model_name)
+        status = config.inspect_local_backend(
+            effective_request.model_name, installed=installed
         )
     except Exception as exc:
         diagnostic = f"{type(exc).__name__}: {exc}"
@@ -207,8 +206,8 @@ def inspect_model_status(
     return ModelStatusInspectionResult(
         request=effective_request,
         installed=installed,
-        runtime_ready=runtime_ready,
-        runtime_message=runtime_message,
+        runtime_ready=status.ready,
+        runtime_message=status.message,
         estimated_download_bytes=preflight.estimated_download_bytes,
         current_cache_bytes=preflight.current_cache_bytes,
         projected_cache_bytes=preflight.projected_cache_bytes,

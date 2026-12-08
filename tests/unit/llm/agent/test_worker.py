@@ -102,22 +102,19 @@ def _request(
 def _launch_spec(
     model_id: str | None = None,
     *,
-    ready_model_id: str | None = None,
-    ready_message: str = "Local runtime ready.",
+    fallback_reason: str | None = None,
 ) -> AssistantRuntimeLaunchSpec:
     requested_model = model_id or LLMConfig.default_local_model_id()
-    ready_model = ready_model_id or requested_model
-    config = LLMConfig(model_name=requested_model)
-    config.local_backend_ready = lambda candidate=None: (  # type: ignore[method-assign]
-        candidate == ready_model
+    config = LLMConfig(
+        model_name=requested_model,
+        device="cuda" if fallback_reason else "cpu",
+        load_in_4bit=bool(fallback_reason),
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: (
-            ready_message
-            if candidate == ready_model
-            else f"Model cache not found for {candidate}."
-        )
+    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
+        candidate == requested_model
     )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
+    config.local_backend_cpu_fallback_reason = lambda: fallback_reason  # type: ignore[method-assign]
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
     assert resolution.launch_spec is not None
     return resolution.launch_spec
@@ -339,13 +336,7 @@ class TestInitializeAgent:
         worker.error.emit.assert_called_once()
 
     def test_initialize_agent_logs_cpu_fallback_note(self, owned_worker, qtbot):
-        spec = _launch_spec(
-            ready_message=(
-                "Local runtime ready. GPU execution is unavailable in this "
-                "environment, so startup will fall back to CPU and disable "
-                "4-bit loading."
-            )
-        )
+        spec = _launch_spec(fallback_reason="CUDA is unavailable")
         engine = _OwnedProcessEngine(spec.build_config())
         logs = []
         owned_worker.log.connect(logs.append)
@@ -454,7 +445,6 @@ class TestGenerateFromMessages:
         worker.engine = engine
         fresh = LLMConfig()
         fresh.timeout = 30
-        fresh.local_backend_ready = MagicMock(return_value=True)
 
         with (
             patch("XBrainLab.llm.agent.worker.GenerationThread") as MockGT,
@@ -629,7 +619,6 @@ class TestGenerateFromMessages:
         worker.engine = engine
         fresh = LLMConfig()
         fresh.timeout = 30
-        fresh.local_backend_ready = MagicMock(return_value=True)
         request = _request("correlated", generation_id=23)
 
         with (
@@ -761,7 +750,6 @@ class TestGenerateFromMessages:
         fresh.active_mode = "local"
         fresh.model_name = "microsoft/Phi-3.5-mini-instruct"
         fresh.timeout = 60
-        fresh.local_backend_ready = MagicMock(return_value=True)
 
         with (
             patch("XBrainLab.llm.agent.worker.GenerationThread"),

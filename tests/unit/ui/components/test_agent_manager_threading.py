@@ -271,19 +271,13 @@ def _ready_local_config():
     from XBrainLab.llm.core.config import LLMConfig
 
     model_id = LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=model_id)
+    config = LLMConfig(model_name=model_id, device="cpu")
     config.local_model_enabled = True
     config.local_runtime_notice_acknowledged = True
-    config.local_backend_ready = (  # type: ignore[method-assign]
+    config.has_local_model_cache = (  # type: ignore[method-assign]
         lambda candidate=None: (candidate or model_id) == model_id
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: (
-            "Local runtime ready."
-            if (candidate or model_id) == model_id
-            else f"Model cache not found for {candidate}."
-        )
-    )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
     return config
 
 

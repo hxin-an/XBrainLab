@@ -56,6 +56,13 @@ class AssistantRuntimeSelection:
     ui_active_mode: str
 
 
+@dataclass(frozen=True)
+class _LocalBackendStatus:
+    ready: bool
+    message: str
+    cpu_fallback_reason: str | None = None
+
+
 @dataclass
 class LLMConfig:
     """Configuration for the LLM engine.
@@ -201,44 +208,56 @@ class LLMConfig:
 
         return None
 
-    def local_backend_ready(self, model_name: str | None = None) -> bool:
-        """Return ``True`` when the configured local backend can start."""
-        if local_model_policy_error(model_name or self.model_name):
-            return False
-        return (
-            not self.missing_local_runtime_packages()
-        ) and self.has_local_model_cache(model_name)
-
-    def local_backend_status_message(self, model_name: str | None = None) -> str:
-        """Describe local-backend readiness in user-facing terms."""
-        repo_id = model_name or self.model_name
+    def _local_backend_problem(
+        self, repo_id: str, installed: bool | None
+    ) -> str | None:
         policy_error = local_model_policy_error(repo_id)
         if policy_error is not None:
             return f"Local runtime unavailable. {policy_error}"
 
         missing = self.missing_local_runtime_packages()
-        if not missing:
-            if self.has_local_model_cache(repo_id):
-                fallback_reason = self.local_backend_cpu_fallback_reason()
-                if fallback_reason is None:
-                    return "Local runtime ready."
+        if missing:
+            packages = ", ".join(missing)
+            return (
+                "Local runtime unavailable. Missing optional packages: "
+                f"{packages}. Install the Poetry llm group to enable local startup."
+            )
 
-                suffix = " and disable 4-bit loading" if self.load_in_4bit else ""
-                return (
-                    "Local runtime ready. GPU execution is unavailable in this "
-                    f"environment, so startup will fall back to CPU{suffix}."
-                )
-
+        if installed is None:
+            installed = self.has_local_model_cache(repo_id)
+        if not installed:
             return (
                 "Local runtime unavailable. Model cache not found for "
                 f"{repo_id}. Install the model in Settings to enable local startup."
             )
+        return None
 
-        packages = ", ".join(missing)
-        return (
-            "Local runtime unavailable. Missing optional packages: "
-            f"{packages}. Install the Poetry llm group to enable local startup."
+    def local_backend_ready(self, model_name: str | None = None) -> bool:
+        """Check install requirements without running a device probe."""
+        return self._local_backend_problem(model_name or self.model_name, None) is None
+
+    def inspect_local_backend(
+        self, model_name: str | None = None, *, installed: bool | None = None
+    ) -> _LocalBackendStatus:
+        """Describe one inspection, reusing the cache observation if already made."""
+        problem = self._local_backend_problem(model_name or self.model_name, installed)
+        if problem is not None:
+            return _LocalBackendStatus(False, problem)
+
+        reason = self.local_backend_cpu_fallback_reason()
+        if reason is None:
+            return _LocalBackendStatus(True, "Local runtime ready.")
+        suffix = " and disable 4-bit loading" if self.load_in_4bit else ""
+        return _LocalBackendStatus(
+            True,
+            "Local runtime ready. GPU execution is unavailable in this "
+            f"environment, so startup will fall back to CPU{suffix}.",
+            reason,
         )
+
+    def local_backend_status_message(self, model_name: str | None = None) -> str:
+        """Describe local-backend readiness in user-facing terms."""
+        return self.inspect_local_backend(model_name).message
 
     def configured_model_unavailable_message(self) -> str | None:
         """Return migration guidance for an unsupported persisted model.

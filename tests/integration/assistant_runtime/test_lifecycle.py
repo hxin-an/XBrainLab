@@ -406,13 +406,13 @@ def _runtime_harness(
     )
     monkeypatch.setattr(
         LLMConfig,
-        "local_backend_ready",
+        "has_local_model_cache",
         lambda self, model_id=None: True,
     )
     monkeypatch.setattr(
         LLMConfig,
-        "local_backend_status_message",
-        lambda self, model_id=None: "Local runtime ready.",
+        "missing_local_runtime_packages",
+        lambda self: [],
     )
     monkeypatch.setattr(
         LLMConfig,

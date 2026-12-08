@@ -714,7 +714,7 @@ class _TestLaunchResolver(AssistantRuntimeLaunchResolver):
                 backend_id,
                 model_id,
             )
-        if not config.local_backend_ready(model_id):
+        if not config.has_local_model_cache(model_id):
             return self._failure(
                 AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE,
                 backend_id,
@@ -727,7 +727,7 @@ class _TestLaunchResolver(AssistantRuntimeLaunchResolver):
                 requested_model_id=model_id,
                 model_id=model_id,
                 outcome=AssistantRuntimeSelectionOutcome.EXACT,
-                selection_detail=config.local_backend_status_message(model_id),
+                selection_detail="Local runtime ready.",
                 settings=AssistantRuntimeSettingsSnapshot.from_config(config),
             )
         )
@@ -750,21 +750,15 @@ class _TestLaunchResolver(AssistantRuntimeLaunchResolver):
 
 def _ready_config(model_id: str | None = None) -> LLMConfig:
     model_id = model_id or LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=model_id)
+    config = LLMConfig(model_name=model_id, device="cpu")
     config.local_runtime_notice_acknowledged = True
-    config.local_backend_ready = (
+    config.has_local_model_cache = (
         lambda candidate=None: (  # type: ignore[method-assign]
             candidate or model_id
         )
         == model_id
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: (
-            "Local runtime ready."
-            if (candidate or model_id) == model_id
-            else f"Model cache not found for {candidate}."
-        )
-    )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
     return config
 
 
@@ -1409,22 +1403,12 @@ def test_activation_does_not_fallback_to_a_ready_legacy_model() -> None:
     primary_model = LLMConfig.default_local_model_id()
     legacy_model = "microsoft/Phi-4-mini-instruct"
     readiness_calls: list[str | None] = []
-    status_calls: list[str | None] = []
     config = LLMConfig(model_name=primary_model)
     config.local_runtime_notice_acknowledged = True
-    config.local_backend_ready = lambda candidate=None: (  # type: ignore[method-assign]
+    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
         readiness_calls.append(candidate) or candidate == legacy_model
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: (
-            status_calls.append(candidate)
-            or (
-                "Local runtime ready."
-                if candidate == legacy_model
-                else f"Model cache not found for {candidate}."
-            )
-        )
-    )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
     dispatcher = _Dispatcher()
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
@@ -1444,7 +1428,6 @@ def test_activation_does_not_fallback_to_a_ready_legacy_model() -> None:
     assert primary_model in activation.message
     assert legacy_model not in activation.message
     assert readiness_calls == [primary_model]
-    assert status_calls == [primary_model]
     assert dispatcher.launch_specs == []
     assert lifecycle.current.model_id == ""
     assert lifecycle.current.requested_model_id == primary_model
@@ -1511,16 +1494,10 @@ def test_model_switch_resolves_once_and_dispatches_the_exact_spec() -> None:
             activation_id=started.activation_id or 0,
         )
     )
-    config.local_backend_ready = lambda candidate=None: (  # type: ignore[method-assign]
+    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
         candidate == target_model
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: (
-            "Local runtime ready."
-            if candidate == target_model
-            else f"Model cache not found for {candidate}."
-        )
-    )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
 
     config.model_name = target_model
     switched = lifecycle.activate(config)
