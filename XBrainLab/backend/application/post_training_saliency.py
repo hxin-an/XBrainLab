@@ -7,15 +7,14 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from threading import Event, Lock, Thread, Timer, current_thread
+from threading import Event, Lock, Thread
 
+from XBrainLab.backend.training.saliency_delivery_retry import SaliencyDeliveryRetry
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
 )
 from XBrainLab.backend.utils.logger import logger
-
-_SALIENCY_NOTIFICATION_RETRY_SECONDS = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,11 +72,14 @@ class PostCommandSaliencyNotificationBoundary:
         self._reservations: dict[int, _SaliencyNotificationReservation] = {}
         self._delivery_queue: deque[SaliencyTerminalNotification] = deque()
         self._delivering = False
-        self._retry_timer: Timer | None = None
-        self._retry_fallback_thread: Thread | None = None
-        self._retry_unavailable = False
         self._delivery_idle = Event()
         self._delivery_idle.set()
+        self._delivery_retry = SaliencyDeliveryRetry(
+            self._delivery_lock,
+            self._delivery_idle,
+            lambda: bool(self._delivery_queue),
+            self._resume_saliency_delivery,
+        )
         self._pending: ContextVar[list[SaliencyTerminalNotification] | None] = (
             ContextVar(
                 f"xbrainlab_saliency_notifications_{id(self)}",
@@ -202,7 +204,7 @@ class PostCommandSaliencyNotificationBoundary:
             self._committed_generation = committed_generation
             if self._delivery_queue and not self._delivering:
                 self._delivering = True
-                self._retry_unavailable = False
+                self._delivery_retry.unavailable = False
                 should_drain = True
 
         if should_drain:
@@ -231,7 +233,7 @@ class PostCommandSaliencyNotificationBoundary:
             with self._delivery_lock:
                 if not self._delivery_queue:
                     self._delivering = False
-                    self._retry_unavailable = False
+                    self._delivery_retry.unavailable = False
                     self._delivery_idle.set()
                     return
                 notification = self._delivery_queue[0]
@@ -247,7 +249,7 @@ class PostCommandSaliencyNotificationBoundary:
             if not delivered:
                 with self._delivery_lock:
                     self._delivering = False
-                self._schedule_delivery_retry()
+                self._delivery_retry.schedule()
                 return
             with self._delivery_lock:
                 if self._delivery_queue and self._delivery_queue[0] == notification:
@@ -256,101 +258,25 @@ class PostCommandSaliencyNotificationBoundary:
                     self._delivered_generation,
                     generation,
                 )
-                self._retry_unavailable = False
+                self._delivery_retry.unavailable = False
 
-    def _schedule_delivery_retry(self) -> None:
-        """Schedule one delayed retry without blocking or recursively draining."""
-        try:
-            with self._delivery_lock:
-                if not self._delivery_queue:
-                    self._retry_unavailable = False
-                    self._delivery_idle.set()
-                    return
-                if (
-                    self._retry_timer is not None
-                    or self._retry_fallback_thread is not None
-                ):
-                    return
-                timer = Timer(
-                    _SALIENCY_NOTIFICATION_RETRY_SECONDS,
-                    self._retry_delivery_queue,
-                )
-                timer.daemon = True
-                self._retry_timer = timer
-        except Exception:
-            logger.exception("Could not construct saliency notification retry")
-            self._schedule_delivery_retry_fallback()
-            return
-        try:
-            timer.start()
-        except Exception:
-            with self._delivery_lock:
-                if self._retry_timer is timer:
-                    self._retry_timer = None
-            logger.exception("Could not schedule saliency notification retry")
-            self._schedule_delivery_retry_fallback()
+    def retry_pending(self) -> None:
+        """Retry retained notifications without waiting for an external state change."""
+        self._resume_saliency_delivery()
 
-    def _schedule_delivery_retry_fallback(self) -> None:
-        """Use one sleeping daemon worker when Timer.start itself is unavailable."""
-        try:
-            with self._delivery_lock:
-                if not self._delivery_queue:
-                    self._retry_unavailable = False
-                    self._delivery_idle.set()
-                    return
-                if self._retry_fallback_thread is not None:
-                    return
-                thread = Thread(
-                    target=self._run_delivery_retry_fallback,
-                    name="xbrainlab-saliency-notification-retry",
-                    daemon=True,
-                )
-                self._retry_fallback_thread = thread
-        except Exception:
-            self._mark_delivery_retry_unavailable()
-            logger.exception("Could not construct saliency notification retry fallback")
-            return
-        try:
-            thread.start()
-        except Exception:
-            with self._delivery_lock:
-                if self._retry_fallback_thread is thread:
-                    self._retry_fallback_thread = None
-            self._mark_delivery_retry_unavailable()
-            logger.exception("Could not start saliency notification retry fallback")
-
-    def _run_delivery_retry_fallback(self) -> None:
-        self._delivery_idle.wait(_SALIENCY_NOTIFICATION_RETRY_SECONDS)
+    def _resume_saliency_delivery(self, worker: Thread | None = None) -> None:
         with self._delivery_lock:
-            if self._retry_fallback_thread is current_thread():
-                self._retry_fallback_thread = None
-        self._retry_delivery_queue()
-
-    def _mark_delivery_retry_unavailable(self) -> None:
-        """Retain non-idle truth when no retry primitive can own the queue."""
-        with self._delivery_lock:
-            if self._delivery_queue:
-                self._retry_unavailable = True
-                self._delivery_idle.clear()
-
-    def _retry_delivery_queue(self) -> None:
-        """Resume the retained queue once, preserving bounded retry spacing."""
-        with self._delivery_lock:
-            if self._retry_timer is current_thread():
-                self._retry_timer = None
+            if worker is not None and not self._delivery_retry.claim_locked(worker):
+                return
             if self._delivering:
                 return
             if not self._delivery_queue:
-                self._retry_unavailable = False
+                self._delivery_retry.unavailable = False
                 self._delivery_idle.set()
                 return
             self._delivering = True
-            self._retry_unavailable = False
+            self._delivery_retry.unavailable = False
         self._drain_delivery_queue()
-
-    def retry_pending(self) -> None:
-        """Prompt a retained queue without waiting for another public state read."""
-        self._retry_delivery_queue()
 
     def has_delivered_generation(self, generation: int) -> bool:
         """Return whether callbacks acknowledged this generation or a newer one."""
@@ -372,11 +298,8 @@ class PostCommandSaliencyNotificationBoundary:
                 pending_generations=pending_generations,
                 active_generation=active_generation,
                 delivered_generation=self._delivered_generation,
-                retry_owner_active=(
-                    self._retry_timer is not None
-                    or self._retry_fallback_thread is not None
-                ),
-                retry_unavailable=self._retry_unavailable,
+                retry_owner_active=self._delivery_retry.active,
+                retry_unavailable=self._delivery_retry.unavailable,
             )
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
@@ -386,13 +309,8 @@ class PostCommandSaliencyNotificationBoundary:
     def discard_pending(self) -> None:
         """Abandon all undelivered work during permanent application close."""
         with self._delivery_lock:
-            timer = self._retry_timer
-            self._retry_timer = None
-            self._retry_fallback_thread = None
+            self._delivery_retry.discard_locked()
             self._delivery_queue.clear()
             self._reservations.clear()
             self._delivering = False
-            self._retry_unavailable = False
             self._delivery_idle.set()
-        if timer is not None:
-            timer.cancel()

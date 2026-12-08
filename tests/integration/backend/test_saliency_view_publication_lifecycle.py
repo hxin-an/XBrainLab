@@ -228,8 +228,9 @@ def _completed_training_service(
     assert outcome.state is TrainingOutcomeState.COMPLETED
     assert outcome.run is not None
 
-    target_study.training_manager.set_model_holder(model_holder)
-    target_study.training_manager.set_training_option(option)
+    target_study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     target_study.training_manager.trainer = trainer
     service = (
         get_application_service(target_study)
@@ -408,8 +409,9 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
         for holder in (*subject_a, *subject_b)
     )
     study = Study()
-    study.training_manager.set_model_holder(model_holder)
-    study.training_manager.set_training_option(option)
+    study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
     real_fingerprint = saliency_provenance.fingerprint_saliency_epoch_data
@@ -1582,11 +1584,11 @@ def test_shutdown_release_retries_unowned_manager_terminal_after_primitive_failu
     service.request_shutdown_fence()
     with monkeypatch.context() as retry_faults:
         retry_faults.setattr(
-            "XBrainLab.backend.training.manager.Timer",
+            "XBrainLab.backend.training.saliency_delivery_retry.Timer",
             _RetryPrimitiveConstructorFailure,
         )
         retry_faults.setattr(
-            "XBrainLab.backend.training.manager.Thread",
+            "XBrainLab.backend.training.saliency_delivery_retry.Thread",
             _RetryPrimitiveConstructorFailure,
         )
         manager._notify_post_training_saliency_terminal(terminal_status)
@@ -2492,8 +2494,9 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
     study.data_manager.epoch_data = epoch_data
     study.data_manager.loaded_data_list = [source]
     study.data_manager.preprocessed_data_list = [source]
-    study.training_manager.set_model_holder(model_holder)
-    study.training_manager.set_training_option(option)
+    study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
 

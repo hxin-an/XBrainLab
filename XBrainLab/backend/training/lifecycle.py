@@ -18,11 +18,7 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
 
 if TYPE_CHECKING:
-    from XBrainLab.backend.dataset.dataset import Dataset
     from XBrainLab.backend.dataset.epochs import Epochs
-    from XBrainLab.backend.dataset.recording import Raw
-    from XBrainLab.backend.training.model_holder import ModelHolder
-    from XBrainLab.backend.training.option import TrainingOption
     from XBrainLab.backend.training.trainer import Trainer
 
 TrainingLifecycleCallback = Callable[..., object]
@@ -51,20 +47,7 @@ class TrainingStudyPort(Protocol):
     @property
     def trainer(self) -> Trainer | None: ...
     @property
-    def loaded_data_list(self) -> list[Raw]: ...
-    @property
-    def preprocessed_data_list(self) -> list[Raw]: ...
-    @property
     def epoch_data(self) -> Epochs | None: ...
-    @property
-    def datasets(self) -> list[Dataset]: ...
-    @property
-    def model_holder(self) -> ModelHolder | None: ...
-    @property
-    def training_option(self) -> TrainingOption | None: ...
-    @property
-    def dataset_generator(self) -> Any: ...
-
     def is_training(self) -> bool: ...
     def generate_plan(
         self,
@@ -74,24 +57,6 @@ class TrainingStudyPort(Protocol):
     def train(self, interact: bool = False) -> None: ...
     def stop_training(self, wait_timeout: float | None = None) -> bool: ...
     def clean_datasets(self, force_update: bool = True) -> None: ...
-    def set_model_holder(
-        self,
-        model_holder: ModelHolder,
-        force_update: bool = False,
-    ) -> None: ...
-    def set_training_option(
-        self,
-        training_option: TrainingOption,
-        force_update: bool = False,
-    ) -> None: ...
-    def apply_training_configuration(
-        self,
-        *,
-        model_holder: ModelHolder | None,
-        training_option: TrainingOption | None,
-        update_model: bool,
-        update_option: bool,
-    ) -> None: ...
 
 
 class TrainingProductPort(Protocol):
@@ -100,14 +65,6 @@ class TrainingProductPort(Protocol):
     def notify(self, event_name: str, *args: Any, **kwargs: Any) -> bool: ...
     def subscribe(self, event_name: str, callback: Callable[..., Any]) -> None: ...
     def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None: ...
-    def apply_configuration(
-        self,
-        *,
-        model_holder: Any | None,
-        training_option: Any | None,
-        update_model: bool,
-        update_option: bool,
-    ) -> None: ...
     def start_training(
         self,
         *,
@@ -115,7 +72,6 @@ class TrainingProductPort(Protocol):
         interactive: bool = True,
     ) -> int: ...
     def clear_history(self) -> None: ...
-    def get_trainer(self) -> Any | None: ...
     def clean_datasets(self, force_update: bool = False) -> None: ...
     def is_training(self) -> bool: ...
     def wait_for_terminal_notification(
@@ -182,8 +138,6 @@ class TrainingStateService(Observable):
         "training_terminal_published",
         "training_analysis_published",
         "training_updated",
-        "config_changed",
-        "history_cleared",
     ]
 
     def __init__(self, study: TrainingStudyPort) -> None:
@@ -485,52 +439,12 @@ class TrainingStateService(Observable):
             raise RuntimeError("Cannot clear history while training is running")
         if self._study.trainer:
             self._study.trainer.clear_history()
-            self.notify("history_cleared")
-
-    def get_trainer(self) -> Any | None:
-        return self._study.trainer
-
-    def has_epoch_data(self) -> bool:
-        return self._study.epoch_data is not None
 
     def get_epoch_data(self) -> Any:
         return self._study.epoch_data
 
-    def has_datasets(self) -> bool:
-        return bool(self._study.datasets)
-
     def clean_datasets(self, force_update: bool = False) -> None:
         self._study.clean_datasets(force_update=force_update)
-
-    def set_model_holder(self, holder: Any) -> None:
-        self._study.set_model_holder(holder)
-        self.notify("config_changed")
-
-    def set_training_option(self, option: Any) -> None:
-        self._study.set_training_option(option)
-        self.notify("config_changed")
-
-    def apply_configuration(
-        self,
-        *,
-        model_holder: Any | None,
-        training_option: Any | None,
-        update_model: bool,
-        update_option: bool,
-    ) -> None:
-        self._study.apply_training_configuration(
-            model_holder=model_holder,
-            training_option=training_option,
-            update_model=update_model,
-            update_option=update_option,
-        )
-        self.notify("config_changed")
-
-    def get_loaded_data_list(self) -> list[Any]:
-        return self._study.loaded_data_list
-
-    def get_preprocessed_data_list(self) -> list[Any]:
-        return self._study.preprocessed_data_list
 
     def subscribe_training_started(
         self,
