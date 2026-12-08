@@ -856,12 +856,12 @@ def build_prepared_evaluation_model_summary(
                 tensor = next(model.buffers(), None)
             # With only input_size, torchinfo moves the live model to CUDA when
             # available. Supplying an input leaves the model on its own device.
-            sample = torch.zeros(
+            sample = torch.zeros(  # pyright: ignore[reportPrivateImportUsage]
                 input_shape,
                 device=tensor.device if tensor is not None else "cpu",
                 dtype=tensor.dtype
                 if tensor is not None and tensor.is_floating_point()
-                else torch.float32,
+                else torch.float32,  # pyright: ignore[reportPrivateImportUsage]
             )
             # torchinfo restores only the top-level mode, which would turn
             # deliberately frozen BatchNorm layers back to training mode.
