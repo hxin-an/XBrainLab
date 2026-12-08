@@ -647,6 +647,9 @@ class _StudyApplicationUiRuntime:
         self._service().subscribe(event_name, callback)
 
     def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
+        from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
+            get_initialized_application_service,
+        )
         from XBrainLab.backend.application.view_publication import (  # noqa: PLC0415
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         )
@@ -661,17 +664,9 @@ class _StudyApplicationUiRuntime:
         )
         if callable(cancel_deferred) and cancel_deferred(event_name, callback):
             return
-        if bool(getattr(host, "_closing_in_progress", False)):
-            from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-                get_initialized_application_service,
-            )
-
-            service = get_initialized_application_service(self.study)
-            if service is None:
-                return
+        service = get_initialized_application_service(self.study)
+        if service is not None:
             service.unsubscribe(event_name, callback)
-            return
-        self._service().unsubscribe(event_name, callback)
 
     def request_shutdown_fence(self) -> None:
         self._service().request_shutdown_fence()

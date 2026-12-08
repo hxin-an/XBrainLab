@@ -35,6 +35,7 @@ from XBrainLab.backend.application.bids_montage_preparation import (
 )
 from XBrainLab.backend.application.epoch_context import EpochDialogContext
 from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.application.runtime import get_initialized_application_service
 from XBrainLab.backend.application.state import PreparedCommandBoundary
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -210,52 +211,45 @@ def test_application_runtime_does_not_follow_dynamic_mock_parent_chain():
     context.parent.assert_not_called()
 
 
-def test_application_runtime_unsubscribe_is_safe_after_shutdown_owner_is_gone(
-    monkeypatch,
+@pytest.mark.parametrize("previously_open", (False, True))
+def test_unsubscribe_after_desktop_destruction_leaves_service_closed(
+    qapp,
+    previously_open: bool,
 ) -> None:
-    class _DesktopHost:
-        _closing_in_progress = True
-
     study = Study()
-    host = _DesktopHost()
-    runtime = application_capabilities._StudyApplicationUiRuntime(study, ref(host))
+    host = QWidget()
+    host_ref = ref(host)
+    runtime = application_capabilities._StudyApplicationUiRuntime(study, host_ref)
+    if previously_open:
+        get_application_service(study).close()
+    del host
+    assert host_ref() is None
 
-    def callback() -> None:
-        return None
+    runtime.unsubscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, lambda: None)
 
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.runtime.get_initialized_application_service",
-        lambda _study: None,
-    )
-
-    runtime.unsubscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, callback)
+    assert get_initialized_application_service(study) is None
 
 
-def test_application_runtime_unsubscribe_uses_existing_service_during_shutdown(
-    monkeypatch,
+def test_unsubscribe_removes_callback_from_live_service_after_desktop_destruction(
+    qapp,
 ) -> None:
-    class _DesktopHost:
-        _closing_in_progress = True
-
     study = Study()
-    host = _DesktopHost()
-    service = MagicMock()
+    host = QWidget()
     runtime = application_capabilities._StudyApplicationUiRuntime(study, ref(host))
+    service = get_application_service(study)
+    received: list[str] = []
+    callback = received.append
+    event = APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT
+    try:
+        runtime.subscribe(event, callback)
+        service.notify(event, "before")
+        del host
+        runtime.unsubscribe(event, callback)
+        service.notify(event, "after")
 
-    def callback() -> None:
-        return None
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.runtime.get_initialized_application_service",
-        lambda _study: service,
-    )
-
-    runtime.unsubscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, callback)
-
-    service.unsubscribe.assert_called_once_with(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        callback,
-    )
+        assert received == ["before"]
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("device", ("cpu", " "))
