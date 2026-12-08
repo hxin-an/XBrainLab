@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any, Generic, Protocol, TypeVar, cast
-from unittest.mock import MagicMock
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -18,23 +17,17 @@ from XBrainLab.backend.application.dataset_generation_service import (
     DatasetGenerationCommandService,
     HandlerResult,
 )
-from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
+from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.dataset.epochs import EpochWindowProvenance
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
-    TrainingOutcomeState,
-    TrainingPipelineMutationBoundary,
-    TrainingReadBoundary,
-    TrainingRunIdentity,
-    TrainingStateToken,
-    TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 
 class _Epoch:
@@ -110,96 +103,6 @@ class _DataManager:
         self.datasets = list(datasets)
 
 
-class _TrainingManager:
-    def __init__(self) -> None:
-        self.trainer: Any | None = None
-        self.saliency_generation = 0
-
-    def capture_pipeline_mutation_boundary(
-        self,
-    ) -> TrainingPipelineMutationBoundary:
-        trainer_identity = (
-            None if self.trainer is None else f"trainer:{id(self.trainer)}"
-        )
-        return TrainingPipelineMutationBoundary(
-            read_boundary=(
-                TrainingReadBoundary.no_trainer()
-                if trainer_identity is None
-                else TrainingReadBoundary(
-                    trainer_identity=trainer_identity,
-                    token=TrainingStateToken(generation=1, stable=True),
-                )
-            ),
-            terminal_outcome=TrainingTerminalOutcome(
-                state=(
-                    TrainingOutcomeState.UNKNOWN
-                    if trainer_identity is None
-                    else TrainingOutcomeState.NOT_STARTED
-                ),
-                detail="No active training worker.",
-            ),
-            saliency_status=PostTrainingSaliencyStatus.idle(
-                generation=self.saliency_generation,
-            ),
-            saliency_work_active=False,
-        )
-
-    def retire_trainer_if_current(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-    ) -> bool:
-        if self.capture_pipeline_mutation_boundary() != expected:
-            raise StaleTrainingPipelineMutationError
-        retired = self.trainer is not None
-        self.trainer = None
-        self.saliency_generation += 1
-        return retired
-
-    def commit_pipeline_replacement(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        *,
-        publish: Callable[[], None],
-    ) -> bool:
-        if self.capture_pipeline_mutation_boundary() != expected:
-            raise StaleTrainingPipelineMutationError
-        publish()
-        return self.retire_trainer_if_current(expected)
-
-    def capture_startup_rollback_snapshot(self) -> tuple[Any | None, int]:
-        return self.trainer, self.saliency_generation
-
-    def restore_startup_rollback_snapshot(
-        self,
-        snapshot: tuple[Any | None, int],
-    ) -> None:
-        self.trainer, self.saliency_generation = snapshot
-
-
-class _StableTrainer:
-    def __init__(self) -> None:
-        self.run = TrainingRunIdentity(trainer_id="dataset-audit-trainer", run_id=1)
-        self.clean_calls: list[bool] = []
-
-    def get_state_snapshot_identity(self) -> str:
-        return self.run.trainer_id
-
-    def get_state_snapshot_token(self) -> TrainingStateToken:
-        return TrainingStateToken(generation=7, stable=True)
-
-    def get_terminal_outcome(self) -> TrainingTerminalOutcome:
-        return TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=self.run,
-        )
-
-    def is_running(self) -> bool:
-        return False
-
-    def clean(self, *, force_update: bool) -> None:
-        self.clean_calls.append(force_update)
-
-
 class _Generator:
     def __init__(
         self,
@@ -209,26 +112,17 @@ class _Generator:
     ) -> None:
         self.datasets = list(datasets)
         self.before_prepare = before_prepare
-        self.prepare_count = 0
 
     def generate(self) -> list[Any]:
-        self.prepare_count += 1
         if self.before_prepare is not None:
             self.before_prepare()
         return list(self.datasets)
 
 
-class _TrainerOwner(Protocol):
-    trainer: Any | None
-
-
-_ManagerT = TypeVar("_ManagerT", bound=_TrainerOwner)
-
-
-class _Study(Generic[_ManagerT]):
-    def __init__(self, training_manager: _ManagerT) -> None:
+class _Study:
+    def __init__(self) -> None:
         self.data_manager = _DataManager()
-        self.training_manager = training_manager
+        self.training_manager = TrainingManager()
         self.generated_config: DataSplittingConfig | None = None
         self.next_datasets: list[Any] = []
 
@@ -250,7 +144,7 @@ class _Study(Generic[_ManagerT]):
 
 
 class _TrainingController:
-    def __init__(self, study: _Study[Any]) -> None:
+    def __init__(self, study: _Study) -> None:
         self.study = study
         self.cleaned = False
         self.force_update: bool | None = None
@@ -275,16 +169,16 @@ def _expect_payload(result: HandlerResult) -> tuple[str, dict[str, Any]]:
 
 def _service() -> tuple[
     DatasetGenerationCommandService,
-    _Study[_TrainingManager],
+    _Study,
     _TrainingController,
 ]:
-    study = _Study(_TrainingManager())
+    study = _Study()
     training = _TrainingController(study)
     return (
         DatasetGenerationCommandService(
             study=study,
             training=training,
-            has_trainer=lambda: study.training_manager.trainer is not None,
+            has_trainer=study.training_manager.has_trainer,
         ),
         study,
         training,
@@ -471,11 +365,13 @@ def test_dataset_generation_service_rolls_back_failed_split_audit() -> None:
     service, study, training = _service()
     previous_dataset = object()
     previous_generator = object()
-    previous_trainer = object()
+    previous_trainer = Trainer([])
     study.data_manager.datasets = [previous_dataset]
     study.data_manager.dataset_generator = previous_generator
     study.training_manager.trainer = previous_trainer
-    previous_saliency_generation = study.training_manager.saliency_generation
+    previous_saliency_generation = (
+        study.training_manager.get_post_training_saliency_status().generation
+    )
     training.next_datasets = [
         _Dataset(
             train=[True, False, False],
@@ -505,7 +401,10 @@ def test_dataset_generation_service_rolls_back_failed_split_audit() -> None:
     assert study.data_manager.datasets == [previous_dataset]
     assert study.data_manager.dataset_generator is previous_generator
     assert study.training_manager.trainer is previous_trainer
-    assert study.training_manager.saliency_generation == previous_saliency_generation
+    assert (
+        study.training_manager.get_post_training_saliency_status().generation
+        == previous_saliency_generation
+    )
     assert training.cleaned is False
 
 
@@ -577,23 +476,20 @@ def test_split_preparation_cannot_restore_superseded_epochs(monkeypatch) -> None
 
 
 def test_failed_deferred_audit_preserves_concrete_saliency_terminal_state() -> None:
-    manager = TrainingManager()
-    study = _Study(manager)
-    training = _TrainingController(study)
-    service = DatasetGenerationCommandService(
-        study=study,
-        training=training,
-        has_trainer=manager.has_trainer,
-    )
+    service, study, training = _service()
+    manager = study.training_manager
     previous_dataset = object()
     previous_generator = object()
-    trainer = _StableTrainer()
-    manager.trainer = cast(Any, trainer)
+    trainer = Trainer([])
+    manager.trainer = trainer
+    trainer.run(interact=False)
+    completed = trainer.get_terminal_outcome()
+    assert completed.run is not None
     manager.saliency_params = {"Gradient": {"absolute": True}}
     pending = PostTrainingSaliencyStatus.pending(
         generation=4,
-        run=trainer.run,
-        training_generation=7,
+        run=completed.run,
+        training_generation=trainer.get_state_snapshot_token().generation,
         methods=("Gradient",),
     )
     running = pending.transition(
@@ -629,7 +525,7 @@ def test_failed_deferred_audit_preserves_concrete_saliency_terminal_state() -> N
     assert manager.trainer is trainer
     assert manager.get_post_training_saliency_status() is succeeded
     assert manager.saliency_params == {"Gradient": {"absolute": True}}
-    assert trainer.clean_calls == []
+    assert trainer.get_terminal_outcome() == completed
 
 
 def test_dataset_generation_service_stale_commit_preserves_newer_trainer(
@@ -638,8 +534,8 @@ def test_dataset_generation_service_stale_commit_preserves_newer_trainer(
     service, study, training = _service()
     previous_dataset = object()
     previous_generator = object()
-    previous_trainer = object()
-    replacement_trainer = object()
+    previous_trainer = Trainer([])
+    replacement_trainer = Trainer([])
     replacement_dataset = _Dataset(
         train=[True, True, False, False],
         val=[False, False, True, False],
@@ -676,8 +572,8 @@ def test_dataset_generation_service_mapped_stale_commit_does_not_restore_old_sta
     service, study, training = _service()
     previous_dataset = object()
     previous_generator = object()
-    previous_trainer = object()
-    replacement_trainer = object()
+    previous_trainer = Trainer([])
+    replacement_trainer = Trainer([])
     replacement_dataset = _Dataset(
         train=[True, True, False, False],
         val=[False, False, True, False],
@@ -690,51 +586,33 @@ def test_dataset_generation_service_mapped_stale_commit_does_not_restore_old_sta
 
     service.handle_save_dataset_split(SaveDatasetSplitCommand())
     candidate = service.prepare_saved_split_candidate()
-    study.training_manager.trainer = replacement_trainer
+    manager = study.training_manager
+    newer_dataset, newer_generator = object(), object()
+    commit = manager.commit_pipeline_replacement
 
-    def reject_stale_commit(*_args, **_kwargs) -> bool:
-        raise PreconditionError(
-            "Training state changed before commit.",
-            diagnostics={
-                "code": "training_pipeline_boundary_changed",
-                "state_preserved": True,
-            },
-        )
+    def supersede_before_commit(expected, *, publish):
+        manager.trainer = replacement_trainer
+        study.data_manager.datasets = [newer_dataset]
+        study.data_manager.dataset_generator = newer_generator
+        return commit(expected, publish=publish)
 
-    restore_training = MagicMock()
-    restore_dataset = MagicMock()
-    monkeypatch.setattr(
-        service._pipeline_transaction,
-        "commit_dataset_replacement",
-        reject_stale_commit,
-    )
-    monkeypatch.setattr(
-        service._pipeline_transaction,
-        "restore_training_startup_snapshot",
-        restore_training,
-    )
-    monkeypatch.setattr(
-        service._pipeline_transaction,
-        "restore_dataset_publication",
-        restore_dataset,
-    )
+    monkeypatch.setattr(manager, "commit_pipeline_replacement", supersede_before_commit)
 
     with pytest.raises(ApplicationError) as exc_info:
         service.commit_prepared_split(candidate)
 
+    assert exc_info.value.diagnostics["code"] == "training_pipeline_boundary_changed"
     assert exc_info.value.diagnostics["state_preserved"] is True
-    assert study.training_manager.trainer is replacement_trainer
-    assert study.data_manager.datasets == [previous_dataset]
-    assert study.data_manager.dataset_generator is previous_generator
-    restore_training.assert_not_called()
-    restore_dataset.assert_not_called()
+    assert manager.trainer is replacement_trainer
+    assert study.data_manager.datasets == [newer_dataset]
+    assert study.data_manager.dataset_generator is newer_generator
 
 
 def test_dataset_generation_service_save_never_requires_replacement_mode() -> None:
     service, study, training = _service()
     previous_dataset = object()
     previous_generator = object()
-    previous_trainer = object()
+    previous_trainer = Trainer([])
     study.data_manager.datasets = [previous_dataset]
     study.data_manager.dataset_generator = previous_generator
     study.training_manager.trainer = previous_trainer
@@ -756,7 +634,7 @@ def test_dataset_generation_service_commits_confirmed_replacement_once() -> None
     service, study, training = _service()
     previous_dataset = object()
     previous_generator = object()
-    previous_trainer = object()
+    previous_trainer = Trainer([])
     replacement_dataset = _Dataset(
         train=[True, True, False, False],
         val=[False, False, True, False],
@@ -785,7 +663,7 @@ def test_dataset_generation_service_commits_confirmed_replacement_once() -> None
 def test_dataset_generation_service_clears_dataset_state() -> None:
     service, study, training = _service()
     study.data_manager.datasets = [object(), object()]
-    study.training_manager.trainer = object()
+    study.training_manager.trainer = Trainer([])
 
     message, payload = _expect_payload(
         service.handle_clear_datasets(ClearDatasetsCommand(confirmed=True)),

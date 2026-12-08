@@ -246,7 +246,7 @@ class StudyTrainingRuntime:
         return self._manager.replace_study_training(boundary, replacement)
 
     def configuration_snapshot(self) -> TrainingConfigurationSnapshot:
-        """Detach saliency settings while preserving configured object identity."""
+        """Return detached model, option, and saliency settings for this read."""
         saliency_params = self._manager.saliency_params
         return TrainingConfigurationSnapshot(
             model_holder=self._manager.model_holder,
