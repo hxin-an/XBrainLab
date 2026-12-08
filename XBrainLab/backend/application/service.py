@@ -1455,9 +1455,10 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Bind one scheduled operation to command execution and its receipt."""
         try:
+            kind, _ = self._owned_work_policy(command)
             self.owned_work.claim_start(
                 operation_id,
-                kind=self._owned_work_kind(command),
+                kind=kind,
                 command_identity=self._owned_work_command_identity(command),
             )
         except OwnedOperationClaimError as exc:
@@ -1599,9 +1600,10 @@ class ApplicationService(Observable):
         command: Command | Any,
     ) -> OwnedOperationSnapshot:
         """Allocate lock-independent identity before scheduling product work."""
+        kind, cancellable = self._owned_work_policy(command)
         return self.owned_work.begin(
-            self._owned_work_kind(command),
-            cancellable=self._owned_work_cancellable(command),
+            kind,
+            cancellable=cancellable,
             command_identity=self._owned_work_command_identity(command),
         )
 
@@ -1827,7 +1829,8 @@ class ApplicationService(Observable):
             return _UNRECOGNIZED_COMMAND_NAME
 
     @staticmethod
-    def _owned_work_kind(command: Command | Any) -> OwnedWorkKind:
+    def _owned_work_policy(command: Command | Any) -> tuple[OwnedWorkKind, bool]:
+        """Return the task category and whether a pending operation can be cancelled."""
         if isinstance(
             command,
             (
@@ -1837,41 +1840,24 @@ class ApplicationService(Observable):
                 ValidateInterpretationCommand,
             ),
         ):
-            return OwnedWorkKind.IMPORT_REVIEW
+            return OwnedWorkKind.IMPORT_REVIEW, True
         if isinstance(command, ApplyInterpretationCommand):
-            return OwnedWorkKind.IMPORT_APPLY
+            return OwnedWorkKind.IMPORT_APPLY, True
         if isinstance(command, PreprocessCommand):
-            return OwnedWorkKind.PREPROCESS
+            return OwnedWorkKind.PREPROCESS, True
         if isinstance(command, CreateEpochCommand):
-            return OwnedWorkKind.EPOCH
-        if isinstance(command, (TrainCommand, StopTrainingCommand)):
-            return OwnedWorkKind.TRAINING
+            return OwnedWorkKind.EPOCH, True
+        if isinstance(command, StopTrainingCommand):
+            return OwnedWorkKind.TRAINING, False
+        if isinstance(command, TrainCommand):
+            return OwnedWorkKind.TRAINING, True
         if isinstance(command, EvaluateCommand):
-            return OwnedWorkKind.EVALUATION
+            return OwnedWorkKind.EVALUATION, True
         if isinstance(command, SaliencyCommand):
-            return OwnedWorkKind.SALIENCY
+            return OwnedWorkKind.SALIENCY, True
         if isinstance(command, VisualizeCommand):
-            return OwnedWorkKind.RENDER
-        return OwnedWorkKind.COMMAND
-
-    @staticmethod
-    def _owned_work_cancellable(command: Command | Any) -> bool:
-        return isinstance(
-            command,
-            (
-                ScanSourceCommand,
-                ReviewInterpretationCommand,
-                PreviewInterpretationCommand,
-                ValidateInterpretationCommand,
-                ApplyInterpretationCommand,
-                PreprocessCommand,
-                CreateEpochCommand,
-                TrainCommand,
-                EvaluateCommand,
-                SaliencyCommand,
-                VisualizeCommand,
-            ),
-        )
+            return OwnedWorkKind.RENDER, True
+        return OwnedWorkKind.COMMAND, False
 
     def _publish_committed_view(self) -> bool:
         """Deliver unseen committed truth and retry unacknowledged revisions."""

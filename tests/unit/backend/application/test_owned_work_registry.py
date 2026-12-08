@@ -226,14 +226,22 @@ def test_cancellation_is_lock_independent_and_reaches_bound_operation() -> None:
     assert cancelled.is_set()
 
 
-def test_non_cancellable_and_terminal_operations_reject_cancel() -> None:
-    registry = OwnedWorkRegistry()
-    fixed = registry.begin(OwnedWorkKind.TRAINING, cancellable=False)
-    done = registry.begin(OwnedWorkKind.EVALUATION, cancellable=True)
-    registry.complete(done.operation_id)
+def test_stop_cannot_be_cancelled_and_completed_work_rejects_cancellation() -> None:
+    service = ApplicationService(Study())
+    start = service.begin_owned_operation(TrainCommand())
+    stop = service.begin_owned_operation(StopTrainingCommand())
+    try:
+        assert start.kind is stop.kind is OwnedWorkKind.TRAINING
+        assert service.cancel_owned_operation(stop.operation_id) is False
+        assert service.cancel_owned_operation(start.operation_id) is True
 
-    assert registry.cancel(fixed.operation_id) is False
-    assert registry.cancel(done.operation_id) is False
+        done = service.begin_owned_operation(EvaluateCommand())
+        service.owned_work.complete(done.operation_id)
+        assert service.cancel_owned_operation(done.operation_id) is False
+    finally:
+        service.owned_work.finish_cancelled(start.operation_id)
+        service.owned_work.complete(stop.operation_id)
+        service.close()
 
 
 def test_commit_boundary_rejects_prior_cancel_and_closes_cancel_admission() -> None:
