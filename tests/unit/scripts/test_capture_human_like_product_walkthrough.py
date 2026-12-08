@@ -2773,11 +2773,27 @@ def test_visualization_has_its_own_visible_walkthrough_phase() -> None:
     )
 
 
-def test_nearly_black_guard_rejects_uniform_dark_ui_frame(tmp_path) -> None:
-    blank = tmp_path / "blank-dark-frame.png"
-    Image.new("RGB", (640, 480), "#2d2d2d").save(blank)
+@pytest.mark.parametrize(
+    ("background", "foreground", "count", "nonblank"),
+    [
+        (45, 45, 0, False),
+        (0, 255, 1, False),
+        (0, 89, 2, False),
+        (0, 90, 2, True),
+        (88, 91, 1000, False),
+        (88, 92, 1000, True),
+    ],
+)
+def test_frame_visibility_at_capture_and_artifact_readback(
+    tmp_path, background, foreground, count, nonblank
+) -> None:
+    path = tmp_path / "frame.png"
+    frame = Image.new("L", (2000, 1), background)
+    frame.paste(foreground, (0, 0, count, 1))
+    frame.save(path)
 
-    assert is_nearly_black(blank) is True
+    assert is_nearly_black(path) is (not nonblank)
+    assert walkthrough_module.inspect_png_artifact(path)["nonblank"] is nonblank
 
 
 def test_region_content_gate_rejects_ninety_nine_percent_blank_two_line_frame(

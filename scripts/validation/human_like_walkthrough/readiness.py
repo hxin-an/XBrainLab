@@ -14,6 +14,23 @@ def _require_png_format(image_format: str | None) -> None:
         raise ValueError(f"expected PNG content, received {image_format or 'unknown'}")
 
 
+def _visibility_metrics(image: Image.Image) -> dict[str, float | bool]:
+    histogram = image.convert("L").histogram()
+    visible_ratio = sum(histogram[90:]) / (image.width * image.height)
+    contrast = float(ImageStat.Stat(histogram).stddev[0])
+    return {
+        "visible_pixel_ratio": visible_ratio,
+        "contrast": contrast,
+        "nonblank": visible_ratio >= 0.001 and contrast >= 2.0,
+    }
+
+
+def is_nearly_black(path: Path) -> bool:
+    """Check visible content in a freshly captured walkthrough frame."""
+    with Image.open(path) as image:
+        return not _visibility_metrics(image)["nonblank"]
+
+
 def inspect_png_artifact(screenshot: Path) -> dict[str, object]:
     """Decode one PNG twice so verify and full pixel loading both run."""
     try:
@@ -26,10 +43,8 @@ def inspect_png_artifact(screenshot: Path) -> dict[str, object]:
             source.load()
             width, height = source.size
             mode = source.mode
-            grayscale = source.convert("L")
-            histogram = grayscale.histogram()
             pixel_count = width * height
-            contrast = float(ImageStat.Stat(grayscale).stddev[0])
+            visibility = _visibility_metrics(source)
     except Exception as exc:
         raise RuntimeError(
             f"{screenshot} could not be verified and fully decoded: {exc}"
@@ -37,16 +52,13 @@ def inspect_png_artifact(screenshot: Path) -> dict[str, object]:
 
     if width <= 0 or height <= 0 or pixel_count <= 0:
         raise RuntimeError(f"{screenshot} decoded to an empty PNG image")
-    visible_ratio = sum(histogram[90:]) / pixel_count
     return {
         "format": "PNG",
         "mode": mode,
         "width": width,
         "height": height,
         "pixel_count": pixel_count,
-        "visible_pixel_ratio": float(visible_ratio),
-        "contrast": contrast,
-        "nonblank": visible_ratio >= 0.001 and contrast >= 2.0,
+        **visibility,
     }
 
 

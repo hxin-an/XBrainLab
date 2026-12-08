@@ -37,7 +37,7 @@ from scripts.validation.active_checkout import assert_active_checkout_import
 
 assert_active_checkout_import(ROOT)
 
-from PIL import Image, ImageStat
+from PIL import Image
 from PyQt6.QtCore import (
     QEventLoop,
     QPoint,
@@ -115,6 +115,7 @@ from scripts.validation.human_like_walkthrough.readiness import (
 from scripts.validation.human_like_walkthrough.readiness import (
     frame_readiness_payload,
     inspect_png_artifact,
+    is_nearly_black,
 )
 from scripts.validation.human_like_walkthrough.validation import (
     assistant_contract_findings,
@@ -773,7 +774,6 @@ def _run_walkthrough_steps(
         },
     )
     show_dialog_step(dialog, "Load Labels", app)
-    app.processEvents()
     capture_step(
         "data_interpretation_scan_result",
         "wizard_preview",
@@ -792,7 +792,6 @@ def _run_walkthrough_steps(
     dialog_result = dialog.get_result()
     review_choices = dialog_result.get("choices", {})
     show_dialog_step(dialog, "Review Metadata", app)
-    app.processEvents()
     capture_step(
         "data_interpretation_preview",
         "wizard_metadata",
@@ -805,7 +804,6 @@ def _run_walkthrough_steps(
         },
     )
     show_dialog_step(dialog, "Match Labels", app)
-    app.processEvents()
     capture_step(
         "data_interpretation_confirm_metadata_labels",
         "wizard_confirm",
@@ -817,7 +815,6 @@ def _run_walkthrough_steps(
         },
     )
     show_dialog_step(dialog, "Review and Import", app)
-    app.processEvents()
     capture_step(
         "data_interpretation_review_and_import",
         "wizard_review",
@@ -2809,20 +2806,6 @@ def settle_widget_for_capture(
         app.processEvents()
         time.sleep(0.005)
     app.processEvents()
-
-
-def is_nearly_black(path: Path) -> bool:
-    """Return whether an image contains almost no visible UI content."""
-    with Image.open(path) as image:
-        grayscale = image.convert("L")
-        histogram = grayscale.histogram()
-        pixel_count = grayscale.width * grayscale.height
-        contrast = float(ImageStat.Stat(grayscale).stddev[0])
-    if pixel_count <= 0:
-        return True
-    visible_pixels = sum(histogram[90:])
-    visible_ratio = visible_pixels / pixel_count
-    return visible_ratio < 0.001 or contrast < 2.0
 
 
 def visible_text_snapshot(widget: QWidget) -> list[str]:

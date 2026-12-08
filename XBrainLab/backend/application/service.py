@@ -577,12 +577,6 @@ class ApplicationService(Observable):
         """Publish state and its stable trainer identity as one generation."""
         return self._view_coordinator.refresh_strict()
 
-    def _refresh_training_publication_opportunistic(
-        self,
-    ) -> ApplicationViewPublication:
-        """Recover one stale state/boundary publication without raising."""
-        return self._view_coordinator.refresh_opportunistic()
-
     def get_capabilities(self) -> CapabilityPolicy:
         """Return capabilities from one committed application publication."""
         return self.get_view_publication().effective_capabilities
@@ -610,7 +604,7 @@ class ApplicationService(Observable):
             if not self.bids_montage_preparation.has_pending_promotion:
                 publication = self._committed_view_publication()
                 if not publication.usable:
-                    self._refresh_training_publication_opportunistic()
+                    self._view_coordinator.refresh_opportunistic()
         finally:
             self._command_lock.release()
         # Recovery can change publication health without changing domain
