@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 import stat
@@ -14,6 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.application.errors import PreconditionError
 
+from .file_observation import (
+    FileObservation,
+    content_probe_sha256,
+    file_stat_key,
+    observation_key,
+)
 from .path_identity import (
     CanonicalPathIdentityScope,
     lexical_path_identity,
@@ -22,31 +27,6 @@ from .path_identity import (
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
-
-
-RESOURCE_IDENTITY_PROBE_BYTES = 4_096
-
-
-@dataclass(frozen=True, slots=True)
-class AdmittedFileIdentity:
-    """Stable filesystem identity captured after authoritative preflight."""
-
-    file_bytes: int
-    device: int
-    inode: int
-    mtime_ns: int
-    ctime_ns: int
-    content_probe_sha256: str
-
-    def to_diagnostics(self) -> dict[str, int | str]:
-        return {
-            "file_bytes": self.file_bytes,
-            "device": self.device,
-            "inode": self.inode,
-            "mtime_ns": self.mtime_ns,
-            "ctime_ns": self.ctime_ns,
-            "content_probe_sha256": self.content_probe_sha256,
-        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +42,7 @@ class AdmittedRecordingBounds:
 class AdmittedResourceReader:
     """Verify every parser input against one exact preflight-admitted scope."""
 
-    admitted_files: dict[str, AdmittedFileIdentity]
+    admitted_files: dict[str, FileObservation]
     dependent_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
     recording_bounds: dict[str, AdmittedRecordingBounds] = field(default_factory=dict)
     canonical_path_aliases: dict[str, str] = field(default_factory=dict)
@@ -124,7 +104,7 @@ class AdmittedResourceReader:
                 details={"missing_paths": missing},
             )
 
-        admitted: dict[str, AdmittedFileIdentity] = {}
+        admitted: dict[str, FileObservation] = {}
         for key, expected_bytes in admitted_bytes.items():
             identity = _current_identity(Path(key))
             if identity.file_bytes != expected_bytes:
@@ -274,7 +254,7 @@ class AdmittedResourceReader:
             verified_parsed_content_paths,
         )
 
-        verified_identities: dict[str | Path, object] = {
+        verified_identities: dict[str | Path, FileObservation] = {
             path: self.admitted_files[self.canonical_key(path)]
             for path in resource_paths
         }
@@ -468,7 +448,7 @@ def _merge_dependencies(
     return {owner: tuple(dependencies) for owner, dependencies in merged.items()}
 
 
-def _current_identity(path: Path) -> AdmittedFileIdentity:
+def _current_identity(path: Path) -> FileObservation:
     try:
         entry_stat = path.lstat()
     except OSError as exc:
@@ -518,11 +498,9 @@ def _current_identity(path: Path) -> AdmittedFileIdentity:
                     path=path,
                     parse_started=False,
                 )
-            if _filesystem_object_identity(entry_stat) != _filesystem_object_identity(
-                file_stat
-            ):
+            if file_stat_key(entry_stat) != file_stat_key(file_stat):
                 raise _identity_changed_while_verifying_error(path)
-            content_probe_sha256 = _content_probe_sha256(
+            probe = content_probe_sha256(
                 handle,
                 max(int(file_stat.st_size), 0),
             )
@@ -542,21 +520,12 @@ def _current_identity(path: Path) -> AdmittedFileIdentity:
         if descriptor is not None:
             with suppress(OSError):
                 os.close(descriptor)
-    if _filesystem_observation_identity(entry_stat) != _filesystem_observation_identity(
+    if observation_key(entry_stat) != observation_key(
         final_entry_stat
-    ) or _filesystem_observation_identity(
-        file_stat
-    ) != _filesystem_observation_identity(finished_stat):
+    ) or observation_key(file_stat) != observation_key(finished_stat):
         raise _identity_changed_while_verifying_error(path)
     try:
-        identity = AdmittedFileIdentity(
-            file_bytes=max(int(file_stat.st_size), 0),
-            device=int(file_stat.st_dev),
-            inode=int(file_stat.st_ino),
-            mtime_ns=int(file_stat.st_mtime_ns),
-            ctime_ns=int(file_stat.st_ctime_ns),
-            content_probe_sha256=content_probe_sha256,
-        )
+        identity = FileObservation.from_stat(file_stat, probe)
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise _resource_error(
             code="interpretation_resource_identity_unavailable",
@@ -580,26 +549,6 @@ def _current_identity(path: Path) -> AdmittedFileIdentity:
     return identity
 
 
-def _filesystem_object_identity(value: os.stat_result) -> tuple[int, int, int, int]:
-    """Compare path and descriptor channels without conflating their ctime views."""
-    return (
-        int(value.st_dev),
-        int(value.st_ino),
-        int(value.st_size),
-        int(value.st_mtime_ns),
-    )
-
-
-def _filesystem_observation_identity(
-    value: os.stat_result,
-) -> tuple[int, int, int, int, int]:
-    """Require one observation channel to retain its complete metadata token."""
-    return (
-        *_filesystem_object_identity(value),
-        int(value.st_ctime_ns),
-    )
-
-
 def _identity_changed_while_verifying_error(path: Path) -> PreconditionError:
     return _resource_error(
         code="interpretation_resource_unavailable",
@@ -612,27 +561,14 @@ def _identity_changed_while_verifying_error(path: Path) -> PreconditionError:
     )
 
 
-def _content_probe_sha256(handle: Any, file_bytes: int) -> str:
-    """Hash a bounded content probe without materializing the whole EEG file."""
-    digest = hashlib.sha256()
-    digest.update(str(file_bytes).encode("ascii"))
-    if file_bytes <= RESOURCE_IDENTITY_PROBE_BYTES * 2:
-        digest.update(handle.read())
-        return digest.hexdigest()
-    digest.update(handle.read(RESOURCE_IDENTITY_PROBE_BYTES))
-    handle.seek(file_bytes - RESOURCE_IDENTITY_PROBE_BYTES)
-    digest.update(handle.read(RESOURCE_IDENTITY_PROBE_BYTES))
-    return digest.hexdigest()
-
-
 def _changed_error(
     path: Path,
     *,
     admitted_bytes: int,
-    observed: AdmittedFileIdentity,
+    observed: FileObservation,
     parse_started: bool,
     purpose: str,
-    admitted: AdmittedFileIdentity | None = None,
+    admitted: FileObservation | None = None,
 ) -> PreconditionError:
     details: dict[str, Any] = {
         "admitted_bytes": admitted_bytes,

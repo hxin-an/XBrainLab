@@ -13,12 +13,12 @@ from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.exceptions import FileCorruptedError
 from XBrainLab.backend.load_data import label_loader
 
+from .file_observation import FileObservation
 from .path_identity import (
     resolved_path_identity,
     resolved_path_value,
 )
 from .resource_reader import (
-    AdmittedFileIdentity,
     AdmittedResourceReader,
 )
 
@@ -194,7 +194,7 @@ class AdmittedLabelResourceReader:
 
 def _assert_open_identity(
     handle: Any,
-    admitted: AdmittedFileIdentity,
+    admitted: FileObservation,
     *,
     path: str,
 ) -> None:

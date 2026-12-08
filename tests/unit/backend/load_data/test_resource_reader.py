@@ -343,7 +343,7 @@ def test_reader_rejects_open_race_before_reading_replacement_target(
     monkeypatch.setattr(os, "open", _raced_open)
     monkeypatch.setattr(
         data_interpretation_resource_reader,
-        "_content_probe_sha256",
+        "content_probe_sha256",
         _observed_probe,
     )
 

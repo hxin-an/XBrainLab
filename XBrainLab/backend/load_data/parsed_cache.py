@@ -21,8 +21,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any, Protocol, TypeAlias, cast
+from typing import Any, BinaryIO, TypeAlias
 
+from .file_observation import FileObservation, content_probe_sha256, observation_key
 from .path_identity import lexical_path_identity
 
 DEFAULT_PARSED_CACHE_MAX_ENTRIES = 128
@@ -30,7 +31,6 @@ DEFAULT_PARSED_CACHE_MAX_RETAINED_BYTES = 32 * 1024 * 1024
 DEFAULT_PARSED_CACHE_MAX_FILE_BYTES = 4 * 1024 * 1024
 PARSED_CONTENT_HASH_ALGORITHM = "sha256"
 DELIMITED_TABLE_PARSER_SCHEMA_VERSION = 1
-PARSED_CONTENT_PROBE_BYTES = 4096
 _STAT_CHANGE_TIME_IS_RELIABLE = os.name != "nt"
 
 
@@ -84,29 +84,8 @@ class _CacheEntry:
     value_kind: str
 
 
-@dataclass(frozen=True, slots=True)
-class _FileIdentity:
-    device: int
-    inode: int
-    file_bytes: int
-    mtime_ns: int
-    ctime_ns: int
-    content_probe_sha256: str
-
-
-class _FileIdentityLike(Protocol):
-    """Structural boundary for identities admitted by the resource guard."""
-
-    device: Any
-    inode: Any
-    file_bytes: Any
-    mtime_ns: Any
-    ctime_ns: Any
-    content_probe_sha256: Any
-
-
 _VERIFIED_PARSED_CONTENT_IDENTITIES: ContextVar[
-    tuple[tuple[str, _FileIdentity], ...]
+    tuple[tuple[str, FileObservation], ...]
 ] = ContextVar(
     "verified_data_interpretation_parsed_content_identities",
     default=(),
@@ -115,7 +94,7 @@ _VERIFIED_PARSED_CONTENT_IDENTITIES: ContextVar[
 
 @dataclass(frozen=True, slots=True)
 class _PathBinding:
-    identity: _FileIdentity
+    identity: FileObservation
     cache_key: ParsedContentKey
     value_kind: str
 
@@ -374,7 +353,7 @@ class ParsedContentCache:
             self._path_bindings.move_to_end(binding_key)
             return cached, binding.cache_key
 
-    def _read_stable_bytes(self, path: Path) -> tuple[bytes, _FileIdentity]:
+    def _read_stable_bytes(self, path: Path) -> tuple[bytes, FileObservation]:
         payload, identity = _stable_file_bytes(
             path,
             max_file_bytes=self.max_file_bytes,
@@ -389,7 +368,7 @@ class ParsedContentCache:
         *,
         parser_id: str,
         schema_version: int,
-        identity: _FileIdentity,
+        identity: FileObservation,
         key: ParsedContentKey,
         value_kind: str,
     ) -> None:
@@ -469,125 +448,62 @@ def _parse_delimited_table(
     )
 
 
-def _stable_file_bytes(
-    path: Path,
-    *,
-    max_file_bytes: int,
-) -> tuple[bytes, _FileIdentity]:
-    expanded = path.expanduser()
-    entry_stat = expanded.lstat()
-    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
-        raise OSError(f"parsed content source is not a regular file: {expanded}")
-    file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
-    if file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
-        raise OSError(f"parsed content source is a reparse point: {expanded}")
-    if int(entry_stat.st_size) > max_file_bytes:
-        raise ParsedContentTooLargeError(
-            f"parsed content source exceeds {max_file_bytes} bytes: {expanded}"
-        )
-    descriptor = os.open(
-        expanded,
-        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
-    )
-    try:
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = -1
-            opened_stat = os.fstat(handle.fileno())
-            if not stat.S_ISREG(opened_stat.st_mode):
-                raise OSError(
-                    f"parsed content source is not a regular file: {expanded}"
-                )
-            payload = handle.read(max_file_bytes + 1)
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-    if len(payload) > max_file_bytes:
-        raise ParsedContentTooLargeError(
-            f"parsed content source exceeds {max_file_bytes} bytes: {expanded}"
-        )
-    return payload, _identity_with_probe(
-        _identity_from_stat(opened_stat, file_bytes=len(payload)),
-        _content_probe_for_payload(payload),
-    )
-
-
-def _path_identity(path: Path) -> _FileIdentity:
-    expanded = path.expanduser()
-    entry_stat = expanded.lstat()
-    if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode):
+@contextmanager
+def _open_stable_file(
+    path: Path, *, max_file_bytes: int | None = None
+) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    path = path.expanduser()
+    entry = path.lstat()
+    if not stat.S_ISREG(entry.st_mode):
         raise OSError(f"parsed content source is not a regular file: {path}")
-    file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
-    if file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
+    if getattr(entry, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400
+    ):
         raise OSError(f"parsed content source is a reparse point: {path}")
+    if max_file_bytes is not None and entry.st_size > max_file_bytes:
+        raise ParsedContentTooLargeError(
+            f"parsed content source exceeds {max_file_bytes} bytes: {path}"
+        )
     descriptor = os.open(
-        expanded,
-        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     )
     try:
         with os.fdopen(descriptor, "rb") as handle:
             descriptor = -1
-            opened_stat = os.fstat(handle.fileno())
-            if not stat.S_ISREG(opened_stat.st_mode):
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
                 raise OSError(f"parsed content source is not a regular file: {path}")
-            identity = _identity_from_stat(opened_stat)
-            probe = _content_probe_for_handle(handle, identity.file_bytes)
+            yield handle, opened
+            # Some mounted filesystems report different path and descriptor metadata.
+            # Each observation must stay stable on its own channel.
+            if observation_key(opened) != observation_key(
+                os.fstat(handle.fileno())
+            ) or observation_key(entry) != observation_key(path.lstat()):
+                raise OSError(f"parsed content source changed while reading: {path}")
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    return _identity_with_probe(identity, probe)
 
 
-def _identity_from_stat(
-    value: os.stat_result,
-    *,
-    file_bytes: int | None = None,
-) -> _FileIdentity:
-    return _FileIdentity(
-        device=int(value.st_dev),
-        inode=int(value.st_ino),
-        file_bytes=(
-            max(int(value.st_size), 0)
-            if file_bytes is None
-            else max(int(file_bytes), 0)
-        ),
-        mtime_ns=int(value.st_mtime_ns),
-        ctime_ns=int(value.st_ctime_ns),
-        content_probe_sha256="",
-    )
+def _stable_file_bytes(
+    path: Path, *, max_file_bytes: int
+) -> tuple[bytes, FileObservation]:
+    with _open_stable_file(path, max_file_bytes=max_file_bytes) as (handle, opened):
+        payload = handle.read(max_file_bytes + 1)
+        if len(payload) > max_file_bytes:
+            raise ParsedContentTooLargeError(
+                f"parsed content source exceeds {max_file_bytes} bytes: {path}"
+            )
+        if len(payload) != opened.st_size:
+            raise OSError(f"parsed content source changed while reading: {path}")
+        probe = content_probe_sha256(io.BytesIO(payload), len(payload))
+        return payload, FileObservation.from_stat(opened, probe)
 
 
-def _identity_with_probe(identity: _FileIdentity, probe: str) -> _FileIdentity:
-    return _FileIdentity(
-        device=identity.device,
-        inode=identity.inode,
-        file_bytes=identity.file_bytes,
-        mtime_ns=identity.mtime_ns,
-        ctime_ns=identity.ctime_ns,
-        content_probe_sha256=probe,
-    )
-
-
-def _content_probe_for_payload(payload: bytes) -> str:
-    digest = hashlib.sha256()
-    digest.update(str(len(payload)).encode("ascii"))
-    if len(payload) <= PARSED_CONTENT_PROBE_BYTES * 2:
-        digest.update(payload)
-    else:
-        digest.update(payload[:PARSED_CONTENT_PROBE_BYTES])
-        digest.update(payload[-PARSED_CONTENT_PROBE_BYTES:])
-    return digest.hexdigest()
-
-
-def _content_probe_for_handle(handle: Any, file_bytes: int) -> str:
-    digest = hashlib.sha256()
-    digest.update(str(file_bytes).encode("ascii"))
-    if file_bytes <= PARSED_CONTENT_PROBE_BYTES * 2:
-        digest.update(handle.read())
-    else:
-        digest.update(handle.read(PARSED_CONTENT_PROBE_BYTES))
-        handle.seek(file_bytes - PARSED_CONTENT_PROBE_BYTES)
-        digest.update(handle.read(PARSED_CONTENT_PROBE_BYTES))
-    return digest.hexdigest()
+def _path_identity(path: Path) -> FileObservation:
+    with _open_stable_file(path) as (handle, opened):
+        probe = content_probe_sha256(handle, opened.st_size)
+        return FileObservation.from_stat(opened, probe)
 
 
 def _canonical_path(path: Path) -> str:
@@ -660,33 +576,17 @@ def default_parsed_content_cache() -> ParsedContentCache:
 
 @contextmanager
 def verified_parsed_content_paths(
-    identities: Mapping[str | Path, object],
+    identities: Mapping[str | Path, FileObservation],
 ) -> Iterator[None]:
     """Bind this parser group to the exact identities its guard admitted."""
     verified = dict(_VERIFIED_PARSED_CONTENT_IDENTITIES.get())
     for path, identity in identities.items():
-        verified[_canonical_path(Path(path))] = _verified_file_identity(identity)
+        verified[_canonical_path(Path(path))] = identity
     token = _VERIFIED_PARSED_CONTENT_IDENTITIES.set(tuple(verified.items()))
     try:
         yield
     finally:
         _VERIFIED_PARSED_CONTENT_IDENTITIES.reset(token)
-
-
-def _verified_file_identity(value: object) -> _FileIdentity:
-    """Normalize an admission identity without importing its owning guard."""
-    identity = cast(_FileIdentityLike, value)
-    try:
-        return _FileIdentity(
-            device=int(identity.device),
-            inode=int(identity.inode),
-            file_bytes=int(identity.file_bytes),
-            mtime_ns=int(identity.mtime_ns),
-            ctime_ns=int(identity.ctime_ns),
-            content_probe_sha256=str(identity.content_probe_sha256),
-        )
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise TypeError("verified parsed-content identity is invalid") from exc
 
 
 def parsed_delimited_table(

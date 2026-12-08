@@ -579,3 +579,32 @@ def test_events_json_reader_returns_fresh_projection_after_caller_mutation(
     assert repeated["trial_type"]["Levels"]["left"] == "Left hand"
     assert first is not repeated
     assert default_parsed_content_cache().diagnostics()["parse_count"] == 1
+
+
+def test_sidecar_changed_during_read_is_not_retained(tmp_path, monkeypatch):
+    path = tmp_path / "events.json"
+    path.write_bytes(b'{"value":"old"}')
+    cache = ParsedContentCache()
+    fdopen = os.fdopen
+
+    def edit_after_read(descriptor, mode):
+        handle = fdopen(descriptor, mode)
+        read = handle.read
+
+        def read_then_edit(size=-1):
+            data = read(size)
+            path.write_bytes(b'{"value":"replacement"}')
+            return data
+
+        handle.read = read_then_edit
+        return handle
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", edit_after_read)
+        with pytest.raises(OSError, match="changed"):
+            cache.json_value_from_path(path, parser_id="events", schema_version=1)
+
+    assert cache.diagnostics()["entry_count"] == 0
+    assert cache.json_value_from_path(path, parser_id="events", schema_version=1)[
+        0
+    ] == {"value": "replacement"}
