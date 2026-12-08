@@ -29,17 +29,23 @@ from XBrainLab.backend.utils import set_seed
 from XBrainLab.backend.utils.filesystem_identity import filesystem_safe_identity
 
 
-def test_train_record(
+def test_cpu_record_can_pause_and_resume_without_opening_cuda(
     dataset,  # noqa: F811
     training_option,  # noqa: F811
     model_holder,  # noqa: F811
+    monkeypatch,
 ):
-    repeat = 0
-    seed = set_seed(0)
     model = model_holder.get_model({})
-    with patch.object(TrainRecord, "init_dir") as init_dir_mock:
-        TrainRecord(repeat, dataset, model, training_option, seed)
-        init_dir_mock.assert_called_once()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_rng_state_all", lambda: pytest.fail("CPU run opened CUDA")
+    )
+    record = TrainRecord(0, dataset, model, training_option, seed=0)
+    assert Path(record.target_path).is_dir()
+    record.pause()
+    expected = torch.rand(3)
+    record.resume()
+    assert torch.equal(torch.rand(3), expected)
 
 
 def test_train_record_does_not_implicitly_load_existing_output(

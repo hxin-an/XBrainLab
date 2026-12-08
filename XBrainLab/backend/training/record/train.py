@@ -648,7 +648,7 @@ class TrainRecord:
         self._artifact_io_path: str | None = None
         self._output_directory: ContainedOutputDirectory | None = None
         self.init_dir()
-        self.random_state = get_random_state()
+        self.random_state = get_random_state(include_cuda=not self.option.use_cpu)
         self.start_timestamp: float | None = None
         self.end_timestamp: float | None = None
 
@@ -738,7 +738,7 @@ class TrainRecord:
         not captured.
         """
         with self._state_mutation():
-            self.random_state = get_random_state()
+            self.random_state = get_random_state(include_cuda=not self.option.use_cpu)
             self.end_timestamp = time.time()
 
     def get_name(self) -> str:
