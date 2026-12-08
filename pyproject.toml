@@ -32,7 +32,8 @@ dependencies = [
     "psutil (>=5.9.0,<6.0.0)",
     "typing-extensions (>=4.6.0)",
     "torchinfo (>=1.8.0,<2.0.0)",
-    "pyqt6 (>=6.10.2,<7.0.0)",
+    # Qt 6.11 fixes Windows title-bar retention and supports loading torch after Qt.
+    "pyqt6 (>=6.11.0,<7.0.0)",
     "pyqtgraph (>=0.14.0,<0.15.0)",
     "vtk (==9.3.1)",
     "pyvista (>=0.43.0,<0.45.0)",
