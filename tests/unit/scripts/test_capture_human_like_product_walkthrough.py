@@ -1109,10 +1109,45 @@ def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
             side_effect=lambda *_args, **_kwargs: calls.append("capture"),
         ),
     ):
-        result = capture_named(widget, tmp_path, "assistant_failed")
+        result = capture_named(widget, tmp_path, "assistant_failed", frame_readiness={})
 
     assert calls == ["settle", "capture"]
     assert result.endswith(SCREENSHOT_NAMES["assistant_failed"])
+
+
+def test_only_current_run_captures_supply_frame_readiness(qapp, tmp_path, monkeypatch):
+    measured_keys = iter(("main_initial", "dataset_page", "main_initial"))
+
+    def capture_one_widget(_app, output_dir, _source_dir, frame_readiness):
+        widget = QLabel("Walkthrough screenshot")
+        widget.resize(300, 100)
+        widget.show()
+        key = next(measured_keys)
+        path = capture_named(widget, output_dir, key, frame_readiness=frame_readiness)
+        # Include the startup screenshot even when only its previous file exists.
+        return {
+            "screenshots": {
+                "main_initial": str(output_dir / SCREENSHOT_NAMES["main_initial"]),
+                key: path,
+            }
+        }
+
+    monkeypatch.setattr(
+        walkthrough_module, "_run_walkthrough_steps", capture_one_widget
+    )
+    first = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
+    assert first["frame_readiness_coverage"]
+    assert first["screenshot_review"][0]["frame_readiness"]["stable"]
+
+    second = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
+    previous, current = second["screenshot_review"]
+    assert previous["nonblank"] and previous["frame_readiness"] == {}
+    assert current["frame_readiness"]["consecutive_complete_frames"] == 2
+    assert not second["frame_readiness_coverage"]
+
+    # The same filename qualifies again once this run measures its two frames.
+    third = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
+    assert third["frame_readiness_coverage"]
 
 
 def test_capture_frame_readiness_rejects_large_local_unpainted_region(tmp_path) -> None:
@@ -2441,7 +2476,9 @@ def test_build_pass_fail_summary_requires_all_phases() -> None:
         }
     ]
 
-    summary = build_pass_fail_summary(phases, {}, build_ui_quality_review(phases, {}))
+    summary = build_pass_fail_summary(
+        phases, {}, build_ui_quality_review(phases, {}, {})
+    )
 
     assert summary["passed"] is False
     assert "missing phase" in "; ".join(summary["failed_checks"])
@@ -2869,7 +2906,7 @@ def test_build_pass_fail_summary_flags_unsettled_threads() -> None:
     summary = build_pass_fail_summary(
         phases,
         {},
-        build_ui_quality_review(phases, {}),
+        build_ui_quality_review(phases, {}, {}),
         resource_notes=[
             _resource_sample("start", python_threads=1),
             _resource_sample(
@@ -3684,6 +3721,7 @@ def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> Non
         finalized = finalize_walkthrough_after_close(
             qapp,
             payload,
+            frame_readiness={},
             started_at=0.0,
         )
 
@@ -3756,6 +3794,7 @@ def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> No
         finalized = finalize_walkthrough_after_close(
             qapp,
             payload,
+            frame_readiness={},
             started_at=0.0,
         )
 
@@ -3776,14 +3815,14 @@ def test_build_ui_quality_review_flags_forbidden_visible_text() -> None:
         }
     ]
 
-    review = build_ui_quality_review(phases, screenshots={})
+    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
 
     assert review["automated_checks_passed"] is False
     assert review["forbidden_visible_text"][0]["phase"] == "assistant"
 
 
 def test_build_ui_quality_review_does_not_treat_zero_phases_as_coverage() -> None:
-    review = build_ui_quality_review([], screenshots={})
+    review = build_ui_quality_review([], screenshots={}, frame_readiness={})
 
     assert review["phase_snapshot_coverage"] is False
     assert review["automated_checks_passed"] is False
@@ -3810,7 +3849,7 @@ def test_build_ui_quality_review_flags_overflowing_table_geometry() -> None:
         }
     ]
 
-    review = build_ui_quality_review(phases, screenshots={})
+    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
 
     assert review["automated_checks_passed"] is False
     assert review["table_geometry_review"]["passed"] is False
@@ -3841,7 +3880,7 @@ def test_build_ui_quality_review_flags_table_gap_to_sidebar() -> None:
         }
     ]
 
-    review = build_ui_quality_review(phases, screenshots={})
+    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
 
     assert review["automated_checks_passed"] is False
     finding = review["table_geometry_review"]["findings"][0]
@@ -3873,7 +3912,7 @@ def test_build_ui_quality_review_flags_clipped_table_rows() -> None:
         }
     ]
 
-    review = build_ui_quality_review(phases, screenshots={})
+    review = build_ui_quality_review(phases, screenshots={}, frame_readiness={})
 
     assert review["automated_checks_passed"] is False
     finding = review["table_geometry_review"]["findings"][0]

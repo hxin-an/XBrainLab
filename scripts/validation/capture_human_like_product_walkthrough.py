@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from math import ceil
 from pathlib import Path
 from typing import Any, cast
@@ -308,7 +309,6 @@ WALKTHROUGH_EVENT_ROWS = tuple(
     f"{0.1 + index * 0.55:.2f}\t0.2\t{'left' if index % 2 == 0 else 'right'}"
     for index in range(10)
 )
-_CAPTURE_FRAME_READINESS: dict[str, dict[str, object]] = {}
 
 
 def main() -> int:
@@ -525,11 +525,14 @@ def walkthrough_recipe_source(output_dir: Path) -> Iterator[Path]:
 def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
     """Run the walkthrough and return the artifact payload."""
     started_at = time.monotonic()
+    frame_readiness: dict[Path, dict[str, object]] = {}
     result: dict[str, Any] = {"payload": None}
 
     def run() -> None:
         try:
-            result["payload"] = _run_walkthrough_steps(app, output_dir, source_dir)
+            result["payload"] = _run_walkthrough_steps(
+                app, output_dir, source_dir, frame_readiness
+            )
         except Exception as exc:  # pragma: no cover - artifact failure path
             result["payload"] = {
                 "status": "failed",
@@ -577,13 +580,16 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
                 "failed_checks": ["payload missing"],
             },
         }
-    return finalize_walkthrough_after_close(app, payload, started_at=started_at)
+    return finalize_walkthrough_after_close(
+        app, payload, frame_readiness=frame_readiness, started_at=started_at
+    )
 
 
 def finalize_walkthrough_after_close(
     app: QApplication,
     payload: dict[str, Any],
     *,
+    frame_readiness: Mapping[Path, dict[str, object]],
     started_at: float,
 ) -> dict[str, Any]:
     """Finalize resource evidence after walkthrough-owned Qt objects are released."""
@@ -605,7 +611,7 @@ def finalize_walkthrough_after_close(
     )
     phases = list(payload.get("phases", []))
     screenshots = dict(payload.get("screenshots", {}))
-    ui_quality_review = build_ui_quality_review(phases, screenshots)
+    ui_quality_review = build_ui_quality_review(phases, screenshots, frame_readiness)
     pass_fail_summary = build_pass_fail_summary(
         phases, screenshots, ui_quality_review, resource_notes=resource_notes
     )
@@ -636,7 +642,9 @@ def _run_walkthrough_steps(
     app: QApplication,
     output_dir: Path,
     source_dir: Path,
+    frame_readiness: dict[Path, dict[str, object]],
 ) -> dict[str, Any]:
+    capture = partial(capture_named, frame_readiness=frame_readiness)
     screenshots: dict[str, str] = {}
     phases: list[dict[str, Any]] = []
     command_results: list[dict[str, Any]] = []
@@ -661,15 +669,13 @@ def _run_walkthrough_steps(
         notes: dict[str, Any] | Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         target = widget or window
-        screenshot_path = output_dir / SCREENSHOT_NAMES[screenshot_key]
-        settle_widget_for_capture(app, target)
-        capture_widget(target, screenshot_path)
+        screenshot_path = capture(target, output_dir, screenshot_key)
         resolved_notes = notes() if callable(notes) else notes
-        screenshots[screenshot_key] = str(screenshot_path)
+        screenshots[screenshot_key] = screenshot_path
         phases.append(
             {
                 "phase": phase,
-                "screenshot": str(screenshot_path),
+                "screenshot": screenshot_path,
                 "visible_text": visible_text_snapshot(target),
                 "button_state": button_state_snapshot(target),
                 "workflow_state": compact_state(service.get_state()),
@@ -1293,6 +1299,7 @@ def _run_walkthrough_steps(
         output_dir,
         user_transcript,
         tool_transcript,
+        capture=capture,
     )
     resource_notes.append(resource_snapshot("after_assistant"))
 
@@ -1399,10 +1406,12 @@ def run_chatpanel_walkthrough(
     output_dir: Path,
     user_transcript: list[dict[str, str]],
     tool_transcript: list[dict[str, Any]],
+    *,
+    capture: Callable[[QWidget, Path, str], str],
 ) -> dict[str, Any]:
     """Delegate assistant capture while this entry orchestrates the product flow."""
     dependencies = AssistantCaptureDependencies(
-        capture_named,
+        capture,
         visible_text_snapshot,
         button_state_snapshot,
         compact_state,
@@ -1620,23 +1629,29 @@ def command_summary(result: CommandResult) -> dict[str, Any]:
     }
 
 
-def capture_named(window: QWidget, output_dir: Path, key: str) -> str:
+def capture_named(
+    window: QWidget,
+    output_dir: Path,
+    key: str,
+    *,
+    frame_readiness: dict[Path, dict[str, object]],
+) -> str:
     """Capture a named screenshot and return its path."""
     path = output_dir / SCREENSHOT_NAMES[key]
     app = QApplication.instance()
     if isinstance(app, QApplication):
         settle_widget_for_capture(app, window)
-    capture_widget(window, path)
+    frame_readiness[path] = capture_widget(window, path)
     return str(path)
 
 
-def capture_widget(widget: QWidget, output_path: Path) -> None:
+def capture_widget(widget: QWidget, output_path: Path) -> dict[str, object]:
     """Capture a stable pair of complete widget frames and publish the second."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance()
-    last_render_error: RuntimeError | None = None
+    attempt = 0
     first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
-    for attempt in range(3):
+    while True:
         try:
             if isinstance(app, QApplication):
                 settle_widget_for_capture(
@@ -1662,18 +1677,17 @@ def capture_widget(widget: QWidget, output_path: Path) -> None:
                 first_frame,
                 output_path,
             )
-        except RuntimeError as error:
-            last_render_error = error
+        except RuntimeError:
+            if attempt == 2:
+                raise
+            attempt += 1
             continue
         finally:
             first_frame.unlink(missing_ok=True)
-        _CAPTURE_FRAME_READINESS[str(output_path.resolve())] = frame_readiness_payload(
+        return frame_readiness_payload(
             changed_pixel_ratio=changed_ratio,
             required_regions=_required_capture_region_names(widget),
         )
-        return
-    if last_render_error is not None:
-        raise last_render_error
 
 
 def _assert_capture_frame_rendered(
@@ -3495,6 +3509,7 @@ def _resource_int_set(note: Mapping[str, Any], key: str) -> set[int]:
 def build_ui_quality_review(
     phases: list[dict[str, Any]],
     screenshots: dict[str, str],
+    frame_readiness: Mapping[Path, dict[str, object]],
 ) -> dict[str, Any]:
     """Return automated UI quality checks and explicit human-review boundary."""
     screenshot_rows: list[dict[str, Any]] = []
@@ -3511,10 +3526,7 @@ def build_ui_quality_review(
                 "automated_review": "nonblank"
                 if exists and not nearly_black
                 else "failed",
-                "frame_readiness": _CAPTURE_FRAME_READINESS.get(
-                    str(path.resolve()),
-                    {},
-                ),
+                "frame_readiness": frame_readiness.get(path, {}),
             }
         )
     forbidden_rows = [
