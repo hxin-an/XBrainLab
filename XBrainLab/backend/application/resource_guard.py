@@ -265,9 +265,16 @@ class TrainingResourcePreviewContext:
     sample_count: int
     class_count: int
     sampling_frequency: float
+    # The request's publication generation identifies this detached MNE metadata.
+    # Its channel locations contain NumPy arrays without scalar equality.
+    channel_info: list[dict[str, Any]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @classmethod
-    def from_epochs(cls, epoch: EpochStateSnapshot) -> TrainingResourcePreviewContext:
+    def from_epochs(
+        cls, epoch: EpochStateSnapshot, *, channel_info: list[dict[str, Any]] | None
+    ) -> TrainingResourcePreviewContext:
         if (
             epoch.n_channels is None
             or epoch.n_times is None
@@ -283,6 +290,7 @@ class TrainingResourcePreviewContext:
             sample_count=int(epoch.epoch_count),
             class_count=max(len(event_ids), len(epoch.event_names), 1),
             sampling_frequency=float(epoch.sfreq),
+            channel_info=channel_info,
         )
 
     def __post_init__(self) -> None:
@@ -1361,14 +1369,17 @@ def preview_training_resources(
     channels, samples = context.input_shape
     batch_samples = min(request.batch_size, context.sample_count)
     owned_work_checkpoint("Estimating training resource working set")
+    model_args: dict[str, Any] = {
+        "channels": channels,
+        "samples": samples,
+        "n_classes": context.class_count,
+        "sfreq": context.sampling_frequency,
+    }
+    if context.channel_info is not None:
+        model_args["chs_info"] = context.channel_info
     estimate = _estimate_gpu_working_set(
         model_holder=model_holder,
-        model_args={
-            "channels": channels,
-            "samples": samples,
-            "n_classes": context.class_count,
-            "sfreq": context.sampling_frequency,
-        },
+        model_args=model_args,
         optimizer=request.optimizer,
         peak_batch_bytes=batch_samples
         * channels

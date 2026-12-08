@@ -1076,8 +1076,14 @@ class ApplicationService(Observable):
                     publication.public_unavailable_reason
                     or "Training resource preview is unavailable."
                 )
+            signal_context = (
+                build_model_signal_context_snapshot(self.training)
+                if request.model_name and request.device != "cpu"
+                else None
+            )
             context = TrainingResourcePreviewContext.from_epochs(
-                publication.state.epoch
+                publication.state.epoch,
+                channel_info=signal_context.get("chs_info") if signal_context else None,
             )
             return self.training_resource_preview.submit(request, context)
 
