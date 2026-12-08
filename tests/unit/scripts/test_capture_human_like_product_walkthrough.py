@@ -1186,6 +1186,17 @@ def test_capture_readiness_preserves_dark_theme_and_small_black_tile_rejection(
         )
 
 
+def test_frame_change_uses_the_largest_channel_difference(tmp_path) -> None:
+    first, second = tmp_path / "before.png", tmp_path / "after.png"
+    Image.new("RGB", (3, 1)).save(first)
+    image = Image.new("RGB", (3, 1))
+    image.putdata([(0, 0, 18), (0, 0, 19), (19, 0, 0)])
+    image.save(second)
+    assert _assert_consecutive_complete_frames(
+        first, second, difference_threshold=18, max_changed_pixel_ratio=1
+    ) == pytest.approx(2 / 3, abs=1e-6)
+
+
 def test_capture_frame_readiness_requires_stable_consecutive_frames(tmp_path) -> None:
     first = tmp_path / "frame-one.png"
     second = tmp_path / "frame-two.png"

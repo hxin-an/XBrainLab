@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
@@ -68,12 +68,12 @@ def assert_region_has_no_unpainted_block(
             f"{surface_name} required region is outside {screenshot.name}."
         )
 
-    black_pixels = sum(max(pixel) <= black_threshold for pixel in _pixels(region))
+    dark = _brightest_channel(region).point(
+        lambda level: 255 if level <= black_threshold else 0
+    )
+    black_pixels = _white_pixel_count(dark)
     black_ratio = black_pixels / (region.width * region.height)
-    if black_ratio > max_black_ratio or _contains_black_tile(
-        region,
-        black_threshold=black_threshold,
-    ):
+    if black_ratio > max_black_ratio or _contains_black_tile(dark):
         raise RuntimeError(
             f"{surface_name} contains an unpainted block in {screenshot.name} "
             f"({black_ratio:.1%} pure black)."
@@ -97,7 +97,9 @@ def assert_consecutive_complete_frames(
             )
         difference = ImageChops.difference(first_image, second_image)
         changed = sum(
-            max(pixel) > difference_threshold for pixel in _pixels(difference)
+            count
+            for level, count in enumerate(_brightest_channel(difference).histogram())
+            if level > difference_threshold
         )
         pixel_count = max(first_image.width * first_image.height, 1)
     changed_ratio = changed / pixel_count
@@ -223,11 +225,7 @@ def frame_readiness_payload(
     }
 
 
-def _contains_black_tile(
-    region: Image.Image,
-    *,
-    black_threshold: int,
-) -> bool:
+def _contains_black_tile(region: Image.Image) -> bool:
     tile_size = max(min(24, region.width, region.height), 8)
     if region.width < tile_size or region.height < tile_size:
         return False
@@ -236,7 +234,7 @@ def _contains_black_tile(
             tile = region.crop(
                 (left, top, left + tile_size, top + tile_size),
             )
-            black = sum(max(pixel) <= black_threshold for pixel in _pixels(tile))
+            black = _white_pixel_count(tile)
             if black >= tile.width * tile.height * 0.98:
                 return True
     return False
@@ -282,7 +280,7 @@ def _reference_match_metrics(
     edge_recall = matching_edges / max(reference_edge_pixels, 1)
 
     difference = ImageChops.difference(expected, observed).convert("L")
-    changed_pixels = sum(pixel > 24 for pixel in _pixels(difference))
+    changed_pixels = sum(difference.histogram()[25:])
     pixel_count = max(expected.width * expected.height, 1)
     changed_ratio = changed_pixels / pixel_count
 
@@ -338,9 +336,7 @@ def _white_pixel_count(image: Image.Image) -> int:
     return int(histogram[255]) if len(histogram) > 255 else 0
 
 
-def _pixels(image: Image.Image) -> Iterable[Any]:
-    """Expose Pillow pixel data through a stable, typed iterable boundary."""
-    flattened = getattr(image, "get_flattened_data", None)
-    if callable(flattened):
-        return cast(Iterable[Any], flattened())
-    return cast(Iterable[Any], image.getdata())
+def _brightest_channel(rgb: Image.Image) -> Image.Image:
+    """Return max(R, G, B) for each pixel using Pillow's native image operations."""
+    red, green, blue = rgb.split()
+    return ImageChops.lighter(ImageChops.lighter(red, green), blue)
