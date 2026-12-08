@@ -696,62 +696,6 @@ GENERATED_CONTRACT_CASES: tuple[RealWorkflowCase, ...] = (
     ),
 )
 
-REQUIRED_REAL_WORKFLOW_CASE_IDS = frozenset(
-    {
-        "checked_in_graz_gdf_mat",
-        "derived_bdf",
-        "derived_brainvision",
-        "derived_edf",
-        "derived_eeglab",
-        "derived_fif_epochs",
-        "derived_fif_gz_raw",
-        "derived_fif_raw",
-        "generated_csv_event_code",
-        "generated_csv_event_order",
-        "generated_csv_sample_time",
-        "generated_tsv_interval",
-        "generated_txt_event_order",
-        "public_bbci_gdf",
-        "public_mne_bids_eeg",
-        "public_mne_brainvision",
-        "public_mne_cnt",
-        "public_physionet_motor_edf",
-        "public_physionet_rest_edf",
-        "public_sccn_eeglab",
-    }
-)
-REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS = frozenset(
-    {
-        "checked_in_graz_gdf_mat",
-        "derived_bdf",
-        "derived_brainvision",
-        "derived_edf",
-        "derived_eeglab",
-        "derived_fif_epochs",
-        "derived_fif_gz_raw",
-        "derived_fif_raw",
-    }
-)
-REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS = frozenset(
-    {
-        "public_bbci_gdf",
-        "public_mne_bids_eeg",
-        "public_mne_brainvision",
-        "public_mne_cnt",
-        "public_physionet_motor_edf",
-        "public_physionet_rest_edf",
-        "public_sccn_eeglab",
-    }
-)
-REQUIRED_GENERATED_CONTRACT_CASE_IDS = frozenset(
-    {
-        "generated_csv_event_code",
-        "generated_csv_event_order",
-        "generated_csv_sample_time",
-        "generated_tsv_interval",
-        "generated_txt_event_order",
-    }
-)
 REQUIRED_CASE_EVIDENCE_SCOPES = {
     "checked_in_graz_gdf_mat": "checked_in_source",
     "derived_bdf": "derived_format",
@@ -774,6 +718,23 @@ REQUIRED_CASE_EVIDENCE_SCOPES = {
     "public_physionet_rest_edf": "public_source",
     "public_sccn_eeglab": "public_source",
 }
+
+
+def _required_cases_in(*scopes: str) -> frozenset[str]:
+    return frozenset(
+        case_id
+        for case_id, scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
+        if scope in scopes
+    )
+
+
+REQUIRED_REAL_WORKFLOW_CASE_IDS = frozenset(REQUIRED_CASE_EVIDENCE_SCOPES)
+REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS = _required_cases_in(
+    "checked_in_source", "derived_format"
+)
+REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS = _required_cases_in("public_source")
+REQUIRED_GENERATED_CONTRACT_CASE_IDS = _required_cases_in("generated_contract")
+
 
 PUBLIC_FIXTURE_FACT_CONTRACTS: dict[str, dict[str, Any]] = {
     "public_physionet_rest_edf": {

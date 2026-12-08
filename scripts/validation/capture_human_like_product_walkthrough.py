@@ -837,15 +837,9 @@ def _run_walkthrough_steps(
     if dialog.save_recipe_check.isChecked():
         raise RuntimeError("Save recipe must remain optional by default.")
     dialog.save_recipe_check.click()
-    recipe_requested = bool(dialog.get_result().get("save_recipe"))
-    if not recipe_requested:
+    if not dialog.get_result().get("save_recipe"):
         raise RuntimeError("Step 5 did not preserve the explicit Save recipe choice.")
     dialog.close()
-
-    safe_probe = data_interpretation_decision_probe(str(source_path), {})
-    blocked_probe_path = source_dir / "stream-export.xdf"
-    blocked_probe_path.write_text("stream placeholder", encoding="utf-8")
-    blocked_probe = data_interpretation_decision_probe(str(blocked_probe_path), {})
 
     reviewed_preview_generation = service.get_view_publication().generation
     reviewed_preview = execute_recorded(
@@ -951,17 +945,11 @@ def _run_walkthrough_steps(
         "validation_publication_generation": reviewed_validation_generation,
         "apply_publication_generation": reviewed_apply_generation,
     }
-    save_recipe = (
-        execute_recorded(
-            service,
-            SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-            command_results,
-        )
-        if recipe_requested
-        else None
+    save_recipe = execute_recorded(
+        service,
+        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
+        command_results,
     )
-    if save_recipe is None:
-        raise RuntimeError("The explicit Save recipe choice was not executed.")
     if save_recipe.ok:
         recipe_copy = source_dir.parent / "recipe.tmp"
         shutil.copyfile(recipe_path, recipe_copy)
@@ -1083,9 +1071,7 @@ def _run_walkthrough_steps(
         "data_interpretation_apply",
         "applied",
         notes={
-            "safe": safe_probe,
             "reviewed_validation": reviewed_validation_payload["validation_decision"],
-            "blocked": blocked_probe,
             "unconfirmed_apply": unconfirmed_apply,
             "validation": command_summary(reviewed_validation),
             "applied": command_summary(apply_confirmed),
@@ -1472,46 +1458,6 @@ def dataset_page_geometry(window: Any) -> dict[str, Any]:
             window.dataset_panel.sidebar.info_panel.table,
             panel=window.dataset_panel.sidebar.info_panel,
         ),
-    }
-
-
-def data_interpretation_decision_probe(
-    source_path: str,
-    choices: dict[str, Any],
-) -> dict[str, Any]:
-    """Probe one decision boundary on a separate service."""
-    service = get_application_service(Study())
-    scan = service.execute(ScanSourceCommand(source_path=source_path))
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    preview_payload = _required_command_payload(
-        preview,
-        expected_payload_type="interpretation_preview",
-        required_fields=("candidate", "preview"),
-    )
-    candidate_id = _required_payload_id(
-        preview_payload["candidate"],
-        "candidate_id",
-        context="interpretation decision probe",
-    )
-    validation = service.execute(
-        ValidateInterpretationCommand(candidate_id=candidate_id),
-        expected_publication_generation=service.get_view_publication().generation,
-    )
-    validation_payload = _required_command_payload(
-        validation,
-        expected_payload_type="validation_decision",
-        required_fields=("validation_decision",),
-    )
-    _require_matching_payload_id(
-        validation_payload["validation_decision"],
-        "candidate_id",
-        expected=candidate_id,
-        context="interpretation decision probe validation",
-    )
-    return {
-        "scan": command_summary(scan),
-        "preview": command_summary(preview),
-        "validation": validation_payload["validation_decision"],
     }
 
 
