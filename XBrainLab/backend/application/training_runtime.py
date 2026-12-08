@@ -173,14 +173,8 @@ class PostTrainingSaliencyRuntimePort(Protocol):
     ) -> PostTrainingSaliencyTerminalDeliveryState: ...
 
     def subscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
-
-    def unsubscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None: ...
+        self, callback: SaliencyTerminalCallback
+    ) -> Callable[[], None]: ...
 
     def defer_saliency_terminal(
         self,
@@ -466,16 +460,9 @@ class StudyTrainingRuntime:
         return self._manager.get_post_training_saliency_terminal_delivery_state()
 
     def subscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None:
-        self._manager.subscribe_post_training_saliency_terminal(callback)
-
-    def unsubscribe_saliency_terminal(
-        self,
-        callback: SaliencyTerminalCallback,
-    ) -> None:
-        self._manager.unsubscribe_post_training_saliency_terminal(callback)
+        self, callback: SaliencyTerminalCallback
+    ) -> Callable[[], None]:
+        return self._manager.subscribe_post_training_saliency_terminal(callback)
 
     def defer_saliency_terminal(
         self,

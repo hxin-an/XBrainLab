@@ -30,7 +30,7 @@ from .training_publication_lifecycle import (
 from .training_runtime import TrainingRuntimePort
 from .view_publication import ApplicationViewPublication
 
-_ObserverCleanup = tuple[Callable[..., Any], tuple[Any, ...]]
+_ObserverCleanup = Callable[[], None]
 
 
 class _FinalizerWithAtexit(Protocol):
@@ -105,37 +105,20 @@ class ApplicationPublicationLifecycle:
             return callback
 
         try:
-            for subscribe, unsubscribe, method_name in (
-                (
-                    self._training_events.subscribe_training_started,
-                    self._training_events.unsubscribe_training_started,
-                    "publish_training_live_state",
-                ),
-                (
-                    self._training_events.subscribe_training_updated,
-                    self._training_events.unsubscribe_training_updated,
-                    "publish_training_live_state",
-                ),
-                (
-                    self._training_events.subscribe_training_stopped,
-                    self._training_events.unsubscribe_training_stopped,
-                    "publish_training_terminal_state",
-                ),
-            ):
-                callback = weak_callback(method_name)
-                cleanups.append((unsubscribe, (callback,)))
-                subscribe(callback)
-
-            saliency_callback = weak_callback(
-                "publish_post_training_saliency_terminal_state"
-            )
+            subscribe = self._training_events.subscribe_with_cleanup
+            live = weak_callback("publish_training_live_state")
+            cleanups.append(subscribe("training_started", live))
+            cleanups.append(subscribe("training_updated", live))
             cleanups.append(
-                (
-                    self._training_runtime.unsubscribe_saliency_terminal,
-                    (saliency_callback,),
+                subscribe(
+                    "training_stopped", weak_callback("publish_training_terminal_state")
                 )
             )
-            self._training_runtime.subscribe_saliency_terminal(saliency_callback)
+            cleanups.append(
+                self._training_runtime.subscribe_saliency_terminal(
+                    weak_callback("publish_post_training_saliency_terminal_state")
+                )
+            )
         except BaseException:
             self._unsubscribe_lifecycle_observers(tuple(cleanups))
             raise
@@ -152,19 +135,14 @@ class ApplicationPublicationLifecycle:
         cleanups: tuple[_ObserverCleanup, ...],
     ) -> None:
         """Release subscriptions in reverse registration order."""
-        for cleanup in reversed(cleanups):
-            ApplicationPublicationLifecycle._unsubscribe_lifecycle_observer(cleanup)
-
-    @staticmethod
-    def _unsubscribe_lifecycle_observer(cleanup: _ObserverCleanup) -> None:
-        unsubscribe, args = cleanup
-        try:
-            unsubscribe(*args)
-        except Exception:
-            logger.debug(
-                "Could not remove an application publication observer",
-                exc_info=True,
-            )
+        for unsubscribe in reversed(cleanups):
+            try:
+                unsubscribe()
+            except Exception:
+                logger.debug(
+                    "Could not remove an application publication observer",
+                    exc_info=True,
+                )
 
     def close(self) -> None:
         """Idempotently release observers and retained delivery obligations."""

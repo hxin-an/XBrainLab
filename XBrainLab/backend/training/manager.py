@@ -766,19 +766,9 @@ class TrainingManager:
     def subscribe_post_training_saliency_terminal(
         self,
         callback: Callable[[PostTrainingSaliencyStatus], object],
-    ) -> None:
-        """Subscribe to worker-terminal status after the saliency lock is released."""
-        self._saliency_lifecycle_events.subscribe(
-            _POST_TRAINING_SALIENCY_TERMINAL_EVENT,
-            callback,
-        )
-
-    def unsubscribe_post_training_saliency_terminal(
-        self,
-        callback: Callable[[PostTrainingSaliencyStatus], object],
-    ) -> None:
-        """Remove a worker-terminal lifecycle subscriber."""
-        self._saliency_lifecycle_events.unsubscribe(
+    ) -> Callable[[], None]:
+        """Register a worker-terminal observer and return its release action."""
+        return self._saliency_lifecycle_events.subscribe_with_cleanup(
             _POST_TRAINING_SALIENCY_TERMINAL_EVENT,
             callback,
         )

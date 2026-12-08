@@ -58,17 +58,18 @@ def test_shutdown_owner_exists_before_lifecycle_observers_can_publish(
 ) -> None:
     study = Study()
     training_events = study.training_state_service
-    original_subscribe = training_events.subscribe_training_started
+    original_subscribe = training_events.subscribe
     observed_callbacks: list[object] = []
 
-    def subscribe_and_publish(callback) -> None:
-        original_subscribe(callback)
-        observed_callbacks.append(callback)
-        callback()
+    def subscribe_and_publish(event_name, callback) -> None:
+        original_subscribe(event_name, callback)
+        if event_name == "training_started":
+            observed_callbacks.append(callback)
+            callback()
 
     monkeypatch.setattr(
         training_events,
-        "subscribe_training_started",
+        "subscribe",
         subscribe_and_publish,
     )
 

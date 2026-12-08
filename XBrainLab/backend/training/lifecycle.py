@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from XBrainLab.backend.dataset.epochs import Epochs
     from XBrainLab.backend.training.trainer import Trainer
 
-TrainingLifecycleCallback = Callable[..., object]
 DATA_SPLITTING_REQUIREMENT = "Data Splitting"
 
 
@@ -83,30 +82,6 @@ class TrainingProductPort(Protocol):
     ) -> bool: ...
     def wait_until_restart_safe(self, *, timeout: float | None = None) -> bool: ...
     def cancel_terminal_notification_waits(self, reason: str) -> None: ...
-    def subscribe_training_started(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-    def unsubscribe_training_started(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-    def subscribe_training_updated(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-    def unsubscribe_training_updated(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-    def subscribe_training_stopped(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
-    def unsubscribe_training_stopped(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None: ...
     def publish_training_terminal(self, event: TrainingLifecycleEvent) -> object: ...
     def publish_training_analysis(self, event: TrainingLifecycleEvent) -> object: ...
 
@@ -535,42 +510,6 @@ class TrainingStateService(Observable):
 
     def clean_datasets(self, force_update: bool = False) -> None:
         self._study.clean_datasets(force_update=force_update)
-
-    def subscribe_training_started(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None:
-        self.subscribe("training_started", callback)
-
-    def unsubscribe_training_started(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None:
-        self.unsubscribe("training_started", callback)
-
-    def subscribe_training_updated(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None:
-        self.subscribe("training_updated", callback)
-
-    def unsubscribe_training_updated(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None:
-        self.unsubscribe("training_updated", callback)
-
-    def subscribe_training_stopped(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None:
-        self.subscribe("training_stopped", callback)
-
-    def unsubscribe_training_stopped(
-        self,
-        callback: TrainingLifecycleCallback,
-    ) -> None:
-        self.unsubscribe("training_stopped", callback)
 
     def publish_training_terminal(self, event: TrainingLifecycleEvent) -> object:
         delivered = self.notify("training_terminal_published", event)
