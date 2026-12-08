@@ -22,7 +22,7 @@ from ..utils.check import validate_type
 from ..utils.cuda_errors import is_cuda_oom_error, release_cuda_cache
 from ..utils.logger import logger
 from ..utils.observer import Observable
-from .saliency_delivery_retry import SaliencyDeliveryRetry
+from .lifecycle import SaliencyDeliveryRetry
 from .state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,

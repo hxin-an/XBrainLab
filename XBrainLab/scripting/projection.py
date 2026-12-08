@@ -34,7 +34,6 @@ from XBrainLab.backend.saliency.policy import (
 from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
 from XBrainLab.backend.splitting.options import SplitUnit
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
-from XBrainLab.backend.training.option import TrainingEvaluation
 from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 from XBrainLab.scripting.render import (
     render_import_call,
@@ -608,6 +607,9 @@ def _training_arguments(
             args["pretrained_weight_path"] = str(model.pretrained_weight_path)
     if not options:
         return args
+
+    from XBrainLab.backend.training.option import TrainingEvaluation  # noqa: PLC0415
+
     args.update(
         epochs=options["epoch"],
         batch_size=options["batch_size"],

@@ -1584,11 +1584,11 @@ def test_shutdown_release_retries_unowned_manager_terminal_after_primitive_failu
     service.request_shutdown_fence()
     with monkeypatch.context() as retry_faults:
         retry_faults.setattr(
-            "XBrainLab.backend.training.saliency_delivery_retry.Timer",
+            "XBrainLab.backend.training.lifecycle.Timer",
             _RetryPrimitiveConstructorFailure,
         )
         retry_faults.setattr(
-            "XBrainLab.backend.training.saliency_delivery_retry.Thread",
+            "XBrainLab.backend.training.lifecycle.Thread",
             _RetryPrimitiveConstructorFailure,
         )
         manager._notify_post_training_saliency_terminal(terminal_status)

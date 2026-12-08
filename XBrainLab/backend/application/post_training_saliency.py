@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 
-from XBrainLab.backend.training.saliency_delivery_retry import SaliencyDeliveryRetry
+from XBrainLab.backend.training.lifecycle import SaliencyDeliveryRetry
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,

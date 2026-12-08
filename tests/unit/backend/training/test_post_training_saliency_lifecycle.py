@@ -1403,7 +1403,7 @@ def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> Non
 
     manager.subscribe_post_training_saliency_terminal(fail_first_delivery)
     with patch(
-        "XBrainLab.backend.training.saliency_delivery_retry.RETRY_DELAY",
+        "XBrainLab.backend.training.lifecycle.RETRY_DELAY",
         60.0,
     ):
         manager._notify_post_training_saliency_terminal(status)
@@ -1447,9 +1447,7 @@ def test_terminal_retry_survives_timer_start_failure_without_external_trigger() 
             raise RuntimeError("timer start failed")
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
-    with patch(
-        "XBrainLab.backend.training.saliency_delivery_retry.Timer", _TimerStartFailure
-    ):
+    with patch("XBrainLab.backend.training.lifecycle.Timer", _TimerStartFailure):
         manager._notify_post_training_saliency_terminal(status)
         assert delivered.wait(timeout=2.0)
 
@@ -1496,12 +1494,8 @@ def test_terminal_retry_owner_constructor_matrix_fails_closed(
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
     with (
-        patch(
-            "XBrainLab.backend.training.saliency_delivery_retry.Timer", _TimerFailure
-        ),
-        patch(
-            "XBrainLab.backend.training.saliency_delivery_retry.Thread", _ThreadFailure
-        ),
+        patch("XBrainLab.backend.training.lifecycle.Timer", _TimerFailure),
+        patch("XBrainLab.backend.training.lifecycle.Thread", _ThreadFailure),
     ):
         manager._notify_post_training_saliency_terminal(status)
 

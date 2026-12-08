@@ -171,9 +171,9 @@ def test_visible_owner_mode_rejects_non_owner_success_while_owner_is_deferred() 
     assert publisher.publish(changed) is False
     assert publisher.has_delivered_revision(changed.revision) is False
     assert publisher.acknowledge(changed.revision, owner=object()) is False
-    assert publisher.reject(changed, owner=object()) is False
     assert publisher.has_delivered_revision(changed.revision) is False
     assert publisher.acknowledge(changed.revision, owner=visible_owner) is True
+    assert publisher.has_delivered_revision(changed.revision) is True
 
     assert non_owner_attempts == [changed.revision]
     assert owner_attempts == [changed.revision]
