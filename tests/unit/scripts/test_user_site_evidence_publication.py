@@ -14,10 +14,10 @@ from PIL import Image
 from scripts.dev import validate_user_site as user_site
 from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
-    publication_io_path,
     publish_capture_manifest,
 )
 from scripts.validation.capture_artifacts import (
+    publication_io_path,
     source_identity_digest,
 )
 from scripts.validation.moabb_ui_evidence.contract import (

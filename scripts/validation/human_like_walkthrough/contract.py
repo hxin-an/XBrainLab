@@ -8,6 +8,7 @@ from XBrainLab.product_language import ASSISTANT_CANCELLED_MESSAGE
 
 ASSISTANT_EVIDENCE_CONTRACT_VERSION = 18
 ASSISTANT_STANDARD_DOCK_WIDTH = 420
+MIN_CHAT_COMPOSER_CLEARANCE_PX = 4
 ASSISTANT_NARROW_DOCK_WIDTH = 320
 
 ASSISTANT_NORMAL_REQUEST = "Hello."
@@ -72,13 +73,7 @@ ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS: dict[str, str] = {
     "assistant_existing_ui_handoff": "assistant_handoff",
 }
 
-ASSISTANT_REQUIRED_PHASES = (
-    "assistant_runtime_idle",
-    "assistant_runtime_loading",
-    "assistant_runtime_failed",
-    "assistant_runtime_recovery_loading",
-    "assistant_runtime_ready",
-    "assistant_empty_state",
+ASSISTANT_CONVERSATION_PHASES = (
     "assistant_normal_message",
     "assistant_processing_state",
     "assistant_idle_after_stop",
@@ -90,6 +85,16 @@ ASSISTANT_REQUIRED_PHASES = (
     "assistant_confirmation_confirmed",
     "assistant_existing_ui_handoff",
     "assistant_narrow_panel",
+)
+
+ASSISTANT_REQUIRED_PHASES = (
+    "assistant_runtime_idle",
+    "assistant_runtime_loading",
+    "assistant_runtime_failed",
+    "assistant_runtime_recovery_loading",
+    "assistant_runtime_ready",
+    "assistant_empty_state",
+    *ASSISTANT_CONVERSATION_PHASES,
 )
 
 ASSISTANT_REQUIRED_SCREENSHOTS = tuple(

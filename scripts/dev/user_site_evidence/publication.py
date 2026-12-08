@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
 import tempfile
@@ -17,10 +16,10 @@ from typing import Any
 
 from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
+    publication_io_path,
     source_identity_digest,
 )
 from scripts.validation.moabb_ui_evidence.contract import validate_capture_manifest
-from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 CAPTURE_MANIFEST_NAME = "qt-capture-manifest.json"
 PUBLICATION_SCHEMA_VERSION = "1.0.0"
@@ -78,11 +77,6 @@ class _WritePlan:
     kind: str
     source: Path | None = None
     content: bytes | None = None
-
-
-def publication_io_path(path: Path) -> Path:
-    """Use the native Windows namespace for content-addressed asset paths."""
-    return Path(_windows_extended_path(path)) if os.name == "nt" else path
 
 
 def publish_capture_manifest(

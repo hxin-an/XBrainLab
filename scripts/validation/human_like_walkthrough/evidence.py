@@ -23,6 +23,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.validation.human_like_walkthrough.contract import (
+    MIN_CHAT_COMPOSER_CLEARANCE_PX,
+)
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
 )
@@ -71,6 +74,7 @@ def chat_panel_geometry(widget: QWidget) -> dict[str, Any]:
     latest = bubbles[-1]
     latest_bottom_y = latest.mapTo(widget, QPoint(0, latest.height())).y()
     composer_top_y = control_panel.mapTo(widget, QPoint(0, 0)).y()
+    clearance = composer_top_y - latest_bottom_y
     scrollbar = scroll_area.verticalScrollBar()
     scrollbar_value = scrollbar.value() if scrollbar else 0
     scrollbar_max = scrollbar.maximum() if scrollbar else 0
@@ -79,10 +83,11 @@ def chat_panel_geometry(widget: QWidget) -> dict[str, Any]:
         "latest_message_text": latest.get_text(),
         "latest_message_bottom_y": latest_bottom_y,
         "composer_top_y": composer_top_y,
-        "bottom_clearance_px": composer_top_y - latest_bottom_y,
+        "panel_height": widget.height(),
+        "bottom_clearance_px": clearance,
         "scrollbar_value": scrollbar_value,
         "scrollbar_max": scrollbar_max,
-        "latest_message_clear_of_composer": latest_bottom_y <= composer_top_y - 4,
+        "latest_message_clear_of_composer": clearance >= MIN_CHAT_COMPOSER_CLEARANCE_PX,
         "scrollbar_at_bottom": scrollbar_value >= scrollbar_max - 1,
     }
 

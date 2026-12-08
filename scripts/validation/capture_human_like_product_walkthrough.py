@@ -66,6 +66,7 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
+    publication_io_path,
     qt_reference_image,
     replace_capture_directory,
     validate_source_identity,
@@ -373,9 +374,14 @@ def publish_artifact_run(
     product evidence. A successful run replaces the whole latest directory, so
     screenshots and reports cannot come from different executions.
     """
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    publication_dir = _copy_artifact_publication(staging_dir, output_dir, run_id=run_id)
-    try:
+    parent = publication_io_path(output_dir.parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    # Windows can retain read handles on the live capture. Publish a detached copy.
+    with tempfile.TemporaryDirectory(prefix=".walkthrough-", dir=parent) as detached:
+        publication_dir = Path(detached)
+        shutil.copytree(
+            publication_io_path(staging_dir), publication_dir, dirs_exist_ok=True
+        )
         candidate = _relocate_artifact_payload(payload, staging_dir, publication_dir)
         candidate["artifact_run"] = _build_artifact_run_manifest(
             candidate,
@@ -400,15 +406,14 @@ def publish_artifact_run(
             if candidate.get("status") == "passed"
             else _failed_artifact_run_dir(output_dir, run_id)
         )
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination_io = publication_io_path(destination)
+        destination_io.parent.mkdir(parents=True, exist_ok=True)
         published = _relocate_artifact_payload(candidate, publication_dir, destination)
         write_artifacts(publication_dir, published)
-        replace_capture_directory(publication_dir, destination)
-    finally:
-        shutil.rmtree(publication_dir, ignore_errors=True)
+        replace_capture_directory(publication_dir, destination_io)
     payload.clear()
     payload.update(published)
-    shutil.rmtree(staging_dir, ignore_errors=True)
+    shutil.rmtree(publication_io_path(staging_dir), ignore_errors=True)
     return destination
 
 
@@ -502,26 +507,6 @@ def _build_artifact_run_manifest(
         "limitations": list(ARTIFACT_LIMITATIONS),
         "screenshot_sha256": hashes,
     }
-
-
-def _copy_artifact_publication(
-    staging_dir: Path,
-    destination: Path,
-    *,
-    run_id: str,
-) -> Path:
-    """Copy live capture output before atomic publication.
-
-    Qt and native plotting libraries can retain read handles briefly after the
-    visible window closes. Windows-mounted filesystems reject renaming a
-    directory while any child handle remains open, so the live staging tree is
-    never the directory moved into the canonical artifact location.
-    """
-    publication_dir = destination.parent / f".{destination.name}-publish-{run_id}"
-    if publication_dir.exists():
-        shutil.rmtree(publication_dir)
-    shutil.copytree(staging_dir, publication_dir)
-    return publication_dir
 
 
 @contextmanager

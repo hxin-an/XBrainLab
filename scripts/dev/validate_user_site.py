@@ -26,7 +26,7 @@ from scripts.dev.user_site_evidence import (
     EvidencePublicationError,
     publish_capture_manifest,
 )
-from scripts.dev.user_site_evidence.publication import publication_io_path
+from scripts.validation.capture_artifacts import publication_io_path
 
 CONFIG_PATH = ROOT / "mkdocs.user.yml"
 DOCS_DIR = ROOT / "user_docs"

@@ -7,12 +7,14 @@ from typing import Any
 
 from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_CONFIRMED_TERMINAL_MESSAGE,
+    ASSISTANT_CONVERSATION_PHASES,
     ASSISTANT_NARROW_DOCK_WIDTH,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_REQUIRED_PHASES,
     ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_STANDARD_DOCK_WIDTH,
     ASSISTANT_STOPPED_MESSAGE,
+    MIN_CHAT_COMPOSER_CLEARANCE_PX,
     build_artifact_contract,
 )
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
@@ -1248,38 +1250,68 @@ def build_assistant_stage_copy_review(
 
 def build_chat_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
     """Check ChatPanel evidence for latest-message clipping near the composer."""
-    rows: list[dict[str, Any]] = []
-    findings: list[dict[str, Any]] = []
+    checked_widgets = 0
+    findings: list[dict[str, str]] = []
     for phase in phases:
         phase_name = str(phase.get("phase", ""))
-        notes = phase.get("notes", {})
-        if not isinstance(notes, dict):
+        if phase_name not in ASSISTANT_REQUIRED_PHASES:
             continue
-        state = notes.get("chat_geometry")
-        if not isinstance(state, dict):
+        notes = phase.get("notes")
+        dock = notes.get("assistant_dock") if isinstance(notes, dict) else None
+        geometry = notes.get("chat_geometry") if isinstance(notes, dict) else None
+        visible = dock.get("visible_message_count") if isinstance(dock, dict) else None
+        total = dock.get("transcript_message_count") if isinstance(dock, dict) else None
+        if (
+            type(visible) is not int
+            or type(total) is not int
+            or not 0 <= visible <= total
+        ):
+            reason = "Missing or inconsistent dock message counts."
+        elif visible == 0 and phase_name in ASSISTANT_CONVERSATION_PHASES:
+            reason = "The conversation phase has no visible messages."
+        elif geometry is None and visible == 0:
             continue
-        row = {
-            "phase": phase_name,
-            "visible_bubble_count": _geometry_int(state, "visible_bubble_count"),
-            "latest_message_bottom_y": _geometry_int(
-                state,
-                "latest_message_bottom_y",
-            ),
-            "composer_top_y": _geometry_int(state, "composer_top_y"),
-            "bottom_clearance_px": _geometry_int(state, "bottom_clearance_px"),
-            "scrollbar_value": _geometry_int(state, "scrollbar_value"),
-            "scrollbar_max": _geometry_int(state, "scrollbar_max"),
-            "latest_message_clear_of_composer": bool(
-                state.get("latest_message_clear_of_composer")
-            ),
-            "scrollbar_at_bottom": bool(state.get("scrollbar_at_bottom")),
-        }
-        rows.append(row)
-        if not row["latest_message_clear_of_composer"]:
-            findings.append(row)
+        elif not isinstance(geometry, dict):
+            reason = "Missing geometry for visible chat messages."
+        else:
+            checked_widgets += 1
+            bubbles = geometry.get("visible_bubble_count")
+            bottom = geometry.get("latest_message_bottom_y")
+            composer = geometry.get("composer_top_y")
+            clearance = geometry.get("bottom_clearance_px")
+            panel_height = geometry.get("panel_height")
+            if (
+                type(bubbles) is not int
+                or bubbles <= 0
+                or not visible <= bubbles <= total
+            ):
+                reason = (
+                    "Measured bubble count disagrees with the visible conversation."
+                )
+            elif (
+                type(bottom) is not int
+                or type(composer) is not int
+                or type(clearance) is not int
+            ):
+                reason = "Missing or invalid measured chat coordinates."
+            # Earlier captures recorded both positions but not the panel height.
+            elif "panel_height" in geometry and (
+                type(panel_height) is not int or not 0 <= composer < panel_height
+            ):
+                reason = "The composer position is outside the measured panel."
+            elif clearance != composer - bottom:
+                reason = "Recorded clearance disagrees with the measured positions."
+            elif (
+                clearance < MIN_CHAT_COMPOSER_CLEARANCE_PX
+                or geometry.get("latest_message_clear_of_composer") is not True
+            ):
+                reason = "The latest bubble lacks verified clearance from the composer."
+            else:
+                continue
+        findings.append({"phase": phase_name, "reason": reason})
     return {
         "passed": not findings,
-        "checked_widgets": len(rows),
+        "checked_widgets": checked_widgets,
         "findings": findings,
         "boundary": (
             "Automated ChatPanel geometry checks whether the latest visible bubble "

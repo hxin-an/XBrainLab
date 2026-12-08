@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
+from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
+
 if TYPE_CHECKING:
     from PyQt6.QtGui import QImage, QPixmap
 
@@ -80,6 +82,11 @@ def write_capture_manifest(destination: Path, payload: Mapping[str, Any]) -> Non
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         temporary.replace(destination)
+
+
+def publication_io_path(path: Path) -> Path:
+    """Use the native Windows namespace for nested artifact trees."""
+    return Path(_windows_extended_path(path)) if os.name == "nt" else path
 
 
 def replace_capture_directory(staged: Path, destination: Path) -> None:

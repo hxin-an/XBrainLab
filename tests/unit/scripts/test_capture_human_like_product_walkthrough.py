@@ -36,6 +36,7 @@ import scripts.validation.capture_human_like_product_walkthrough as walkthrough_
 import scripts.validation.human_like_walkthrough.capture as walkthrough_capture
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    publication_io_path,
 )
 from scripts.validation.capture_human_like_product_walkthrough import (
     DEFAULT_OUTPUT_DIR,
@@ -2227,6 +2228,31 @@ def test_failed_current_artifact_run_is_saved_beside_current(
     assert (published / "new.png").read_bytes() == b"new-screenshot"
 
 
+def test_publication_keeps_nested_training_artifacts(
+    tmp_path, source_identity_snapshot: Mapping[str, Any]
+) -> None:
+    with tempfile.TemporaryDirectory(dir=publication_io_path(tmp_path)) as directory:
+        root = tmp_path / Path(directory).name
+        staging = root / "staging"
+        # Real training output contains one directory per subject, model and repeat.
+        relative = Path(*(["recording" * 7] * 4), "Repeat-0", "eval-training.npz")
+        data = publication_io_path(staging / relative)
+        data.parent.mkdir(parents=True)
+        data.write_bytes(b"training-result")
+        published = publish_artifact_run(
+            staging_dir=staging,
+            output_dir=root / "current",
+            run_id="deep-training",
+            payload={"status": "failed", "screenshots": {}, "phases": []},
+            source_identity_at_start=source_identity_snapshot,
+            source_identity_at_completion=source_identity_snapshot,
+        )
+        assert (
+            publication_io_path(published / relative).read_bytes() == b"training-result"
+        )
+        assert not staging.exists()
+
+
 def test_self_reported_success_cannot_replace_verified_latest(
     tmp_path,
     source_identity_snapshot: Mapping[str, Any],
@@ -3811,29 +3837,66 @@ def test_build_ui_quality_review_flags_clipped_table_rows() -> None:
     assert finding["shows_only_complete_rows"] is False
 
 
-def test_build_chat_geometry_review_flags_bubble_composer_overlap() -> None:
-    phases = [
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"latest_message_clear_of_composer": "true"},
+        {"latest_message_bottom_y": None},
+        {"visible_bubble_count": True},
+        {"visible_bubble_count": 1},
+        {"visible_bubble_count": 3},
+        {"bottom_clearance_px": 5},
+        {"latest_message_bottom_y": 4096, "composer_top_y": 4100},
+        {"latest_message_bottom_y": 97, "bottom_clearance_px": 3},
         {
-            "phase": "assistant_narrow_panel",
-            "notes": {
-                "chat_geometry": {
-                    "visible_bubble_count": 8,
-                    "latest_message_bottom_y": 644,
-                    "composer_top_y": 591,
-                    "bottom_clearance_px": -53,
-                    "scrollbar_value": 0,
-                    "scrollbar_max": 65,
-                    "latest_message_clear_of_composer": False,
-                    "scrollbar_at_bottom": False,
-                }
-            },
-        }
+            "latest_message_bottom_y": 102,
+            "bottom_clearance_px": -2,
+            "latest_message_clear_of_composer": False,
+        },
+    ],
+)
+def test_chat_geometry_measures_clearance_for_each_visible_conversation(
+    changed,
+) -> None:
+    empty = {"visible_message_count": 0, "transcript_message_count": 0}
+    dock = {
+        "visible_message_count": 2,
+        "transcript_message_count": 2,
+    }
+    geometry = {
+        "visible_bubble_count": 2,
+        "panel_height": 200,
+        "latest_message_bottom_y": 96,
+        "composer_top_y": 100,
+        "bottom_clearance_px": 4,
+        "latest_message_clear_of_composer": True,
+    }
+    phases = [
+        {"phase": "assistant_empty_state", "notes": {"assistant_dock": empty}},
+        {
+            "phase": "assistant_normal_message",
+            "notes": {"assistant_dock": dock, "chat_geometry": geometry},
+        },
     ]
+    assert build_chat_geometry_review(phases)["passed"]
+    phases.append(
+        {"phase": "assistant_narrow_panel", "notes": {"assistant_dock": dock}}
+    )
 
-    review = build_chat_geometry_review(phases)
+    def check_failure(expected_measurements):
+        review = build_chat_geometry_review(phases)
+        assert not review["passed"]
+        assert review["checked_widgets"] == expected_measurements
+        assert [finding["phase"] for finding in review["findings"]] == [
+            "assistant_narrow_panel"
+        ]
 
-    assert review["passed"] is False
-    assert review["findings"][0]["phase"] == "assistant_narrow_panel"
+    check_failure(1)
+    phases[-1]["notes"]["assistant_dock"] = dict(dock, visible_message_count=0)
+    check_failure(1)
+    phases[-1]["notes"]["assistant_dock"] = dock
+    phases[-1]["notes"]["chat_geometry"] = dict(geometry, **changed)
+    check_failure(2)
 
 
 def test_chat_panel_geometry_reports_latest_bubble_clearance(qtbot) -> None:
@@ -3861,6 +3924,16 @@ def test_chat_panel_geometry_reports_latest_bubble_clearance(qtbot) -> None:
 
     assert geometry["visible_bubble_count"] == 1
     assert geometry["latest_message_clear_of_composer"] is True
+    assert geometry["panel_height"] == widget.height()
+    notes = {
+        "assistant_dock": {"visible_message_count": 1, "transcript_message_count": 1},
+        "chat_geometry": geometry,
+    }
+    phases = [{"phase": "assistant_normal_message", "notes": notes}]
+    assert build_chat_geometry_review(phases)["passed"]
+    composer.move(composer.x(), bubble.y())
+    notes["chat_geometry"] = chat_panel_geometry(chat_widget)
+    assert not build_chat_geometry_review(phases)["passed"]
 
 
 def test_dataset_page_geometry_includes_aggregate_info_table(qtbot) -> None:
