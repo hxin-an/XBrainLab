@@ -1,6 +1,7 @@
 """Replay edits applied from the Import panel against real, reviewed EEG files."""
 
 from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -30,13 +31,16 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
         first = original.study.loaded_data_list[0].get_filepath()
         assert service.execute(ApplySmartParseCommand({first: ("Parsed", "-")})).ok
         assert service.execute(RemoveFilesCommand(indices=[1, 3, 1, -1, 99])).ok
-        assert [r.get_filepath() for r in original.study.loaded_data_list] == [
-            str(paths[0]),
-            str(paths[2]),
+        assert [
+            Path(r.get_filepath()).resolve() for r in original.study.loaded_data_list
+        ] == [
+            paths[0].resolve(),
+            paths[2].resolve(),
         ]
         assert service.execute(
             UpdateMetadataCommand(index=1, subject="P.02", session="Visit B")
         ).ok
+        assert service.wait_for_background_tasks(timeout=5)
         source, reason = service.get_python_script_preview()
         assert not reason, reason
         with closing(build_script_session(source)) as replay:
@@ -68,6 +72,7 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
                 desktop.import_data(
                     paths[0], choices={"skip_labels": True}, confirmed=True
                 )
+                assert target.wait_for_background_tasks(timeout=5)
                 fresh, reason = target.get_python_script_preview()
                 assert not reason and "remove_recordings" not in fresh
                 assert "P.02" not in fresh and "Parsed" not in fresh
@@ -91,6 +96,7 @@ def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
             )
         ).ok
         original.resample(100)
+        assert service.wait_for_background_tasks(timeout=5)
         source, reason = service.get_python_script_preview()
         assert not reason, reason
         reference = service.bids_montage_preparation.effective_montage()
@@ -107,9 +113,9 @@ def test_channel_selection_and_manual_electrodes_replay_together(tmp_path):
                 ).bids_montage_preparation.effective_montage()
                 == reference
             )
-            assert get_application_service(
-                replay.study
-            ).get_python_script_preview() == (source, "")
+            replay_service = get_application_service(replay.study)
+            assert replay_service.wait_for_background_tasks(timeout=5)
+            assert replay_service.get_python_script_preview() == (source, "")
 
 
 def test_replay_uses_ready_bids_positions_for_epoch_and_training_input(tmp_path):

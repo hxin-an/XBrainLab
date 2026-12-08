@@ -110,6 +110,7 @@ def test_python_bids_workflow_reads_current_sources_and_recipe_checks_drift(
         assert set(labels) == {"Left hand", "Right hand"}
         recipe = tmp_path / "reviewed.json"
         assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
+        assert service.wait_for_background_tasks(timeout=5)
         script, blocker = service.get_python_script_preview()
         assert not blocker, blocker
         assert "sha256" not in script
