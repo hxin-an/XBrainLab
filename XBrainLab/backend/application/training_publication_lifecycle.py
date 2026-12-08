@@ -113,7 +113,6 @@ class TrainingPublicationLifecycleCoordinator:
         ] = {}
         self._training_delivered: set[_TrainingTerminalKey] = set()
         self._training_draining = False
-        self._training_drain_owner: Thread | None = None
         self._training_retry_owner: Thread | None = None
         self._training_retry_count = 0
         self._training_autonomous_retry_rounds = 0
@@ -183,7 +182,6 @@ class TrainingPublicationLifecycleCoordinator:
             if self._closed or self._training_draining:
                 return False
             self._training_draining = True
-            self._training_drain_owner = current_thread()
             self._training_condition.notify_all()
 
         attempts = 0
@@ -221,7 +219,6 @@ class TrainingPublicationLifecycleCoordinator:
         finally:
             with self._training_condition:
                 self._training_draining = False
-                self._training_drain_owner = None
                 self._ensure_training_retry_owner_locked()
                 self._training_condition.notify_all()
 
