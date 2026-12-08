@@ -8,6 +8,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.eeg_annotations import annotation_rows
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
 from XBrainLab.backend.load_data.event_loader import EventLoader
@@ -30,32 +31,11 @@ def _raw(
     )
 
 
-def _annotation_rows(
-    annotations: mne.Annotations,
-) -> list[tuple[float, float, str, tuple[str, ...]]]:
-    return [
-        (
-            float(onset),
-            float(duration),
-            str(description),
-            tuple(str(name) for name in annotations.ch_names[index]),
-        )
-        for index, (onset, duration, description) in enumerate(
-            zip(
-                annotations.onset,
-                annotations.duration,
-                annotations.description,
-                strict=True,
-            )
-        )
-    ]
-
-
 def _row_for(
     annotations: mne.Annotations,
     description: str,
 ) -> tuple[float, float, str, tuple[str, ...]]:
-    return next(row for row in _annotation_rows(annotations) if row[2] == description)
+    return next(row for row in annotation_rows(annotations) if row[2] == description)
 
 
 def test_timestamp_semantics_preserve_time_origin_duration_channels_and_roles() -> None:
@@ -68,7 +48,7 @@ def test_timestamp_semantics_preserve_time_origin_duration_channels_and_roles() 
             ch_names=[("Pz",)],
         )
     )
-    acquisition_rows = _annotation_rows(raw_mne.annotations)
+    acquisition_rows = annotation_rows(raw_mne.annotations)
     acquisition_orig_time = raw_mne.annotations.orig_time
     wrapped = Raw("semantic.fif", raw_mne)
     loader = EventLoader(wrapped)
@@ -121,7 +101,7 @@ def test_timestamp_semantics_preserve_time_origin_duration_channels_and_roles() 
     ]
 
     events, event_id = loader.create_event({"left": "Left hand"})
-    assert _annotation_rows(raw_mne.annotations) == acquisition_rows
+    assert annotation_rows(raw_mne.annotations) == acquisition_rows
     loader.apply()
 
     assert events is not None
@@ -131,7 +111,7 @@ def test_timestamp_semantics_preserve_time_origin_duration_channels_and_roles() 
     np.testing.assert_array_equal(wrapped.raw_events, events)
     assert wrapped.raw_event_id == event_id
     assert raw_mne.annotations.orig_time == acquisition_orig_time
-    merged_rows = _annotation_rows(raw_mne.annotations)
+    merged_rows = annotation_rows(raw_mne.annotations)
     assert all(row in merged_rows for row in acquisition_rows)
     assert [row[2] for row in merged_rows].count("Left hand") == 1
     artifact = _row_for(raw_mne.annotations, "BAD_artifact/ocular")
@@ -146,7 +126,7 @@ def test_timestamp_semantics_preserve_time_origin_duration_channels_and_roles() 
 def test_same_sample_class_ambiguity_is_rejected_without_state_mutation() -> None:
     raw_mne = _raw(first_samp=500)
     raw_mne.set_annotations(mne.Annotations([0.2], [0.0], ["acquisition"]))
-    before = _annotation_rows(raw_mne.annotations)
+    before = annotation_rows(raw_mne.annotations)
     wrapped = Raw("ambiguous.fif", raw_mne)
     wrapped.set_event(np.array([[520, 0, 7]]), {"original": 7})
     loader = EventLoader(wrapped)
@@ -158,7 +138,7 @@ def test_same_sample_class_ambiguity_is_rejected_without_state_mutation() -> Non
     with pytest.raises(ValueError, match="Ambiguous class placement"):
         loader.create_event({"left": "Left", "right": "Right"})
 
-    assert _annotation_rows(raw_mne.annotations) == before
+    assert annotation_rows(raw_mne.annotations) == before
     events, event_id = wrapped.get_event_list()
     np.testing.assert_array_equal(events, np.array([[520, 0, 7]]))
     assert event_id == {"original": 7}
@@ -300,7 +280,7 @@ def test_timestamp_preparation_reuses_its_detached_acquisition_snapshot(
     raw_mne.set_annotations(
         mne.Annotations([0.25], [0.1], ["acquisition"], ch_names=[("Cz",)])
     )
-    acquisition = _annotation_rows(raw_mne.annotations)
+    acquisition = annotation_rows(raw_mne.annotations)
     attached = raw_mne.annotations
     original_copy = mne.Annotations.copy
     acquisition_copies = 0
@@ -315,13 +295,13 @@ def test_timestamp_preparation_reuses_its_detached_acquisition_snapshot(
     loader = EventLoader(Raw("snapshot.fif", raw_mne))
     loader.label_list = [{"onset": 1.0, "duration": 0.2, "label": "left"}]
     events, event_id = loader.create_event({"left": "Left"})
-    assert _annotation_rows(raw_mne.annotations) == acquisition
+    assert annotation_rows(raw_mne.annotations) == acquisition
     assert acquisition_copies == 1
     loader.apply()
     assert events is not None
     assert events.tolist() == [[300, 0, 1]]
     assert event_id == {"Left": 1}
-    assert _annotation_rows(raw_mne.annotations) == [
+    assert annotation_rows(raw_mne.annotations) == [
         acquisition[0],
         (3.0, 0.2, "Left", ()),
     ]
@@ -336,7 +316,7 @@ def test_timestamp_preparation_restores_snapshot_after_attachment_failure(
     raw_mne.set_annotations(
         mne.Annotations([0.25], [0.1], ["acquisition"], ch_names=[("Cz",)])
     )
-    before = _annotation_rows(raw_mne.annotations)
+    before = annotation_rows(raw_mne.annotations)
     orig_time = raw_mne.annotations.orig_time
     wrapped = Raw("prepare-failure.fif", raw_mne)
     wrapped.set_event(np.array([[225, 0, 7]]), {"original": 7})
@@ -352,7 +332,7 @@ def test_timestamp_preparation_restores_snapshot_after_attachment_failure(
     monkeypatch.setattr(raw_mne, "set_annotations", fail_after_attachment)
     with pytest.raises(RuntimeError, match="injected preparation attachment failure"):
         loader.create_event({"left": "Left"})
-    assert _annotation_rows(raw_mne.annotations) == before
+    assert annotation_rows(raw_mne.annotations) == before
     assert raw_mne.annotations.orig_time == orig_time
     events, event_id = wrapped.get_event_list()
     np.testing.assert_array_equal(events, np.array([[225, 0, 7]]))
@@ -380,7 +360,7 @@ def test_apply_rolls_back_annotations_and_event_state_after_partial_failure(
             ["acquisition", "system/concurrent"],
         )
     )
-    annotations_before_apply = _annotation_rows(raw_mne.annotations)
+    annotations_before_apply = annotation_rows(raw_mne.annotations)
     orig_time_before_apply = raw_mne.annotations.orig_time
 
     def _partially_mutate_then_fail(
@@ -396,7 +376,7 @@ def test_apply_rolls_back_annotations_and_event_state_after_partial_failure(
     with pytest.raises(RuntimeError, match="injected event commit failure"):
         loader.apply()
 
-    assert _annotation_rows(raw_mne.annotations) == annotations_before_apply
+    assert annotation_rows(raw_mne.annotations) == annotations_before_apply
     assert raw_mne.annotations.orig_time == orig_time_before_apply
     assert wrapped.raw_events is not None
     np.testing.assert_array_equal(wrapped.raw_events, previous_events)
@@ -413,13 +393,13 @@ def test_gdf_rejected_normalization_preserves_nonzero_first_sample_onset() -> No
             ch_names=[("Cz",)],
         )
     )
-    before = _annotation_rows(raw_mne.annotations)
+    before = annotation_rows(raw_mne.annotations)
     wrapped = Raw("nonzero-first-sample.gdf", raw_mne)
 
     changed = mark_gdf_rejected_trials(wrapped)
 
     assert changed is True
     assert len(raw_mne.annotations) == 1
-    assert _annotation_rows(raw_mne.annotations) == [
+    assert annotation_rows(raw_mne.annotations) == [
         (before[0][0], before[0][1], "BAD_rejected_trial", before[0][3])
     ]

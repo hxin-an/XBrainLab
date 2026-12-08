@@ -10,6 +10,7 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
+from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
@@ -47,32 +48,6 @@ EXPECTED_CONTROLLER_TOOL_NAMES = (
     "clear_training_history",
     "switch_panel",
 )
-
-
-class _NoopRagLifecycle:
-    """Deterministic injected RAG seam for controller integration tests."""
-
-    def start(self) -> bool:
-        return True
-
-    def retrieve(
-        self,
-        turn_id,
-        query,
-        callback,
-        *,
-        allowed_tool_names=None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        del turn_id
-        return False
-
-    def close(self) -> bool:
-        return True
 
 
 class _LateGenerationEmitter(QThread):
@@ -123,7 +98,7 @@ class _DelayedStopAcknowledgementEmitter(QThread):
 @pytest.fixture
 def controller(qtbot) -> Iterator[LLMController]:
     """Run integration assertions against the real QObject worker lifecycle."""
-    lifecycle = _NoopRagLifecycle()
+    lifecycle = EmptyRagLifecycle()
     instance = LLMController(
         MagicMock(),
         rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, lifecycle),

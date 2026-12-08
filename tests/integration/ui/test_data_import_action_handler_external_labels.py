@@ -440,7 +440,7 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
                         "Confirm and Import is disabled after visible review: "
                         f"facts={modal._submission_facts()!r}, "
                         "metadata="
-                        f"{modal._metadata_completion_counts()!r}, "
+                        f"{modal.file_tree.metadata_caption()!r}, "
                         "placement="
                         f"{modal._review_label_placement_text()!r}, "
                         "pairing="
@@ -537,9 +537,7 @@ def _complete_metadata(dialog: DataInterpretationPreviewDialog) -> None:
         raise AssertionError("Review Metadata did not expose the selected EEG file.")
     metadata_item.setText(1, "A01")
     metadata_item.setText(3, "motor-imagery")
-    if dialog._metadata_required_missing_fields(
-        dialog._metadata_completion_counts()[1]
-    ):
+    if dialog.file_tree.has_missing_subject():
         raise AssertionError("Required metadata remains incomplete.")
 
 

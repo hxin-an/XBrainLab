@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+from tests.eeg_annotations import annotation_rows
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
@@ -133,28 +134,7 @@ def _write_raw(
     )
     raw.save(path, overwrite=True, verbose=False)
     persisted = mne.io.read_raw_fif(path, preload=False, verbose=False)
-    return persisted.annotations.orig_time, _annotation_rows(persisted.annotations)
-
-
-def _annotation_rows(
-    annotations: mne.Annotations,
-) -> list[tuple[float, float, str, tuple[str, ...]]]:
-    return [
-        (
-            float(onset),
-            float(duration),
-            str(description),
-            tuple(str(name) for name in annotations.ch_names[index]),
-        )
-        for index, (onset, duration, description) in enumerate(
-            zip(
-                annotations.onset,
-                annotations.duration,
-                annotations.description,
-                strict=True,
-            )
-        )
-    ]
+    return persisted.annotations.orig_time, annotation_rows(persisted.annotations)
 
 
 def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
@@ -227,7 +207,7 @@ def test_bids_artifact_and_boundary_rows_reject_overlapping_class_epoch(
     assert event_id == {"Left hand": 1, "Right hand": 2}
     annotations = loaded.get_mne().annotations
     assert annotations.orig_time == acquisition_orig_time
-    merged_rows = _annotation_rows(annotations)
+    merged_rows = annotation_rows(annotations)
     assert all(row in merged_rows for row in acquisition_rows), (
         acquisition_rows,
         merged_rows,
@@ -354,7 +334,7 @@ def test_sample_index_contract_produces_consistent_events_through_epoch(
     assert event_id == {"Left": 1, "Right": 2}
     annotations = loaded.get_mne().annotations
     assert annotations.orig_time == acquisition_orig_time
-    merged_rows = _annotation_rows(annotations)
+    merged_rows = annotation_rows(annotations)
     assert all(row in merged_rows for row in acquisition_rows), (
         acquisition_rows,
         merged_rows,

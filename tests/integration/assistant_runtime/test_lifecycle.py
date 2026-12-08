@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -197,54 +198,6 @@ class _ControlledEngine:
         """Release every barrier so teardown cannot strand a native thread."""
         self.load_release.set()
         self.generation_release.set()
-
-
-class _NoopRagRetriever:
-    """Retriever diagnostic surface for the process-free lifecycle test double."""
-
-    def initialize(self) -> None:
-        return None
-
-    def get_similar_examples(
-        self,
-        query: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        del query, allowed_tool_names
-        return ""
-
-    def close(self) -> None:
-        return None
-
-
-class _NoopRagLifecycle:
-    """Keep runtime lifecycle tests deterministic without a RAG child process."""
-
-    def __init__(self) -> None:
-        self.retriever = _NoopRagRetriever()
-
-    def start(self) -> bool:
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback: Any,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        del turn_id
-        return False
-
-    def close(self) -> bool:
-        return True
 
 
 class _WorkerErrorProbe(QObject):
@@ -470,7 +423,7 @@ def _runtime_harness(
     monkeypatch.setattr(
         controller_module,
         "ProcessRAGRetrieverLifecycle",
-        _NoopRagLifecycle,
+        EmptyRagLifecycle,
     )
     if not use_real_workflow_router:
         monkeypatch.setattr(

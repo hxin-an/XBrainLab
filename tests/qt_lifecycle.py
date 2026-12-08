@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 
@@ -21,3 +22,27 @@ def close_controller_and_wait(
         qtbot.waitUntil(lambda: bool(terminals), timeout=timeout_ms)
     assert controller.close() is True
     assert not terminals or terminals == [(True, "")]
+
+
+class EmptyRagLifecycle:
+    """Complete retrieval immediately without loading an embedding model."""
+
+    def start(self) -> bool:
+        return True
+
+    def retrieve(
+        self,
+        turn_id: int,
+        query: str,
+        callback: Callable[[int, str, str, str], None],
+        *,
+        allowed_tool_names: frozenset[str] | None = None,
+    ) -> bool:
+        callback(turn_id, query, "", "")
+        return True
+
+    def cancel_retrieval(self, turn_id: int) -> bool:
+        return False
+
+    def close(self) -> bool:
+        return True

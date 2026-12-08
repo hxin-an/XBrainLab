@@ -7,14 +7,13 @@ proposal path, and execution coordinator are production implementations.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from tests.qt_lifecycle import close_controller_and_wait
+from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from XBrainLab.backend.application import CommandName
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.controller import LLMController
@@ -116,50 +115,6 @@ class _ScriptedWorker(QObject):
         return True
 
 
-class _NoopRag:
-    def initialize(self) -> None:
-        return None
-
-    def get_similar_examples(
-        self,
-        _text: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        del allowed_tool_names
-        return ""
-
-    def close(self) -> None:
-        return None
-
-
-class _ImmediateRagLifecycle:
-    """Deliver an empty retrieval result through the controller callback."""
-
-    def __init__(self, retriever: _NoopRag | None = None) -> None:
-        self.retriever = retriever or _NoopRag()
-
-    def start(self) -> bool:
-        self.retriever.initialize()
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback: Callable[[int, str, str, str], None],
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def close(self) -> bool:
-        self.retriever.close()
-        return True
-
-
 class _RecordingExecutionCoordinator(ToolExecutionCoordinator):
     """Real coordinator with an observable execute boundary."""
 
@@ -203,7 +158,7 @@ def _controller_with_script(
         ),
         patch(
             "XBrainLab.llm.agent.controller.ProcessRAGRetrieverLifecycle",
-            new=_ImmediateRagLifecycle,
+            new=EmptyRagLifecycle,
         ),
     ):
         controller = LLMController(Study())

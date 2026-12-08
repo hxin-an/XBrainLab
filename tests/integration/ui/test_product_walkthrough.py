@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 import XBrainLab.backend.application.training_service as training_service_module
-from tests.qt_lifecycle import close_controller_and_wait
+from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplyInterpretationCommand,
@@ -79,12 +79,12 @@ from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     RuntimeCommandAdmissionStatus,
 )
 from XBrainLab.ui.components.assistant_status_projection import (
-    AssistantWorkflowSurface,
     build_assistant_status_projection,
 )
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _dataset_dialog_start_directory,
 )
+from XBrainLab.ui.product_language import command_label, decision_field_labels
 
 EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY = {
     "count": 1,
@@ -212,32 +212,6 @@ class _ImportEegToolWorker(AgentWorker):
         self.generation_finished.emit(generation_id, [])
 
 
-class _EmptyRagLifecycle:
-    """Deterministic no-context RAG seam for this product walkthrough."""
-
-    def start(self) -> bool:
-        return True
-
-    def retrieve(
-        self,
-        turn_id,
-        query,
-        callback,
-        *,
-        allowed_tool_names=None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        del turn_id
-        return False
-
-    def close(self) -> bool:
-        return True
-
-
 def _click(qtbot, button) -> None:
     qtbot.waitUntil(button.isEnabled, timeout=10000)
     qtbot.mouseClick(
@@ -323,7 +297,7 @@ def _assert_assistant_status_matches_publication(
     manager,
     *,
     command_name: str,
-    surface: AssistantWorkflowSurface,
+    surface: str,
     decision_fields: tuple[str, ...],
 ) -> None:
     service = get_application_service(manager.study)
@@ -338,13 +312,6 @@ def _assert_assistant_status_matches_publication(
 
     assert ui_projection is not None
     assert ui_projection.publication_generation == publication.generation
-    assert ui_projection.recommended_command == command_name
-    assert ui_projection.recommended_command == backend_projection.recommended_command
-    assert ui_projection.blocked_command == backend_projection.blocked_command
-    assert ui_projection.blocked_reasons == backend_projection.blocked_reasons
-    assert ui_projection.decision_fields == decision_fields
-    assert ui_projection.decision_fields == backend_projection.decision_fields
-    assert ui_projection.existing_ui_surface is surface
     assert manager.chat_panel.empty_state_title.text() == "Get started with XBrainLab"
     assert [
         button.property("assistantPrompt")
@@ -355,7 +322,13 @@ def _assert_assistant_status_matches_publication(
         "What can you help me with?",
     ]
     tooltip = manager.chat_panel.empty_state_widget.toolTip()
-    assert surface.value in tooltip
+    assert f"Suggested next action: {command_label(command_name)}" in tooltip
+    assert f"Continue in: {surface}" in tooltip
+    if decision_fields:
+        assert (
+            "Required choices: " + ", ".join(decision_field_labels(decision_fields))
+            in tooltip
+        )
     for reason in backend_projection.blocked_reasons:
         assert reason in tooltip
     if not backend_projection.blocked_reasons:
@@ -757,7 +730,7 @@ def test_assistant_status_uses_real_interpretation_confirmation_publication(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="apply_interpretation",
-        surface=AssistantWorkflowSurface.DATA_IMPORT,
+        surface="Data Import",
         decision_fields=("metadata_review", "label_matching"),
     )
 
@@ -771,7 +744,7 @@ def test_model_import_action_opens_typed_product_surface_directly(
     with patch("XBrainLab.llm.agent.controller.AgentWorker", _ImportEegToolWorker):
         controller = LLMController(
             test_app.study,
-            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, _EmptyRagLifecycle()),
+            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, EmptyRagLifecycle()),
         )
     runtime = _ReadyAssistantIntegrationRuntime(controller)
     manager = AgentManager(
@@ -911,7 +884,7 @@ def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
     assert refreshed_projection is not None
     assert refreshed_projection.publication_generation == publication.generation
     assert refreshed_projection == expected_projection
-    assert refreshed_projection.recommended_command is None
+    assert "Suggested next action: none" in panel.empty_state_widget.toolTip()
     assert (
         panel.empty_state_title.text(),
         panel.empty_state_intro.text(),
@@ -1168,7 +1141,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="create_epoch",
-        surface=AssistantWorkflowSurface.EPOCH_SETTINGS,
+        surface="EEG epoch settings",
         decision_fields=("target_event", "epoch_window"),
     )
     qtbot.waitUntil(
@@ -1196,7 +1169,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="configure_dataset_split",
-        surface=AssistantWorkflowSurface.DATASET_SPLIT,
+        surface="Dataset split",
         decision_fields=("split_strategy", "training_mode"),
     )
 
@@ -1338,7 +1311,7 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
     _assert_assistant_status_matches_publication(
         manager,
         command_name="configure_training",
-        surface=AssistantWorkflowSurface.TRAINING_SETTINGS,
+        surface="Training settings",
         decision_fields=("model", "training_options"),
     )
 

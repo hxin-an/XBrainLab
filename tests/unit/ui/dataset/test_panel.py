@@ -93,29 +93,6 @@ def detached_summary_row(**overrides: object) -> dict[str, object]:
     return row
 
 
-def dataset_publication(
-    *,
-    generation: int,
-    raw: bool = False,
-    preprocessed: bool = False,
-    epoched: bool = False,
-    datasets: bool = False,
-):
-    return SimpleNamespace(
-        usable=True,
-        generation=generation,
-        effective_capabilities={},
-        state=SimpleNamespace(
-            active_dataset=SimpleNamespace(
-                has_raw_data=raw,
-                has_preprocessed_data=preprocessed,
-                has_epoch_data=epoched,
-                has_datasets=datasets,
-            )
-        ),
-    )
-
-
 def dataset_shell_with_assistant(
     qtbot,
     *,

@@ -4,6 +4,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.eeg_annotations import annotation_rows
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
 from XBrainLab.backend.load_data.event_loader import EventLoader
@@ -13,25 +14,6 @@ def _generate_mne_raw(fs=100, duration=1, *, first_samp=0):
     info = mne.create_info(ch_names=["O1", "O2"], sfreq=fs, ch_types="eeg")
     data = np.random.randn(2, fs * duration)
     return mne.io.RawArray(data, info, first_samp=first_samp)
-
-
-def _annotation_rows(annotations):
-    return [
-        (
-            float(onset),
-            float(duration),
-            str(description),
-            tuple(str(name) for name in annotations.ch_names[index]),
-        )
-        for index, (onset, duration, description) in enumerate(
-            zip(
-                annotations.onset,
-                annotations.duration,
-                annotations.description,
-                strict=True,
-            )
-        )
-    ]
 
 
 def test_event_loader_raw_no_events_raises_error():
@@ -337,7 +319,7 @@ def test_timestamp_semantic_rows_create_safety_annotations_and_class_only_events
         ch_names=[("O1",), ()],
     )
     raw_mne.set_annotations(acquisition)
-    acquisition_rows = _annotation_rows(raw_mne.annotations)
+    acquisition_rows = annotation_rows(raw_mne.annotations)
     acquisition_orig_time = raw_mne.annotations.orig_time
     raw = Raw("semantic.fif", raw_mne)
     loader = EventLoader(raw)
@@ -383,7 +365,7 @@ def test_timestamp_semantic_rows_create_safety_annotations_and_class_only_events
     assert "BAD_boundary/run_break" in descriptions
     assert "response/button" in descriptions
     assert raw_mne.annotations.orig_time == acquisition_orig_time
-    merged_rows = _annotation_rows(raw_mne.annotations)
+    merged_rows = annotation_rows(raw_mne.annotations)
     assert all(row in merged_rows for row in acquisition_rows)
 
     epochs = mne.Epochs(
@@ -407,7 +389,7 @@ def test_timestamp_class_names_excluded_by_mne_are_rejected_without_mutation(
 ):
     raw_mne = _generate_mne_raw(duration=3)
     raw_mne.set_annotations(mne.Annotations([0.25], [0.1], ["acquisition"]))
-    before = _annotation_rows(raw_mne.annotations)
+    before = annotation_rows(raw_mne.annotations)
     raw = Raw("excluded-class.fif", raw_mne)
     raw.set_event(np.array([[50, 0, 7]]), {"original": 7})
     loader = EventLoader(raw)
@@ -424,7 +406,7 @@ def test_timestamp_class_names_excluded_by_mne_are_rejected_without_mutation(
     with pytest.raises(ValueError, match="MNE excludes class description"):
         loader.create_event({"left": class_name})
 
-    assert _annotation_rows(raw_mne.annotations) == before
+    assert annotation_rows(raw_mne.annotations) == before
     events, event_id = raw.get_event_list()
     np.testing.assert_array_equal(events, np.array([[50, 0, 7]]))
     assert event_id == {"original": 7}
@@ -441,7 +423,7 @@ def test_timestamp_class_names_excluded_by_mne_are_rejected_without_mutation(
 def test_timestamp_out_of_range_rows_are_rejected_without_partial_clipping(row):
     raw_mne = _generate_mne_raw(duration=3)
     raw_mne.set_annotations(mne.Annotations([0.25], [0.1], ["acquisition"]))
-    before = _annotation_rows(raw_mne.annotations)
+    before = annotation_rows(raw_mne.annotations)
     raw = Raw("bounds.fif", raw_mne)
     loader = EventLoader(raw)
     loader.label_list = [
@@ -452,7 +434,7 @@ def test_timestamp_out_of_range_rows_are_rejected_without_partial_clipping(row):
     with pytest.raises(ValueError, match="outside the stored EEG range"):
         loader.create_event({"left": "Left hand"})
 
-    assert _annotation_rows(raw_mne.annotations) == before
+    assert annotation_rows(raw_mne.annotations) == before
     assert raw.raw_events is None
     assert raw.raw_event_id is None
 
