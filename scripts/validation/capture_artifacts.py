@@ -82,6 +82,30 @@ def write_capture_manifest(destination: Path, payload: Mapping[str, Any]) -> Non
         temporary.replace(destination)
 
 
+def replace_capture_directory(staged: Path, destination: Path) -> None:
+    """Install a complete capture and restore its predecessor on publication failure."""
+    if not destination.exists():
+        staged.replace(destination)
+        return
+    backup_root = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}-backup-", dir=destination.parent)
+    )
+    previous = backup_root / "previous"
+    try:
+        destination.replace(previous)
+        try:
+            staged.replace(destination)
+        except BaseException:
+            if not destination.exists():
+                previous.replace(destination)
+            raise
+        shutil.rmtree(previous)
+    finally:
+        # A failed restore leaves the previous capture intact for recovery.
+        if not previous.exists():
+            backup_root.rmdir()
+
+
 def collect_screenshot_artifacts(
     screenshots: Mapping[str, object],
 ) -> dict[str, dict[str, Any]]:
@@ -204,8 +228,18 @@ def _collect_source_identity_cached(repo_root: str) -> dict[str, Any]:
             and _working_source_path_exists(root, path)
         }
     )
-    dirty_digest = _dirty_source_digest(root, tracked_diff, untracked)
-    source_content_digest = _source_content_digest(root, source_paths)
+    dirty_digest = _digest_source_paths(
+        root,
+        untracked,
+        b"xbrainlab-dirty-source-v2\0tracked-diff\0",
+        tracked_diff,
+        b"\0untracked-files\0",
+    )
+    source_content_digest = _digest_source_paths(
+        root,
+        source_paths,
+        b"xbrainlab-source-content-v2\0",
+    )
     if not dirty_digest or not source_content_digest:
         return _unavailable_source_identity(root, "dirty source hashing failed")
     identity: dict[str, Any] = {
@@ -311,42 +345,11 @@ def validate_source_identity(
     return True, ""
 
 
-def _dirty_source_digest(
-    root: Path,
-    tracked: bytes,
-    untracked: list[bytes],
-) -> str:
+def _digest_source_paths(root: Path, paths: list[bytes], *prefix: bytes) -> str:
+    """Hash an ordered path list with the prefix of its source identity protocol."""
     digest = hashlib.sha256()
-    digest.update(b"xbrainlab-dirty-source-v2\0tracked-diff\0")
-    digest.update(tracked)
-    digest.update(b"\0untracked-files\0")
-    try:
-        for raw_path in untracked:
-            relative = raw_path.decode("utf-8", errors="surrogateescape")
-            path = root / relative
-            digest.update(len(raw_path).to_bytes(8, "big"))
-            digest.update(raw_path)
-            if path.is_symlink():
-                digest.update(b"symlink\0")
-                digest.update(
-                    os.readlink(path).encode("utf-8", errors="surrogateescape")
-                )
-            elif path.is_file():
-                digest.update(b"file\0")
-                with path.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            else:
-                return ""
-    except OSError:
-        return ""
-    return digest.hexdigest()
-
-
-def _source_content_digest(root: Path, paths: list[bytes]) -> str:
-    """Hash current source bytes independently of branch and commit metadata."""
-    digest = hashlib.sha256()
-    digest.update(b"xbrainlab-source-content-v2\0")
+    for part in prefix:
+        digest.update(part)
     try:
         for raw_path in paths:
             relative = raw_path.decode("utf-8", errors="surrogateescape")

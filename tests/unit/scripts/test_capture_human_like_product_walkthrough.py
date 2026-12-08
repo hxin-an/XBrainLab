@@ -38,17 +38,12 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
 from scripts.validation.capture_human_like_product_walkthrough import (
-    ASSISTANT_EVIDENCE_CONTRACT_VERSION,
-    ASSISTANT_NORMAL_REQUEST,
-    ASSISTANT_PROCESSING_REQUEST,
     DEFAULT_OUTPUT_DIR,
     NARROW_WINDOW_SIZE,
     REQUIRED_PHASES,
     SCREENSHOT_NAMES,
     _assert_assistant_dock_rendered,
-    _assert_consecutive_complete_frames,
     _assert_main_navigation_rendered,
-    _assert_region_has_no_unpainted_block,
     _assert_right_panels_rendered,
     _assert_step_navigation_rendered,
     _data_import_visual_evidence_failures,
@@ -56,23 +51,15 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     _required_command_payload,
     _ru_maxrss_kb,
     _use_native_window_capture,
-    apply_review_choices,
-    build_artifact_contract,
-    build_assistant_runtime_contract_review,
-    build_assistant_stage_copy_review,
-    build_chat_geometry_review,
     build_pass_fail_summary,
     build_resource_smoke_summary,
     build_ui_quality_review,
     build_workflow_contract_failures,
     capture_named,
-    chat_panel_geometry,
     claim_boundary,
     dataset_page_geometry,
-    drive_assistant_request,
     finalize_walkthrough_after_close,
     forbidden_visible_text,
-    install_walkthrough_assistant,
     is_nearly_black,
     publish_artifact_run,
     render_markdown,
@@ -89,13 +76,18 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_CLARIFICATION_REQUEST,
     ASSISTANT_CONFIRM_CONFIRMATION_REQUEST,
     ASSISTANT_CONFIRMED_TERMINAL_MESSAGE,
+    ASSISTANT_EVIDENCE_CONTRACT_VERSION,
     ASSISTANT_EXISTING_UI_REQUEST,
+    ASSISTANT_NORMAL_REQUEST,
+    ASSISTANT_PROCESSING_REQUEST,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
+    build_artifact_contract,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
+    apply_review_choices,
     pairing_rows,
     source_event_field_matches,
     tree_rows,
@@ -103,17 +95,29 @@ from scripts.validation.human_like_walkthrough.data_interpretation import (
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
     build_state_backed_assistant_response,
+    drive_assistant_request,
+    install_walkthrough_assistant,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
     _overlapping_x_tick_labels,
     aggregate_info_readability_evidence,
     assistant_main_window_evidence,
     assistant_runtime_evidence,
+    chat_panel_geometry,
     evaluation_plot_readability_evidence,
+)
+from scripts.validation.human_like_walkthrough.readiness import (
+    assert_consecutive_complete_frames as _assert_consecutive_complete_frames,
+)
+from scripts.validation.human_like_walkthrough.readiness import (
+    assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
 )
 from scripts.validation.human_like_walkthrough.validation import (
     build_assistant_claim_contract_review,
+    build_assistant_runtime_contract_review,
     build_assistant_settings_recovery_review,
+    build_assistant_stage_copy_review,
+    build_chat_geometry_review,
 )
 from XBrainLab.backend.application import EvaluationRenderData
 from XBrainLab.backend.study import Study
@@ -1996,6 +2000,21 @@ def test_assistant_empty_capture_requires_visible_suggestions(
 
     with pytest.raises(RuntimeError, match="visible suggestion cards"):
         _assert_assistant_dock_rendered(dock, screenshot)
+
+
+def test_publishing_preserves_references_to_a_sibling_capture(tmp_path):
+    staging = tmp_path / "run"
+    destination = tmp_path / "current"
+    sibling = str(tmp_path / "run-original" / "source.fif")
+    result = walkthrough_module._relocate_artifact_payload(
+        {"directory": str(staging), "paths": [str(staging / "frame.png"), sibling]},
+        staging,
+        destination,
+    )
+    assert result == {
+        "directory": str(destination),
+        "paths": [str(destination / "frame.png"), sibling],
+    }
 
 
 def test_failed_artifact_run_does_not_mix_with_latest_success(

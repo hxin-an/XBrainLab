@@ -99,16 +99,10 @@ def validate_assistant_payload(
         return False, "walkthrough artifact contract is missing"
     if contract.get("version") != expected_contract["version"]:
         return False, "walkthrough JSON uses a stale evidence contract version"
-    if (
-        contract.get("assistant_driver") != "agent_manager_qt_signals"
-        or contract.get("assistant_capture_target") != "full_dock"
-        or contract.get("assistant_state_capture_target")
-        != "full_dock_and_full_main_window"
-        or contract.get("assistant_full_window_phases")
-        != list(ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS)
-        or contract.get("assistant_full_window_screenshots")
-        != dict(ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS)
-        or contract.get("assistant_handoff_capture_target") != "full_main_window"
+    if any(
+        contract.get(key) != value
+        for key, value in expected_contract.items()
+        if key.startswith("assistant_")
     ):
         return False, "walkthrough assistant evidence bypasses the product contract"
 

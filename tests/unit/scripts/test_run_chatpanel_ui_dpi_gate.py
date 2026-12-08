@@ -139,6 +139,26 @@ def _source_identity() -> dict:
     return identity
 
 
+def test_interrupted_publication_restores_the_last_capture(tmp_path, monkeypatch):
+    destination = tmp_path / "current"
+    destination.mkdir()
+    (destination / "evidence").write_bytes(b"last good")
+    staged = tmp_path / "staging"
+    staged.mkdir()
+    rename = Path.replace
+
+    def interrupt_install(path, target):
+        if path == staged:
+            raise KeyboardInterrupt
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt_install)
+    with pytest.raises(KeyboardInterrupt):
+        artifact_integrity.replace_capture_directory(staged, destination)
+    assert (destination / "evidence").read_bytes() == b"last good"
+    assert set(tmp_path.iterdir()) == {staged, destination}
+
+
 def test_default_dpi_evidence_uses_dev_artifact_namespace() -> None:
     assert (
         dpi_gate.ROOT / "build" / "dev-artifacts" / "chatpanel-dpi"
@@ -294,7 +314,13 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
     )
     output_dir = tmp_path / "dpi"
 
+    older_backup = tmp_path / ".dpi-backup"
+    older_backup.mkdir()
+    (older_backup / "evidence").write_bytes(b"previously interrupted run")
+
     result = dpi_gate.run_dpi_gate(output_dir)
+
+    assert (older_backup / "evidence").read_bytes() == b"previously interrupted run"
 
     assert result["status"] == "passed"
     assert result["generator"] == "scripts/validation/run_chatpanel_ui_dpi_gate.py"

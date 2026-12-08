@@ -28,6 +28,7 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
+    replace_capture_directory,
     validate_source_identity,
 )
 
@@ -531,7 +532,7 @@ def run_dpi_gate(
             _render_readme(payload),
             encoding="utf-8",
         )
-        _replace_artifact_directory(publication_dir, output_dir)
+        replace_capture_directory(publication_dir, output_dir)
     return payload
 
 
@@ -660,22 +661,6 @@ def validate_dpi_manifest(
         if not ok:
             return ok, reason
     return True, ""
-
-
-def _replace_artifact_directory(publication_dir: Path, output_dir: Path) -> None:
-    backup = output_dir.parent / f".{output_dir.name}-backup"
-    if backup.exists():
-        shutil.rmtree(backup)
-    if output_dir.exists():
-        output_dir.replace(backup)
-    try:
-        publication_dir.replace(output_dir)
-    except Exception:
-        if backup.exists() and not output_dir.exists():
-            backup.replace(output_dir)
-        raise
-    if backup.exists():
-        shutil.rmtree(backup)
 
 
 def _render_readme(payload: Mapping[str, Any]) -> str:

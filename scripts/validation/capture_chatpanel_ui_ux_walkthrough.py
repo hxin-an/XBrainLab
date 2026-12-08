@@ -708,14 +708,6 @@ def _prepare_responsive_processing(panel: ChatPanel) -> None:
     )
 
 
-def _prepare_responsive_runtime_unavailable(panel: ChatPanel) -> None:
-    panel.set_runtime_state(
-        "failed",
-        "The selected local model could not start. Review assistant settings and "
-        "try again.",
-    )
-
-
 def _wide_responsive_scenarios(width: int) -> tuple[ScenarioSpec, ...]:
     return (
         ScenarioSpec(
@@ -751,7 +743,7 @@ def _wide_responsive_scenarios(width: int) -> tuple[ScenarioSpec, ...]:
             f"responsive_{width}_runtime_unavailable",
             width,
             650,
-            _prepare_responsive_runtime_unavailable,
+            _prepare_runtime_unavailable,
             expected_send_enabled=False,
             expected_input_enabled=False,
             expected_action_labels=("Retry local assistant", "Settings"),
@@ -965,7 +957,7 @@ SCENARIOS = (
         "responsive_320_runtime_unavailable",
         320,
         650,
-        _prepare_responsive_runtime_unavailable,
+        _prepare_runtime_unavailable,
         expected_send_enabled=False,
         expected_input_enabled=False,
         expected_action_labels=("Retry local assistant", "Settings"),

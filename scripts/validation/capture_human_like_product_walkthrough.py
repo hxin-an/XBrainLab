@@ -67,6 +67,7 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     qt_reference_image,
+    replace_capture_directory,
     validate_source_identity,
 )
 from scripts.validation.capture_config import isolated_capture_config
@@ -75,21 +76,10 @@ from scripts.validation.human_like_walkthrough.capture import (
     AssistantCaptureDependencies,
 )
 from scripts.validation.human_like_walkthrough.contract import (
-    ASSISTANT_BLOCKED_REQUEST,
-    ASSISTANT_CLARIFICATION_REQUEST,
-    ASSISTANT_ERROR_REQUEST,
-    ASSISTANT_EVIDENCE_CONTRACT_VERSION,
-    ASSISTANT_NARROW_DOCK_WIDTH,
-    ASSISTANT_NORMAL_REQUEST,
-    ASSISTANT_PROCESSING_REQUEST,
-    ASSISTANT_RAW_TRACEBACK,
     ASSISTANT_RECOVERY_REQUEST,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_REQUIRED_PHASES,
-    ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_SCREENSHOT_NAMES,
-    ASSISTANT_STANDARD_DOCK_WIDTH,
-    ASSISTANT_SUCCESS_REQUEST,
     build_artifact_contract,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
@@ -106,10 +96,8 @@ from scripts.validation.human_like_walkthrough.data_interpretation import (
 from scripts.validation.human_like_walkthrough.driver import (
     append_chat_transcript,
     drive_assistant_request,
-    install_walkthrough_assistant,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
-    chat_panel_geometry,
     icon_only_control_contrast_evidence,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
@@ -127,18 +115,7 @@ from scripts.validation.human_like_walkthrough.readiness import (
 )
 from scripts.validation.human_like_walkthrough.validation import (
     assistant_contract_findings,
-    build_assistant_claim_contract_review,
     build_assistant_contract_reviews,
-    build_assistant_dock_contract_review,
-    build_assistant_error_contract_review,
-    build_assistant_full_window_contract_review,
-    build_assistant_interaction_contract_review,
-    build_assistant_notice_contract_review,
-    build_assistant_processing_contract_review,
-    build_assistant_runtime_contract_review,
-    build_assistant_settings_recovery_review,
-    build_assistant_signal_path_review,
-    build_assistant_stage_copy_review,
     build_chat_geometry_review,
     required_assistant_screenshot_failures,
     validate_assistant_payload,
@@ -181,35 +158,6 @@ from XBrainLab.ui.chat.presentation import (
 from XBrainLab.ui.chat.suggestion_card import AssistantSuggestionCard
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 from XBrainLab.ui.main_window import MainWindow
-
-__all__ = (
-    "ASSISTANT_BLOCKED_REQUEST",
-    "ASSISTANT_CLARIFICATION_REQUEST",
-    "ASSISTANT_ERROR_REQUEST",
-    "ASSISTANT_EVIDENCE_CONTRACT_VERSION",
-    "ASSISTANT_NARROW_DOCK_WIDTH",
-    "ASSISTANT_NORMAL_REQUEST",
-    "ASSISTANT_PROCESSING_REQUEST",
-    "ASSISTANT_RAW_TRACEBACK",
-    "ASSISTANT_RECOVERY_REQUEST",
-    "ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS",
-    "ASSISTANT_REQUIRED_SCREENSHOTS",
-    "ASSISTANT_STANDARD_DOCK_WIDTH",
-    "ASSISTANT_SUCCESS_REQUEST",
-    "build_assistant_claim_contract_review",
-    "build_assistant_dock_contract_review",
-    "build_assistant_error_contract_review",
-    "build_assistant_full_window_contract_review",
-    "build_assistant_interaction_contract_review",
-    "build_assistant_notice_contract_review",
-    "build_assistant_processing_contract_review",
-    "build_assistant_runtime_contract_review",
-    "build_assistant_settings_recovery_review",
-    "build_assistant_signal_path_review",
-    "build_assistant_stage_copy_review",
-    "chat_panel_geometry",
-    "install_walkthrough_assistant",
-)
 
 try:
     import resource
@@ -455,7 +403,7 @@ def publish_artifact_run(
         destination.parent.mkdir(parents=True, exist_ok=True)
         published = _relocate_artifact_payload(candidate, publication_dir, destination)
         write_artifacts(publication_dir, published)
-        _replace_artifact_directory(publication_dir, destination, run_id=run_id)
+        replace_capture_directory(publication_dir, destination)
     finally:
         shutil.rmtree(publication_dir, ignore_errors=True)
     payload.clear()
@@ -481,11 +429,11 @@ def _relocate_artifact_payload(
     def relocate(value: Any) -> Any:
         if isinstance(value, dict):
             return {key: relocate(item) for key, item in value.items()}
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [relocate(item) for item in value]
-        if isinstance(value, tuple):
-            return [relocate(item) for item in value]
-        if isinstance(value, str) and value.startswith(source_prefix):
+        if isinstance(value, str) and (
+            value == source_prefix or value.startswith(source_prefix + os.sep)
+        ):
             return destination_prefix + value[len(source_prefix) :]
         return value
 
@@ -574,27 +522,6 @@ def _copy_artifact_publication(
         shutil.rmtree(publication_dir)
     shutil.copytree(staging_dir, publication_dir)
     return publication_dir
-
-
-def _replace_artifact_directory(
-    staging_dir: Path,
-    destination: Path,
-    *,
-    run_id: str,
-) -> None:
-    backup = destination.parent / f".{destination.name}-backup-{run_id}"
-    if backup.exists():
-        shutil.rmtree(backup)
-    if destination.exists():
-        destination.replace(backup)
-    try:
-        staging_dir.replace(destination)
-    except Exception:
-        if backup.exists() and not destination.exists():
-            backup.replace(destination)
-        raise
-    if backup.exists():
-        shutil.rmtree(backup)
 
 
 @contextmanager
