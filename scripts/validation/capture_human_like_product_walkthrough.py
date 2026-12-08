@@ -39,6 +39,7 @@ assert_active_checkout_import(ROOT)
 
 from PIL import Image, ImageStat
 from PyQt6.QtCore import (
+    QEventLoop,
     QPoint,
     QRect,
     QSize,
@@ -527,6 +528,8 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
     started_at = time.monotonic()
     frame_readiness: dict[Path, dict[str, object]] = {}
     result: dict[str, Any] = {"payload": None}
+    capture_loop = QEventLoop()
+    existing_windows = set(app.topLevelWidgets())
 
     def run() -> None:
         try:
@@ -548,6 +551,8 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
         finally:
             try:
                 for widget in tuple(app.topLevelWidgets()):
+                    if widget in existing_windows:
+                        continue
                     try:
                         # MainWindow teardown closes owned PyQtGraph widgets.
                         # Qt may retain those wrappers in this snapshot briefly;
@@ -562,11 +567,11 @@ def capture_walkthrough(app: QApplication, output_dir: Path) -> dict[str, Any]:
                         # A parent window may already have deleted the wrapper.
                         continue
             finally:
-                app.quit()
+                capture_loop.quit()
 
     with walkthrough_recipe_source(output_dir) as source_dir:
         QTimer.singleShot(1000, run)
-        app.exec()
+        capture_loop.exec()
         payload = _redact_capture_source(result["payload"], source_dir)
     if not isinstance(payload, dict):
         return {

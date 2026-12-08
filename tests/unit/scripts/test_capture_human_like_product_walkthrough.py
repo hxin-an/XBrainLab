@@ -1115,11 +1115,18 @@ def test_capture_named_settles_layout_before_recording(qtbot, tmp_path) -> None:
     assert result.endswith(SCREENSHOT_NAMES["assistant_failed"])
 
 
-def test_only_current_run_captures_supply_frame_readiness(qapp, tmp_path, monkeypatch):
+def test_only_current_run_captures_supply_frame_readiness(
+    qapp, qtbot, tmp_path, monkeypatch
+):
+    caller_window = QWidget()
+    qtbot.addWidget(caller_window)
+    caller_window.show()
     measured_keys = iter(("main_initial", "dataset_page", "main_initial"))
+    captured_widgets = []
 
     def capture_one_widget(_app, output_dir, _source_dir, frame_readiness):
         widget = QLabel("Walkthrough screenshot")
+        captured_widgets.append(widget)
         widget.resize(300, 100)
         widget.show()
         key = next(measured_keys)
@@ -1148,6 +1155,14 @@ def test_only_current_run_captures_supply_frame_readiness(qapp, tmp_path, monkey
     # The same filename qualifies again once this run measures its two frames.
     third = walkthrough_module.capture_walkthrough(qapp, tmp_path)["ui_quality_review"]
     assert third["frame_readiness_coverage"]
+    assert caller_window.isVisible()
+    assert all(not widget.isVisible() for widget in captured_widgets)
+
+    # The caller still owns a working Qt event loop after the final capture.
+    timer = QTimer()
+    timer.setSingleShot(True)
+    with qtbot.waitSignal(timer.timeout, timeout=500):
+        timer.start(0)
 
 
 def test_capture_frame_readiness_rejects_large_local_unpainted_region(tmp_path) -> None:
