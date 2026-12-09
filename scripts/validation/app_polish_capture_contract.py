@@ -160,10 +160,6 @@ def validate_app_polish_evidence(
     expected_surfaces: Sequence[str] = APP_POLISH_SURFACES,
 ) -> tuple[bool, str]:
     """Reject missing, stale, tampered, or semantically inconsistent evidence."""
-    if refresh_source_identity and current_source_identity is not None:
-        return False, "Current source identity override cannot bypass refresh."
-    if not refresh_source_identity and current_source_identity is None:
-        return False, "Disabled source refresh requires an explicit current identity."
     if payload.get("schema_version") != SCHEMA_VERSION:
         return False, "App-polish schema version is missing or unsupported."
     if payload.get("artifact_type") != ARTIFACT_TYPE:
@@ -179,48 +175,24 @@ def validate_app_polish_evidence(
     ):
         return False, "App-polish capture did not use the formal application theme."
 
-    ok, reason = _validate_timestamp(
-        payload.get("generated_at_utc"),
+    ok, reason = validate_capture_provenance(
+        payload,
+        artifact_name="App-polish",
         now=now,
         max_age=max_age,
+        refresh_source_identity=refresh_source_identity,
+        current_source_identity=current_source_identity,
     )
     if not ok:
         return ok, reason
-    ok, reason = _validate_source_identity(
-        payload.get("source_identity"),
-        refresh=refresh_source_identity,
-        current_identity=current_source_identity,
+    selected, reason = selected_capture_surfaces(
+        payload.get("capture_scope"),
+        expected_surfaces,
+        require_complete=require_complete,
+        artifact_name="App-polish",
     )
-    if not ok:
-        return ok, reason
-    ok, reason = _validate_capture_session(
-        payload.get("capture_session"),
-        generated_at=payload.get("generated_at_utc"),
-        source_identity=payload.get("source_identity"),
-    )
-    if not ok:
-        return ok, reason
-
-    scope = _mapping(payload.get("capture_scope"))
-    expected = _string_list(scope.get("expected_surfaces"))
-    selected = _string_list(scope.get("selected_surfaces"))
-    canonical_expected = list(dict.fromkeys(map(str, expected_surfaces)))
-    if expected != canonical_expected:
-        return (
-            False,
-            "App-polish expected surfaces do not match the canonical surface inventory.",
-        )
-    if not expected or len(expected) != len(set(expected)):
-        return False, "App-polish expected surface list is missing or duplicated."
-    if not selected or len(selected) != len(set(selected)):
-        return False, "App-polish selected surface list is missing or duplicated."
-    if any(name not in expected for name in selected):
-        return False, "App-polish selected surfaces are outside the capture contract."
-    complete = selected == expected
-    if bool(scope.get("complete")) is not complete:
-        return False, "App-polish capture completeness flag is inconsistent."
-    if require_complete and not complete:
-        return False, "App-polish evidence is a partial capture, not current evidence."
+    if reason:
+        return False, reason
 
     screenshots = _mapping(payload.get("screenshots"))
     contracts = _mapping(payload.get("surface_contracts"))
@@ -230,7 +202,9 @@ def validate_app_polish_evidence(
         return False, "App-polish surface contracts do not match selected surfaces."
     root = output_dir.expanduser().resolve()
     for filename in selected:
-        ok, reason = _validate_screenshot(root, filename, screenshots.get(filename))
+        ok, reason = validate_source_bound_screenshot(
+            root, filename, screenshots.get(filename), artifact_name="App-polish"
+        )
         if not ok:
             return ok, reason
         ok, reason = _validate_surface_contract(filename, contracts.get(filename))
@@ -246,41 +220,82 @@ def validate_app_polish_evidence(
     return True, ""
 
 
-def _validate_timestamp(
-    value: object,
+def selected_capture_surfaces(
+    scope: object,
+    expected_surfaces: Sequence[str],
     *,
+    require_complete: bool,
+    artifact_name: str,
+) -> tuple[list[str], str]:
+    declaration = _mapping(scope)
+    expected = _string_list(declaration.get("expected_surfaces"))
+    selected = _string_list(declaration.get("selected_surfaces"))
+    if expected != list(dict.fromkeys(map(str, expected_surfaces))):
+        return (
+            [],
+            f"{artifact_name} expected surfaces do not match the canonical surface inventory.",
+        )
+    if not expected:
+        return [], f"{artifact_name} expected surface list is missing."
+    if not selected or len(selected) != len(set(selected)):
+        return [], f"{artifact_name} selected surface list is missing or duplicated."
+    if any(name not in expected for name in selected):
+        return (
+            [],
+            f"{artifact_name} selected surfaces are outside the capture contract.",
+        )
+    complete = selected == expected
+    if declaration.get("complete") is not complete:
+        return [], f"{artifact_name} capture completeness flag is inconsistent."
+    if require_complete and not complete:
+        return (
+            [],
+            f"{artifact_name} evidence is a partial capture, not current evidence.",
+        )
+    return selected, ""
+
+
+def validate_capture_provenance(
+    payload: Mapping[str, Any],
+    *,
+    artifact_name: str,
     now: datetime | None,
     max_age: timedelta | None,
+    refresh_source_identity: bool,
+    current_source_identity: Mapping[str, Any] | None,
 ) -> tuple[bool, str]:
-    text = str(value or "")
-    if not text:
-        return False, "App-polish UTC timestamp is missing."
+    if refresh_source_identity and current_source_identity is not None:
+        return False, "Current source identity override cannot bypass refresh."
+    if not refresh_source_identity and current_source_identity is None:
+        return False, "Disabled source refresh requires an explicit current identity."
+    timestamp = str(payload.get("generated_at_utc") or "")
+    if not timestamp:
+        return False, f"{artifact_name} UTC timestamp is missing."
     try:
-        generated_at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        generated_at = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     except ValueError:
-        return False, "App-polish UTC timestamp is invalid."
+        return False, f"{artifact_name} UTC timestamp is invalid."
     if generated_at.tzinfo is None or generated_at.utcoffset() != timedelta(0):
-        return False, "App-polish timestamp is not UTC."
+        return False, f"{artifact_name} timestamp is not UTC."
     current = (now or datetime.now(UTC)).astimezone(UTC)
-    generated_at = generated_at.astimezone(UTC)
     if generated_at > current + _FUTURE_TOLERANCE:
-        return False, "App-polish timestamp is implausibly in the future."
+        return False, f"{artifact_name} timestamp is implausibly in the future."
     if max_age is not None and current - generated_at > max_age:
-        return False, "App-polish evidence timestamp is stale."
-    return True, ""
-
-
-def _validate_capture_session(
-    value: object,
-    *,
-    generated_at: object,
-    source_identity: object,
-) -> tuple[bool, str]:
+        return False, f"{artifact_name} evidence timestamp is stale."
+    ok, reason = validate_source_identity(
+        payload.get("source_identity"),
+        expected_repo_root=ROOT,
+        refresh=refresh_source_identity,
+        current_identity=current_source_identity,
+        artifact_name=artifact_name,
+    )
+    if not ok:
+        return ok, reason
     return validate_source_bound_capture_session(
-        value,
-        generated_at=generated_at,
-        source_identity=source_identity,
-        artifact_name="App-polish",
+        payload.get("capture_session"),
+        generated_at=timestamp,
+        source_identity=payload.get("source_identity"),
+        artifact_name=artifact_name,
     )
 
 
@@ -365,49 +380,6 @@ def validate_source_bound_capture_session(
             f"{artifact_name} capture completion is not bound to one source identity.",
         )
     return True, ""
-
-
-def _validate_source_identity(
-    value: object,
-    *,
-    refresh: bool,
-    current_identity: Mapping[str, Any] | None,
-) -> tuple[bool, str]:
-    return validate_source_bound_identity(
-        value,
-        refresh=refresh,
-        current_identity=current_identity,
-        artifact_name="App-polish",
-    )
-
-
-def validate_source_bound_identity(
-    value: object,
-    *,
-    refresh: bool,
-    current_identity: Mapping[str, Any] | None,
-    artifact_name: str,
-) -> tuple[bool, str]:
-    return validate_source_identity(
-        value,
-        expected_repo_root=ROOT,
-        refresh=refresh,
-        current_identity=current_identity,
-        artifact_name=artifact_name,
-    )
-
-
-def _validate_screenshot(
-    root: Path,
-    filename: str,
-    value: object,
-) -> tuple[bool, str]:
-    return validate_source_bound_screenshot(
-        root,
-        filename,
-        value,
-        artifact_name="App-polish",
-    )
 
 
 def validate_source_bound_screenshot(

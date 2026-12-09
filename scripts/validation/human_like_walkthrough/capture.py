@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -225,6 +226,11 @@ def _chat_phase(
     }
 
 
+PhaseNotes = dict[str, Any] | Callable[[], dict[str, Any]]
+CapturePhase = Callable[[str, PhaseNotes], dict[str, Any]]
+CaptureScreenshot = Callable[[QWidget, str], str]
+
+
 def run_assistant_walkthrough(
     app: QApplication,
     window: Any,
@@ -251,6 +257,22 @@ def run_assistant_walkthrough(
             raise RuntimeError("ChatPanel was not initialized.")
 
         controller = install_walkthrough_assistant(manager)
+
+        def capture_screenshot(target: QWidget, key: str) -> str:
+            screenshot = dependencies.capture_named(target, output_dir, key)
+            screenshots[key] = screenshot
+            return screenshot
+
+        capture_phase = partial(
+            _capture_phase,
+            dock=dock,
+            panel=panel,
+            service=service,
+            controller=controller,
+            phases=phases,
+            capture_screenshot=capture_screenshot,
+            dependencies=dependencies,
+        )
         open_close_states = _exercise_open_close(app, dock)
         set_assistant_dock_width(
             app,
@@ -264,15 +286,11 @@ def run_assistant_walkthrough(
             app,
             manager,
             controller,
-            dock,
             panel,
-            service,
-            screenshots,
-            phases,
-            output_dir,
             open_close_states,
             settings_isolation,
-            dependencies,
+            capture_phase,
+            capture_screenshot,
         )
     _capture_request_states(
         app,
@@ -281,11 +299,10 @@ def run_assistant_walkthrough(
         dock,
         panel,
         service,
-        screenshots,
-        phases,
-        output_dir,
         tool_transcript,
         dependencies,
+        capture_phase,
+        capture_screenshot,
     )
     _capture_narrow_layout(
         app,
@@ -293,11 +310,8 @@ def run_assistant_walkthrough(
         controller,
         dock,
         panel,
-        service,
-        screenshots,
-        phases,
-        output_dir,
         dependencies,
+        capture_phase,
     )
 
     visible_messages = [message.__dict__ for message in collect_visible_messages(panel)]
@@ -339,73 +353,40 @@ def _capture_runtime_states(
     app: QApplication,
     manager: Any,
     controller: WalkthroughAssistantController,
-    dock: QWidget,
     panel: QWidget,
-    service: Any,
-    screenshots: dict[str, str],
-    phases: list[dict[str, Any]],
-    output_dir: Path,
     open_close_states: list[dict[str, Any]],
     settings_isolation: AssistantSettingsIsolation,
-    dependencies: AssistantCaptureDependencies,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
 ) -> None:
     controller.publish_runtime("idle")
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_runtime_idle",
         {"assistant_runtime": assistant_runtime_evidence(panel)},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     controller.publish_runtime("loading")
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_runtime_loading",
         {"assistant_runtime": assistant_runtime_evidence(panel)},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     controller.publish_runtime_failure()
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_runtime_failed",
         {"assistant_runtime": assistant_runtime_evidence(panel)},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     _drive_settings_recovery(
         app,
-        manager,
         controller,
-        dock,
         panel,
-        service,
-        screenshots,
-        phases,
-        output_dir,
         settings_isolation,
-        dependencies,
+        capture_phase,
+        capture_screenshot,
     )
     controller.complete_model_switch()
     app.processEvents()
@@ -426,47 +407,26 @@ def _capture_runtime_states(
         )
     manager.start_new_conversation()
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_runtime_ready",
         {
             "assistant_runtime": assistant_runtime_evidence(panel),
             "assistant_settings_recovery": settings_isolation.evidence,
         },
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
-    _capture_phase(
+    capture_phase(
         "assistant_empty_state",
         {"open_close": open_close_states},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
 
 def _drive_settings_recovery(
     app: QApplication,
-    manager: Any,
     controller: WalkthroughAssistantController,
-    dock: QWidget,
     panel: Any,
-    service: Any,
-    screenshots: dict[str, str],
-    phases: list[dict[str, Any]],
-    output_dir: Path,
     isolation: AssistantSettingsIsolation,
-    dependencies: AssistantCaptureDependencies,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
 ) -> None:
     """Open, capture, and save the real Assistant Settings dialog."""
     evidence = isolation.evidence
@@ -527,13 +487,9 @@ def _drive_settings_recovery(
         evidence["selected_model"] = str(dialog.local_model_combo.currentData() or "")
         evidence["selected_model_label"] = dialog.local_model_combo.currentText()
         evidence["controlled_temperature"] = dialog.temperature_spin.value()
-        screenshot = dependencies.capture_named(
-            dialog,
-            output_dir,
-            "assistant_settings",
+        evidence["settings_screenshot"] = capture_screenshot(
+            dialog, "assistant_settings"
         )
-        screenshots["assistant_settings"] = screenshot
-        evidence["settings_screenshot"] = screenshot
         if not dialog.btn_activate.isEnabled():
             callback_error.append("Assistant Settings Activate button was not enabled.")
             dialog.reject()
@@ -568,20 +524,12 @@ def _drive_settings_recovery(
     evidence["runtime_sequence"] = _runtime_sequence_since_failure(controller)
     if evidence["runtime_sequence"] != ["failed", "loading"]:
         raise RuntimeError("Settings save did not trigger assistant loading.")
-    _capture_phase(
+    capture_phase(
         "assistant_runtime_recovery_loading",
         {
             "assistant_runtime": assistant_runtime_evidence(panel),
             "assistant_settings_recovery": evidence,
         },
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
 
@@ -592,25 +540,16 @@ def _capture_request_states(
     dock: QWidget,
     panel: Any,
     service: Any,
-    screenshots: dict[str, str],
-    phases: list[dict[str, Any]],
-    output_dir: Path,
     tool_transcript: list[dict[str, Any]],
     dependencies: AssistantCaptureDependencies,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
 ) -> None:
     drive_assistant_request(manager, ASSISTANT_NORMAL_REQUEST)
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_normal_message",
         {"outcome": "normal_response"},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     drive_assistant_request(
@@ -619,29 +558,14 @@ def _capture_request_states(
         expect_processing=True,
     )
     app.processEvents()
-    processing_screenshot = _capture_screenshot(
-        dock,
-        output_dir,
-        ASSISTANT_PHASE_SCREENSHOTS["assistant_processing_state"],
-        screenshots,
-        dependencies,
-    )
-    processing_phase = _chat_phase(
+    processing_phase = capture_phase(
         "assistant_processing_state",
-        processing_screenshot,
-        panel,
-        service,
-        {
+        lambda: {
             "assistant_processing": assistant_processing_evidence(
-                panel,
-                controller_processing=manager.chat_controller.is_processing,
+                panel, controller_processing=manager.chat_controller.is_processing
             )
         },
-        dock=dock,
-        controller=controller,
-        dependencies=dependencies,
     )
-    phases.append(processing_phase)
 
     stop_message_start = len(manager.chat_controller.messages)
     click_assistant_control(cast(QWidget, panel.send_btn))
@@ -665,7 +589,7 @@ def _capture_request_states(
         controller_processing=manager.chat_controller.is_processing,
     )
     processing_phase["notes"]["restored_state"] = restored
-    _capture_phase(
+    capture_phase(
         "assistant_idle_after_stop",
         {
             "assistant_idle": restored,
@@ -673,49 +597,25 @@ def _capture_request_states(
                 "terminal_messages": stop_terminal_messages,
             },
         },
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     drive_assistant_request(manager, ASSISTANT_CLARIFICATION_REQUEST)
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_missing_input_clarification",
         {"clarification": "ambiguous workflow request"},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     blocked_result = service.execute(NewSessionCommand())
     tool_transcript.append(dependencies.command_summary(blocked_result))
     drive_assistant_request(manager, ASSISTANT_BLOCKED_REQUEST)
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_blocked_command",
         {
             "blocked_reason": "active workflow replacement boundary",
             "blocked_command": dependencies.command_summary(blocked_result),
         },
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     query_state = service.execute(QueryStateCommand())
@@ -726,7 +626,7 @@ def _capture_request_states(
     )
     drive_assistant_request(manager, ASSISTANT_SUCCESS_REQUEST)
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_successful_tool_result",
         {
             "query_state": dependencies.command_summary(query_state),
@@ -736,29 +636,13 @@ def _capture_request_states(
                 "response_text": state_response.text,
             },
         },
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     drive_assistant_request(manager, ASSISTANT_ERROR_REQUEST)
     app.processEvents()
-    _capture_phase(
+    capture_phase(
         "assistant_sanitized_error",
         {"assistant_error": assistant_error_evidence(panel)},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     _capture_confirmation_interactions(
@@ -767,11 +651,8 @@ def _capture_request_states(
         controller,
         dock,
         panel,
-        service,
-        screenshots,
-        phases,
-        output_dir,
-        dependencies,
+        capture_phase,
+        capture_screenshot,
     )
 
 
@@ -781,11 +662,8 @@ def _capture_narrow_layout(
     controller: WalkthroughAssistantController,
     dock: QWidget,
     panel: QWidget,
-    service: Any,
-    screenshots: dict[str, str],
-    phases: list[dict[str, Any]],
-    output_dir: Path,
     dependencies: AssistantCaptureDependencies,
+    capture_phase: CapturePhase,
 ) -> None:
     controller.publish_runtime("idle")
     app.processEvents()
@@ -797,21 +675,13 @@ def _capture_narrow_layout(
         ASSISTANT_NARROW_DOCK_WIDTH,
         settle_widget_for_capture=dependencies.settle_widget_for_capture,
     )
-    _capture_phase(
+    capture_phase(
         "assistant_narrow_panel",
         {
             "width": window.width(),
             "dock_width": dock.width(),
             "assistant_runtime": assistant_runtime_evidence(panel),
         },
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
     controller.publish_runtime("ready")
     app.processEvents()
@@ -832,11 +702,8 @@ def _capture_confirmation_interactions(
     controller: WalkthroughAssistantController,
     dock: QWidget,
     panel: Any,
-    service: Any,
-    screenshots: dict[str, str],
-    phases: list[dict[str, Any]],
-    output_dir: Path,
-    dependencies: AssistantCaptureDependencies,
+    capture_phase: CapturePhase,
+    capture_screenshot: CaptureScreenshot,
 ) -> None:
     """Exercise production manager routing for cancel, confirm, and UI handoff."""
 
@@ -899,13 +766,9 @@ def _capture_confirmation_interactions(
             ),
         }
         if scenario_name == "confirmed":
-            screenshot = dependencies.capture_named(
-                dock,
-                output_dir,
-                "assistant_confirmation_card",
+            card_state["screenshot"] = capture_screenshot(
+                dock, "assistant_confirmation_card"
             )
-            screenshots["assistant_confirmation_card"] = screenshot
-            card_state["screenshot"] = screenshot
 
         decision_button = card.primary_button if approved else card.secondary_button
         with observe_assistant_turn_completion(manager):
@@ -951,17 +814,9 @@ def _capture_confirmation_interactions(
         decision="cancelled",
         scenario_name="cancelled",
     )
-    _capture_phase(
+    capture_phase(
         "assistant_confirmation_cancelled",
         {"assistant_interaction": cancelled},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     confirmed = card_decision(
@@ -970,17 +825,9 @@ def _capture_confirmation_interactions(
         decision="confirmed",
         scenario_name="confirmed",
     )
-    _capture_phase(
+    capture_phase(
         "assistant_confirmation_confirmed",
         {"assistant_interaction": confirmed},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
     )
 
     scenario_start_count = reset_scenario("handoff")
@@ -1052,61 +899,39 @@ def _capture_confirmation_interactions(
         "scenario_isolated": scenario_start_count == 0,
         "main_window_handoff": main_window_handoff,
     }
-    _capture_phase(
+    capture_phase(
         "assistant_existing_ui_handoff",
         {"assistant_interaction": handoff},
-        dock=dock,
-        panel=panel,
-        service=service,
-        controller=controller,
-        screenshots=screenshots,
-        phases=phases,
-        output_dir=output_dir,
-        dependencies=dependencies,
-        capture_target=main_window,
     )
 
 
 def _capture_phase(
     phase_name: str,
-    notes: dict[str, Any],
+    notes: PhaseNotes,
     *,
     dock: QWidget,
     panel: QWidget,
     service: Any,
     controller: WalkthroughAssistantController,
-    screenshots: dict[str, str],
     phases: list[dict[str, Any]],
-    output_dir: Path,
+    capture_screenshot: CaptureScreenshot,
     dependencies: AssistantCaptureDependencies,
-    capture_target: QWidget | None = None,
-) -> None:
+) -> dict[str, Any]:
     screenshot_key = ASSISTANT_PHASE_SCREENSHOTS[phase_name]
-    phase_notes = dict(notes)
-    screenshot = _capture_screenshot(
-        capture_target if capture_target is not None else dock,
-        output_dir,
-        screenshot_key,
-        screenshots,
-        dependencies,
-    )
     full_window_key = ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.get(phase_name)
+    main_window = dock.window()
+    if full_window_key and (
+        not isinstance(main_window, QWidget) or main_window is dock
+    ):
+        raise RuntimeError(f"{phase_name} cannot capture its owning full main window.")
+    target = main_window if full_window_key == screenshot_key else dock
+    screenshot = capture_screenshot(target, screenshot_key)
+    phase_notes = dict(notes() if callable(notes) else notes)
     if full_window_key is not None:
-        main_window = dock.window()
-        if not isinstance(main_window, QWidget) or main_window is dock:
-            raise RuntimeError(
-                f"{phase_name} cannot capture its owning full main window."
-            )
         full_window_screenshot = (
             screenshot
-            if capture_target is main_window and screenshot_key == full_window_key
-            else _capture_screenshot(
-                main_window,
-                output_dir,
-                full_window_key,
-                screenshots,
-                dependencies,
-            )
+            if target is main_window
+            else capture_screenshot(main_window, full_window_key)
         )
         workflow_status = _observed_full_window_status(phase_name, phase_notes)
         main_window_state = assistant_main_window_evidence(
@@ -1127,18 +952,18 @@ def _capture_phase(
                 evaluation_plot_readability_evidence(main_window)
             )
         phase_notes["assistant_main_window"] = main_window_state
-    phases.append(
-        _chat_phase(
-            phase_name,
-            screenshot,
-            panel,
-            service,
-            phase_notes,
-            dock=dock,
-            controller=controller,
-            dependencies=dependencies,
-        )
+    row = _chat_phase(
+        phase_name,
+        screenshot,
+        panel,
+        service,
+        phase_notes,
+        dock=dock,
+        controller=controller,
+        dependencies=dependencies,
     )
+    phases.append(row)
+    return row
 
 
 def _observed_full_window_status(
@@ -1172,15 +997,3 @@ def _observed_full_window_status(
             else "not_ready"
         )
     return "unknown"
-
-
-def _capture_screenshot(
-    target: QWidget,
-    output_dir: Path,
-    screenshot_key: str,
-    screenshots: dict[str, str],
-    dependencies: AssistantCaptureDependencies,
-) -> str:
-    screenshot = dependencies.capture_named(target, output_dir, screenshot_key)
-    screenshots[screenshot_key] = screenshot
-    return screenshot

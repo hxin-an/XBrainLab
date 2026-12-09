@@ -11,8 +11,8 @@ from typing import Any
 from scripts.validation.app_polish_capture_contract import (
     SCHEMA_VERSION,
     build_source_bound_capture_session,
-    validate_source_bound_capture_session,
-    validate_source_bound_identity,
+    selected_capture_surfaces,
+    validate_capture_provenance,
     validate_source_bound_screenshot,
 )
 from scripts.validation.capture_artifacts import (
@@ -94,10 +94,6 @@ def validate_data_import_capture_manifest(
     current_source_identity: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Reject stale source, partial canonical, or tampered Data Import evidence."""
-    if refresh_source_identity and current_source_identity is not None:
-        return False, "Current source identity override cannot bypass refresh."
-    if not refresh_source_identity and current_source_identity is None:
-        return False, "Disabled source refresh requires an explicit current identity."
     if payload.get("schema_version") != SCHEMA_VERSION:
         return False, "Data Import capture schema version is missing or unsupported."
     if payload.get("artifact_type") != ARTIFACT_TYPE:
@@ -115,48 +111,24 @@ def validate_data_import_capture_manifest(
     ):
         return False, "Data Import capture environment is incomplete."
 
-    ok, reason = _validate_timestamp(
-        payload.get("generated_at_utc"), now=now, max_age=max_age
-    )
-    if not ok:
-        return ok, reason
-    ok, reason = validate_source_bound_identity(
-        payload.get("source_identity"),
-        refresh=refresh_source_identity,
-        current_identity=current_source_identity,
+    ok, reason = validate_capture_provenance(
+        payload,
         artifact_name="Data Import capture",
+        now=now,
+        max_age=max_age,
+        refresh_source_identity=refresh_source_identity,
+        current_source_identity=current_source_identity,
     )
     if not ok:
         return ok, reason
-    ok, reason = validate_source_bound_capture_session(
-        payload.get("capture_session"),
-        generated_at=payload.get("generated_at_utc"),
-        source_identity=payload.get("source_identity"),
-        artifact_name="Data Import capture",
+    selected, reason = selected_capture_surfaces(
+        payload.get("capture_scope"),
+        expected_surfaces,
+        require_complete=require_complete,
+        artifact_name="Data Import",
     )
-    if not ok:
-        return ok, reason
-
-    scope = _mapping(payload.get("capture_scope"))
-    expected = _string_list(scope.get("expected_surfaces"))
-    selected = _string_list(scope.get("selected_surfaces"))
-    canonical = list(dict.fromkeys(map(str, expected_surfaces)))
-    if expected != canonical:
-        return (
-            False,
-            "Data Import expected surfaces do not match the canonical inventory.",
-        )
-    if not expected or len(expected) != len(set(expected)):
-        return False, "Data Import expected surface list is missing or duplicated."
-    if not selected or len(selected) != len(set(selected)):
-        return False, "Data Import selected surface list is missing or duplicated."
-    if any(filename not in expected for filename in selected):
-        return False, "Data Import selected surfaces are outside the capture contract."
-    complete = selected == expected
-    if bool(scope.get("complete")) is not complete:
-        return False, "Data Import capture completeness flag is inconsistent."
-    if require_complete and not complete:
-        return False, "Data Import evidence is a partial capture, not current evidence."
+    if reason:
+        return False, reason
 
     screenshots = _mapping(payload.get("screenshots"))
     if set(screenshots) != set(selected):
@@ -190,29 +162,5 @@ def _screenshot_metadata(root: Path, filename: str) -> dict[str, Any]:
     return metadata
 
 
-def _validate_timestamp(
-    value: object,
-    *,
-    now: datetime | None,
-    max_age: timedelta | None,
-) -> tuple[bool, str]:
-    try:
-        generated = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
-    except ValueError:
-        return False, "Data Import capture UTC timestamp is invalid."
-    if generated.tzinfo is None or generated.utcoffset() != timedelta(0):
-        return False, "Data Import capture timestamp is not UTC."
-    current = (now or datetime.now(UTC)).astimezone(UTC)
-    if max_age is not None and current - generated.astimezone(UTC) > max_age:
-        return False, "Data Import capture evidence timestamp is stale."
-    return True, ""
-
-
 def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
-
-
-def _string_list(value: object) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        return []
-    return list(value)

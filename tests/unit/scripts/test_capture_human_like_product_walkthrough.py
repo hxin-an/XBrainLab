@@ -79,9 +79,6 @@ from scripts.validation.human_like_walkthrough.contract import (
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
     apply_review_choices,
-    pairing_rows,
-    source_event_field_matches,
-    tree_rows,
 )
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
@@ -894,7 +891,7 @@ def test_walkthrough_navigation_reaches_real_main_window_once(qtbot, test_app):
 
 
 def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation(
-    qtbot, test_app, monkeypatch, tmp_path
+    qtbot, test_app, monkeypatch
 ):
     test_app.init_agent()
     manager = test_app.agent_manager
@@ -921,12 +918,10 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
     monkeypatch.setattr(controller, "turn_finished", relay.received)
     captured = {}
 
-    def record_phase(name, notes, **_kwargs):
+    def record_phase(name, notes):
         captured[name] = notes["assistant_interaction"]
 
     # Isolate artifact IO, not the real card, desktop, or terminal routing.
-    monkeypatch.setattr(walkthrough_capture, "_capture_phase", record_phase)
-    dependencies = SimpleNamespace(capture_named=lambda *_args: "card.png")
     try:
         controller.publish_runtime("ready")
         assert manager.chat_dock is not None
@@ -939,11 +934,8 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
             controller,
             manager.chat_dock,
             manager.chat_panel,
-            None,
-            {},
-            [],
-            tmp_path,
-            dependencies,
+            record_phase,
+            lambda _target, _key: "card.png",
         )
 
         for name in (
@@ -2110,12 +2102,21 @@ def test_publishing_preserves_references_to_a_sibling_capture(tmp_path):
     }
 
 
+@pytest.mark.parametrize(
+    ("latest_path", "retained_dir"),
+    [
+        ("walkthrough", "walkthrough-runs"),
+        ("human-like-walkthrough-runs/current", "human-like-walkthrough-runs"),
+    ],
+)
 def test_failed_artifact_run_does_not_mix_with_latest_success(
     tmp_path,
+    latest_path,
+    retained_dir,
     source_identity_snapshot: Mapping[str, Any],
 ) -> None:
-    latest = tmp_path / "walkthrough"
-    latest.mkdir()
+    latest = tmp_path / latest_path
+    latest.mkdir(parents=True)
     (latest / "old.png").write_bytes(b"old-screenshot")
     (latest / "human-like-walkthrough.md").write_text("old report", encoding="utf-8")
     staging = tmp_path / ".walkthrough-staging-run-failed"
@@ -2138,7 +2139,7 @@ def test_failed_artifact_run_does_not_mix_with_latest_success(
         source_identity_at_completion=source_identity_snapshot,
     )
 
-    assert published == tmp_path / "walkthrough-runs" / "run-failed"
+    assert published == tmp_path / retained_dir / "run-failed"
     assert (latest / "old.png").read_bytes() == b"old-screenshot"
     assert (latest / "human-like-walkthrough.md").read_text(encoding="utf-8") == (
         "old report"
@@ -2280,38 +2281,6 @@ def test_failed_markdown_surfaces_manifest_fingerprint_and_dirty_evidence() -> N
 
     assert "working tree dirty: `True`" in rendered
     assert "source fingerprint: `source-sha256`" in rendered
-
-
-def test_failed_current_artifact_run_is_saved_beside_current(
-    tmp_path,
-    source_identity_snapshot: Mapping[str, Any],
-) -> None:
-    latest = tmp_path / "human-like-walkthrough-runs" / "current"
-    latest.mkdir(parents=True)
-    (latest / "old.png").write_bytes(b"old-screenshot")
-    staging = tmp_path / ".walkthrough-staging-run-failed"
-    staging.mkdir()
-    new_image = staging / "new.png"
-    new_image.write_bytes(b"new-screenshot")
-    payload = {
-        "status": "failed",
-        "screenshots": {"new": str(new_image)},
-        "phases": [],
-        "pass_fail_summary": {"passed": False},
-    }
-
-    published = publish_artifact_run(
-        staging_dir=staging,
-        output_dir=latest,
-        payload=payload,
-        run_id="run-failed",
-        source_identity_at_start=source_identity_snapshot,
-        source_identity_at_completion=source_identity_snapshot,
-    )
-
-    assert published == latest.parent / "run-failed"
-    assert (latest / "old.png").read_bytes() == b"old-screenshot"
-    assert (published / "new.png").read_bytes() == b"new-screenshot"
 
 
 def test_publication_keeps_nested_training_artifacts(
@@ -3451,192 +3420,54 @@ def test_resource_smoke_limited_introspection_is_visible_in_markdown() -> None:
     )
 
 
-def test_resource_smoke_rejects_unattributed_qthread() -> None:
+@pytest.mark.parametrize(
+    ("thread_names", "persistent_ids", "unexpected_ids"),
+    [
+        pytest.param(["QThread"], [], [21], id="unattributed-qthread"),
+        pytest.param(
+            ["cuda-EvtHandlr", "QThread"], [21], [22], id="qthread-with-cuda-marker"
+        ),
+        pytest.param(["ModelStatusProb"], [21], [], id="model-probe-descendant"),
+        pytest.param(
+            ["python", "cuda-EvtHandlr"], [22], [21], id="ambiguous-python-poller"
+        ),
+        pytest.param(
+            ["cuda-EvtHandlr", *(f"pt_autograd_{i}" for i in range(22, 54))],
+            [],
+            list(range(21, 54)),
+            id="unbounded-cuda-pool",
+        ),
+    ],
+)
+def test_cuda_runtime_does_not_hide_unattributed_or_unbounded_threads(
+    thread_names, persistent_ids, unexpected_ids
+):
+    main = {"native_id": 10, "name": "python", "wait_channel": "0"}
+    extra = [
+        {"native_id": i, "name": name, "wait_channel": "do_sys_poll"}
+        for i, name in enumerate(thread_names, start=21)
+    ]
     summary = build_resource_smoke_summary(
         [
             _resource_sample(
                 "start",
                 os_ids=[10],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
+                os_thread_records=[main],
                 qt_max_threads=8,
                 cuda_runtime_initialized=False,
             ),
             _resource_sample(
                 "after_close",
-                os_ids=[10, 21],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    {
-                        "native_id": 21,
-                        "name": "QThread",
-                        "wait_channel": "do_sys_poll",
-                    },
-                ],
+                os_ids=[10, *(row["native_id"] for row in extra)],
+                os_thread_records=[main, *extra],
                 qt_max_threads=8,
                 cuda_runtime_initialized=True,
             ),
         ]
     )
-
-    assert summary["passed"] is False
-    assert summary["unexpected_extra_os_thread_ids"] == [21]
-
-
-def test_resource_smoke_rejects_qthread_even_when_cuda_markers_exist() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21, 22],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    {
-                        "native_id": 21,
-                        "name": "cuda-EvtHandlr",
-                        "wait_channel": "do_sys_poll",
-                    },
-                    {
-                        "native_id": 22,
-                        "name": "QThread",
-                        "wait_channel": "do_sys_poll",
-                    },
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=True,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is False
-    assert summary["persistent_runtime_os_thread_ids"] == [21]
-    assert summary["unexpected_extra_os_thread_ids"] == [22]
-
-
-def test_resource_smoke_accepts_explicit_model_probe_cuda_descendant() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    {
-                        "native_id": 21,
-                        "name": "ModelStatusProb",
-                        "wait_channel": "do_sys_poll",
-                    },
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=True,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == [21]
-    assert summary["unexpected_extra_os_thread_ids"] == []
-
-
-def test_resource_smoke_rejects_ambiguous_python_poll_thread() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21, 22],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    {
-                        "native_id": 21,
-                        "name": "python",
-                        "wait_channel": "do_sys_poll",
-                    },
-                    {
-                        "native_id": 22,
-                        "name": "cuda-EvtHandlr",
-                        "wait_channel": "do_sys_poll",
-                    },
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=True,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is False
-    assert summary["unexpected_extra_os_thread_ids"] == [21]
-    assert summary["persistent_runtime_os_thread_ids"] == [22]
-
-
-def test_resource_smoke_rejects_unbounded_cuda_runtime_thread_pool() -> None:
-    extra_ids = list(range(21, 54))
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=False,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, *extra_ids],
-                os_threads=1 + len(extra_ids),
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    *[
-                        {
-                            "native_id": native_id,
-                            "name": (
-                                "cuda-EvtHandlr"
-                                if native_id == extra_ids[0]
-                                else f"pt_autograd_{native_id}"
-                            ),
-                            "wait_channel": "do_sys_poll",
-                        }
-                        for native_id in extra_ids
-                    ],
-                ],
-                qt_max_threads=8,
-                cuda_runtime_initialized=True,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is False
-    assert summary["unexpected_extra_os_thread_ids"] == extra_ids
-    assert summary["persistent_runtime_os_thread_ids"] == []
+    assert summary["passed"] is (not unexpected_ids)
+    assert summary["persistent_runtime_os_thread_ids"] == persistent_ids
+    assert summary["unexpected_extra_os_thread_ids"] == unexpected_ids
 
 
 def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> None:
@@ -4012,45 +3843,6 @@ def test_dataset_page_geometry_includes_aggregate_info_table(qtbot) -> None:
     assert "aggregate_info" in geometry
     assert len(geometry["aggregate_info"]["rows"]) == 13
     assert geometry["aggregate_info"]["partial_visible_rows"] == []
-
-
-def test_apply_review_choices_uses_visible_file_pairing_controls(qtbot) -> None:
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result={
-            "source_path": "/tmp/source",
-            "eeg_files": [
-                "/tmp/source/sub-01_task-mi_run-1_raw.fif",
-                "/tmp/source/sub-01_task-mi_run-2_raw.fif",
-            ],
-            "label_carriers": ["/tmp/source/events.tsv"],
-        },
-        preview={"event_roles": {"trial_type": "class label candidate"}},
-        validation_decision={"decision": "needs_confirmation"},
-    )
-    qtbot.addWidget(dialog)
-
-    role_item = None
-    for index in range(dialog.event_tree.topLevelItemCount()):
-        item = dialog.event_tree.topLevelItem(index)
-        if item is not None and source_event_field_matches(item, "trial_type"):
-            role_item = item
-            break
-    assert role_item is not None
-    assert role_item.text(0) == "Trial type"
-    role_selector = dialog.event_tree.itemWidget(role_item, 2)
-    assert isinstance(role_selector, QComboBox)
-
-    apply_review_choices(dialog)
-
-    assert pairing_rows(dialog) == [
-        ["sub-01_task-mi_run-1_raw.fif", "Choose label file", "Needs label"],
-        ["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"],
-    ]
-    assert role_selector.currentData() == "class label candidate"
-    assert ["Trial type", "event use", "Class label candidate"] in tree_rows(
-        dialog.event_tree
-    )
 
 
 @pytest.mark.parametrize("other_value", ["right", "movement-artifact"])

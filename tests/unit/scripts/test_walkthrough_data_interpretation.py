@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
+import pytest
 from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -80,8 +81,10 @@ def test_source_projection_preserves_artifact_paths_and_scrubs_nested_fixture_ke
         assert "<walkthrough_recipe_bundle>" in clean["failure_reason"]
 
 
+@pytest.mark.parametrize("only_second_selected", [False, True])
 def test_apply_review_choices_only_changes_visible_matching_controls(
     qtbot,
+    only_second_selected,
 ) -> None:
     dialog = DataInterpretationPreviewDialog(
         parent=None,
@@ -94,9 +97,11 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
             "label_carriers": ["/tmp/source/events.tsv"],
         },
         preview={
-            "selected_eeg_files": [
-                "/tmp/source/sub-01_task-mi_run-2_raw.fif",
-            ],
+            **(
+                {"selected_eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"]}
+                if only_second_selected
+                else {}
+            ),
             "event_roles": {"trial_type": "class label candidate"},
         },
         validation_decision={"decision": "needs_confirmation"},
@@ -120,18 +125,25 @@ def test_apply_review_choices_only_changes_visible_matching_controls(
     visible_selector = dialog._eeg_label_widgets["sub-01_task-mi_run-2_raw.fif"]
     assert isinstance(visible_selector, QComboBox)
     assert visible_selector.currentData() == "/tmp/source/events.tsv"
-    assert pairing_rows(dialog) == [
-        ["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"],
-    ]
+    expected_rows = [["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"]]
+    if not only_second_selected:
+        expected_rows.insert(
+            0, ["sub-01_task-mi_run-1_raw.fif", "Choose label file", "Needs label"]
+        )
+    assert pairing_rows(dialog) == expected_rows
     label_choice = dialog.get_result()["choices"]["label_carrier_choices"][
         "/tmp/source/events.tsv"
     ]
-    assert "target_file" not in label_choice
+    if only_second_selected:
+        assert "target_file" not in label_choice
+    else:
+        assert Path(label_choice["target_file"]).name == "sub-01_task-mi_run-2_raw.fif"
     assert dialog.get_result()["choices"].get("selected_eeg_files") is None
     replay_choices = apply_review_choices(dialog)
-    assert replay_choices["selected_eeg_files"] == [
-        "/tmp/source/sub-01_task-mi_run-2_raw.fif"
-    ]
+    if only_second_selected:
+        assert replay_choices["selected_eeg_files"] == [
+            "/tmp/source/sub-01_task-mi_run-2_raw.fif"
+        ]
     assert role_selector.currentData() == "class label candidate"
     assert ["Trial type", "event use", "Class label candidate"] in tree_rows(
         dialog.event_tree

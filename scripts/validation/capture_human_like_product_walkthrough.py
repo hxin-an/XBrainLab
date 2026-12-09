@@ -645,6 +645,42 @@ def _run_walkthrough_steps(
     window.show()
     settle_window_geometry_for_capture(app, window, WINDOW_SIZE)
 
+    def execute(
+        command: Any,
+        *,
+        expected_publication_generation: int | None = None,
+    ) -> CommandResult:
+        """Record both artifact projections in execution order."""
+        result = service.execute(
+            command,
+            expected_publication_generation=expected_publication_generation,
+        )
+        command_results.append(sanitize(result.to_dict()))
+        tool_transcript.append(command_summary(result))
+        return result
+
+    def execute_candidate(
+        command: ValidateInterpretationCommand | ApplyInterpretationCommand,
+    ) -> tuple[CommandResult, dict[str, Any], int]:
+        """Observe one generation and verify the candidate before the next command."""
+        generation = service.get_view_publication().generation
+        result = execute(command, expected_publication_generation=generation)
+        payload_type = (
+            "validation_decision"
+            if isinstance(command, ValidateInterpretationCommand)
+            else "applied_interpretation"
+        )
+        payload = _required_command_payload(
+            result, expected_payload_type=payload_type, required_fields=(payload_type,)
+        )
+        detail = payload[payload_type]
+        identity = _required_payload_id(detail, "candidate_id", context=payload_type)
+        if identity != command.candidate_id:
+            raise RuntimeError(
+                f"{payload_type} returned candidate_id={identity!r}; expected {command.candidate_id!r}."
+            )
+        return result, detail, generation
+
     def capture_step(
         phase: str,
         *,
@@ -680,15 +716,11 @@ def _run_walkthrough_steps(
             "ui_geometry": dataset_page_geometry(window),
         },
     )
-    scan = execute_recorded(
-        service,
+    scan = execute(
         ScanSourceCommand(source_path=str(source_path), source_hint="file"),
-        command_results,
     )
-    preview = execute_recorded(
-        service,
+    preview = execute(
         PreviewInterpretationCommand(),
-        command_results,
         expected_publication_generation=service.get_view_publication().generation,
     )
     scan_payload = _required_command_payload(
@@ -706,13 +738,8 @@ def _run_walkthrough_steps(
         "candidate_id",
         context="initial interpretation preview",
     )
-    validation, validation_detail, _ = _execute_candidate_command(
-        service,
+    _, validation_detail, _ = execute_candidate(
         ValidateInterpretationCommand(candidate_id=preview_candidate_id),
-        command_results,
-    )
-    tool_transcript.extend(
-        command_summary(item) for item in [scan, preview, validation]
     )
 
     dialog = DataInterpretationPreviewDialog(
@@ -793,13 +820,11 @@ def _run_walkthrough_steps(
     dialog.close()
 
     reviewed_preview_generation = service.get_view_publication().generation
-    reviewed_preview = execute_recorded(
-        service,
+    reviewed_preview = execute(
         PreviewInterpretationCommand(
             scan_id=scan_payload["scan_result"]["scan_id"],
             choices=review_choices if isinstance(review_choices, dict) else {},
         ),
-        command_results,
         expected_publication_generation=reviewed_preview_generation,
     )
     reviewed_preview_payload = _required_command_payload(
@@ -813,24 +838,19 @@ def _run_walkthrough_steps(
         context="reviewed interpretation preview",
     )
     reviewed_validation, reviewed_validation_detail, reviewed_validation_generation = (
-        _execute_candidate_command(
-            service,
+        execute_candidate(
             ValidateInterpretationCommand(candidate_id=reviewed_candidate_id),
-            command_results,
         )
     )
     reviewed_validation_decision = str(reviewed_validation_detail.get("decision") or "")
-    apply_without_confirmation: CommandResult | None = None
     if reviewed_validation_decision == "blocked":
         raise RuntimeError(
             "Reviewed interpretation validation is blocked; do not apply the candidate."
         )
     if reviewed_validation_decision == "needs_confirmation":
         unconfirmed_apply_generation = service.get_view_publication().generation
-        apply_without_confirmation = execute_recorded(
-            service,
+        apply_without_confirmation = execute(
             ApplyInterpretationCommand(candidate_id=reviewed_candidate_id),
-            command_results,
             expected_publication_generation=unconfirmed_apply_generation,
         )
         unconfirmed_apply = {
@@ -856,12 +876,10 @@ def _run_walkthrough_steps(
             f"{reviewed_validation_decision or 'missing'}."
         )
     apply_confirmed, apply_confirmed_detail, reviewed_apply_generation = (
-        _execute_candidate_command(
-            service,
+        execute_candidate(
             ApplyInterpretationCommand(
                 candidate_id=reviewed_candidate_id, confirmed=True
             ),
-            command_results,
         )
     )
     reviewed_handoff = {
@@ -871,10 +889,8 @@ def _run_walkthrough_steps(
         "validation_publication_generation": reviewed_validation_generation,
         "apply_publication_generation": reviewed_apply_generation,
     }
-    save_recipe = execute_recorded(
-        service,
+    save_recipe = execute(
         SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        command_results,
     )
     if save_recipe.ok:
         recipe_copy = source_dir.parent / "recipe.tmp"
@@ -895,39 +911,12 @@ def _run_walkthrough_steps(
             "ui_geometry": dataset_page_geometry(window),
         },
     )
-    recipe_replay_reset = execute_recorded(
-        service,
+    recipe_replay_reset = execute(
         NewSessionCommand(confirmed=True),
-        command_results,
     )
-    if not recipe_replay_reset.ok:
-        raise RuntimeError(
-            "The reviewed import session could not be reset before recipe replay."
-        )
-    recipe_replay_fresh_session = {
-        "raw_loaded": bool(recipe_replay_reset.state.raw.loaded),
-        "preprocessed_available": bool(
-            recipe_replay_reset.state.preprocessed.available
-        ),
-        "epoch_exists": bool(recipe_replay_reset.state.epoch.exists),
-        "dataset_available": bool(recipe_replay_reset.state.dataset.available),
-        "has_applied_interpretation": bool(
-            recipe_replay_reset.state.interpretation.has_applied_interpretation
-        ),
-        "has_recipe": bool(recipe_replay_reset.state.interpretation.has_recipe),
-    }
-    if any(recipe_replay_fresh_session.values()):
-        retained_state = ", ".join(
-            name for name, present in recipe_replay_fresh_session.items() if present
-        )
-        raise RuntimeError(
-            "The fresh session retained prior workflow state before recipe replay: "
-            f"{retained_state}."
-        )
-    reload_recipe = execute_recorded(
-        service,
+    recipe_replay_fresh_session = _fresh_session_after_reset(recipe_replay_reset)
+    reload_recipe = execute(
         ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
-        command_results,
     )
     reload_payload = _required_command_payload(
         reload_recipe,
@@ -945,20 +934,12 @@ def _run_walkthrough_steps(
         context="reloaded interpretation preview",
     )
     reload_validation, reload_validation_detail, reload_validation_generation = (
-        _execute_candidate_command(
-            service,
+        execute_candidate(
             ValidateInterpretationCommand(candidate_id=reload_candidate_id),
-            command_results,
         )
     )
-    reload_apply, reload_apply_detail, reload_apply_generation = (
-        _execute_candidate_command(
-            service,
-            ApplyInterpretationCommand(
-                candidate_id=reload_candidate_id, confirmed=True
-            ),
-            command_results,
-        )
+    reload_apply, reload_apply_detail, reload_apply_generation = execute_candidate(
+        ApplyInterpretationCommand(candidate_id=reload_candidate_id, confirmed=True),
     )
     reload_handoff = {
         "candidate_id": reload_candidate_id,
@@ -967,21 +948,6 @@ def _run_walkthrough_steps(
         "validation_publication_generation": reload_validation_generation,
         "apply_publication_generation": reload_apply_generation,
     }
-    reviewed_transcript = [reviewed_preview, reviewed_validation]
-    if apply_without_confirmation is not None:
-        reviewed_transcript.append(apply_without_confirmation)
-    reviewed_transcript.extend(
-        [
-            apply_confirmed,
-            save_recipe,
-            recipe_replay_reset,
-            reload_recipe,
-            reload_validation,
-            reload_apply,
-        ]
-    )
-    tool_transcript.extend(command_summary(item) for item in reviewed_transcript)
-
     reload_dialog = DataInterpretationPreviewDialog(
         window.dataset_panel,
         scan_result=reload_payload["scan_result"],
@@ -991,16 +957,19 @@ def _run_walkthrough_steps(
     )
     reload_dialog.show()
     app.processEvents()
+    replay_notes = {
+        "session_reset": command_summary(recipe_replay_reset),
+        "fresh_session": recipe_replay_fresh_session,
+        "validation": command_summary(reload_validation),
+        "reapply": command_summary(reload_apply),
+        "strict_review_handoff": reload_handoff,
+    }
     capture_step(
         "data_interpretation_reload_recipe",
         widget=reload_dialog,
         notes=lambda: {
             "reload": command_summary(reload_recipe),
-            "session_reset": command_summary(recipe_replay_reset),
-            "fresh_session": recipe_replay_fresh_session,
-            "validation": command_summary(reload_validation),
-            "reapply": command_summary(reload_apply),
-            "strict_review_handoff": reload_handoff,
+            **replay_notes,
             "review_summary_rows": review_summary_rows(reload_dialog),
             "ui_geometry": sanitize(wizard_tables(reload_dialog, app)),
         },
@@ -1011,11 +980,7 @@ def _run_walkthrough_steps(
     capture_step(
         "data_interpretation_reapply_recipe",
         notes={
-            "validation": command_summary(reload_validation),
-            "session_reset": command_summary(recipe_replay_reset),
-            "fresh_session": recipe_replay_fresh_session,
-            "reapply": command_summary(reload_apply),
-            "strict_review_handoff": reload_handoff,
+            **replay_notes,
             "ui_geometry": dataset_page_geometry(window),
         },
     )
@@ -1037,17 +1002,14 @@ def _run_walkthrough_steps(
         },
     )
 
-    preprocess = execute_recorded(
-        service,
+    preprocess = execute(
         PreprocessCommand(
             operation=PreprocessOperation.STANDARD,
             low_freq=4.0,
             high_freq=40.0,
             method="z-score",
         ),
-        command_results,
     )
-    tool_transcript.append(command_summary(preprocess))
     open_workflow_panel(window, 1)
     window.preprocess_panel.update_panel()
     app.processEvents()
@@ -1056,10 +1018,8 @@ def _run_walkthrough_steps(
         notes={"preprocess": command_summary(preprocess)},
     )
 
-    epoch = execute_recorded(
-        service,
+    epoch = execute(
         CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None),
-        command_results,
     )
     if not epoch.ok:
         raise RuntimeError(f"Epoch creation failed: {epoch.message}")
@@ -1093,13 +1053,11 @@ def _run_walkthrough_steps(
             specification=split_specification,
         )
     )
-    dataset = execute_recorded(
-        service,
+    dataset = execute(
         SaveDatasetSplitCommand(
             split_config=split_specification.to_payload(),
             preview_receipt=split_preview.receipt,
         ),
-        command_results,
         expected_publication_generation=split_publication_generation,
     )
     split_handoff = _require_deferred_split_handoff(
@@ -1107,7 +1065,6 @@ def _run_walkthrough_steps(
         specification=split_specification,
         preview_summary=split_preview.receipt.summary_payload(),
     )
-    tool_transcript.extend(command_summary(item) for item in [epoch, dataset])
     open_workflow_panel(window, 1)
     window.preprocess_panel.update_panel()
     app.processEvents()
@@ -1128,8 +1085,7 @@ def _run_walkthrough_steps(
             "split_handoff": split_handoff,
         },
     )
-    configure_training = execute_recorded(
-        service,
+    configure_training = execute(
         ConfigureTrainingCommand(
             model_name="SCCNet",
             epoch=1,
@@ -1138,29 +1094,22 @@ def _run_walkthrough_steps(
             device="cpu",
             output_dir=str(output_dir / "training-smoke-output"),
         ),
-        command_results,
     )
-    train = execute_recorded(
-        service,
+    train = execute(
         # This is a GUI-observable walkthrough. Keep the command non-blocking and
         # let ``wait_for_training_completion`` pump Qt events until publication is
         # visible. A synchronous command here can wait on a terminal acknowledgement
         # that itself requires the GUI event loop.
         TrainCommand(confirmed=True, interactive=True),
-        command_results,
     )
     training_wait = (
         wait_for_training_completion(app, service)
         if train.ok
         else {"completed": False, "reason": "training command failed"}
     )
-    evaluate = execute_recorded(service, EvaluateCommand(), command_results)
-    visualize = execute_recorded(service, VisualizeCommand(), command_results)
-    saliency = execute_recorded(service, SaliencyCommand(), command_results)
-    tool_transcript.extend(
-        command_summary(item)
-        for item in [configure_training, train, evaluate, visualize, saliency]
-    )
+    evaluate = execute(EvaluateCommand())
+    visualize = execute(VisualizeCommand())
+    saliency = execute(SaliencyCommand())
     open_workflow_panel(window, 2)
     app.processEvents()
     capture_step(
@@ -1205,18 +1154,11 @@ def _run_walkthrough_steps(
     )
     resource_notes.append(resource_snapshot("after_assistant"))
 
-    new_session_blocked = execute_recorded(
-        service,
+    new_session_blocked = execute(
         NewSessionCommand(),
-        command_results,
     )
-    new_session_confirmed = execute_recorded(
-        service,
+    new_session_confirmed = execute(
         NewSessionCommand(confirmed=True),
-        command_results,
-    )
-    tool_transcript.extend(
-        command_summary(item) for item in [new_session_blocked, new_session_confirmed]
     )
     window.dataset_panel.update_panel()
     window.agent_manager.refresh_backend_status()
@@ -1230,24 +1172,14 @@ def _run_walkthrough_steps(
         },
     )
 
-    preview_missing_scan = execute_recorded(
-        service,
+    preview_missing_scan = execute(
         PreviewInterpretationCommand(),
-        command_results,
     )
-    recovery_scan = execute_recorded(
-        service,
+    recovery_scan = execute(
         ScanSourceCommand(source_path=str(source_path.parent)),
-        command_results,
     )
-    recovery_preview = execute_recorded(
-        service,
+    recovery_preview = execute(
         PreviewInterpretationCommand(),
-        command_results,
-    )
-    tool_transcript.extend(
-        command_summary(item)
-        for item in [preview_missing_scan, recovery_scan, recovery_preview]
     )
     window.agent_manager.refresh_backend_status()
     drive_assistant_request(
@@ -1406,31 +1338,31 @@ def _required_payload_id(
     return identity
 
 
-def _execute_candidate_command(
-    service: ApplicationService,
-    command: ValidateInterpretationCommand | ApplyInterpretationCommand,
-    command_results: list[dict[str, Any]],
-) -> tuple[CommandResult, dict[str, Any], int]:
-    """Observe one generation and verify the candidate before the next command."""
-    generation = service.get_view_publication().generation
-    result = execute_recorded(
-        service, command, command_results, expected_publication_generation=generation
-    )
-    payload_type = (
-        "validation_decision"
-        if isinstance(command, ValidateInterpretationCommand)
-        else "applied_interpretation"
-    )
-    payload = _required_command_payload(
-        result, expected_payload_type=payload_type, required_fields=(payload_type,)
-    )
-    detail = payload[payload_type]
-    identity = _required_payload_id(detail, "candidate_id", context=payload_type)
-    if identity != command.candidate_id:
+def _fresh_session_after_reset(reset: CommandResult) -> dict[str, bool]:
+    if not reset.ok:
         raise RuntimeError(
-            f"{payload_type} returned candidate_id={identity!r}; expected {command.candidate_id!r}."
+            "The reviewed import session could not be reset before recipe replay."
         )
-    return result, detail, generation
+    state = reset.state
+    observed = {
+        "raw_loaded": bool(state.raw.loaded),
+        "preprocessed_available": bool(state.preprocessed.available),
+        "epoch_exists": bool(state.epoch.exists),
+        "dataset_available": bool(state.dataset.available),
+        "has_applied_interpretation": bool(
+            state.interpretation.has_applied_interpretation
+        ),
+        "has_recipe": bool(state.interpretation.has_recipe),
+    }
+    if any(observed.values()):
+        retained_state = ", ".join(
+            name for name, present in observed.items() if present
+        )
+        raise RuntimeError(
+            "The fresh session retained prior workflow state before recipe replay: "
+            f"{retained_state}."
+        )
+    return observed
 
 
 def _require_deferred_split_handoff(
@@ -1488,22 +1420,6 @@ def _saved_split_handoff(dataset: dict[str, Any]) -> dict[str, Any] | None:
         "split_epoch_revision": revision,
         "split_preview_summary": preview,
     }
-
-
-def execute_recorded(
-    service: ApplicationService,
-    command: Any,
-    command_results: list[dict[str, Any]],
-    *,
-    expected_publication_generation: int | None = None,
-) -> CommandResult:
-    """Execute a command and append a sanitized CommandResult payload."""
-    result = service.execute(
-        command,
-        expected_publication_generation=expected_publication_generation,
-    )
-    command_results.append(sanitize(result.to_dict()))
-    return result
 
 
 def wait_for_training_completion(

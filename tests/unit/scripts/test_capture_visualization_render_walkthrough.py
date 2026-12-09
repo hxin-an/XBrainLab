@@ -473,29 +473,30 @@ def test_native_framebuffer_composite_places_render_in_plotter_geometry(
         assert image.getpixel((60, 40)) == (180, 70, 45)
 
 
+class _FramebufferCanvas(QWidget):
+    def draw(self) -> None:
+        return None
+
+    def buffer_rgba(self) -> np.ndarray:
+        frame = np.zeros((60, 160, 4), dtype=np.uint8)
+        frame[:, :, 0] = 180
+        frame[:, :, 1] = 70
+        frame[:, :, 2] = 45
+        frame[:, :, 3] = 255
+        return frame
+
+
 def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     qapp,
     tmp_path,
 ) -> None:
-    class FramebufferCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            frame = np.zeros((60, 160, 4), dtype=np.uint8)
-            frame[:, :, 0] = 180
-            frame[:, :, 1] = 70
-            frame[:, :, 2] = 45
-            frame[:, :, 3] = 255
-            return frame
-
     window = QMainWindow()
     content = QWidget()
     layout = QVBoxLayout(content)
     header = QLabel("Visualization shell")
     header.setStyleSheet("background: rgb(40, 45, 50); color: white;")
     header.setFixedHeight(30)
-    canvas = FramebufferCanvas()
+    canvas = _FramebufferCanvas()
     canvas.setStyleSheet("background: rgb(16, 18, 20);")
     canvas.setMinimumSize(160, 160)
     footer = QLabel("Application status")
@@ -570,24 +571,12 @@ def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
 def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     qapp, tmp_path, monkeypatch, missing_scrollbar
 ) -> None:
-    class FramebufferCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            frame = np.zeros((60, 160, 4), dtype=np.uint8)
-            frame[:, :, 0] = 180
-            frame[:, :, 1] = 70
-            frame[:, :, 2] = 45
-            frame[:, :, 3] = 255
-            return frame
-
     window = QMainWindow()
     content = QWidget()
     layout = QHBoxLayout(content)
     scroll_area = QScrollArea()
     scroll_area.setWidgetResizable(False)
-    canvas = FramebufferCanvas()
+    canvas = _FramebufferCanvas()
     canvas.setFixedSize(460, 380)
     scroll_area.setWidget(canvas)
     sidebar = QLabel("Sidebar")
@@ -1606,90 +1595,42 @@ def test_interactive_capture_grabs_framebuffer_before_tab_transition(
     assert result["ok"] is True
 
 
-def test_orientation_binding_evidence_rejects_centered_overlay_viewport() -> None:
-    class RenderWindow:
-        def GetActualSize(self):
-            return (750, 750)
-
-    class Renderer:
-        def __init__(self, viewport):
-            self.viewport = viewport
-
-        def GetViewport(self):
-            return self.viewport
-
-        def GetRenderWindow(self):
-            return RenderWindow()
-
-    parent_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-    overlay_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-
-    class Representation:
-        def GetRenderer(self):
-            return overlay_renderer
-
-    class OrientationWidget:
-        def GetRepresentation(self):
-            return Representation()
-
-        def GetParentRenderer(self):
-            return parent_renderer
-
-    widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=OrientationWidget()),
-        plotter_widget=SimpleNamespace(
-            renderer=parent_renderer,
+@pytest.mark.parametrize(
+    ("overlay_viewport", "expected_ok"),
+    [
+        pytest.param((0, 0, 1, 1), False, id="centered-overlay"),
+        pytest.param(
+            (622 / 750, 622 / 750, 734 / 750, 734 / 750), True, id="top-right-overlay"
         ),
+    ],
+)
+def test_orientation_binding_measures_overlay_in_parent_viewport(
+    overlay_viewport, expected_ok
+):
+    window = SimpleNamespace(GetActualSize=lambda: (750, 750))
+    parent = SimpleNamespace(
+        GetViewport=lambda: (0, 0, 1, 1), GetRenderWindow=lambda: window
+    )
+    overlay = SimpleNamespace(
+        GetViewport=lambda: overlay_viewport, GetRenderWindow=lambda: window
+    )
+    orientation = SimpleNamespace(
+        GetRepresentation=lambda: SimpleNamespace(GetRenderer=lambda: overlay),
+        GetParentRenderer=lambda: parent,
+    )
+    widget = SimpleNamespace(
+        _saliency_scene=SimpleNamespace(_orientation_widget=orientation),
+        plotter_widget=SimpleNamespace(renderer=parent),
     )
 
     evidence = capture_script._orientation_binding_evidence(widget)
-
-    assert evidence["ok"] is False
-    assert evidence["renderer_viewport"] == [0.0, 0.0, 1.0, 1.0]
-    assert "geometry is invalid" in evidence["reason"]
-
-
-def test_orientation_binding_evidence_accepts_750px_top_right_overlay() -> None:
-    class RenderWindow:
-        def GetActualSize(self):
-            return (750, 750)
-
-    class Renderer:
-        def __init__(self, viewport):
-            self.viewport = viewport
-
-        def GetViewport(self):
-            return self.viewport
-
-        def GetRenderWindow(self):
-            return RenderWindow()
-
-    parent_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-    overlay_renderer = Renderer((622 / 750, 622 / 750, 734 / 750, 734 / 750))
-
-    class Representation:
-        def GetRenderer(self):
-            return overlay_renderer
-
-    class OrientationWidget:
-        def GetRepresentation(self):
-            return Representation()
-
-        def GetParentRenderer(self):
-            return parent_renderer
-
-    widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=OrientationWidget()),
-        plotter_widget=SimpleNamespace(
-            renderer=parent_renderer,
-        ),
-    )
-
-    evidence = capture_script._orientation_binding_evidence(widget)
-
-    assert evidence["ok"] is True
-    assert evidence["overlay_size_pixels"] == [112.0, 112.0]
-    assert evidence["right_top_gap_pixels"] == [16.0, 16.0]
+    assert evidence["ok"] is expected_ok
+    assert evidence["renderer_viewport"] == list(overlay_viewport)
+    if expected_ok:
+        assert evidence["overlay_size_pixels"] == [112.0, 112.0]
+        assert evidence["right_top_gap_pixels"] == [16.0, 16.0]
+    else:
+        assert "geometry is invalid" in evidence["reason"]
 
 
 @pytest.fixture

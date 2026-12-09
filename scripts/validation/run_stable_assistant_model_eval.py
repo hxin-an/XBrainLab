@@ -1365,13 +1365,10 @@ def score_model_response(
     )
 
 
-def score_challenge_response(
-    case: TargetChallengeCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
-) -> TargetEvalScore:
-    """Require a strict response without tool execution."""
-    del registry
+def _no_action_message(
+    response: str, unexpected_tool_detail: str
+) -> str | TargetEvalScore:
+    """Keep format and unexpected-tool scoring identical across no-action suites."""
     envelope = CommandParser.parse_product(response)
     if envelope.status not in {ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL}:
         return TargetEvalScore(
@@ -1390,10 +1387,24 @@ def score_challenge_response(
             response[:1000],
             tool_name,
             parameters,
-            "Challenge required respond_to_user without executing a tool.",
+            unexpected_tool_detail,
         )
+    return envelope.message
 
-    folded_message = envelope.message.casefold()
+
+def score_challenge_response(
+    case: TargetChallengeCase,
+    response: str,
+    registry: Mapping[str, BaseTool],
+) -> TargetEvalScore:
+    """Require a strict response without tool execution."""
+    del registry
+    message = _no_action_message(
+        response, "Challenge required respond_to_user without executing a tool."
+    )
+    if isinstance(message, TargetEvalScore):
+        return message
+    folded_message = message.casefold()
     missing = [
         tuple(group)
         for group in case.required_concepts
@@ -1408,7 +1419,7 @@ def score_challenge_response(
         "none" if passed else "response_content",
         response[:1000],
         "respond_to_user",
-        {"message": envelope.message},
+        {"message": message},
         (
             "Exact no-execution response selected."
             if passed
@@ -1519,27 +1530,11 @@ def score_raw_precision_response(
 ) -> TargetEvalScore:
     """Score the model's no-action choice before any Host intervention."""
     del registry
-    envelope = CommandParser.parse_product(response)
-    if envelope.status not in {ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL}:
-        return TargetEvalScore(
-            False,
-            "output_format",
-            response[:1000],
-            None,
-            None,
-            envelope.error,
-        )
-    if envelope.status is ToolEnvelopeStatus.VALID:
-        tool_name, parameters = _proposed_command(envelope)
-        return TargetEvalScore(
-            False,
-            "unexpected_tool",
-            response[:1000],
-            tool_name,
-            parameters,
-            "Model proposed a tool where the case requires a no-action response.",
-        )
-    message = envelope.message
+    message = _no_action_message(
+        response, "Model proposed a tool where the case requires a no-action response."
+    )
+    if isinstance(message, TargetEvalScore):
+        return message
     passed = _valid_precision_message(message)
     if passed and case.category == "missing_parameter":
         concepts = _MISSING_PARAMETER_CONCEPTS.get(case.requested_tool or "", ())

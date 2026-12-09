@@ -293,44 +293,37 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
     assert not requirements["compact_multiformat"]["ok"]
 
 
-def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
-    tmp_path: Path,
-):
+def _write_required_inventory(root: Path) -> None:
+    data = root / "tests/fixtures/data"
     for stem in ("A01T", "A02T", "A03T"):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / f"{stem}.gdf")
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / f"{stem}.mat")
-    for filename in (
-        "A01T-mini-real_raw.fif",
-        "A01T-mini-real_raw.fif.gz",
-        "A01T-mini-real-epo.fif",
-        "A01T-mini-real.edf",
-        "A01T-mini-real.bdf",
-        "A01T-mini-real.vhdr",
-        "A01T-mini-real.eeg",
-        "A01T-mini-real.vmrk",
-        "A01T-mini-real.set",
+        _touch(data / f"{stem}.gdf")
+        _touch(data / "label" / f"{stem}.mat")
+    for extension in (
+        "_raw.fif",
+        "_raw.fif.gz",
+        "-epo.fif",
+        ".edf",
+        ".bdf",
+        ".vhdr",
+        ".eeg",
+        ".vmrk",
+        ".set",
     ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "multiformat" / filename)
+        _touch(data / "multiformat" / f"A01T-mini-real{extension}")
     for filename in (
         "physionet-eegmmidb-S008R04.edf",
         "bbci-competition-iii-O3VR.gdf",
         "sccn-eeglab_data.set",
         "scan41_short.cnt",
+        "mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr",
     ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / filename)
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "mne-bids-tiny-eeg"
-        / "sub-01"
-        / "ses-eeg"
-        / "eeg"
-        / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-    )
+        _touch(data / "public" / filename)
 
+
+def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
+    tmp_path: Path,
+):
+    _write_required_inventory(tmp_path)
     requirements = _dataset_requirements(
         _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(),
@@ -418,41 +411,7 @@ def test_required_public_fixture_message_uses_bounded_ci_profile(tmp_path: Path)
 
 
 def test_inventory_presence_cannot_override_failed_real_workflow(tmp_path: Path):
-    for stem in ("A01T", "A02T", "A03T"):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / f"{stem}.gdf")
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / f"{stem}.mat")
-    for filename in (
-        "A01T-mini-real_raw.fif",
-        "A01T-mini-real_raw.fif.gz",
-        "A01T-mini-real-epo.fif",
-        "A01T-mini-real.edf",
-        "A01T-mini-real.bdf",
-        "A01T-mini-real.vhdr",
-        "A01T-mini-real.eeg",
-        "A01T-mini-real.vmrk",
-        "A01T-mini-real.set",
-    ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "multiformat" / filename)
-    for filename in (
-        "physionet-eegmmidb-S008R04.edf",
-        "bbci-competition-iii-O3VR.gdf",
-        "sccn-eeglab_data.set",
-        "scan41_short.cnt",
-    ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / filename)
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "mne-bids-tiny-eeg"
-        / "sub-01"
-        / "ses-eeg"
-        / "eeg"
-        / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-    )
-
+    _write_required_inventory(tmp_path)
     requirements = _dataset_requirements(
         _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),

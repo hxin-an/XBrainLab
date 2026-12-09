@@ -84,6 +84,29 @@ def test_data_import_manifest_binds_complete_capture_to_source_and_environment(
     assert payload["capture_session"]["session_id"] == "test-session"
 
 
+@pytest.mark.parametrize(
+    ("damage", "diagnostic"),
+    [("future clock", "future"), ("truthy complete", "completeness")],
+)
+def test_data_import_rejects_invalid_capture_claims(tmp_path, damage, diagnostic):
+    payload, identity, filenames = _payload(tmp_path)
+    now = datetime(2026, 7, 18, 4, 1, tzinfo=UTC)
+    if damage == "future clock":
+        now = now.replace(day=17)
+    else:
+        payload["capture_scope"]["complete"] = "false"
+    ok, reason = validate_data_import_capture_manifest(
+        payload,
+        output_dir=tmp_path,
+        expected_surfaces=filenames,
+        now=now,
+        refresh_source_identity=False,
+        current_source_identity=identity,
+    )
+    assert not ok
+    assert diagnostic in reason
+
+
 def test_data_import_manifest_uses_content_freshness_and_rejects_tampered_completion(
     tmp_path,
 ) -> None:
