@@ -7,11 +7,10 @@ from typing import Any
 
 from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_CONFIRMED_TERMINAL_MESSAGE,
-    ASSISTANT_CONVERSATION_PHASES,
+    ASSISTANT_CONVERSATION_SCREENSHOTS,
     ASSISTANT_NARROW_DOCK_WIDTH,
+    ASSISTANT_PHASE_SCREENSHOTS,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
-    ASSISTANT_REQUIRED_PHASES,
-    ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_STANDARD_DOCK_WIDTH,
     ASSISTANT_STOPPED_MESSAGE,
     MIN_CHAT_COMPOSER_CLEARANCE_PX,
@@ -78,23 +77,12 @@ def assistant_contract_findings(
     return findings
 
 
-def required_assistant_screenshot_failures(
-    screenshots: dict[str, str],
-) -> list[str]:
-    """Return missing screenshot-key failures for required assistant states."""
-    return [
-        f"{key.replace('_', ' ')} screenshot key is missing"
-        for key in ASSISTANT_REQUIRED_SCREENSHOTS
-        if key not in screenshots
-    ]
-
-
-def validate_assistant_payload(
+def validate_assistant_artifact_contract(
     payload: dict[str, Any],
     *,
     forbidden_visible_text: Callable[[list[str]], list[str]],
 ) -> tuple[bool, str]:
-    """Validate assistant contract identity, phases, screenshots, and evidence."""
+    """Verify the declared Assistant capture contract and user-facing transcript."""
     expected_contract = build_artifact_contract()
     contract = payload.get("artifact_contract", {})
     if not isinstance(contract, dict):
@@ -108,46 +96,14 @@ def validate_assistant_payload(
     ):
         return False, "walkthrough assistant evidence bypasses the product contract"
 
-    phase_rows = payload.get("phases", [])
-    assistant_phases = tuple(
-        str(phase.get("phase") or "")
-        for phase in phase_rows
-        if str(phase.get("phase") or "").startswith("assistant_")
-    )
-    if assistant_phases != ASSISTANT_REQUIRED_PHASES:
-        return False, "assistant phase sequence does not match the canonical order"
-    screenshot_failures = required_assistant_screenshot_failures(
-        payload.get("screenshots", {})
-    )
-    if screenshot_failures:
-        return False, screenshot_failures[0]
-
-    visible_internal: list[str] = []
-    for phase in phase_rows:
-        visible_internal.extend(forbidden_visible_text(phase.get("visible_text", [])))
     transcript_text = [
         str(item.get("text") or "")
         for item in payload.get("user_facing_message_transcript", [])
         if isinstance(item, dict)
     ]
-    visible_internal.extend(forbidden_visible_text(transcript_text))
+    visible_internal = forbidden_visible_text(transcript_text)
     if visible_internal:
         return False, f"assistant artifact exposes internal text: {visible_internal}"
-
-    reviews = build_assistant_contract_reviews(phase_rows)
-    findings = assistant_contract_findings(reviews)
-    if findings:
-        return False, "; ".join(findings)
-    chat_review = build_chat_geometry_review(phase_rows)
-    if not chat_review["passed"]:
-        return False, "; ".join(
-            str(finding) for finding in chat_review.get("findings", [])
-        )
-    reviews["chat_geometry_review"] = chat_review
-    recorded = payload.get("ui_quality_review", {})
-    for key, observed in reviews.items():
-        if recorded.get(key) != observed:
-            return False, f"{key} disagrees with the observed phases"
     return True, ""
 
 
@@ -1252,7 +1208,7 @@ def build_chat_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
     findings: list[dict[str, str]] = []
     for phase in phases:
         phase_name = str(phase.get("phase", ""))
-        if phase_name not in ASSISTANT_REQUIRED_PHASES:
+        if phase_name not in ASSISTANT_PHASE_SCREENSHOTS:
             continue
         notes = phase.get("notes")
         dock = notes.get("assistant_dock") if isinstance(notes, dict) else None
@@ -1265,7 +1221,7 @@ def build_chat_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
             or not 0 <= visible <= total
         ):
             reason = "Missing or inconsistent dock message counts."
-        elif visible == 0 and phase_name in ASSISTANT_CONVERSATION_PHASES:
+        elif visible == 0 and phase_name in ASSISTANT_CONVERSATION_SCREENSHOTS:
             reason = "The conversation phase has no visible messages."
         elif geometry is None and visible == 0:
             continue

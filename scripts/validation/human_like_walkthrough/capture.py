@@ -26,6 +26,7 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_EXISTING_UI_REQUEST,
     ASSISTANT_NARROW_DOCK_WIDTH,
     ASSISTANT_NORMAL_REQUEST,
+    ASSISTANT_PHASE_SCREENSHOTS,
     ASSISTANT_PROCESSING_REQUEST,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_STANDARD_DOCK_WIDTH,
@@ -352,7 +353,6 @@ def _capture_runtime_states(
     app.processEvents()
     _capture_phase(
         "assistant_runtime_idle",
-        "assistant_idle_setup",
         {"assistant_runtime": assistant_runtime_evidence(panel)},
         dock=dock,
         panel=panel,
@@ -368,7 +368,6 @@ def _capture_runtime_states(
     app.processEvents()
     _capture_phase(
         "assistant_runtime_loading",
-        "assistant_loading",
         {"assistant_runtime": assistant_runtime_evidence(panel)},
         dock=dock,
         panel=panel,
@@ -384,7 +383,6 @@ def _capture_runtime_states(
     app.processEvents()
     _capture_phase(
         "assistant_runtime_failed",
-        "assistant_failed",
         {"assistant_runtime": assistant_runtime_evidence(panel)},
         dock=dock,
         panel=panel,
@@ -430,7 +428,6 @@ def _capture_runtime_states(
     app.processEvents()
     _capture_phase(
         "assistant_runtime_ready",
-        "assistant_ready",
         {
             "assistant_runtime": assistant_runtime_evidence(panel),
             "assistant_settings_recovery": settings_isolation.evidence,
@@ -446,7 +443,6 @@ def _capture_runtime_states(
     )
     _capture_phase(
         "assistant_empty_state",
-        "assistant_empty",
         {"open_close": open_close_states},
         dock=dock,
         panel=panel,
@@ -574,7 +570,6 @@ def _drive_settings_recovery(
         raise RuntimeError("Settings save did not trigger assistant loading.")
     _capture_phase(
         "assistant_runtime_recovery_loading",
-        "assistant_recovery_loading",
         {
             "assistant_runtime": assistant_runtime_evidence(panel),
             "assistant_settings_recovery": evidence,
@@ -607,7 +602,6 @@ def _capture_request_states(
     app.processEvents()
     _capture_phase(
         "assistant_normal_message",
-        "assistant_normal",
         {"outcome": "normal_response"},
         dock=dock,
         panel=panel,
@@ -628,7 +622,7 @@ def _capture_request_states(
     processing_screenshot = _capture_screenshot(
         dock,
         output_dir,
-        "assistant_processing",
+        ASSISTANT_PHASE_SCREENSHOTS["assistant_processing_state"],
         screenshots,
         dependencies,
     )
@@ -673,7 +667,6 @@ def _capture_request_states(
     processing_phase["notes"]["restored_state"] = restored
     _capture_phase(
         "assistant_idle_after_stop",
-        "assistant_idle",
         {
             "assistant_idle": restored,
             "assistant_cancelled_turn": {
@@ -694,7 +687,6 @@ def _capture_request_states(
     app.processEvents()
     _capture_phase(
         "assistant_missing_input_clarification",
-        "assistant_clarification",
         {"clarification": "ambiguous workflow request"},
         dock=dock,
         panel=panel,
@@ -712,7 +704,6 @@ def _capture_request_states(
     app.processEvents()
     _capture_phase(
         "assistant_blocked_command",
-        "assistant_blocked",
         {
             "blocked_reason": "active workflow replacement boundary",
             "blocked_command": dependencies.command_summary(blocked_result),
@@ -737,7 +728,6 @@ def _capture_request_states(
     app.processEvents()
     _capture_phase(
         "assistant_successful_tool_result",
-        "assistant_success",
         {
             "query_state": dependencies.command_summary(query_state),
             "assistant_claims": {
@@ -760,7 +750,6 @@ def _capture_request_states(
     app.processEvents()
     _capture_phase(
         "assistant_sanitized_error",
-        "assistant_error",
         {"assistant_error": assistant_error_evidence(panel)},
         dock=dock,
         panel=panel,
@@ -810,7 +799,6 @@ def _capture_narrow_layout(
     )
     _capture_phase(
         "assistant_narrow_panel",
-        "assistant_narrow",
         {
             "width": window.width(),
             "dock_width": dock.width(),
@@ -965,7 +953,6 @@ def _capture_confirmation_interactions(
     )
     _capture_phase(
         "assistant_confirmation_cancelled",
-        "assistant_cancelled",
         {"assistant_interaction": cancelled},
         dock=dock,
         panel=panel,
@@ -985,7 +972,6 @@ def _capture_confirmation_interactions(
     )
     _capture_phase(
         "assistant_confirmation_confirmed",
-        "assistant_confirmed",
         {"assistant_interaction": confirmed},
         dock=dock,
         panel=panel,
@@ -1068,7 +1054,6 @@ def _capture_confirmation_interactions(
     }
     _capture_phase(
         "assistant_existing_ui_handoff",
-        "assistant_handoff",
         {"assistant_interaction": handoff},
         dock=dock,
         panel=panel,
@@ -1084,7 +1069,6 @@ def _capture_confirmation_interactions(
 
 def _capture_phase(
     phase_name: str,
-    screenshot_key: str,
     notes: dict[str, Any],
     *,
     dock: QWidget,
@@ -1097,6 +1081,7 @@ def _capture_phase(
     dependencies: AssistantCaptureDependencies,
     capture_target: QWidget | None = None,
 ) -> None:
+    screenshot_key = ASSISTANT_PHASE_SCREENSHOTS[phase_name]
     phase_notes = dict(notes)
     screenshot = _capture_screenshot(
         capture_target if capture_target is not None else dock,

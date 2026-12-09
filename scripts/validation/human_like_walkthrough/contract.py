@@ -73,52 +73,29 @@ ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS: dict[str, str] = {
     "assistant_existing_ui_handoff": "assistant_handoff",
 }
 
-ASSISTANT_CONVERSATION_PHASES = (
-    "assistant_normal_message",
-    "assistant_processing_state",
-    "assistant_idle_after_stop",
-    "assistant_missing_input_clarification",
-    "assistant_blocked_command",
-    "assistant_successful_tool_result",
-    "assistant_sanitized_error",
-    "assistant_confirmation_cancelled",
-    "assistant_confirmation_confirmed",
-    "assistant_existing_ui_handoff",
-    "assistant_narrow_panel",
-)
+ASSISTANT_CONVERSATION_SCREENSHOTS = {
+    "assistant_normal_message": "assistant_normal",
+    "assistant_processing_state": "assistant_processing",
+    "assistant_idle_after_stop": "assistant_idle",
+    "assistant_missing_input_clarification": "assistant_clarification",
+    "assistant_blocked_command": "assistant_blocked",
+    "assistant_successful_tool_result": "assistant_success",
+    "assistant_sanitized_error": "assistant_error",
+    "assistant_confirmation_cancelled": "assistant_cancelled",
+    "assistant_confirmation_confirmed": "assistant_confirmed",
+    "assistant_existing_ui_handoff": "assistant_handoff",
+    "assistant_narrow_panel": "assistant_narrow",
+}
 
-ASSISTANT_REQUIRED_PHASES = (
-    "assistant_runtime_idle",
-    "assistant_runtime_loading",
-    "assistant_runtime_failed",
-    "assistant_runtime_recovery_loading",
-    "assistant_runtime_ready",
-    "assistant_empty_state",
-    *ASSISTANT_CONVERSATION_PHASES,
-)
-
-ASSISTANT_REQUIRED_SCREENSHOTS = tuple(
-    dict.fromkeys(
-        (
-            "assistant_idle_setup",
-            "assistant_loading",
-            "assistant_failed",
-            "assistant_settings",
-            "assistant_recovery_loading",
-            "assistant_ready",
-            "assistant_empty",
-            "assistant_processing",
-            "assistant_idle",
-            "assistant_error",
-            "assistant_cancelled",
-            "assistant_confirmation_card",
-            "assistant_confirmed",
-            "assistant_handoff",
-            "assistant_narrow",
-            *ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.values(),
-        )
-    )
-)
+ASSISTANT_PHASE_SCREENSHOTS = {
+    "assistant_runtime_idle": "assistant_idle_setup",
+    "assistant_runtime_loading": "assistant_loading",
+    "assistant_runtime_failed": "assistant_failed",
+    "assistant_runtime_recovery_loading": "assistant_recovery_loading",
+    "assistant_runtime_ready": "assistant_ready",
+    "assistant_empty_state": "assistant_empty",
+    **ASSISTANT_CONVERSATION_SCREENSHOTS,
+}
 
 
 def build_artifact_contract() -> dict[str, Any]:

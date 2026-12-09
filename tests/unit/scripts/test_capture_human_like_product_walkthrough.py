@@ -39,8 +39,6 @@ from scripts.validation.capture_artifacts import (
     publication_io_path,
 )
 from scripts.validation.capture_human_like_product_walkthrough import (
-    DEFAULT_OUTPUT_DIR,
-    NARROW_WINDOW_SIZE,
     REQUIRED_PHASES,
     SCREENSHOT_NAMES,
     _assert_assistant_dock_rendered,
@@ -73,15 +71,11 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_CLARIFICATION_REQUEST,
     ASSISTANT_CONFIRM_CONFIRMATION_REQUEST,
     ASSISTANT_CONFIRMED_TERMINAL_MESSAGE,
-    ASSISTANT_EVIDENCE_CONTRACT_VERSION,
     ASSISTANT_EXISTING_UI_REQUEST,
     ASSISTANT_NORMAL_REQUEST,
     ASSISTANT_PROCESSING_REQUEST,
-    ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
-    ASSISTANT_REQUIRED_SCREENSHOTS,
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
-    build_artifact_contract,
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
     apply_review_choices,
@@ -635,27 +629,6 @@ def test_aggregate_info_readability_gate_rejects_collapsed_key_column(qtbot) -> 
     assert "Epoch length" in evidence["clipped_labels"]
 
 
-def test_assistant_artifact_contract_names_manager_signal_evidence() -> None:
-    contract = build_artifact_contract()
-
-    assert contract["version"] == ASSISTANT_EVIDENCE_CONTRACT_VERSION
-    assert contract["assistant_driver"] == "agent_manager_qt_signals"
-    assert contract["assistant_capture_target"] == "full_dock"
-    assert contract["assistant_state_capture_target"] == (
-        "full_dock_and_full_main_window"
-    )
-    assert contract["assistant_handoff_capture_target"] == "full_main_window"
-    assert contract["assistant_full_window_phases"] == list(
-        ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS
-    )
-    assert contract["assistant_full_window_screenshots"] == dict(
-        ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS
-    )
-    assert len(ASSISTANT_REQUIRED_SCREENSHOTS) == len(
-        set(ASSISTANT_REQUIRED_SCREENSHOTS)
-    )
-
-
 def test_assistant_main_window_evidence_measures_visible_product_geometry(
     qtbot,
 ) -> None:
@@ -705,10 +678,6 @@ def test_assistant_main_window_evidence_measures_visible_product_geometry(
     assert evidence["main_navigation_visible_count"] == 1
     assert evidence["out_of_window_widgets"] == []
     assert evidence["overlapping_widgets"] == []
-
-
-def test_narrow_walkthrough_uses_the_product_minimum_window_size() -> None:
-    assert QSize(760, 520) == NARROW_WINDOW_SIZE
 
 
 def test_state_backed_assistant_response_only_claims_observed_backend_truth() -> None:
@@ -952,7 +921,7 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
     monkeypatch.setattr(controller, "turn_finished", relay.received)
     captured = {}
 
-    def record_phase(name, _key, notes, **_kwargs):
+    def record_phase(name, notes, **_kwargs):
         captured[name] = notes["assistant_interaction"]
 
     # Isolate artifact IO, not the real card, desktop, or terminal routing.
@@ -1165,6 +1134,33 @@ def test_only_current_run_captures_supply_frame_readiness(
     timer.setSingleShot(True)
     with qtbot.waitSignal(timer.timeout, timeout=500):
         timer.start(0)
+
+
+@pytest.mark.parametrize(
+    ("field", "damage"),
+    [
+        ("max_changed_pixel_ratio", 0.13),
+        ("required_regions", [None]),
+        ("reference_validated", True),
+    ],
+)
+def test_live_review_rejects_invalid_frame_measurements(tmp_path, field, damage):
+    screenshot = tmp_path / "frame.png"
+    image = Image.new("RGB", (100, 40))
+    ImageDraw.Draw(image).rectangle((20, 10, 80, 30), fill="white")
+    image.save(screenshot)
+    readiness = walkthrough_module.frame_readiness_payload(
+        changed_pixel_ratio=0.01, required_regions=["main navigation"]
+    )
+
+    def review():
+        return build_ui_quality_review(
+            [], {"main": str(screenshot)}, {screenshot: readiness}
+        )
+
+    assert review()["frame_readiness_coverage"]
+    readiness[field] = damage
+    assert not review()["frame_readiness_coverage"]
 
 
 def test_capture_frame_readiness_rejects_large_local_unpainted_region(tmp_path) -> None:
@@ -1476,18 +1472,6 @@ def test_walkthrough_navigation_accepts_one_current_terminal_only(success):
     assert controller.last_navigation_resolution == (request, success)
     assert controller.navigation_terminal_count == 1
     assert not controller.is_processing
-
-
-def test_walkthrough_handoff_does_not_restore_legacy_callback_surface() -> None:
-    controller = WalkthroughAssistantController()
-
-    for callback_name in (
-        "on_user_deferred_to_ui",
-        "on_user_completed_in_ui",
-        "on_user_cancelled_in_ui",
-        "on_existing_ui_unavailable",
-    ):
-        assert not hasattr(controller, callback_name)
 
 
 def test_data_import_visual_evidence_requires_distinct_expected_steps(tmp_path) -> None:
@@ -2298,12 +2282,6 @@ def test_failed_markdown_surfaces_manifest_fingerprint_and_dirty_evidence() -> N
     assert "source fingerprint: `source-sha256`" in rendered
 
 
-def test_default_artifact_entry_uses_dev_artifact_namespace() -> None:
-    assert (
-        walkthrough_module.ROOT / "build" / "dev-artifacts" / "human-like-product"
-    ) == DEFAULT_OUTPUT_DIR
-
-
 def test_failed_current_artifact_run_is_saved_beside_current(
     tmp_path,
     source_identity_snapshot: Mapping[str, Any],
@@ -2503,6 +2481,35 @@ def test_visible_text_snapshot_includes_chat_bubble_text(qtbot) -> None:
     )
 
 
+def test_phase_screenshot_cannot_be_exchanged_for_another_retained_frame(tmp_path):
+    screenshots = {}
+    for key, color in (("main_initial", "red"), ("dataset_page", "blue")):
+        path = tmp_path / SCREENSHOT_NAMES[key]
+        Image.new("RGB", (24, 24), color).save(path)
+        screenshots[key] = str(path)
+    phases = [
+        {"phase": "app_startup", "screenshot": screenshots["main_initial"]},
+        {
+            "phase": "main_window_initial_state",
+            "screenshot": screenshots["dataset_page"],
+        },
+    ]
+    review = build_ui_quality_review(phases, screenshots, {})
+
+    def issues():
+        return build_pass_fail_summary(phases, screenshots, review)["failed_checks"]
+
+    before = issues()
+    phases[0]["screenshot"], phases[1]["screenshot"] = (
+        phases[1]["screenshot"],
+        phases[0]["screenshot"],
+    )
+    assert set(issues()) - set(before) == {
+        "app_startup screenshot does not match main_initial",
+        "main_window_initial_state screenshot does not match dataset_page",
+    }
+
+
 def test_build_pass_fail_summary_requires_all_phases() -> None:
     phases = [
         {
@@ -2567,156 +2574,101 @@ def test_workflow_contract_requires_reapply_after_recipe_reload() -> None:
     )
 
 
+@pytest.mark.parametrize("retained", [None, "raw_loaded", "has_applied_interpretation"])
+def test_recipe_replay_requires_a_measured_empty_session(retained):
+    fresh_session = dict.fromkeys(
+        (
+            "raw_loaded",
+            "preprocessed_available",
+            "epoch_exists",
+            "dataset_available",
+            "has_applied_interpretation",
+            "has_recipe",
+        ),
+        False,
+    )
+    notes = {"fresh_session": fresh_session}
+    phase = {"phase": "data_interpretation_reload_recipe", "notes": notes}
+
+    def replay_failed():
+        return any(
+            "fresh session" in issue
+            for issue in build_workflow_contract_failures([phase])
+        )
+
+    assert not replay_failed()
+    if retained:
+        fresh_session[retained] = True
+    else:
+        notes.clear()
+    assert replay_failed()
+
+
+@pytest.mark.parametrize("decision", ["safe", "needs_confirmation"])
+def test_review_decision_determines_whether_unconfirmed_apply_was_probed(decision):
+    skipped = {"executed": False, "status": "not_applicable"}
+    rejected = {"executed": True, "ok": False, "error_type": "confirmation_required"}
+    notes = {"reviewed_validation": {"decision": decision}}
+    phase = {"phase": "data_interpretation_apply", "notes": notes}
+
+    def apply_failed():
+        return any(
+            "unconfirmed Apply" in issue or "confirmation_required Apply" in issue
+            for issue in build_workflow_contract_failures([phase])
+        )
+
+    assert apply_failed()
+    notes["unconfirmed_apply"] = skipped
+    assert apply_failed() == (decision == "needs_confirmation")
+    notes["unconfirmed_apply"] = rejected
+    assert apply_failed() == (decision == "safe")
+
+
 @pytest.mark.parametrize(
-    "fresh_session",
+    ("field", "damage"),
     [
-        None,
-        {
-            "raw_loaded": True,
-            "preprocessed_available": False,
-            "epoch_exists": False,
-            "dataset_available": False,
-            "has_applied_interpretation": False,
-            "has_recipe": False,
-        },
-        {
-            "raw_loaded": False,
-            "preprocessed_available": False,
-            "epoch_exists": False,
-            "dataset_available": False,
-            "has_applied_interpretation": True,
-            "has_recipe": False,
-        },
+        ("split_specification_fingerprint", "different-preview"),
+        ("split_epoch_revision", 8),
+        ("split_preview_summary", {"rows": []}),
+        ("generator_exists", True),
     ],
 )
-def test_workflow_contract_rejects_recipe_replay_without_a_cleared_session_boundary(
-    fresh_session: dict[str, bool] | None,
-) -> None:
-    notes: dict[str, Any] = {
-        "session_reset": {"command": "new_session", "ok": True},
-        "reload": {"command": "reload_interpretation_recipe", "ok": True},
-        "validation": {"command": "validate_interpretation", "ok": True},
-        "reapply": {"command": "apply_interpretation", "ok": True},
+def test_saved_split_evidence_matches_the_epoch_state(field, damage):
+    dataset = {
+        "split_spec_saved": True,
+        "split_materialized": False,
+        "available": False,
+        "count": 0,
+        "generator_exists": False,
+        "split_lifecycle": "saved",
+        "split_specification_fingerprint": "accepted-preview",
+        "split_epoch_revision": 7,
+        "split_preview_summary": {"rows": [{"trials": 10}]},
     }
-    if fresh_session is not None:
-        notes["fresh_session"] = fresh_session
-    phases = [
-        {
-            "phase": "data_interpretation_reload_recipe",
-            "workflow_state": {},
-            "notes": notes,
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert any("fresh session" in failure for failure in failures)
-
-
-def test_workflow_contract_accepts_recipe_replay_with_a_cleared_session_boundary() -> (
-    None
-):
-    phases = [
-        {
-            "phase": "data_interpretation_reload_recipe",
-            "workflow_state": {},
-            "notes": {
-                "session_reset": {"command": "new_session", "ok": True},
-                "fresh_session": {
-                    "raw_loaded": False,
-                    "preprocessed_available": False,
-                    "epoch_exists": False,
-                    "dataset_available": False,
-                    "has_applied_interpretation": False,
-                    "has_recipe": False,
-                },
-                "reload": {"command": "reload_interpretation_recipe", "ok": True},
-                "validation": {"command": "validate_interpretation", "ok": True},
-                "reapply": {"command": "apply_interpretation", "ok": True},
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert not any("fresh session" in failure for failure in failures)
-
-
-def test_workflow_contract_accepts_safe_review_with_skipped_unconfirmed_apply() -> None:
-    phases = [
-        {
-            "phase": "data_interpretation_apply",
-            "workflow_state": {},
-            "notes": {
-                "reviewed_validation": {"decision": "safe"},
-                "unconfirmed_apply": {
-                    "executed": False,
-                    "status": "not_applicable",
-                },
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert not any("unconfirmed Apply" in failure for failure in failures)
-
-
-@pytest.mark.parametrize(
-    "unconfirmed_apply",
-    [
-        None,
-        {
-            "executed": True,
-            "command": "apply_interpretation",
-            "ok": False,
-            "status": "failed",
-            "error_type": "confirmation_required",
+    handoff = {
+        "dataset_available": False,
+        **{
+            k: v
+            for k, v in dataset.items()
+            if k not in {"available", "count", "split_lifecycle"}
         },
-    ],
-)
-def test_workflow_contract_rejects_safe_review_without_a_skipped_probe_marker(
-    unconfirmed_apply: dict[str, Any] | None,
-) -> None:
-    notes: dict[str, Any] = {"reviewed_validation": {"decision": "safe"}}
-    if unconfirmed_apply is not None:
-        notes["unconfirmed_apply"] = unconfirmed_apply
-    phases = [
-        {
-            "phase": "data_interpretation_apply",
-            "workflow_state": {},
-            "notes": notes,
-        }
-    ]
+    }
+    phase = {
+        "phase": "epoch_creation",
+        "notes": {"split_handoff": handoff},
+        "workflow_state": {"dataset": dataset},
+    }
 
-    failures = build_workflow_contract_failures(phases)
+    def split_failures():
+        return [
+            note
+            for note in build_workflow_contract_failures([phase])
+            if "split" in note
+        ]
 
-    assert any("safe review" in failure for failure in failures)
-
-
-def test_workflow_contract_accepts_rejected_unconfirmed_apply_for_review_needing_confirmation() -> (
-    None
-):
-    phases = [
-        {
-            "phase": "data_interpretation_apply",
-            "workflow_state": {},
-            "notes": {
-                "reviewed_validation": {"decision": "needs_confirmation"},
-                "unconfirmed_apply": {
-                    "executed": True,
-                    "command": "apply_interpretation",
-                    "ok": False,
-                    "status": "failed",
-                    "error_type": "confirmation_required",
-                },
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert not any("confirmation_required Apply" in failure for failure in failures)
+    assert split_failures() == []
+    handoff[field] = damage
+    assert split_failures()
 
 
 def test_workflow_contract_requires_observed_training_completion() -> None:
@@ -2768,18 +2720,6 @@ def test_walkthrough_claim_marks_deterministic_manager_signal_boundary() -> None
     assert "AgentManager and Qt signals" in boundary
     assert "not direct ChatController injection" in boundary
     assert "not local-model or tool-call correctness evidence" in boundary
-
-
-def test_processing_phase_is_required_and_has_a_named_screenshot() -> None:
-    assert "assistant_processing_state" in REQUIRED_PHASES
-    assert SCREENSHOT_NAMES["assistant_processing"].endswith("assistant-processing.png")
-
-
-def test_visualization_has_its_own_visible_walkthrough_phase() -> None:
-    assert "visualization_readiness" in REQUIRED_PHASES
-    assert SCREENSHOT_NAMES["visualization_readiness"].endswith(
-        "visualization-readiness.png"
-    )
 
 
 @pytest.mark.parametrize(

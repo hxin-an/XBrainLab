@@ -77,9 +77,9 @@ from scripts.validation.human_like_walkthrough.capture import (
     AssistantCaptureDependencies,
 )
 from scripts.validation.human_like_walkthrough.contract import (
+    ASSISTANT_PHASE_SCREENSHOTS,
     ASSISTANT_RECOVERY_REQUEST,
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
-    ASSISTANT_REQUIRED_PHASES,
     ASSISTANT_SCREENSHOT_NAMES,
     build_artifact_contract,
 )
@@ -122,8 +122,7 @@ from scripts.validation.human_like_walkthrough.validation import (
     assistant_contract_findings,
     build_assistant_contract_reviews,
     build_chat_geometry_review,
-    required_assistant_screenshot_failures,
-    validate_assistant_payload,
+    validate_assistant_artifact_contract,
 )
 from scripts.validation.run_native_platform_product_smoke import (
     shutdown_snapshot_is_clean,
@@ -196,28 +195,29 @@ SCREENSHOT_NAMES: dict[str, str] = {
     "error_recovery": "19-error-recovery.png",
 }
 
-REQUIRED_PHASES = (
-    "app_startup",
-    "main_window_initial_state",
-    "data_source_selection",
-    "data_interpretation_scan_result",
-    "data_interpretation_preview",
-    "data_interpretation_confirm_metadata_labels",
-    "data_interpretation_review_and_import",
-    "data_interpretation_apply",
-    "data_interpretation_reload_recipe",
-    "data_interpretation_reapply_recipe",
-    "preprocessing_loaded",
-    "preprocessing",
-    "preprocessing_locked",
-    "epoch_creation",
-    "training_readiness",
-    "evaluation_visualization_saliency_readiness",
-    "visualization_readiness",
-    *ASSISTANT_REQUIRED_PHASES,
-    "reset_new_session_boundary",
-    "error_recovery",
-)
+PHASE_SCREENSHOTS = {
+    "app_startup": "main_initial",
+    "main_window_initial_state": "dataset_page",
+    "data_source_selection": "source_selection",
+    "data_interpretation_scan_result": "wizard_preview",
+    "data_interpretation_preview": "wizard_metadata",
+    "data_interpretation_confirm_metadata_labels": "wizard_confirm",
+    "data_interpretation_review_and_import": "wizard_review",
+    "data_interpretation_apply": "applied",
+    "data_interpretation_reload_recipe": "recipe_reloaded",
+    "data_interpretation_reapply_recipe": "recipe_reapplied",
+    "preprocessing_loaded": "preprocess_loaded",
+    "preprocessing": "preprocess",
+    "preprocessing_locked": "preprocess_locked",
+    "epoch_creation": "dataset_ready",
+    "training_readiness": "training_readiness",
+    "evaluation_visualization_saliency_readiness": "analysis_readiness",
+    "visualization_readiness": "visualization_readiness",
+    **ASSISTANT_PHASE_SCREENSHOTS,
+    "reset_new_session_boundary": "reset_boundary",
+    "error_recovery": "error_recovery",
+}
+REQUIRED_PHASES = tuple(PHASE_SCREENSHOTS)
 
 
 ARTIFACT_CLAIMS = (
@@ -647,11 +647,11 @@ def _run_walkthrough_steps(
 
     def capture_step(
         phase: str,
-        screenshot_key: str,
         *,
         widget: QWidget | None = None,
         notes: dict[str, Any] | Callable[[], dict[str, Any]] | None = None,
     ) -> None:
+        screenshot_key = PHASE_SCREENSHOTS[phase]
         target = widget or window
         screenshot_path = capture(target, output_dir, screenshot_key)
         resolved_notes = notes() if callable(notes) else notes
@@ -669,14 +669,12 @@ def _run_walkthrough_steps(
 
     capture_step(
         "app_startup",
-        "main_initial",
         notes={"window_title": window.windowTitle(), "startup": "MainWindow shown"},
     )
     open_workflow_panel(window, 0)
     app.processEvents()
     capture_step(
         "main_window_initial_state",
-        "dataset_page",
         notes=lambda: {
             "current_panel": "Dataset",
             "ui_geometry": dataset_page_geometry(window),
@@ -708,23 +706,10 @@ def _run_walkthrough_steps(
         "candidate_id",
         context="initial interpretation preview",
     )
-    validation_generation = service.get_view_publication().generation
-    validation = execute_recorded(
+    validation, validation_detail, _ = _execute_candidate_command(
         service,
         ValidateInterpretationCommand(candidate_id=preview_candidate_id),
         command_results,
-        expected_publication_generation=validation_generation,
-    )
-    validation_payload = _required_command_payload(
-        validation,
-        expected_payload_type="validation_decision",
-        required_fields=("validation_decision",),
-    )
-    _require_matching_payload_id(
-        validation_payload["validation_decision"],
-        "candidate_id",
-        expected=preview_candidate_id,
-        context="initial interpretation validation",
     )
     tool_transcript.extend(
         command_summary(item) for item in [scan, preview, validation]
@@ -734,13 +719,12 @@ def _run_walkthrough_steps(
         window.dataset_panel,
         scan_result=scan_payload["scan_result"],
         preview=preview_payload["preview"],
-        validation_decision=validation_payload["validation_decision"],
+        validation_decision=validation_detail,
     )
     dialog.show()
     app.processEvents()
     capture_step(
         "data_source_selection",
-        "source_selection",
         widget=dialog,
         notes=lambda: {
             "active_step": active_dialog_step(dialog),
@@ -754,11 +738,10 @@ def _run_walkthrough_steps(
     show_dialog_step(dialog, "Load Labels", app)
     capture_step(
         "data_interpretation_scan_result",
-        "wizard_preview",
         widget=dialog,
         notes=lambda: {
             "active_step": active_dialog_step(dialog),
-            "decision": validation_payload["validation_decision"]["decision"],
+            "decision": validation_detail["decision"],
             "eeg_files": len(scan_payload["scan_result"]["eeg_files"]),
             "label_carriers": len(scan_payload["scan_result"]["label_carriers"]),
             "ui_geometry": sanitize(wizard_tables(dialog, app)),
@@ -772,7 +755,6 @@ def _run_walkthrough_steps(
     show_dialog_step(dialog, "Review Metadata", app)
     capture_step(
         "data_interpretation_preview",
-        "wizard_metadata",
         widget=dialog,
         notes=lambda: {
             "active_step": active_dialog_step(dialog),
@@ -784,7 +766,6 @@ def _run_walkthrough_steps(
     show_dialog_step(dialog, "Match Labels", app)
     capture_step(
         "data_interpretation_confirm_metadata_labels",
-        "wizard_confirm",
         widget=dialog,
         notes=lambda: {
             "active_step": active_dialog_step(dialog),
@@ -795,7 +776,6 @@ def _run_walkthrough_steps(
     show_dialog_step(dialog, "Review and Import", app)
     capture_step(
         "data_interpretation_review_and_import",
-        "wizard_review",
         widget=dialog,
         notes=lambda: {
             "active_step": active_dialog_step(dialog),
@@ -832,27 +812,14 @@ def _run_walkthrough_steps(
         "candidate_id",
         context="reviewed interpretation preview",
     )
-    reviewed_validation_generation = service.get_view_publication().generation
-    reviewed_validation = execute_recorded(
-        service,
-        ValidateInterpretationCommand(candidate_id=reviewed_candidate_id),
-        command_results,
-        expected_publication_generation=reviewed_validation_generation,
+    reviewed_validation, reviewed_validation_detail, reviewed_validation_generation = (
+        _execute_candidate_command(
+            service,
+            ValidateInterpretationCommand(candidate_id=reviewed_candidate_id),
+            command_results,
+        )
     )
-    reviewed_validation_payload = _required_command_payload(
-        reviewed_validation,
-        expected_payload_type="validation_decision",
-        required_fields=("validation_decision",),
-    )
-    reviewed_validation_candidate_id = _require_matching_payload_id(
-        reviewed_validation_payload["validation_decision"],
-        "candidate_id",
-        expected=reviewed_candidate_id,
-        context="reviewed interpretation validation",
-    )
-    reviewed_validation_decision = str(
-        reviewed_validation_payload["validation_decision"].get("decision") or ""
-    )
+    reviewed_validation_decision = str(reviewed_validation_detail.get("decision") or "")
     apply_without_confirmation: CommandResult | None = None
     if reviewed_validation_decision == "blocked":
         raise RuntimeError(
@@ -888,31 +855,19 @@ def _run_walkthrough_steps(
             "Reviewed interpretation validation returned an unsupported decision: "
             f"{reviewed_validation_decision or 'missing'}."
         )
-    reviewed_apply_generation = service.get_view_publication().generation
-    apply_confirmed = execute_recorded(
-        service,
-        ApplyInterpretationCommand(
-            candidate_id=reviewed_candidate_id,
-            confirmed=True,
-        ),
-        command_results,
-        expected_publication_generation=reviewed_apply_generation,
-    )
-    apply_confirmed_payload = _required_command_payload(
-        apply_confirmed,
-        expected_payload_type="applied_interpretation",
-        required_fields=("applied_interpretation",),
-    )
-    reviewed_applied_candidate_id = _require_matching_payload_id(
-        apply_confirmed_payload["applied_interpretation"],
-        "candidate_id",
-        expected=reviewed_candidate_id,
-        context="reviewed interpretation apply",
+    apply_confirmed, apply_confirmed_detail, reviewed_apply_generation = (
+        _execute_candidate_command(
+            service,
+            ApplyInterpretationCommand(
+                candidate_id=reviewed_candidate_id, confirmed=True
+            ),
+            command_results,
+        )
     )
     reviewed_handoff = {
         "candidate_id": reviewed_candidate_id,
-        "validation_candidate_id": reviewed_validation_candidate_id,
-        "applied_candidate_id": reviewed_applied_candidate_id,
+        "validation_candidate_id": reviewed_validation_detail["candidate_id"],
+        "applied_candidate_id": apply_confirmed_detail["candidate_id"],
         "validation_publication_generation": reviewed_validation_generation,
         "apply_publication_generation": reviewed_apply_generation,
     }
@@ -925,6 +880,21 @@ def _run_walkthrough_steps(
         recipe_copy = source_dir.parent / "recipe.tmp"
         shutil.copyfile(recipe_path, recipe_copy)
         recipe_copy.replace(source_dir.parent / RECIPE_ARTIFACT)
+    window.dataset_panel.update_panel()
+    open_workflow_panel(window, 0)
+    app.processEvents()
+    capture_step(
+        "data_interpretation_apply",
+        notes={
+            "reviewed_validation": reviewed_validation_detail,
+            "unconfirmed_apply": unconfirmed_apply,
+            "validation": command_summary(reviewed_validation),
+            "applied": command_summary(apply_confirmed),
+            "recipe": command_summary(save_recipe),
+            "strict_review_handoff": reviewed_handoff,
+            "ui_geometry": dataset_page_geometry(window),
+        },
+    )
     recipe_replay_reset = execute_recorded(
         service,
         NewSessionCommand(confirmed=True),
@@ -974,49 +944,26 @@ def _run_walkthrough_steps(
         "candidate_id",
         context="reloaded interpretation preview",
     )
-    reload_validation_generation = service.get_view_publication().generation
-    reload_validation = execute_recorded(
-        service,
-        ValidateInterpretationCommand(candidate_id=reload_candidate_id),
-        command_results,
-        expected_publication_generation=reload_validation_generation,
+    reload_validation, reload_validation_detail, reload_validation_generation = (
+        _execute_candidate_command(
+            service,
+            ValidateInterpretationCommand(candidate_id=reload_candidate_id),
+            command_results,
+        )
     )
-    reload_validation_payload = _required_command_payload(
-        reload_validation,
-        expected_payload_type="validation_decision",
-        required_fields=("validation_decision",),
-    )
-    reload_validation_candidate_id = _require_matching_payload_id(
-        reload_validation_payload["validation_decision"],
-        "candidate_id",
-        expected=reload_candidate_id,
-        context="reloaded interpretation validation",
-    )
-    reload_apply_generation = service.get_view_publication().generation
-    reload_apply = execute_recorded(
-        service,
-        ApplyInterpretationCommand(
-            candidate_id=reload_candidate_id,
-            confirmed=True,
-        ),
-        command_results,
-        expected_publication_generation=reload_apply_generation,
-    )
-    reload_apply_payload = _required_command_payload(
-        reload_apply,
-        expected_payload_type="applied_interpretation",
-        required_fields=("applied_interpretation",),
-    )
-    reload_applied_candidate_id = _require_matching_payload_id(
-        reload_apply_payload["applied_interpretation"],
-        "candidate_id",
-        expected=reload_candidate_id,
-        context="reloaded interpretation apply",
+    reload_apply, reload_apply_detail, reload_apply_generation = (
+        _execute_candidate_command(
+            service,
+            ApplyInterpretationCommand(
+                candidate_id=reload_candidate_id, confirmed=True
+            ),
+            command_results,
+        )
     )
     reload_handoff = {
         "candidate_id": reload_candidate_id,
-        "validation_candidate_id": reload_validation_candidate_id,
-        "applied_candidate_id": reload_applied_candidate_id,
+        "validation_candidate_id": reload_validation_detail["candidate_id"],
+        "applied_candidate_id": reload_apply_detail["candidate_id"],
         "validation_publication_generation": reload_validation_generation,
         "apply_publication_generation": reload_apply_generation,
     }
@@ -1035,22 +982,6 @@ def _run_walkthrough_steps(
     )
     tool_transcript.extend(command_summary(item) for item in reviewed_transcript)
 
-    window.dataset_panel.update_panel()
-    open_workflow_panel(window, 0)
-    app.processEvents()
-    capture_step(
-        "data_interpretation_apply",
-        "applied",
-        notes={
-            "reviewed_validation": reviewed_validation_payload["validation_decision"],
-            "unconfirmed_apply": unconfirmed_apply,
-            "validation": command_summary(reviewed_validation),
-            "applied": command_summary(apply_confirmed),
-            "recipe": command_summary(save_recipe),
-            "strict_review_handoff": reviewed_handoff,
-            "ui_geometry": dataset_page_geometry(window),
-        },
-    )
     reload_dialog = DataInterpretationPreviewDialog(
         window.dataset_panel,
         scan_result=reload_payload["scan_result"],
@@ -1062,7 +993,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "data_interpretation_reload_recipe",
-        "recipe_reloaded",
         widget=reload_dialog,
         notes=lambda: {
             "reload": command_summary(reload_recipe),
@@ -1080,7 +1010,6 @@ def _run_walkthrough_steps(
     window.dataset_panel.update_panel()
     capture_step(
         "data_interpretation_reapply_recipe",
-        "recipe_reapplied",
         notes={
             "validation": command_summary(reload_validation),
             "session_reset": command_summary(recipe_replay_reset),
@@ -1096,7 +1025,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "preprocessing_loaded",
-        "preprocess_loaded",
         notes={
             "preview_state": "loaded",
             "channel_count": window.preprocess_panel.preview_widget.chan_combo.count(),
@@ -1125,7 +1053,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "preprocessing",
-        "preprocess",
         notes={"preprocess": command_summary(preprocess)},
     )
 
@@ -1186,7 +1113,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "preprocessing_locked",
-        "preprocess_locked",
         notes={
             "epoch": command_summary(epoch),
             "preview_state": "locked",
@@ -1196,7 +1122,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "epoch_creation",
-        "dataset_ready",
         notes={
             "epoch": command_summary(epoch),
             "dataset": command_summary(dataset),
@@ -1240,7 +1165,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "training_readiness",
-        "training_readiness",
         notes={
             "training": command_summary(configure_training),
             "train": command_summary(train),
@@ -1251,7 +1175,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "evaluation_visualization_saliency_readiness",
-        "analysis_readiness",
         notes={
             "evaluate": command_summary(evaluate),
             "visualize": command_summary(visualize),
@@ -1261,7 +1184,6 @@ def _run_walkthrough_steps(
     open_workflow_panel(window, 4)
     app.processEvents()
     capture_step(
-        "visualization_readiness",
         "visualization_readiness",
         notes={
             "visualize": command_summary(visualize),
@@ -1302,7 +1224,6 @@ def _run_walkthrough_steps(
     app.processEvents()
     capture_step(
         "reset_new_session_boundary",
-        "reset_boundary",
         notes={
             "unconfirmed": command_summary(new_session_blocked),
             "confirmed": command_summary(new_session_confirmed),
@@ -1339,7 +1260,6 @@ def _run_walkthrough_steps(
         window.agent_manager.chat_controller.messages,
     )
     capture_step(
-        "error_recovery",
         "error_recovery",
         notes={
             "blocked_preview": command_summary(preview_missing_scan),
@@ -1486,20 +1406,31 @@ def _required_payload_id(
     return identity
 
 
-def _require_matching_payload_id(
-    value: Any,
-    field: str,
-    *,
-    expected: str,
-    context: str,
-) -> str:
-    """Fail closed when a command result is for a different reviewed identity."""
-    identity = _required_payload_id(value, field, context=context)
-    if identity != expected:
+def _execute_candidate_command(
+    service: ApplicationService,
+    command: ValidateInterpretationCommand | ApplyInterpretationCommand,
+    command_results: list[dict[str, Any]],
+) -> tuple[CommandResult, dict[str, Any], int]:
+    """Observe one generation and verify the candidate before the next command."""
+    generation = service.get_view_publication().generation
+    result = execute_recorded(
+        service, command, command_results, expected_publication_generation=generation
+    )
+    payload_type = (
+        "validation_decision"
+        if isinstance(command, ValidateInterpretationCommand)
+        else "applied_interpretation"
+    )
+    payload = _required_command_payload(
+        result, expected_payload_type=payload_type, required_fields=(payload_type,)
+    )
+    detail = payload[payload_type]
+    identity = _required_payload_id(detail, "candidate_id", context=payload_type)
+    if identity != command.candidate_id:
         raise RuntimeError(
-            f"{context} returned {field}={identity!r}; expected {expected!r}."
+            f"{payload_type} returned candidate_id={identity!r}; expected {command.candidate_id!r}."
         )
-    return identity
+    return result, detail, generation
 
 
 def _require_deferred_split_handoff(
@@ -1514,41 +1445,48 @@ def _require_deferred_split_handoff(
             "Dataset split confirmation failed before deferred handoff evidence "
             f"was available: {result.message}"
         )
-    state = result.state
-    dataset = getattr(state, "dataset", None)
-    if dataset is None:
-        raise RuntimeError("Dataset split confirmation returned no dataset state.")
-    failures: list[str] = []
-    if not bool(dataset.split_spec_saved):
-        failures.append("split specification was not saved")
-    if bool(dataset.available) or int(dataset.count) != 0:
-        failures.append("training datasets were published during confirmation")
-    if bool(dataset.generator_exists):
-        failures.append("dataset generator was published during confirmation")
-    if bool(dataset.split_materialized):
-        failures.append("split masks were materialized during confirmation")
-    if dataset.split_specification_fingerprint != specification.fingerprint:
-        failures.append("saved split fingerprint does not match the preview")
-    if dict(dataset.split_preview_summary) != dict(preview_summary):
-        failures.append("saved split summary does not match the accepted preview")
-    if (
-        not isinstance(dataset.split_epoch_revision, int)
-        or isinstance(dataset.split_epoch_revision, bool)
-        or dataset.split_epoch_revision < 1
-    ):
-        failures.append("saved split is not bound to an epoch revision")
-    if failures:
+    handoff = _saved_split_handoff(result.state.to_dict()["dataset"])
+    if handoff is None:
         raise RuntimeError(
-            "Deferred dataset split handoff failed: " + "; ".join(failures)
+            "Split confirmation did not preserve a saved, unmaterialized split."
         )
+    if (
+        handoff["split_specification_fingerprint"] != specification.fingerprint
+        or handoff["split_preview_summary"] != preview_summary
+    ):
+        raise RuntimeError("Saved split does not match the accepted preview.")
+    return handoff
+
+
+def _saved_split_handoff(dataset: dict[str, Any]) -> dict[str, Any] | None:
+    """Project a saved, unmaterialized split from the observed dataset state."""
+    revision = dataset.get("split_epoch_revision")
+    fingerprint = dataset.get("split_specification_fingerprint")
+    preview = dataset.get("split_preview_summary")
+    if (
+        dataset.get("split_spec_saved") is not True
+        or dataset.get("split_materialized") is not False
+        or dataset.get("available") is not False
+        or type(dataset.get("count")) is not int
+        or dataset["count"] != 0
+        or dataset.get("generator_exists") is not False
+        or dataset.get("split_lifecycle") != "saved"
+        or type(revision) is not int
+        or revision < 1
+        or not isinstance(fingerprint, str)
+        or not fingerprint.strip()
+        or not isinstance(preview, dict)
+        or not preview.get("rows")
+    ):
+        return None
     return {
         "split_spec_saved": True,
         "split_materialized": False,
         "dataset_available": False,
         "generator_exists": False,
-        "split_specification_fingerprint": specification.fingerprint,
-        "split_epoch_revision": dataset.split_epoch_revision,
-        "split_preview_summary": dict(dataset.split_preview_summary),
+        "split_specification_fingerprint": fingerprint,
+        "split_epoch_revision": revision,
+        "split_preview_summary": preview,
     }
 
 
@@ -2895,6 +2833,7 @@ def build_pass_fail_summary(
     screenshots: dict[str, str],
     ui_quality_review: dict[str, Any],
     *,
+    screenshot_hashes: dict[str, str] | None = None,
     resource_notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate the artifact against the walkthrough acceptance checklist."""
@@ -2908,6 +2847,13 @@ def build_pass_fail_summary(
     phase_screenshots = [phase.get("screenshot") for phase in phases]
     if len(phase_screenshots) != len(set(phase_screenshots)):
         failed.append("distinct walkthrough phases reused a screenshot")
+    for phase in phases:
+        name = phase.get("phase")
+        key = PHASE_SCREENSHOTS.get(name)
+        if key and (
+            key not in screenshots or phase.get("screenshot") != screenshots[key]
+        ):
+            failed.append(f"{name} screenshot does not match {key}")
     if ui_quality_review["automated_checks_passed"] is not True:
         failed.append("ui quality review did not pass")
     for row in ui_quality_review["screenshot_review"]:
@@ -2916,9 +2862,13 @@ def build_pass_fail_summary(
         elif not row["nonblank"]:
             failed.append(f"nearly black screenshot: {row['screenshot']}")
     failed.extend(assistant_contract_findings(ui_quality_review))
-    failed.extend(required_assistant_screenshot_failures(screenshots))
+    failed.extend(
+        f"missing screenshot key: {key}"
+        for key in SCREENSHOT_NAMES
+        if key not in screenshots
+    )
     failed.extend(build_workflow_contract_failures(phases))
-    failed.extend(_data_import_visual_evidence_failures(phases))
+    failed.extend(_data_import_visual_evidence_failures(phases, screenshot_hashes))
     resource_smoke = build_resource_smoke_summary(resource_notes)
     failed.extend(resource_smoke["failed_checks"])
     return {
@@ -3045,33 +2995,13 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
     require_strict_review_handoff("data_interpretation_reapply_recipe")
     require_recipe_replay_fresh_session("data_interpretation_reapply_recipe")
     require_state("epoch_creation", ("epoch", "exists"), "did not produce epochs")
-    split_phase = by_name.get("epoch_creation")
-    split_state = (
-        split_phase.get("workflow_state", {}).get("dataset", {})
-        if split_phase is not None
-        else {}
+    split_phase = by_name.get("epoch_creation", {})
+    dataset = split_phase.get("workflow_state", {}).get("dataset", {})
+    handoff = (split_phase.get("notes") or {}).get("split_handoff")
+    expected_handoff = (
+        _saved_split_handoff(dataset) if isinstance(dataset, dict) else None
     )
-    split_handoff = (
-        (split_phase.get("notes") or {}).get("split_handoff")
-        if split_phase is not None
-        else None
-    )
-    split_saved = (
-        isinstance(split_state, dict)
-        and split_state.get("split_spec_saved") is True
-        and split_state.get("available") is False
-        and split_state.get("count") == 0
-        and split_state.get("generator_exists") is False
-        and split_state.get("split_materialized") is False
-        and split_state.get("split_lifecycle") == "saved"
-        and bool(split_state.get("split_specification_fingerprint"))
-        and isinstance(split_state.get("split_epoch_revision"), int)
-        and not isinstance(split_state.get("split_epoch_revision"), bool)
-        and split_state["split_epoch_revision"] > 0
-        and bool(split_state.get("split_preview_summary", {}).get("rows"))
-        and isinstance(split_handoff, dict)
-    )
-    if not split_saved:
+    if expected_handoff is None or handoff != expected_handoff:
         failures.append(
             "epoch_creation did not preserve a previewed, saved, unmaterialized split"
         )
@@ -3169,6 +3099,7 @@ def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
 
 def _data_import_visual_evidence_failures(
     phases: list[dict[str, Any]],
+    screenshot_hashes: dict[str, str] | None = None,
 ) -> list[str]:
     expected_steps = {
         "data_source_selection": "Choose EEG Data",
@@ -3179,13 +3110,10 @@ def _data_import_visual_evidence_failures(
     }
     by_name = {str(phase.get("phase")): phase for phase in phases}
     failures: list[str] = []
-    captured_paths: list[Path] = []
+    digests: list[str] = []
     for phase_name, expected_step in expected_steps.items():
         phase = by_name.get(phase_name)
         if phase is None:
-            continue
-        screenshot = Path(str(phase.get("screenshot") or ""))
-        if not screenshot.is_file():
             continue
         active_step = str((phase.get("notes") or {}).get("active_step") or "")
         if active_step != expected_step:
@@ -3193,8 +3121,12 @@ def _data_import_visual_evidence_failures(
                 f"{phase_name} captured {active_step or 'unknown step'}; "
                 f"expected {expected_step}"
             )
-        captured_paths.append(screenshot)
-    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in captured_paths]
+        path = str(phase.get("screenshot") or "")
+        if screenshot_hashes is not None:
+            if path in screenshot_hashes:
+                digests.append(screenshot_hashes[path])
+        elif Path(path).is_file():
+            digests.append(hashlib.sha256(Path(path).read_bytes()).hexdigest())
     if len(digests) != len(set(digests)):
         failures.append("Data Import walkthrough step screenshots are duplicated")
     return failures
@@ -3223,6 +3155,16 @@ def build_ui_quality_review(
                 "frame_readiness": frame_readiness.get(path, {}),
             }
         )
+    return _review_ui_observations(
+        phases, screenshot_rows, _first_frame_readiness_failure(screenshot_rows)
+    )
+
+
+def _review_ui_observations(
+    phases: list[dict[str, Any]],
+    screenshot_rows: list[dict[str, Any]],
+    frame_failure: str,
+) -> dict[str, Any]:
     forbidden_rows = [
         {
             "phase": phase.get("phase"),
@@ -3232,21 +3174,16 @@ def build_ui_quality_review(
     ]
     forbidden_rows = [row for row in forbidden_rows if row["offenders"]]
     all_phases_have_snapshots = bool(phases) and all(
-        "visible_text" in phase
-        and "button_state" in phase
-        and "workflow_state" in phase
+        isinstance(phase.get("visible_text"), list)
+        and isinstance(phase.get("button_state"), list)
+        and isinstance(phase.get("workflow_state"), dict)
         and phase.get("screenshot")
         for phase in phases
     )
     table_geometry_review = build_table_geometry_review(phases)
     chat_geometry_review = build_chat_geometry_review(phases)
     assistant_reviews = build_assistant_contract_reviews(phases)
-    frame_readiness_coverage = bool(screenshot_rows) and all(
-        row["frame_readiness"].get("consecutive_complete_frames") == 2
-        and row["frame_readiness"].get("stable") is True
-        and bool(row["frame_readiness"].get("required_regions"))
-        for row in screenshot_rows
-    )
+    frame_readiness_coverage = not frame_failure
     return {
         "automated_checks_passed": not forbidden_rows
         and all(row["nonblank"] for row in screenshot_rows)
@@ -3446,17 +3383,29 @@ def _artifact_int(value: object) -> int:
     return int(value)
 
 
-def _revalidate_frame_readiness(
+def _first_frame_readiness_failure(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "frame readiness is missing"
+    for row in rows:
+        failure = _frame_readiness_failure(
+            row["screenshot"], row.get("frame_readiness")
+        )
+        if failure:
+            return failure
+    return ""
+
+
+def _frame_readiness_failure(
     screenshot_key: str,
     evidence: Any,
 ) -> str:
     if not isinstance(evidence, dict):
-        return f"saved frame readiness is missing: {screenshot_key}"
+        return f"frame readiness is missing: {screenshot_key}"
     if (
         evidence.get("consecutive_complete_frames") != 2
         or evidence.get("stable") is not True
     ):
-        return f"saved frame readiness did not pass: {screenshot_key}"
+        return f"frame readiness did not pass: {screenshot_key}"
     required_regions = evidence.get("required_regions")
     if (
         not isinstance(required_regions, list)
@@ -3466,12 +3415,12 @@ def _revalidate_frame_readiness(
             for region in required_regions
         )
     ):
-        return f"saved frame readiness has no required regions: {screenshot_key}"
+        return f"frame readiness has no required regions: {screenshot_key}"
     changed_ratio = evidence.get("max_changed_pixel_ratio")
     if type(changed_ratio) is not int and type(changed_ratio) is not float:
-        return f"saved frame readiness has an invalid pixel ratio: {screenshot_key}"
+        return f"frame readiness has an invalid pixel ratio: {screenshot_key}"
     if not 0.0 <= changed_ratio <= 0.12:
-        return f"saved frame readiness pixel ratio is out of bounds: {screenshot_key}"
+        return f"frame readiness pixel ratio is out of bounds: {screenshot_key}"
 
     # Walkthrough captures compare consecutive live frames. Reference-image
     # comparisons belong to the separate app-polish capture.
@@ -3482,9 +3431,7 @@ def _revalidate_frame_readiness(
         or evidence.get("minimum_reference_edge_recall") != 0.0
         or evidence.get("maximum_reference_changed_pixel_ratio") != 0.0
     ):
-        return (
-            f"saved frame claims an unobserved reference comparison: {screenshot_key}"
-        )
+        return f"frame claims an unobserved reference comparison: {screenshot_key}"
     return ""
 
 
@@ -3504,6 +3451,10 @@ def _revalidate_full_window_geometry(
         geometry = (
             notes.get("assistant_main_window", {}) if isinstance(notes, dict) else {}
         )
+        if geometry.get("screenshot") != payload["screenshots"].get(screenshot_key):
+            return (
+                f"full-window screenshot does not match {screenshot_key}: {phase_name}"
+            )
         image = decoded_screenshots.get(screenshot_key, {})
         try:
             expected_width = int(geometry.get("window_width", 0))
@@ -3521,50 +3472,6 @@ def _revalidate_full_window_geometry(
     return ""
 
 
-def _revalidate_saved_screenshot_evidence(
-    payload: dict[str, Any],
-    screenshots: dict[str, str],
-    decoded_screenshots: dict[str, dict[str, object]],
-) -> tuple[bool, str]:
-    ui_quality_review = payload.get("ui_quality_review")
-    if not isinstance(ui_quality_review, dict):
-        return False, "ui quality review is missing"
-    rows = ui_quality_review.get("screenshot_review")
-    if not isinstance(rows, list):
-        return False, "saved screenshot review is missing"
-    row_keys = tuple(
-        str(row.get("screenshot") or "") if isinstance(row, dict) else ""
-        for row in rows
-    )
-    if row_keys != tuple(screenshots):
-        return False, "saved screenshot review does not match required PNG order"
-    for row in rows:
-        key = str(row.get("screenshot") or "")
-        if (
-            row.get("path") != screenshots[key]
-            or row.get("exists") is not True
-            or row.get("nonblank") is not True
-            or row.get("automated_review") != "nonblank"
-        ):
-            return False, f"saved screenshot review did not pass: {key}"
-        image = decoded_screenshots[key]
-        if image.get("nonblank") is not True:
-            return False, f"screenshot pixel evidence did not revalidate: {key}"
-        readiness_failure = _revalidate_frame_readiness(
-            key,
-            row.get("frame_readiness"),
-        )
-        if readiness_failure:
-            return False, readiness_failure
-    geometry_failure = _revalidate_full_window_geometry(
-        payload,
-        decoded_screenshots,
-    )
-    if geometry_failure:
-        return False, geometry_failure
-    return True, ""
-
-
 def validate_walkthrough_payload(
     payload: dict[str, Any], *, artifact_dir: Path | None = None
 ) -> tuple[bool, str]:
@@ -3578,22 +3485,60 @@ def validate_walkthrough_payload(
         return False, "walkthrough summary did not pass"
     if summary.get("failed_checks") != []:
         return False, "walkthrough summary reports failed checks"
-    phase_sequence = tuple(
-        str(phase.get("phase") or "") for phase in payload.get("phases", [])
-    )
+    phases = payload.get("phases")
+    if not isinstance(phases, list) or not all(
+        isinstance(phase, dict) for phase in phases
+    ):
+        return False, "walkthrough phase evidence is malformed"
+    phase_sequence = tuple(phase.get("phase") for phase in phases)
     if phase_sequence != REQUIRED_PHASES:
         return False, "walkthrough phase sequence does not match the canonical order"
-    phases = payload["phases"]
     screenshots = payload.get("screenshots")
     review = payload.get("ui_quality_review")
     if not isinstance(screenshots, dict) or not isinstance(review, dict):
         return False, "walkthrough screenshot manifest or ui quality review is missing"
+    run = payload.get("artifact_run")
+    if not isinstance(run, dict):
+        return False, "artifact run manifest is missing"
+    hashes = run.get("screenshot_sha256")
+    if not isinstance(hashes, dict) or set(hashes) != set(screenshots):
+        return False, "screenshot hash manifest is incomplete"
+    if not all(isinstance(path, str) and path for path in screenshots.values()):
+        return False, "screenshot manifest contains an invalid path"
+    if artifact_dir is not None:
+        published_root = artifact_dir.resolve()
+        for path in screenshots.values():
+            if Path(path).resolve().parent != published_root:
+                return False, f"screenshot is outside the published run: {path}"
+    rows = review.get("screenshot_review")
+    if not isinstance(rows, list):
+        return False, "saved screenshot review is missing"
     try:
-        geometry = build_table_geometry_review(phases)
-        if not geometry["passed"] or geometry != review.get("table_geometry_review"):
+        frame_failure = _first_frame_readiness_failure(rows)
+        if frame_failure:
+            return False, frame_failure
+        observed_review = _review_ui_observations(phases, rows, frame_failure)
+        if (
+            not observed_review["table_geometry_review"]["passed"]
+            or review.get("table_geometry_review")
+            != observed_review["table_geometry_review"]
+        ):
             return False, "table geometry review disagrees with the observed tables"
+        for key, value in observed_review.items():
+            if review.get(key) != value:
+                return (
+                    False,
+                    f"ui quality review {key} disagrees with the observed evidence",
+                )
         observed = build_pass_fail_summary(
-            phases, screenshots, review, resource_notes=payload.get("resource_notes")
+            phases,
+            screenshots,
+            observed_review,
+            resource_notes=payload.get("resource_notes"),
+            screenshot_hashes={path: hashes[key] for key, path in screenshots.items()},
+        )
+        assistant_ok, assistant_reason = validate_assistant_artifact_contract(
+            payload, forbidden_visible_text=forbidden_visible_text
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return False, "walkthrough phase or review evidence is malformed"
@@ -3601,61 +3546,59 @@ def validate_walkthrough_payload(
         return False, "; ".join(observed["failed_checks"])
     if summary != observed:
         return False, "walkthrough summary disagrees with the observed evidence"
-
-    assistant_ok, assistant_reason = validate_assistant_payload(
-        payload,
-        forbidden_visible_text=forbidden_visible_text,
-    )
     if not assistant_ok:
         return False, assistant_reason
 
-    for path_value in screenshots.values():
-        path = Path(str(path_value))
-        if artifact_dir is not None and path.resolve().parent != artifact_dir.resolve():
-            return False, f"screenshot is outside the published run: {path}"
-        if not path.is_file():
-            return False, f"missing screenshot file: {path}"
-        if path.suffix.lower() != ".png":
-            return False, f"required screenshot is not a PNG path: {path}"
-    run = payload.get("artifact_run")
-    if not isinstance(run, dict):
-        return False, "artifact run manifest is missing"
-    recorded_hashes = run.get("screenshot_sha256")
-    if not isinstance(recorded_hashes, dict):
-        return False, "screenshot hash manifest is missing"
-    if set(recorded_hashes) != set(screenshots):
-        return False, "screenshot hash manifest is incomplete"
-    decoded_screenshots: dict[str, dict[str, object]] = {}
-    file_metadata: dict[str, dict[str, Any]] = {}
-    for key, path in screenshots.items():
-        screenshot_path = Path(path)
-        metadata = inspect_screenshot_artifact(screenshot_path)
-        metadata["path"] = screenshot_path.name
-        file_metadata[key] = metadata
-        if recorded_hashes.get(key) != metadata["sha256"]:
-            return False, f"screenshot hash mismatch: {key}"
-        try:
-            decoded_screenshots[str(key)] = inspect_png_artifact(screenshot_path)
-        except RuntimeError as exc:
-            return False, f"invalid PNG screenshot: {key}: {exc}"
-    evidence_ok, evidence_reason = _revalidate_saved_screenshot_evidence(
-        payload,
-        {str(key): str(path) for key, path in screenshots.items()},
-        decoded_screenshots,
-    )
-    if not evidence_ok:
-        return False, evidence_reason
-    manifest_ok, manifest_reason = _validate_artifact_run_manifest(
-        payload, file_metadata
-    )
-    if not manifest_ok:
-        return False, manifest_reason
+    files_ok, files_reason = _validate_published_screenshots(payload, screenshots, rows)
+    if not files_ok:
+        return False, files_reason
     if "not human Windows desktop acceptance" not in payload.get(
         "claim_boundary",
         "",
     ):
         return False, "claim boundary does not distinguish human acceptance"
     return True, ""
+
+
+def _validate_published_screenshots(
+    payload: dict[str, Any],
+    screenshots: dict[str, str],
+    rows: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    decoded_screenshots: dict[str, dict[str, object]] = {}
+    file_metadata: dict[str, dict[str, Any]] = {}
+    if [row["screenshot"] for row in rows] != list(screenshots):
+        return False, "saved screenshot review does not match required PNG order"
+    for row in rows:
+        key = row["screenshot"]
+        path = screenshots[key]
+        screenshot_path = Path(path)
+        if not screenshot_path.is_file():
+            return False, f"missing screenshot file: {screenshot_path}"
+        if screenshot_path.name != SCREENSHOT_NAMES.get(key):
+            return False, f"screenshot filename does not match {key}: {screenshot_path}"
+        metadata = inspect_screenshot_artifact(screenshot_path)
+        metadata["path"] = screenshot_path.name
+        file_metadata[key] = metadata
+        if payload["artifact_run"]["screenshot_sha256"][key] != metadata["sha256"]:
+            return False, f"screenshot hash mismatch: {key}"
+        try:
+            decoded_screenshots[str(key)] = inspect_png_artifact(screenshot_path)
+        except RuntimeError as exc:
+            return False, f"invalid PNG screenshot: {key}: {exc}"
+        if (
+            row.get("path") != path
+            or row.get("exists") is not True
+            or row.get("nonblank") is not True
+            or row.get("automated_review") != "nonblank"
+        ):
+            return False, f"saved screenshot review did not pass: {key}"
+        if decoded_screenshots[key]["nonblank"] is not True:
+            return False, f"screenshot pixel evidence did not revalidate: {key}"
+    geometry_failure = _revalidate_full_window_geometry(payload, decoded_screenshots)
+    if geometry_failure:
+        return False, geometry_failure
+    return _validate_artifact_run_manifest(payload, file_metadata)
 
 
 def _validate_artifact_run_manifest(

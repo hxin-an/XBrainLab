@@ -472,6 +472,24 @@ def test_published_artifact_rejects_forged_claims(captured_run, mutation, reason
     assert not ok and reason in diagnostic, diagnostic
 
 
+def test_published_phases_reject_exchanged_retained_screenshots(captured_run):
+    run = deepcopy(captured_run)
+    first, second = run["phases"][:2]
+    assert first["screenshot"] == run["screenshots"]["main_initial"]
+    assert second["screenshot"] == run["screenshots"]["dataset_page"]
+    first["screenshot"], second["screenshot"] = (
+        second["screenshot"],
+        first["screenshot"],
+    )
+
+    valid, diagnostic = validate_walkthrough_payload(run)
+    assert not valid
+    assert "app_startup screenshot does not match main_initial" in diagnostic
+    assert (
+        "main_window_initial_state screenshot does not match dataset_page" in diagnostic
+    )
+
+
 @pytest.mark.parametrize(
     ("mutation", "reason"),
     [
@@ -487,6 +505,8 @@ def test_published_artifact_rejects_replaced_screenshot(
     key, original = next(iter(run["screenshots"].items()))
     replacement = tmp_path / Path(original).name
     run["screenshots"][key] = str(replacement)
+    phase = next(phase for phase in run["phases"] if phase["screenshot"] == original)
+    phase["screenshot"] = str(replacement)
     row = next(
         row
         for row in run["ui_quality_review"]["screenshot_review"]
