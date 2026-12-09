@@ -33,9 +33,11 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.load_data.choices import selected_event_roles
 from XBrainLab.backend.load_data.pairing import (
     resolve_label_file_pairing,
+    reviewed_target_paths,
 )
 from XBrainLab.backend.load_data.path_identity import (
     bind_file_choices,
+    file_choice_keys,
 )
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
@@ -87,223 +89,6 @@ class _StepScrollArea(QScrollArea):
         super().wheelEvent(event)
 
 
-class _ConvertedLabelTableDialog(BaseDialog):
-    """Explain the converted label table format."""
-
-    def __init__(self, parent=None):
-        self.close_button: QPushButton
-        super().__init__(
-            parent=parent,
-            title="Load Converted Label Table",
-            width=760,
-            height=660,
-        )
-
-    def init_ui(self) -> None:
-        self.setObjectName("DataImportConvertedLabelDialog")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 16)
-        layout.setSpacing(14)
-
-        header = QFrame()
-        header.setObjectName("DataImportPanelHeader")
-        header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(4)
-        title = QLabel("XBrainLab label table")
-        title.setObjectName("DataImportPanelTitle")
-        detail = QLabel(
-            "Create this CSV/TSV when XBrainLab can load a label file but cannot "
-            "tell which values are labels or where they belong in the EEG."
-        )
-        detail.setObjectName("DataImportPanelSubtitle")
-        detail.setWordWrap(True)
-        header_layout.addWidget(title)
-        header_layout.addWidget(detail)
-        layout.addWidget(header)
-
-        structure_title = QLabel("Required structure")
-        structure_title.setObjectName("DataImportSourceTitle")
-        layout.addWidget(structure_title)
-
-        structure_layout = QGridLayout()
-        structure_layout.setContentsMargins(0, 0, 0, 0)
-        structure_layout.setHorizontalSpacing(10)
-        structure_layout.setVerticalSpacing(10)
-        structure_layout.addWidget(
-            self._label_table_requirement_card(
-                "1",
-                "One row per label",
-                "Each row describes one trial, event, sample, or interval.",
-            ),
-            0,
-            0,
-        )
-        structure_layout.addWidget(
-            self._label_table_requirement_card(
-                "2",
-                "Column named label",
-                "This is the class or target value used for training.",
-            ),
-            0,
-            1,
-        )
-        structure_layout.addWidget(
-            self._label_table_requirement_card(
-                "3",
-                "One placement column",
-                "This tells XBrainLab where the label belongs in the EEG.",
-            ),
-            0,
-            2,
-        )
-        layout.addLayout(structure_layout)
-
-        placement_title = QLabel("Choose the placement that matches your file")
-        placement_title.setObjectName("DataImportSourceTitle")
-        layout.addWidget(placement_title)
-
-        placement_grid = QGridLayout()
-        placement_grid.setContentsMargins(0, 0, 0, 0)
-        placement_grid.setHorizontalSpacing(10)
-        placement_grid.setVerticalSpacing(10)
-        placement_grid.addWidget(
-            self._label_table_alignment_tile(
-                "EEG event code",
-                "event_code,label",
-                "Use when label rows refer to event codes in the EEG file.",
-            ),
-            0,
-            0,
-        )
-        placement_grid.addWidget(
-            self._label_table_alignment_tile(
-                "Timestamp",
-                "onset_seconds,label",
-                "Use when labels have event start times in seconds.",
-            ),
-            0,
-            1,
-        )
-        placement_grid.addWidget(
-            self._label_table_alignment_tile(
-                "Sample index",
-                "sample,label",
-                "Use when labels point to EEG sample numbers.",
-            ),
-            1,
-            0,
-        )
-        placement_grid.addWidget(
-            self._label_table_alignment_tile(
-                "Interval",
-                "onset_seconds,duration_seconds,label",
-                "Use when labels cover a time range.",
-            ),
-            1,
-            1,
-        )
-        layout.addLayout(placement_grid)
-
-        example_layout = QGridLayout()
-        example_layout.setContentsMargins(0, 0, 0, 0)
-        example_layout.setHorizontalSpacing(10)
-        example_layout.setVerticalSpacing(10)
-        example_layout.addWidget(
-            self._label_table_example_card(
-                "Example: labels follow EEG event codes",
-                "event_code,label\n769,left_hand\n770,right_hand",
-            ),
-            0,
-            0,
-        )
-        example_layout.addWidget(
-            self._label_table_example_card(
-                "Example: labels have timestamps",
-                "onset_seconds,label\n12.50,left_hand\n16.00,right_hand",
-            ),
-            0,
-            1,
-        )
-        layout.addLayout(example_layout)
-
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
-        footer.addStretch()
-        self.close_button = QPushButton("Close")
-        self.close_button.setObjectName("DataImportPrimaryButton")
-        self.close_button.clicked.connect(self.accept)
-        footer.addWidget(self.close_button)
-        layout.addLayout(footer)
-
-    def get_result(self) -> dict[str, Any]:
-        return {}
-
-    @staticmethod
-    def _label_table_requirement_card(
-        number: str,
-        title: str,
-        detail: str,
-    ) -> QFrame:
-        card = QFrame()
-        card.setObjectName("DataImportFormatRequirement")
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(9)
-        number_label = QLabel(number)
-        number_label.setObjectName("DataImportStepNumber")
-        number_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        number_label.setFixedSize(24, 24)
-        text_layout = QVBoxLayout()
-        text_layout.setContentsMargins(0, 0, 0, 0)
-        text_layout.setSpacing(3)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        detail_label = QLabel(detail)
-        detail_label.setObjectName("DataImportSourceDetail")
-        detail_label.setWordWrap(True)
-        text_layout.addWidget(title_label)
-        text_layout.addWidget(detail_label)
-        layout.addWidget(number_label, alignment=Qt.AlignmentFlag.AlignTop)
-        layout.addLayout(text_layout, stretch=1)
-        return card
-
-    @staticmethod
-    def _label_table_alignment_tile(title: str, columns: str, detail: str) -> QFrame:
-        tile = QFrame()
-        tile.setObjectName("DataImportFormatTile")
-        layout = QVBoxLayout(tile)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        columns_label = QLabel(columns)
-        columns_label.setObjectName("DataImportCodeInline")
-        detail_label = QLabel(detail)
-        detail_label.setObjectName("DataImportSourceDetail")
-        detail_label.setWordWrap(True)
-        layout.addWidget(title_label)
-        layout.addWidget(columns_label)
-        layout.addWidget(detail_label)
-        return tile
-
-    @staticmethod
-    def _label_table_example_card(title: str, body: str) -> QFrame:
-        card = QFrame()
-        card.setObjectName("DataImportCard")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(7)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportSourceTitle")
-        body_label = QLabel(body)
-        body_label.setObjectName("DataImportCodeBlock")
-        body_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(title_label)
-        layout.addWidget(body_label)
-        return card
-
-
 class DataInterpretationPreviewDialog(
     InternalEventStepMixin,
     LabelPlacementStepMixin,
@@ -324,6 +109,7 @@ class DataInterpretationPreviewDialog(
     ):
         self.scan_result = dict(scan_result or {})
         self.preview = dict(preview or {})
+        self._recording_keys = file_choice_keys(self._selected_eeg_paths())
         self.validation_decision = dict(validation_decision or {})
         self._validation_review = adapt_serialized_validation_decision(
             self.validation_decision
@@ -1029,7 +815,6 @@ class DataInterpretationPreviewDialog(
                 "BIDS label values" if is_bids_source else "Label values and placement"
             )
         self._refresh_label_table_fallback()
-        self._refresh_pairing_badges()
         if hasattr(self, "internal_event_card"):
             internal_details_available = bool(
                 self._internal_candidate_label_event_rows()
@@ -1151,7 +936,7 @@ class DataInterpretationPreviewDialog(
                 )
             )
             return
-        eeg_files = self._selected_eeg_file_names()
+        eeg_files = self._recording_keys.values()
         if not eeg_files:
             self.label_pairing_rows_layout.addWidget(
                 self._empty_state(
@@ -1160,8 +945,15 @@ class DataInterpretationPreviewDialog(
             )
             return
         self.label_pairing_rows_layout.addWidget(self._pairing_header_row())
+        keys = file_choice_keys(self._carrier_plans)
+        label_options = [
+            (key, key if keys[key] == key else self._label_file_display(draft.original))
+            for key, draft in self._carrier_plans.items()
+        ]
         for eeg_file in eeg_files:
-            self.label_pairing_rows_layout.addWidget(self._pairing_row(eeg_file))
+            self.label_pairing_rows_layout.addWidget(
+                self._pairing_row(eeg_file, label_options)
+            )
         unassigned_labels = self._unassigned_label_file_names()
         if unassigned_labels:
             unassigned = QLabel(
@@ -1200,7 +992,9 @@ class DataInterpretationPreviewDialog(
             label.setFixedWidth(width)
         return label
 
-    def _pairing_row(self, eeg_file: str) -> QFrame:
+    def _pairing_row(
+        self, eeg_file: str, label_options: list[tuple[str, str]]
+    ) -> QFrame:
         row = QFrame()
         row.setObjectName("DataImportPairingRow")
         layout = QHBoxLayout(row)
@@ -1212,7 +1006,7 @@ class DataInterpretationPreviewDialog(
         eeg_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(eeg_label, stretch=3)
 
-        selector = self._label_file_selector(eeg_file)
+        selector = self._label_file_selector(eeg_file, label_options)
         self._eeg_label_widgets[eeg_file] = selector
         selector.currentIndexChanged.connect(
             lambda _index, eeg=eeg_file, widget=selector: self._assign_label_to_eeg(
@@ -1232,13 +1026,15 @@ class DataInterpretationPreviewDialog(
         layout.addWidget(badge)
         return row
 
-    def _label_file_selector(self, eeg_file: str) -> QComboBox:
+    def _label_file_selector(
+        self, eeg_file: str, label_options: list[tuple[str, str]]
+    ) -> QComboBox:
         selector = QComboBox(self.label_pairing_rows_widget)
         self._prepare_table_combo(selector)
         selector.setToolTip("Choose the label file that applies to this EEG file.")
         selector.addItem("Choose label file", "")
-        for key, draft in self._carrier_plans.items():
-            selector.addItem(self._label_file_display(draft.original), key)
+        for key, display in label_options:
+            selector.addItem(display, key)
         current_key = self._label_key_for_eeg(eeg_file)
         if current_key:
             index = selector.findData(current_key)
@@ -1276,16 +1072,6 @@ class DataInterpretationPreviewDialog(
                 previous = selector.blockSignals(True)
                 self._set_combo_current_data(selector, expected_key)
                 selector.blockSignals(previous)
-            badge = self._eeg_label_status_widgets.get(eeg_file)
-            if badge is None:
-                continue
-            badge_text, badge_state = self._pairing_badge_text(selector)
-            badge.setText(badge_text)
-            badge.setProperty("pairingState", badge_state)
-            style = badge.style()
-            if style is not None:
-                style.unpolish(badge)
-                style.polish(badge)
         if hasattr(self, "pairing_status_label"):
             self.pairing_status_label.setText(self._pairing_summary_text())
         self._refresh_label_rule_status()
@@ -1318,7 +1104,7 @@ class DataInterpretationPreviewDialog(
     def _pairing_summary_text(self) -> str:
         if not self._carrier_plans:
             return "No label files loaded."
-        total = len(self._selected_eeg_file_names())
+        total = len(self._recording_keys)
         matched = self._matched_eeg_pair_count()
         needs_review = max(total - matched, 0)
         unassigned = len(self._unassigned_label_file_names())
@@ -1340,16 +1126,15 @@ class DataInterpretationPreviewDialog(
 
     def _matched_eeg_pair_count(self) -> int:
         return sum(
-            1
-            for name in self._selected_eeg_file_names()
-            if self._label_key_for_eeg(name)
+            1 for name in self._recording_keys.values() if self._label_key_for_eeg(name)
         )
 
     def _unassigned_label_file_names(self) -> list[str]:
         result: list[str] = []
+        targets = set(self._recording_keys.values())
         for draft in self._carrier_plans.values():
             original = draft.original
-            if draft.target:
+            if draft.target in targets:
                 continue
             result.append(self._label_file_display(original))
         return result
@@ -1792,11 +1577,6 @@ class DataInterpretationPreviewDialog(
         )
         self._add_label_sources([path] if path else [], folder=True)
 
-    def _show_converted_label_table_format(self) -> None:
-        dialog = _ConvertedLabelTableDialog(self)
-        dialog.setStyleSheet(self.styleSheet())
-        dialog.exec()
-
     def _add_label_sources(self, paths: list[str], *, folder: bool = False) -> None:
         outcomes = {
             self._label_sources.add_source(text, folder=folder)
@@ -2057,7 +1837,7 @@ class DataInterpretationPreviewDialog(
         return 0
 
     def _source_file_preview_text(self) -> str:
-        files = self._selected_eeg_file_names()
+        files = list(self._recording_keys.values())
         if not files:
             return "No EEG files discovered yet."
         visible = files[:3]
@@ -2066,13 +1846,16 @@ class DataInterpretationPreviewDialog(
         )
         return ", ".join(visible) + suffix
 
-    def _selected_eeg_file_names(self) -> list[str]:
+    def _selected_eeg_paths(self) -> list[str]:
         selected_files = self.preview.get("selected_eeg_files")
         if isinstance(selected_files, list) and selected_files:
-            return [
-                Path(str(path)).name for path in selected_files if str(path).strip()
-            ]
+            return [str(path) for path in selected_files if str(path).strip()]
 
+        scan_files = [
+            str(path)
+            for path in self.scan_result.get("eeg_files", []) or []
+            if str(path).strip()
+        ]
         metadata_preview = self.preview.get("metadata_preview")
         if isinstance(metadata_preview, list) and metadata_preview:
             names = [
@@ -2081,13 +1864,9 @@ class DataInterpretationPreviewDialog(
                 if isinstance(item, dict) and str(item.get("file") or "").strip()
             ]
             if names:
-                return [Path(name).name for name in names]
+                matched = reviewed_target_paths(names, scan_files)
+                return [matched.get(name, name) for name in names]
 
-        scan_files = [
-            Path(str(path)).name
-            for path in self.scan_result.get("eeg_files", []) or []
-            if str(path).strip()
-        ]
         file_count = self.preview.get("file_count")
         selection = str(self.preview.get("source_selection") or "").lower()
         if (
@@ -2255,7 +2034,6 @@ class DataInterpretationPreviewDialog(
     def _load_carrier_plans(self) -> None:
         carriers = self._label_sources.visible_carriers()
         suggestions = self._label_carrier_pairing_suggestions(carriers)
-        available_targets = set(self._selected_eeg_file_names())
         previous = self._carrier_plans
         self._carrier_plans = {}
         saved = self._initial_choices.get("label_carrier_choices")
@@ -2288,7 +2066,7 @@ class DataInterpretationPreviewDialog(
                     carrier,
                     choices if isinstance(choices, dict) else {},
                     suggestions.get(key, ""),
-                    available_targets,
+                    self._recording_keys,
                 )
             self._carrier_plans[key] = draft
 
@@ -2386,7 +2164,7 @@ class DataInterpretationPreviewDialog(
         mode = self._label_source_mode()
         event_roles = self.preview.get("event_roles")
         has_internal_evidence = (
-            bool(self._selected_eeg_file_names())
+            bool(self._recording_keys)
             or bool(self._internal_event_preview_payload())
             or (
                 isinstance(event_roles, dict)
@@ -2567,23 +2345,12 @@ class DataInterpretationPreviewDialog(
             explicit = self._combo_current_data(self.rule_time_model_combo)
             if explicit:
                 return explicit
-        anchor = self._placement_alignment().lower()
+        fallback = original_time_model or "trial_order"
         if placement_method == "eeg_event":
-            return original_time_model or "trial_order"
-        if "sample" in anchor:
-            return "sample_index"
-        if any(token in anchor for token in ("timestamp", "lsl")):
-            return "relative_time"
-        if any(token in anchor for token in ("onset", "time", "latency")):
-            return (
-                "seconds" if self._carrier_uses_seconds(original) else "relative_time"
-            )
-        return original_time_model or "trial_order"
-
-    @staticmethod
-    def _carrier_uses_seconds(original: dict[str, Any]) -> bool:
-        carrier_format = str(original.get("format") or "").strip()
-        return carrier_format in {"BIDS events", "CSV", "TSV"}
+            return fallback
+        return CarrierPlacementDraft.anchor_time_model(
+            self._placement_alignment(), original, fallback=fallback
+        )
 
     @staticmethod
     def _remap_choices(selectors: dict[str, QComboBox]) -> dict[str, str]:
@@ -2742,10 +2509,10 @@ class DataInterpretationPreviewDialog(
     ) -> dict[str, str]:
         pairing = resolve_label_file_pairing(
             carriers,
-            self._selected_eeg_file_names(),
+            list(self._recording_keys),
         )
         return {
-            carrier_path: Path(eeg_file).name
+            carrier_path: self._recording_keys[eeg_file]
             for eeg_file, carrier_path in pairing.file_mapping.items()
         }
 

@@ -58,3 +58,41 @@ def test_pairing_rejects_two_carriers_targeting_the_same_eeg() -> None:
     assert result.errors == (
         "Multiple reviewed label carriers target the same EEG file.",
     )
+
+
+def test_stem_match_requires_an_unambiguous_eeg_recording() -> None:
+    targets = ["/one/run.fif", "/two/run.fif"]
+    label = "/labels/run.tsv"
+    for order in (targets, targets[::-1]):
+        result = resolve_label_file_pairing([{"path": label}], order)
+        assert not result.file_mapping
+        assert result.unmatched_eeg_files == tuple(order)
+        assert result.unused_label_carriers == (label,)
+
+
+def test_shared_carrier_with_short_and_full_target_aliases() -> None:
+    recordings = ["/data/run1.fif", "/data/run2.fif"]
+    result = resolve_label_file_pairing(
+        [
+            {
+                "path": "/data/events.tsv",
+                "selected_target_file": "run2.fif",
+                "selected_target_files": recordings,
+            }
+        ],
+        recordings,
+    )
+    assert result.complete
+    assert result.file_mapping == dict.fromkeys(recordings, "/data/events.tsv")
+
+
+def test_explicit_excluded_recording_cannot_bind_to_a_same_named_selected_file() -> (
+    None
+):
+    result = resolve_label_file_pairing(
+        [{"path": "/labels/events.tsv", "selected_target_file": "/excluded/run.fif"}],
+        ["/included/run.fif"],
+    )
+    assert not result.file_mapping
+    assert result.errors
+    assert result.unmatched_eeg_files == ("/included/run.fif",)

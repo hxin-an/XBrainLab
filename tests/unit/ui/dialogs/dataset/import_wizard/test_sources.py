@@ -12,8 +12,8 @@ from PyQt6.QtWidgets import (
     QPushButton,
 )
 
-from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
-    _ConvertedLabelTableDialog,
+from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
+    ConvertedLabelTableDialog,
 )
 
 from .controls import (
@@ -383,7 +383,7 @@ def test_load_labels_does_not_show_missing_external_source_for_internal_events(q
 
 
 def test_converted_label_table_dialog_shows_required_format(qtbot):
-    dialog = _ConvertedLabelTableDialog(parent=None)
+    dialog = ConvertedLabelTableDialog(parent=None)
     qtbot.addWidget(dialog)
     dialog.show()
     qtbot.wait(0)

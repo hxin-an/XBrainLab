@@ -583,14 +583,14 @@ class ReviewImportStepMixin(WizardStepHost):
 
     def _loaded_label_pairing_needs_review(self) -> bool:
         result = self._loaded_label_pairing_result()
-        return bool(self._selected_eeg_file_names()) and not result.complete
+        return bool(self._recording_keys) and not result.complete
 
     def _loaded_label_pairing_result(self) -> LabelPairingResult:
         plans = [
             {**draft.original, "path": key, "selected_target_file": draft.target}
             for key, draft in self._carrier_plans.items()
         ]
-        return resolve_label_file_pairing(plans, self._selected_eeg_file_names())
+        return resolve_label_file_pairing(plans, list(self._recording_keys))
 
     def _has_unresolved_required_decisions(self) -> bool:
         if self.file_tree.has_missing_subject():
@@ -693,7 +693,7 @@ class ReviewImportStepMixin(WizardStepHost):
         )
 
     def _review_eeg_data_text(self) -> str:
-        names = self._selected_eeg_file_names()
+        names = list(self._recording_keys.values())
         return eeg_data_summary(
             selected_names=names,
             file_count=self._file_count() or len(names),
@@ -729,7 +729,7 @@ class ReviewImportStepMixin(WizardStepHost):
             return "Label format needs conversion before matching labels to EEG"
         if self._loaded_label_pairing_needs_review():
             pairing = self._loaded_label_pairing_result()
-            total = len(self._selected_eeg_file_names())
+            total = len(self._recording_keys)
             return (
                 f"{pairing.matched_count}/{total} EEG files paired · "
                 f"{len(pairing.unmatched_eeg_files)} need label"

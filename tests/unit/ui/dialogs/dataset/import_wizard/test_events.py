@@ -1496,7 +1496,10 @@ def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
         assert Path(eeg).name in load_text
     capture_teacher_ui(dialog, "bids-shared-events-load-labels.png")
     _show_step(dialog, "Review and Import")
-    assert "2/2 EEG files paired" in _visible_step_text(dialog, "Review and Import")
+    review_text = _visible_step_text(dialog, "Review and Import")
+    assert "Seconds from EEG start" in review_text
+    assert "need label" not in review_text
+    assert dialog.apply_button.isEnabled()
     capture_teacher_ui(dialog, "bids-shared-events-review.png")
 
 

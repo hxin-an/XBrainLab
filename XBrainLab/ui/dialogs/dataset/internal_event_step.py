@@ -451,7 +451,7 @@ class InternalEventStepMixin(WizardStepHost):
 
     def _internal_event_summary_text(self) -> str:
         payload = self._internal_event_preview_payload()
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         parts = [
             f"{file_count} EEG file(s) selected"
             if file_count
@@ -617,7 +617,7 @@ class InternalEventStepMixin(WizardStepHost):
             return f"{event_count} · {coverage}"
         if coverage:
             return coverage
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         present = row.get("present_files")
         total = row.get("total_files")
         if isinstance(present, int) and isinstance(total, int) and total > 0:
@@ -707,7 +707,7 @@ class InternalEventStepMixin(WizardStepHost):
         return (rank, internal_event_code_from_row(row).casefold())
 
     def _default_event_coverage_text(self) -> str:
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         return f"{file_count}/{file_count} files" if file_count else ""
 
     def _internal_event_class_name(

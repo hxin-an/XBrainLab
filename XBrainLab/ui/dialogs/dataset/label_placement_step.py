@@ -23,6 +23,10 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.event_semantics import internal_event_code_from_row
+from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
+    ConvertedLabelTableDialog,
+)
+from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
 from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
@@ -202,6 +206,11 @@ class LabelPlacementStepMixin(WizardStepHost):
         layout.setColumnStretch(1, 1)
         layout.setColumnStretch(2, 1)
         return card
+
+    def _show_converted_label_table_format(self) -> None:
+        dialog = ConvertedLabelTableDialog(self)
+        dialog.setStyleSheet(self.styleSheet())
+        dialog.exec()
 
     def _refresh_label_table_fallback(self) -> None:
         if not hasattr(self, "label_table_fallback_card"):
@@ -874,7 +883,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         if placement_method == "eeg_event":
             return "Check: " + self._eeg_event_order_check_text(
                 self._matched_eeg_pair_count(),
-                len(self._selected_eeg_file_names()),
+                len(self._recording_keys),
                 self.rule_label_field_combo.currentText(),
             )
         if placement_method == "time_field":
@@ -1627,23 +1636,14 @@ class LabelPlacementStepMixin(WizardStepHost):
         self.rule_time_model_combo.blockSignals(was_blocked)
 
     def _inferred_time_model_for_anchor(self, anchor: str) -> str:
-        anchor = str(anchor or "").strip().lower()
-        if "sample" in anchor:
-            return "sample_index"
-        if any(token in anchor for token in ("timestamp", "lsl")):
-            return "relative_time"
-        if any(token in anchor for token in ("onset", "time", "latency")):
-            first_carrier = self._first_active_label_carrier_original()
-            if first_carrier and not self._carrier_uses_seconds(first_carrier):
-                return "relative_time"
-            return "seconds"
+        first = next(iter(self._carrier_plans.values()), None)
         common = self._common_carrier_value("time_model")
         allowed = {value for _display, value in self._time_model_choices()}
-        return common if common in allowed else "seconds"
-
-    def _first_active_label_carrier_original(self) -> dict[str, Any]:
-        first = next(iter(self._carrier_plans.values()), None)
-        return first.original if first else {}
+        return CarrierPlacementDraft.anchor_time_model(
+            anchor,
+            first.original if first else {},
+            fallback=common if common in allowed else "seconds",
+        )
 
     def _carrier_choice_values(
         self,
@@ -1744,7 +1744,7 @@ class LabelPlacementStepMixin(WizardStepHost):
                 "No external label files are selected. Import will rely on usable "
                 "events inside each EEG file, if available."
             )
-        total = len(self._selected_eeg_file_names())
+        total = len(self._recording_keys)
         matched = self._matched_eeg_pair_count()
         needs_review = max(total - matched, 0)
         field = self.rule_label_field_combo.currentText()

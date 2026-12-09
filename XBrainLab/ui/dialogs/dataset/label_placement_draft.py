@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from XBrainLab.backend.load_data.choices import CARRIER_CHOICE_FIELDS
+from XBrainLab.backend.load_data.pairing import reviewed_target_paths
 
 
 @dataclass
@@ -23,7 +24,7 @@ class CarrierPlacementDraft:
         original: dict[str, Any],
         saved: dict[str, Any],
         suggested_target: str,
-        available_targets: set[str],
+        recording_keys: dict[str, str],
     ) -> CarrierPlacementDraft:
         reviewed = dict(original)
         fields = CARRIER_CHOICE_FIELDS | {
@@ -34,12 +35,16 @@ class CarrierPlacementDraft:
             if key in saved:
                 reviewed[field] = saved[key]
         target = str(reviewed.get("selected_target_file") or suggested_target).strip()
-        draft = cls(
-            original,
-            reviewed,
-            suggested_target,
-            target if target in available_targets else "",
-        )
+        if target:
+            if target in recording_keys:
+                target = recording_keys[target]
+            elif target != suggested_target:
+                resolved = reviewed_target_paths([target], list(recording_keys))
+                # An excluded target requires an explicit reassignment.
+                target = (
+                    recording_keys[resolved[target]] if target in resolved else target
+                )
+        draft = cls(original, reviewed, suggested_target, target)
         draft.overlay_value_decisions(saved.get("value_decisions"))
         return draft
 
@@ -68,6 +73,26 @@ class CarrierPlacementDraft:
             decision["_staged_user_choice"] = True
             decisions[str(raw_value)] = decision
         self.reviewed["value_decisions"] = decisions
+
+    @staticmethod
+    def anchor_time_model(
+        anchor: str, carrier: dict[str, Any], *, fallback: str
+    ) -> str:
+        """Infer units from the selected column when the user has not chosen units."""
+        anchor = anchor.strip().lower()
+        if "sample" in anchor:
+            return "sample_index"
+        if "timestamp" in anchor or "lsl" in anchor:
+            return "relative_time"
+        if any(token in anchor for token in ("onset", "time", "latency")):
+            if not carrier or str(carrier.get("format") or "").strip() in {
+                "BIDS events",
+                "CSV",
+                "TSV",
+            }:
+                return "seconds"
+            return "relative_time"
+        return fallback
 
     def edited_choices(
         self,

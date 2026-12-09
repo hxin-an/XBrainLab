@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .path_identity import path_basename, resolve_scan_paths
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,21 @@ class LabelPairingResult:
         return ""
 
 
+def reviewed_target_paths(
+    requested: list[str], recordings: list[str]
+) -> dict[str, str]:
+    """Only a unique short recipe key may match by name within the selected scope."""
+    return {
+        match.requested: match.resolved
+        for match in resolve_scan_paths(requested, recordings)
+        if match.status == "exact"
+        or (
+            match.status == "unique_basename"
+            and match.requested == path_basename(match.requested)
+        )
+    }
+
+
 def resolve_label_file_pairing(
     label_plans: list[dict[str, Any]],
     target_files: list[str],
@@ -56,24 +74,28 @@ def resolve_label_file_pairing(
     errors: list[str] = []
     remaining_plans: list[tuple[str, str]] = []
 
-    for plan in label_plans:
+    plan_targets = [_reviewed_target_files(plan) for plan in label_plans]
+    resolved = reviewed_target_paths(
+        list(dict.fromkeys(target for group in plan_targets for target in group)),
+        targets,
+    )
+    for plan, selected_targets in zip(label_plans, plan_targets, strict=True):
         carrier_path = str(plan.get("path") or "").strip()
         if not carrier_path:
             errors.append("Reviewed label carrier is missing a usable path.")
             continue
-        selected_targets = _reviewed_target_files(plan)
         if not selected_targets:
             remaining_plans.append((carrier_path, label_mapping_key(carrier_path)))
             continue
         for selected_target in selected_targets:
-            target = _resolve_target_file(targets, selected_target)
-            if target is None:
+            target = resolved.get(selected_target)
+            if not target:
                 errors.append(
                     "Reviewed label carrier target file does not match a selected "
                     f"EEG file: {selected_target}."
                 )
                 continue
-            if target in mapping:
+            if target in mapping and mapping[target] != carrier_path:
                 errors.append(
                     "Multiple reviewed label carriers target the same EEG file."
                 )
@@ -89,14 +111,18 @@ def resolve_label_file_pairing(
         carrier_by_key.setdefault(key, []).append(carrier_path)
 
     used_carriers = set(mapping.values())
-    for target in list(remaining_targets):
-        matches = carrier_by_key.get(label_mapping_key(target), [])
+    target_keys = {target: label_mapping_key(target) for target in remaining_targets}
+    key_counts = Counter(target_keys.values())
+    for target, key in target_keys.items():
+        matches = carrier_by_key.get(key, [])
         available = [carrier for carrier in matches if carrier not in used_carriers]
-        if len(available) != 1:
+        if key_counts[key] != 1 or len(available) != 1:
             continue
         mapping[target] = available[0]
         used_carriers.add(available[0])
-        remaining_targets.remove(target)
+    remaining_targets = [
+        target for target in remaining_targets if target not in mapping
+    ]
 
     remaining_carriers = [
         carrier for carrier, _key in remaining_plans if carrier not in used_carriers
@@ -115,15 +141,6 @@ def resolve_label_file_pairing(
     )
 
 
-def _resolve_target_file(targets: list[str], selected_target: str) -> str | None:
-    selected = selected_target.strip()
-    exact = [target for target in targets if target == selected]
-    if len(exact) == 1:
-        return exact[0]
-    by_name = [target for target in targets if Path(target).name == Path(selected).name]
-    return by_name[0] if len(by_name) == 1 else None
-
-
 def _reviewed_target_files(plan: dict[str, Any]) -> list[str]:
     raw_targets = plan.get("selected_target_files")
     targets = (
@@ -139,7 +156,7 @@ def _reviewed_target_files(plan: dict[str, Any]) -> list[str]:
 
 def label_mapping_key(path: str | Path) -> str:
     """Return the shared EEG/label filename key used for automatic pairing."""
-    name = Path(path).name
+    name = path_basename(str(path))
     lowered = name.lower()
     stem = name[: -len(".fif.gz")] if lowered.endswith(".fif.gz") else Path(name).stem
     normalized = stem.lower()

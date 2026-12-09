@@ -69,6 +69,71 @@ def test_match_labels_uses_selected_scope_not_scanned_folder(qtbot):
     ]
 
 
+def test_pair_and_reopen_same_named_recordings(qtbot):
+    eeg = ["/data/one/session.fif", "/data/two/session.fif"]
+    labels = ["/data/one/labels.tsv", "/data/two/labels.tsv"]
+    scan = {"eeg_files": eeg, "label_carriers": labels}
+    preview = {
+        "selected_eeg_files": eeg,
+        "label_carrier_preview": [
+            {"path": path, "selected_label_field": "label"} for path in labels
+        ],
+    }
+    dialog = _make_dialog(qtbot, scan_result=scan, preview=preview)
+    _show_step(dialog, "Match Labels")
+    rows = dialog.findChildren(QFrame, "DataImportPairingRow")
+    assert len(rows) == 2
+    for row, label in zip(rows, labels, strict=True):
+        selector = row.findChild(QComboBox)
+        selector.setCurrentIndex(selector.findData(label))
+
+    assert "2/2 EEG files paired" in dialog.pairing_status_label.text()
+    choices = dialog.get_result()["choices"]
+    assert {
+        label: choice["target_file"]
+        for label, choice in choices["label_carrier_choices"].items()
+    } == dict(zip(labels, eeg, strict=True))
+
+    restored = _make_dialog(qtbot, scan_result=scan, preview=preview, choices=choices)
+    assert [
+        row.findChild(QComboBox).currentData()
+        for row in restored.findChildren(QFrame, "DataImportPairingRow")
+    ] == labels
+
+
+def test_saved_target_outside_scope_requires_explicit_pairing(qtbot):
+    eeg = "/included/run.fif"
+    label = "/labels/external.tsv"
+    old_target = "/excluded/run.fif"
+    dialog = _make_dialog(
+        qtbot,
+        scan_result={"eeg_files": [eeg], "label_carriers": [label]},
+        preview={
+            "selected_eeg_files": [eeg],
+            "label_carrier_preview": [
+                {
+                    "path": label,
+                    "selected_target_file": old_target,
+                    "selected_label_field": "label",
+                }
+            ],
+        },
+        choices={"label_carrier_choices": {label: {"target_file": old_target}}},
+    )
+    _show_step(dialog, "Match Labels")
+    row = dialog.findChild(QFrame, "DataImportPairingRow")
+    selector = row.findChild(QComboBox)
+    assert not selector.currentData()
+    assert "0/1 EEG files paired" in dialog.pairing_status_label.text()
+    assert dialog._loaded_label_pairing_needs_review()
+    selector.setCurrentIndex(selector.findData(label))
+    assert not dialog._loaded_label_pairing_needs_review()
+    assert (
+        dialog.get_result()["choices"]["label_carrier_choices"][label]["target_file"]
+        == "run.fif"
+    )
+
+
 def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
     labels = ["/tmp/source/A01T.mat", "/tmp/source/A02T.mat"]
     dialog = _make_dialog(

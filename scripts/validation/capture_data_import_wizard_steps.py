@@ -66,9 +66,11 @@ from scripts.validation.human_like_walkthrough.readiness import (
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_matches_reference as _assert_region_matches_reference,
 )
+from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
+    ConvertedLabelTableDialog,
+)
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
-    _ConvertedLabelTableDialog,
 )
 
 DEFAULT_OUTPUT_DIR = Path(
@@ -1368,9 +1370,9 @@ def _base_scan() -> dict[str, Any]:
     }
 
 
-def _converted_label_table_dialog() -> _ConvertedLabelTableDialog:
+def _converted_label_table_dialog() -> ConvertedLabelTableDialog:
     style_source = _main_dialog()
-    dialog = _ConvertedLabelTableDialog()
+    dialog = ConvertedLabelTableDialog()
     dialog.setStyleSheet(style_source.styleSheet())
     style_source.close()
     style_source.deleteLater()
