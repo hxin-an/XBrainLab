@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import sys
 import tomllib
+from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -15,6 +16,7 @@ APPLICATION = "XBrainLab.backend.application"
 RUNTIME = f"{APPLICATION}.runtime"
 STUDY = "XBrainLab.backend.study"
 PUBLIC_DIAGNOSTICS = "XBrainLab.backend.utils.public_diagnostics"
+DESKTOP_DEPENDENCIES = ("XBrainLab.ui", "XBrainLab.llm", "PyQt6", "PySide6")
 LABEL_READER = "XBrainLab.backend.load_data.label_resource_reader"
 REMOTE_RUNTIME_TOKENS = {
     "APIBackend",
@@ -84,7 +86,7 @@ def _import_violation(module: str, dependency: str) -> str | None:
     if _under(dependency, "openai", "google.genai"):
         return "product Assistant requires a local model"
     if _under(module, "XBrainLab.backend", "XBrainLab.scripting") and _under(
-        dependency, "XBrainLab.ui", "XBrainLab.llm", "PyQt6", "PySide6"
+        dependency, *DESKTOP_DEPENDENCIES
     ):
         return "headless code imports a desktop or Assistant dependency"
     if _under(dependency, "XBrainLab.backend.facade", "XBrainLab.backend.controller"):
@@ -225,6 +227,19 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
     return None
 
 
+def _startup_nodes(node: ast.AST) -> Iterator[ast.AST]:
+    """Walk code evaluated on import, including class bodies and function defaults."""
+    yield node
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        children = [*node.decorator_list, node.args]
+    elif isinstance(node, ast.If) and _name(node.test) == "TYPE_CHECKING":
+        children = node.orelse
+    else:
+        children = ast.iter_child_nodes(node)
+    for child in children:
+        yield from _startup_nodes(child)
+
+
 def _check_file(root: Path, path: Path) -> list[str]:
     relative = path.relative_to(root)
     module = ".".join(relative.with_suffix("").parts)
@@ -251,6 +266,9 @@ def _check_file(root: Path, path: Path) -> list[str]:
         and isinstance(node.value, ast.Constant)
         and node.value.value is None
     }
+    startup_nodes = (
+        set(_startup_nodes(tree)) if module == "XBrainLab.session" else set()
+    )
     for node in ast.walk(tree):
         if not isinstance(node, (ast.stmt, ast.expr, ast.keyword)):
             continue
@@ -260,11 +278,12 @@ def _check_file(root: Path, path: Path) -> list[str]:
             violations.append(f"{relative.as_posix()}:{node.lineno} {exc}")
             continue
         location = f"{relative.as_posix()}:{node.lineno}"
-        violations.extend(
-            f"{location} {dependency}: {reason}"
-            for dependency in dependencies
-            if (reason := _import_violation(module, dependency))
-        )
+        for dependency in dependencies:
+            reason = _import_violation(module, dependency)
+            if node in startup_nodes and _under(dependency, *DESKTOP_DEPENDENCIES):
+                reason = "headless code imports a desktop or Assistant dependency"
+            if reason:
+                violations.append(f"{location} {dependency}: {reason}")
         if node not in declarations and (reason := _access_violation(module, node)):
             violations.append(f"{relative.as_posix()}:{node.lineno} {reason}")
     return violations

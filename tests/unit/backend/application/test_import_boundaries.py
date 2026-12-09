@@ -24,6 +24,18 @@ def _run_import_probe(code: str) -> str:
     return result.stdout
 
 
+def test_public_session_import_is_headless() -> None:
+    _run_import_probe(
+        """
+        import sys
+        from XBrainLab import Session
+
+        desktop = {"PyQt6", "PySide6", "XBrainLab.ui", "XBrainLab.llm"}
+        assert desktop.isdisjoint(sys.modules), desktop.intersection(sys.modules)
+        """
+    )
+
+
 def test_application_package_root_is_contract_light() -> None:
     """Importing command contracts must not load runtime/training stacks."""
     output = _run_import_probe(

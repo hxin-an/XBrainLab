@@ -27,6 +27,12 @@ from tests.architecture_compliance import _check_file, check_architecture
             "service cache",
         ),
         ("session.py", "ApplicationService(study)", "shared service"),
+        ("session.py", "from .ui.session_window import show_study", "headless code"),
+        (
+            "session.py",
+            "class Session:\n    from PyQt6.QtCore import QObject",
+            "headless code",
+        ),
         ("ui/panels/new.py", "state = self.study.epoch_data", "read epoch_data"),
         ("llm/tools/new.py", "labels = load_label_file(path)", "admitted reader"),
         (

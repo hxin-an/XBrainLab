@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from XBrainLab.backend.application.commands import (
     ApplySmartParseCommand,
@@ -281,39 +281,43 @@ def _project_preprocessing(
 
 def _preprocess_call(command: PreprocessCommand) -> str:
     operation = PreprocessOperation(command.operation)
-    if operation == PreprocessOperation.STANDARD:
-        options = {
-            "low_freq": command.low_freq,
-            "high_freq": command.high_freq,
-            "notch_freq": command.notch_freq,
-            "rate": command.rate,
-            "channels": command.channels,
-            "normalization": command.method,
-        }
-        return session_call(
-            "standard_preprocess", {k: v for k, v in options.items() if v is not None}
-        )
-    if operation == PreprocessOperation.BANDPASS:
-        args = {"low_freq": command.low_freq, "high_freq": command.high_freq}
-        if command.notch_freq is not None:
-            args["notch_freq"] = command.notch_freq
-        return session_call("filter", args)
-    if operation == PreprocessOperation.NOTCH:
-        return session_call("notch", {"frequency": command.notch_freq})
-    if operation == PreprocessOperation.RESAMPLE:
-        return session_call("resample", {"rate": command.rate})
-    if operation == PreprocessOperation.NORMALIZE:
-        return session_call("normalize", {"method": command.method})
-    if operation == PreprocessOperation.REREFERENCE:
-        return session_call(
-            "rereference", {"reference": command.channels or command.method}
-        )
-    if operation in {
-        PreprocessOperation.SELECT_CHANNELS,
-        PreprocessOperation.CHANNEL_SELECTION,
-    }:
-        return session_call("select_channels", {"channels": command.channels})
-    return ""
+    match operation:
+        case PreprocessOperation.STANDARD:
+            options = {
+                "low_freq": command.low_freq,
+                "high_freq": command.high_freq,
+                "notch_freq": command.notch_freq,
+                "rate": command.rate,
+                "channels": command.channels,
+                "normalization": command.method,
+            }
+            return session_call(
+                "standard_preprocess",
+                {k: v for k, v in options.items() if v is not None},
+            )
+        case PreprocessOperation.BANDPASS:
+            args = {"low_freq": command.low_freq, "high_freq": command.high_freq}
+            if command.notch_freq is not None:
+                args["notch_freq"] = command.notch_freq
+            return session_call("filter", args)
+        case PreprocessOperation.NOTCH:
+            return session_call("notch", {"frequency": command.notch_freq})
+        case PreprocessOperation.RESAMPLE:
+            return session_call("resample", {"rate": command.rate})
+        case PreprocessOperation.NORMALIZE:
+            return session_call("normalize", {"method": command.method})
+        case PreprocessOperation.REREFERENCE:
+            return session_call(
+                "rereference", {"reference": command.channels or command.method}
+            )
+        case (
+            PreprocessOperation.SELECT_CHANNELS | PreprocessOperation.CHANNEL_SELECTION
+        ):
+            return session_call("select_channels", {"channels": command.channels})
+        case PreprocessOperation.SET_MONTAGE:
+            # Confirmed electrode geometry is projected from the applied layout.
+            return ""
+    assert_never(operation)
 
 
 def _project_analysis(
