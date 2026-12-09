@@ -914,14 +914,22 @@ def test_real_product_stop_has_one_terminal_response_and_no_late_model_text(
         assert harness.engine.generation_calls == 1
 
 
-def test_worker_error_releases_runtime_turn_and_allows_next_submission(
+@pytest.mark.parametrize("fault", ["empty_output", "worker_error"])
+def test_generation_failure_is_visible_releases_turn_and_allows_next_submission(
     qtbot: Any,
     monkeypatch: Any,
+    fault: str,
 ) -> None:
     retry_request = "Explain EEG epochs after the worker error"
     with _runtime_harness(qtbot, monkeypatch) as harness:
         _release_initial_load(qtbot, harness)
-        harness.engine.generation_failure = RuntimeError("deterministic failure")
+        normal_output = harness.engine.generation_output
+        terminals = []
+        harness.runtime.turn_finished.connect(terminals.append)
+        if fault == "empty_output":
+            harness.engine.generation_output = ""
+        else:
+            harness.engine.generation_failure = RuntimeError("deterministic failure")
 
         _send_request(harness, "request that fails in the worker")
         _wait_for_event(qtbot, harness.engine.generation_started)
@@ -938,6 +946,23 @@ def test_worker_error_releases_runtime_turn_and_allows_next_submission(
         )
         assert harness.engine.generation_calls == 1
 
+        [terminal] = terminals
+        assert terminal.outcome == (
+            "empty_response" if fault == "empty_output" else "generation_error"
+        )
+        [visible] = [
+            row["content"]
+            for row in harness.manager.chat_controller.messages
+            if row["role"] == "assistant"
+        ]
+        assert visible.strip() and "deterministic failure" not in visible
+        qtbot.waitUntil(
+            lambda: (bubble := harness.panel.transcript_view.latest_message_bubble())
+            is not None
+            and bubble.get_text() == visible,
+            timeout=WATCHDOG_MS,
+        )
+        harness.engine.generation_output = normal_output
         harness.engine.generation_failure = None
         harness.manager.handle_user_input(retry_request)
         qtbot.waitUntil(

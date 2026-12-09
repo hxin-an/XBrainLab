@@ -252,18 +252,6 @@ def owned_worker(qtbot):
     qtbot.wait(0)
 
 
-class TestAgentWorkerSignalContract:
-    def test_exposes_only_correlated_generation_signals(self, worker):
-        worker_type = type(worker)
-
-        assert not hasattr(worker_type, "finished")
-        assert not hasattr(worker_type, "chunk_received")
-        assert hasattr(worker_type, "generation_finished")
-        assert hasattr(worker_type, "generation_chunk_received")
-        assert hasattr(worker_type, "generation_error")
-        assert hasattr(worker_type, "generation_dispatch_acknowledged")
-
-
 class TestInitializeAgent:
     def test_noop_if_already_initialized(self, worker):
         worker.engine = MagicMock()

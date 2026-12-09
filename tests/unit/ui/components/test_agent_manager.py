@@ -51,7 +51,6 @@ from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelTarget,
     AssistantResponseKind,
     AssistantResponsePresentation,
-    user_facing_generation_error,
 )
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
@@ -375,7 +374,7 @@ class TestAgentManagerInit:
     def test_restart_fences_queued_controller_commands_and_navigation(
         self, agent_mgr, qtbot, retired, destroyed, cleanup_failed
     ):
-        controller = _FakeAgentController("normal")
+        controller = _FakeAgentController()
         agent_mgr._assistant_runtime.controller = controller
         agent_mgr._assistant_runtime.restart_in_progress = (
             not retired and not cleanup_failed
@@ -401,7 +400,7 @@ class TestAgentManagerInit:
             AssistantPanelNavigationRequest(target=AssistantPanelTarget.DATASET)
         )
         if retired:
-            agent_mgr._assistant_runtime.controller = _FakeAgentController("normal")
+            agent_mgr._assistant_runtime.controller = _FakeAgentController()
         if destroyed:
             sip.delete(controller)
         delivered = []
@@ -1881,7 +1880,7 @@ class TestAgentManagerMethods:
         qtbot,
         monkeypatch,
     ) -> None:
-        manager, _controller = _make_real_manager_with_fake_controller(qtbot, "normal")
+        manager, _controller = _make_real_manager_with_fake_controller(qtbot)
         manager.handle_user_input("Start training.")
         correlation = manager._assistant_turn_state.lease
         assert correlation is not None
@@ -3208,7 +3207,6 @@ class TestAgentManagerMethods:
 
 class _FakeAgentController(QObject):
     response_presentation_ready = pyqtSignal(object)
-    generation_started = pyqtSignal()
     processing_finished = pyqtSignal()
     turn_finished = pyqtSignal(object)
     status_update = pyqtSignal(str)
@@ -3221,9 +3219,8 @@ class _FakeAgentController(QObject):
     runtime_state_changed = pyqtSignal(object)
     activity_changed = pyqtSignal(object)
 
-    def __init__(self, mode: str):
+    def __init__(self):
         super().__init__()
-        self.mode = mode
         self.is_processing = False
         self.received_inputs: list[str] = []
         self._active_correlation: AssistantTurnCorrelation | None = None
@@ -3264,40 +3261,15 @@ class _FakeAgentController(QObject):
                 generation=correlation.generation,
             )
         )
-        self.generation_started.emit()
-        if self.mode == "normal":
-            self.response_presentation_ready.emit(
-                AssistantResponsePresentation(
-                    correlation=correlation,
-                    text=(
-                        "Hello from XBrainLab. I can inspect state or guide the "
-                        "EEG workflow."
-                    ),
-                )
+        self.response_presentation_ready.emit(
+            AssistantResponsePresentation(
+                correlation=correlation,
+                text=(
+                    "Hello from XBrainLab. I can inspect state or guide the "
+                    "EEG workflow."
+                ),
             )
-        elif self.mode == "empty":
-            raw_error = (
-                "Assistant returned an empty response. Try Retry or check local "
-                "runtime status."
-            )
-            self.error_occurred.emit(raw_error)
-            self.response_presentation_ready.emit(
-                AssistantResponsePresentation(
-                    correlation=correlation,
-                    text=user_facing_generation_error(raw_error),
-                    kind=AssistantResponseKind.BLOCKED,
-                )
-            )
-        elif self.mode == "error":
-            raw_error = "Model load failed: local runtime unavailable."
-            self.error_occurred.emit(raw_error)
-            self.response_presentation_ready.emit(
-                AssistantResponsePresentation(
-                    correlation=correlation,
-                    text=user_facing_generation_error(raw_error),
-                    kind=AssistantResponseKind.BLOCKED,
-                )
-            )
+        )
         self.is_processing = False
         self.activity_changed.emit(
             AssistantTurnActivity(
@@ -3363,7 +3335,6 @@ class _FakeAgentController(QObject):
 
 def _make_real_manager_with_fake_controller(
     qtbot,
-    mode: str,
 ) -> tuple[Any, _FakeAgentController]:
     from XBrainLab.backend.study import Study
     from XBrainLab.ui.components.agent_manager import AgentManager
@@ -3372,7 +3343,7 @@ def _make_real_manager_with_fake_controller(
     main_window.ai_btn = MagicMock()
     qtbot.addWidget(main_window)
     study = Study()
-    fake = _FakeAgentController(mode)
+    fake = _FakeAgentController()
     runtime = _ReadyTestRuntime(fake)
     manager = cast(
         Any,
@@ -3392,7 +3363,7 @@ class TestAgentManagerProductChatFlow:
         self,
         qtbot,
     ) -> None:
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot, "normal")
+        manager, _fake = _make_real_manager_with_fake_controller(qtbot)
         service = manager.application_service
         publication = service.get_view_publication()
         service.acknowledge_view_publication_delivery = MagicMock()
@@ -3420,7 +3391,7 @@ class TestAgentManagerProductChatFlow:
             DesktopApplicationPublicationRenderer,
         )
 
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot, "normal")
+        manager, _fake = _make_real_manager_with_fake_controller(qtbot)
         service = manager.application_service
         render_projection = manager._render_assistant_status_projection
         assistant_render_results: list[bool] = []
@@ -3543,7 +3514,7 @@ class TestAgentManagerProductChatFlow:
         assert "Required choices:" not in projection.tooltip
 
     def test_normal_chat_response_product_flow(self, qtbot):
-        manager, fake = _make_real_manager_with_fake_controller(qtbot, "normal")
+        manager, fake = _make_real_manager_with_fake_controller(qtbot)
 
         manager.chat_panel.input_field.setText("hello")
         manager.chat_panel._on_send()
@@ -3563,7 +3534,7 @@ class TestAgentManagerProductChatFlow:
         self,
         qtbot,
     ) -> None:
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot, "normal")
+        manager, _fake = _make_real_manager_with_fake_controller(qtbot)
         manager.main_window.show()
         manager.chat_dock.show()
         composer = manager.chat_panel.input_field
@@ -3581,39 +3552,6 @@ class TestAgentManagerProductChatFlow:
 
         assert composer.text() == "   "
         assert new_chat_requests == []
-
-    def test_empty_response_fallback_is_visible(self, qtbot):
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot, "empty")
-
-        manager.chat_panel.input_field.setText("hello")
-        manager.chat_panel._on_send()
-        qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
-
-        assistant_messages = [
-            message["content"]
-            for message in manager.chat_controller.messages
-            if message["role"] == "assistant"
-        ]
-        assert any("could not complete" in message for message in assistant_messages)
-        assert manager.chat_controller.is_processing is False
-
-    def test_worker_error_is_visible(self, qtbot):
-        manager, _fake = _make_real_manager_with_fake_controller(qtbot, "error")
-
-        manager.chat_panel.input_field.setText("hello")
-        manager.chat_panel._on_send()
-        qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
-
-        assistant_messages = [
-            message["content"]
-            for message in manager.chat_controller.messages
-            if message["role"] == "assistant"
-        ]
-        assert any(
-            "could not start or continue" in message for message in assistant_messages
-        )
-        assert all("Model load failed" not in message for message in assistant_messages)
-        assert manager.chat_panel.is_processing is False
 
     def test_local_unavailable_first_open_is_visible_with_real_panel(self, qtbot):
         from XBrainLab.backend.study import Study

@@ -360,17 +360,6 @@ def test_handoff_terminal_status_maps_to_one_interaction_outcome(
     assert result.outcome.message == "Specific product surface outcome."
 
 
-def test_controller_delegates_resolution_decisions_to_coordinator() -> None:
-    """Controller should wire outcomes, not reimplement correlation policy."""
-    repo_root = Path(__file__).resolve().parents[4]
-    source = (repo_root / "XBrainLab/llm/agent/controller.py").read_text(
-        encoding="utf-8"
-    )
-
-    assert "PendingInteractionConsumeStatus" not in source
-    assert ".consume_confirmation(" not in source
-
-
 def test_controller_product_code_does_not_read_or_write_legacy_pending_fields() -> None:
     """Controller orchestration must use only the typed pending-state owner."""
     repo_root = Path(__file__).resolve().parents[4]

@@ -11,12 +11,19 @@ from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from tests.qt_lifecycle import EmptyRagLifecycle
+from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
+from XBrainLab.llm.agent.assistant_activity import AssistantTurnActivityPhase
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
+from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
 from XBrainLab.llm.agent.turn import (
+    AssistantGenerationDispatchAcknowledgement,
+    AssistantGenerationDispatchPhase,
+    AssistantGenerationEventPhase,
     AssistantGenerationRequest,
     AssistantGenerationStopAcknowledgement,
+    AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
@@ -100,7 +107,7 @@ def controller(qtbot) -> Iterator[LLMController]:
     """Run integration assertions against the real QObject worker lifecycle."""
     lifecycle = EmptyRagLifecycle()
     instance = LLMController(
-        MagicMock(),
+        Study(),
         rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, lifecycle),
     )
     worker = instance.worker
@@ -156,6 +163,181 @@ def test_controller_prompt_generation(controller: LLMController) -> None:
     assert context["application_state"]["workflow_stage"] == "empty"
     assert context["application_state"]["state_reliable"] is True
     assert context["current_user"] == {"text": "Hello"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Create epochs now.",
+        "What is ready now?",
+        "Use the first option mentioned earlier.",
+        "套用它",
+        "40 Hz",
+        "cancel",
+    ],
+)
+def test_requests_reach_one_model_generation_without_host_action(
+    controller, qtbot, text
+):
+    controller._sig_dispatch_generation.disconnect()
+    requests = []
+    handoffs = []
+    presentations = []
+    commands = []
+    controller._sig_dispatch_generation.connect(requests.append)
+    controller.workflow_ui_handoff_requested.connect(handoffs.append)
+    controller.response_presentation_ready.connect(presentations.append)
+    controller.application_command_started.connect(lambda: commands.append(True))
+    request = AssistantTurnRequest(
+        correlation=AssistantTurnCorrelation(generation=1, turn_id=1), text=text
+    )
+    ack = controller.handle_user_turn(request)
+    assert ack.phase is AssistantTurnDeliveryPhase.ACCEPTED
+    qtbot.waitUntil(lambda: bool(requests), timeout=2_000)
+    assert len(requests) == 1
+    messages = requests[0].to_model_messages()
+    assert json.loads(messages[-1]["content"])["current_user"] == {"text": text}
+    assert controller.history == [{"role": "user", "content": text}]
+    assert controller.is_processing
+    assert not controller.pending_interactions.has_pending
+    assert not handoffs and not presentations and not commands
+
+
+@pytest.fixture
+def pending_model_request(controller, qtbot):
+    """Admit a real turn and hold the model at the worker dispatch boundary."""
+    controller._sig_dispatch_generation.disconnect()
+    dispatched = []
+    controller._sig_dispatch_generation.connect(dispatched.append)
+    request = AssistantTurnRequest(
+        correlation=AssistantTurnCorrelation(generation=3, turn_id=7),
+        text="Explain alpha rhythms.",
+    )
+    ack = controller.handle_user_turn(request)
+    assert ack.phase is AssistantTurnDeliveryPhase.ACCEPTED
+    qtbot.waitUntil(lambda: len(dispatched) == 1, timeout=2_000)
+    return request, dispatched[0].generation_id
+
+
+def test_dispatch_accepts_only_ordered_acknowledgements_for_active_turn(
+    controller, pending_model_request
+):
+    request, generation_id = pending_model_request
+    worker = controller.worker
+    assert worker is not None
+    events = []
+    responses = []
+    terminals = []
+    controller.generation_event.connect(events.append)
+    controller.response_presentation_ready.connect(responses.append)
+    controller.turn_finished.connect(terminals.append)
+
+    reject = controller.handle_user_turn(
+        AssistantTurnRequest(
+            correlation=AssistantTurnCorrelation(generation=3, turn_id=8),
+            text="Another request",
+        )
+    )
+    assert reject.phase is AssistantTurnDeliveryPhase.REJECTED
+    assert [(t.turn_id, t.outcome) for t in terminals] == [(8, "rejected_busy")]
+    assert controller.history == [{"role": "user", "content": request.text}]
+    assert not responses
+
+    def dispatch(id_, phase):
+        worker.generation_dispatch_acknowledged.emit(
+            AssistantGenerationDispatchAcknowledgement(generation_id=id_, phase=phase)
+        )
+
+    accepted = AssistantGenerationDispatchPhase.ACCEPTED
+    started = AssistantGenerationDispatchPhase.STARTED
+    dispatch(generation_id + 1, accepted)
+    dispatch(generation_id + 1, started)
+    dispatch(generation_id, started)
+    assert not events
+    for phase in (accepted, accepted, started, started):
+        dispatch(generation_id, phase)
+    assert [(e.generation_id, e.phase) for e in events] == [
+        (generation_id, AssistantGenerationEventPhase.STARTED)
+    ]
+
+
+@pytest.mark.parametrize("first_terminal", ["finish", "error"])
+def test_stop_waits_for_worker_ack_and_publishes_once(
+    controller, pending_model_request, first_terminal
+):
+    request, generation_id = pending_model_request
+    worker = controller.worker
+    assert worker is not None
+    # Hold acknowledgement to deliver the competing worker signals in either order.
+    controller.sig_cancel_generation.disconnect(worker.cancel_generation)
+    stops = []
+    events = []
+    activities = []
+    statuses = []
+    terminals = []
+    responses = []
+    errors = []
+    controller.sig_cancel_generation.connect(stops.append)
+    controller.generation_event.connect(events.append)
+    controller.activity_changed.connect(activities.append)
+    controller.status_update.connect(statuses.append)
+    controller.turn_finished.connect(terminals.append)
+    controller.response_presentation_ready.connect(responses.append)
+    controller.error_occurred.connect(errors.append)
+
+    controller.stop_generation()
+    controller.stop_generation()
+    assert stops == [AssistantGenerationStopRequest(generation_id=generation_id)] * 2
+    assert [
+        a.turn_id for a in activities if a.phase is AssistantTurnActivityPhase.STOPPING
+    ] == [7]
+    assert controller.metrics.current_turn is None
+    worker.generation_stop_finished.emit(
+        AssistantGenerationStopAcknowledgement(
+            generation_id=generation_id, stopped=False
+        )
+    )
+    assert statuses[-1] == "Stopping..."
+    for phase in (
+        AssistantGenerationDispatchPhase.ACCEPTED,
+        AssistantGenerationDispatchPhase.STARTED,
+    ):
+        worker.generation_dispatch_acknowledged.emit(
+            AssistantGenerationDispatchAcknowledgement(
+                generation_id=generation_id, phase=phase
+            )
+        )
+    worker.generation_chunk_received.emit(generation_id, "late text")
+
+    def emit_terminal(kind):
+        if kind == "finish":
+            worker.generation_finished.emit(generation_id, [])
+        else:
+            worker.generation_error.emit(generation_id, "late error")
+
+    emit_terminal(first_terminal)
+    assert controller.is_processing
+    assert controller.current_response == ""
+    assert not responses and not errors and not events and not terminals
+    ack = AssistantGenerationStopAcknowledgement(
+        generation_id=generation_id, stopped=True
+    )
+    worker.generation_stop_finished.emit(ack)
+    emit_terminal("finish")
+    emit_terminal("error")
+    worker.generation_stop_finished.emit(ack)
+    assert [(t.correlation, t.outcome) for t in terminals] == [
+        (request.correlation, "cancelled")
+    ]
+    assert [(e.generation_id, e.phase) for e in events] == [
+        (generation_id, AssistantGenerationEventPhase.CANCELLED)
+    ]
+    assert [p.kind for p in responses] == [AssistantResponseKind.CANCELLED]
+    assert controller.history == [
+        {"role": "user", "content": request.text},
+        {"role": "assistant", "content": responses[0].text},
+    ]
+    assert not controller.is_processing and not errors
 
 
 def test_format_retry_dispatch_uses_system_policy_and_resets_for_next_turn(

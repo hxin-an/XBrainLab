@@ -22,6 +22,7 @@ from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
 from XBrainLab.ui.components.workflow_surface_router import WorkflowPanel
 from XBrainLab.ui.components.workflow_ui_handoff_host import WorkflowUiHandoffHost
 from XBrainLab.ui.interaction_outcome import (
+    InteractionCommandCallbacks,
     InteractionCompletionEvent,
     InteractionCompletionStatus,
     InteractionOutcome,
@@ -211,7 +212,9 @@ def test_host_route_table_is_derived_from_typed_handoff_descriptors() -> None:
         )
 
 
-def _scheduled_acceptance() -> InteractionOutcome:
+def _scheduled_acceptance(
+    scheduled_callbacks: list[InteractionCommandCallbacks] | None = None,
+) -> InteractionOutcome:
     completion = current_interaction_completion()
     assert completion is not None
     callbacks = completion.prepare_command(
@@ -220,6 +223,8 @@ def _scheduled_acceptance() -> InteractionOutcome:
         on_error=None,
     )
     callbacks.mark_started(True)
+    if scheduled_callbacks is not None:
+        scheduled_callbacks.append(callbacks)
     return InteractionOutcome.accepted("Epoch creation was scheduled.")
 
 
@@ -380,19 +385,9 @@ def test_epoch_handoff_retains_request_until_correlated_terminal_completion() ->
     window = _main_window()
     scheduled_callbacks = []
 
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled_callbacks)
+    )
     host = WorkflowUiHandoffHost(window)
     request = WorkflowUiHandoffRequest.for_decision("create_epoch")
     terminal = []
@@ -421,19 +416,9 @@ def test_epoch_handoff_command_mismatch_fails_instead_of_waiting_forever() -> No
     window = _main_window()
     scheduled_callbacks = []
 
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled_callbacks)
+    )
     host = WorkflowUiHandoffHost(window)
     request = WorkflowUiHandoffRequest.for_decision("create_epoch")
     terminal = []
@@ -458,19 +443,9 @@ def test_stop_abandons_pending_host_and_late_command_callback_is_harmless() -> N
     window = _main_window()
     scheduled_callbacks = []
 
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled_callbacks)
+    )
     host = WorkflowUiHandoffHost(window)
     terminal = []
     host.open(
