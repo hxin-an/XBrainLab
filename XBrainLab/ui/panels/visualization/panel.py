@@ -2202,15 +2202,22 @@ class VisualizationPanel(BasePanel):
             return
         if operation_id != self._active_saliency_operation_id:
             return
-        self.compute_saliency_btn.setProperty("operationPhase", phase)
-        for widget in (self.tab_map, self.tab_spectro):
-            if str(widget.property("operationId") or "") == operation_id:
-                self._set_saliency_render_status(widget, phase)
+        self._set_saliency_compute_terminal_phase(phase)
         self._settle_saliency_interaction(
             InteractionOutcome.cancelled("Saliency computation was cancelled.")
             if phase == "cancelled"
             else InteractionOutcome.failed(_SALIENCY_COMPUTE_FAILED_MESSAGE)
         )
+
+    def _set_saliency_compute_terminal_phase(self, phase: str) -> None:
+        if hasattr(self, "compute_saliency_btn"):
+            self.compute_saliency_btn.setProperty("operationPhase", phase)
+        operation_id = self._active_saliency_operation_id
+        if operation_id is None:
+            return
+        for view in (self.tab_map, self.tab_spectro):
+            if view.property("operationId") == operation_id:
+                self._set_saliency_render_status(view, phase)
 
     def _set_saliency_render_status(
         self,
@@ -2616,8 +2623,7 @@ class VisualizationPanel(BasePanel):
         current_widget,
     ) -> None:
         """Restore a retryable, visibly failed saliency action."""
-        if hasattr(self, "compute_saliency_btn"):
-            self.compute_saliency_btn.setProperty("operationPhase", "failed")
+        self._set_saliency_compute_terminal_phase("failed")
         self._saliency_compute_in_progress = False
         self._clear_active_saliency_operation()
         if attempt_key is None:
@@ -2642,8 +2648,7 @@ class VisualizationPanel(BasePanel):
         current_widget,
     ) -> InteractionOutcome:
         """Restore the retryable action without presenting cancellation as failure."""
-        if hasattr(self, "compute_saliency_btn"):
-            self.compute_saliency_btn.setProperty("operationPhase", "cancelled")
+        self._set_saliency_compute_terminal_phase("cancelled")
         self._saliency_compute_in_progress = False
         self._clear_active_saliency_operation()
         if attempt_key is None:

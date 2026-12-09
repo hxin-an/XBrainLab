@@ -1943,11 +1943,17 @@ def test_explicit_saliency_busy_state_keeps_visible_cancel_operable(
     panel.set_busy(False)
     assert not panel.plan_combo.isEnabled()
 
+    panel._set_saliency_render_status(
+        panel.tab_spectro, "running", operation_id="independent-render"
+    )
     panel._finish_saliency_compute_cancelled(
         attempt_key=None,
         current_widget=panel.tab_map,
     )
 
+    assert panel.tab_map.property("renderStatus") == "cancelled"
+    assert panel.tab_spectro.property("operationId") == "independent-render"
+    assert panel.tab_spectro.property("renderStatus") == "running"
     assert panel.plan_combo.isEnabled()
     assert panel.run_combo.isEnabled()
     assert not panel.method_combo.isEnabled()
@@ -2112,6 +2118,8 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
             qtbot.waitUntil(lambda count=attempt: len(commands) == count)
             assert commands[-1] == SaliencyCommand(method="VarGrad", params=params)
             operation_id = panel.compute_saliency_btn.property("operationId")
+            # Deliver the command result before the next progress poll.
+            panel._saliency_operation_presenter._timer.stop()
             assert (
                 runtime.get_owned_operation(operation_id).phase
                 is OwnedWorkPhase.RUNNING
@@ -2126,6 +2134,11 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
         qtbot.waitUntil(panel.compute_saliency_btn.isEnabled)
         assert runtime.get_owned_operation(operation_id).phase is expected
         assert panel.compute_saliency_btn.property("operationPhase") == expected.value
+        panel._saliency_operation_presenter.refresh()
+        for view in (panel.tab_map, panel.tab_spectro):
+            assert view.property("operationId") == operation_id
+            assert view.property("renderStatus") == expected.value
+            assert view.property("indeterminate") is False
         assert (
             panel.saliency_action_title.text() == f"Saliency compute {expected.value}"
         )
