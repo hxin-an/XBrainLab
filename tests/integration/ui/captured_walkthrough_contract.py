@@ -34,6 +34,18 @@ def test_published_walkthrough_validates_against_observed_files(captured_run):
     assert ok, reason
 
 
+@pytest.mark.parametrize(
+    "field", ["pre_close_application_idle", "pre_close_remaining_workers"]
+)
+def test_published_walkthrough_requires_clean_shutdown_evidence(captured_run, field):
+    run = deepcopy(captured_run)
+    run["shutdown_snapshot"][field] = (
+        False if field == "pre_close_application_idle" else 1
+    )
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and "terminal shutdown" in reason
+
+
 def test_verified_capture_atomically_replaces_previous_directory(
     captured_run, tmp_path
 ):

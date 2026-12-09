@@ -562,9 +562,9 @@ def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
         assert red > green > blue
 
 
+@pytest.mark.parametrize("missing_scrollbar", [False, True])
 def test_matplotlib_window_capture_preserves_scroll_area_canvas(
-    qapp,
-    tmp_path,
+    qapp, tmp_path, monkeypatch, missing_scrollbar
 ) -> None:
     class FramebufferCanvas(QWidget):
         def draw(self) -> None:
@@ -584,7 +584,7 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     scroll_area = QScrollArea()
     scroll_area.setWidgetResizable(False)
     canvas = FramebufferCanvas()
-    canvas.setFixedSize(260, 180)
+    canvas.setFixedSize(460, 380)
     scroll_area.setWidget(canvas)
     sidebar = QLabel("Sidebar")
     sidebar.setStyleSheet("background: rgb(20, 150, 40); color: white;")
@@ -595,9 +595,16 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     window.resize(340, 240)
     window.show()
     qapp.processEvents()
+    horizontal = scroll_area.horizontalScrollBar()
+    vertical = scroll_area.verticalScrollBar()
+    horizontal.setValue(33)
+    vertical.setValue(47)
+    assert (horizontal.value(), vertical.value()) == (33, 47)
     geometry = capture_script._widget_geometry(canvas, window)
     screenshot = tmp_path / "scrollable-matplotlib-window.png"
 
+    if missing_scrollbar:
+        monkeypatch.setattr(scroll_area, "horizontalScrollBar", lambda: None)
     capture_code = _capture_matplotlib_window(
         window,
         canvas,
@@ -606,10 +613,15 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
         validate_complete=False,
     )
 
-    assert capture_code == 0
+    assert capture_code == (3 if missing_scrollbar else 0)
+    assert (horizontal.value(), vertical.value()) == (33, 47)
     assert scroll_area.widget() is canvas
     assert canvas.isVisible()
+    if missing_scrollbar:
+        assert not screenshot.exists()
+        return
     with Image.open(screenshot) as image:
+        assert image.getpixel((geometry["x"] + 10, geometry["y"] + 10)) == (180, 70, 45)
         red, green, blue = image.getpixel((300, 120))
         assert green > blue > red
 

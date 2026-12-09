@@ -70,8 +70,13 @@ def shutdown_snapshot_is_clean(snapshot: object) -> bool:
     return (
         snapshot.get("application_closed") is True
         and snapshot.get("pre_close_application_idle") is True
-        and snapshot.get("pre_close_remaining_workers") == 0
-        and snapshot.get("pre_close_remaining_subprocesses") == 0
+        and all(
+            type(snapshot.get(key)) is int and snapshot[key] == 0
+            for key in (
+                "pre_close_remaining_workers",
+                "pre_close_remaining_subprocesses",
+            )
+        )
         and isinstance(snapshot.get("close_attempt_id"), str)
         and bool(str(snapshot["close_attempt_id"]).strip())
     )

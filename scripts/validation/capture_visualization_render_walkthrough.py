@@ -31,9 +31,17 @@ from XBrainLab.ui.qt_runtime import (
 
 configure_qt_platform_for_runtime()
 
-from PyQt6.QtCore import QEventLoop, QTimer
+from PyQt6.QtCore import QRect, QTimer
 from PyQt6.QtGui import QColor, QPixmap
-from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QScrollArea, QWidget
+from PyQt6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QLayout,
+    QMessageBox,
+    QScrollArea,
+    QScrollBar,
+    QWidget,
+)
 
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
@@ -50,6 +58,7 @@ from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
 )
 from scripts.validation.ui_navigation import (
+    observe_window_close,
     open_workflow_panel,
     set_baseline_window_geometry,
 )
@@ -100,7 +109,6 @@ THREE_D_TAB_SPECS: list[dict[str, str]] = [
 UNCAUGHT_EXCEPTIONS: list[str] = []
 DETERMINISTIC_CAPTURE_SEED = 1729
 _RUNTIME_DEPENDENT = "<runtime-dependent>"
-SHUTDOWN_TIMEOUT_MS = 20_000
 _UNPAINTED_CAPTURE_SENTINEL = QColor(255, 0, 255)
 SALIENCY_RENDER_TIMEOUT_MS = 15_000
 THREE_D_CAPTURE_TIMEOUT_MS = 12_000
@@ -434,45 +442,13 @@ def run_visualization_render_walkthrough(
 
 
 def _close_window_for_capture(app: QApplication, window: Any) -> dict[str, Any]:
-    """Observe clean MainWindow shutdown before native wrappers are finalized."""
-    snapshots: list[dict[str, Any]] = []
-    shutdown_loop = QEventLoop()
-    shutdown_timer = QTimer()
-    shutdown_timer.setSingleShot(True)
-
-    def _finish_shutdown(snapshot: object) -> None:
-        if isinstance(snapshot, dict):
-            snapshots.append(dict(snapshot))
-        if shutdown_loop.isRunning():
-            shutdown_loop.quit()
-
-    app.setQuitOnLastWindowClosed(False)
-    window.shutdown_completed.connect(_finish_shutdown)
-    shutdown_timer.timeout.connect(shutdown_loop.quit)
-    shutdown_timer.start(SHUTDOWN_TIMEOUT_MS)
-    QTimer.singleShot(0, window.close)
-    shutdown_loop.exec()
-    timed_out = not snapshots and not shutdown_timer.isActive()
-    shutdown_timer.stop()
-    app.processEvents()
-
-    snapshot = snapshots[-1] if snapshots else None
-    try:
-        window_visible = bool(window.isVisible())
-    except RuntimeError:
-        window_visible = False
-    clean = shutdown_snapshot_is_clean(snapshot) and not window_visible
-    if clean:
+    shutdown = observe_window_close(app, window)
+    if shutdown["ok"]:
         with suppress(RuntimeError):
             window.deleteLater()
     drain_qt_runtime_after_event_loop(app)
     app.quit()
-    return {
-        "ok": clean,
-        "timed_out": timed_out,
-        "window_visible": window_visible,
-        "snapshot": snapshot or {},
-    }
+    return shutdown
 
 
 def _prepare_tiny_trained_state(
@@ -1343,6 +1319,16 @@ def _widget_geometry(widget: Any, window: Any) -> dict[str, Any]:
             "height": 0,
         }
     rect = widget.rect()
+    if isinstance(widget, QWidget):
+        viewport = widget.parentWidget()
+        container = viewport.parentWidget() if viewport is not None else None
+        if (
+            viewport is not None
+            and isinstance(container, QScrollArea)
+            and container.widget() is widget
+        ):
+            viewport_origin = widget.mapFrom(viewport, viewport.rect().topLeft())
+            rect = rect.intersected(QRect(viewport_origin, viewport.size()))
     top_left = widget.mapTo(window, rect.topLeft())
     geometry: dict[str, Any] = {
         "x": int(top_left.x()),
@@ -2114,29 +2100,29 @@ def _capture_matplotlib_window(
     parent = canvas.parentWidget()
     layout = parent.layout() if parent is not None else None
     scroll_area = parent.parentWidget() if parent is not None else None
-    scroll_owned = (
-        isinstance(scroll_area, QScrollArea) and scroll_area.widget() is canvas
-    )
-    layout_owned = layout is not None and layout.indexOf(canvas) >= 0
-    if parent is None or not (layout_owned or scroll_owned):
+    if isinstance(scroll_area, QScrollArea) and scroll_area.widget() is canvas:
+        owner = scroll_area
+    elif layout is not None and layout.indexOf(canvas) >= 0:
+        owner = layout
+    else:
         print("Matplotlib canvas is not owned by a visible Qt layout.", file=sys.stderr)
         return 3
 
-    capture_geometry = canvas_geometry
-    if scroll_owned:
-        viewport = scroll_area.viewport()
-        viewport_geometry = _widget_geometry(viewport, window)
-        if viewport_geometry.get("ok") is False:
+    saved_scroll = None
+    if isinstance(owner, QScrollArea):
+        viewport = owner.viewport()
+        horizontal = owner.horizontalScrollBar()
+        vertical = owner.verticalScrollBar()
+        if viewport is None or horizontal is None or vertical is None:
             print(
-                "Scrollable Matplotlib viewport geometry is unavailable.",
-                file=sys.stderr,
+                "Scrollable Matplotlib canvas has incomplete controls.", file=sys.stderr
             )
             return 3
         array = np.asarray(framebuffer)
         canvas_width = max(int(canvas.width()), 1)
         canvas_height = max(int(canvas.height()), 1)
-        x_offset = int(scroll_area.horizontalScrollBar().value())
-        y_offset = int(scroll_area.verticalScrollBar().value())
+        x_offset, y_offset = horizontal.value(), vertical.value()
+        saved_scroll = (horizontal, x_offset, vertical, y_offset)
         visible_width = min(int(viewport.width()), canvas_width - x_offset)
         visible_height = min(int(viewport.height()), canvas_height - y_offset)
         if visible_width <= 0 or visible_height <= 0:
@@ -2151,65 +2137,17 @@ def _capture_matplotlib_window(
         x1 = min(array.shape[1], round((x_offset + visible_width) * x_scale))
         y1 = min(array.shape[0], round((y_offset + visible_height) * y_scale))
         framebuffer = array[y0:y1, x0:x1].copy()
-        capture_geometry = viewport_geometry
 
-    placeholder = QWidget(scroll_area if scroll_owned else parent)
-    placeholder.setObjectName("VisualizationCaptureCanvasPlaceholder")
-    placeholder.setFixedSize(canvas.size())
-    placeholder.setStyleSheet("background: transparent; border: none;")
-    if scroll_owned:
-        detached_canvas = scroll_area.takeWidget()
-        if detached_canvas is not canvas:
-            placeholder.deleteLater()
-            print(
-                "Failed to isolate the scrollable Matplotlib canvas.", file=sys.stderr
-            )
-            return 3
-        scroll_area.setWidget(placeholder)
-    else:
-        replaced_item = layout.replaceWidget(canvas, placeholder)
-        if replaced_item is None:
-            placeholder.deleteLater()
-            print(
-                "Failed to isolate the Matplotlib canvas for capture.", file=sys.stderr
-            )
-            return 3
-
-    capture_code = 3
-    try:
-        canvas.hide()
-        placeholder.show()
-        if layout is not None:
-            layout.activate()
-        QApplication.sendPostedEvents()
-        QApplication.processEvents()
-        capture_code = _capture_fully_rendered_window(
-            window,
-            output_path,
-            capture_method="qt_widget_grab",
-            validate_complete=False,
-        )
-    finally:
-        if scroll_owned:
-            scroll_area.takeWidget()
-            scroll_area.setWidget(canvas)
-        else:
-            layout.replaceWidget(placeholder, canvas)
-        placeholder.hide()
-        canvas.show()
-        if layout is not None:
-            layout.activate()
-        placeholder.deleteLater()
-        QApplication.sendPostedEvents()
-        QApplication.processEvents()
-
+    capture_code = _capture_shell_without_canvas(
+        window, canvas, owner, output_path, saved_scroll
+    )
     if capture_code != 0:
         return capture_code
     try:
         _compose_native_framebuffer(
             output_path,
             framebuffer,
-            region_geometry=capture_geometry,
+            region_geometry=canvas_geometry,
             window_size={"width": int(window.width()), "height": int(window.height())},
         )
         _normalize_png_artifact(output_path)
@@ -2222,6 +2160,72 @@ def _capture_matplotlib_window(
             print(reason, file=sys.stderr)
             return 2
     return 0
+
+
+def _capture_shell_without_canvas(
+    window: QWidget,
+    canvas: QWidget,
+    owner: QLayout | QScrollArea,
+    output_path: Path,
+    saved_scroll: tuple[QScrollBar, int, QScrollBar, int] | None,
+) -> int:
+    """Replace the live canvas during shell capture, then restore its UI state."""
+    parent = canvas.parentWidget()
+    layout = parent.layout() if parent is not None else None
+    placeholder = QWidget(parent)
+    placeholder.setObjectName("VisualizationCaptureCanvasPlaceholder")
+    placeholder.setFixedSize(canvas.size())
+    placeholder.setStyleSheet("background: transparent; border: none;")
+    if isinstance(owner, QScrollArea):
+        detached_canvas = owner.takeWidget()
+        if detached_canvas is not canvas:
+            if detached_canvas is not None:
+                owner.setWidget(detached_canvas)
+            placeholder.deleteLater()
+            print(
+                "Failed to isolate the scrollable Matplotlib canvas.", file=sys.stderr
+            )
+            return 3
+        owner.setWidget(placeholder)
+    else:
+        replaced_item = owner.replaceWidget(canvas, placeholder)
+        if replaced_item is None:
+            placeholder.deleteLater()
+            print(
+                "Failed to isolate the Matplotlib canvas for capture.", file=sys.stderr
+            )
+            return 3
+
+    try:
+        canvas.hide()
+        placeholder.show()
+        if layout is not None:
+            layout.activate()
+        QApplication.sendPostedEvents()
+        QApplication.processEvents()
+        return _capture_fully_rendered_window(
+            window,
+            output_path,
+            capture_method="qt_widget_grab",
+            validate_complete=False,
+        )
+    finally:
+        if isinstance(owner, QScrollArea):
+            owner.takeWidget()
+            owner.setWidget(canvas)
+        else:
+            owner.replaceWidget(placeholder, canvas)
+        placeholder.hide()
+        canvas.show()
+        if layout is not None:
+            layout.activate()
+        placeholder.deleteLater()
+        if saved_scroll is not None:
+            horizontal, x_offset, vertical, y_offset = saved_scroll
+            horizontal.setValue(x_offset)
+            vertical.setValue(y_offset)
+        QApplication.sendPostedEvents()
+        QApplication.processEvents()
 
 
 def _capture_qt_canvas_framebuffer(canvas: QWidget) -> Any:

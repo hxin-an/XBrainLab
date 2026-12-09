@@ -62,7 +62,6 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     is_nearly_black,
     publish_artifact_run,
     render_markdown,
-    settle_window_close_for_capture,
     settle_window_geometry_for_capture,
     visible_text_snapshot,
 )
@@ -123,6 +122,7 @@ from scripts.validation.human_like_walkthrough.validation import (
     build_assistant_stage_copy_review,
     build_chat_geometry_review,
 )
+from scripts.validation.ui_navigation import observe_window_close
 from XBrainLab.backend.application import EvaluationRenderData
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.confirmation import (
@@ -3647,7 +3647,15 @@ def test_resource_smoke_rejects_unbounded_cuda_runtime_thread_pool() -> None:
 
 
 def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> None:
-    payload = {}
+    payload = {
+        "shutdown_snapshot": {
+            "application_closed": True,
+            "pre_close_application_idle": True,
+            "pre_close_remaining_workers": 0,
+            "pre_close_remaining_subprocesses": 0,
+            "close_attempt_id": "completed",
+        }
+    }
     payload["resource_notes"] = [
         _resource_sample("start", python_threads=1),
         _resource_sample(
@@ -3687,39 +3695,67 @@ def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> Non
     assert finalized["pass_fail_summary"]["resource_smoke"]["rss_growth_kb"] == 20
 
 
-def test_settle_window_close_pumps_events_until_deferred_close_finishes() -> None:
-    class _DeferredWindow:
-        visible = True
+@pytest.mark.parametrize("reported_workers", [None, 0, 1, False, 0.0])
+def test_hidden_window_needs_its_terminal_shutdown_before_resource_sampling(
+    qapp, reported_workers
+):
+    delivered = []
 
-        def close(self) -> bool:
-            return False
+    class Window(QWidget):
+        shutdown_completed = pyqtSignal(object)
 
-        def isVisible(self) -> bool:
-            return self.visible
+        def closeEvent(self, event):
+            event.accept()
+            if reported_workers is not None:
+                QTimer.singleShot(50, self.complete_shutdown)
 
-    window = _DeferredWindow()
-    app = SimpleNamespace()
-    process_calls = 0
+        def complete_shutdown(self):
+            delivered.append(True)
+            self.shutdown_completed.emit(
+                {
+                    "application_closed": True,
+                    "pre_close_application_idle": True,
+                    "pre_close_remaining_workers": reported_workers,
+                    "pre_close_remaining_subprocesses": 0,
+                    "close_attempt_id": "delayed-close",
+                }
+            )
 
-    def _process_events() -> None:
-        nonlocal process_calls
-        process_calls += 1
-        if process_calls == 2:
-            window.visible = False
+    window = Window()
+    window.show()
+    try:
+        clean = observe_window_close(qapp, window, timeout_ms=350)["ok"]
+        assert clean == (type(reported_workers) is int and reported_workers == 0)
+        assert bool(delivered) == (reported_workers is not None)
+    finally:
+        window.deleteLater()
 
-    app.sendPostedEvents = lambda: None
-    app.processEvents = _process_events
 
-    assert (
-        settle_window_close_for_capture(
-            cast(Any, app),
-            cast(Any, window),
-            timeout_seconds=0.25,
-            poll_interval_seconds=0.001,
-        )
-        is True
-    )
-    assert process_calls == 2
+def test_terminal_delivered_after_close_deadline_cannot_pass(qapp, monkeypatch):
+    class Window(QWidget):
+        shutdown_completed = pyqtSignal(object)
+
+    window = Window()
+    window.show()
+    snapshot = {
+        "application_closed": True,
+        "pre_close_application_idle": True,
+        "pre_close_remaining_workers": 0,
+        "pre_close_remaining_subprocesses": 0,
+        "close_attempt_id": "after-deadline",
+    }
+    process_events = qapp.processEvents
+
+    def deliver_late_signal():
+        window.shutdown_completed.emit(snapshot)
+        process_events()
+
+    monkeypatch.setattr(qapp, "processEvents", deliver_late_signal)
+    try:
+        result = observe_window_close(qapp, window, timeout_ms=25)
+        assert result["timed_out"] and not result["ok"]
+    finally:
+        window.deleteLater()
 
 
 def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> None:
@@ -3741,7 +3777,7 @@ def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> No
             "max_rss_kb": 100,
             "current_rss_kb": 100,
         },
-    ):
+    ) as sample_after_close:
         finalized = finalize_walkthrough_after_close(
             qapp,
             payload,
@@ -3749,6 +3785,7 @@ def test_walkthrough_finalization_preserves_the_root_capture_failure(qapp) -> No
             started_at=0.0,
         )
 
+    sample_after_close.assert_not_called()
     assert finalized["failure_reason"] == payload["failure_reason"]
     assert (
         finalized["pass_fail_summary"]["failed_checks"][0] == payload["failure_reason"]

@@ -125,7 +125,10 @@ from scripts.validation.human_like_walkthrough.validation import (
     required_assistant_screenshot_failures,
     validate_assistant_payload,
 )
-from scripts.validation.ui_navigation import open_workflow_panel
+from scripts.validation.run_native_platform_product_smoke import (
+    shutdown_snapshot_is_clean,
+)
+from scripts.validation.ui_navigation import observe_window_close, open_workflow_panel
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -583,12 +586,13 @@ def finalize_walkthrough_after_close(
         app.processEvents()
         gc.collect()
     resource_notes = list(payload.get("resource_notes", []))
-    resource_notes.append(
-        {
-            **resource_snapshot("after_close"),
-            "measurement_boundary": "after_walkthrough_return_and_qt_cleanup",
-        }
-    )
+    if shutdown_snapshot_is_clean(payload.get("shutdown_snapshot")):
+        resource_notes.append(
+            {
+                **resource_snapshot("after_close"),
+                "measurement_boundary": "after_walkthrough_return_and_qt_cleanup",
+            }
+        )
     phases = list(payload.get("phases", []))
     screenshots = dict(payload.get("screenshots", {}))
     ui_quality_review = build_ui_quality_review(phases, screenshots, frame_readiness)
@@ -1347,13 +1351,15 @@ def _run_walkthrough_steps(
     # MainWindow shutdown closes the service and intentionally fences later reads.
     final_state = compact_state(service.get_state())
     resource_notes.append(resource_snapshot("before_close"))
-    if not settle_window_close_for_capture(app, window):
+    shutdown = observe_window_close(app, window, timeout_ms=12_000)
+    if not shutdown["ok"]:
         raise RuntimeError(
             "MainWindow did not complete its fenced shutdown before the "
             "walkthrough resource snapshot."
         )
 
     return {
+        "shutdown_snapshot": shutdown["snapshot"],
         # The after-close resource sample is collected by
         # ``finalize_walkthrough_after_close`` before a pass/fail claim is made.
         "status": "captured",
@@ -3462,7 +3468,7 @@ def _revalidate_frame_readiness(
     ):
         return f"saved frame readiness has no required regions: {screenshot_key}"
     changed_ratio = evidence.get("max_changed_pixel_ratio")
-    if type(changed_ratio) not in (int, float):
+    if type(changed_ratio) is not int and type(changed_ratio) is not float:
         return f"saved frame readiness has an invalid pixel ratio: {screenshot_key}"
     if not 0.0 <= changed_ratio <= 0.12:
         return f"saved frame readiness pixel ratio is out of bounds: {screenshot_key}"
@@ -3565,6 +3571,8 @@ def validate_walkthrough_payload(
     """Validate the product artifact and delegate assistant contracts."""
     if payload.get("status") != "passed":
         return False, str(payload.get("failure_reason") or "status is not passed")
+    if not shutdown_snapshot_is_clean(payload.get("shutdown_snapshot")):
+        return False, "walkthrough is missing the clean terminal shutdown snapshot"
     summary = payload.get("pass_fail_summary", {})
     if not isinstance(summary, dict) or summary.get("passed") is not True:
         return False, "walkthrough summary did not pass"
@@ -3731,28 +3739,6 @@ def settle_window_geometry_for_capture(
     app.processEvents()
     window.repaint()
     app.processEvents()
-
-
-def settle_window_close_for_capture(
-    app: QApplication,
-    window: QWidget,
-    *,
-    timeout_seconds: float = 12.0,
-    poll_interval_seconds: float = 0.02,
-) -> bool:
-    """Pump deferred shutdown work until the product window is actually closed."""
-    window.close()
-    deadline = time.monotonic() + max(timeout_seconds, 0.0)
-    while time.monotonic() < deadline:
-        app.sendPostedEvents()
-        app.processEvents()
-        try:
-            if not window.isVisible():
-                return True
-        except RuntimeError:
-            return True
-        time.sleep(max(poll_interval_seconds, 0.0))
-    return False
 
 
 def _redact_capture_source(payload: Any, source_dir: Path) -> Any:
