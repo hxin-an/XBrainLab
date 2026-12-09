@@ -9,57 +9,24 @@ from typing import Any
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
 
-def _require_png_format(image_format: str | None) -> None:
-    if image_format != "PNG":
-        raise ValueError(f"expected PNG content, received {image_format or 'unknown'}")
-
-
-def _visibility_metrics(image: Image.Image) -> dict[str, float | bool]:
+def _frame_is_nonblank(image: Image.Image) -> bool:
     histogram = image.convert("L").histogram()
     visible_ratio = sum(histogram[90:]) / (image.width * image.height)
     contrast = float(ImageStat.Stat(histogram).stddev[0])
-    return {
-        "visible_pixel_ratio": visible_ratio,
-        "contrast": contrast,
-        "nonblank": visible_ratio >= 0.001 and contrast >= 2.0,
-    }
+    return visible_ratio >= 0.001 and contrast >= 2.0
 
 
 def is_nearly_black(path: Path) -> bool:
     """Check visible content in a freshly captured walkthrough frame."""
     with Image.open(path) as image:
-        return not _visibility_metrics(image)["nonblank"]
+        return not _frame_is_nonblank(image)
 
 
-def inspect_png_artifact(screenshot: Path) -> dict[str, object]:
-    """Decode one PNG twice so verify and full pixel loading both run."""
-    try:
-        with Image.open(screenshot) as source:
-            image_format = str(source.format or "")
-            source.verify()
-        _require_png_format(image_format)
-        with Image.open(screenshot) as source:
-            _require_png_format(source.format)
-            source.load()
-            width, height = source.size
-            mode = source.mode
-            pixel_count = width * height
-            visibility = _visibility_metrics(source)
-    except Exception as exc:
-        raise RuntimeError(
-            f"{screenshot} could not be verified and fully decoded: {exc}"
-        ) from exc
-
-    if width <= 0 or height <= 0 or pixel_count <= 0:
-        raise RuntimeError(f"{screenshot} decoded to an empty PNG image")
-    return {
-        "format": "PNG",
-        "mode": mode,
-        "width": width,
-        "height": height,
-        "pixel_count": pixel_count,
-        **visibility,
-    }
+def png_frame_is_nonblank(image: Image.Image) -> bool:
+    """Check the format and painted content of a decoded walkthrough PNG."""
+    if image.format != "PNG":
+        raise ValueError(f"expected PNG content, received {image.format or 'unknown'}")
+    return _frame_is_nonblank(image)
 
 
 def assert_region_has_no_unpainted_block(

@@ -2742,7 +2742,53 @@ def test_frame_visibility_at_capture_and_artifact_readback(
     frame.save(path)
 
     assert is_nearly_black(path) is (not nonblank)
-    assert walkthrough_module.inspect_png_artifact(path)["nonblank"] is nonblank
+    saved = walkthrough_module.inspect_screenshot_artifact(
+        path, measure_nonblank=walkthrough_module.png_frame_is_nonblank
+    )
+    assert saved["nonblank"] is nonblank
+
+
+def test_published_pixel_review_uses_the_same_bytes_as_the_digest(
+    tmp_path, monkeypatch
+):
+    key = "main_initial"
+    screenshot = tmp_path / SCREENSHOT_NAMES[key]
+    blank = Image.new("RGB", (100, 40))
+    blank.save(screenshot)
+    blank_digest = walkthrough_module.inspect_screenshot_artifact(screenshot)["sha256"]
+    painted = blank.copy()
+    ImageDraw.Draw(painted).rectangle((20, 10, 80, 30), fill="white")
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(path):
+        data = read_bytes(path)
+        if path == screenshot:
+            painted.save(path)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    screenshots = {key: str(screenshot)}
+    payload = {
+        "artifact_run": {"screenshot_sha256": {key: blank_digest}},
+        "phases": [],
+        "screenshots": screenshots,
+    }
+    rows = [
+        {
+            "screenshot": key,
+            "path": str(screenshot),
+            "exists": True,
+            "nonblank": True,
+            "automated_review": "nonblank",
+        }
+    ]
+
+    valid, reason = walkthrough_module._validate_published_screenshots(
+        payload, screenshots, rows
+    )
+    assert not valid
+    assert "pixel evidence" in reason
+    assert not is_nearly_black(screenshot)
 
 
 def test_region_content_gate_rejects_ninety_nine_percent_blank_two_line_frame(

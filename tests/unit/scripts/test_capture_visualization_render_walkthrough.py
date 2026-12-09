@@ -945,9 +945,28 @@ def _payload_with_screenshots(tmp_path):
         for y in range(10, 110, 8):
             for x in range(112, 154):
                 image.putpixel((x, y), (190, 198, 206))
+        pixels = {"x": 20, "y": 100, "width": 64, "height": 16}
+        blocked = item["tab"] == "3D Plot"
+        for x in range(20, 84):
+            for y in range(100, 116):
+                if not blocked or y == 108:
+                    image.putpixel((x, y), (60 if blocked else 40 + x, 95, 155))
         image.save(path)
         item["screenshot"] = str(path)
         item["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        size = {"width": image.width, "height": image.height}
+        if blocked:
+            item["message_geometry"] = {"ok": True, **pixels}
+        else:
+            item["window_size"] = size
+            item["canvas_geometry"] = {"ok": True, **pixels}
+        item["screenshot_region"] = _screenshot_region_evidence(
+            path,
+            pixels,
+            window_size=size,
+            require_chromatic_content=True,
+            allow_sparse_foreground=blocked,
+        )
     return payload
 
 
@@ -974,6 +993,7 @@ def _interactive_payload_with_screenshots(tmp_path):
                 (40 + (x % 160), 35 + (y % 120), 190 - (x % 90)),
             )
     image.save(screenshot)
+    pixels = {"x": 18, "y": 16, "width": 64, "height": 64}
     payload["interactive_renders"] = [
         {
             "tab": "3D Plot",
@@ -984,7 +1004,7 @@ def _interactive_payload_with_screenshots(tmp_path):
             "terminal_settled": True,
             "plotter_created": True,
             "plotter_visible": True,
-            "plotter_geometry": {"ok": True},
+            "plotter_geometry": {"ok": True, **pixels},
             "render_evidence": {
                 "ok": True,
                 "render_window_rendered": True,
@@ -1006,12 +1026,12 @@ def _interactive_payload_with_screenshots(tmp_path):
                     "after_tab_return",
                 )
             },
-            "screenshot_region": {
-                "ok": True,
-                "unique_color_count": 200,
-                "chromatic_fraction": 0.4,
-                "sentinel_fraction": 0.0,
-            },
+            "screenshot_region": _screenshot_region_evidence(
+                screenshot,
+                pixels,
+                window_size={"width": 160, "height": 120},
+                require_chromatic_content=True,
+            ),
             "capture_method": "vtk_framebuffer_composite",
         }
     ]
@@ -1367,6 +1387,52 @@ def test_validate_visualization_payload_rejects_stale_explanation_context(tmp_pa
     assert ok is False
     assert "Spectrogram" in reason
     assert "scientific context" in reason
+
+
+@pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
+def test_saved_screenshot_rejects_erased_render_with_valid_digest(tmp_path, group):
+    payload = (
+        _interactive_payload_with_screenshots(tmp_path)
+        if group == "interactive_renders"
+        else _payload_with_screenshots(tmp_path)
+    )
+    render = payload[group][0]
+    path = Path(render["screenshot"])
+    rect = render["screenshot_region"]["pixel_rect"]
+    box = (rect["x"], rect["y"], rect["x"] + rect["width"], rect["y"] + rect["height"])
+    with Image.open(path) as captured:
+        damaged = captured.copy()
+    damaged.paste((32, 32, 32), box)
+    damaged.save(path)
+    render["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    ok, reason = validate_visualization_render_payload(payload)
+
+    assert not ok
+    assert "visually empty" in reason, reason
+
+
+@pytest.mark.parametrize(
+    ("group", "geometry"),
+    [
+        ("interactive_renders", "plotter_geometry"),
+        ("blocked_renders", "message_geometry"),
+    ],
+)
+def test_saved_3d_rejects_painted_crop_outside_widget(tmp_path, group, geometry):
+    payload = (
+        _interactive_payload_with_screenshots(tmp_path)
+        if group == "interactive_renders"
+        else _payload_with_screenshots(tmp_path)
+    )
+    render = payload[group][0]
+    # Leave the PNG and its correctly measured painted crop intact.
+    render[geometry] = {"ok": True, "x": 2, "y": 20, "width": 10, "height": 20}
+
+    ok, reason = validate_visualization_render_payload(payload)
+
+    assert not ok
+    assert "visually empty" in reason, reason
 
 
 def test_validate_visualization_payload_rejects_duplicate_tab_capture(tmp_path):
@@ -1930,6 +1996,20 @@ def test_validate_visualization_payload_rejects_missing_screenshot_file(tmp_path
 
     assert ok is False
     assert "Saliency Map screenshot file was not found" in reason
+
+
+def test_saved_render_rejects_corrupt_image_even_when_digest_matches(tmp_path):
+    payload = _payload_with_screenshots(tmp_path)
+    render = payload["renders"][0]
+    path = Path(render["screenshot"])
+    invalid = b"invalid screenshot bytes"
+    path.write_bytes(invalid)
+    render["screenshot_sha256"] = hashlib.sha256(invalid).hexdigest()
+
+    ok, reason = validate_visualization_render_payload(payload)
+
+    assert not ok
+    assert "could not read the PNG" in reason
 
 
 def test_validate_visualization_payload_rejects_screenshot_digest_mismatch(tmp_path):

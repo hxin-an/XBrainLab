@@ -16,9 +16,12 @@ import sys
 import tempfile
 import time
 import traceback
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
@@ -45,7 +48,7 @@ from PyQt6.QtWidgets import (
 
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
-    is_nearly_black,
+    image_is_nearly_black,
     qt_reference_image,
     validate_source_identity,
 )
@@ -876,10 +879,11 @@ def _capture_blocked_tab(
         screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
             screenshot_path
         )
+    window_size = {"width": int(window.width()), "height": int(window.height())}
     screenshot_region = _screenshot_region_evidence(
         screenshot_path,
         message_geometry,
-        window_size={"width": int(window.width()), "height": int(window.height())},
+        window_size=window_size,
         require_chromatic_content=True,
         allow_sparse_foreground=True,
     )
@@ -906,6 +910,7 @@ def _capture_blocked_tab(
         "blocked_reason": blocked_reason,
         "message_evidence": message_evidence,
         "message_geometry": message_geometry,
+        "window_size": window_size,
         "screenshot_region": screenshot_region,
         "plotter_created": plotter_created,
     }
@@ -983,10 +988,11 @@ def _capture_interactive_tab(
         screenshot_path, screenshot_sha256 = _content_addressed_screenshot_path(
             screenshot_path
         )
+    window_size = {"width": int(window.width()), "height": int(window.height())}
     screenshot_region = _screenshot_region_evidence(
         screenshot_path,
         plotter_geometry,
-        window_size={"width": int(window.width()), "height": int(window.height())},
+        window_size=window_size,
         require_chromatic_content=True,
     )
     orientation_bindings = _capture_orientation_bindings(
@@ -1018,6 +1024,7 @@ def _capture_interactive_tab(
         "plotter_created": bool(render_evidence.get("plotter_created")),
         "plotter_visible": bool(render_evidence.get("plotter_visible")),
         "plotter_geometry": plotter_geometry,
+        "window_size": window_size,
         "render_evidence": render_evidence,
         "orientation_bindings": orientation_bindings,
         "screenshot_region": screenshot_region,
@@ -1669,7 +1676,9 @@ def validate_visualization_render_payload(
         failure = _render_failure_reason(spec, render)
         if failure:
             return False, failure
-        digest, reason = _verified_screenshot_digest(render, f"{tab} screenshot")
+        digest, reason = _verified_screenshot_digest(
+            render, f"{tab} screenshot", geometry_key="canvas_geometry"
+        )
         if digest is None:
             return False, reason
         duplicate_tab = screenshot_digests.get(digest)
@@ -1825,7 +1834,10 @@ def _validate_blocked_3d_evidence(payload: dict[str, Any]) -> tuple[bool, str]:
             )
             return False, f"{tab} {detail}."
         digest, reason = _verified_screenshot_digest(
-            render, f"{tab} blocked screenshot"
+            render,
+            f"{tab} blocked screenshot",
+            geometry_key="message_geometry",
+            previous_window_size=payload["renders"][-1].get("window_size"),
         )
         if digest is None:
             return False, reason
@@ -1879,44 +1891,85 @@ def _validate_interactive_3d_evidence(
         if float(screenshot_region.get("sentinel_fraction") or 0.0) > 0.001:
             return False, f"{tab} contains unpainted capture pixels."
         digest, reason = _verified_screenshot_digest(
-            render, f"{tab} interactive screenshot"
+            render,
+            f"{tab} interactive screenshot",
+            geometry_key="plotter_geometry",
+            previous_window_size=payload["renders"][-1].get("window_size"),
         )
         if digest is None:
             return False, reason
     return True, ""
 
 
-def _validate_screenshot(path: Any, label: str) -> tuple[bool, str]:
-    screenshot = Path(str(path or "").strip())
-    if not str(screenshot):
-        return False, f"{label} path was not recorded."
-    if not screenshot.is_file():
-        return False, f"{label} file was not found: {screenshot}."
-    if is_nearly_black(screenshot):
-        return False, f"{label} was nearly all black: {screenshot}."
-    shell_ok, missing_regions = _main_window_shell_repaint_evidence(screenshot)
+def _read_screenshot(path: Path, label: str) -> tuple[Image.Image | None, bytes, str]:
+    try:
+        content = path.read_bytes()
+        with Image.open(BytesIO(content), formats=("PNG",)) as source:
+            source.verify()
+        with Image.open(BytesIO(content), formats=("PNG",)) as source:
+            image = source.convert("RGB")
+    except FileNotFoundError:
+        return None, b"", f"{label} file was not found: {path}."
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        return None, b"", f"{label} could not read the PNG: {exc}."
+    if image_is_nearly_black(image):
+        return None, b"", f"{label} was nearly all black: {path}."
+    shell_ok, missing_regions = _main_window_shell_repaint_evidence(image)
     if not shell_ok:
         return (
-            False,
+            None,
+            b"",
             f"{label} did not repaint the complete main window shell "
-            f"({', '.join(missing_regions)}): {screenshot}.",
+            f"({', '.join(missing_regions)}): {path}.",
         )
-    return True, ""
+    return image, content, ""
+
+
+def _validate_screenshot(path: Path, label: str) -> tuple[bool, str]:
+    image, _, reason = _read_screenshot(path, label)
+    return image is not None, reason
 
 
 def _verified_screenshot_digest(
-    render: dict[str, Any], label: str
+    render: dict[str, Any],
+    label: str,
+    *,
+    geometry_key: str,
+    previous_window_size: dict[str, int] | None = None,
 ) -> tuple[str | None, str]:
     screenshot = Path(str(render.get("screenshot") or "").strip())
-    ok, reason = _validate_screenshot(screenshot, label)
-    if not ok:
+    image, content, reason = _read_screenshot(screenshot, label)
+    if image is None:
         return None, reason
     digest = str(render.get("screenshot_sha256") or "").strip().lower()
     if len(digest) != 64:
         return None, f"{label} did not record a complete SHA-256 digest."
-    actual = hashlib.sha256(screenshot.read_bytes()).hexdigest()
+    actual = hashlib.sha256(content).hexdigest()
     if actual != digest:
         return None, f"{label} SHA-256 did not match the captured artifact."
+    recorded_region = render["screenshot_region"]
+    logical_rect = render.get(geometry_key)
+    if not isinstance(logical_rect, dict) or logical_rect.get("ok") is not True:
+        return None, f"{label} region geometry is missing or invalid."
+    # Older 3D reports captured the same window immediately after the final
+    # Matplotlib tab. The orientation resize occurs after the 3D screenshot.
+    window_size = render.get("window_size", previous_window_size)
+    if not isinstance(window_size, dict):
+        return None, f"{label} window dimensions are missing."
+    try:
+        observed = _screenshot_region_evidence(
+            image,
+            logical_rect,
+            window_size=window_size,
+            require_chromatic_content=True,
+            allow_sparse_foreground=geometry_key == "message_geometry",
+        )
+    except (KeyError, OverflowError, TypeError, ValueError):
+        return None, f"{label} region geometry is invalid."
+    if not observed["ok"]:
+        return None, f"{label}: {observed['reason']}."
+    if observed != recorded_region:
+        return None, f"{label} recorded region measurements do not match the PNG."
     return actual, ""
 
 
@@ -2284,7 +2337,7 @@ def _remove_previous_visualization_screenshots(output_dir: Path) -> None:
 
 
 def _screenshot_region_evidence(
-    path: Path,
+    source_image: Path | Image.Image,
     logical_rect: dict[str, Any],
     *,
     window_size: dict[str, int],
@@ -2294,9 +2347,7 @@ def _screenshot_region_evidence(
     """Measure whether a widget's screenshot region contains visible content."""
     from collections import Counter
 
-    from PIL import Image
-
-    if not path.is_file():
+    if isinstance(source_image, Path) and not source_image.is_file():
         return {
             "ok": False,
             "reason": "screenshot file is missing",
@@ -2319,8 +2370,12 @@ def _screenshot_region_evidence(
             "sentinel_fraction": 0.0,
         }
 
-    with Image.open(path) as source:
-        image = source.convert("RGB")
+    with (
+        Image.open(source_image)
+        if isinstance(source_image, Path)
+        else nullcontext(source_image)
+    ) as source:
+        image = source if source.mode == "RGB" else source.convert("RGB")
         scale_x = image.width / logical_width
         scale_y = image.height / logical_height
         left = max(0, round(int(logical_rect["x"]) * scale_x))
@@ -2408,40 +2463,36 @@ def _screenshot_region_evidence(
     }
 
 
-def _main_window_shell_repaint_evidence(path: Path) -> tuple[bool, list[str]]:
+def _main_window_shell_repaint_evidence(image: Image.Image) -> tuple[bool, list[str]]:
     """Detect offscreen captures where only the newly selected tab repainted."""
-    from PIL import Image
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        return False, ["empty image"]
 
-    with Image.open(path) as source:
-        image = source.convert("RGB")
-        width, height = image.size
-        if width <= 0 or height <= 0:
-            return False, ["empty image"]
-
-        top_height = max(1, min(height, round(height * 0.08)))
-        content_top = min(top_height, height - 1)
-        regions = {
-            "top navigation": (0, 0, width, top_height),
-            "right sidebar": (
-                min(width - 1, round(width * 0.68)),
-                content_top,
-                width,
-                height,
-            ),
-        }
-        failed = []
-        for name, box in regions.items():
-            metrics = _shell_region_metrics(image.crop(box))
-            if (
-                metrics["near_black_fraction"] >= 0.75
-                or metrics["entropy_bits"] < 0.03
-                or metrics["contrast_fraction"] < 0.002
-                or metrics["luminance_range"] < 12.0
-            ):
-                failed.append(name)
-        if _sentinel_fraction(image) > 0.001:
-            failed.append("unpainted capture pixels")
-        return not failed, failed
+    top_height = max(1, min(height, round(height * 0.08)))
+    content_top = min(top_height, height - 1)
+    regions = {
+        "top navigation": (0, 0, width, top_height),
+        "right sidebar": (
+            min(width - 1, round(width * 0.68)),
+            content_top,
+            width,
+            height,
+        ),
+    }
+    failed = []
+    for name, box in regions.items():
+        metrics = _shell_region_metrics(image.crop(box))
+        if (
+            metrics["near_black_fraction"] >= 0.75
+            or metrics["entropy_bits"] < 0.03
+            or metrics["contrast_fraction"] < 0.002
+            or metrics["luminance_range"] < 12.0
+        ):
+            failed.append(name)
+    if _sentinel_fraction(image) > 0.001:
+        failed.append("unpainted capture pixels")
+    return not failed, failed
 
 
 def _shell_region_metrics(image: Any) -> dict[str, float]:

@@ -111,8 +111,8 @@ from scripts.validation.human_like_walkthrough.readiness import (
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     frame_readiness_payload,
-    inspect_png_artifact,
     is_nearly_black,
+    png_frame_is_nonblank,
 )
 from scripts.validation.human_like_walkthrough.resources import (
     build_resource_smoke_summary,
@@ -3377,12 +3377,6 @@ def forbidden_visible_text(texts: list[str]) -> list[str]:
     return offenders
 
 
-def _artifact_int(value: object) -> int:
-    if not isinstance(value, str | int | float):
-        raise TypeError
-    return int(value)
-
-
 def _first_frame_readiness_failure(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "frame readiness is missing"
@@ -3437,7 +3431,7 @@ def _frame_readiness_failure(
 
 def _revalidate_full_window_geometry(
     payload: dict[str, Any],
-    decoded_screenshots: dict[str, dict[str, object]],
+    file_metadata: dict[str, dict[str, Any]],
 ) -> str:
     phases = {
         str(phase.get("phase") or ""): phase for phase in payload.get("phases", [])
@@ -3455,13 +3449,13 @@ def _revalidate_full_window_geometry(
             return (
                 f"full-window screenshot does not match {screenshot_key}: {phase_name}"
             )
-        image = decoded_screenshots.get(screenshot_key, {})
         try:
             expected_width = int(geometry.get("window_width", 0))
             expected_height = int(geometry.get("window_height", 0))
-            observed_width = _artifact_int(image.get("width", 0))
-            observed_height = _artifact_int(image.get("height", 0))
-        except (TypeError, ValueError):
+            observed_width, observed_height = file_metadata[screenshot_key][
+                "dimensions"
+            ]
+        except (KeyError, TypeError, ValueError):
             return f"saved full-window geometry is invalid: {phase_name}"
         if min(expected_width, expected_height, observed_width, observed_height) <= 0:
             return f"saved full-window geometry is missing: {phase_name}"
@@ -3565,7 +3559,6 @@ def _validate_published_screenshots(
     screenshots: dict[str, str],
     rows: list[dict[str, Any]],
 ) -> tuple[bool, str]:
-    decoded_screenshots: dict[str, dict[str, object]] = {}
     file_metadata: dict[str, dict[str, Any]] = {}
     if [row["screenshot"] for row in rows] != list(screenshots):
         return False, "saved screenshot review does not match required PNG order"
@@ -3577,15 +3570,16 @@ def _validate_published_screenshots(
             return False, f"missing screenshot file: {screenshot_path}"
         if screenshot_path.name != SCREENSHOT_NAMES.get(key):
             return False, f"screenshot filename does not match {key}: {screenshot_path}"
-        metadata = inspect_screenshot_artifact(screenshot_path)
+        metadata = inspect_screenshot_artifact(
+            screenshot_path, measure_nonblank=png_frame_is_nonblank
+        )
+        nonblank = metadata.pop("nonblank", None)
         metadata["path"] = screenshot_path.name
         file_metadata[key] = metadata
         if payload["artifact_run"]["screenshot_sha256"][key] != metadata["sha256"]:
             return False, f"screenshot hash mismatch: {key}"
-        try:
-            decoded_screenshots[str(key)] = inspect_png_artifact(screenshot_path)
-        except RuntimeError as exc:
-            return False, f"invalid PNG screenshot: {key}: {exc}"
+        if not metadata["readable"]:
+            return False, f"invalid PNG screenshot: {key}: {metadata['error']}"
         if (
             row.get("path") != path
             or row.get("exists") is not True
@@ -3593,9 +3587,9 @@ def _validate_published_screenshots(
             or row.get("automated_review") != "nonblank"
         ):
             return False, f"saved screenshot review did not pass: {key}"
-        if decoded_screenshots[key]["nonblank"] is not True:
+        if nonblank is not True:
             return False, f"screenshot pixel evidence did not revalidate: {key}"
-    geometry_failure = _revalidate_full_window_geometry(payload, decoded_screenshots)
+    geometry_failure = _revalidate_full_window_geometry(payload, file_metadata)
     if geometry_failure:
         return False, geometry_failure
     return _validate_artifact_run_manifest(payload, file_metadata)

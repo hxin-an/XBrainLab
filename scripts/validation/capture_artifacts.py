@@ -9,8 +9,9 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -126,7 +127,11 @@ def collect_screenshot_artifacts(
 def is_nearly_black(path: Path) -> bool:
     """Check for visible RGB channel values in captured screenshots."""
     with Image.open(path) as image:
-        histogram = image.convert("RGB").histogram()
+        return image_is_nearly_black(image)
+
+
+def image_is_nearly_black(image: Image.Image) -> bool:
+    histogram = image.convert("RGB").histogram()
     pixel_count = sum(histogram[:256])
     bright_channels = sum(
         sum(histogram[offset + 16 : offset + 256]) for offset in (0, 256, 512)
@@ -134,8 +139,10 @@ def is_nearly_black(path: Path) -> bool:
     return pixel_count == 0 or bright_channels < pixel_count * 0.01
 
 
-def inspect_screenshot_artifact(value: object) -> dict[str, Any]:
-    """Return fail-closed metadata without raising on a missing/corrupt image."""
+def inspect_screenshot_artifact(
+    value: object, *, measure_nonblank: Callable[[Image.Image], bool] | None = None
+) -> dict[str, Any]:
+    """Hash and verify one byte snapshot, optionally measuring its decoded pixels."""
     path_text = str(value or "")
     artifact: dict[str, Any] = {
         "path": path_text,
@@ -158,14 +165,19 @@ def inspect_screenshot_artifact(value: object) -> dict[str, Any]:
         content = path.read_bytes()
         artifact["byte_size"] = len(content)
         artifact["sha256"] = hashlib.sha256(content).hexdigest()
-        with Image.open(path) as image:
+        with Image.open(BytesIO(content)) as image:
             width, height = image.size
             image_format = str(image.format or "")
             image.verify()
+        if measure_nonblank is not None:
+            # Pillow's verify() consumes the decoder. Reopen the same bytes for load().
+            with Image.open(BytesIO(content)) as image:
+                image.load()
+                artifact["nonblank"] = measure_nonblank(image)
         artifact["dimensions"] = [int(width), int(height)]
         artifact["format"] = image_format
         artifact["readable"] = bool(content and width > 0 and height > 0)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
         artifact["error"] = f"{type(exc).__name__}: {exc}"
     return artifact
 
