@@ -3,7 +3,9 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from weakref import ref
 
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QObject,
     Qt,
@@ -592,58 +594,7 @@ class AgentManager(QObject):
     def _wire_assistant_controller(self, controller) -> None:
         """Connect one newly created runtime controller to product UI slots."""
         self._validate_assistant_controller_contract(controller)
-        controller.response_presentation_ready.connect(self._on_controller_response)
-        controller.status_update.connect(self._on_controller_status)
-        controller.activity_changed.connect(self._on_controller_activity)
-        controller.confirmation_requested.connect(self._on_controller_confirmation)
-        controller.panel_navigation_requested.connect(self._on_controller_navigation)
-        controller.workflow_ui_handoff_requested.connect(self._on_controller_handoff)
-        controller.application_command_completed.connect(
-            self._on_controller_command_completed
-        )
-        controller.application_command_started.connect(
-            self._on_controller_command_started
-        )
-
-    @pyqtSlot(object)
-    def _on_controller_response(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._handle_response_presentation(payload)
-
-    @pyqtSlot(str)
-    def _on_controller_status(self, message: str) -> None:
-        if self._controller_signal_is_current():
-            self.on_agent_status_update(message)
-
-    @pyqtSlot(object)
-    def _on_controller_activity(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.on_assistant_activity_changed(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_confirmation(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._show_action_confirmation(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_navigation(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.handle_panel_navigation(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_handoff(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.handle_workflow_ui_handoff(payload)
-
-    @pyqtSlot()
-    def _on_controller_command_started(self) -> None:
-        if self._controller_signal_is_current():
-            self._on_application_command_started()
-
-    @pyqtSlot(object)
-    def _on_controller_command_completed(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._on_application_command_completed(payload)
+        _ControllerUiBinding(self, controller)
 
     def _on_application_command_started(self) -> None:
         """Mark one Assistant command as in flight and render its activity."""
@@ -669,15 +620,6 @@ class AgentManager(QObject):
         """Release command ownership and track asynchronous training completion."""
         self._application_command_in_flight = False
         self._begin_assistant_training_watch(result)
-
-    def _controller_signal_is_current(self) -> bool:
-        """Reject retired or destroyed Qt senders; direct helpers remain separate."""
-        sender = self.sender()
-        return sender is not None and (
-            sender is self.agent_controller
-            and self._assistant_runtime.initialized
-            and not self.assistant_restart_in_progress
-        )
 
     def _begin_assistant_training_watch(self, result: object) -> None:
         """Track only an asynchronous training run started by this Assistant."""
@@ -1502,3 +1444,75 @@ class AgentManager(QObject):
                     redact_public_text(view_mode),
                     target_tab_index,
                 )
+
+
+class _ControllerUiBinding(QObject):
+    """GUI-thread slots bound to one controller for its native Qt lifetime."""
+
+    def __init__(self, manager: AgentManager, controller: LLMController) -> None:
+        super().__init__(manager)
+        self._controller = ref(controller)
+        controller.response_presentation_ready.connect(self.response)
+        controller.status_update.connect(self.status)
+        controller.activity_changed.connect(self.activity)
+        controller.confirmation_requested.connect(self.confirmation)
+        controller.panel_navigation_requested.connect(self.navigation)
+        controller.workflow_ui_handoff_requested.connect(self.handoff)
+        controller.application_command_completed.connect(self.command_completed)
+        controller.application_command_started.connect(self.command_started)
+        controller.destroyed.connect(self.deleteLater)
+
+    def _current_manager(self) -> AgentManager | None:
+        # A queued event can outlive its native sender. Check the bound Python
+        # identity without asking Qt to reconstruct the destroyed QObject.
+        manager = cast(AgentManager, self.parent())
+        controller = self._controller()
+        if (
+            controller is not None
+            and controller is manager.agent_controller
+            and not sip.isdeleted(controller)
+            and manager.agent_initialized
+            and not manager.assistant_restart_in_progress
+        ):
+            return manager
+        return None
+
+    @pyqtSlot(object)
+    def response(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._handle_response_presentation(payload)
+
+    @pyqtSlot(str)
+    def status(self, message: str) -> None:
+        if manager := self._current_manager():
+            manager.on_agent_status_update(message)
+
+    @pyqtSlot(object)
+    def activity(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.on_assistant_activity_changed(payload)
+
+    @pyqtSlot(object)
+    def confirmation(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._show_action_confirmation(payload)
+
+    @pyqtSlot(object)
+    def navigation(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.handle_panel_navigation(payload)
+
+    @pyqtSlot(object)
+    def handoff(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.handle_workflow_ui_handoff(payload)
+
+    @pyqtSlot(object)
+    def command_completed(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._on_application_command_completed(payload)
+
+    @pyqtSlot()
+    def command_started(self) -> None:
+        if manager := self._current_manager():
+            manager._on_application_command_started()

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from dataclasses import replace
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, call, patch
+from weakref import ref
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QMainWindow,
 )
@@ -368,49 +370,112 @@ class TestAgentManagerInit:
         assert agent_mgr.request_assistant_restart() is expected
         agent_mgr._assistant_runtime.request_restart.assert_called_once_with()
 
-    @pytest.mark.parametrize("retired", [False, True])
-    @pytest.mark.parametrize("destroyed", [False, True])
-    @pytest.mark.parametrize("cleanup_failed", [False, True])
-    def test_restart_fences_queued_controller_commands_and_navigation(
-        self, agent_mgr, qtbot, retired, destroyed, cleanup_failed
+    @pytest.mark.parametrize(
+        "state",
+        [
+            "ready",
+            "retired",
+            "destroyed",
+            "retired_destroyed",
+            "restarting",
+            "cleanup_failed",
+        ],
+    )
+    def test_queued_controller_signals_require_a_live_ready_source(
+        self, agent_mgr, qtbot, monkeypatch, state
     ):
+        # Calling the real sender() on old code could crash the whole process.
+        sender_queries = []
+        monkeypatch.setattr(agent_mgr, "sender", lambda: sender_queries.append(True))
+        runtime = agent_mgr._assistant_runtime
         controller = _FakeAgentController()
-        agent_mgr._assistant_runtime.controller = controller
-        agent_mgr._assistant_runtime.restart_in_progress = (
-            not retired and not cleanup_failed
-        )
-        agent_mgr._assistant_runtime.initialized = not cleanup_failed
-        agent_mgr._begin_assistant_training_watch = MagicMock()
-        agent_mgr._open_assistant_panel_target = MagicMock()
-        controller.application_command_started.connect(
-            agent_mgr._on_controller_command_started,
-            Qt.ConnectionType.QueuedConnection,
-        )
-        controller.application_command_completed.connect(
-            agent_mgr._on_controller_command_completed,
-            Qt.ConnectionType.QueuedConnection,
-        )
-        controller.panel_navigation_requested.connect(
-            agent_mgr._on_controller_navigation,
-            Qt.ConnectionType.QueuedConnection,
-        )
-        controller.application_command_started.emit()
-        controller.application_command_completed.emit(object())
-        controller.panel_navigation_requested.emit(
-            AssistantPanelNavigationRequest(target=AssistantPanelTarget.DATASET)
-        )
-        if retired:
-            agent_mgr._assistant_runtime.controller = _FakeAgentController()
-        if destroyed:
-            sip.delete(controller)
-        delivered = []
-        from PyQt6.QtCore import QTimer
+        runtime.controller = controller
+        runtime.initialized = True
+        runtime.restart_in_progress = False
+        target = AssistantPanelNavigationRequest(target=AssistantPanelTarget.DATASET)
+        events = [
+            (
+                controller.response_presentation_ready,
+                "_handle_response_presentation",
+                (object(),),
+            ),
+            (controller.status_update, "on_agent_status_update", ("Ready",)),
+            (controller.activity_changed, "on_assistant_activity_changed", (object(),)),
+            (
+                controller.confirmation_requested,
+                "_show_action_confirmation",
+                (object(),),
+            ),
+            (
+                controller.panel_navigation_requested,
+                "handle_panel_navigation",
+                (target,),
+            ),
+            (
+                controller.workflow_ui_handoff_requested,
+                "handle_workflow_ui_handoff",
+                (object(),),
+            ),
+            (
+                controller.application_command_started,
+                "_on_application_command_started",
+                (),
+            ),
+            (
+                controller.application_command_completed,
+                "_on_application_command_completed",
+                (object(),),
+            ),
+        ]
+        received = []
 
-        QTimer.singleShot(0, lambda: delivered.append(True))
-        qtbot.waitUntil(lambda: bool(delivered))
-        assert not agent_mgr._application_command_in_flight
-        agent_mgr._begin_assistant_training_watch.assert_not_called()
-        agent_mgr._open_assistant_panel_target.assert_not_called()
+        def observe(handler):
+            def record(*args):
+                received.append((handler, args, QThread.currentThread()))
+
+            return record
+
+        for _, handler, _ in events:
+            monkeypatch.setattr(agent_mgr, handler, observe(handler))
+        agent_mgr._wire_assistant_controller(controller)
+
+        def worker():
+            for signal, _, args in events:
+                signal.emit(*args)
+
+        producer = Thread(target=worker)
+        producer.start()
+        producer.join(timeout=2)
+        assert not producer.is_alive()
+        assert not received
+        if state in {"retired", "retired_destroyed"}:
+            runtime.controller = _FakeAgentController()
+        if state in {"destroyed", "retired_destroyed"}:
+            sip.delete(controller)
+        runtime.initialized = state != "cleanup_failed"
+        runtime.restart_in_progress = state == "restarting"
+        drained = []
+        QTimer.singleShot(0, lambda: drained.append(True))
+        qtbot.waitUntil(lambda: bool(drained))
+        expected = [(handler, args, agent_mgr.thread()) for _, handler, args in events]
+        assert received == (expected if state == "ready" else [])
+        assert not sender_queries
+
+    def test_live_controller_releases_destroyed_manager(self, qtbot):
+        from XBrainLab.backend.study import Study
+        from XBrainLab.ui.components.agent_manager import AgentManager
+
+        window = QMainWindow()
+        qtbot.addWidget(window)
+        controller = _FakeAgentController()
+        manager = AgentManager(window, Study())
+        manager._wire_assistant_controller(controller)
+        manager_ref = ref(manager)
+        sip.delete(manager)
+        del manager
+        gc.collect()
+        assert manager_ref() is None
+        assert controller.receivers(controller.application_command_started) == 0
 
     def test_restart_started_clears_only_assistant_after_turn_terminal(self, qtbot):
         from XBrainLab.backend.study import Study
