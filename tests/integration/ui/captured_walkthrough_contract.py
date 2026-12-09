@@ -14,6 +14,7 @@ from PIL import Image
 from scripts.validation.capture_human_like_product_walkthrough import (
     DEFAULT_OUTPUT_DIR,
     _relocate_artifact_payload,
+    build_table_geometry_review,
     publish_artifact_run,
     validate_walkthrough_payload,
 )
@@ -283,12 +284,40 @@ def test_published_artifact_requires_measured_table_geometry(
 
 
 @pytest.mark.parametrize(
+    ("phase", "widget", "mutation"),
+    [
+        ("data_source_selection", "metadata", "remove"),
+        ("data_interpretation_reload_recipe", "file_pairing", "zero-width"),
+        ("main_window_initial_state", "aggregate_info", "remove"),
+    ],
+)
+def test_required_table_cannot_disappear_from_phase_and_review(
+    captured_run, phase, widget, mutation
+):
+    run = deepcopy(captured_run)
+    tables = next(row for row in run["phases"] if row["phase"] == phase)["notes"][
+        "ui_geometry"
+    ]
+    if mutation == "remove":
+        del tables[widget]
+    else:
+        tables[widget]["header_length"] = 0
+    # Rebuilding a superficially consistent report must still expose the missing observation.
+    run["ui_quality_review"]["table_geometry_review"] = build_table_geometry_review(
+        run["phases"]
+    )
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and "table geometry" in reason, reason
+
+
+@pytest.mark.parametrize(
     ("field", "invalid"),
     [
         ("passed", "false"),
         ("passed", 1),
         ("failed_checks", ["epoch failed"]),
         ("screenshot_count", 0),
+        ("unobserved_claim", "passed"),
     ],
 )
 def test_published_walkthrough_requires_the_observed_summary(
@@ -298,6 +327,40 @@ def test_published_walkthrough_requires_the_observed_summary(
     run["pass_fail_summary"][field] = invalid
     ok, reason = validate_walkthrough_payload(run)
     assert not ok and "summary" in reason
+
+
+@pytest.mark.parametrize(
+    "review_key",
+    [
+        "assistant_dock_contract_review",
+        "assistant_stage_copy_review",
+        "chat_geometry_review",
+    ],
+)
+def test_saved_assistant_review_matches_observed_phases(captured_run, review_key):
+    run = deepcopy(captured_run)
+    run["ui_quality_review"][review_key] = {"passed": True}
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and review_key in reason, reason
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid", "message"),
+    [
+        ("minimum_reference_edge_recall", 1.0, "reference"),
+        ("max_changed_pixel_ratio", False, "pixel ratio"),
+        ("max_changed_pixel_ratio", "0", "pixel ratio"),
+        ("required_regions", [None], "required regions"),
+    ],
+)
+def test_walkthrough_rejects_unobserved_frame_measurements(
+    captured_run, field, invalid, message
+):
+    run = deepcopy(captured_run)
+    frame = run["ui_quality_review"]["screenshot_review"][0]["frame_readiness"]
+    frame[field] = invalid
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and message in reason, reason
 
 
 @pytest.mark.parametrize(

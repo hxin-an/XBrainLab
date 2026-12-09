@@ -50,10 +50,8 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     _data_import_visual_evidence_failures,
     _grab_widget_to_path,
     _required_command_payload,
-    _ru_maxrss_kb,
     _use_native_window_capture,
     build_pass_fail_summary,
-    build_resource_smoke_summary,
     build_ui_quality_review,
     build_workflow_contract_failures,
     capture_named,
@@ -64,7 +62,6 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     is_nearly_black,
     publish_artifact_run,
     render_markdown,
-    resource_snapshot,
     settle_window_close_for_capture,
     settle_window_geometry_for_capture,
     visible_text_snapshot,
@@ -113,6 +110,11 @@ from scripts.validation.human_like_walkthrough.readiness import (
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
+)
+from scripts.validation.human_like_walkthrough.resources import (
+    _ru_maxrss_kb,
+    build_resource_smoke_summary,
+    resource_snapshot,
 )
 from scripts.validation.human_like_walkthrough.validation import (
     build_assistant_claim_contract_review,
@@ -2872,7 +2874,7 @@ def test_resource_snapshot_distinguishes_stale_dummy_wrapper_from_live_thread() 
         native_id = 999_999
 
     with patch(
-        "scripts.validation.capture_human_like_product_walkthrough.threading.enumerate",
+        "scripts.validation.human_like_walkthrough.resources.threading.enumerate",
         return_value=[ManagedThread(), _DummyThread()],
     ):
         snapshot = resource_snapshot("after_close")
@@ -3006,6 +3008,25 @@ def test_resource_smoke_fails_closed_without_snapshots() -> None:
     assert summary["checked"] is False
     assert summary["passed"] is False
     assert summary["failed_checks"] == ["resource evidence was not collected"]
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "metric", "invalid"),
+    [
+        (0, "current_rss_kb", False),
+        (1, "current_rss_kb", None),
+        (1, "qt_active_threads", "unavailable"),
+        (1, "live_python_threads", -1),
+    ],
+)
+def test_resource_smoke_rejects_unmeasured_counts(snapshot, metric, invalid):
+    notes = [_resource_sample("start"), _resource_sample("after_close")]
+    notes[snapshot][metric] = invalid
+
+    summary = build_resource_smoke_summary(notes)
+
+    assert not summary["passed"]
+    assert metric in " ".join(summary["failed_checks"])
 
 
 def test_resource_smoke_rejects_live_foreign_thread_growth() -> None:
@@ -3177,8 +3198,18 @@ def _linux_dormant_qt_resource_notes(
     ]
 
 
-def test_resource_smoke_accepts_ci_observed_linux_dormant_qt_pool() -> None:
-    summary = build_resource_smoke_summary(_linux_dormant_qt_resource_notes())
+@pytest.mark.parametrize(
+    ("thread_name", "wait_channel"),
+    [("Thread (pooled)", "futex_do_wait"), ("python3.11", "futex_wait_queue")],
+)
+def test_resource_smoke_accepts_ci_observed_linux_dormant_qt_pool(
+    thread_name, wait_channel
+) -> None:
+    summary = build_resource_smoke_summary(
+        _linux_dormant_qt_resource_notes(
+            thread_name=thread_name, wait_channel=wait_channel
+        )
+    )
 
     assert summary["passed"] is True
     assert summary["persistent_runtime_os_thread_ids"] == [21, 22, 23, 24, 25, 26]
@@ -3247,6 +3278,7 @@ def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
     ("wait_channel", "qt_active_threads", "thread_name"),
     [
         ("do_sys_poll", 0, "Thread (pooled)"),
+        ("0", 0, "python"),
         ("futex_do_wait", 1, "Thread (pooled)"),
         ("futex_do_wait", 0, "native-worker"),
         ("futex_do_wait", 0, "python-worker"),
@@ -3280,157 +3312,34 @@ def test_resource_smoke_rejects_linux_dormant_qt_pool_above_cap() -> None:
     assert summary["unexpected_extra_os_thread_ids"] == list(range(21, 38))
 
 
-def test_resource_smoke_accepts_bounded_linux_pool_with_process_thread_name() -> None:
-    idle_records = [
-        {
-            "native_id": native_id,
-            "name": "python3.11",
-            "wait_channel": "futex_wait_queue",
-        }
-        for native_id in range(21, 27)
-    ]
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                platform_name="linux",
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=8,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21, 22, 23, 24, 25, 26],
-                platform_name="linux",
-                os_thread_records=[
-                    {"native_id": 10, "name": "python", "wait_channel": "0"},
-                    *idle_records,
-                ],
-                qt_max_threads=8,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
-    )
+@pytest.mark.parametrize("blank_records", [False, True], ids=["absent", "blank"])
+def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin(blank_records):
+    start_ids = [10, 11, 12]
+    retained = list(range(21, 29))
 
+    def sample(label, ids):
+        records = (
+            [
+                {"native_id": native_id, "name": "", "wait_channel": ""}
+                for native_id in ids
+            ]
+            if blank_records
+            else []
+        )
+        return _resource_sample(
+            label,
+            os_ids=ids,
+            os_thread_records=records,
+            platform_name="darwin",
+            qt_max_threads=4,
+        )
+
+    summary = build_resource_smoke_summary(
+        [sample("start", start_ids), sample("after_close", start_ids + retained)]
+    )
     assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == [21, 22, 23, 24, 25, 26]
-
-
-def test_resource_smoke_rejects_running_linux_process_named_threads() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                platform_name="linux",
-                os_thread_records=[],
-                qt_max_threads=8,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21],
-                platform_name="linux",
-                os_thread_records=[
-                    {"native_id": 21, "name": "python", "wait_channel": "0"}
-                ],
-                qt_max_threads=8,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is False
-    assert summary["unexpected_extra_os_thread_ids"] == [21]
-
-
-def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10],
-                platform_name="darwin",
-                os_thread_records=[],
-                qt_max_threads=8,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 21, 22, 23, 24, 25, 26, 27, 28],
-                platform_name="darwin",
-                os_thread_records=[],
-                qt_max_threads=8,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == [
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-    ]
-
-
-def test_resource_smoke_accepts_ci_observed_blank_records_on_darwin() -> None:
-    summary = build_resource_smoke_summary(
-        [
-            _resource_sample(
-                "start",
-                os_ids=[10, 11, 12],
-                platform_name="darwin",
-                os_thread_records=[
-                    {"native_id": native_id, "name": "", "wait_channel": ""}
-                    for native_id in [10, 11, 12]
-                ],
-                qt_max_threads=4,
-            ),
-            _resource_sample(
-                "after_close",
-                os_ids=[10, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28],
-                platform_name="darwin",
-                os_thread_records=[
-                    {"native_id": native_id, "name": "", "wait_channel": ""}
-                    for native_id in [10, 11, 12, 21, 22, 23, 24, 25, 26, 27, 28]
-                ],
-                qt_max_threads=4,
-                max_rss_kb=120,
-                current_rss_kb=120,
-            ),
-        ]
-    )
-
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == [
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-    ]
-    assert summary["limited_introspection_os_thread_ids"] == [
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-    ]
+    assert summary["persistent_runtime_os_thread_ids"] == retained
+    assert summary["limited_introspection_os_thread_ids"] == retained
     assert summary["limited_introspection_os_thread_limit"] == 12
     assert "reported as limited-introspection evidence" in summary["boundary"]
 

@@ -143,16 +143,11 @@ def validate_assistant_payload(
         return False, "; ".join(
             str(finding) for finding in chat_review.get("findings", [])
         )
-    return True, ""
-
-
-def validate_recorded_assistant_reviews(
-    ui_quality_review: dict[str, Any],
-) -> tuple[bool, str]:
-    """Ensure the persisted UI review records every required assistant pass."""
-    for review_name in ASSISTANT_REVIEW_KEYS:
-        if not ui_quality_review.get(review_name, {}).get("passed"):
-            return False, f"{review_name.replace('_', ' ')} did not pass"
+    reviews["chat_geometry_review"] = chat_review
+    recorded = payload.get("ui_quality_review", {})
+    for key, observed in reviews.items():
+        if recorded.get(key) != observed:
+            return False, f"{key} disagrees with the observed phases"
     return True, ""
 
 

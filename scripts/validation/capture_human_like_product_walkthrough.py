@@ -17,7 +17,6 @@ import re
 import shutil
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -44,7 +43,6 @@ from PyQt6.QtCore import (
     QRect,
     QSize,
     Qt,
-    QThreadPool,
     QTimer,
 )
 from PyQt6.QtGui import QPixmap, QTextLayout, QTextOption
@@ -116,13 +114,16 @@ from scripts.validation.human_like_walkthrough.readiness import (
     inspect_png_artifact,
     is_nearly_black,
 )
+from scripts.validation.human_like_walkthrough.resources import (
+    build_resource_smoke_summary,
+    resource_snapshot,
+)
 from scripts.validation.human_like_walkthrough.validation import (
     assistant_contract_findings,
     build_assistant_contract_reviews,
     build_chat_geometry_review,
     required_assistant_screenshot_failures,
     validate_assistant_payload,
-    validate_recorded_assistant_reviews,
 )
 from scripts.validation.ui_navigation import open_workflow_panel
 from XBrainLab.backend.application import (
@@ -150,9 +151,6 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.study import Study
-from XBrainLab.llm.core.model_download_lifecycle import (
-    MODEL_STATUS_PROBE_THREAD_NAME,
-)
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.chat.presentation import (
     ChatTurnCancelability,
@@ -161,16 +159,6 @@ from XBrainLab.ui.chat.presentation import (
 from XBrainLab.ui.chat.suggestion_card import AssistantSuggestionCard
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 from XBrainLab.ui.main_window import MainWindow
-
-try:
-    import resource
-except ModuleNotFoundError:  # pragma: no cover - exercised on Windows CI
-    resource = None
-
-try:
-    import psutil
-except ModuleNotFoundError:  # pragma: no cover - psutil is optional in script envs
-    psutil = None
 
 GENERATOR = "scripts/validation/capture_human_like_product_walkthrough.py"
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "human-like-product"
@@ -292,19 +280,6 @@ MAIN_NAVIGATION_TITLES = (
     "Visualization",
 )
 
-RESOURCE_THREAD_TOLERANCE = 1
-RESOURCE_RSS_SMOKE_LIMIT_KB = 1_200_000
-# The product caps Qt's global pool at 16 workers. Linux exposes enough native
-# identity and wait-channel evidence to distinguish those dormant workers from
-# active or unrelated threads, so use the product ceiling rather than a
-# machine-specific count observed in one CI run.
-MAX_LINUX_DORMANT_QT_THREADS = 16
-MAX_DARWIN_UNINSPECTABLE_IDLE_THREADS = 12
-MAX_PERSISTENT_CUDA_RUNTIME_THREADS = 32
-LINUX_DORMANT_QT_WAIT_CHANNELS = frozenset(
-    {"futex_do_wait", "futex_wait", "futex_wait_queue"}
-)
-LINUX_PYTHON_THREAD_NAME_PATTERN = re.compile(r"python(?:\d+(?:\.\d+)*)?")
 GEOMETRY_WIDTH_TOLERANCE_PX = 8
 WALKTHROUGH_EVENT_ROWS = tuple(
     f"{0.1 + index * 0.55:.2f}\t0.2\t{'left' if index % 2 == 0 else 'right'}"
@@ -3219,280 +3194,6 @@ def _data_import_visual_evidence_failures(
     return failures
 
 
-def build_resource_smoke_summary(
-    resource_notes: list[dict[str, Any]] | None,
-) -> dict[str, Any]:
-    """Check for obvious thread or RSS regressions in the automated replay."""
-    boundary = (
-        "Coarse process smoke only: current RSS catches large retained-memory "
-        "regressions, while max RSS is recorded as a high-water diagnostic and "
-        "does not prove the absence of leaks. On macOS, bounded anonymous OS "
-        "threads are reported as limited-introspection evidence only when Qt "
-        "and Python report no active work."
-    )
-    if resource_notes is None:
-        return {
-            "checked": False,
-            "passed": False,
-            "failed_checks": ["resource evidence was not collected"],
-            "boundary": boundary,
-        }
-
-    start = _resource_note(resource_notes, "start")
-    after_close = _resource_note(resource_notes, "after_close")
-    failed: list[str] = []
-    if start is None or after_close is None:
-        failed.append("resource notes missing start/after_close snapshots")
-        return {
-            "checked": True,
-            "passed": False,
-            "failed_checks": failed,
-            "boundary": boundary,
-        }
-
-    start_threads = _resource_int(start, "live_python_threads")
-    after_threads = _resource_int(after_close, "live_python_threads")
-    start_os_threads = _resource_int(start, "os_threads")
-    after_os_threads = _resource_int(after_close, "os_threads")
-    after_qt_threads = _resource_int(after_close, "qt_active_threads")
-    start_live_ids = _resource_int_set(start, "live_python_thread_native_ids")
-    after_live_ids = _resource_int_set(
-        after_close,
-        "live_python_thread_native_ids",
-    )
-    start_os_ids = _resource_int_set(start, "os_thread_ids")
-    after_os_ids = _resource_int_set(after_close, "os_thread_ids")
-    if not start_live_ids or not after_live_ids or not start_os_ids or not after_os_ids:
-        failed.append("resource thread identity evidence is incomplete")
-    extra_live_ids = after_live_ids - start_live_ids
-    extra_os_ids = after_os_ids - start_os_ids
-    persistent_runtime_ids, unexpected_extra_os_ids, limited_introspection_ids = (
-        _classify_persistent_runtime_threads(
-            after_close,
-            extra_os_ids,
-            qt_active_threads=after_qt_threads,
-            known_live_python_ids=extra_live_ids,
-        )
-    )
-    unexpected_extra_live_ids = extra_live_ids - persistent_runtime_ids
-    current_rss_growth_kb = _resource_int(
-        after_close,
-        "current_rss_kb",
-    ) - _resource_int(start, "current_rss_kb")
-    max_rss_growth_kb = _resource_int(after_close, "max_rss_kb") - _resource_int(
-        start,
-        "max_rss_kb",
-    )
-
-    if (
-        after_threads > start_threads + RESOURCE_THREAD_TOLERANCE
-        and unexpected_extra_live_ids
-    ):
-        failed.append(
-            "Python threads did not settle: "
-            f"start {start_threads}, after_close {after_threads}."
-        )
-    if unexpected_extra_live_ids:
-        failed.append(
-            "Live Python thread identities remained after close: "
-            f"{sorted(unexpected_extra_live_ids)}."
-        )
-    if (
-        after_os_threads > start_os_threads + RESOURCE_THREAD_TOLERANCE
-        and unexpected_extra_os_ids
-    ):
-        failed.append(
-            "OS threads did not settle: "
-            f"start {start_os_threads}, after_close {after_os_threads}."
-        )
-    if unexpected_extra_os_ids:
-        unexpected_records = [
-            record
-            for record in after_close.get("os_thread_records", [])
-            if isinstance(record, Mapping)
-            and record.get("native_id") in unexpected_extra_os_ids
-        ]
-        failed.append(
-            "OS thread identities remained after close: "
-            f"{sorted(unexpected_extra_os_ids)}; records={unexpected_records}."
-        )
-    if after_qt_threads > 0:
-        failed.append(f"Qt thread pool still active after close: {after_qt_threads}.")
-    if current_rss_growth_kb > RESOURCE_RSS_SMOKE_LIMIT_KB:
-        failed.append(
-            "RSS smoke delta exceeded "
-            f"{RESOURCE_RSS_SMOKE_LIMIT_KB} KB: {current_rss_growth_kb} KB."
-        )
-
-    return {
-        "checked": True,
-        "passed": not failed,
-        "failed_checks": failed,
-        "start_python_threads": start_threads,
-        "after_close_python_threads": after_threads,
-        "start_os_threads": start_os_threads,
-        "after_close_os_threads": after_os_threads,
-        "extra_live_python_thread_native_ids": sorted(extra_live_ids),
-        "extra_os_thread_ids": sorted(extra_os_ids),
-        "persistent_runtime_os_thread_ids": sorted(persistent_runtime_ids),
-        "unexpected_extra_os_thread_ids": sorted(unexpected_extra_os_ids),
-        "limited_introspection_os_thread_ids": sorted(limited_introspection_ids),
-        "limited_introspection_os_thread_limit": (
-            MAX_DARWIN_UNINSPECTABLE_IDLE_THREADS
-        ),
-        "linux_dormant_qt_thread_limit": MAX_LINUX_DORMANT_QT_THREADS,
-        "python_thread_tolerance": RESOURCE_THREAD_TOLERANCE,
-        "after_close_qt_active_threads": after_qt_threads,
-        "rss_growth_kb": current_rss_growth_kb,
-        "rss_metric": "current_rss_kb",
-        "max_rss_growth_kb": max_rss_growth_kb,
-        "rss_limit_kb": RESOURCE_RSS_SMOKE_LIMIT_KB,
-        "boundary": boundary,
-    }
-
-
-def _classify_persistent_runtime_threads(
-    after_close: Mapping[str, Any],
-    extra_os_ids: set[int],
-    *,
-    qt_active_threads: int,
-    known_live_python_ids: set[int],
-) -> tuple[set[int], set[int], set[int]]:
-    """Separate bounded idle runtime pools from unknown post-close workers."""
-    raw_records = after_close.get("os_thread_records", [])
-    records = {
-        int(record["native_id"]): record
-        for record in raw_records
-        if isinstance(record, Mapping) and isinstance(record.get("native_id"), int)
-    }
-    cuda_initialized = bool(after_close.get("cuda_runtime_initialized", False))
-    platform_name = str(after_close.get("platform_name", "")).strip().lower()
-    foreign_python_ids = {
-        record.get("native_id")
-        for record in after_close.get("python_thread_records", [])
-        if isinstance(record, Mapping)
-        and record.get("kind") == "_DummyThread"
-        and record.get("backed_by_os_thread") is True
-    }
-    idle_qt_ids: set[int] = set()
-    cuda_runtime_ids: set[int] = set()
-    unexpected_ids: set[int] = set()
-
-    # macOS does not expose Linux /proc thread names or wait channels. The
-    # collector still emits one blank record per OS thread because /proc is
-    # absent, so treat records with no identity evidence as anonymous. Qt's
-    # global pool may retain a bounded inactive worker set after a burst. The
-    # current maxThreadCount can be lower than the already-created worker set,
-    # so use a narrow observed-platform cap while requiring zero active work
-    # and rejecting any thread that Python can still prove is live.
-    darwin_records_are_anonymous = platform_name == "darwin" and all(
-        not str(records.get(native_id, {}).get("name", "")).strip()
-        and not str(records.get(native_id, {}).get("wait_channel", "")).strip()
-        for native_id in extra_os_ids
-    )
-    anonymous_idle_qt_ids = (
-        set(extra_os_ids)
-        if (
-            darwin_records_are_anonymous
-            and qt_active_threads == 0
-            and not (extra_os_ids & known_live_python_ids)
-            and len(extra_os_ids) <= MAX_DARWIN_UNINSPECTABLE_IDLE_THREADS
-        )
-        else set()
-    )
-
-    for native_id in extra_os_ids:
-        if native_id in anonymous_idle_qt_ids:
-            idle_qt_ids.add(native_id)
-            continue
-        record = records.get(native_id)
-        if record is None:
-            unexpected_ids.add(native_id)
-            continue
-        name = str(record.get("name", ""))
-        wait_channel = str(record.get("wait_channel", ""))
-        if (
-            platform_name == "linux"
-            and (
-                name == "Thread (pooled)"
-                or LINUX_PYTHON_THREAD_NAME_PATTERN.fullmatch(name) is not None
-            )
-            and qt_active_threads == 0
-            and wait_channel in LINUX_DORMANT_QT_WAIT_CHANNELS
-            and (
-                native_id not in known_live_python_ids
-                or native_id in foreign_python_ids
-            )
-        ):
-            # Some Linux CI builds preserve Qt's native thread name, while
-            # others expose the process name ("python") for the same inactive
-            # QThreadPool workers. Identity records plus a futex wait prove the
-            # worker is dormant; the product-level cap below still rejects an
-            # unbounded retained pool.
-            idle_qt_ids.add(native_id)
-            continue
-        if cuda_initialized and name.startswith(("cuda", "pt_autograd_")):
-            cuda_runtime_ids.add(native_id)
-            continue
-        if (
-            cuda_initialized
-            and name
-            in {
-                MODEL_STATUS_PROBE_THREAD_NAME,
-                MODEL_STATUS_PROBE_THREAD_NAME[:15],
-            }
-            and wait_channel == "do_sys_poll"
-        ):
-            cuda_runtime_ids.add(native_id)
-            continue
-        unexpected_ids.add(native_id)
-
-    # QThreadPool may lower maxThreadCount after a burst without immediately
-    # destroying already-created idle workers. Bound the retained pool by a
-    # product-level ceiling instead of comparing it with the *current*
-    # concurrency setting, while still requiring zero active workers above.
-    if (
-        not darwin_records_are_anonymous
-        and len(idle_qt_ids) > MAX_LINUX_DORMANT_QT_THREADS
-    ):
-        unexpected_ids.update(idle_qt_ids)
-        idle_qt_ids.clear()
-    if len(cuda_runtime_ids) > MAX_PERSISTENT_CUDA_RUNTIME_THREADS:
-        unexpected_ids.update(cuda_runtime_ids)
-        cuda_runtime_ids.clear()
-    persistent_ids = idle_qt_ids | cuda_runtime_ids
-    limited_introspection_ids = idle_qt_ids if darwin_records_are_anonymous else set()
-    return persistent_ids, unexpected_ids, limited_introspection_ids
-
-
-def _resource_note(
-    resource_notes: list[dict[str, Any]],
-    label: str,
-) -> dict[str, Any] | None:
-    return next(
-        (note for note in resource_notes if str(note.get("label", "")) == label),
-        None,
-    )
-
-
-def _resource_int(note: Mapping[str, Any], key: str) -> int:
-    try:
-        return int(note.get(key, 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _resource_int_set(note: Mapping[str, Any], key: str) -> set[int]:
-    value = note.get(key)
-    if not isinstance(value, list):
-        return set()
-    return {
-        int(item)
-        for item in value
-        if isinstance(item, int) and not isinstance(item, bool)
-    }
-
-
 def build_ui_quality_review(
     phases: list[dict[str, Any]],
     screenshots: dict[str, str],
@@ -3573,22 +3274,23 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     for phase in phases:
         phase_name = str(phase.get("phase", ""))
-        notes = phase.get("notes", {})
-        if not isinstance(notes, dict):
-            continue
-        for widget_name, state in iter_geometry_states(notes.get("ui_geometry")):
-            header_length = state["header_length"]
-            viewport_width = state["viewport_width"]
-            if type(header_length) is not int or type(viewport_width) is not int:
+        for widget_name, observed in _phase_tables(phase).items():
+            state = observed if isinstance(observed, dict) else {}
+            header_length = state.get("header_length")
+            viewport_width = state.get("viewport_width")
+            if (
+                type(header_length) is not int
+                or header_length <= 0
+                or type(viewport_width) is not int
+                or viewport_width <= 0
+            ):
                 findings.append(
                     {
                         "phase": phase_name,
                         "widget": widget_name,
-                        "reason": "Missing integer table width measurement.",
+                        "reason": "Missing positive integer table width measurement.",
                     }
                 )
-                continue
-            if header_length <= 0 or viewport_width <= 0:
                 continue
             horizontal_scrollbar_max = state.get("horizontal_scrollbar_max")
             width_gap = viewport_width - header_length
@@ -3671,20 +3373,30 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def iter_geometry_states(
-    value: Any,
-    prefix: str = "",
-) -> list[tuple[str, dict[str, Any]]]:
-    """Flatten nested UI geometry maps into named widget states."""
-    if not isinstance(value, dict):
-        return []
-    if "header_length" in value and "viewport_width" in value:
-        return [(prefix or "widget", value)]
-    rows: list[tuple[str, dict[str, Any]]] = []
-    for key, item in value.items():
-        name = f"{prefix}.{key}" if prefix else str(key)
-        rows.extend(iter_geometry_states(item, name))
-    return rows
+def _phase_tables(phase: dict[str, Any]) -> dict[str, Any]:
+    """Include every table the named capture step must measure, even if absent."""
+    name = phase.get("phase")
+    if name in {
+        "data_source_selection",
+        "data_interpretation_scan_result",
+        "data_interpretation_preview",
+        "data_interpretation_confirm_metadata_labels",
+        "data_interpretation_review_and_import",
+        "data_interpretation_reload_recipe",
+    }:
+        expected = ("metadata", "file_pairing", "events")
+    elif name in {
+        "main_window_initial_state",
+        "data_interpretation_apply",
+        "data_interpretation_reapply_recipe",
+    }:
+        expected = ("dataset_table", "aggregate_info")
+    else:
+        expected = ()
+    notes = phase.get("notes")
+    tables = notes.get("ui_geometry") if isinstance(notes, dict) else None
+    observed = tables if isinstance(tables, dict) else {}
+    return dict.fromkeys(expected) | observed
 
 
 def geometry_int(state: dict[str, Any], key: str) -> int:
@@ -3715,12 +3427,6 @@ def forbidden_visible_text(texts: list[str]) -> list[str]:
     return offenders
 
 
-def _artifact_float(value: object) -> float:
-    if not isinstance(value, str | int | float):
-        raise TypeError
-    return float(value)
-
-
 def _artifact_int(value: object) -> int:
     if not isinstance(value, str | int | float):
         raise TypeError
@@ -3730,9 +3436,6 @@ def _artifact_int(value: object) -> int:
 def _revalidate_frame_readiness(
     screenshot_key: str,
     evidence: Any,
-    *,
-    image_width: int,
-    image_height: int,
 ) -> str:
     if not isinstance(evidence, dict):
         return f"saved frame readiness is missing: {screenshot_key}"
@@ -3745,69 +3448,30 @@ def _revalidate_frame_readiness(
     if (
         not isinstance(required_regions, list)
         or not required_regions
-        or any(not str(region).strip() for region in required_regions)
+        or any(
+            not isinstance(region, str) or not region.strip()
+            for region in required_regions
+        )
     ):
         return f"saved frame readiness has no required regions: {screenshot_key}"
-    try:
-        changed_ratio = _artifact_float(evidence.get("max_changed_pixel_ratio"))
-    except (TypeError, ValueError):
+    changed_ratio = evidence.get("max_changed_pixel_ratio")
+    if type(changed_ratio) not in (int, float):
         return f"saved frame readiness has an invalid pixel ratio: {screenshot_key}"
     if not 0.0 <= changed_ratio <= 0.12:
         return f"saved frame readiness pixel ratio is out of bounds: {screenshot_key}"
 
-    reference_regions = evidence.get("reference_regions", [])
-    if not isinstance(reference_regions, list):
-        return f"saved frame readiness reference evidence is invalid: {screenshot_key}"
-    if evidence.get("reference_comparison_count") != len(reference_regions):
+    # Walkthrough captures compare consecutive live frames. Reference-image
+    # comparisons belong to the separate app-polish capture.
+    if (
+        evidence.get("reference_regions") != []
+        or evidence.get("reference_validated") is not False
+        or evidence.get("reference_comparison_count") != 0
+        or evidence.get("minimum_reference_edge_recall") != 0.0
+        or evidence.get("maximum_reference_changed_pixel_ratio") != 0.0
+    ):
         return (
-            f"saved frame readiness reference count is inconsistent: {screenshot_key}"
+            f"saved frame claims an unobserved reference comparison: {screenshot_key}"
         )
-    if bool(evidence.get("reference_validated")) != bool(reference_regions):
-        return (
-            f"saved frame readiness reference claim is inconsistent: {screenshot_key}"
-        )
-    for index, region in enumerate(reference_regions):
-        if not isinstance(region, dict):
-            return (
-                "saved frame readiness reference region is invalid: "
-                f"{screenshot_key}[{index}]"
-            )
-        bounds = region.get("bounds")
-        if not isinstance(bounds, list) or len(bounds) != 4:
-            return (
-                "saved frame readiness reference geometry is missing: "
-                f"{screenshot_key}[{index}]"
-            )
-        try:
-            left, top, right, bottom = (int(value) for value in bounds)
-            edge_recall = float(region["edge_recall"])
-            changed_pixels = float(region["changed_pixel_ratio"])
-            missing_tiles = float(region["missing_detail_tile_ratio"])
-            minimum_recall = float(region["minimum_required_edge_recall"])
-            maximum_changed = float(region["maximum_allowed_changed_pixel_ratio"])
-            maximum_missing = float(region["maximum_allowed_missing_detail_tile_ratio"])
-            reference_edges = int(region["reference_edge_pixels"])
-            minimum_edges = int(region["minimum_reference_edge_pixels"])
-        except (KeyError, TypeError, ValueError):
-            return (
-                "saved frame readiness reference metrics are invalid: "
-                f"{screenshot_key}[{index}]"
-            )
-        if not (
-            0 <= left < right <= image_width
-            and 0 <= top < bottom <= image_height
-            and 0.0 <= edge_recall <= 1.0
-            and 0.0 <= changed_pixels <= 1.0
-            and 0.0 <= missing_tiles <= 1.0
-            and edge_recall >= minimum_recall
-            and changed_pixels <= maximum_changed
-            and missing_tiles <= maximum_missing
-            and reference_edges >= minimum_edges
-        ):
-            return (
-                "saved frame readiness reference evidence did not revalidate: "
-                f"{screenshot_key}[{index}]"
-            )
     return ""
 
 
@@ -3876,8 +3540,6 @@ def _revalidate_saved_screenshot_evidence(
         readiness_failure = _revalidate_frame_readiness(
             key,
             row.get("frame_readiness"),
-            image_width=_artifact_int(image["width"]),
-            image_height=_artifact_int(image["height"]),
         )
         if readiness_failure:
             return False, readiness_failure
@@ -3922,7 +3584,7 @@ def validate_walkthrough_payload(
         return False, "walkthrough phase or review evidence is malformed"
     if observed["failed_checks"]:
         return False, "; ".join(observed["failed_checks"])
-    if any(summary.get(key) != value for key, value in observed.items()):
+    if summary != observed:
         return False, "walkthrough summary disagrees with the observed evidence"
 
     assistant_ok, assistant_reason = validate_assistant_payload(
@@ -3973,9 +3635,6 @@ def validate_walkthrough_payload(
     )
     if not manifest_ok:
         return False, manifest_reason
-    recorded_ok, recorded_reason = validate_recorded_assistant_reviews(review)
-    if not recorded_ok:
-        return False, recorded_reason
     if "not human Windows desktop acceptance" not in payload.get(
         "claim_boundary",
         "",
@@ -4035,109 +3694,6 @@ def _validate_artifact_run_manifest(
         if metadata[key] != observed:
             return False, f"artifact run screenshot metadata/hash mismatch: {key}"
     return True, ""
-
-
-def resource_snapshot(label: str) -> dict[str, Any]:
-    """Return lightweight process/thread notes."""
-    pool = QThreadPool.globalInstance()
-    enumerated_threads = list(threading.enumerate())
-    process = psutil.Process(os.getpid()) if psutil is not None else None
-    os_thread_ids = (
-        {int(item.id) for item in process.threads()} if process is not None else set()
-    )
-    thread_records = [
-        {
-            "name": thread.name,
-            "kind": type(thread).__name__,
-            "ident": thread.ident,
-            "native_id": thread.native_id,
-            "backed_by_os_thread": (
-                isinstance(thread.native_id, int) and thread.native_id in os_thread_ids
-            ),
-        }
-        for thread in enumerated_threads
-    ]
-    live_threads = [
-        record
-        for record in thread_records
-        if record["backed_by_os_thread"] or record["name"] == "MainThread"
-    ]
-    stale_foreign_threads = [
-        record
-        for record in thread_records
-        if record["kind"] == "_DummyThread" and not record["backed_by_os_thread"]
-    ]
-    max_rss_kb = _ru_maxrss_kb(
-        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if resource is not None
-        else 0,
-        platform_name=sys.platform,
-    )
-    current_rss_kb = (
-        int(process.memory_info().rss / 1024) if process is not None else max_rss_kb
-    )
-    os_thread_records = [
-        _linux_thread_record(native_id) for native_id in sorted(os_thread_ids)
-    ]
-    torch_module = sys.modules.get("torch")
-    cuda_module = getattr(torch_module, "cuda", None)
-    is_cuda_initialized = getattr(cuda_module, "is_initialized", None)
-    try:
-        cuda_runtime_initialized = bool(
-            callable(is_cuda_initialized) and is_cuda_initialized()
-        )
-    except Exception:
-        cuda_runtime_initialized = False
-    return {
-        "label": label,
-        "platform_name": sys.platform,
-        "pid": os.getpid(),
-        "python_threads": len(thread_records),
-        "thread_names": [str(record["name"]) for record in thread_records[:12]],
-        "python_thread_records": thread_records[:24],
-        "live_python_threads": len(live_threads),
-        "live_python_thread_native_ids": [
-            int(record["native_id"])
-            for record in live_threads
-            if isinstance(record["native_id"], int)
-        ],
-        "stale_foreign_thread_names": [
-            str(record["name"]) for record in stale_foreign_threads[:12]
-        ],
-        "os_threads": len(os_thread_ids),
-        "os_thread_ids": sorted(os_thread_ids),
-        "os_thread_records": os_thread_records,
-        "qt_active_threads": pool.activeThreadCount() if pool is not None else 0,
-        "qt_max_threads": pool.maxThreadCount() if pool is not None else 0,
-        "cuda_runtime_initialized": cuda_runtime_initialized,
-        "max_rss_kb": max_rss_kb,
-        "current_rss_kb": current_rss_kb,
-    }
-
-
-def _ru_maxrss_kb(reported_value: int | float, *, platform_name: str) -> int:
-    """Normalize getrusage's platform-specific high-water unit to KiB."""
-    value = max(int(reported_value), 0)
-    if platform_name == "darwin":
-        return value // 1024
-    return value
-
-
-def _linux_thread_record(native_id: int) -> dict[str, Any]:
-    """Return bounded Linux thread diagnostics without assuming thread ownership."""
-    task_path = Path("/proc") / str(os.getpid()) / "task" / str(native_id)
-
-    def _read(name: str) -> str:
-        try:
-            return (task_path / name).read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
-
-    return {
-        "native_id": native_id,
-        "name": _read("comm"),
-        "wait_channel": _read("wchan"),
-    }
 
 
 def set_window_geometry(window: QWidget, size: QSize) -> None:
