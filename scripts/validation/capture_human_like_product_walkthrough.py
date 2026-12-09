@@ -3295,8 +3295,12 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
             horizontal_scrollbar_max = state.get("horizontal_scrollbar_max")
             width_gap = viewport_width - header_length
             has_right_boundary = (
-                "right_boundary_x" in state or "right_gap_to_boundary" in state
+                widget_name == "dataset_table"
+                or "right_boundary_x" in state
+                or "right_gap_to_boundary" in state
             )
+            table_right_x = state.get("table_right_x")
+            right_boundary_x = state.get("right_boundary_x")
             right_gap_to_boundary = state.get(
                 "right_gap_to_boundary", None if has_right_boundary else 0
             )
@@ -3312,7 +3316,10 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
             )
             fills_panel = width_gap <= GEOMETRY_WIDTH_TOLERANCE_PX
             fills_content_boundary = not has_right_boundary or (
-                type(right_gap_to_boundary) is int
+                type(table_right_x) is int
+                and type(right_boundary_x) is int
+                and type(right_gap_to_boundary) is int
+                and right_gap_to_boundary == right_boundary_x - table_right_x
                 and abs(right_gap_to_boundary) <= GEOMETRY_WIDTH_TOLERANCE_PX
             )
             shows_only_complete_rows = partial_visible_rows == []

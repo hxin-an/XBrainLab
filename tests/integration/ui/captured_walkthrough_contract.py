@@ -264,6 +264,8 @@ def test_observed_assistant_phases_reject_mutated_evidence(
         ("partial_visible_rows", None),
         ("right_gap_to_boundary", "measurement failed"),
         ("right_gap_to_boundary", None),
+        ("right_boundary_x", None),
+        ("table_right_x", None),
         ("header_length", "measurement failed"),
     ],
 )
@@ -279,8 +281,31 @@ def test_published_artifact_requires_measured_table_geometry(
         del geometry[field]
     else:
         geometry[field] = invalid
+    run["ui_quality_review"]["table_geometry_review"] = build_table_geometry_review(
+        run["phases"]
+    )
     valid, reason = validate_walkthrough_payload(run)
     assert not valid and "table geometry" in reason
+
+
+@pytest.mark.parametrize("mutation", ["remove_boundary", "disagree_with_coordinates"])
+def test_dataset_sidebar_gap_must_match_its_observed_coordinates(
+    captured_run, mutation
+):
+    run = deepcopy(captured_run)
+    phase = next(
+        row for row in run["phases"] if row["phase"] == "data_interpretation_apply"
+    )
+    table = phase["notes"]["ui_geometry"]["dataset_table"]
+    if mutation == "remove_boundary":
+        del table["right_boundary_x"], table["right_gap_to_boundary"]
+    else:
+        table["right_boundary_x"] += 1
+    run["ui_quality_review"]["table_geometry_review"] = build_table_geometry_review(
+        run["phases"]
+    )
+    ok, reason = validate_walkthrough_payload(run)
+    assert not ok and "table geometry" in reason, reason
 
 
 @pytest.mark.parametrize(
