@@ -108,14 +108,7 @@ def run_handoff_manifest(
         required_check_ids = handoff_profile_check_ids(release_profile)
     except ValueError as error:
         raise HandoffManifestError(str(error)) from error
-    if (
-        not required_check_ids
-        or len(required_check_ids) != len(set(required_check_ids))
-        or any(check_id not in HANDOFF_GATE_SPECS for check_id in required_check_ids)
-    ):
-        raise HandoffManifestError(
-            "Required handoff release profile drifted from its registered command set."
-        )
+    execution_plan = _execution_plan_for_profile(release_profile, required_check_ids)
 
     root = repo_root.expanduser().resolve()
     output_root = (root / evidence_root.expanduser()).resolve()
@@ -126,7 +119,6 @@ def run_handoff_manifest(
         raise HandoffManifestError(
             "Handoff manifest requires a clean full-source identity."
         )
-    execution_plan = _execution_plan_for_profile(release_profile, required_check_ids)
     completed: list[str] = []
 
     def record_gate(
@@ -256,6 +248,14 @@ def _execution_plan_for_profile(
     tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...], tuple[str, ...]
 ]:
     order = {check_id: index for index, check_id in enumerate(required)}
+    if (
+        not order
+        or len(order) != len(required)
+        or not order.keys() <= HANDOFF_GATE_SPECS.keys()
+    ):
+        raise HandoffManifestError(
+            "Required handoff release profile drifted from its registered command set."
+        )
     replacements = (
         {}
         if profile == "handoff"
