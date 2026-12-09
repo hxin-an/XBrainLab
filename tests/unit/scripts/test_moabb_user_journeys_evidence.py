@@ -126,7 +126,9 @@ class _RecordingService:
         if name == "train":
             self._persist_training_records()
         if name == "validate_interpretation":
-            return _Result(command, diagnostics={"validation_decision": "accepted"})
+            return _Result(
+                command, diagnostics={"validation_decision": {"decision": "safe"}}
+            )
         if name == "query_state":
             return _Result(
                 command,
@@ -656,6 +658,35 @@ def test_review_uses_read_only_application_service_import_commands() -> None:
     assert service.closed is True
 
 
+@pytest.mark.parametrize(
+    ("decision", "expected_status"),
+    [
+        ({"decision": "needs_confirmation"}, "validated"),
+        ({"decision": "blocked", "blocked_reasons": ["invalid sample"]}, "failed"),
+        (None, "failed"),
+        ({"decision": "unknown"}, "failed"),
+    ],
+)
+def test_review_reports_product_decision_even_when_command_succeeded(
+    decision, expected_status
+) -> None:
+    class ReviewService(_RecordingService):
+        def execute(self, command):
+            result = super().execute(command)
+            if command.name.value == "validate_interpretation":
+                result.diagnostics["validation_decision"] = decision
+            return result
+
+    report = review_dataset(
+        _dataset(), confirm_resource_plan=False, service_factory=ReviewService
+    )
+    assert report["status"] == expected_status
+    assert report["validation_decision"] == decision
+    assert [failure["stage"] for failure in report["failures"]] == (
+        ["validate"] if expected_status == "failed" else []
+    )
+
+
 def test_showcase_journey_records_actual_product_sequence_and_quality_inputs(
     tmp_path: Path,
 ) -> None:
@@ -801,7 +832,7 @@ def test_review_cleanup_failure_is_reported_without_losing_validation(
         _dataset(), confirm_resource_plan=False, service_factory=lambda: service
     )
     assert report["status"] == "failed"
-    assert report["validation_decision"] == "accepted"
+    assert report["validation_decision"] == {"decision": "safe"}
     assert report["failures"][0]["stage"] == "cleanup"
     assert report["failures"][0]["type"] == (
         "OSError" if close_raises else "TimeoutError"

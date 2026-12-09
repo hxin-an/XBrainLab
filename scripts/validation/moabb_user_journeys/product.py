@@ -30,6 +30,42 @@ class ProductCommandError(RuntimeError):
         super().__init__(f"{stage}: {result.message}")
 
 
+def _review_import(
+    service: Any,
+    symbols: dict[str, Any],
+    dataset: dict[str, Any],
+    trace: list[dict[str, Any]],
+    confirm_resource_plan: bool,
+) -> Any:
+    _execute(
+        service,
+        symbols["ScanSourceCommand"](
+            source_path=dataset["import"]["source_path"],
+            source_hint=dataset["import"]["source_hint"],
+        ),
+        stage="scan",
+        trace=trace,
+        confirm_resource_plan=confirm_resource_plan,
+    )
+    _execute(
+        service,
+        symbols["PreviewInterpretationCommand"](
+            choices=dataset["import"]["choices"],
+        ),
+        stage="preview",
+        trace=trace,
+        confirm_resource_plan=confirm_resource_plan,
+    )
+    validation = _execute(
+        service,
+        symbols["ValidateInterpretationCommand"](),
+        stage="validate",
+        trace=trace,
+        confirm_resource_plan=confirm_resource_plan,
+    )
+    return validation.diagnostics.get("validation_decision")
+
+
 def review_dataset(
     dataset: dict[str, Any],
     *,
@@ -50,35 +86,20 @@ def review_dataset(
         "failures": [],
     }
     try:
-        _execute(
-            service,
-            symbols["ScanSourceCommand"](
-                source_path=dataset["import"]["source_path"],
-                source_hint=dataset["import"]["source_hint"],
-            ),
-            stage="scan",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
+        decision = _review_import(
+            service, symbols, dataset, trace, confirm_resource_plan
         )
-        _execute(
-            service,
-            symbols["PreviewInterpretationCommand"](
-                choices=dataset["import"]["choices"],
-            ),
-            stage="preview",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        validation = _execute(
-            service,
-            symbols["ValidateInterpretationCommand"](),
-            stage="validate",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        report["validation_decision"] = validation.diagnostics.get(
-            "validation_decision"
-        )
+        report["validation_decision"] = decision
+        verdict = decision.get("decision") if isinstance(decision, dict) else None
+        if verdict not in ("safe", "needs_confirmation"):
+            report["failures"].append(
+                {
+                    "stage": "validate",
+                    "type": "validation_decision",
+                    "message": f"Dataset import did not pass review (decision={verdict!r}).",
+                    "recoverable": True,
+                }
+            )
     except ProductCommandError as exc:
         report["failures"].append(_failure_from_result(exc.stage, exc.result))
     except Exception as exc:
@@ -128,34 +149,8 @@ def run_dataset_journey(
 
         current_stage = "import"
         stage_started = time.perf_counter()
-        _execute(
-            service,
-            symbols["ScanSourceCommand"](
-                source_path=dataset["import"]["source_path"],
-                source_hint=dataset["import"]["source_hint"],
-            ),
-            stage="scan",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        _execute(
-            service,
-            symbols["PreviewInterpretationCommand"](
-                choices=dataset["import"]["choices"],
-            ),
-            stage="preview",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        validated = _execute(
-            service,
-            symbols["ValidateInterpretationCommand"](),
-            stage="validate",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        evidence["import"]["validation_decision"] = validated.diagnostics.get(
-            "validation_decision"
+        evidence["import"]["validation_decision"] = _review_import(
+            service, symbols, dataset, trace, confirm_resource_plan
         )
         applied = _execute(
             service,
