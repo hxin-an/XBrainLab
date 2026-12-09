@@ -482,6 +482,14 @@ class ApplicationService(Observable):
             get_state=self.get_state,
         )
 
+    # These lazy services hold receipts or candidates tied to the current recordings.
+    _recording_services = (
+        interpretation,
+        dataset_generation,
+        training_commands,
+        analysis,
+    )
+
     def _wait_for_synchronous_training_quiescence(self, timeout: float) -> bool:
         return self.synchronous_training_lifecycle.wait_until_quiescent(timeout=timeout)
 
@@ -726,33 +734,40 @@ class ApplicationService(Observable):
     ) -> None:
         """Check the current destination without blocking a desktop action."""
         with self._idle_script_boundary() as publication:
-            if (
-                type(confirmed) is not bool
-                or type(expected_publication_generation) is not int
-            ):
-                raise PreconditionError(
-                    "Run requires a valid study generation and confirmation."
-                )
-            if publication.generation != expected_publication_generation:
-                raise PreconditionError(
-                    "The study changed. Review it before running the script."
-                )
-            self.pipeline_transaction.begin_downstream_replacement()
-            state = publication.state
-            if not confirmed and (
-                state.epoch.exists
-                or state.dataset.count
-                or state.dataset.split_spec_saved
-                or state.training.has_trainer
-                or state.training.has_model
-                or state.training.has_training_option
-                or state.visualization.saliency_configured
-                or state.electrode_layout.source == "manual"
-            ):
-                raise ConfirmationRequiredError(
-                    "When the script finishes, it will replace the current "
-                    "recordings and analysis results."
-                )
+            self._check_script_destination(
+                publication, expected_publication_generation, confirmed
+            )
+
+    def _check_script_destination(
+        self,
+        publication: ApplicationViewPublication,
+        expected_generation: int,
+        confirmed: bool,
+    ) -> None:
+        if type(confirmed) is not bool or type(expected_generation) is not int:
+            raise PreconditionError(
+                "Run requires a valid study generation and confirmation."
+            )
+        if publication.generation != expected_generation:
+            raise PreconditionError(
+                "The study changed. Review it before running the script."
+            )
+        self.pipeline_transaction.begin_downstream_replacement()
+        state = publication.state
+        if not confirmed and (
+            state.epoch.exists
+            or state.dataset.count
+            or state.dataset.split_spec_saved
+            or state.training.has_trainer
+            or state.training.has_model
+            or state.training.has_training_option
+            or state.visualization.saliency_configured
+            or state.electrode_layout.source == "manual"
+        ):
+            raise ConfirmationRequiredError(
+                "When the script finishes, it will replace the current "
+                "recordings and analysis results."
+            )
 
     def apply_python_script_study(
         self,
@@ -771,11 +786,14 @@ class ApplicationService(Observable):
             raise PreconditionError(
                 "The script returned a session without an active import."
             )
-        with source._idle_script_boundary(), self._idle_script_boundary():
-            self.check_python_script_run(
-                expected_publication_generation=expected_publication_generation,
-                confirmed=confirmed,
+        with (
+            source._idle_script_boundary(),
+            self._idle_script_boundary() as destination_publication,
+        ):
+            self._check_script_destination(
+                destination_publication, expected_publication_generation, confirmed
             )
+            # Owned work can be scheduled without the command lock during admission.
             _, blocker = source.get_python_script_preview()
             if blocker:
                 raise PreconditionError(blocker)
@@ -790,19 +808,18 @@ class ApplicationService(Observable):
                         "Open a new study to run this settings-only script without "
                         "removing the current recordings."
                     )
-            self._commit_python_study(source)
+            with (
+                source.owned_work.reserve_idle_study(),
+                self.owned_work.reserve_idle_study(),
+            ):
+                self._commit_python_study(source)
         self._publish_committed_view()
 
     def _take_recording_services(self) -> dict[str, Any]:
         """Detach cached handlers whose receipts belong to the outgoing recordings."""
         handlers = vars(self)
-        names = (
-            "interpretation",
-            "dataset_generation",
-            "training_commands",
-            "analysis",
-        )
-        return {name: handlers.pop(name) for name in names if name in handlers}
+        names = (service.attrname for service in self._recording_services)
+        return {name: handlers.pop(name) for name in names if name and name in handlers}
 
     def _commit_python_study(self, source: ApplicationService) -> None:
         transaction = self.pipeline_transaction

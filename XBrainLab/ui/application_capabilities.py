@@ -16,6 +16,7 @@ from XBrainLab.backend.application.commands import (
     CommandName,
     QueryStateCommand,
 )
+from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.owned_work import OwnedWorkKind
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
@@ -985,7 +986,10 @@ def begin_saliency_render_operation(
     application_runtime = _resolve_application_ui_runtime(context, runtime)
     if application_runtime is None:
         return None
-    snapshot = application_runtime.begin_saliency_render(request)
+    try:
+        snapshot = application_runtime.begin_saliency_render(request)
+    except PreconditionError:
+        return None
     operation_id = getattr(snapshot, "operation_id", None)
     if not isinstance(operation_id, str) or not operation_id:
         raise TypeError("Application runtime returned invalid saliency ownership")
@@ -1063,7 +1067,10 @@ def begin_evaluation_render_operation(
     begin = getattr(application_runtime, "begin_evaluation_render", None)
     if not callable(begin):
         return None
-    snapshot = begin(request)
+    try:
+        snapshot = begin(request)
+    except PreconditionError:
+        return None
     operation_id = getattr(snapshot, "operation_id", None)
     if not isinstance(operation_id, str) or not operation_id:
         raise TypeError("Application runtime returned invalid Evaluation ownership")
@@ -1435,6 +1442,8 @@ def execute_application_command_async(
 
     try:
         operation_id = _begin_runtime_operation(application_runtime, command)
+    except PreconditionError:
+        return False
     except Exception:
         logger.exception("Could not allocate async application operation")
         return False

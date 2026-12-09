@@ -140,6 +140,67 @@ def test_run_rejects_pending_review_or_busy_destination(studies):
     assert live.study.loaded_data_list[0] is original
 
 
+@pytest.mark.parametrize("scheduled_on", ["destination", "source"])
+def test_work_queued_during_script_preview_stays_with_original_recordings(
+    studies, monkeypatch, scheduled_on
+):
+    live, staged = studies
+    target = live if scheduled_on == "destination" else staged
+    original = target.study.preprocessed_data_list[0].get_filepath()
+    generation = live.get_view_publication().generation
+    preview = staged.get_python_script_preview
+    command = PreprocessCommand("resample", rate=60)
+
+    def schedule_after_preview():
+        result = preview()
+        target.begin_owned_operation(command)
+        return result
+
+    monkeypatch.setattr(staged, "get_python_script_preview", schedule_after_preview)
+    with pytest.raises(PreconditionError, match="active operation"):
+        live.apply_python_script_study(
+            staged.study, expected_publication_generation=generation
+        )
+    (pending,) = target.owned_work.active_snapshots()
+    assert target.execute(command, operation_id=pending.operation_id).ok
+    recording = target.study.preprocessed_data_list[0]
+    assert recording.get_filepath() == original
+    assert recording.get_mne().info["sfreq"] == 60
+
+
+def test_work_cannot_queue_against_either_study_during_script_publication(
+    studies, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    live, staged = studies
+    command = PreprocessCommand("resample", rate=60)
+    verify = live._verify_script_replacement
+
+    def check_admission():
+        for service in (live, staged):
+            with pytest.raises(PreconditionError, match="active operation"):
+                service.begin_owned_operation(command)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+
+        def verify_while_scheduling():
+            worker.submit(check_admission).result(timeout=2)
+            verify()
+
+        monkeypatch.setattr(live, "_verify_script_replacement", verify_while_scheduling)
+        live.apply_python_script_study(
+            staged.study,
+            expected_publication_generation=live.get_view_publication().generation,
+        )
+    assert not staged.study.loaded_data_list
+    for service in (live, staged):
+        assert not service.owned_work.active_snapshots()
+    # A fresh command after publication can target the new recordings normally.
+    op = live.begin_owned_operation(command)
+    assert live.execute(command, operation_id=op.operation_id).ok
+
+
 def test_script_preserves_and_allows_completion_of_pending_desktop_import(studies):
     live, staged = studies
     original = live.study.loaded_data_list[0]
