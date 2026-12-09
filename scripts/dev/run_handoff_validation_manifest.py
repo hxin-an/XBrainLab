@@ -118,12 +118,7 @@ def run_handoff_manifest(
         )
 
     root = repo_root.expanduser().resolve()
-    expanded_evidence_root = evidence_root.expanduser()
-    output_root = (
-        expanded_evidence_root
-        if expanded_evidence_root.is_absolute()
-        else root / expanded_evidence_root
-    ).resolve()
+    output_root = (root / evidence_root.expanduser()).resolve()
     manifest_source_identity = collect_source_identity(root, refresh=True)
     if manifest_source_identity.get("error"):
         raise HandoffManifestError(str(manifest_source_identity["error"]))
@@ -208,11 +203,8 @@ def run_handoff_manifest(
             max_workers=len(post_regression_lanes),
             thread_name_prefix="handoff-lane",
         ) as executor:
-            futures = [
-                executor.submit(record_lane, lane) for lane in post_regression_lanes
-            ]
-            for future in futures:
-                deferred_records.extend(future.result())
+            for records in executor.map(record_lane, post_regression_lanes):
+                deferred_records.extend(records)
 
     deferred_by_id = {str(record["check_id"]): record for record in deferred_records}
     ordered_deferred = [
