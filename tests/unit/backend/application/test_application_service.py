@@ -18,6 +18,7 @@ from XBrainLab.backend.application import (
     ChangedState,
     ClearDatasetsCommand,
     ClearTrainingHistoryCommand,
+    CommandCapability,
     CommandName,
     ConfigureTrainingCommand,
     CreateEpochCommand,
@@ -51,6 +52,16 @@ from XBrainLab.backend.application.state import (
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.utils.filesystem_identity import LegacyOutputNamespaceError
+
+
+def test_confirmation_spellings_publish_the_same_decision() -> None:
+    for capability in (
+        CommandCapability("train", enabled=True, confirmation_required=True),
+        CommandCapability("train", enabled=True, requires_confirmation=True),
+    ):
+        published = capability.to_dict()
+        assert published["requires_confirmation"] is True
+        assert published["confirmation_required"] is True
 
 
 def test_product_pipeline_rollback_restores_complete_data_manager_state() -> None:

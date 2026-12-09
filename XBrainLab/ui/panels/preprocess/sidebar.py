@@ -810,17 +810,20 @@ class PreprocessSidebar(QWidget):
         if self._guard_import_finishing():
             return
         publication = get_application_view_publication(self)
-        if publication is None:
+        reset_capability = (
+            publication.effective_capabilities.get(CommandName.RESET_PREPROCESS)
+            if publication is not None
+            else None
+        )
+        if reset_capability is None:
             show_warning(
                 self,
                 "Reset Blocked",
                 _RESET_PREPROCESS_AVAILABILITY_UNAVAILABLE,
             )
             return
-        reset_capability = publication.effective_capabilities.get(
-            CommandName.RESET_PREPROCESS
-        )
-        if reset_capability is not None and not reset_capability.enabled:
+
+        if not reset_capability.enabled:
             show_warning(
                 self,
                 "Reset Blocked",
@@ -831,19 +834,7 @@ class PreprocessSidebar(QWidget):
             )
             return
 
-        if reset_capability is None:
-            show_warning(
-                self,
-                "Reset Blocked",
-                _RESET_PREPROCESS_AVAILABILITY_UNAVAILABLE,
-            )
-            return
-
-        needs_confirmation = reset_capability is None or (
-            reset_capability.confirmation_required
-            or reset_capability.requires_confirmation
-        )
-        if needs_confirmation and not ask_confirmation(
+        if reset_capability.requires_confirmation and not ask_confirmation(
             self,
             severity=AlertSeverity.WARNING,
             title="Confirm Reset",

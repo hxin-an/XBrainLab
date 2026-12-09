@@ -95,7 +95,6 @@ def test_invalidating_rag_turn_makes_the_queued_result_stale() -> None:
 
     assert cancelled_id == rag_turn_id
     assert lifecycle.accept_rag_result(rag_turn_id) is False
-    assert lifecycle.waiting_for_rag is False
     assert lifecycle.active_rag_turn_id is None
 
 
@@ -106,7 +105,6 @@ def test_cancelled_rag_result_cannot_consume_pending_turn_or_start_generation() 
 
     assert lifecycle.accept_rag_result(turn_id) is False
     assert lifecycle.active_rag_turn_id == turn_id
-    assert lifecycle.waiting_for_rag is True
     assert lifecycle.active_generation_id is None
 
 

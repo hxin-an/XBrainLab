@@ -107,12 +107,17 @@ def _import_violation(module: str, dependency: str) -> str | None:
         module,
         "XBrainLab.ui.panels",
         "XBrainLab.ui.dialogs",
-        "XBrainLab.llm.tools.real",
+        "XBrainLab.llm",
     ) and dependency.rsplit(".", 1)[-1] in {
         "get_application_service",
         "get_initialized_application_service",
         "ApplicationService",
     }:
+        if dependency == f"{APPLICATION}.get_application_service" and module in {
+            "XBrainLab.llm.tools.application_surface",
+            "XBrainLab.llm.agent.tool_execution_coordinator",
+        }:
+            return None
         return "use the injected application port"
     if (
         _under(

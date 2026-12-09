@@ -874,7 +874,6 @@ def test_prompt_assembly_failure_emits_one_terminal_and_releases_runtime_lease(
     assert runtime_terminals[0].outcome == "generation_request_failed"
     assert lifecycle.turn_in_flight is False
     assert controller.is_processing is False
-    assert controller._turn_orchestrator.waiting_for_rag is False
     assert controller._turn_orchestrator.active_rag_turn_id is None
     assert controller._turn_orchestrator.stopping_generation_id is None
     assert controller._turn_orchestrator.active_generation_id is None
@@ -992,7 +991,6 @@ def test_post_rag_context_failure_releases_full_topology_leases_and_next_turn(
         assert manager._assistant_turn_state.lease is None
         assert manager.chat_controller.is_processing is False
         assert controller.is_processing is False
-        assert controller._turn_orchestrator.waiting_for_rag is False
         assert controller._turn_orchestrator.active_rag_turn_id is None
         assert controller._turn_orchestrator.stopping_generation_id is None
         assert controller._turn_orchestrator.active_generation_id is None

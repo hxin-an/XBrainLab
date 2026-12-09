@@ -2259,8 +2259,7 @@ class TestStopGeneration:
 
     def test_stopping_pending_rag_has_the_same_terminal_response(self, ctrl):
         ctrl.is_processing = True
-        ctrl._turn_orchestrator.waiting_for_rag = True
-        ctrl._turn_orchestrator.active_rag_turn_id = 1
+        ctrl._turn_orchestrator.begin_rag_turn()
 
         ctrl.stop_generation()
 

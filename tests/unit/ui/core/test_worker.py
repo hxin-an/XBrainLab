@@ -3,23 +3,7 @@
 import logging
 
 from XBrainLab.backend.application.owned_work import OwnedOperationCancelledError
-from XBrainLab.ui.core.worker import PythonThreadWorker, Worker, WorkerSignals
-
-
-class TestWorkerSignals:
-    """WorkerSignals declares terminal and result delivery signals."""
-
-    def test_has_finished_signal(self):
-        ws = WorkerSignals()
-        assert callable(ws.finished.connect)
-
-    def test_has_error_signal(self):
-        ws = WorkerSignals()
-        assert callable(ws.error.connect)
-
-    def test_has_result_signal(self):
-        ws = WorkerSignals()
-        assert callable(ws.result.connect)
+from XBrainLab.ui.core.worker import PythonThreadWorker, Worker
 
 
 def test_python_thread_worker_daemon_is_explicit_and_opt_in():

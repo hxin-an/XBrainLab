@@ -2103,7 +2103,7 @@ class LLMController(QObject):
                 self.status_update.emit("Stopping...")
                 self._publish_activity(AssistantTurnActivityPhase.STOPPING)
                 self.metrics.finish_turn()
-            if self._turn_orchestrator.waiting_for_rag:
+            if self._turn_orchestrator.active_rag_turn_id is not None:
                 self._invalidate_pending_rag_turn()
                 self._complete_cancelled_turn()
                 return

@@ -58,6 +58,12 @@ class CommandCapability:
     stop_after_success: bool = False
     blocks_downstream_until_confirmed: bool = False
 
+    def __post_init__(self) -> None:
+        # Both public spellings describe the same approval, including older callers.
+        if self.requires_confirmation != self.confirmation_required:
+            object.__setattr__(self, "requires_confirmation", True)
+            object.__setattr__(self, "confirmation_required", True)
+
     @property
     def command(self) -> str:
         return self.command_name
@@ -125,7 +131,6 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
             reasons=reasons,
             long_running=long_running,
             destructive=destructive,
-            confirmation_required=requires_confirmation,
             can_auto_execute=can_auto_execute,
             requires_confirmation=requires_confirmation,
             decision_boundary=decision_boundary,
@@ -436,7 +441,6 @@ def fail_closed_capability_policy(
                 enabled=True,
                 reasons=[],
                 destructive=True,
-                confirmation_required=True,
                 requires_confirmation=True,
                 can_auto_execute=False,
                 decision_boundary=(

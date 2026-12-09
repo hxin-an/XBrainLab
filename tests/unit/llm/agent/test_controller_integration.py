@@ -282,7 +282,6 @@ def test_delivery_setup_fault_unwinds_all_controller_turn_state(
     assert acknowledgement.phase is AssistantTurnDeliveryPhase.ERROR
     assert controller.metrics.current_turn is None
     assert controller.pending_interactions.has_pending is False
-    assert controller._turn_orchestrator.waiting_for_rag is False
     assert controller._turn_orchestrator.active_rag_turn_id is None
     assert controller.assembler.context_notes == []
     assert (
@@ -338,7 +337,6 @@ def test_internal_setup_fault_unwinds_pending_metrics_and_rag_context(
     assert [terminal.outcome for terminal in terminals] == ["failed_to_start"]
     assert controller.metrics.current_turn is None
     assert controller.pending_interactions.has_pending is False
-    assert controller._turn_orchestrator.waiting_for_rag is False
     assert controller._turn_orchestrator.active_rag_turn_id is None
     assert controller.assembler.context_notes == []
     assert controller._turn_orchestrator.host_turn_id is None
