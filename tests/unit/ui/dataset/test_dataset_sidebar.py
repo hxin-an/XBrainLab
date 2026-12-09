@@ -283,10 +283,6 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
             return_value={"ch_pos": montage_positions},
         ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-            return_value=np.asarray(list(montage_positions.values())),
-        ),
     ):
         dialog = PickMontageDialog(
             sidebar,
@@ -300,11 +296,7 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
         combo = dialog.table.cellWidget(row, 1)
         assert combo is not None
         combo.setCurrentIndex(row + 1)
-    with patch(
-        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-        return_value=np.asarray(list(montage_positions.values())),
-    ):
-        dialog.accept()
+    dialog.accept()
     assert isinstance(dialog.get_result()[1], np.ndarray)
     monkeypatch.setattr(dialog, "exec", lambda: True)
     monkeypatch.setattr(
@@ -434,10 +426,6 @@ def test_publication_refreshes_only_an_active_pending_electrode_summary(
         patch(
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
             return_value={"ch_pos": positions},
-        ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-            return_value=positions,
         ),
     ):
         dialog = PickMontageDialog(

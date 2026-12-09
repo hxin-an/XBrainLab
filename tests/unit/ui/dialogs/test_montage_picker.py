@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 from PyQt6.QtCore import QSettings
 from PyQt6.QtGui import QColor
@@ -45,10 +46,6 @@ def dialog(qtbot, channel_names, montage_positions):
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
             return_value={"ch_pos": montage_positions},
         ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-            return_value=montage_positions,
-        ),
     ):
         from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
             PickMontageDialog,
@@ -73,7 +70,8 @@ def test_large_mapping_batches_style_updates_and_keeps_live_feedback(
         PickMontageDialog,
     )
 
-    channels = make_standard_montage("standard_1005").ch_names[:channel_count]
+    standard = make_standard_montage("standard_1005")
+    channels = standard.ch_names[:channel_count]
     style_writes = []
     original_set_style = QComboBox.setStyleSheet
 
@@ -121,6 +119,12 @@ def test_large_mapping_batches_style_updates_and_keeps_live_feedback(
     picker.on_montage_select("standard_1005")
     assert picker.apply_button.isEnabled()
     picker.accept()
+    actual_channels, actual_positions = picker.get_result()
+    assert actual_channels == channels
+    standard_positions = standard.get_positions()["ch_pos"]
+    np.testing.assert_array_equal(
+        actual_positions, [standard_positions[ch] for ch in channels]
+    )
     reopened = PickMontageDialog(
         None, channels, default_montage="standard_1005", is_bids_source=True
     )
@@ -880,10 +884,6 @@ class TestPickMontageInit:
                 "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
                 return_value={"ch_pos": montage_positions},
             ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-                return_value=montage_positions,
-            ),
         ):
             from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
                 PickMontageDialog,
@@ -1051,10 +1051,6 @@ class TestMontageSelection:
                     }
                 },
             ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-                return_value=[(-1, 0, 0), (0, 1, 0), (1, 0, 0)],
-            ),
         ):
             first = PickMontageDialog(parent=None, channel_names=["C3", "Cz", "C4"])
             qtbot.addWidget(first)
@@ -1071,9 +1067,6 @@ class TestMontageSelection:
 
 
 class TestTableActions:
-    def test_clear_selections(self, dialog):
-        dialog.clear_selections()
-
     def test_apply_requires_a_complete_topographic_mapping(self, dialog):
         apply_button = dialog.button_box.button(QDialogButtonBox.StandardButton.Ok)
         missing = dialog.table.cellWidget(0, 1)
@@ -1114,21 +1107,6 @@ class TestAcceptReject:
         assert dialog.get_result() == (None, None)
         assert dialog.settings.value(f"mapping_v2/{montage_name}", {}) == existing
 
-    def test_accept_valid(self, dialog):
-        # Fill all combos with valid montage channels
-        for row in range(dialog.table.rowCount()):
-            combo = dialog.table.cellWidget(row, 1)
-            if combo and combo.count() > 1:
-                combo.setCurrentIndex(min(row + 1, combo.count() - 1))
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
-
-    def test_get_result_default(self, dialog):
-        result = dialog.get_result()
-        # May return ([], {}) or (chs, positions)
-        assert isinstance(result, tuple)
-        assert len(result) == 2
-
 
 class TestMontagePickerEdgeCases:
     """Additional edge-case tests for PickMontageDialog methods."""
@@ -1142,23 +1120,63 @@ class TestMontagePickerEdgeCases:
         # Should not accept
         assert dialog.chs is None
 
-    def test_accept_error_processing(self, dialog):
-        for row in range(dialog.table.rowCount()):
-            combo = dialog.table.cellWidget(row, 1)
-            if isinstance(combo, QComboBox) and combo.count() > 1:
-                combo.setCurrentIndex(min(row + 1, combo.count() - 1))
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-                side_effect=RuntimeError("bad montage"),
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog."
-                "present_unexpected_error"
-            ),
+    def test_failed_coordinates_preserve_saved_settings_and_allow_retry(
+        self,
+        dialog,
+        tmp_path,
+        montage_positions,
+    ):
+        dialog.montage_combo.setCurrentText("standard_1020")
+        mapping = {}
+        for row, channel in enumerate(dialog.channel_names):
+            selector = dialog.table.cellWidget(row, 1)
+            selector.setCurrentText(channel)
+            mapping[channel] = channel
+        key = "mapping_v2/standard_1020"
+        old_mapping = {"channel_schema": ["C3"], "mapping": {"C3": "C4"}}
+        dialog.settings = QSettings(
+            str(tmp_path / "montage.ini"), QSettings.Format.IniFormat
+        )
+        dialog.settings.setValue("last_montage", "biosemi64")
+        dialog.settings.setValue(key, old_mapping)
+        dialog.show()
+
+        # An invalid coordinate must not publish a partially reviewed mapping.
+        invalid = dict(montage_positions, Fp1=(float("nan"), 0.0, 0.0))
+        with patch(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
+            return_value={"ch_pos": invalid},
+        ):
+            dialog.on_montage_select("standard_1020")
+        assert not dialog.apply_button.isEnabled()
+        with patch(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.show_warning"
         ):
             dialog.accept()
-        assert dialog.chs is None
+        assert dialog.isVisible()
+        assert dialog.get_result() == (None, None)
+        assert dialog.settings.value("last_montage") == "biosemi64"
+        assert dialog.settings.value(key) == old_mapping
+
+        dialog.on_montage_select("standard_1020")
+        # Apply must return exactly the reviewed coordinates, including row order,
+        # even when another read of that montage is impossible.
+        with patch(
+            "mne.channels.make_standard_montage", side_effect=OSError("unavailable")
+        ):
+            dialog.apply_button.click()
+        assert dialog.result() == dialog.DialogCode.Accepted
+        channels, positions = dialog.get_result()
+        assert channels == list(dialog.channel_names)
+        np.testing.assert_array_equal(
+            positions, [montage_positions[ch] for ch in channels]
+        )
+        assert dialog.get_electrode_names() == list(dialog.channel_names)
+        assert dialog.settings.value("last_montage") == "standard_1020"
+        assert dialog.settings.value(key) == {
+            "channel_schema": list(dialog.channel_names),
+            "mapping": mapping,
+        }
 
     def test_empty_channel_names(self, qtbot):
         with (
@@ -1178,15 +1196,25 @@ class TestMontagePickerEdgeCases:
             qtbot.addWidget(dlg)
             mock_error.assert_called_once()
 
-    def test_on_montage_select_error(self, dialog):
+    def test_switch_to_unreadable_montage_clears_previous_mapping(self, dialog):
+        dialog.montage_combo.setCurrentText("standard_1020")
+        assert dialog.apply_button.isEnabled()
         with (
             patch(
                 "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-                side_effect=RuntimeError("fail"),
+                side_effect=RuntimeError("layout unavailable"),
             ),
             patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog."
-                "present_unexpected_error"
-            ),
+                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.present_unexpected_error"
+            ) as warning,
         ):
-            dialog.on_montage_select("standard_1020")
+            dialog.montage_combo.setCurrentText("standard_1005")
+        assert warning.called
+        assert not dialog.apply_button.isEnabled()
+        assert all(
+            dialog.table.cellWidget(row, 1).currentText() == ""
+            for row in range(dialog.table.rowCount())
+        )
+
+        dialog.montage_combo.setCurrentText("standard_1020")
+        assert dialog.apply_button.isEnabled()

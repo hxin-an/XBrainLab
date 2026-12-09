@@ -632,10 +632,6 @@ def _montage_dialog(*, bids_summary: bool = False, expanded: bool = False) -> QW
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
             return_value={"ch_pos": positions},
         ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-            return_value=positions,
-        ),
     ):
         dialog = PickMontageDialog(
             None,
