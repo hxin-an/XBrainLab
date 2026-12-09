@@ -46,7 +46,7 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import eval as eval_module
 from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.record.train import TrainRecord
+from XBrainLab.backend.training.record.train import TrainRecord, _off_class_weighting
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
@@ -70,23 +70,6 @@ from XBrainLab.ui.main_window import MainWindow
 
 _THREAD_WATCHDOG_SECONDS = 3.0
 _BASELINE_METHODS = ("Gradient", "Gradient * Input")
-
-
-def _off_class_weighting() -> dict[str, object]:
-    """Return detached record metadata for the partial TrainRecord fixture."""
-    return {
-        "requested": {
-            "mode": "off",
-            "custom_class_weights": {},
-            "class_map_fingerprint": None,
-        },
-        "resolved": {
-            "class_names": [],
-            "class_order": [],
-            "class_counts": [],
-            "weights": [],
-        },
-    }
 
 
 class _TrainerAliasRaisesStudy(Study):
@@ -263,6 +246,26 @@ def _publish_renderable_saliency(
     publication = service.get_view_publication()
     assert publication.state.visualization.saliency_available is True
     return eval_record, publication
+
+
+def _pause_saliency_compute(
+    monkeypatch, holder, record, initial_eval_record, *, expect_cancel: bool | None
+) -> tuple[Event, Event]:
+    """Pause the worker at compute while its real publication lifecycle runs."""
+    started, release = Event(), Event()
+    terminal_record = _bound_saliency_eval_record(holder, record)
+
+    def compute(plan, *, should_cancel, epoch_data_fingerprints=None):
+        started.set()
+        assert release.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        if expect_cancel is not None:
+            assert should_cancel() is expect_cancel
+        return PreparedSaliencyUpdate(
+            plan=plan, eval_records=((record, initial_eval_record, terminal_record),)
+        )
+
+    monkeypatch.setattr(holder, "compute_saliency_update", compute)
+    return started, release
 
 
 def _render_request(publication) -> SaliencyRenderRequest:
@@ -576,20 +579,9 @@ def test_cancelled_close_reconciles_retained_terminal_after_owned_saliency_quies
         run=outcome.run,
         finished_runs_after=1,
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        assert should_cancel() is True
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=True
+    )
     command = SaliencyCommand(
         method="Gradient",
         params={
@@ -735,20 +727,9 @@ def test_saliency_worker_terminal_state_republishes_query_and_coverage(
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        assert should_cancel() is False
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+    )
     pending = _schedule_baseline(service, trainer)
     terminal_events: list[TrainingLifecycleEvent] = []
     service.training.subscribe(
@@ -858,23 +839,12 @@ def test_worker_terminal_notification_survives_get_state_prepublish_race(
         service, trainer, holder, record, initial_eval_record = (
             _completed_training_service()
         )
-        compute_started = Event()
-        release_compute = Event()
         manager_notify_entered = Event()
         release_manager_notify = Event()
         manager_notify_completed = Event()
-        terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-        def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-            compute_started.set()
-            assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-            assert should_cancel() is False
-            return PreparedSaliencyUpdate(
-                plan=plan,
-                eval_records=((record, initial_eval_record, terminal_eval_record),),
-            )
-
-        monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+        compute_started, release_compute = _pause_saliency_compute(
+            monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+        )
         pending = _schedule_baseline(service, trainer)
         manager = service.study.training_manager
         original_notify = manager._saliency_lifecycle_events.notify
@@ -950,21 +920,10 @@ def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
         service, trainer, holder, record, initial_eval_record = (
             _completed_training_service()
         )
-        compute_started = Event()
-        release_compute = Event()
         terminal_refresh_failed = Event()
-        terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-        def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-            compute_started.set()
-            assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-            assert should_cancel() is False
-            return PreparedSaliencyUpdate(
-                plan=plan,
-                eval_records=((record, initial_eval_record, terminal_eval_record),),
-            )
-
-        monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+        compute_started, release_compute = _pause_saliency_compute(
+            monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+        )
         pending = _schedule_baseline(service, trainer)
         manager = service.study.training_manager
         original_build = service.state_snapshot.build
@@ -1063,22 +1022,11 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
     terminal_refresh_failed = Event()
     handoff_failed = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        assert should_cancel() is False
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+    )
     pending = _schedule_baseline(service, trainer)
     manager = service.study.training_manager
     original_build = service.state_snapshot.build
@@ -2017,19 +1965,9 @@ def test_reset_does_not_deadlock_with_terminal_publication_callback(
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=None
+    )
     pending = _schedule_baseline(service, trainer)
     pending_status_generation = (
         pending.state.visualization.post_training_saliency.generation
@@ -2059,19 +1997,9 @@ def test_shutdown_fence_blocks_late_worker_terminal_publication(monkeypatch) -> 
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=None
+    )
     pending = _schedule_baseline(service, trainer)
     terminal_events: list[TrainingLifecycleEvent] = []
     service.training.subscribe(

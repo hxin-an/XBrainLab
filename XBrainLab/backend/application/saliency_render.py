@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from XBrainLab.backend.evaluation.results import EvaluationCrossFoldIdentity
 from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
 from XBrainLab.backend.training.state import TrainingReadBoundary
 
@@ -99,6 +100,19 @@ class SaliencyCrossFoldIdentity:
             raise ValueError("cross-fold saliency members must use canonical order")
         if len({member.run_index for member in self.members}) != 1:
             raise ValueError("cross-fold saliency members must use one run index")
+
+    @classmethod
+    def from_evaluation(
+        cls, cohort: EvaluationCrossFoldIdentity
+    ) -> SaliencyCrossFoldIdentity:
+        return cls(
+            tuple(
+                SaliencyRunIdentity(
+                    SaliencyPlanIdentity(member.plan.plan_index), member.run_index
+                )
+                for member in cohort.members
+            )
+        )
 
     @property
     def run_index(self) -> int:
@@ -533,11 +547,11 @@ def _ordered_store_keys(
     return None
 
 
-def _validated_method_shape(
+def _validated_method_keys(
     records: list[Any],
     method: str,
     class_map: tuple[tuple[object, str], ...],
-) -> tuple[tuple[object, ...], tuple[int, int]] | None:
+) -> tuple[object, ...] | None:
     attribute = SALIENCY_METHOD_STORE_NAMES[method]
     expected_keys: tuple[object, ...] | None = None
     trailing_shape: tuple[int, int] | None = None
@@ -580,18 +594,7 @@ def _validated_method_shape(
                 return None
     if expected_keys is None or trailing_shape is None:
         return None
-    return expected_keys, trailing_shape
-
-
-def build_saliency_cross_fold_choices(
-    plans: Iterable[Any],
-) -> tuple[SaliencyCrossFoldChoice, ...]:
-    """Publish pooled out-of-fold summaries admitted by Evaluation evidence."""
-    return tuple(
-        saliency
-        for _, saliency in visualization_cross_fold_choices(plans)
-        if saliency is not None
-    )
+    return expected_keys
 
 
 def visualization_cross_fold_choices(
@@ -608,27 +611,16 @@ def visualization_cross_fold_choices(
             yield evaluation, saliency.choice
 
 
-def _saliency_members(evaluation_choice: Any) -> tuple[SaliencyRunIdentity, ...]:
-    return tuple(
-        SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(member.plan.plan_index),
-            run_index=member.run_index,
-        )
-        for member in evaluation_choice.identity.members
-    )
-
-
 def _validate_saliency_cross_fold_choice(
     indexed_plans: list[Any],
-    evaluation_choice: Any,
+    evaluation_choice: EvaluationCrossFoldChoice,
 ) -> _ValidatedSaliencyCrossFoldChoice:
-    members = _saliency_members(evaluation_choice)
+    identity = SaliencyCrossFoldIdentity.from_evaluation(evaluation_choice.identity)
     records: list[Any] = []
     contexts: list[Any] = []
     epoch_data_items: list[Any] = []
-    source_splits: set[str] = set()
     repeats: set[int] = set()
-    for member in members:
+    for member in identity.members:
         holder, run = _holder_and_run(indexed_plans, member)
         repeat = getattr(run, "repeat", None)
         if isinstance(repeat, bool) or not isinstance(repeat, int):
@@ -637,10 +629,8 @@ def _validate_saliency_cross_fold_choice(
         record = _saliency_eval_record(run)
         if record is None:
             raise ValueError("cross-fold saliency record is unavailable")
-        source_split = _record_source_split(record)
-        if source_split != "test":
+        if _record_source_split(record) != "test":
             raise ValueError("cross-fold saliency must use test data")
-        source_splits.add(source_split)
         producer_identity = _saliency_producer_identity(holder, run, record)
         validator = getattr(record, "validate_sealed_saliency_render_snapshot", None)
         if producer_identity is None or not callable(validator):
@@ -653,7 +643,7 @@ def _validate_saliency_cross_fold_choice(
         records.append(record)
         contexts.append(context)
         epoch_data_items.append(epoch_data)
-    if len(repeats) != 1 or len(source_splits) != 1:
+    if len(repeats) != 1:
         raise ValueError("cross-fold run identity differs")
     axis_identities = {_context_axis_identity(context) for context in contexts}
     if len(axis_identities) != 1:
@@ -664,10 +654,9 @@ def _validate_saliency_cross_fold_choice(
     methods: list[str] = []
     class_store_keys: tuple[object, ...] | None = None
     for method in SALIENCY_METHOD_STORE_NAMES:
-        method_shape = _validated_method_shape(records, method, class_map)
-        if method_shape is None:
+        store_keys = _validated_method_keys(records, method, class_map)
+        if store_keys is None:
             continue
-        store_keys, _shape = method_shape
         if class_store_keys is None:
             class_store_keys = store_keys
         elif class_store_keys != store_keys:
@@ -677,7 +666,7 @@ def _validate_saliency_cross_fold_choice(
         raise ValueError("cross-fold methods are incomplete")
     return _ValidatedSaliencyCrossFoldChoice(
         choice=SaliencyCrossFoldChoice(
-            identity=SaliencyCrossFoldIdentity(members=members),
+            identity=identity,
             display_name=evaluation_choice.display_name,
             run_label=evaluation_choice.run_label,
             methods=tuple(methods),
@@ -1128,9 +1117,7 @@ class SaliencyRenderPublisher:
             (
                 candidate
                 for candidate in build_evaluation_cross_fold_choices(holders)
-                if SaliencyCrossFoldIdentity(
-                    members=_saliency_members(candidate),
-                )
+                if SaliencyCrossFoldIdentity.from_evaluation(candidate.identity)
                 == request.run
             ),
             None,
@@ -1580,7 +1567,6 @@ __all__ = [
     "SaliencyRenderRequest",
     "SaliencyRunIdentity",
     "SaliencySelectionIdentity",
-    "build_saliency_cross_fold_choices",
     "normalized_saliency_render_publication",
     "visualization_cross_fold_choices",
 ]

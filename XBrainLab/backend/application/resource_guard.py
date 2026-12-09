@@ -1164,15 +1164,15 @@ def estimate_training_resources(
             completed=dataset_index,
             total=len(dataset_list),
         )
-        epoch_data = _safe_call(dataset, "get_epoch_data")
+        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
         if epoch_data is None:
             continue
         if model_holder is not None and model_args is None:
-            args = _safe_call(epoch_data, "get_model_args")
+            args = read_optional_resource_input(epoch_data, "get_model_args")
             if isinstance(args, dict):
                 model_args = dict(args)
-        data = _safe_call(epoch_data, "get_data")
-        labels = _safe_call(epoch_data, "get_label_list")
+        data = read_optional_resource_input(epoch_data, "get_data")
+        labels = read_optional_resource_input(epoch_data, "get_label_list")
         data_bytes = _nbytes(data)
         label_bytes = _nbytes(labels)
         if id(epoch_data) not in seen_epoch_data:
@@ -1705,7 +1705,8 @@ def _gpu_index(option: Any) -> int | None:
         return None
 
 
-def _safe_call(obj: Any, method_name: str) -> Any:
+def read_optional_resource_input(obj: Any, method_name: str) -> Any:
+    """Read an optional resource estimate or fingerprint input when available."""
     method = getattr(obj, method_name, None)
     if not callable(method):
         return None
@@ -1782,7 +1783,7 @@ def _class_count(labels: Any) -> int:
 
 
 def _epoch_class_count(epoch_data: Any, labels: Any) -> int:
-    reported = _safe_call(epoch_data, "get_label_number")
+    reported = read_optional_resource_input(epoch_data, "get_label_number")
     try:
         if int(reported) > 0:
             return int(reported)

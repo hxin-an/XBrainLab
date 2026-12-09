@@ -108,7 +108,6 @@ from XBrainLab.ui.panel_navigation import (
 from XBrainLab.ui.panels.visualization.selection import (
     FoldGroup,
     SaliencyChoices,
-    SaliencySettingsTarget,
 )
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
@@ -293,7 +292,7 @@ class VisualizationPanel(BasePanel):
         self._saliency_busy_control_states: list[tuple[QWidget, bool]] = []
         self._saliency_compute_attempted: set[tuple[object, ...]] = set()
         self._pending_saliency_params: dict[str, object] | None = None
-        self._pending_saliency_target: SaliencySettingsTarget | None = None
+        self._pending_saliency_generation: int | None = None
         self._saliency_settings_review_required = False
         self._saliency_settings_review_detail = ""
         self._active_saliency_operation_id: str | None = None
@@ -1757,7 +1756,7 @@ class VisualizationPanel(BasePanel):
         if (
             not self._saliency_compute_in_progress
             and not self._saliency_settings_review_required
-            and self.saliency_settings_target() is None
+            and self.saliency_settings_generation() is None
             and (self._application_summary_dirty or self.last_application_query is None)
         ):
             # Panel materialization precedes the asynchronous result catalog.
@@ -1789,17 +1788,10 @@ class VisualizationPanel(BasePanel):
             )
             return InteractionOutcome.blocked(_SALIENCY_SETTINGS_REVIEW_TITLE)
 
-        current_target = self.saliency_settings_target()
-        if current_target is None:
-            self._require_saliency_settings_review(
-                _SALIENCY_RESULTS_CHANGED_DETAIL,
-                current_widget=current_widget,
-            )
-            return InteractionOutcome.blocked(_SALIENCY_SETTINGS_REVIEW_TITLE)
-        if self._pending_saliency_params is not None and (
-            self._pending_saliency_target is None
-            or self._pending_saliency_target.publication_generation
-            != current_target.publication_generation
+        current_generation = self.saliency_settings_generation()
+        if current_generation is None or (
+            self._pending_saliency_params is not None
+            and self._pending_saliency_generation != current_generation
         ):
             self._require_saliency_settings_review(
                 _SALIENCY_RESULTS_CHANGED_DETAIL,
@@ -1817,11 +1809,11 @@ class VisualizationPanel(BasePanel):
             current_widget=current_widget,
             attempt_key=(
                 "manual",
-                current_target.publication_generation,
+                current_generation,
                 method_name,
                 methods_key,
             ),
-            expected_publication_generation=current_target.publication_generation,
+            expected_publication_generation=current_generation,
         )
         if not started:
             self._set_saliency_action_busy(False)
@@ -1841,27 +1833,22 @@ class VisualizationPanel(BasePanel):
         self,
         params: dict[str, object],
         *,
-        reviewed_target: SaliencySettingsTarget | None = None,
+        reviewed_generation: int | None = None,
     ) -> bool:
-        """Keep dialog choices local and bind them to the reviewed result."""
+        """Stage study-wide compute settings for the reviewed publication."""
         if not isinstance(params, dict) or not params:
             raise ValueError("Saliency settings must be a non-empty dictionary.")
-        current_target = self.saliency_settings_target()
-        if reviewed_target is None:
-            reviewed_target = current_target
-        if (
-            current_target is None
-            or reviewed_target is None
-            or reviewed_target.publication_generation
-            != current_target.publication_generation
-        ):
+        current_generation = self.saliency_settings_generation()
+        if reviewed_generation is None:
+            reviewed_generation = current_generation
+        if current_generation is None or reviewed_generation != current_generation:
             self._require_saliency_settings_review(
                 _SALIENCY_RESULTS_CHANGED_DETAIL,
                 current_widget=self._current_saliency_view(),
             )
             return False
         self._pending_saliency_params = dict(params)
-        self._pending_saliency_target = reviewed_target
+        self._pending_saliency_generation = reviewed_generation
         self._saliency_settings_review_required = False
         self._saliency_settings_review_detail = ""
         self._saliency_compute_attempted.clear()
@@ -1943,19 +1930,6 @@ class VisualizationPanel(BasePanel):
             self.saliency_action_title.setText("Advanced saliency not computed")
             detail = f"{method_name} uses default noise settings. Adjust in Settings."
         self.saliency_action_detail.setText(detail)
-        params = self._effective_saliency_params()
-        self.compute_saliency_btn.setProperty(
-            "saliencyMethod", self._saliency_compute_method_name()
-        )
-        self.compute_saliency_btn.setProperty("saliencyParameters", params)
-        self.compute_saliency_btn.setProperty(
-            "saliencyNormalize",
-            bool(
-                self.normalize_check.isChecked()
-                if hasattr(self, "normalize_check")
-                else False
-            ),
-        )
         self._set_saliency_action_busy(self._saliency_compute_in_progress)
         self.saliency_action_bar.setVisible(True)
 
@@ -2075,19 +2049,16 @@ class VisualizationPanel(BasePanel):
         expected_publication_generation: int | None = None,
     ) -> bool:
         """Run configured saliency computation in the ApplicationService worker."""
-        if expected_publication_generation is not None:
-            current_target = self.saliency_settings_target()
-            if (
-                current_target is None
-                or expected_publication_generation
-                != current_target.publication_generation
-            ):
-                self._require_saliency_settings_review(
-                    _SALIENCY_RESULTS_CHANGED_DETAIL,
-                    current_widget=current_widget,
-                    attempt_key=attempt_key,
-                )
-                return False
+        if (
+            expected_publication_generation is not None
+            and self.saliency_settings_generation() != expected_publication_generation
+        ):
+            self._require_saliency_settings_review(
+                _SALIENCY_RESULTS_CHANGED_DETAIL,
+                current_widget=current_widget,
+                attempt_key=attempt_key,
+            )
+            return False
         if self._saliency_compute_in_progress:
             if current_widget is not None:
                 current_widget.show_message("Computing saliency...")
@@ -2691,10 +2662,8 @@ class VisualizationPanel(BasePanel):
             _SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
         )
 
-    def saliency_settings_target(
-        self,
-    ) -> SaliencySettingsTarget | None:
-        """Return the selected result identity from one accepted publication."""
+    def saliency_settings_generation(self) -> int | None:
+        """Identify the publication whose selected run or cohort can use settings."""
         publication = self._application_view_publication
         run_identity = self.run_combo.currentData()
         if (
@@ -2715,35 +2684,14 @@ class VisualizationPanel(BasePanel):
             run_identity not in self._choices.evaluation_cohorts
         ):
             return None
-        run_coverages = tuple(
-            self._run_coverage_for_identity(member) for member in members
-        )
-        if any(coverage is None for coverage in run_coverages):
+        if any(self._run_coverage_for_identity(member) is None for member in members):
             return None
-        model_names = sorted(
-            {
-                str(coverage.model_name).strip()
-                for coverage in run_coverages
-                if coverage is not None and str(coverage.model_name or "").strip()
-            }
-        )
-        model_name = (
-            model_names[0]
-            if len(model_names) == 1
-            else " + ".join(model_names)
-            if model_names
-            else publication.state.training.model_name or ""
-        )
-        return SaliencySettingsTarget(
-            publication_generation=publication.generation,
-            run_identity=run_identity,
-            model_name=str(model_name),
-        )
+        return publication.generation
 
     def _settle_applied_saliency_settings(self) -> None:
         """Release settings after their matching compute succeeds."""
         self._pending_saliency_params = None
-        self._pending_saliency_target = None
+        self._pending_saliency_generation = None
         self._saliency_settings_review_required = False
         self._saliency_settings_review_detail = ""
 
@@ -2758,7 +2706,7 @@ class VisualizationPanel(BasePanel):
         self._saliency_compute_in_progress = False
         self._clear_active_saliency_operation()
         self._pending_saliency_params = None
-        self._pending_saliency_target = None
+        self._pending_saliency_generation = None
         self._saliency_settings_review_required = True
         self._saliency_settings_review_detail = detail
         self._saliency_summary_dirty = True
@@ -3160,15 +3108,13 @@ class VisualizationPanel(BasePanel):
             self._settle_applied_saliency_settings()
             self._release_saliency_compute_after_render()
         self._refresh_explanation_context()
-        pending_target = self._pending_saliency_target
+        pending_generation = self._pending_saliency_generation
         if (
-            pending_target is not None
-            and pending_target.publication_generation != publication.generation
+            pending_generation is not None
+            and pending_generation != publication.generation
         ):
             if owned_update:
-                self._pending_saliency_target = replace(
-                    pending_target, publication_generation=publication.generation
-                )
+                self._pending_saliency_generation = publication.generation
             else:
                 self._require_saliency_settings_review(
                     _SALIENCY_RESULTS_CHANGED_DETAIL,
@@ -3345,7 +3291,7 @@ class VisualizationPanel(BasePanel):
                     or self._application_query_blocks_display(
                         self.last_application_query
                     )
-                    or self.saliency_settings_target() is None
+                    or self.saliency_settings_generation() is None
                 ):
                     return InteractionOutcome.blocked(self._application_query_message())
                 return on_ready()

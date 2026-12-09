@@ -41,7 +41,6 @@ from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.interaction_outcome import InteractionStatus
-from XBrainLab.ui.panels.visualization.selection import SaliencySettingsTarget
 
 
 def _complete_coverage(method: str = "Gradient") -> SaliencyMethodCoverageSnapshot:
@@ -1755,11 +1754,7 @@ class TestRefreshCombos:
             },
         )
         assert panel._saliency_settings_review_required is False
-        assert panel.saliency_settings_target() == SaliencySettingsTarget(
-            publication.generation,
-            identity,
-            "EEGNet",
-        )
+        assert panel.saliency_settings_generation() == publication.generation
 
     def test_cross_fold_normalize_during_first_load_reschedules_owned_variant(
         self,

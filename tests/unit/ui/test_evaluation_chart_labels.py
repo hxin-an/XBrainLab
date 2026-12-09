@@ -1,10 +1,12 @@
 """Real chart bounds protect long names without trading away readable text."""
 
+import gc
+import weakref
 from itertools import pairwise
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import QApplication, QScrollArea
 
@@ -18,6 +20,18 @@ def chart(request, qtbot):
     widget = request.param()
     qtbot.addWidget(widget)
     return widget
+
+
+def test_clearing_matrix_releases_the_placeholder_figure(qtbot):
+    chart = ConfusionMatrixWidget()
+    qtbot.addWidget(chart)
+    placeholder = weakref.ref(chart.fig)
+
+    chart.update_plot(None)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
+
+    assert placeholder() is None
 
 
 @pytest.mark.parametrize("horizontal", [False, True])

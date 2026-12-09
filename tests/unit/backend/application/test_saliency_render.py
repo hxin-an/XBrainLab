@@ -19,8 +19,8 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
     _normalize_saliency_store,
-    build_saliency_cross_fold_choices,
     normalized_saliency_render_publication,
+    visualization_cross_fold_choices,
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimePort
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
@@ -295,22 +295,27 @@ def test_single_run_render_preserves_values_and_detaches_source(
         assert not np.any(result == 999)
 
 
-def test_cross_fold_choices_require_matching_verified_runs_and_split() -> None:
-    choices = build_saliency_cross_fold_choices(_fold_holders())
+def _only_saliency_choice(holders):
+    ((_, choice),) = visualization_cross_fold_choices(holders)
+    assert choice is not None
+    return choice
 
-    assert len(choices) == 1
-    choice = choices[0]
+
+def test_cross_fold_choices_require_matching_verified_runs_and_split() -> None:
+    choice = _only_saliency_choice(_fold_holders())
     assert choice.display_name == "All Folds"
     assert choice.run_label == "Run 1"
     assert choice.source_split == "test"
     assert choice.methods == ("Gradient",)
     assert [item.display_name for item in choice.classes] == ["Left", "Right"]
 
-    assert (
-        build_saliency_cross_fold_choices(_fold_holders(second_split="validation"))
-        == ()
-    )
-    assert build_saliency_cross_fold_choices(_fold_holders(second_repeat=1)) == ()
+    for holders in (
+        _fold_holders(second_split="validation"),
+        _fold_holders(second_repeat=1),
+    ):
+        assert not any(
+            choice for _, choice in visualization_cross_fold_choices(holders)
+        )
 
 
 def test_cross_fold_choices_exclude_only_retained_methods_with_differing_parameters() -> (
@@ -326,10 +331,7 @@ def test_cross_fold_choices_exclude_only_retained_methods_with_differing_paramet
             "stdevs": 0.1,
         }
 
-    choices = build_saliency_cross_fold_choices(holders)
-
-    assert len(choices) == 1
-    assert choices[0].methods == ("Gradient",)
+    assert _only_saliency_choice(holders).methods == ("Gradient",)
 
 
 def test_cross_fold_saliency_keeps_appended_training_rounds_separate() -> None:
@@ -346,7 +348,11 @@ def test_cross_fold_saliency_keeps_appended_training_rounds_separate() -> None:
         )
         second.training_round_id = "training-round-2"
 
-    choices = build_saliency_cross_fold_choices((*first_round, *second_round))
+    choices = [
+        choice
+        for _, choice in visualization_cross_fold_choices((*first_round, *second_round))
+        if choice is not None
+    ]
 
     assert [choice.display_name for choice in choices] == [
         "Fold Set 1",
@@ -537,12 +543,12 @@ def test_cross_fold_choices_reject_distinct_subject_cohorts() -> None:
     first.dataset.cross_validation_cohort_id = "subject-1"
     second.dataset.cross_validation_cohort_id = "subject-2"
 
-    assert build_saliency_cross_fold_choices((first, second)) == ()
+    assert list(visualization_cross_fold_choices((first, second))) == []
 
 
 def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> None:
     holders = _fold_holders()
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     boundary = TrainingReadBoundary.no_trainer()
     publication = cast(
         ApplicationViewPublication,
@@ -605,7 +611,7 @@ def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> N
 
 def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     holders = _fold_holders()
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     for holder in holders:
         holder._run.record.validation_calls = 0
     boundary = TrainingReadBoundary.no_trainer()
@@ -642,7 +648,7 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
 
 def test_cross_fold_render_keeps_immutable_shared_storage() -> None:
     holders = _fold_holders()
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     boundary = TrainingReadBoundary.no_trainer()
     publication = cast(
         ApplicationViewPublication,
@@ -918,7 +924,7 @@ def test_subject_cross_fold_pools_only_selected_trials_in_fold_order():
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
     publisher = _publisher_for_subject_holders(holders)
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     request = replace(_subject_request(10), run=choice.identity)
     result = publisher.publish(request).data
     assert result.subject_choices == ((10, "Alice"), (20, "Bob"))
@@ -1040,7 +1046,7 @@ def test_subject_cross_fold_accepts_subject_missing_from_one_admitted_fold():
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
     publisher = _publisher_for_subject_holders(holders)
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     result = publisher.publish(replace(_subject_request(10), run=choice.identity)).data
     assert result.subject_choices == ((10, "Alice"), (20, "Bob"))
     np.testing.assert_array_equal(result.saliency_by_class[0][:, 0, 0], [1.0, 3.0])

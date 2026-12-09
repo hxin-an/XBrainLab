@@ -1,26 +1,23 @@
 """Confusion matrix widget for displaying classification results."""
 
-from contextlib import suppress
 from textwrap import fill
-from typing import Any, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (
-    QFrame,
-    QLabel,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
-)
+from PyQt6.QtWidgets import QLabel, QWidget
 
 from XBrainLab.backend.application import EvaluationRenderData
+from XBrainLab.backend.evaluation.metrics import calculate_confusion
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.styles.theme import Theme
 
-from .chart_canvas import EvaluationChartCanvas
+from .chart_canvas import (
+    EvaluationChartCanvas,
+    add_chart_placeholder,
+    clear_chart_layout,
+)
 
 CONFUSION_MATRIX_LOAD_FAILED_TEXT = (
     "Confusion matrix could not be displayed. "
@@ -37,7 +34,6 @@ class ConfusionMatrixWidget(QWidget):
     Attributes:
         fig: Current ``matplotlib.figure.Figure`` instance.
         canvas: ``FigureCanvas`` embedding the figure into Qt.
-        ax: The matplotlib ``Axes`` used for the initial placeholder.
 
     """
 
@@ -53,39 +49,12 @@ class ConfusionMatrixWidget(QWidget):
 
     def init_ui(self):
         """Build the initial layout with a placeholder plot."""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # Plot Area
-        self.plot_container = QWidget()
-        self.plot_layout = QVBoxLayout(self.plot_container)
-        self.plot_layout.setContentsMargins(0, 0, 0, 0)
-
-        # Initial Placeholder
         figure = Figure(figsize=(5, 4), dpi=100)
-        canvas = EvaluationChartCanvas(figure)
+        self.plot_layout, canvas = add_chart_placeholder(
+            self, figure, "Select a group to view Confusion Matrix"
+        )
         self.fig: Figure | None = figure
         self.canvas: EvaluationChartCanvas | None = canvas
-        self.ax = figure.add_subplot(111)
-
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=self.ax)
-
-        self.ax.text(
-            0.5,
-            0.5,
-            "Select a group to view Confusion Matrix",
-            color=Theme.TEXT_SECONDARY,
-            ha="center",
-            va="center",
-        )
-        self.ax.axis("off")
-
-        self.plot_layout.addWidget(canvas)
-        scroll = QScrollArea()
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.plot_container)
-        layout.addWidget(scroll)
 
     def update_plot(
         self,
@@ -100,38 +69,25 @@ class ConfusionMatrixWidget(QWidget):
 
         """
         try:
-            self._clear_plot_widgets()
-            self._close_current_figure()
+            self.cleanup()
 
             if data is None:
                 self._show_message("No Data Available")
                 return
-            self._require_detached_data(data)
 
             self.fig = self._build_figure(
                 data,
                 show_percentage=show_percentage,
             )
 
-            if self.fig:
-                # Apply Dark Theme
-                Theme.apply_matplotlib_dark_theme(self.fig)
-
-                # Re-create canvas
-                self.canvas = EvaluationChartCanvas(self.fig)
-                self.plot_layout.addWidget(self.canvas)
-                self.fit_plot_to_canvas()
-            else:
-                self._show_message("No data available for this plan.")
+            Theme.apply_matplotlib_dark_theme(self.fig)
+            self.canvas = EvaluationChartCanvas(self.fig)
+            self.plot_layout.addWidget(self.canvas)
+            self.fit_plot_to_canvas()
 
         except Exception as e:
             logger.error("Error plotting matrix: %s", e, exc_info=True)
             self._show_message(CONFUSION_MATRIX_LOAD_FAILED_TEXT, color=Theme.ERROR)
-
-    @staticmethod
-    def _require_detached_data(data: object) -> None:
-        if not isinstance(data, EvaluationRenderData):
-            raise TypeError("data must be detached EvaluationRenderData")
 
     @staticmethod
     def _build_figure(
@@ -139,19 +95,10 @@ class ConfusionMatrixWidget(QWidget):
         *,
         show_percentage: bool,
     ) -> Figure:
-        outputs = np.asarray(data.outputs)
-        labels = np.asarray(data.labels)
-        class_count = outputs.shape[1]
-        if class_count < 1:
-            raise ValueError("Evaluation outputs contain no classes")
-        integer_labels = labels.astype(np.int64)
-        if not np.array_equal(labels, integer_labels) or np.any(integer_labels < 0):
-            raise ValueError("Evaluation labels contain invalid class indices")
-        if np.any(integer_labels >= class_count):
-            raise ValueError("Evaluation labels exceed the model class count")
-        predicted = outputs.argmax(axis=1)
-        confusion = np.zeros((class_count, class_count), dtype=np.uint64)
-        np.add.at(confusion, (integer_labels, predicted), 1)
+        if not isinstance(data, EvaluationRenderData):
+            raise TypeError("data must be detached EvaluationRenderData")
+        confusion = calculate_confusion(data.outputs, data.labels)
+        class_count = confusion.shape[0]
 
         if show_percentage:
             row_sums = confusion.sum(axis=1, keepdims=True)
@@ -220,30 +167,6 @@ class ConfusionMatrixWidget(QWidget):
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.plot_layout.addWidget(lbl)
 
-    def _clear_plot_widgets(self) -> None:
-        for i in reversed(range(self.plot_layout.count())):
-            item = self.plot_layout.itemAt(i)
-            if item:
-                widget = item.widget()
-                if widget:
-                    if hasattr(widget, "_draw_pending"):
-                        cast(Any, widget)._draw_pending = False
-                    # Detaching a visible QTAgg canvas first can briefly make it
-                    # a top-level widget and schedule one more native paint.
-                    # Quiesce painting before changing ownership.
-                    widget.setUpdatesEnabled(False)
-                    widget.hide()
-                    with suppress(RuntimeError):
-                        widget.close()
-                    widget.setParent(None)
-                    widget.deleteLater()
-        self.canvas = None
-
-    def _close_current_figure(self) -> None:
-        if self.fig is not None:
-            plt.close(self.fig)
-            self.fig = None
-
     def fit_plot_to_canvas(self) -> None:
         """Recompute plot margins for the canvas' current on-screen width."""
         if self.fig is None or self.canvas is None:
@@ -253,8 +176,11 @@ class ConfusionMatrixWidget(QWidget):
 
     def cleanup(self) -> None:
         """Synchronously quiesce Qt canvases before their parent is destroyed."""
-        self._clear_plot_widgets()
-        self._close_current_figure()
+        clear_chart_layout(self.plot_layout)
+        self.canvas = None
+        if self.fig is not None:
+            plt.close(self.fig)
+            self.fig = None
 
     def closeEvent(self, event):  # noqa: N802
         self.cleanup()

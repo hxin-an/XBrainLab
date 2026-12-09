@@ -3,11 +3,13 @@
 from contextlib import suppress
 from math import ceil
 
+from matplotlib.figure import Figure
 from PyQt6.QtCore import QPointF
 from PyQt6.QtGui import QWheelEvent
-from PyQt6.QtWidgets import QApplication, QScrollArea
+from PyQt6.QtWidgets import QApplication, QFrame, QScrollArea, QVBoxLayout, QWidget
 
 from XBrainLab.ui.core.figure_canvas import OwnedDrawFigureCanvas
+from XBrainLab.ui.styles.theme import Theme
 
 
 class EvaluationChartCanvas(OwnedDrawFigureCanvas):
@@ -114,3 +116,44 @@ class EvaluationChartCanvas(OwnedDrawFigureCanvas):
             self._draw_pending = False
         with suppress(RuntimeError):
             self.draw()
+
+
+def add_chart_placeholder(
+    parent: QWidget, figure: Figure, message: str
+) -> tuple[QVBoxLayout, EvaluationChartCanvas]:
+    """Install the initial figure and its scrollable plot area."""
+    container = QWidget()
+    plot_layout = QVBoxLayout(container)
+    plot_layout.setContentsMargins(0, 0, 0, 0)
+    canvas = EvaluationChartCanvas(figure)
+    axis = figure.add_subplot(111)
+    Theme.apply_matplotlib_dark_theme(figure, ax=axis)
+    axis.text(0.5, 0.5, message, color=Theme.TEXT_SECONDARY, ha="center", va="center")
+    axis.axis("off")
+    plot_layout.addWidget(canvas)
+
+    scroll = QScrollArea()
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(container)
+    layout = QVBoxLayout(parent)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(scroll)
+    return plot_layout, canvas
+
+
+def clear_chart_layout(layout: QVBoxLayout) -> None:
+    """Quiesce painting before a detached canvas can appear as a native window."""
+    while layout.count():
+        item = layout.takeAt(layout.count() - 1)
+        widget = item.widget()
+        if widget is None:
+            continue
+        if isinstance(widget, EvaluationChartCanvas):
+            widget.cancel_pending_draw()
+        widget.setUpdatesEnabled(False)
+        widget.hide()
+        with suppress(RuntimeError):
+            widget.close()
+        widget.setParent(None)
+        widget.deleteLater()

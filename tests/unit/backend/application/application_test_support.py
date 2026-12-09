@@ -27,23 +27,6 @@ from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 THREAD_WATCHDOG_SECONDS = 5.0
 
 
-def _off_class_weighting() -> dict[str, object]:
-    """Return detached record metadata for lightweight TrainRecord test stubs."""
-    return {
-        "requested": {
-            "mode": "off",
-            "custom_class_weights": {},
-            "class_map_fingerprint": None,
-        },
-        "resolved": {
-            "class_names": [],
-            "class_order": [],
-            "class_counts": [],
-            "weights": [],
-        },
-    }
-
-
 def _use_test_raw_factory(
     service: ApplicationService,
     loaded: Raw | dict[str, Raw] | None = None,

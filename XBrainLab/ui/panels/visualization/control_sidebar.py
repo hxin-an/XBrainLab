@@ -28,7 +28,6 @@ from XBrainLab.ui.dialogs.visualization import (
     SaliencySettingDialog,
 )
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
-from XBrainLab.ui.panels.visualization.selection import SaliencySettingsTarget
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
@@ -264,23 +263,20 @@ class ControlSidebar(QWidget):
             )
         dialog_params = self._saliency_dialog_params(query_result)
 
-        reviewed_target = None
-        if reviewed_generation is not None:
-            reviewed_target = self.panel.saliency_settings_target()
-            if (
-                not isinstance(reviewed_target, SaliencySettingsTarget)
-                or reviewed_target.publication_generation != reviewed_generation
-            ):
-                message = (
-                    "Visualization results or the selected run changed. "
-                    "Refresh Visualization, then review Saliency Settings again."
-                )
-                show_warning(
-                    self,
-                    "Review Saliency Settings Again",
-                    message,
-                )
-                return InteractionOutcome.blocked(message)
+        if (
+            reviewed_generation is not None
+            and self.panel.saliency_settings_generation() != reviewed_generation
+        ):
+            message = (
+                "Visualization results or the selected run changed. "
+                "Refresh Visualization, then review Saliency Settings again."
+            )
+            show_warning(
+                self,
+                "Review Saliency Settings Again",
+                message,
+            )
+            return InteractionOutcome.blocked(message)
 
         win = SaliencySettingDialog(
             self,
@@ -294,7 +290,7 @@ class ControlSidebar(QWidget):
                 "The saliency dialog was accepted without an applicable change."
             )
         staged = self.panel.stage_saliency_params(
-            dict(params), reviewed_target=reviewed_target
+            dict(params), reviewed_generation=reviewed_generation
         )
         if staged is False:
             message = (

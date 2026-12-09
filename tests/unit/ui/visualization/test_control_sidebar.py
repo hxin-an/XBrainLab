@@ -18,15 +18,12 @@ from XBrainLab.backend.application import (
     CommandResult,
     ErrorType,
     SaliencyCommand,
-    SaliencyPlanIdentity,
-    SaliencyRunIdentity,
 )
 from XBrainLab.backend.application.capabilities import CommandCapability
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import CommandReviewContext
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.visualization.control_sidebar import ControlSidebar
-from XBrainLab.ui.panels.visualization.selection import SaliencySettingsTarget
 
 # Ensure QApplication exists
 app = QApplication.instance() or QApplication(sys.argv)
@@ -299,15 +296,7 @@ def test_sidebar_set_saliency_stages_for_real_study(qtbot):
         capability=capability,
         publication_generation=29,
     )
-    run_identity = SaliencyRunIdentity(
-        plan=SaliencyPlanIdentity(plan_index=0),
-        run_index=0,
-    )
-    panel.saliency_settings_target.return_value = SaliencySettingsTarget(
-        29,
-        run_identity,
-        "EEGNet",
-    )
+    panel.saliency_settings_generation.return_value = 29
     panel.stage_saliency_params.return_value = True
 
     with (
@@ -340,7 +329,7 @@ def test_sidebar_set_saliency_stages_for_real_study(qtbot):
     assert outcome.status is InteractionStatus.ACCEPTED
     panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_target=SaliencySettingsTarget(29, run_identity, "EEGNet"),
+        reviewed_generation=29,
     )
     mock_warning.assert_not_called()
 
@@ -377,7 +366,7 @@ def test_sidebar_set_saliency_stages_params_without_starting_compute(
     assert command.params is None
     assert mock_execute.call_count == 1
     mock_panel.stage_saliency_params.assert_called_once_with(
-        {"method": "gradient"}, reviewed_target=None
+        {"method": "gradient"}, reviewed_generation=None
     )
     mock_panel.on_update.assert_not_called()
     mock_panel.mark_refresh_dirty.assert_not_called()
@@ -425,7 +414,7 @@ def test_sidebar_set_saliency_uses_query_defaults(
     assert first_command.params is None
     assert mock_execute.call_count == 1
     mock_panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}}, reviewed_target=None
+        {"SmoothGrad": {"nt_samples": 5}}, reviewed_generation=None
     )
 
 
@@ -490,10 +479,6 @@ def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
     sidebar = ControlSidebar(mock_panel)
     qtbot.addWidget(sidebar)
     capability = CommandCapability(command_name="saliency", enabled=True)
-    run_identity = SaliencyRunIdentity(
-        plan=SaliencyPlanIdentity(plan_index=1),
-        run_index=2,
-    )
     query_result = CommandResult.success_result(
         command_name="saliency",
         message="Ready",
@@ -508,11 +493,7 @@ def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
         capability=capability,
         publication_generation=41,
     )
-    mock_panel.saliency_settings_target.return_value = SaliencySettingsTarget(
-        41,
-        run_identity,
-        "EEGNet",
-    )
+    mock_panel.saliency_settings_generation.return_value = 41
     mock_panel.stage_saliency_params.return_value = True
 
     with (
@@ -541,7 +522,7 @@ def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
     assert mock_execute.call_args.kwargs["expected_publication_generation"] == 41
     mock_panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_target=SaliencySettingsTarget(41, run_identity, "EEGNet"),
+        reviewed_generation=41,
     )
 
 
@@ -552,19 +533,11 @@ def test_sidebar_set_saliency_surfaces_selection_change_while_dialog_is_open(
     sidebar = ControlSidebar(mock_panel)
     qtbot.addWidget(sidebar)
     capability = CommandCapability(command_name="saliency", enabled=True)
-    run_identity = SaliencyRunIdentity(
-        plan=SaliencyPlanIdentity(plan_index=0),
-        run_index=0,
-    )
     review_context = CommandReviewContext(
         capability=capability,
         publication_generation=17,
     )
-    mock_panel.saliency_settings_target.return_value = SaliencySettingsTarget(
-        17,
-        run_identity,
-        "EEGNet",
-    )
+    mock_panel.saliency_settings_generation.return_value = 17
     mock_panel.stage_saliency_params.return_value = False
     query_result = CommandResult.success_result(
         command_name="saliency",

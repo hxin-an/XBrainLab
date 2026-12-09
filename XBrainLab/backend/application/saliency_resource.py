@@ -33,6 +33,7 @@ from .resource_guard import (
     ResourceCheckResult,
     ResourcePreflightResult,
     model_activation_factor,
+    read_optional_resource_input,
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
@@ -205,8 +206,8 @@ def estimate_saliency_resources(
     peak_record_attribution_bytes = 0
     method_count = len(selected_methods)
     for index, dataset in enumerate(dataset_list):
-        epoch_data = _call(dataset, "get_epoch_data")
-        data = _call(epoch_data, "get_data") if epoch_data is not None else None
+        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+        data = read_optional_resource_input(epoch_data, "get_data")
         if data is None and epoch_data is not None:
             data = getattr(epoch_data, "data", None)
         shape = _epoch_shape(data, dataset_index=index)
@@ -522,7 +523,7 @@ def _estimate_model_memory(
 ) -> _ModelMemoryEstimate:
     largest_bytes: int | None = None
     for holder in training_plan_holders:
-        records = _call(holder, "get_plans")
+        records = read_optional_resource_input(holder, "get_plans")
         if records is None:
             continue
         try:
@@ -551,8 +552,8 @@ def _estimate_model_memory(
         )
     model_args: dict[str, Any] = {}
     for dataset in datasets:
-        epoch_data = _call(dataset, "get_epoch_data")
-        candidate = _call(epoch_data, "get_model_args")
+        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+        candidate = read_optional_resource_input(epoch_data, "get_model_args")
         if isinstance(candidate, dict):
             model_args = dict(candidate)
             break
@@ -692,16 +693,6 @@ def _gpu_index(option: Any) -> int | None:
     try:
         return None if value is None else int(value)
     except (TypeError, ValueError):
-        return None
-
-
-def _call(obj: Any, method_name: str) -> Any:
-    method = getattr(obj, method_name, None)
-    if not callable(method):
-        return None
-    try:
-        return method()
-    except Exception:
         return None
 
 

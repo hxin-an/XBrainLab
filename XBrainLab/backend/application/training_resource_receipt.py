@@ -9,6 +9,7 @@ from typing import Any
 from .commands import TrainCommand
 from .resource_guard import (
     ResourcePreflightResult,
+    read_optional_resource_input,
 )
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
@@ -111,14 +112,14 @@ def _configuration_fingerprint(
 
 
 def _dataset_descriptor(dataset: Any, *, index: int) -> dict[str, Any]:
-    epoch_data = _safe_call(dataset, "get_epoch_data")
-    data = _safe_call(epoch_data, "get_data")
-    labels = _safe_call(epoch_data, "get_label_list")
+    epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+    data = read_optional_resource_input(epoch_data, "get_data")
+    labels = read_optional_resource_input(epoch_data, "get_label_list")
     return {
         "index": index,
         "type": _type_name(dataset),
         "object_id": id(dataset),
-        "name": _safe_call(dataset, "get_name"),
+        "name": read_optional_resource_input(dataset, "get_name"),
         "revision": _resource_fingerprint_revision(dataset),
         "epoch": {
             "type": _type_name(epoch_data),
@@ -369,16 +370,6 @@ def _preflight_fingerprint(preflight: ResourcePreflightResult) -> str:
             "diagnostics": preflight.diagnostics,
         }
     )
-
-
-def _safe_call(target: Any, method_name: str) -> Any:
-    method = getattr(target, method_name, None)
-    if not callable(method):
-        return None
-    try:
-        return method()
-    except Exception:
-        return None
 
 
 def _safe_int(value: Any) -> int | None:

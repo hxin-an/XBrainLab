@@ -16,7 +16,6 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
-    _off_class_weighting,
     _raw_mock,
 )
 from XBrainLab.backend.application import (
@@ -40,6 +39,7 @@ from XBrainLab.backend.training.record import (
     TrainRecord,
     TrainRecordKey,
 )
+from XBrainLab.backend.training.record.train import _off_class_weighting
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,

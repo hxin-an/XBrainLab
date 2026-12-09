@@ -20,15 +20,6 @@ from XBrainLab.ui.product_language import fold_display_label, run_display_label
 
 
 @dataclass(frozen=True, slots=True)
-class SaliencySettingsTarget:
-    """Immutable result identity reviewed by the saliency settings dialog."""
-
-    publication_generation: int
-    run_identity: SaliencyRunIdentity | SaliencyCrossFoldIdentity
-    model_name: str
-
-
-@dataclass(frozen=True, slots=True)
 class FoldGroup:
     plan_indexes: tuple[int, ...]
     display_name: str
@@ -44,16 +35,8 @@ class _FoldSummary:
 
     @classmethod
     def read(cls, choice: dict) -> _FoldSummary:
-        members = EvaluationCrossFoldIdentity.from_payload(
-            choice.get("identity")
-        ).members
-        identity = SaliencyCrossFoldIdentity(
-            tuple(
-                SaliencyRunIdentity(
-                    SaliencyPlanIdentity(member.plan.plan_index), member.run_index
-                )
-                for member in members
-            )
+        identity = SaliencyCrossFoldIdentity.from_evaluation(
+            EvaluationCrossFoldIdentity.from_payload(choice.get("identity"))
         )
         methods, classes = choice.get("methods", []), choice.get("classes", [])
         if not isinstance(methods, list) or not isinstance(classes, list):

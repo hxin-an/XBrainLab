@@ -19,7 +19,6 @@ import torch
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
-    _off_class_weighting,
     _positive_epoch_data,
     _raw_mock,
     _RecoveryBlockingPlan,
@@ -67,6 +66,7 @@ from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.record import (
     TrainRecord,
 )
+from XBrainLab.backend.training.record.train import _off_class_weighting
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
