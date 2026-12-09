@@ -655,12 +655,6 @@ class MainWindow(QMainWindow):
 
     def open_python_script(self) -> None:
         """Edit Python for this desktop's committed study."""
-        from XBrainLab.scripting.projection import (  # noqa: PLC0415
-            EMPTY_STUDY_MESSAGE,
-        )
-        from XBrainLab.ui.dialogs.python_script_dialog import (  # noqa: PLC0415
-            PythonScriptDialog,
-        )
         from XBrainLab.ui.python_script_run import (  # noqa: PLC0415
             PythonScriptRunController,
         )
@@ -668,25 +662,16 @@ class MainWindow(QMainWindow):
         if self._closing_in_progress:
             return
         if self._python_script_run is not None:
-            self._python_script_run.dialog.raise_()
-            self._python_script_run.dialog.activateWindow()
+            self._python_script_run.raise_dialog()
             return
         renderer = self._ensure_application_publication_renderer()
         if renderer is None:
             return
-        service = renderer.service
-        publication = service.get_view_publication()
-        source, blocker = service.get_python_script_preview()
-        dialog = PythonScriptDialog(
-            source, None if blocker == EMPTY_STUDY_MESSAGE else blocker, self
-        )
-        self._python_script_run = PythonScriptRunController(
-            dialog, service, publication.generation
-        )
-        self._python_script_run.applied.connect(self._show_python_script_result)
-        dialog.finished.connect(self._release_python_script_dialog)
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.open()
+        controller = PythonScriptRunController(self, renderer.service)
+        self._python_script_run = controller
+        controller.applied.connect(self._show_python_script_result)
+        controller.finished.connect(self._release_python_script_dialog)
+        controller.open()
 
     def _show_python_script_result(self, message: str) -> None:
         status_bar = self.statusBar()

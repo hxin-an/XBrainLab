@@ -140,6 +140,7 @@ def test_completed_script_updates_evaluation_and_saliency_in_the_same_window(
     qtbot.addWidget(window)
     window.show()
     window.script_btn.click()
+    qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
     dialog = window._python_script_run.dialog
     workflow = [
         'session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1.5)',

@@ -57,6 +57,15 @@ _SCRIPT_ENCODINGS = {
 }
 
 
+def _choose_file(picker: QFileDialog) -> str | None:
+    try:
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            return next(iter(picker.selectedFiles()), None)
+        return None
+    finally:
+        picker.deleteLater()
+
+
 def _read_python_source(path: Path) -> str:
     if path.suffix.lower() != ".py" or not path.is_file():
         raise ValueError("Choose an existing .py file.")
@@ -291,12 +300,10 @@ class PythonScriptDialog(QDialog):
         picker = QFileDialog(self, "Open Python script")
         picker.setFileMode(QFileDialog.FileMode.ExistingFile)
         picker.setNameFilter("Python scripts (*.py)")
-        try:
-            if picker.exec() != QDialog.DialogCode.Accepted:
-                return
-            path = Path(picker.selectedFiles()[0])
-        finally:
-            picker.deleteLater()
+        selected = _choose_file(picker)
+        if not selected:
+            return
+        path = Path(selected)
 
         try:
             source = _read_python_source(path)
@@ -454,12 +461,9 @@ class PythonScriptDialog(QDialog):
         picker.setNameFilter("Python scripts (*.py)")
         picker.setDefaultSuffix("py")
         picker.selectFile(str(suggested) if suggested else "study.py")
-        try:
-            if picker.exec() != QDialog.DialogCode.Accepted:
-                return
-            destination = picker.selectedFiles()[0]
-        finally:
-            picker.deleteLater()
+        destination = _choose_file(picker)
+        if not destination:
+            return
 
         source = self._active_text()
         try:

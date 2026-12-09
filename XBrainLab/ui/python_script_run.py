@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 
 from XBrainLab.backend.application.errors import (
     ApplicationError,
@@ -14,12 +14,15 @@ from XBrainLab.backend.application.errors import (
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.scripting.execution import ScriptExecutionError, build_script_session
+from XBrainLab.scripting.projection import EMPTY_STUDY_MESSAGE
+from XBrainLab.ui.async_command_runner import context_is_closing
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ask_confirmation
 from XBrainLab.ui.core.worker import PythonThreadWorker
+from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.service import ApplicationService
-    from XBrainLab.ui.dialogs.python_script_dialog import PythonScriptDialog
+    from XBrainLab.ui.main_window import MainWindow
 
 
 def _run_script(
@@ -64,19 +67,63 @@ def _run_script(
 
 
 class PythonScriptRunController(QObject):
-    """Keep a single draft run attached to its originating desktop dialog."""
+    """Own preview and execution for one desktop Script dialog."""
 
     applied = pyqtSignal(str)
+    finished = pyqtSignal()
 
-    def __init__(
-        self, dialog: PythonScriptDialog, service: ApplicationService, generation: int
-    ):
-        super().__init__(dialog)
-        self.dialog = dialog
+    def __init__(self, window: MainWindow, service: ApplicationService):
+        super().__init__(window)
+        self.window = window
+        self.dialog: PythonScriptDialog | None = None
         self.service = service
-        self.generation = generation
+        self.generation = service.get_view_publication().generation
         self._worker: PythonThreadWorker | None = None
-        dialog.run_requested.connect(self.start)
+        self.finished.connect(self.deleteLater)
+
+    def raise_dialog(self) -> None:
+        if self.dialog is not None:
+            self.dialog.raise_()
+            self.dialog.activateWindow()
+
+    def open(self) -> None:
+        self._worker = PythonThreadWorker(
+            self.service.get_python_script_preview, name="XBrainLab Script Preview"
+        )
+        self._worker.signals.result.connect(self._open_preview)
+        self._worker.signals.error.connect(self._preview_failed)
+        try:
+            self._worker.start()
+        except RuntimeError:
+            self._preview_failed()
+
+    @pyqtSlot(tuple)
+    def _preview_failed(self, _error: tuple = ()) -> None:
+        self._open_preview(("", "Could not read the study. Check the application log."))
+
+    @pyqtSlot(object)
+    def _open_preview(self, preview: tuple[str, str]) -> None:
+        self._worker = None
+        if context_is_closing(self.window):
+            self.finished.emit()
+            return
+        source, blocker = preview
+        try:
+            generation = self.service.get_view_publication().generation
+        except RuntimeError:
+            if not self.service.is_closed:
+                raise
+            self.finished.emit()
+            return
+        if generation != self.generation:
+            source, blocker = "", "Updating study. Reopen Python Script in a moment."
+        self.dialog = PythonScriptDialog(
+            source, None if blocker == EMPTY_STUDY_MESSAGE else blocker, self.window
+        )
+        self.dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.dialog.run_requested.connect(self.start)
+        self.dialog.finished.connect(self.finished)
+        self.dialog.open()
 
     @property
     def busy(self) -> bool:
@@ -84,7 +131,7 @@ class PythonScriptRunController(QObject):
 
     @pyqtSlot(str, str)
     def start(self, source: str, filename: str) -> None:
-        if self.busy:
+        if self.busy or self.dialog is None:
             return
         confirmed = False
         try:
@@ -134,6 +181,8 @@ class PythonScriptRunController(QObject):
     @pyqtSlot(object)
     def _complete(self, result: tuple[str, int | None] | str) -> None:
         self._worker = None
+        if self.dialog is None:
+            return
         if isinstance(result, tuple):
             self.dialog.show_run_error(*result)
         else:

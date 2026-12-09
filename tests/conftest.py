@@ -57,6 +57,17 @@ from PyQt6.QtWidgets import QDialog, QMessageBox
 from XBrainLab.platform_paths import user_config_dir
 
 
+@pytest.fixture(scope="session")
+def qapp_cls():
+    """Use the same Qt file dialogs as the standalone desktop in pytest-qt."""
+    from PyQt6.QtWidgets import QApplication
+
+    from XBrainLab.ui.session_window import configure_qt_application_attributes
+
+    configure_qt_application_attributes()
+    return QApplication
+
+
 @pytest.fixture(autouse=True)
 def isolate_product_qt_settings(request, monkeypatch):
     """Keep real Qt serialization, but never use the product's native user store."""

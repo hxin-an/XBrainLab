@@ -53,6 +53,7 @@ def test_python_gui_export_replays_the_signal_in_a_new_interpreter(
                 timeout=30_000,
             )
             window.script_btn.click()
+            qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
             preview = window.findChild(PythonScriptDialog)
             assert preview.isVisible() and preview.export_button.isEnabled(), (
                 preview.status_label.text()
