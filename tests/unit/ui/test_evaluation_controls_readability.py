@@ -63,7 +63,7 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
             ),
         )
 
-    runtime.render = render
+    monkeypatch.setattr(runtime.evaluation_render, "render", render)
     parent = panel_parent
     panel = EvaluationPanel(parent=parent)
     layout = QVBoxLayout(parent)
