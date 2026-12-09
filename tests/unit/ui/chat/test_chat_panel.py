@@ -2059,6 +2059,17 @@ class TestChatPanelInit:
         assert chat_panel.setup_btn.isVisibleTo(chat_panel)
         assert chat_panel.input_field.isEnabled() is False
 
+        # Once the recovery controls are visible, following the transcript
+        # again must keep them in view throughout the update.
+        chat_panel.resize(420, 320)
+        view = chat_panel.transcript_view
+        scrollbar = view.verticalScrollBar()
+        qtbot.waitUntil(lambda: scrollbar.value() == scrollbar.maximum() > 0)
+        positions = []
+        scrollbar.valueChanged.connect(positions.append)
+        view.follow_tail()
+        assert all(position == scrollbar.maximum() for position in positions)
+
     def test_streaming_reflow_follows_tail_only_when_reader_is_at_bottom(
         self,
         chat_controller,

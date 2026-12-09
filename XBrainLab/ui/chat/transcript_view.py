@@ -723,10 +723,6 @@ class ChatTranscriptView(QScrollArea):
         self._applying_tail_scroll = True
         try:
             scroll_bar.setValue(scroll_bar.maximum())
-            latest_bubble = self.latest_message_bubble()
-            if latest_bubble is not None:
-                self.ensureWidgetVisible(latest_bubble, 0, 8)
-                scroll_bar.setValue(scroll_bar.maximum())
         finally:
             self._applying_tail_scroll = False
         if scroll_bar.maximum() > 0 and scroll_bar.value() >= scroll_bar.maximum() - 2:
