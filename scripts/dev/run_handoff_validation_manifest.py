@@ -27,7 +27,6 @@ from scripts.dev.handoff_evidence_recorder import (
 from scripts.dev.handoff_gate_spec import (
     HANDOFF_GATE_SPECS,
     HANDOFF_RELEASE_PROFILES,
-    REQUIRED_HANDOFF_CHECK_IDS,
     handoff_profile_check_ids,
 )
 from scripts.validation.capture_artifacts import (
@@ -132,8 +131,7 @@ def run_handoff_manifest(
         raise HandoffManifestError(
             "Handoff manifest requires a clean full-source identity."
         )
-    execution_plan = _execution_plan_for_profile(release_profile)
-    _validate_fixed_execution_plan(required_check_ids, execution_plan)
+    execution_plan = _execution_plan_for_profile(release_profile, required_check_ids)
     completed: list[str] = []
 
     def record_gate(
@@ -147,7 +145,7 @@ def run_handoff_manifest(
             file=sys.stderr,
             flush=True,
         )
-        record = record_handoff_command(
+        return record_handoff_command(
             repo_root=root,
             evidence_root=output_root,
             section=spec.section,
@@ -163,46 +161,49 @@ def run_handoff_manifest(
             defer_dossier_update=defer_dossier_update,
             release_profile=release_profile,
         )
-        return record
 
-    (
-        serial_gate_ids,
-        deferred_prerequisite_ids,
-        post_regression_lanes,
-        final_gate_ids,
-    ) = execution_plan
-    for check_id in serial_gate_ids:
-        record = record_gate(check_id, defer_dossier_update=False)
-        completed.append(check_id)
-        if not record.get("passed"):
-            return _failed_result(
-                check_id,
-                record=record,
-                completed=completed,
-                required_check_ids=required_check_ids,
-                release_profile=release_profile,
-            )
+    def result(ok: bool, reason: str) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "reason": reason,
+            "completed_check_ids": completed,
+            "required_check_ids": list(required_check_ids),
+            "release_profile": release_profile,
+            "dossier_verified": ok,
+        }
 
-    deferred_records: list[dict[str, Any]] = []
-    for check_id in deferred_prerequisite_ids:
-        record = record_gate(check_id, defer_dossier_update=True)
-        deferred_records.append(record)
-        if not record.get("passed"):
-            break
+    def failed(record: dict[str, Any]) -> dict[str, Any]:
+        reason = record.get("failure_reason") or "gate did not pass"
+        return result(False, f"{record['check_id']}: {reason}")
 
+    def record_serial(check_ids: tuple[str, ...]) -> dict[str, Any] | None:
+        for check_id in check_ids:
+            record = record_gate(check_id, defer_dossier_update=False)
+            completed.append(check_id)
+            if not record.get("passed"):
+                return failed(record)
+        return None
+
+    def record_lane(check_ids: tuple[str, ...]) -> list[dict[str, Any]]:
+        records = []
+        for check_id in check_ids:
+            record = record_gate(check_id, defer_dossier_update=True)
+            records.append(record)
+            if not record.get("passed"):
+                break
+        return records
+
+    serial_gate_ids, prerequisites, post_regression_lanes, final_gate_ids = (
+        execution_plan
+    )
+    failure = record_serial(serial_gate_ids)
+    if failure is not None:
+        return failure
+
+    deferred_records = record_lane(prerequisites)
     if post_regression_lanes and all(
         record.get("passed") for record in deferred_records
     ):
-
-        def record_lane(check_ids: tuple[str, ...]) -> list[dict[str, Any]]:
-            lane_records: list[dict[str, Any]] = []
-            for check_id in check_ids:
-                record = record_gate(check_id, defer_dossier_update=True)
-                lane_records.append(record)
-                if not record.get("passed"):
-                    break
-            return lane_records
-
         with ThreadPoolExecutor(
             max_workers=len(post_regression_lanes),
             thread_name_prefix="handoff-lane",
@@ -222,13 +223,7 @@ def run_handoff_manifest(
     completed.extend(str(record["check_id"]) for record in ordered_deferred)
     for record in ordered_deferred:
         if not record.get("passed"):
-            return _failed_result(
-                str(record["check_id"]),
-                record=record,
-                completed=completed,
-                required_check_ids=required_check_ids,
-                release_profile=release_profile,
-            )
+            return failed(record)
 
     persist_handoff_records(
         repo_root=root,
@@ -242,17 +237,9 @@ def run_handoff_manifest(
         manifest_source_identity=manifest_source_identity,
         release_profile=release_profile,
     )
-    for check_id in final_gate_ids:
-        record = record_gate(check_id, defer_dossier_update=False)
-        completed.append(check_id)
-        if not record.get("passed"):
-            return _failed_result(
-                check_id,
-                record=record,
-                completed=completed,
-                required_check_ids=required_check_ids,
-                release_profile=release_profile,
-            )
+    failure = record_serial(final_gate_ids)
+    if failure is not None:
+        return failure
 
     ok, reason = validate_handoff_dossier(
         repo_root=root,
@@ -267,24 +254,15 @@ def run_handoff_manifest(
     )
     if not ok:
         withdraw_dashboard_latest(output_root)
-    return {
-        "ok": ok,
-        "reason": reason,
-        "completed_check_ids": completed,
-        "required_check_ids": list(required_check_ids),
-        "release_profile": release_profile,
-        "dossier_verified": ok,
-    }
+    return result(ok, reason)
 
 
 def _execution_plan_for_profile(
     profile: str,
+    required: tuple[str, ...],
 ) -> tuple[
     tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...], tuple[str, ...]
 ]:
-    if profile not in HANDOFF_RELEASE_PROFILES:
-        raise HandoffManifestError(f"Unsupported handoff release profile: {profile!r}.")
-    required = handoff_profile_check_ids(profile)
     order = {check_id: index for index, check_id in enumerate(required)}
     replacements = (
         {}
@@ -303,58 +281,17 @@ def _execution_plan_for_profile(
                 "Fixed handoff plan includes an unregistered gate."
             ) from error
 
-    return (
-        replace_ids(_SERIAL_GATE_IDS),
-        replace_ids(_DEFERRED_PREREQUISITE_IDS),
-        tuple(replace_ids(lane) for lane in _POST_REGRESSION_LANES),
-        replace_ids(_FINAL_GATE_IDS),
-    )
-
-
-def _validate_fixed_execution_plan(
-    required_check_ids: tuple[str, ...],
-    execution_plan: tuple[
-        tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...], tuple[str, ...]
-    ],
-) -> None:
-    (
-        serial_gate_ids,
-        deferred_prerequisite_ids,
-        post_regression_lanes,
-        final_gate_ids,
-    ) = execution_plan
-    sequences = (
-        serial_gate_ids,
-        deferred_prerequisite_ids,
-        *post_regression_lanes,
-        final_gate_ids,
-    )
+    serial = replace_ids(_SERIAL_GATE_IDS)
+    prerequisites = replace_ids(_DEFERRED_PREREQUISITE_IDS)
+    lanes = tuple(replace_ids(lane) for lane in _POST_REGRESSION_LANES)
+    final = replace_ids(_FINAL_GATE_IDS)
+    sequences = (serial, prerequisites, *lanes, final)
     planned_ids = tuple(check_id for sequence in sequences for check_id in sequence)
-    if len(planned_ids) != len(set(planned_ids)) or set(planned_ids) != set(
-        required_check_ids
-    ):
+    if len(planned_ids) != len(set(planned_ids)) or set(planned_ids) != set(required):
         raise HandoffManifestError(
             "Fixed handoff execution plan drifted from the required gate registry."
         )
-
-
-def _failed_result(
-    check_id: str,
-    *,
-    record: dict[str, Any],
-    completed: list[str],
-    required_check_ids: tuple[str, ...] = REQUIRED_HANDOFF_CHECK_IDS,
-    release_profile: str = "handoff",
-) -> dict[str, Any]:
-    reason = str(record.get("failure_reason") or "gate did not pass")
-    return {
-        "ok": False,
-        "reason": f"{check_id}: {reason}",
-        "completed_check_ids": completed,
-        "required_check_ids": list(required_check_ids),
-        "release_profile": release_profile,
-        "dossier_verified": False,
-    }
+    return serial, prerequisites, lanes, final
 
 
 def _git_head(repo_root: Path) -> str:
