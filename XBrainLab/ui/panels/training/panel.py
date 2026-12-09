@@ -643,11 +643,9 @@ class TrainingPanel(BasePanel):
     def update_panel(self, *args):
         """Refresh Training and commit a direct render only after success."""
         self._update_panel_content(*args)
-        if self._application_render_ledger.render_in_progress:
-            return
-        publication = self._application_view_publication
-        if publication is not None:
-            self._application_render_ledger.record_rendered(publication)
+        self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def _update_panel_content(self, *args):
         """Update state-changing content from committed application truth."""

@@ -2023,14 +2023,11 @@ class VisualizationPanel(BasePanel):
         if self._application_view_publication is None:
             self._refresh_application_publication()
         self.update_info()
-        if (
-            self._application_render_ledger.render_in_progress
-            or self._application_summary_dirty
-        ):
+        if self._application_summary_dirty:
             return
-        publication = self._application_view_publication
-        if publication is not None:
-            self._application_render_ledger.record_rendered(publication)
+        self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def mark_refresh_dirty(self) -> None:
         """Invalidate cached ApplicationService visualization summaries."""

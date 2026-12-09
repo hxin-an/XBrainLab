@@ -414,12 +414,9 @@ class DatasetPanel(BasePanel):
         del args, kwargs
         if self._update_panel_content() is False:
             return False
-        if self._application_render_ledger.render_in_progress:
-            return True
-        publication = self._application_view_publication
-        if publication is not None:
-            return self._application_render_ledger.record_rendered(publication)
-        return True
+        return self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def _update_panel_content(self) -> bool:
         """Refresh the sidebar and table from committed application truth."""
