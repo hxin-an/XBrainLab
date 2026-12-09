@@ -162,6 +162,8 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
     qtbot.wait(0)
 
     _show_step(dialog, "Match Labels")
+    # Editing a display title must preserve the backend refresh and resume target.
+    dialog._step_titles[dialog.step_stack.currentIndex()] = "Assign classes"
     dialog.scroll_area.ensureWidgetVisible(dialog.rule_label_field_combo)
     select_combo_data(dialog.rule_label_field_combo, "value")
     QTest.mouseClick(dialog.next_button, Qt.MouseButton.LeftButton)

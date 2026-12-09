@@ -955,7 +955,7 @@ class ReviewImportStepMixin(WizardStepHost):
             detail_label.setObjectName("DataImportActionMeta")
             detail_label.setWordWrap(True)
             layout.addWidget(detail_label)
-        if not is_local_review_item and target_step in self._step_titles:
+        if not is_local_review_item and target_step in self._review_target_indices:
             action_row = QHBoxLayout()
             action_row.setContentsMargins(0, 2, 0, 0)
             action_row.addStretch()
@@ -1043,9 +1043,10 @@ class ReviewImportStepMixin(WizardStepHost):
         }.get(target_step, target_step)
 
     def _go_to_review_target(self, target_step: str) -> None:
-        if target_step not in self._step_titles:
+        index = self._review_target_indices.get(target_step)
+        if index is None:
             return
-        self._go_to_step(self._step_titles.index(target_step))
+        self._go_to_step(index)
         self._focus_review_target(target_step)
 
     def _focus_review_target(self, target_step: str) -> None:
@@ -1161,7 +1162,7 @@ class ReviewImportStepMixin(WizardStepHost):
         else:
             self.confirmation_label.setText(self._confirmation_text())
         if hasattr(self, "step_stack"):
-            final_step = self.step_stack.currentIndex() == len(self._step_titles) - 1
+            final_step = self.step_stack.currentIndex() == self.step_stack.count() - 1
             self.confirmation_label.setVisible(
                 final_step and bool(self.confirmation_label.text())
             )

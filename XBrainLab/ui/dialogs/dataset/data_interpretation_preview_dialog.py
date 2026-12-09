@@ -486,6 +486,8 @@ class DataInterpretationPreviewDialog(
 
         source_path = str(self.scan_result.get("source_path", ""))
         self.step_stack = _CurrentStepStackedWidget(self)
+        # Backend validation and resume targets are stable even when titles change.
+        self._review_target_indices: dict[str, int] = {}
         self.step_stack.setObjectName("DataImportWizardSteps")
 
         source_panel, source_panel_layout = self._step_panel()
@@ -539,7 +541,9 @@ class DataInterpretationPreviewDialog(
             self._build_bids_source_card(bids_source_layout)
             source_panel_layout.addWidget(bids_source_card)
         source_panel_layout.addStretch()
-        self.step_stack.addWidget(source_panel)
+        self._review_target_indices["Choose EEG Data"] = self.step_stack.addWidget(
+            source_panel
+        )
 
         attach_panel, attach_panel_layout = self._step_panel()
         self.skip_labels_btn = QPushButton()
@@ -592,7 +596,9 @@ class DataInterpretationPreviewDialog(
         self._refresh_label_source_rows()
         attach_panel_layout.addWidget(label_sources_card)
         attach_panel_layout.addStretch()
-        self.step_stack.addWidget(attach_panel)
+        self._review_target_indices["Load Labels"] = self.step_stack.addWidget(
+            attach_panel
+        )
 
         metadata_panel, metadata_panel_layout = self._step_panel()
         metadata_panel_layout.addWidget(
@@ -654,7 +660,9 @@ class DataInterpretationPreviewDialog(
         metadata_table_layout.addWidget(self.file_tree)
         metadata_panel_layout.addWidget(metadata_table_card)
         metadata_panel_layout.addStretch()
-        self.step_stack.addWidget(metadata_panel)
+        self._review_target_indices["Review Metadata"] = self.step_stack.addWidget(
+            metadata_panel
+        )
 
         label_panel, label_panel_layout = self._step_panel()
         self.match_advanced_toggle = QPushButton("Advanced details")
@@ -729,7 +737,9 @@ class DataInterpretationPreviewDialog(
         self._refresh_label_source_mode()
         self._set_match_advanced_visible(False)
         label_panel_layout.addStretch()
-        self.step_stack.addWidget(label_panel)
+        self._review_target_indices["Match Labels"] = self.step_stack.addWidget(
+            label_panel
+        )
 
         self.confirmation_label = QLabel(self._confirmation_text())
         self.confirmation_label.setObjectName("InterpretationConfirmation")
@@ -764,7 +774,9 @@ class DataInterpretationPreviewDialog(
         self._build_review_import_summary(import_review_layout)
         review_panel_layout.addWidget(self.import_review_card)
         review_panel_layout.addStretch()
-        self.step_stack.addWidget(review_panel)
+        self._review_target_indices["Review and Import"] = self.step_stack.addWidget(
+            review_panel
+        )
 
         self.scroll_area = _StepScrollArea(self)
         self.scroll_area.setObjectName("DataImportStepScrollArea")
@@ -844,11 +856,9 @@ class DataInterpretationPreviewDialog(
     def _apply_initial_step(self) -> None:
         if not self._initial_step or not hasattr(self, "step_stack"):
             return
-        try:
-            index = self._step_titles.index(self._initial_step)
-        except ValueError:
-            return
-        self.step_stack.setCurrentIndex(index)
+        index = self._review_target_indices.get(self._initial_step)
+        if index is not None:
+            self.step_stack.setCurrentIndex(index)
 
     def _panel_header(
         self,
@@ -1406,22 +1416,15 @@ class DataInterpretationPreviewDialog(
             self.accept()
             return
         current = self.step_stack.currentIndex()
-        if (
-            current < len(self._step_titles)
-            and self._step_titles[current] == "Match Labels"
-            and self._label_preview_requires_backend_refresh()
-        ):
-            self._resume_step_after_accept = "Match Labels"
-            self.accept()
-            return
-        if (
-            current < len(self._step_titles)
-            and self._step_titles[current] == "Match Labels"
-            and self._match_labels_need_fresh_review()
-        ):
-            self._resume_step_after_accept = "Review and Import"
-            self.accept()
-            return
+        if current == self._review_target_indices["Match Labels"]:
+            if self._label_preview_requires_backend_refresh():
+                self._resume_step_after_accept = "Match Labels"
+                self.accept()
+                return
+            if self._match_labels_need_fresh_review():
+                self._resume_step_after_accept = "Review and Import"
+                self.accept()
+                return
         self._go_to_step(current + 1)
 
     def _go_previous_step(self) -> None:
@@ -1499,13 +1502,10 @@ class DataInterpretationPreviewDialog(
         """Fit short pages to their content and restore the working height on return."""
         if not self.isVisible() or not hasattr(self, "scroll_area"):
             return
-        title = self._step_titles[self.step_stack.currentIndex()]
-        if title not in {
-            "Choose EEG Data",
-            "Load Labels",
-            "Review Metadata",
-            "Review and Import",
-        }:
+        if (
+            self.step_stack.currentIndex()
+            == self._review_target_indices["Match Labels"]
+        ):
             if self._working_step_height is not None:
                 restore_height = self._working_step_height
                 self._working_step_height = None
@@ -1769,7 +1769,7 @@ class DataInterpretationPreviewDialog(
     def _label_sources_need_rescan_before_matching(self) -> bool:
         if not hasattr(self, "step_stack"):
             return False
-        load_labels_index = self._step_titles.index("Load Labels")
+        load_labels_index = self._review_target_indices["Load Labels"]
         return (
             self.step_stack.currentIndex() == load_labels_index
             and self._label_sources.changed
@@ -2626,7 +2626,7 @@ class DataInterpretationPreviewDialog(
         self._sync_apply_state()
         if (
             not hasattr(self, "step_stack")
-            or self.step_stack.currentIndex() != len(self._step_titles) - 1
+            or self.step_stack.currentIndex() != self.step_stack.count() - 1
         ):
             return
         self._sync_review_status_copy()
@@ -2663,11 +2663,9 @@ class DataInterpretationPreviewDialog(
     def _sync_next_button_state(self) -> None:
         if not hasattr(self, "next_button") or not hasattr(self, "step_stack"):
             return
-        current = self.step_stack.currentIndex()
-        current_title = (
-            self._step_titles[current] if 0 <= current < len(self._step_titles) else ""
-        )
-        if current_title != "Match Labels":
+        if self.step_stack.currentIndex() != self._review_target_indices.get(
+            "Match Labels"
+        ):
             self.next_button.setEnabled(True)
             self.next_button.setToolTip("")
             return

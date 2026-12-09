@@ -182,7 +182,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         self.go_to_load_labels_btn = QPushButton("Go to Load Labels")
         self.go_to_load_labels_btn.setObjectName("DataImportToolButton")
         self.go_to_load_labels_btn.clicked.connect(
-            lambda: self._go_to_step(self._step_titles.index("Load Labels"))
+            lambda: self._go_to_step(self._review_target_indices["Load Labels"])
         )
         action_layout.addWidget(self.go_to_load_labels_btn)
 
