@@ -464,6 +464,7 @@ Each parameters schema describes the complete arguments needed to execute an act
         self, allowed_tools: frozenset[str]
     ) -> tuple[UntrustedContextItem, ...]:
         """Decode internal RAG envelopes and label all other runtime notes."""
+        allowed_decisions = allowed_tools | {MODEL_RESPONSE_TOOL_NAME}
         items: list[UntrustedContextItem] = []
         for note in self.context_notes:
             decoded = decode_untrusted_context(note)
@@ -473,7 +474,6 @@ Each parameters schema describes the complete arguments needed to execute an act
                         if not isinstance(item.data, dict):
                             continue
                         from ..rag.example_policy import (  # noqa: PLC0415
-                            example_decision_name,
                             prompt_example_from_metadata,
                         )
 
@@ -484,8 +484,11 @@ Each parameters schema describes the complete arguments needed to execute an act
                         if "prior_turn" in item.data:
                             metadata["prior_turn"] = item.data["prior_turn"]
                         example = prompt_example_from_metadata(metadata)
-                        if example is None or example_decision_name(metadata) not in (
-                            allowed_tools | {MODEL_RESPONSE_TOOL_NAME}
+                        if example is None:
+                            continue
+                        if (
+                            example["expected_proposal"]["tool_name"]
+                            not in allowed_decisions
                         ):
                             continue
                         items.append(

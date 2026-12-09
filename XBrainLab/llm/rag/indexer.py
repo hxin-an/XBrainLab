@@ -14,7 +14,7 @@ from contextlib import suppress
 from typing import Any, Protocol
 
 from .config import RAGConfig
-from .example_policy import example_decision_name, example_search_text
+from .example_policy import prompt_proposal_from_metadata
 
 try:
     from langchain_core.documents import Document as _Document
@@ -92,11 +92,11 @@ class RAGIndexer:
             }
             if "prior_turn" in item:
                 continue
-            search_text = example_search_text(metadata)
-            if search_text:
+            proposal = prompt_proposal_from_metadata(metadata)
+            if proposal is not None:
                 # Derived from the validated fragment, never a second authority.
-                metadata["decision_name"] = example_decision_name(metadata)
-                docs.append(Document(page_content=search_text, metadata=metadata))
+                metadata["decision_name"] = proposal["tool_name"]
+                docs.append(Document(page_content=content, metadata=metadata))
 
         logger.info("Loaded %s documents from %s", len(docs), json_path)
         return docs
