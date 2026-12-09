@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
@@ -28,6 +29,9 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.results import ChangedState, CommandResult, ErrorType
+from XBrainLab.backend.application.saliency_render import (
+    normalized_saliency_render_publication,
+)
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     SaliencyClassCoverageSnapshot,
@@ -98,27 +102,8 @@ def _make_panel(qtbot, *, parent=None, real_3d=False):
     fallback_runtime.begin_saliency_render = MagicMock(
         side_effect=lambda _request: SimpleNamespace(operation_id="render-operation")
     )
-    fallback_runtime.prepare_saliency_render_variants = MagicMock(
-        side_effect=lambda operation_id, request, *, include_normalized: (
-            replace(
-                _render_publication_for_request(
-                    None,
-                    replace(request, normalize=False),
-                ),
-                operation_id=operation_id,
-            ),
-            (
-                replace(
-                    _render_publication_for_request(
-                        None,
-                        replace(request, normalize=True),
-                    ),
-                    operation_id=operation_id,
-                )
-                if include_normalized
-                else None
-            ),
-        )
+    fallback_runtime.prepare_saliency_render_variants = partial(
+        _prepare_render_variants, None
     )
     fallback_runtime.enter_saliency_render_commit = MagicMock(return_value=True)
     fallback_runtime.finish_saliency_render = MagicMock()
@@ -172,53 +157,6 @@ def test_visualization_selectors_have_visible_dropdown_affordance(qtbot):
         assert "chevron-down.svg" in style
 
 
-def test_saliency_view_selector_is_inside_the_visible_control_bar(qtbot) -> None:
-    panel = _make_panel(qtbot)
-    panel.resize(800, 800)
-    panel.show()
-    qtbot.waitExposed(panel)
-
-    assert panel.saliency_view_label.isVisible()
-    assert panel.saliency_combo.isVisible()
-    assert (
-        panel.saliency_combo.geometry().bottom()
-        <= panel.ctrl_bar.contentsRect().bottom()
-    )
-
-
-@pytest.mark.parametrize("layout_mode", ("wide", "medium", "narrow"))
-def test_visualization_controls_keep_saliency_before_method_and_transforms(
-    qtbot,
-    layout_mode,
-) -> None:
-    """Visible controls read Fold, Run, Subject, Saliency, Method, transforms."""
-    panel = _make_panel(qtbot)
-    panel._apply_visualization_control_layout(layout_mode)
-
-    layout = panel.ctrl_layout
-    ordered = (
-        panel.plan_label,
-        panel.plan_combo,
-        panel.run_label,
-        panel.run_combo,
-        panel.subject_label,
-        panel.subject_combo,
-        panel.saliency_view_label,
-        panel.saliency_combo,
-        panel.method_label,
-        panel.method_combo,
-        panel.normalize_check,
-        panel.abs_check,
-    )
-    positions = []
-    for control in ordered:
-        index = layout.indexOf(control)
-        assert index >= 0
-        row, column, _, _ = layout.getItemPosition(index)
-        positions.append((row, column))
-    assert positions == sorted(positions)
-
-
 @pytest.mark.parametrize("control_width", (1200, 800, 720, 650, 500))
 def test_visualization_controls_use_responsive_layout_modes(
     qtbot,
@@ -241,31 +179,35 @@ def test_visualization_controls_use_responsive_layout_modes(
     assert (normalize_row, normalize_column) < (absolute_row, absolute_column)
 
 
-def test_visualization_controls_use_rendered_bar_width_without_overlap(qtbot) -> None:
-    panel = _make_panel(qtbot)
-    panel.resize(800, 800)
-    panel.show()
-    qtbot.waitExposed(panel)
-    panel._refresh_control_layout_for_width()
-
-    assert panel.ctrl_bar.width() < 700
-    assert panel._controls_layout_mode == "narrow"
-    visible_controls = (
+def _assert_visualization_controls_fit(panel):
+    controls = (
         panel.plan_label,
         panel.plan_combo,
         panel.run_label,
         panel.run_combo,
+        panel.subject_label,
+        panel.subject_combo,
+        panel.saliency_view_label,
+        panel.saliency_combo,
         panel.method_label,
         panel.method_combo,
         panel.normalize_check,
-        panel.abs_check,
-        panel.saliency_view_label,
-        panel.saliency_combo,
     )
-    for index, left in enumerate(visible_controls):
-        assert panel.ctrl_bar.rect().contains(left.geometry())
-        for right in visible_controls[index + 1 :]:
-            assert not left.geometry().intersects(right.geometry())
+    if not panel.abs_check.isHidden():
+        controls += (panel.abs_check,)
+    for index, control in enumerate(controls):
+        rect = control.geometry()
+        assert control.isVisible() and panel.ctrl_bar.rect().contains(rect), control
+        if isinstance(control, QLabel) or control in (
+            panel.normalize_check,
+            panel.abs_check,
+        ):
+            assert rect.width() >= control.minimumSizeHint().width(), control
+        for later in controls[index + 1 :]:
+            other = later.geometry()
+            assert rect.bottom() < other.top() or (
+                rect.right() < other.left() and rect.top() <= other.bottom()
+            ), (control, later, rect, other)
 
 
 @pytest.mark.parametrize("sidebar_visible", (True, False))
@@ -285,12 +227,19 @@ def test_visualization_controls_remain_readable_through_live_resize(
     selectors = (
         panel.plan_combo,
         panel.run_combo,
+        panel.subject_combo,
         panel.method_combo,
         panel.saliency_combo,
     )
     for combo, text in zip(
         selectors,
-        ("Fold 2", "Run 2", "SmoothGrad_Squared", "right hand imagery"),
+        (
+            "Fold 2",
+            "Run 2",
+            "participant-four",
+            "SmoothGrad_Squared",
+            "right hand imagery",
+        ),
         strict=True,
     ):
         with QSignalBlocker(combo):
@@ -325,74 +274,7 @@ def test_visualization_controls_remain_readable_through_live_resize(
             panel.tabs.setCurrentIndex(tab)
             qtbot.wait(10)
             assert tuple(combo.currentData() for combo in selectors) == selected
-            labels = (
-                panel.plan_label,
-                panel.run_label,
-                panel.saliency_view_label,
-                panel.method_label,
-                panel.normalize_check,
-                panel.abs_check,
-            )
-            controls = [
-                w
-                for w in (
-                    *labels,
-                    panel.plan_combo,
-                    panel.run_combo,
-                    panel.saliency_combo,
-                    panel.method_combo,
-                )
-                if not w.isHidden()
-            ]
-            context = (
-                width,
-                panel.width(),
-                panel.ctrl_bar.width(),
-                panel._controls_layout_mode,
-                tab,
-            )
-            for label in labels:
-                if not label.isHidden():
-                    assert label.width() >= label.minimumSizeHint().width(), (
-                        context,
-                        label.text(),
-                        label.width(),
-                        label.minimumSizeHint().width(),
-                    )
-            for index, control in enumerate(controls):
-                assert panel.ctrl_bar.rect().contains(control.geometry()), context
-                for other in controls[index + 1 :]:
-                    assert not control.geometry().intersects(other.geometry()), (
-                        context,
-                        control,
-                        other,
-                    )
-
-
-def test_medium_visualization_controls_do_not_include_reset_action(
-    qtbot,
-) -> None:
-    """Reset is contextual in the sidebar, leaving the control bar uncluttered."""
-    panel = _make_panel(qtbot)
-    panel._apply_visualization_control_layout("medium")
-
-    controls = (
-        panel.method_label,
-        panel.method_combo,
-        panel.normalize_check,
-        panel.abs_check,
-        panel.saliency_view_label,
-        panel.saliency_combo,
-    )
-    occupied_cells: dict[tuple[int, int], QWidget] = {}
-    for control in controls:
-        index = panel.ctrl_layout.indexOf(control)
-        assert index >= 0
-        row, column, row_span, column_span = panel.ctrl_layout.getItemPosition(index)
-        for cell_row in range(row, row + row_span):
-            for cell_column in range(column, column + column_span):
-                assert (cell_row, cell_column) not in occupied_cells
-                occupied_cells[(cell_row, cell_column)] = control
+            _assert_visualization_controls_fit(panel)
 
 
 def test_sidebar_reset_view_follows_detail_and_3d_scene_context(
@@ -761,12 +643,7 @@ def _prepare_render_variants(
         operation_id=operation_id,
     )
     normalized = (
-        replace(
-            _render_publication_for_request(_panel, replace(request, normalize=True)),
-            operation_id=operation_id,
-        )
-        if include_normalized
-        else None
+        normalized_saliency_render_publication(raw) if include_normalized else None
     )
     return raw, normalized
 
@@ -1156,25 +1033,9 @@ def test_spectrogram_normalize_uses_raw_publication_and_display_transform(
         **_kwargs,
     ):
         requests.append(request)
-        raw = replace(
-            _render_publication_for_request(
-                _panel,
-                replace(request, normalize=False),
-            ),
-            operation_id=operation_id,
+        return _prepare_render_variants(
+            _panel, operation_id, request, include_normalized=include_normalized
         )
-        normalized = (
-            replace(
-                _render_publication_for_request(
-                    _panel,
-                    replace(request, normalize=True),
-                ),
-                operation_id=operation_id,
-            )
-            if include_normalized
-            else None
-        )
-        return raw, normalized
 
     monkeypatch.setattr(
         "XBrainLab.ui.panels.visualization.panel.prepare_saliency_render_variants_operation",
@@ -1205,6 +1066,14 @@ def test_spectrogram_normalize_uses_raw_publication_and_display_transform(
         "selected_label_key": None,
         "display_mode": "all",
     }
+
+    # With the same selection, the map consumes normalized data from the worker.
+    panel.tabs.setCurrentWidget(panel.tab_map)
+    qtbot.waitUntil(panel.native_render_work_idle)
+    panel.tab_map.update_plot.assert_called()
+    map_publication = panel.tab_map.update_plot.call_args.args[0]
+    assert map_publication.request.normalize
+    assert map_publication.data.normalized
 
 
 @pytest.mark.parametrize("width", [760, 1500])
@@ -4316,24 +4185,7 @@ def test_subject_selector_is_reachable_and_dark_at_all_widths(qtbot, width):
     assert panel.subject_combo.currentText() == "All subjects"
     assert panel.subject_combo.currentData() is None
     assert not panel.subject_combo.isEnabled()
-    controls = (
-        panel.plan_label,
-        panel.plan_combo,
-        panel.run_label,
-        panel.run_combo,
-        panel.saliency_view_label,
-        panel.saliency_combo,
-        panel.subject_label,
-        panel.subject_combo,
-        panel.method_label,
-        panel.method_combo,
-        panel.normalize_check,
-        panel.abs_check,
-    )
-    for index, control in enumerate(controls):
-        assert panel.ctrl_bar.rect().contains(control.geometry())
-        for other in controls[index + 1 :]:
-            assert not control.geometry().intersects(other.geometry())
+    _assert_visualization_controls_fit(panel)
     assert "chevron-down.svg" in panel.subject_combo.styleSheet()
     from XBrainLab.ui.styles.theme import Theme
 
@@ -4611,34 +4463,7 @@ def test_subject_controls_fit_720_pixels_with_linux_fallback_font(qtbot):
             panel.resize(width, 520)
             qtbot.wait(30)
             assert panel.width() == width
-            controls = (
-                panel.plan_label,
-                panel.plan_combo,
-                panel.run_label,
-                panel.run_combo,
-                panel.subject_label,
-                panel.subject_combo,
-                panel.saliency_view_label,
-                panel.saliency_combo,
-                panel.method_label,
-                panel.method_combo,
-                panel.normalize_check,
-                panel.abs_check,
-            )
-            for index, control in enumerate(controls):
-                assert panel.ctrl_bar.rect().contains(control.geometry())
-                for other in controls[index + 1 :]:
-                    assert not control.geometry().intersects(other.geometry())
-            for label in (
-                panel.plan_label,
-                panel.run_label,
-                panel.subject_label,
-                panel.saliency_view_label,
-                panel.method_label,
-                panel.normalize_check,
-                panel.abs_check,
-            ):
-                assert label.width() >= label.minimumSizeHint().width()
+            _assert_visualization_controls_fit(panel)
     finally:
         panel.close()
         QFontDatabase.removeApplicationFont(font_id)

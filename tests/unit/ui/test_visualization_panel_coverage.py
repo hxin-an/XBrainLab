@@ -291,45 +291,7 @@ def _prepare_variants_from(renderer):
     return prepare
 
 
-def _make_panel(
-    qtbot,
-    *,
-    parent=None,
-):
-    """Create a panel with detached application ports and isolated native views."""
-    application_port = Observable()
-    runtime_port = cast(Any, application_port)
-    runtime_port.get_view_publication = MagicMock(return_value=None)
-    runtime_port.execute = MagicMock(return_value=None)
-    runtime_port.get_saliency_render = MagicMock(return_value=None)
-    _install_owned_render_runtime(runtime_port)
-
-    class _SidebarStub(QWidget):
-        def __init__(self, *args, **kwargs):
-            super().__init__()
-            self.update_info = MagicMock()
-            self.refresh_view_controls = MagicMock()
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.ControlSidebar",
-            _SidebarStub,
-        ),
-        isolated_render_views(),
-    ):
-        from XBrainLab.ui.panels.visualization.panel import VisualizationPanel
-
-        panel = VisualizationPanel(
-            parent=parent,
-            query_port=runtime_port,
-            publication_port=runtime_port,
-            action_port=runtime_port,
-        )
-        qtbot.addWidget(panel)
-    return panel
-
-
-def _make_real_saliency_panel(qtbot, *, application_runtime=None, parent=None):
+def _make_panel(qtbot, *, application_runtime=None, parent=None):
     class _SidebarStub(QWidget):
         def __init__(self, *args, **kwargs):
             super().__init__()
@@ -362,11 +324,13 @@ def _make_real_saliency_panel(qtbot, *, application_runtime=None, parent=None):
 
 @pytest.fixture
 def visualization_panel(qtbot):
-    return _make_panel(qtbot)
+    with isolated_render_views():
+        return _make_panel(qtbot)
 
 
 @pytest.mark.parametrize(
-    "selector_name", ("plan_combo", "run_combo", "method_combo", "saliency_combo")
+    "selector_name",
+    ("plan_combo", "run_combo", "subject_combo", "method_combo", "saliency_combo"),
 )
 @pytest.mark.parametrize("item_count", (2, 50))
 def test_visualization_popup_has_no_white_bands_and_keeps_keyboard_selection(
@@ -459,7 +423,7 @@ def test_overview_class_activation_invalidates_existing_native_binding(qtbot):
             methods=(coverage,),
         )
     )
-    panel = _make_real_saliency_panel(qtbot)
+    panel = _make_panel(qtbot)
     publication = _publish_panel_state(panel, result)
     run_identity = SaliencyRunIdentity(
         plan=SaliencyPlanIdentity(plan_index=0),
@@ -648,7 +612,7 @@ def test_publication_runtime_composes_through_active_real_map_view(qtbot):
             )
 
     runtime = _PublicationRuntime()
-    panel = _make_real_saliency_panel(qtbot, application_runtime=runtime)
+    panel = _make_panel(qtbot, application_runtime=runtime)
 
     previous_canvas = panel.tab_map.canvas
     panel.update_panel()
@@ -770,7 +734,7 @@ def test_real_panel_close_ignores_global_pool_saturation_before_submission(
     ):
         window = MainWindow(MagicMock())
     qtbot.addWidget(window)
-    panel = _make_real_saliency_panel(
+    panel = _make_panel(
         qtbot,
         application_runtime=_PublicationRuntime(),
         parent=window,
@@ -1081,7 +1045,7 @@ def test_panel_native_resource_finalizer_is_idempotent(visualization_panel):
 
 
 def test_real_panel_propagates_3d_native_close_failure_until_verified(qtbot):
-    panel = _make_real_saliency_panel(qtbot)
+    panel = _make_panel(qtbot)
 
     class _RecoverableInteractor(QWidget):
         def __init__(self, parent):
@@ -1159,7 +1123,7 @@ def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
         SaliencyMapWidget,
     )
 
-    panel = _make_real_saliency_panel(qtbot)
+    panel = _make_panel(qtbot)
     result = _visualization_result(
         _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
     )
@@ -1227,7 +1191,7 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 ):
     from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 
-    panel = _make_real_saliency_panel(qtbot)
+    panel = _make_panel(qtbot)
     result = _visualization_result(
         _run_coverage(plan_index=0, run_index=0, model_name="EEGNet"),
     )
@@ -1319,7 +1283,7 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
 def test_shared_saliency_selector_drives_real_3d_worker(qtbot, monkeypatch):
     from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 
-    panel = _make_real_saliency_panel(qtbot)
+    panel = _make_panel(qtbot)
     coverage = SaliencyMethodCoverageSnapshot(
         method="Gradient",
         available=True,

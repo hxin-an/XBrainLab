@@ -1,9 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QAbstractButton,
     QAbstractSpinBox,
     QCheckBox,
     QDialogButtonBox,
@@ -13,6 +11,7 @@ from PyQt6.QtWidgets import (
     QRadioButton,
 )
 
+from tests.unit.ui.button_pixels import button_contains_color
 from XBrainLab.backend.application.epoch_context import build_epoching_context
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.ui.dialogs.dataset import ChannelSelectionDialog
@@ -25,24 +24,6 @@ from XBrainLab.ui.dialogs.preprocess import (
     ResampleDialog,
 )
 from XBrainLab.ui.styles.theme import Theme
-
-
-def _button_contains_color(button: QAbstractButton, color: str) -> bool:
-    image = button.grab().toImage()
-    expected = QColor(color)
-    matching = 0
-    sampled = 0
-    for x in range(4, max(image.width() - 4, 4)):
-        for y in range(4, max(image.height() - 4, 4)):
-            sampled += 1
-            pixel = image.pixelColor(x, y)
-            if (
-                abs(pixel.red() - expected.red()) <= 3
-                and abs(pixel.green() - expected.green()) <= 3
-                and abs(pixel.blue() - expected.blue()) <= 3
-            ):
-                matching += 1
-    return sampled > 0 and matching / sampled >= 0.2
 
 
 def test_channel_selection_dialog(qtbot):
@@ -271,22 +252,22 @@ def test_filtering_switches_show_checked_state_and_preserve_validation(qtbot):
     assert abs(bandpass.width() - notch.width()) <= 1
     assert bandpass.height() == notch.height()
     assert bandpass.height() <= 30
-    assert _button_contains_color(bandpass, Theme.BLUE_PRIMARY)
-    assert not _button_contains_color(notch, Theme.BLUE_PRIMARY)
+    assert button_contains_color(bandpass, Theme.BLUE_PRIMARY)
+    assert not button_contains_color(notch, Theme.BLUE_PRIMARY)
 
     bandpass.click()
     qtbot.waitUntil(lambda: not dialog.ok_button.isEnabled())
     assert not bandpass.isChecked()
     assert not dialog.l_freq_spin.isEnabled()
     assert not dialog.h_freq_spin.isEnabled()
-    assert not _button_contains_color(bandpass, Theme.BLUE_PRIMARY)
+    assert not button_contains_color(bandpass, Theme.BLUE_PRIMARY)
     assert dialog.validation_label.text() == "Enable at least one filter."
 
     notch.click()
     qtbot.waitUntil(lambda: dialog.ok_button.isEnabled())
     assert notch.isChecked()
     assert dialog.notch_mode_combo.isEnabled()
-    assert _button_contains_color(notch, Theme.BLUE_PRIMARY)
+    assert button_contains_color(notch, Theme.BLUE_PRIMARY)
 
 
 def test_filtering_dialog_preserves_values_when_sections_are_disabled(qtbot):
