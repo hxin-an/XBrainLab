@@ -2125,6 +2125,15 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
             release.set()
         qtbot.waitUntil(panel.compute_saliency_btn.isEnabled)
         assert runtime.get_owned_operation(operation_id).phase is expected
+        assert panel.compute_saliency_btn.property("operationPhase") == expected.value
+        assert (
+            panel.saliency_action_title.text() == f"Saliency compute {expected.value}"
+        )
+        if expected is OwnedWorkPhase.CANCELLED:
+            assert (
+                panel.saliency_action_detail.text()
+                == "Saliency computation was cancelled."
+            )
         qtbot.waitUntil(lambda: application_command_registry().active_count(panel) == 0)
         assert not runtime.owned_work.active_snapshots()
         assert panel.method_combo.findText("VarGrad") == -1

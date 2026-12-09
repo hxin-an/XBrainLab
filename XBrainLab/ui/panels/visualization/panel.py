@@ -2429,6 +2429,11 @@ class VisualizationPanel(BasePanel):
             return InteractionOutcome.accepted(result.message)
 
         if result.failed:
+            if result.error_type is ErrorType.CANCELLED:
+                return self._finish_saliency_compute_cancelled(
+                    attempt_key=attempt_key,
+                    current_widget=current_widget,
+                )
             logger.error(
                 "Saliency compute command failed: %s",
                 result.error_message or result.message,
@@ -2554,12 +2559,10 @@ class VisualizationPanel(BasePanel):
             cancel_text="Cancel",
         )
         if not reply:
-            self._finish_saliency_compute_cancelled(
+            return self._finish_saliency_compute_cancelled(
+                message=_SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
                 attempt_key=attempt_key,
                 current_widget=current_widget,
-            )
-            return InteractionOutcome.cancelled(
-                _SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE
             )
 
         if attempt_key is None:
@@ -2634,9 +2637,10 @@ class VisualizationPanel(BasePanel):
     def _finish_saliency_compute_cancelled(
         self,
         *,
+        message: str = "Saliency computation was cancelled.",
         attempt_key: tuple[object, ...] | None,
         current_widget,
-    ) -> None:
+    ) -> InteractionOutcome:
         """Restore the retryable action without presenting cancellation as failure."""
         if hasattr(self, "compute_saliency_btn"):
             self.compute_saliency_btn.setProperty("operationPhase", "cancelled")
@@ -2648,19 +2652,13 @@ class VisualizationPanel(BasePanel):
             self._saliency_compute_attempted.discard(attempt_key)
         if hasattr(self, "saliency_action_bar"):
             self.saliency_action_title.setText("Saliency compute cancelled")
-            self.saliency_action_detail.setText(
-                _SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE
-            )
+            self.saliency_action_detail.setText(message)
             self.saliency_action_bar.setVisible(True)
         self._set_saliency_action_busy(False)
         if current_widget is not None:
-            current_widget.show_message(
-                _SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
-            )
-        show_status_message(
-            self,
-            _SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
-        )
+            current_widget.show_message(message)
+        show_status_message(self, message)
+        return InteractionOutcome.cancelled(message)
 
     def saliency_settings_generation(self) -> int | None:
         """Identify the publication whose selected run or cohort can use settings."""
@@ -3075,6 +3073,7 @@ class VisualizationPanel(BasePanel):
                     )
                 )
                 self._finish_saliency_compute_cancelled(
+                    message=_SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
                     attempt_key=None,
                     current_widget=self._current_saliency_view(),
                 )
