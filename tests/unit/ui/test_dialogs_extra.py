@@ -38,12 +38,14 @@ class TestChannelSelectionDialog:
         return d
 
     def test_accept_none_selected(self, dlg):
+        dlg.show()
         dlg.set_all_checked(False)
         with patch(
             "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.show_warning"
         ) as warning:
             dlg.accept()
 
+        assert dlg.isVisible()
         warning.assert_called_once_with(
             dlg,
             "Warning",

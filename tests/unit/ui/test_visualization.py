@@ -486,29 +486,31 @@ class TestSaliencyMapWidget:
         widget._render_publication_generation = 2
         widget._render_workers[2] = MagicMock()
 
-        with patch.object(widget, "_replace_figure") as replace_figure:
-            widget._consume_render_outcome(
-                _RenderOutcome(
-                    generation=2,
-                    context="saliency map",
-                    publication_generation=1,
-                    figure=old_figure,
-                )
+        original_figure = widget.fig
+        widget._consume_render_outcome(
+            _RenderOutcome(
+                generation=2,
+                context="saliency map",
+                publication_generation=1,
+                figure=old_figure,
             )
-            replace_figure.assert_not_called()
+        )
+        assert widget.fig is original_figure
+        assert widget.canvas.figure is original_figure
 
-            widget._plot_generation = 3
-            widget._render_workers[3] = MagicMock()
-            widget._consume_render_outcome(
-                _RenderOutcome(
-                    generation=3,
-                    context="saliency map",
-                    publication_generation=2,
-                    figure=new_figure,
-                )
+        widget._plot_generation = 3
+        widget._render_workers[3] = MagicMock()
+        widget._consume_render_outcome(
+            _RenderOutcome(
+                generation=3,
+                context="saliency map",
+                publication_generation=2,
+                figure=new_figure,
             )
+        )
 
-        replace_figure.assert_called_once_with(new_figure)
+        assert widget.fig is new_figure
+        assert widget.canvas.figure is new_figure
 
     def test_replace_figure_releases_previous_canvas(self, qtbot):
         from matplotlib.figure import Figure

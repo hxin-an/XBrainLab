@@ -1989,15 +1989,6 @@ def test_close_waits_when_assistant_thread_ownership_is_not_released(main_window
     assert "Assistant is still stopping" in main_window.statusBar().currentMessage()
 
 
-def test_update_info_panel_uses_info_service(main_window):
-    """Shared refresh should update registered AggregateInfoPanel instances."""
-    main_window.info_service = MagicMock()
-
-    main_window.update_info_panel()
-
-    main_window.info_service.notify_all.assert_called_once()
-
-
 def test_main_window_delegates_info_refresh_to_coordinator(mock_study, qtbot):
     """Product MainWindow should not double-subscribe aggregate info refresh."""
     from XBrainLab.ui.components.info_panel import AggregateInfoPanel
@@ -2012,6 +2003,8 @@ def test_main_window_delegates_info_refresh_to_coordinator(mock_study, qtbot):
         data_summary_rows=({"is_raw": True, "n_channels": 22},),
     )
     assert window.info_service.render_publication(publication)
+    panel.update_info(loaded_data_list=[], preprocessed_data_list=[])
+    assert panel.table.item(panel.row_map["Channels"], 1).text() != "22"
     window.update_info_panel()
 
     assert panel.table.item(panel.row_map["EEG files"], 1).text() == "1"
