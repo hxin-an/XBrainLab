@@ -451,7 +451,7 @@ def _parse_delimited_table(
 @contextmanager
 def _open_stable_file(
     path: Path, *, max_file_bytes: int | None = None
-) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+) -> Iterator[tuple[BinaryIO, os.stat_result, int]]:
     path = path.expanduser()
     entry = path.lstat()
     if not stat.S_ISREG(entry.st_mode):
@@ -464,6 +464,7 @@ def _open_stable_file(
         raise ParsedContentTooLargeError(
             f"parsed content source exceeds {max_file_bytes} bytes: {path}"
         )
+    entry_key = observation_key(path, entry)
     descriptor = os.open(
         path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     )
@@ -473,12 +474,13 @@ def _open_stable_file(
             opened = os.fstat(handle.fileno())
             if not stat.S_ISREG(opened.st_mode):
                 raise OSError(f"parsed content source is not a regular file: {path}")
-            yield handle, opened
+            opened_key = observation_key(path, opened, descriptor=handle.fileno())
+            yield handle, opened, opened_key[-1]
             # Some mounted filesystems report different path and descriptor metadata.
             # Each observation must stay stable on its own channel.
-            if observation_key(opened) != observation_key(
-                os.fstat(handle.fileno())
-            ) or observation_key(entry) != observation_key(path.lstat()):
+            if opened_key != observation_key(
+                path, os.fstat(handle.fileno()), descriptor=handle.fileno()
+            ) or entry_key != observation_key(path, path.lstat()):
                 raise OSError(f"parsed content source changed while reading: {path}")
     finally:
         if descriptor >= 0:
@@ -488,7 +490,11 @@ def _open_stable_file(
 def _stable_file_bytes(
     path: Path, *, max_file_bytes: int
 ) -> tuple[bytes, FileObservation]:
-    with _open_stable_file(path, max_file_bytes=max_file_bytes) as (handle, opened):
+    with _open_stable_file(path, max_file_bytes=max_file_bytes) as (
+        handle,
+        opened,
+        change_time_ns,
+    ):
         payload = handle.read(max_file_bytes + 1)
         if len(payload) > max_file_bytes:
             raise ParsedContentTooLargeError(
@@ -497,13 +503,13 @@ def _stable_file_bytes(
         if len(payload) != opened.st_size:
             raise OSError(f"parsed content source changed while reading: {path}")
         probe = content_probe_sha256(io.BytesIO(payload), len(payload))
-        return payload, FileObservation.from_stat(opened, probe)
+        return payload, FileObservation.from_stat(opened, probe, change_time_ns)
 
 
 def _path_identity(path: Path) -> FileObservation:
-    with _open_stable_file(path) as (handle, opened):
+    with _open_stable_file(path) as (handle, opened, change_time_ns):
         probe = content_probe_sha256(handle, opened.st_size)
-        return FileObservation.from_stat(opened, probe)
+        return FileObservation.from_stat(opened, probe, change_time_ns)
 
 
 def _canonical_path(path: Path) -> str:

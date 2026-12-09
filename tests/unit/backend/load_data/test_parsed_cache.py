@@ -31,6 +31,7 @@ from XBrainLab.backend.load_data.resource_reader import (
     AdmittedResourceReader,
     _current_identity,
 )
+from XBrainLab.backend.utils import filesystem_identity
 
 
 @pytest.fixture(autouse=True)
@@ -136,6 +137,8 @@ def test_stable_descriptor_with_different_metadata_is_accepted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Simulate a provider that reports separate path/descriptor tokens in stat.
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     path = tmp_path / "sidecar.json"
     path.write_text('{"Name":"Example"}', encoding="utf-8")
     real_fstat = os.fstat

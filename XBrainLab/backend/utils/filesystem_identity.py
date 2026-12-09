@@ -53,6 +53,8 @@ class _WindowsLastErrorGetter(Protocol):
 
 
 class _MsvcrtApi(Protocol):
+    def get_osfhandle(self, fd: int) -> int: ...
+
     def open_osfhandle(self, handle: int, flags: int) -> int: ...
 
 
@@ -502,6 +504,7 @@ def _open_windows_directory_handle(
     path: Path,
     *,
     prevent_replacement: bool,
+    open_reparse_point: bool = False,
 ) -> _WindowsDirectoryHandle:
     file_read_attributes = 0x0080
     file_traverse = 0x0020
@@ -510,6 +513,7 @@ def _open_windows_directory_handle(
     file_share_delete = 0x0004
     open_existing = 3
     file_flag_backup_semantics = 0x02000000
+    file_flag_open_reparse_point = 0x00200000
 
     kernel32 = _load_windows_dll("kernel32")
     create_file = kernel32.CreateFileW
@@ -536,7 +540,8 @@ def _open_windows_directory_handle(
         share_mode,
         None,
         open_existing,
-        file_flag_backup_semantics,
+        file_flag_backup_semantics
+        | (file_flag_open_reparse_point if open_reparse_point else 0),
         None,
     )
     invalid_handle = ctypes.c_void_p(-1).value
@@ -593,6 +598,66 @@ def _windows_file_information(kernel32: Any, handle: int) -> _ByHandleFileInform
     return information
 
 
+class _FileBasicInformation(ctypes.Structure):
+    _fields_ = (
+        ("creation", ctypes.c_int64),
+        ("access", ctypes.c_int64),
+        ("modified", ctypes.c_int64),
+        ("changed", ctypes.c_int64),
+        ("attributes", wintypes.DWORD),
+    )
+
+
+def filesystem_change_time_ns(
+    path: Path, status: os.stat_result, *, descriptor: int | None = None
+) -> int:
+    """Return a change fingerprint for the inspected entry, including WSL shares."""
+    if not _is_windows():
+        return status.st_ctime_ns
+    if not path.drive:
+        path = path.absolute()
+    if not _is_wsl_share_drive(path.drive):
+        return status.st_ctime_ns
+
+    # The WSL redirector synthesizes the Win32 creation time from Linux times.
+    # The first read alone can change Windows Python's st_ctime (creation time).
+    if descriptor is not None:
+        msvcrt = cast(_MsvcrtApi, importlib.import_module("msvcrt"))
+        return _wsl_handle_change_time(path, status, msvcrt.get_osfhandle(descriptor))
+    handle = _open_windows_directory_handle(
+        path, prevent_replacement=False, open_reparse_point=True
+    )
+    try:
+        return _wsl_handle_change_time(path, status, handle.value)
+    finally:
+        handle.close()
+
+
+def _wsl_handle_change_time(
+    path: Path, status: os.stat_result, native_handle: int
+) -> int:
+    kernel32 = _load_windows_dll("kernel32")
+    entry = _windows_file_information(kernel32, native_handle)
+    try:
+        device, inode = _windows_file_id(kernel32, path, native_handle, entry)
+    except FilesystemIdentityError as exc:
+        raise OSError(f"Cannot establish the identity of {path}.") from exc
+    if (
+        not inode
+        or (device, inode) != (status.st_dev, status.st_ino)
+        or entry.dwFileAttributes & _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise OSError(f"Cannot establish the identity of {path}.")
+    info = _FileBasicInformation()
+    query = kernel32.GetFileInformationByHandleEx
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    if not query(native_handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise _windows_error(_get_windows_last_error())
+    # FILETIME ticks count 100-ns intervals from 1601-01-01 UTC.
+    return (int(info.changed) - 116444736000000000) * 100
+
+
 def _windows_handle_identity(
     path: Path,
     handle: _WindowsDirectoryHandle,
@@ -603,7 +668,15 @@ def _windows_handle_identity(
     information = _windows_file_information(kernel32, handle.value)
     if not information.dwFileAttributes & file_attribute_directory:
         raise NotADirectoryError(str(path))
+    device, file_id = _windows_file_id(kernel32, path, handle.value, information)
+    return FilesystemEntryIdentity(
+        path=_path_key(str(path)), device=device, file_id=file_id
+    )
 
+
+def _windows_file_id(
+    kernel32: Any, path: Path, handle: int, information: _ByHandleFileInformation
+) -> tuple[int, int]:
     get_information_ex = kernel32.GetFileInformationByHandleEx
     get_information_ex.argtypes = (
         wintypes.HANDLE,
@@ -614,7 +687,7 @@ def _windows_handle_identity(
     get_information_ex.restype = wintypes.BOOL
     file_id_information = _FileIdInformation()
     if not get_information_ex(
-        handle.value,
+        handle,
         18,  # FileIdInfo
         ctypes.byref(file_id_information),
         ctypes.sizeof(file_id_information),
@@ -635,9 +708,7 @@ def _windows_handle_identity(
             bytes(file_id_information.file_id.identifier), "little"
         )
         device = int(file_id_information.volume_serial_number)
-    return FilesystemEntryIdentity(
-        path=_path_key(str(path)), device=device, file_id=file_id
-    )
+    return device, file_id
 
 
 def _retain_windows_identity_chain(

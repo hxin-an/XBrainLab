@@ -482,6 +482,7 @@ def _current_identity(path: Path) -> FileObservation:
 
     descriptor: int | None = None
     try:
+        entry_key = observation_key(path, entry_stat)
         descriptor = os.open(
             path,
             os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
@@ -500,12 +501,15 @@ def _current_identity(path: Path) -> FileObservation:
                 )
             if file_stat_key(entry_stat) != file_stat_key(file_stat):
                 raise _identity_changed_while_verifying_error(path)
+            opened_key = observation_key(path, file_stat, descriptor=handle.fileno())
             probe = content_probe_sha256(
                 handle,
                 max(int(file_stat.st_size), 0),
             )
-            finished_stat = os.fstat(handle.fileno())
-        final_entry_stat = path.lstat()
+            finished_key = observation_key(
+                path, os.fstat(handle.fileno()), descriptor=handle.fileno()
+            )
+        final_entry_key = observation_key(path, path.lstat())
     except PreconditionError:
         raise
     except OSError as exc:
@@ -520,12 +524,10 @@ def _current_identity(path: Path) -> FileObservation:
         if descriptor is not None:
             with suppress(OSError):
                 os.close(descriptor)
-    if observation_key(entry_stat) != observation_key(
-        final_entry_stat
-    ) or observation_key(file_stat) != observation_key(finished_stat):
+    if entry_key != final_entry_key or opened_key != finished_key:
         raise _identity_changed_while_verifying_error(path)
     try:
-        identity = FileObservation.from_stat(file_stat, probe)
+        identity = FileObservation.from_stat(file_stat, probe, opened_key[-1])
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise _resource_error(
             code="interpretation_resource_identity_unavailable",

@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import BinaryIO
+
+from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 _PROBE_BYTES = 4096
 
@@ -22,13 +25,15 @@ class FileObservation:
     content_probe_sha256: str
 
     @classmethod
-    def from_stat(cls, value: os.stat_result, probe: str) -> FileObservation:
+    def from_stat(
+        cls, value: os.stat_result, probe: str, change_time_ns: int
+    ) -> FileObservation:
         return cls(
             file_bytes=value.st_size,
             device=value.st_dev,
             inode=value.st_ino,
             mtime_ns=value.st_mtime_ns,
-            ctime_ns=value.st_ctime_ns,
+            ctime_ns=change_time_ns,
             content_probe_sha256=probe,
         )
 
@@ -54,12 +59,15 @@ def file_stat_key(value: os.stat_result) -> tuple[int, int, int, int]:
 
 
 def observation_key(
+    path: Path,
     value: os.stat_result,
+    *,
+    descriptor: int | None = None,
 ) -> tuple[int, int, int, int, int]:
     """Require one observation channel to retain its complete metadata token."""
     return (
         *file_stat_key(value),
-        int(value.st_ctime_ns),
+        filesystem_change_time_ns(path, value, descriptor=descriptor),
     )
 
 

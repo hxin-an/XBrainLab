@@ -12,6 +12,7 @@ from typing import Any
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.exceptions import FileCorruptedError
 from XBrainLab.backend.load_data import label_loader
+from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from .file_observation import FileObservation
 from .path_identity import (
@@ -204,7 +205,9 @@ def _assert_open_identity(
         "device": int(opened.st_dev),
         "inode": int(opened.st_ino),
         "mtime_ns": int(opened.st_mtime_ns),
-        "ctime_ns": int(opened.st_ctime_ns),
+        "ctime_ns": filesystem_change_time_ns(
+            Path(path), opened, descriptor=handle.fileno()
+        ),
     }
     expected = admitted.to_diagnostics()
     changed = [key for key, value in observed.items() if expected[key] != value]

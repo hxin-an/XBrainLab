@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from XBrainLab.backend.application.owned_work import owned_work_checkpoint
+from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from . import bids_dataset_index as bids_index_module
 from .bids_dataset_index import BidsDatasetIndex
@@ -238,15 +239,19 @@ class _ScanBudget:
         key = lexical_path_identity(path)
         try:
             status = path.lstat()
+            observed = (
+                _filesystem_entry_identity(path, status)
+                if stat.S_ISDIR(status.st_mode)
+                else None
+            )
         except OSError:
-            status = None
-        if status is None or not stat.S_ISDIR(status.st_mode):
+            observed = None
+        if observed is None:
             self.warn_once(
                 f"directory-identity:{path}",
                 f"Source scan could not retain directory identity: {path}.",
             )
             return False
-        observed = _filesystem_entry_identity(status)
         retained = self._directory_identities.setdefault(key, observed)
         if retained == observed:
             return True
@@ -264,9 +269,9 @@ class _ScanBudget:
             return False
         try:
             status = path.lstat()
+            return retained == _filesystem_entry_identity(path, status)
         except OSError:
             return False
-        return retained == _filesystem_entry_identity(status)
 
     def revalidate_traversed_directories(self) -> tuple[str, ...]:
         """Return every enumerated directory whose retained contents changed."""
@@ -1028,7 +1033,7 @@ def _admit_discovered_child(
     return resolved
 
 
-def _filesystem_entry_identity(status: os.stat_result) -> tuple[int, ...]:
+def _filesystem_entry_identity(path: Path, status: os.stat_result) -> tuple[int, ...]:
     """Capture substitution and entry-set signals before directory enumeration."""
     return (
         int(status.st_dev),
@@ -1037,7 +1042,7 @@ def _filesystem_entry_identity(status: os.stat_result) -> tuple[int, ...]:
         int(getattr(status, "st_file_attributes", 0) or 0),
         int(status.st_size),
         _stat_time_ns(status, nanoseconds="st_mtime_ns", seconds="st_mtime"),
-        _stat_time_ns(status, nanoseconds="st_ctime_ns", seconds="st_ctime"),
+        filesystem_change_time_ns(path, status),
     )
 
 

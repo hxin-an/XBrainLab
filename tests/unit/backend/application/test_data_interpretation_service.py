@@ -52,6 +52,7 @@ from XBrainLab.backend.load_data.candidate import (
     build_interpretation_candidate,
 )
 from XBrainLab.backend.study import Study
+from XBrainLab.backend.utils import filesystem_identity
 
 
 def test_apply_begin_only_captures_short_state_and_prepare_owns_resources() -> None:
@@ -1953,6 +1954,8 @@ def test_bounded_recipe_fingerprint_accepts_descriptor_path_ctime_skew(
 ) -> None:
     import hashlib
 
+    # This provider exposes change time in stat; WSL exposes it on the handle.
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
     original_fstat = service_module.os.fstat
@@ -1980,6 +1983,8 @@ def test_bounded_recipe_fingerprint_rejects_descriptor_observation_change(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # This provider exposes change time in stat; WSL exposes it on the handle.
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
     original_fstat = service_module.os.fstat
@@ -2017,6 +2022,8 @@ def test_bounded_recipe_fingerprint_rejects_path_observation_change(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # This provider exposes change time in stat; WSL exposes it on the handle.
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda _: False)
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_bytes(b'{"recipe_id":"recipe-1"}')
     original_stat = Path.stat

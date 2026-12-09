@@ -23,6 +23,7 @@ from XBrainLab.backend.load_data import (
 from XBrainLab.backend.load_data.resource_reader import (
     AdmittedResourceReader,
 )
+from XBrainLab.backend.utils import filesystem_identity
 
 
 def _preflight(paths: list[str], monkeypatch: pytest.MonkeyPatch):
@@ -56,6 +57,7 @@ def test_current_identity_allows_stable_path_and_descriptor_channels_with_distin
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """NTFS may report different ctime values for path and descriptor channels."""
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda drive: False)
     path = tmp_path / "recording.set"
     path.write_bytes(b"x" * 32)
     path_stats = iter([_identity_stat(ctime_ns=100), _identity_stat(ctime_ns=100)])
@@ -83,6 +85,7 @@ def test_current_identity_rejects_metadata_change_within_either_observation_chan
     descriptor_ctimes: tuple[int, int],
 ) -> None:
     """A real ctime transition still fails even though channel ctimes may differ."""
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda drive: False)
     path = tmp_path / "recording.set"
     path.write_bytes(b"x" * 32)
     path_stats = iter([_identity_stat(ctime_ns=value) for value in path_ctimes])
@@ -96,6 +99,58 @@ def test_current_identity_rejects_metadata_change_within_either_observation_chan
         data_interpretation_resource_reader._current_identity(path)
 
     assert raised.value.diagnostics["code"] == "interpretation_resource_unavailable"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses live Win32 metadata queries")
+def test_windows_share_first_read_keeps_original_file_and_rejects_replacement(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "labels.tsv"
+    path.write_bytes(b"left\n")
+    # Exercise the redirector's query policy on Windows CI using real handles.
+    # Only the reported creation timestamp is simulated on a normal NTFS drive.
+    monkeypatch.setattr(filesystem_identity, "_is_wsl_share_drive", lambda drive: True)
+    lstat = Path.lstat
+    first = True
+
+    def reported_status(entry):
+        nonlocal first
+        status = lstat(entry)
+        if entry == path and first:
+            first = False
+            return SimpleNamespace(
+                st_dev=status.st_dev,
+                st_ino=status.st_ino,
+                st_mode=status.st_mode,
+                st_size=status.st_size,
+                st_mtime_ns=status.st_mtime_ns,
+                st_ctime_ns=status.st_ctime_ns - 10_000_000,
+                st_file_attributes=status.st_file_attributes,
+            )
+        return status
+
+    with monkeypatch.context() as report:
+        report.setattr(Path, "lstat", reported_status)
+        original = data_interpretation_resource_reader._current_identity(path)
+    assert not first
+    assert data_interpretation_resource_reader._current_identity(path) == original
+    reader = AdmittedResourceReader.from_resource_preflight(
+        [str(path)], _preflight([str(path)], monkeypatch)
+    )
+
+    replacement = tmp_path / "replacement.tsv"
+    replacement.write_bytes(path.read_bytes())
+    os.utime(replacement, ns=(original.mtime_ns, original.mtime_ns))
+    replacement.replace(path)
+    changed = data_interpretation_resource_reader._current_identity(path)
+    assert (changed.file_bytes, changed.content_probe_sha256) == (
+        original.file_bytes,
+        original.content_probe_sha256,
+    )
+    assert changed.inode != original.inode
+    with pytest.raises(PreconditionError) as rejected:
+        reader.assert_unchanged(path, purpose="BIDS events table")
+    assert "inode" in rejected.value.diagnostics["changed_fields"]
 
 
 def test_reader_rejects_same_size_replacement_after_admission(

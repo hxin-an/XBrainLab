@@ -37,6 +37,7 @@ from XBrainLab.backend.load_data.content_identity import (
     assert_review_content_unchanged,
     identity_paths,
 )
+from XBrainLab.backend.load_data.file_observation import observation_key
 from XBrainLab.backend.load_data.path_identity import (
     CanonicalPathIdentityScope,
     lexical_path_identity,
@@ -65,6 +66,7 @@ from XBrainLab.backend.load_data.scan import (
     discover_source_preflight_scope,
     scan_source_path,
 )
+from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from .commands import (
     ApplyInterpretationCommand,
@@ -1699,6 +1701,7 @@ class DataInterpretationCommandService:
             resolved = str(path.resolve(strict=False))
             try:
                 stat = path.stat()
+                changed_ns = filesystem_change_time_ns(path, stat)
             except OSError as exc:
                 entries.append(
                     {
@@ -1714,7 +1717,7 @@ class DataInterpretationCommandService:
                     "status": "available",
                     "size": stat.st_size,
                     "mtime_ns": stat.st_mtime_ns,
-                    "ctime_ns": stat.st_ctime_ns,
+                    "ctime_ns": changed_ns,
                     "device": stat.st_dev,
                     "inode": stat.st_ino,
                 },
@@ -1728,9 +1731,10 @@ class DataInterpretationCommandService:
         digest = hashlib.sha256()
         total = 0
         try:
-            path_before = path.stat()
+            path_before = observation_key(path, path.stat())
             with path.open("rb") as handle:
-                opened = os.fstat(handle.fileno())
+                fd = handle.fileno()
+                opened = observation_key(path, os.fstat(fd), descriptor=fd)
                 while chunk := handle.read(65_536):
                     total += len(chunk)
                     if total > IMPORT_RECIPE_MAX_BYTES:
@@ -1740,8 +1744,8 @@ class DataInterpretationCommandService:
                             file_bytes_is_lower_bound=True,
                         )
                     digest.update(chunk)
-                finished = os.fstat(handle.fileno())
-            path_after = path.stat()
+                finished = observation_key(path, os.fstat(fd), descriptor=fd)
+            path_after = observation_key(path, path.stat())
         except PreconditionError:
             raise
         except OSError as exc:
@@ -1755,22 +1759,12 @@ class DataInterpretationCommandService:
                     },
                 },
             ) from exc
-        observation_fields = (
-            "st_dev",
-            "st_ino",
-            "st_size",
-            "st_mtime_ns",
-            "st_ctime_ns",
-        )
-        object_fields = observation_fields[:-1]
-        if any(
-            getattr(opened, field) != getattr(finished, field)
-            or getattr(path_before, field) != getattr(path_after, field)
-            for field in observation_fields
-        ) or any(
-            getattr(opened, field) != getattr(path_before, field)
-            or getattr(finished, field) != getattr(path_after, field)
-            for field in object_fields
+        # Keep each channel stable, then bind the opened file to the pathname.
+        # A provider can legitimately expose different ctimes on the two channels.
+        if (
+            opened != finished
+            or path_before != path_after
+            or opened[:-1] != path_before[:-1]
         ):
             raise PreconditionError(
                 f"Import recipe changed while it was being identified: {path}.",

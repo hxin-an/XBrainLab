@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 from XBrainLab.backend.application.owned_work import owned_work_checkpoint
+from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from .bids_resources import (
     _bids_filename_entities,
@@ -121,7 +122,7 @@ class _IndexedPathIdentity:
             inode=int(status.st_ino),
             size=int(status.st_size),
             modified_ns=int(status.st_mtime_ns),
-            changed_ns=int(status.st_ctime_ns),
+            changed_ns=filesystem_change_time_ns(path, status),
         )
 
     def still_matches(self) -> bool:
