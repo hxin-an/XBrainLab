@@ -10,6 +10,7 @@ import ntpath
 import os
 import re
 import stat
+import sys
 import unicodedata
 from contextlib import suppress
 from ctypes import wintypes
@@ -639,7 +640,12 @@ def _wsl_handle_change_time(
     kernel32 = _load_windows_dll("kernel32")
     entry = _windows_file_information(kernel32, native_handle)
     try:
-        device, inode = _windows_file_id(kernel32, path, native_handle, entry)
+        # Python 3.11 stat uses the BY_HANDLE volume and file index, even
+        # when the filesystem also exposes a different extended file ID.
+        if sys.version_info < (3, 12):
+            device, inode = _windows_file_index(entry)
+        else:
+            device, inode = _windows_file_id(kernel32, path, native_handle, entry)
     except FilesystemIdentityError as exc:
         raise OSError(f"Cannot establish the identity of {path}.") from exc
     if (
@@ -674,6 +680,11 @@ def _windows_handle_identity(
     )
 
 
+def _windows_file_index(information: _ByHandleFileInformation) -> tuple[int, int]:
+    index = (int(information.nFileIndexHigh) << 32) | int(information.nFileIndexLow)
+    return int(information.dwVolumeSerialNumber), index
+
+
 def _windows_file_id(
     kernel32: Any, path: Path, handle: int, information: _ByHandleFileInformation
 ) -> tuple[int, int]:
@@ -697,12 +708,9 @@ def _windows_file_id(
         # index on this same retained handle, but lacks FileIdInfo.
         if error_code != 50 or not _is_wsl_share_drive(path.drive):
             raise _windows_error(error_code)
-        file_id = (int(information.nFileIndexHigh) << 32) | int(
-            information.nFileIndexLow
-        )
+        device, file_id = _windows_file_index(information)
         if not file_id:
             raise FilesystemIdentityError(f"Directory has no stable file ID: {path}.")
-        device = int(information.dwVolumeSerialNumber)
     else:
         file_id = int.from_bytes(
             bytes(file_id_information.file_id.identifier), "little"
