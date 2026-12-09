@@ -112,6 +112,7 @@ _PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/unit/backend/application/test_import_boundaries.py",
             "tests/unit/backend/application/test_label_resource_admission.py",
             "tests/unit/backend/load_data/test_parsed_cache.py",
+            "tests/unit/backend/load_data/test_resource_reader.py",
             "tests/unit/backend/training/record/test_output_path_policy.py",
             "tests/unit/backend/training/record/test_safe_artifact_store.py",
             "tests/unit/backend/utils/test_filesystem_identity.py",

@@ -2375,6 +2375,13 @@ def test_self_reported_success_cannot_replace_verified_latest(
     payload = {
         "status": "passed",
         "screenshots": {"current": str(current)},
+        "shutdown_snapshot": {
+            "close_attempt_id": "test-close",
+            "application_closed": True,
+            "pre_close_application_idle": True,
+            "pre_close_remaining_workers": 0,
+            "pre_close_remaining_subprocesses": 0,
+        },
         "phases": [],
         "pass_fail_summary": {"passed": True, "failed_checks": []},
     }

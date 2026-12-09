@@ -101,6 +101,7 @@ def test_current_identity_rejects_metadata_change_within_either_observation_chan
     assert raised.value.diagnostics["code"] == "interpretation_resource_unavailable"
 
 
+@pytest.mark.platform_contract
 @pytest.mark.skipif(os.name != "nt", reason="Uses live Win32 metadata queries")
 def test_windows_share_first_read_keeps_original_file_and_rejects_replacement(
     tmp_path, monkeypatch

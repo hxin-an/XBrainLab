@@ -466,14 +466,14 @@ def test_platform_product_gate_includes_braindecode_catalog_runtime() -> None:
     )
 
 
-def test_platform_core_contracts_include_parsed_cache_contract() -> None:
+def test_platform_core_contracts_cover_cache_and_resource_identity() -> None:
     groups = dict(run_tests.PLATFORM_CI_GROUPS)
     core_shards = dict(groups["platform-core-contracts"])
 
-    assert (
-        "tests/unit/backend/load_data/test_parsed_cache.py"
-        in (core_shards["portability-contracts"])
-    )
+    assert {
+        "tests/unit/backend/load_data/test_parsed_cache.py",
+        "tests/unit/backend/load_data/test_resource_reader.py",
+    } <= set(core_shards["portability-contracts"])
 
 
 def test_process_and_launcher_contracts_retain_manual_environment() -> None:
