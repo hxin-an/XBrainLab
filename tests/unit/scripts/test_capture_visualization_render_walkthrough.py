@@ -71,13 +71,16 @@ from XBrainLab.ui.interaction_outcome import InteractionOutcome
 def test_failed_training_preparation_releases_real_service_and_exception_hook(
     qapp, tmp_path, monkeypatch, unexpected
 ) -> None:
-    from XBrainLab.backend import study as study_module
-    from XBrainLab.backend.application import get_application_service
+    services = []
+    get_service = capture_script.get_application_service
 
-    study = study_module.Study()
-    service = get_application_service(study)
+    def observe_service(study):
+        service = get_service(study)
+        services.append(service)
+        return service
+
     original_hook = capture_script.sys.excepthook
-    monkeypatch.setattr(study_module, "Study", lambda: study)
+    monkeypatch.setattr(capture_script, "get_application_service", observe_service)
     monkeypatch.setattr(capture_script, "collect_source_identity", lambda *_a, **_k: {})
     if unexpected:
 
@@ -107,10 +110,11 @@ def test_failed_training_preparation_releases_real_service_and_exception_hook(
             )
             assert payload["status"] == "failed"
             assert payload["failure_reason"] == "Dataset preparation failed."
-        assert service.is_closed
+        assert services and all(service.is_closed for service in services)
         assert capture_script.sys.excepthook is original_hook
     finally:
-        service.close()
+        for service in services:
+            service.close()
         capture_script.sys.excepthook = original_hook
 
 
