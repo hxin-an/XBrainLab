@@ -741,7 +741,20 @@ def test_app_polish_validator_requires_many_row_cell_pixel_evidence(
     )
     assert ok is True, reason
 
-    frame = payload["surface_contracts"][filename]["frame_readiness"]
+    contract = payload["surface_contracts"][filename]
+    for field, invalid, expected in (
+        ("summary_has_data", False, "empty Data Summary"),
+        ("vertical_scroll_maximum", 0, "row scrolling"),
+    ):
+        original = contract[field]
+        contract[field] = invalid
+        ok, reason = _validate_test_evidence(
+            payload, tmp_path, identity, now=generated_at, expected_surfaces=(filename,)
+        )
+        assert not ok and expected in reason
+        contract[field] = original
+
+    frame = contract["frame_readiness"]
     removed_prefixes = (
         "Training History cell row 1:",
         "Training History cell row 2:",

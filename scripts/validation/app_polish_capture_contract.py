@@ -64,6 +64,12 @@ SCREENSHOT_FIELDS = (
 )
 
 
+TRAINING_HISTORY_SCENARIOS = {
+    "training-history-few-rows.png": (2, False),
+    "training-history-many-rows.png": (9, True),
+}
+
+
 def build_app_polish_evidence(
     output_dir: Path,
     *,
@@ -608,65 +614,14 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
         ):
             return False, "BIDS interval/duration Epoch contract is inconsistent."
 
-    training_scenarios = {
-        "training-history-few-rows.png": (2, False),
-        "training-history-many-rows.png": (9, True),
-    }
-    if filename in training_scenarios:
-        expected_rows, expected_running = training_scenarios[filename]
+    if filename in TRAINING_HISTORY_SCENARIOS:
         if contract.get("kind") != "training_history":
             return False, f"Training History contract kind is invalid: {filename}."
-        if _positive_int(contract.get("row_count")) != expected_rows:
-            return False, f"Training History row count is invalid: {filename}."
-        if contract.get("running") is not expected_running:
-            return False, f"Training History running state is invalid: {filename}."
-        statuses = _string_list(contract.get("statuses"))
-        start_enabled = contract.get("start_enabled") is True
-        stop_enabled = contract.get("stop_enabled") is True
-        if expected_running:
-            coherent = "Running" in statuses and not start_enabled and stop_enabled
-        else:
-            coherent = (
-                bool(statuses)
-                and set(statuses) == {"Completed"}
-                and start_enabled
-                and not stop_enabled
-            )
+        reason = training_history_state_error(filename, contract)
+        if reason:
+            return False, reason
+        _, expected_running = TRAINING_HISTORY_SCENARIOS[filename]
         horizontal_scroll = contract.get("horizontal_scroll_maximum")
-        scroll_contract_valid = (
-            isinstance(horizontal_scroll, int)
-            and not isinstance(horizontal_scroll, bool)
-            and horizontal_scroll >= 0
-            and (
-                (
-                    horizontal_scroll == 0
-                    and contract.get("all_columns_visible_without_scroll") is True
-                )
-                or (
-                    horizontal_scroll > 0
-                    and contract.get("horizontal_scroll_visible") is True
-                    and contract.get("all_columns_visible_without_scroll") is False
-                )
-            )
-        )
-        if (
-            not coherent
-            or contract.get("key_columns_fit") is not True
-            or contract.get("all_visible_text_fits") is not True
-            or not scroll_contract_valid
-        ):
-            return (
-                False,
-                f"Training History state contract is inconsistent: {filename}.",
-            )
-        visible_row_capacity = _positive_int(contract.get("visible_row_capacity"))
-        if visible_row_capacity <= 0:
-            return False, f"Training History visible capacity is missing: {filename}."
-        expected_visible_rows = list(range(min(expected_rows, visible_row_capacity)))
-        if contract.get("fully_visible_rows") != expected_visible_rows:
-            return False, f"Training History visible rows are incomplete: {filename}."
-        if contract.get("partially_visible_rows"):
-            return False, f"Training History clips a partial row: {filename}."
         if (
             _button_visual_signature(contract.get("start_visual")) is None
             or _button_visual_signature(contract.get("stop_visual")) is None
@@ -709,6 +664,53 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
         if not required_cell_names <= set(region_names):
             return False, f"Training History cell evidence is incomplete: {filename}."
     return True, ""
+
+
+def training_history_state_error(filename: str, state: Mapping[str, Any]) -> str:
+    """Check the Training History observation at capture and on published readback."""
+    expected_rows, running = TRAINING_HISTORY_SCENARIOS[filename]
+    if _positive_int(state.get("row_count")) != expected_rows:
+        return f"Training History row count is invalid: {filename}."
+    if state.get("running") is not running:
+        return f"Training History running state is invalid: {filename}."
+    if state.get("summary_has_data") is not True:
+        return f"{filename} has a contradictory empty Data Summary."
+    vertical = state.get("vertical_scroll_maximum")
+    if type(vertical) is not int or vertical < 0 or (vertical > 0) != running:
+        return f"{filename} has the wrong row scrolling behavior."
+    statuses = _string_list(state.get("statuses"))
+    expected_status = (
+        "Running" in statuses if running else set(statuses) == {"Completed"}
+    )
+    if (
+        not expected_status
+        or state.get("start_enabled") is not (not running)
+        or state.get("stop_enabled") is not running
+        or state.get("key_columns_fit") is not True
+        or state.get("all_visible_text_fits") is not True
+        or not _training_history_horizontal_scroll_valid(state)
+    ):
+        return f"Training History state contract is inconsistent: {filename}."
+    capacity = _positive_int(state.get("visible_row_capacity"))
+    if capacity <= 0:
+        return f"Training History visible capacity is missing: {filename}."
+    if state.get("fully_visible_rows") != list(range(min(expected_rows, capacity))):
+        return f"Training History visible rows are incomplete: {filename}."
+    if state.get("partially_visible_rows") != []:
+        return f"Training History clips a partial row: {filename}."
+    return ""
+
+
+def _training_history_horizontal_scroll_valid(state: Mapping[str, Any]) -> bool:
+    maximum = state.get("horizontal_scroll_maximum")
+    if type(maximum) is not int or maximum < 0:
+        return False
+    if maximum == 0:
+        return state.get("all_columns_visible_without_scroll") is True
+    return (
+        state.get("horizontal_scroll_visible") is True
+        and state.get("all_columns_visible_without_scroll") is False
+    )
 
 
 def _validate_training_history_visual_pair(

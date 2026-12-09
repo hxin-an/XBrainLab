@@ -49,6 +49,7 @@ from scripts.validation.app_polish_capture_contract import (
     MANIFEST_NAME,
     build_app_polish_evidence,
     load_app_polish_evidence,
+    training_history_state_error,
     validate_app_polish_evidence,
 )
 from scripts.validation.capture_artifacts import (
@@ -1417,41 +1418,9 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
 
     if isinstance(widget, TrainingPanel):
         semantics = _training_history_semantics(widget)
-        expected_running = filename == "training-history-many-rows.png"
-        expected_rows = 9 if expected_running else 2
-        if semantics["row_count"] != expected_rows:
-            raise RuntimeError(f"{filename} has the wrong Training History row count.")
-        if semantics["running"] is not expected_running:
-            raise RuntimeError(f"{filename} has an inconsistent training lifecycle.")
-        if semantics["start_enabled"] is expected_running:
-            raise RuntimeError(f"{filename} has an inconsistent Start Training state.")
-        if semantics["stop_enabled"] is not expected_running:
-            raise RuntimeError(f"{filename} has an inconsistent Stop Training state.")
-        if not semantics["summary_has_data"]:
-            raise RuntimeError(f"{filename} has a contradictory empty Data Summary.")
-        if not semantics["key_columns_fit"]:
-            raise RuntimeError(f"{filename} clips Group, Run, Model, or Status text.")
-        if not semantics["all_visible_text_fits"]:
-            raise RuntimeError(
-                f"{filename} clips Training History header or cell text."
-            )
-        horizontal_scroll = int(semantics["horizontal_scroll_maximum"])
-        if horizontal_scroll > 0 and not semantics["horizontal_scroll_visible"]:
-            raise RuntimeError(f"{filename} hides its required horizontal scrollbar.")
-        expected_visible_rows = list(
-            range(min(expected_rows, widget.history_table.MAX_VISIBLE_ROWS))
-        )
-        if semantics["fully_visible_rows"] != expected_visible_rows:
-            raise RuntimeError(
-                f"{filename} has the wrong fully visible Training History rows."
-            )
-        if semantics["partially_visible_rows"]:
-            raise RuntimeError(f"{filename} clips a partial Training History row.")
-        vertical_scroll = int(semantics["vertical_scroll_maximum"])
-        if (expected_running and vertical_scroll <= 0) or (
-            not expected_running and vertical_scroll != 0
-        ):
-            raise RuntimeError(f"{filename} has the wrong row scrolling behavior.")
+        reason = training_history_state_error(filename, semantics)
+        if reason:
+            raise RuntimeError(reason)
 
     if isinstance(widget, DataSplittingDialog):
         if widget.minimumSizeHint().width() > widget.width():
