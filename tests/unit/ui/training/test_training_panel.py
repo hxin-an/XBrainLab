@@ -78,6 +78,20 @@ def _history_row(*, status="Running", epochs=(0.7,), run_index=0):
     }
 
 
+def test_training_history_requires_a_publication(qtbot):
+    query = MagicMock()
+    panel = TrainingPanel(
+        query_port=query,
+        publication_port=None,
+        action_port=MagicMock(),
+        transient_port=Observable(),
+    )
+    qtbot.addWidget(panel)
+
+    assert panel._history_for_render() is None
+    query.query_training_history.assert_not_called()
+
+
 def test_training_panel_acknowledges_unrelated_publication_without_redraw(qtbot):
     ports = _typed_training_ports()
     panel = _panel(ports)

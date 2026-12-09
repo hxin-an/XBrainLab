@@ -446,22 +446,7 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.btn_back.click()
         qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
 
-    def test_confirm_worker_alive(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = True
-        try:
-            with patch(
-                "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_warning"
-            ):
-                dlg.confirm()
-        finally:
-            dlg.preview_worker.is_alive.return_value = False
-
-    def test_confirm_success(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
-        dlg.timer = MagicMock()
-        dlg.preview_debounce_timer = MagicMock()
+    def test_successful_preview_is_accepted_only_after_worker_finishes(self, dlg):
         dlg._set_preview_state(
             dlg._preview_generation_id,
             "succeeded",
@@ -474,10 +459,26 @@ class TestDataSplittingPreviewDialogSplitters:
                 ),
             ),
         )
-        with patch.object(type(dlg), "accept"):
-            dlg.confirm()
-            dlg.timer.stop.assert_called_once()
-            dlg.preview_debounce_timer.stop.assert_called_once()
+        dlg.preview_worker = MagicMock()
+        dlg.preview_worker.is_alive.return_value = True
+        dlg.show()
+        try:
+            with patch(
+                "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_warning"
+            ) as warning:
+                dlg.confirm()
+            warning.assert_called_once_with(
+                dlg, "Data splitting", "Generating dataset, please wait."
+            )
+            assert dlg.isVisible()
+        finally:
+            dlg.preview_worker.is_alive.return_value = False
+
+        dlg.confirm()
+        assert dlg.result() == dlg.DialogCode.Accepted
+        assert not dlg.isVisible()
+        assert not dlg.timer.isActive()
+        assert not dlg.preview_debounce_timer.isActive()
 
     def test_confirm_without_successful_preview_is_blocked(self, dlg):
         dlg.preview_worker = MagicMock()

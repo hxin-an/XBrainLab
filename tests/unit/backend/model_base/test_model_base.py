@@ -17,11 +17,14 @@ from XBrainLab.backend.model_requirements import minimum_samples_for_model
         if not m.startswith("_") and isinstance(getattr(model_base, m), type)
     ],
 )
-def test_model_base(n_classes, channel, samples, sfreq, model_class_str):
+def test_model_returns_one_score_per_class(
+    n_classes, channel, samples, sfreq, model_class_str
+):
     model_class = getattr(model_base, model_class_str)
     model = model_class(n_classes, channel, samples, sfreq)
-    inputX = torch.randn(1, channel, samples)
-    model(inputX)
+    scores = model(torch.randn(1, channel, samples))
+    assert scores.shape == (1, n_classes)
+    assert torch.isfinite(scores).all()
 
 
 @pytest.mark.parametrize(

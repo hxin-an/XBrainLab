@@ -242,7 +242,6 @@ def agent_mgr(qtbot) -> Any:
         qtbot.addWidget(main_window)
 
         study = MagicMock()
-        study.get_controller.return_value = MagicMock()
         runtime = MagicMock(spec=AssistantRuntimeLifecycle)
         runtime.controller = MockCtrl.return_value
         runtime.initialized = False
@@ -475,10 +474,6 @@ class TestAgentManagerInit:
         finally:
             assert manager.close()
 
-    def test_creates_instance(self, agent_mgr):
-        assert isinstance(agent_mgr, QObject)
-        assert cast(Any, agent_mgr).study is not None
-
     def test_not_initialized_by_default(self, agent_mgr):
         assert not agent_mgr.agent_initialized
 
@@ -496,23 +491,6 @@ class TestAgentManagerInit:
         agent_mgr._assistant_runtime.request_deactivation.assert_called_once_with(
             config
         )
-
-    def test_constructor_does_not_resolve_legacy_study_controllers(self, qtbot):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.components.agent_manager import AgentManager
-
-        main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = MagicMock()
-        qtbot.addWidget(main_window)
-        study = Study()
-        study.get_controller = MagicMock(
-            side_effect=AssertionError("AgentManager must use application ports."),
-        )
-
-        manager = AgentManager(main_window, study)
-
-        study.get_controller.assert_not_called()
-        assert not hasattr(manager, "preprocess_controller")
 
 
 class TestAgentManagerMethods:
@@ -538,10 +516,6 @@ class TestAgentManagerMethods:
         )
         assert statuses == ["Workflow status unavailable · Try again"]
         assert agent_mgr.assistant_status_projection is None
-
-    def test_update_ai_btn_state(self, agent_mgr):
-        agent_mgr.update_ai_btn_state(True)
-        agent_mgr.main_window.ai_btn.setChecked.assert_called()
 
     def test_backend_publication_events_ignore_only_old_or_equal_revisions(
         self,
@@ -2142,24 +2116,6 @@ class TestAgentManagerMethods:
         assert "/private/cache" not in visible
 
     @pytest.mark.parametrize(
-        "raw_status",
-        [
-            "Thinking...",
-            "Executing: create_epoch...",
-            "Waiting for confirmation: train",
-            "Stopping...",
-            "Failed while executing but waiting for confirmation",
-        ],
-    )
-    def test_raw_status_text_cannot_control_workflow_ui(
-        self,
-        agent_mgr,
-        raw_status,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr.on_agent_status_update(raw_status)
-
-    @pytest.mark.parametrize(
         ("activity", "expected_phase", "expected_cancelability"),
         [
             (
@@ -2807,6 +2763,17 @@ class TestAgentManagerMethods:
         assert panel is not None
         panel.set_runtime_state("ready")
         panel.input_field.setText("Continue")
+        for raw_status in (
+            "Thinking...",
+            "Executing: create_epoch...",
+            "Waiting for confirmation: train",
+            "Stopping...",
+            "Failed while executing but waiting for confirmation",
+        ):
+            agent_mgr.on_agent_status_update(raw_status)
+            assert panel.send_btn.text() == "Send"
+            assert panel.send_btn.isEnabled()
+            assert not panel.is_processing
         presentations = []
         original = panel.set_turn_activity
 
@@ -3036,7 +3003,6 @@ class TestAgentManagerMethods:
         main_window.ai_btn = MagicMock()
         qtbot.addWidget(main_window)
         study = MagicMock()
-        study.get_controller.return_value = MagicMock()
         manager = cast(Any, AgentManager(main_window, study))
         manager.retry_local_assistant = MagicMock()
 
@@ -3102,7 +3068,6 @@ class TestAgentManagerMethods:
         main_window.ai_btn = MagicMock()
         qtbot.addWidget(main_window)
         study = MagicMock()
-        study.get_controller.return_value = MagicMock()
         manager = cast(Any, AgentManager(main_window, study))
         manager.init_ui()
         assert manager.chat_dock is not None
@@ -3159,13 +3124,6 @@ class TestAgentManagerMethods:
             "**Assistant unavailable**: The selected local model is missing from "
             "the model cache. Open assistant settings to install or select a model."
         )
-
-    def test_toggle_show(self, agent_mgr):
-        agent_mgr._assistant_runtime.initialized = True
-        agent_mgr.chat_dock = MagicMock()
-        agent_mgr.chat_dock.isVisible.return_value = False
-        agent_mgr.toggle()
-        agent_mgr.chat_dock.show.assert_called()
 
     def test_debug_tool_flow_surfaces_backend_blocked_result(self, qtbot):
         """UI -> agent -> backend command flow reports shared blocked reason."""
