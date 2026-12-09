@@ -1,10 +1,54 @@
 """Isolate native rendering for tests that inspect commands at the panel/view boundary."""
 
 from contextlib import ExitStack, contextmanager
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QWidget
+
+from XBrainLab.backend.application import (
+    ApplicationService,
+    SaliencyRenderData,
+    SaliencyRenderPublication,
+)
+from XBrainLab.backend.application.saliency_render_work import (
+    SaliencyRenderWorkController,
+)
+
+
+def render_data(method="Gradient"):
+    return SaliencyRenderData(
+        method=method,
+        saliency_by_class={0: np.ones((1, 2, 3))},
+        class_map=((0, "left"),),
+        event_ids={"left": 0},
+        channel_names=("C3", "C4"),
+        channel_positions=((-0.04, 0.0, 0.08), (0.04, 0.0, 0.08)),
+        sfreq=128.0,
+        tmin=0.0,
+    )
+
+
+def render_publication(request):
+    return SaliencyRenderPublication(
+        request=request,
+        generation=request.publication_generation,
+        training_generation=4,
+        data=render_data(request.method),
+    )
+
+
+def panel_render_service():
+    """Use application ownership and inject detached data in place of a trained model."""
+    service = cast(Any, ApplicationService())
+    service.get_view_publication = MagicMock(return_value=None)
+    service.get_saliency_render = MagicMock(side_effect=render_publication)
+    service.saliency_render_work = SaliencyRenderWorkController(
+        registry=service.owned_work, publish=service.get_saliency_render
+    )
+    return service
 
 
 class _RenderViewSpy(QWidget):
