@@ -625,6 +625,77 @@ def test_post_load_state_keeps_unproven_placement_blocked_across_projections() -
     assert updated_recipe.validation_decision == "blocked"
 
 
+@pytest.mark.parametrize(
+    ("own_code", "aggregate_only"),
+    [(None, False), ("20", False), (None, True)],
+)
+def test_post_load_recipe_anchor_comes_from_the_recording_that_received_labels(
+    tmp_path, own_code, aggregate_only
+):
+    import mne
+    import numpy as np
+
+    from XBrainLab.backend.dataset.recording import Raw
+
+    first, second = (str(tmp_path / subject / "same.fif") for subject in ("a", "b"))
+    label = str(tmp_path / "external.tsv")
+    state = _state()
+    scan = replace(
+        _scan(state.next_id("scan")), eeg_files=[first, second], label_carriers=[label]
+    )
+    events = [{"event_code": "10", "event_count": 3, "file_counts": {first: 3}}]
+    if own_code:
+        events.append(
+            {"event_code": own_code, "event_count": 3, "file_counts": {second: 3}}
+        )
+    evidence = {"candidate_label_events": events}
+    if aggregate_only:
+        del events[0]["file_counts"]
+    else:
+        evidence["scanned_files"] = scan.eeg_files
+    candidate = replace(
+        _candidate(scan, state.next_id("candidate")), internal_event_preview=evidence
+    )
+    state.record_scan(scan)
+    state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
+    applied = _applied(state, candidate)
+    state.record_applied(applied)
+    state.record_recipe(_recipe(state, applied), recipe_path=None)
+    recording = Raw(
+        second,
+        mne.io.RawArray(
+            np.zeros((1, 50)), mne.create_info(["Cz"], 10, "eeg"), verbose=False
+        ),
+    )
+    recording.set_event(
+        np.array([[1, 0, 1], [2, 0, 2], [3, 0, 1]]), {"left": 1, "right": 2}
+    )
+    plan = LabelImportPlan(
+        target_indices=[1],
+        label_paths=[label],
+        mapping={1: "left", 2: "right"},
+        file_mapping={second: label},
+        mode="sequence",
+    )
+    state.record_label_import_for_recipe(
+        plan=plan,
+        mode="sequence",
+        target_files=[recording],
+        file_mapping=plan.file_mapping,
+        selected_event_names=None,
+        success_count=1,
+    )
+    recipe = state.checkpoint_session_state().recipe
+    assert recipe is not None
+    output = tmp_path / "reviewed.json"
+    recipe.write_json(str(output))
+    [carrier] = load_import_recipe(str(output)).label_carrier_plan
+    assert carrier["selected_target_files"] == [second]
+    assert carrier["selected_target_event_codes"] == ([own_code] if own_code else [])
+    # Without matching evidence the previously reviewed anchor survives.
+    assert carrier["selected_anchor"] == (own_code or "onset")
+
+
 def test_post_load_anchor_preserves_explicit_cue_onset_and_only_defaults_when_omitted() -> (
     None
 ):

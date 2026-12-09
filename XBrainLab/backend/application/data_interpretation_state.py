@@ -30,6 +30,7 @@ from XBrainLab.backend.load_data.path_identity import (
 )
 from XBrainLab.backend.load_data.placement import (
     annotate_label_carrier_placements,
+    event_counts_for_recordings,
     placement_blocked_reasons,
     placement_confirmation_items,
 )
@@ -624,6 +625,7 @@ class DataInterpretationSessionState:
             imported_carrier_plan = self._bind_inferred_target_events(
                 imported_carrier_plan,
                 candidate.internal_event_preview,
+                candidate.selected_eeg_files,
             )
         replace_skipped_label_truth = bool(applied.skip_labels)
         superseded_carriers = (
@@ -647,6 +649,7 @@ class DataInterpretationSessionState:
             updated_carrier_plan = annotate_label_carrier_placements(
                 updated_carrier_plan,
                 candidate.internal_event_preview,
+                candidate.selected_eeg_files,
             )
         updated_event_roles = self._post_load_event_roles(applied, candidate)
         updated_class_map = class_map or dict(applied.class_map)
@@ -1496,6 +1499,7 @@ class DataInterpretationSessionState:
     def _bind_inferred_target_events(
         carrier_plan: list[dict[str, Any]],
         internal_event_preview: dict[str, Any],
+        selected_files: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         rows = [
             dict(item)
@@ -1506,9 +1510,9 @@ class DataInterpretationSessionState:
         if not rows:
             return [dict(item) for item in carrier_plan]
 
-        event_codes = [
-            str(row.get("event_code") or row.get("code") or "").strip() for row in rows
-        ]
+        scanned_files = (
+            internal_event_preview.get("scanned_files") or selected_files or []
+        )
         result: list[dict[str, Any]] = []
         for plan in carrier_plan:
             item = dict(plan)
@@ -1524,56 +1528,28 @@ class DataInterpretationSessionState:
             if not isinstance(label_rows, int) or label_rows <= 0 or not targets:
                 result.append(item)
                 continue
-            target_totals = [
-                sum(
-                    DataInterpretationSessionState._event_count_for_target(
-                        row,
-                        target,
-                        target_count=len(targets),
+            totals = dict.fromkeys(targets, 0)
+            event_codes = []
+            for row in rows:
+                counts = event_counts_for_recordings(row, targets, scanned_files)
+                if (
+                    "file_counts" not in row
+                    and len(targets) == 1
+                    and (not scanned_files or scanned_files == targets)
+                    and isinstance(row.get("event_count"), int)
+                ):
+                    counts = {targets[0]: row["event_count"]}
+                if any(counts.values()):
+                    event_codes.append(
+                        str(row.get("event_code") or row["code"]).strip()
                     )
-                    for row in rows
-                )
-                for target in targets
-            ]
-            if target_totals and all(total == label_rows for total in target_totals):
+                    for target, count in counts.items():
+                        totals[target] += count
+            if event_codes and all(total == label_rows for total in totals.values()):
                 item["selected_target_event_codes"] = event_codes
                 item["selected_anchor"] = event_codes[0]
             result.append(item)
         return result
-
-    @staticmethod
-    def _event_count_for_target(
-        row: dict[str, Any],
-        target_path: str,
-        *,
-        target_count: int,
-    ) -> int:
-        file_counts = row.get("file_counts")
-        if isinstance(file_counts, Mapping):
-            target_key = DataInterpretationSessionState._label_path_key(target_path)
-            normalized_counts = {
-                DataInterpretationSessionState._label_path_key(path): count
-                for path, count in file_counts.items()
-            }
-            count = normalized_counts.get(target_key)
-            if isinstance(count, int):
-                return count
-            if target_count == 1:
-                basename_matches = [
-                    value
-                    for path, value in file_counts.items()
-                    if Path(str(path)).name == Path(target_path).name
-                    and isinstance(value, int)
-                ]
-                if len(basename_matches) == 1:
-                    return basename_matches[0]
-            return 0
-        event_count = row.get("event_count")
-        return (
-            int(event_count)
-            if target_count == 1 and isinstance(event_count, int)
-            else 0
-        )
 
     @staticmethod
     def _post_load_label_choices(

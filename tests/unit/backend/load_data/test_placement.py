@@ -178,6 +178,38 @@ def test_shared_carrier_scopes_duplicate_basenames_by_full_target_path(
     }
 
 
+@pytest.mark.parametrize(
+    ("evidence", "scope", "ready"),
+    [
+        ("first", ["first", "second"], False),
+        ("bare", ["first", "second"], False),
+        ("bare", ["second"], True),
+        ("second", ["first", "second"], True),
+    ],
+)
+def test_review_uses_only_the_selected_recordings_event_counts(
+    tmp_path, evidence, scope, ready
+):
+    paths = {name: str(tmp_path / name / "session.fif") for name in ("first", "second")}
+    source = "session.fif" if evidence == "bare" else paths[evidence]
+    carrier = {
+        "selected_target_files": [paths["second"]],
+        "selected_target_event_codes": ["10"],
+        "placement_method": "eeg_event",
+        "label_row_count": 3,
+    }
+    preview = {
+        "scanned_files": [paths[key] for key in scope],
+        "candidate_label_events": [
+            {"event_code": "10", "event_count": 3, "file_counts": {source: 3}}
+        ],
+    }
+    [reviewed] = annotate_label_carrier_placements([carrier], preview)
+    review = reviewed["placement_review"]
+    assert review["status"] == ("ready" if ready else "needs_review")
+    assert review["selected_eeg_events"] == (3 if ready else None)
+
+
 def test_committed_event_order_placement_uses_applied_scope_when_preview_was_skipped(
     tmp_path: Path,
 ) -> None:

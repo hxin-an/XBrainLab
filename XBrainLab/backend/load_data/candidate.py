@@ -491,6 +491,7 @@ def build_interpretation_candidate(
     label_carrier_plan = _annotate_label_carrier_placements(
         label_carrier_plan,
         internal_event_preview,
+        selected_files,
     )
     for plan in label_carrier_plan:
         if error := timing_errors.get(plan["path"]):

@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .path_identity import resolved_path_identity
+from .pairing import reviewed_target_paths
+from .path_identity import bind_file_choices, path_basename, resolved_path_identity
 
 
 @dataclass(frozen=True)
@@ -23,14 +24,16 @@ class _AppliedEventScope:
 def annotate_label_carrier_placements(
     label_carrier_plan: list[dict[str, Any]],
     internal_event_preview: dict[str, Any],
+    selected_files: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Attach method-specific placement evidence to every label carrier plan."""
     event_rows = _event_rows(internal_event_preview)
+    scanned_files = internal_event_preview.get("scanned_files") or selected_files or []
     result: list[dict[str, Any]] = []
     for carrier in label_carrier_plan:
         item = dict(carrier)
         reviews = {
-            "eeg_event": _eeg_event_order_review(item, event_rows),
+            "eeg_event": _eeg_event_order_review(item, event_rows, scanned_files),
             "time_field": _time_field_review(item),
             "interval": _interval_review(item),
             "event_code": _event_code_review(item, event_rows),
@@ -99,6 +102,7 @@ def _is_trial_order_placement(carrier: dict[str, Any]) -> bool:
 def _eeg_event_order_review(
     carrier: dict[str, Any],
     event_rows: list[dict[str, Any]],
+    scanned_files: list[str],
 ) -> dict[str, Any]:
     label_rows = _positive_int(carrier.get("label_row_count"))
     target_codes = _target_event_codes(carrier)
@@ -234,6 +238,7 @@ def _eeg_event_order_review(
     event_count, scoped_event_counts = _event_scope_for_carrier(
         [event for _code, event in events if event is not None],
         carrier,
+        scanned_files,
     )
     review["selected_eeg_events"] = event_count
     if scoped_event_counts:
@@ -708,26 +713,20 @@ def _event_count(row: dict[str, Any]) -> int | None:
 def _event_scope_for_carrier(
     rows: list[dict[str, Any]],
     carrier: dict[str, Any],
+    scanned_files: list[str] | None = None,
 ) -> tuple[int | None, dict[str, int]]:
     """Return one per-target event scope for a carrier replayed across files."""
     if not rows:
         return None, {}
     explicit_targets = _selected_target_file_identities(carrier)
     if explicit_targets:
-        counts_by_target: dict[str, int] = {}
-        for target_path in explicit_targets:
-            target_total = 0
-            for row in rows:
-                file_counts = _dict(row.get("file_counts"))
-                value = _target_file_count(
-                    file_counts,
-                    target_path=target_path,
-                    all_target_paths=explicit_targets,
-                )
-                if value is None:
-                    return None, {}
-                target_total += value
-            counts_by_target[target_path] = target_total
+        counts_by_target = dict.fromkeys(explicit_targets, 0)
+        for row in rows:
+            counts = event_counts_for_recordings(row, explicit_targets, scanned_files)
+            if counts.keys() != counts_by_target.keys():
+                return None, {}
+            for target, value in counts.items():
+                counts_by_target[target] += value
         distinct_counts = set(counts_by_target.values())
         event_count = next(iter(distinct_counts)) if len(distinct_counts) == 1 else None
         return event_count, counts_by_target
@@ -877,34 +876,35 @@ def _selected_target_file_identities(carrier: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(targets))
 
 
-def _target_file_count(
-    file_counts: dict[str, Any],
-    *,
-    target_path: str,
-    all_target_paths: list[str],
-) -> int | None:
-    direct = _positive_int(file_counts.get(target_path))
-    if direct is not None:
-        return direct
-
-    normalized_target = _path_identity(target_path)
-    normalized_matches = [
-        value
-        for path, value in file_counts.items()
-        if _path_identity(path) == normalized_target
-    ]
-    if len(normalized_matches) == 1:
-        return _positive_int(normalized_matches[0])
-
-    target_name = Path(target_path).name
-    if sum(Path(path).name == target_name for path in all_target_paths) != 1:
-        return None
-    basename_matches = [
-        value for path, value in file_counts.items() if Path(path).name == target_name
-    ]
-    if len(basename_matches) == 1:
-        return _positive_int(basename_matches[0])
-    return None
+def event_counts_for_recordings(
+    row: dict[str, Any],
+    targets: list[str],
+    scanned_files: list[str] | None,
+) -> dict[str, int]:
+    """Bind per-file evidence inside the scan; bare legacy keys must be unique."""
+    raw = _dict(row.get("file_counts"))
+    if not raw:
+        return {}
+    if scanned_files:
+        scope = scanned_files
+    else:
+        # Older previews omit the scan list. Both the requested targets and the
+        # available evidence identify which full paths share the same basename.
+        scope = (
+            list(
+                dict.fromkeys(
+                    path for path in [*targets, *raw] if path != path_basename(path)
+                )
+            )
+            or targets
+        )
+    counts = bind_file_choices(raw, scope)
+    resolved = reviewed_target_paths(targets, scope)
+    return {
+        target: count
+        for target, path in resolved.items()
+        if (count := _positive_int(counts.get(path))) is not None
+    }
 
 
 def _path_identity(path: Any) -> str:
