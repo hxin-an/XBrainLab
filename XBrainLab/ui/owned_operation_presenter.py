@@ -123,10 +123,3 @@ class OwnedOperationPresenter(QObject):
         self._cancel_button.setVisible(not self._hide_when_idle)
         self._active_operation_id = None
         self.terminal.emit(operation_id, phase)
-
-    def abandon(self) -> None:
-        """Stop presentation during widget teardown without cancelling work."""
-        self._timer.stop()
-        self._active_operation_id = None
-        self._cancel_button.setVisible(not self._hide_when_idle)
-        self._cancel_button.setEnabled(False)

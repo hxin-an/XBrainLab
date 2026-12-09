@@ -6,6 +6,7 @@ import gc
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -3550,14 +3551,24 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(
 @pytest.mark.parametrize(
     ("confirm", "expected_terminal", "expected_status"),
     [
-        (True, InteractionCompletionStatus.COMPLETED, "ok"),
-        (False, InteractionCompletionStatus.CANCELLED, "Dataset import cancelled"),
+        pytest.param(True, None, "ok", id="standalone-gui-approval"),
+        pytest.param(
+            True, InteractionCompletionStatus.COMPLETED, "ok", id="handoff-approval"
+        ),
+        pytest.param(
+            False,
+            InteractionCompletionStatus.CANCELLED,
+            "Dataset import cancelled",
+            id="handoff-decline",
+        ),
     ],
 )
 def test_apply_warning_transfers_only_confirmed_receipt_and_settles_once(
     qtbot, monkeypatch, confirm, expected_terminal, expected_status
 ):
-    handler = _real_study_dataset_handler(qtbot)
+    _window, handler, status = _visible_apply_handler(qtbot)
+    messages = []
+    status.messageChanged.connect(messages.append)
     commands = []
     terminal = []
     expected_receipt = "handoff-receipt"
@@ -3576,28 +3587,30 @@ def test_apply_warning_transfers_only_confirmed_receipt_and_settles_once(
     monkeypatch.setattr(
         modal_presentation, "ask_confirmation", lambda *_args, **_kwargs: confirm
     )
-    status = MagicMock()
-    monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
-    completion = InteractionCompletionSession(
-        request_id="handoff-apply",
-        command_name="scan_source",
-        on_terminal=terminal.append,
-    )
+    scope = nullcontext()
+    if expected_terminal is not None:
+        completion = InteractionCompletionSession(
+            request_id="handoff-apply",
+            command_name="scan_source",
+            on_terminal=terminal.append,
+        )
+        scope = bind_interaction_completion(completion)
 
-    with bind_interaction_completion(completion):
+    with scope:
         outcome = handler._data_interpretation._apply_interpretation_async(
             _review_state(),
             {"confirmed": True, "save_recipe": False},
         )
     assert outcome.status is InteractionStatus.ACCEPTED
     qtbot.waitUntil(
-        lambda: bool(terminal)
+        lambda: status.currentMessage() == expected_status
         and application_command_registry().active_count(handler.panel) == 0
     )
-    [finished] = terminal
-    assert finished.status is expected_terminal
-    assert ("ok" if confirm else "cancelled") in finished.message.lower()
-    status.assert_called_once_with(expected_status)
+    if expected_terminal is not None:
+        [finished] = terminal
+        assert finished.status is expected_terminal
+        assert ("ok" if confirm else "cancelled") in finished.message.lower()
+    assert messages == [expected_status]
     assert commands == (
         [(False, None), (True, expected_receipt)] if confirm else [(False, None)]
     )
