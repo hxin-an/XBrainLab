@@ -110,11 +110,6 @@ def resolve_data_path(data_root: Path, value: str) -> Path:
     return target
 
 
-def file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def resolve_case_manifest(row: dict[str, Any], data_root: Path) -> dict[str, Any]:
     binding = row.get("case_manifest")
     if not isinstance(binding, dict):

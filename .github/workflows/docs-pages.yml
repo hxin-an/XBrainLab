@@ -20,6 +20,7 @@ on:
       - "scripts/validation/capture_artifacts.py"
       - "scripts/validation/moabb_ui_evidence/contract.py"
       - "scripts/validation/moabb_user_journeys/registry.py"
+      - "scripts/validation/moabb_user_journeys/storage.py"
       - "XBrainLab/backend/utils/filesystem_identity.py"
       - "scripts/validation/moabb_user_journeys/data/moabb-datasets-v1.json"
       - "tests/unit/scripts/test_user_site_evidence_publication.py"

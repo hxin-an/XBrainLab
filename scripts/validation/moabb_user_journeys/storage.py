@@ -157,36 +157,50 @@ def validate_cached_file(item: dict[str, Any]) -> dict[str, Any]:
         raise FileNotFoundError(f"Cached dataset file is missing: {path}")
     actual_size = path.stat().st_size
     expected_size = int(item["size_bytes"])
-    if actual_size != expected_size:
-        raise ValueError(
-            f"Cached size mismatch for {path.name}: expected {expected_size}, got {actual_size}"
-        )
-    _validate_checksum(path, item["checksum"])
-    return {
-        "path": str(path.resolve()),
-        "url": item["url"],
-        "size_bytes": actual_size,
-        "expected_checksum": dict(item["checksum"]),
-        "sha256": _hash_file(path, "sha256"),
-    }
 
+    def check_size(observed: int) -> None:
+        if observed != expected_size:
+            raise ValueError(
+                f"Cached size mismatch for {path.name}: expected {expected_size}, got {observed}"
+            )
 
-def _validate_checksum(path: Path, checksum: dict[str, str]) -> None:
+    check_size(actual_size)
+    checksum = item["checksum"]
     algorithm = str(checksum["algorithm"]).casefold()
+    measured_size, sha256, actual = source_file_digests(path, algorithm)
+    check_size(measured_size)
     expected = str(checksum["value"]).casefold()
-    actual = _hash_file(path, algorithm)
     if actual != expected:
         raise ValueError(
             f"Checksum mismatch for {path.name}: expected {algorithm}:{expected}, got {actual}"
         )
+    return {
+        "path": str(path.resolve()),
+        "url": item["url"],
+        "size_bytes": measured_size,
+        "expected_checksum": dict(item["checksum"]),
+        "sha256": sha256,
+    }
 
 
-def _hash_file(path: Path, algorithm: str) -> str:
-    digest = hashlib.new(algorithm)
-    with path.open("rb") as handle:
-        while chunk := handle.read(CHUNK_SIZE):
-            digest.update(chunk)
-    return digest.hexdigest()
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def source_file_digests(path: Path, source_algorithm: str) -> tuple[int, str, str]:
+    """Count the bytes shared by the evidence and source digests."""
+    sha256 = hashlib.sha256()
+    secondary = None if source_algorithm == "sha256" else hashlib.new(source_algorithm)
+    size = 0
+    with path.open("rb") as stream:
+        while chunk := stream.read(CHUNK_SIZE):
+            size += len(chunk)
+            sha256.update(chunk)
+            if secondary is not None:
+                secondary.update(chunk)
+    digest = sha256.hexdigest()
+    return size, digest, secondary.hexdigest() if secondary is not None else digest
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:

@@ -11,6 +11,7 @@ from scripts.validation.moabb_user_journeys.registry import load_registry
 from scripts.validation.moabb_user_journeys.storage import (
     build_plan,
     load_validated_plan,
+    validate_cached_file,
     validate_plan_cache,
     write_json_atomic,
 )
@@ -117,3 +118,38 @@ def test_one_time_fetch_command_is_not_available() -> None:
 
     assert exc.value.code == 2
     assert "fetch" not in parser.format_help()
+
+
+@pytest.mark.parametrize("algorithm", ["md5", "sha256"])
+def test_published_file_digest_matches_the_bytes_that_passed_source_verification(
+    recording_replaced_on_read, algorithm
+):
+    cached, original, _replacement = recording_replaced_on_read()
+    checked = validate_cached_file(
+        {
+            "cache_path": str(cached),
+            "url": "fixture",
+            "size_bytes": len(original),
+            "checksum": {
+                "algorithm": algorithm,
+                "value": hashlib.new(algorithm, original).hexdigest(),
+            },
+        }
+    )
+    assert checked["sha256"] == hashlib.sha256(original).hexdigest()
+
+
+def test_source_size_must_match_the_bytes_that_were_hashed(recording_replaced_on_read):
+    cached, original, replacement = recording_replaced_on_read(1, b"other bytes")
+    with pytest.raises(ValueError, match="Cached size mismatch"):
+        validate_cached_file(
+            {
+                "cache_path": str(cached),
+                "url": "fixture",
+                "size_bytes": len(original),
+                "checksum": {
+                    "algorithm": "sha256",
+                    "value": hashlib.sha256(replacement).hexdigest(),
+                },
+            }
+        )

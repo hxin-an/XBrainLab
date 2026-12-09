@@ -27,7 +27,8 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.epoch_context import EPOCH_HINT_KEY
 
-from .import_catalog import file_sha256, resolve_data_path
+from .import_catalog import resolve_data_path
+from .storage import file_sha256
 
 _CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 

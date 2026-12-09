@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import math
 import platform
@@ -13,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .registry import REPO_ROOT
-from .storage import utc_now, write_json_atomic
+from .storage import file_sha256, utc_now, write_json_atomic
 
 EVIDENCE_SCHEMA_VERSION = "1.0.0"
 BASELINE_SHA = "e2a3e0c3263bb70360074d419174ee153ee41b67"  # pragma: allowlist secret
@@ -147,7 +146,7 @@ def artifact_record(path: Path, **metadata: Any) -> dict[str, Any]:
     return {
         "path": str(path.resolve()),
         "size_bytes": path.stat().st_size,
-        "sha256": _sha256_file(path),
+        "sha256": file_sha256(path),
         **metadata,
     }
 
@@ -422,7 +421,7 @@ def _artifact_still_matches(artifact: dict[str, Any]) -> bool:
         return (
             path.is_file()
             and path.stat().st_size == artifact["size_bytes"]
-            and _sha256_file(path) == artifact["sha256"]
+            and file_sha256(path) == artifact["sha256"]
         )
     except (KeyError, OSError, TypeError, ValueError):
         return False
@@ -453,11 +452,3 @@ def _dependency_versions() -> dict[str, str | None]:
         except importlib.metadata.PackageNotFoundError:
             versions[package] = None
     return versions
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()

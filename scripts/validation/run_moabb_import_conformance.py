@@ -30,13 +30,16 @@ from scripts.dev.owned_process_group import spawn_owned_process
 from scripts.validation.active_checkout import assert_active_checkout_import
 from scripts.validation.moabb_user_journeys.import_catalog import (
     CATALOG_PATH,
-    file_sha256,
     load_catalog,
     require_no_regressions,
     resolve_case_manifest,
     resolve_data_path,
 )
-from scripts.validation.moabb_user_journeys.storage import utc_now, write_json_atomic
+from scripts.validation.moabb_user_journeys.storage import (
+    file_sha256,
+    utc_now,
+    write_json_atomic,
+)
 
 
 def require_same_identity(previous: dict, current: dict) -> None:

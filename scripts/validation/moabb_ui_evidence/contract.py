@@ -13,6 +13,7 @@ from typing import Any
 from PIL import Image
 
 from scripts.validation.moabb_user_journeys.registry import REPO_ROOT
+from scripts.validation.moabb_user_journeys.storage import file_sha256
 
 SCHEMA_VERSION = "1.0.0"
 ARTIFACT_TYPE = "xbrainlab.moabb_qt_user_journey_capture"
@@ -309,7 +310,7 @@ def _validate_execution_evidence(
     digest = str(execution.get("evidence_sha256") or "")
     if not path.is_relative_to(root) or not path.is_file():
         return False, "journey evidence file is missing."
-    if not _HEX_SHA256.fullmatch(digest) or _sha256(path) != digest:
+    if not _HEX_SHA256.fullmatch(digest) or file_sha256(path) != digest:
         return False, "journey evidence hash does not match."
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -382,7 +383,7 @@ def _validate_source_file(value: object) -> tuple[bool, str]:
         return False, "size is invalid."
     if path.stat().st_size != expected_size:
         return False, "size no longer matches."
-    if not _HEX_SHA256.fullmatch(expected_sha) or _sha256(path) != expected_sha:
+    if not _HEX_SHA256.fullmatch(expected_sha) or file_sha256(path) != expected_sha:
         return False, "hash no longer matches."
     checksum = _mapping(source.get("expected_checksum"))
     if not str(checksum.get("algorithm") or "") or not str(checksum.get("value") or ""):
@@ -484,14 +485,6 @@ def _contains_unverified_placeholder(
         for item in datasets
         for stage in _mapping(item.get("stages")).values()
     )
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _positive_int(value: object) -> bool:

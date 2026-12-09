@@ -14,6 +14,7 @@ from PIL import Image
 from scripts.dev import validate_user_site as user_site
 from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
+    _validate_source_files,
     publish_capture_manifest,
 )
 from scripts.validation.capture_artifacts import (
@@ -781,3 +782,47 @@ def test_sync_rejection_restores_registry_pages_and_case_records(
     assert registry.read_bytes() == b"previous registry\r\n"
     assert page.read_bytes() == b"previous case page\r\n"
     assert {p for p in docs.rglob("*") if p.is_file()} == {registry, page}
+
+
+def test_website_rejects_source_digests_from_two_different_files(
+    recording_replaced_on_read,
+):
+    cached, original, replacement = recording_replaced_on_read()
+    checksum = {
+        "algorithm": "md5",
+        "value": hashlib.md5(replacement, usedforsecurity=False).hexdigest(),
+    }
+    row = {
+        "url": "https://example.com/source",
+        "size_bytes": len(original),
+        "checksum": checksum,
+    }
+    observed = {
+        **row,
+        "path": str(cached),
+        "sha256": hashlib.sha256(original).hexdigest(),
+        "expected_checksum": checksum,
+    }
+    with pytest.raises(EvidencePublicationError, match="source checksum changed"):
+        _validate_source_files([observed], [row], dataset_id="fixture")
+
+
+def test_website_checks_size_against_the_bytes_that_were_hashed(
+    recording_replaced_on_read,
+):
+    cached, original, replacement = recording_replaced_on_read(1, b"other bytes")
+    digest = hashlib.sha256(replacement).hexdigest()
+    checksum = {"algorithm": "sha256", "value": digest}
+    row = {
+        "url": "https://example.com/source",
+        "size_bytes": len(original),
+        "checksum": checksum,
+    }
+    observed = {
+        **row,
+        "path": str(cached),
+        "sha256": digest,
+        "expected_checksum": checksum,
+    }
+    with pytest.raises(EvidencePublicationError, match="source size does not match"):
+        _validate_source_files([observed], [row], dataset_id="fixture")
