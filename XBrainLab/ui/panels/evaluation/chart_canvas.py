@@ -146,6 +146,8 @@ def clear_chart_layout(layout: QVBoxLayout) -> None:
     """Quiesce painting before a detached canvas can appear as a native window."""
     while layout.count():
         item = layout.takeAt(layout.count() - 1)
+        if item is None:
+            break
         widget = item.widget()
         if widget is None:
             continue
