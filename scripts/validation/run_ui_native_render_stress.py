@@ -204,7 +204,7 @@ class _NativeStressApplicationRuntime(Observable):
 
     def __init__(
         self,
-        publication_identity: ApplicationViewPublication | None = None,
+        publication_identity: ApplicationViewPublication,
     ) -> None:
         super().__init__()
         self._state = _native_stress_saliency_state()
@@ -212,20 +212,10 @@ class _NativeStressApplicationRuntime(Observable):
             self._state,
             TrainingReadBoundary.no_trainer(),
         )
-        seed = self._store.read()
-        self._publication_generation = (
-            publication_identity.generation
-            if publication_identity is not None
-            else seed.generation
-        )
-        self._publication_revision = (
-            publication_identity.revision
-            if publication_identity is not None
-            else seed.revision
-        )
+        self._publication_generation = publication_identity.generation
+        self._publication_revision = publication_identity.revision
         self.render_publications_served = 0
         self.render_operations_started = 0
-        self._shutdown_fenced = False
         self._next_render_started: threading.Event | None = None
         self._next_render_release: threading.Event | None = None
         self._owned_work = OwnedWorkRegistry()
@@ -247,9 +237,6 @@ class _NativeStressApplicationRuntime(Observable):
         self._next_render_release = release
 
     def get_view_publication(self) -> ApplicationViewPublication:
-        return self._current_publication()
-
-    def _current_publication(self) -> ApplicationViewPublication:
         """Keep the synthetic panel inside the desktop revision ledger."""
         return replace(
             self._store.read(),
@@ -271,31 +258,20 @@ class _NativeStressApplicationRuntime(Observable):
             state=self._state,
             changed_state=ChangedState(),
             diagnostics={
-                "visualization_publication_generation": (
-                    self._current_publication().generation
-                ),
+                "visualization_publication_generation": self._publication_generation,
             },
         )
-
-    def get_interpretation_review(
-        self,
-        *,
-        expected_identity: Any | None = None,
-    ) -> dict[str, Any]:
-        del expected_identity
-        return {}
 
     def get_saliency_render(
         self,
         request: SaliencyRenderRequest,
     ) -> SaliencyRenderPublication:
-        publication = self._current_publication()
         expected_run = SaliencyRunIdentity(
             plan=SaliencyPlanIdentity(0),
             run_index=0,
         )
         if (
-            request.publication_generation != publication.generation
+            request.publication_generation != self._publication_generation
             or request.run != expected_run
             or request.method != "Gradient"
         ):
@@ -311,7 +287,7 @@ class _NativeStressApplicationRuntime(Observable):
         self.render_publications_served += 1
         return SaliencyRenderPublication(
             request=request,
-            generation=publication.generation,
+            generation=self._publication_generation,
             training_generation=1,
             data=_native_stress_render_data(self.render_publications_served),
         )
@@ -353,19 +329,6 @@ class _NativeStressApplicationRuntime(Observable):
 
     def get_owned_operation(self, operation_id: str) -> OwnedOperationSnapshot:
         return self._owned_work.snapshot(operation_id)
-
-    def request_shutdown_fence(self) -> None:
-        self._shutdown_fenced = True
-
-    def release_shutdown_fence(self) -> bool:
-        self._shutdown_fenced = False
-        return True
-
-    def wait_for_background_tasks(
-        self,
-        timeout: float | None = None,
-    ) -> bool:
-        return self._owned_work.wait_for_idle(timeout)
 
 
 def _pump_events(app: QApplication, milliseconds: int = 30) -> None:
