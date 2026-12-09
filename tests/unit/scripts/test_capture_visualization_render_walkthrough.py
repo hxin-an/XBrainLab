@@ -603,6 +603,16 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     geometry = capture_script._widget_geometry(canvas, window)
     screenshot = tmp_path / "scrollable-matplotlib-window.png"
 
+    captured_scroll = []
+    capture_window = capture_script._capture_fully_rendered_window
+
+    def observe_capture(*args, **kwargs):
+        captured_scroll.append((horizontal.value(), vertical.value()))
+        return capture_window(*args, **kwargs)
+
+    monkeypatch.setattr(
+        capture_script, "_capture_fully_rendered_window", observe_capture
+    )
     if missing_scrollbar:
         monkeypatch.setattr(scroll_area, "horizontalScrollBar", lambda: None)
     capture_code = _capture_matplotlib_window(
@@ -613,6 +623,7 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
         validate_complete=False,
     )
 
+    assert captured_scroll == ([] if missing_scrollbar else [(33, 47)])
     assert capture_code == (3 if missing_scrollbar else 0)
     assert (horizontal.value(), vertical.value()) == (33, 47)
     assert scroll_area.widget() is canvas

@@ -2108,7 +2108,7 @@ def _capture_matplotlib_window(
         print("Matplotlib canvas is not owned by a visible Qt layout.", file=sys.stderr)
         return 3
 
-    saved_scroll = None
+    scroll_positions = ()
     if isinstance(owner, QScrollArea):
         viewport = owner.viewport()
         horizontal = owner.horizontalScrollBar()
@@ -2122,7 +2122,7 @@ def _capture_matplotlib_window(
         canvas_width = max(int(canvas.width()), 1)
         canvas_height = max(int(canvas.height()), 1)
         x_offset, y_offset = horizontal.value(), vertical.value()
-        saved_scroll = (horizontal, x_offset, vertical, y_offset)
+        scroll_positions = ((horizontal, x_offset), (vertical, y_offset))
         visible_width = min(int(viewport.width()), canvas_width - x_offset)
         visible_height = min(int(viewport.height()), canvas_height - y_offset)
         if visible_width <= 0 or visible_height <= 0:
@@ -2139,7 +2139,7 @@ def _capture_matplotlib_window(
         framebuffer = array[y0:y1, x0:x1].copy()
 
     capture_code = _capture_shell_without_canvas(
-        window, canvas, owner, output_path, saved_scroll
+        window, canvas, owner, output_path, scroll_positions
     )
     if capture_code != 0:
         return capture_code
@@ -2167,7 +2167,7 @@ def _capture_shell_without_canvas(
     canvas: QWidget,
     owner: QLayout | QScrollArea,
     output_path: Path,
-    saved_scroll: tuple[QScrollBar, int, QScrollBar, int] | None,
+    scroll_positions: tuple[tuple[QScrollBar, int], ...],
 ) -> int:
     """Replace the live canvas during shell capture, then restore its UI state."""
     parent = canvas.parentWidget()
@@ -2196,6 +2196,10 @@ def _capture_shell_without_canvas(
             )
             return 3
 
+    def restore_scroll_positions() -> None:
+        for scrollbar, value in scroll_positions:
+            scrollbar.setValue(value)
+
     try:
         canvas.hide()
         placeholder.show()
@@ -2203,6 +2207,7 @@ def _capture_shell_without_canvas(
             layout.activate()
         QApplication.sendPostedEvents()
         QApplication.processEvents()
+        restore_scroll_positions()
         return _capture_fully_rendered_window(
             window,
             output_path,
@@ -2220,10 +2225,7 @@ def _capture_shell_without_canvas(
         if layout is not None:
             layout.activate()
         placeholder.deleteLater()
-        if saved_scroll is not None:
-            horizontal, x_offset, vertical, y_offset = saved_scroll
-            horizontal.setValue(x_offset)
-            vertical.setValue(y_offset)
+        restore_scroll_positions()
         QApplication.sendPostedEvents()
         QApplication.processEvents()
 
