@@ -17,7 +17,7 @@ import mne
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
-from PyQt6.QtWidgets import QMainWindow
+from PyQt6.QtWidgets import QAbstractButton, QMainWindow
 
 from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
 from tests.qt_lifecycle import EmptyRagLifecycle
@@ -715,6 +715,21 @@ def _open_reset_preprocessing_confirmation(
         return service, manager, runtime, controller, worker, source_bytes, loaded_raw
 
 
+def _click_confirmation_and_wait_for_terminal(
+    qtbot: Any,
+    manager: AgentManager,
+    runtime: AssistantRuntimeLifecycle,
+    button: QAbstractButton,
+    outcome: str,
+) -> None:
+    correlation = manager._assistant_turn_state.lease
+    assert correlation is not None
+    with qtbot.waitSignal(runtime.turn_finished, timeout=2_000) as finished:
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert finished.args == [AssistantTurnTerminal(correlation, outcome)]
+    assert manager._assistant_turn_state.lease is None
+
+
 def test_model_confirmation_card_approval_resets_preprocessing_once(
     qtbot: Any,
     tmp_path: Any,
@@ -738,9 +753,11 @@ def test_model_confirmation_card_approval_resets_preprocessing_once(
     assert request_id is not None
 
     try:
-        qtbot.mouseClick(card.primary_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: len(emitted_resolutions) == 1, timeout=2_000)
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=2_000)
+        _click_confirmation_and_wait_for_terminal(
+            qtbot, manager, runtime, card.primary_button, "completed"
+        )
+        assert len(emitted_resolutions) == 1
+        assert not controller.is_processing
         qtbot.waitUntil(
             lambda: service.study.preprocessed_data_list[0].get_sfreq() == 256.0,
             timeout=2_000,
@@ -757,6 +774,8 @@ def test_model_confirmation_card_approval_resets_preprocessing_once(
         after_approval = service.get_view_publication()
         assert approved.request_id == request_id
         assert approved.command_name == "reset_preprocessing"
+        # These observers receive queued GUI callbacks from the command thread.
+        qtbot.waitUntil(lambda: bool(starts and completions), timeout=2_000)
         assert len(starts) == 1
         assert len(completions) == 1
         assert after_approval.generation > before.generation
@@ -766,9 +785,11 @@ def test_model_confirmation_card_approval_resets_preprocessing_once(
         assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
         assert service.study.preprocessed_data_list[0] is loaded_raw
         assert service.study.preprocessed_data_list[0].get_preprocess_history() == []
-        assert manager.main_window.assistant_navigation_requests
+        qtbot.waitUntil(
+            lambda: bool(manager.main_window.assistant_navigation_requests),
+            timeout=2_000,
+        )
 
-        qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
         assert runtime.confirm(approved).accepted
         # The next completed model turn drains the same dispatcher queue.
         worker.proposed_action = None
@@ -788,7 +809,7 @@ def test_model_confirmation_card_cancellation_keeps_preprocessing(
     qtbot: Any,
     tmp_path: Any,
 ) -> None:
-    service, manager, _runtime, controller, _worker, source_bytes, loaded_raw = (
+    service, manager, runtime, controller, _worker, source_bytes, loaded_raw = (
         _open_reset_preprocessing_confirmation(qtbot, tmp_path)
     )
     panel = manager.chat_panel
@@ -803,9 +824,11 @@ def test_model_confirmation_card_cancellation_keeps_preprocessing(
     assert request_id is not None
 
     try:
-        qtbot.mouseClick(card.secondary_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: len(emitted_resolutions) == 1, timeout=2_000)
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=2_000)
+        _click_confirmation_and_wait_for_terminal(
+            qtbot, manager, runtime, card.secondary_button, "cancelled"
+        )
+        assert len(emitted_resolutions) == 1
+        assert not controller.is_processing
 
         after = service.get_view_publication()
         assert emitted_resolutions[0].request_id == request_id
@@ -825,7 +848,7 @@ def test_stale_model_confirmation_cannot_reset_new_preprocessing(
     qtbot: Any,
     tmp_path: Any,
 ) -> None:
-    service, manager, _runtime, controller, _worker, source_bytes, loaded_raw = (
+    service, manager, runtime, controller, _worker, source_bytes, loaded_raw = (
         _open_reset_preprocessing_confirmation(qtbot, tmp_path)
     )
     panel = manager.chat_panel
@@ -854,9 +877,11 @@ def test_stale_model_confirmation_cannot_reset_new_preprocessing(
         assert current.state.preprocessed.available is True
         assert service.study.preprocessed_data_list[0].get_sfreq() == 64.0
 
-        qtbot.mouseClick(card.primary_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: len(emitted_resolutions) == 1, timeout=2_000)
-        qtbot.waitUntil(lambda: not controller.is_processing, timeout=2_000)
+        _click_confirmation_and_wait_for_terminal(
+            qtbot, manager, runtime, card.primary_button, "blocked"
+        )
+        assert len(emitted_resolutions) == 1
+        assert not controller.is_processing
 
         after = service.get_view_publication()
         assert emitted_resolutions[0].request_id == request_id
