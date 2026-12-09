@@ -33,11 +33,11 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.results import ChangedState, CommandResult
+from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.panels.evaluation.confusion_matrix import ConfusionMatrixWidget
 from XBrainLab.ui.panels.evaluation.metrics_bar_chart import MetricsBarChartWidget
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
@@ -723,49 +723,14 @@ def _detached_render(request: EvaluationRenderRequest):
     )
 
 
-class _EvaluationReadSideRuntime(Observable):
-    def __init__(self, execute, publication):
-        super().__init__()
-        self._execute = execute
-        self._publication = publication
+class _EvaluationRenderFixture:
+    """Supply detached numeric results and allow a test to block worker computation."""
+
+    def __init__(self, **_ports):
         self.render = _detached_render
 
-    def execute(self, command, **kwargs):
-        return self._execute(None, command, **kwargs)
-
-    def get_view_publication(self):
-        return self._publication["value"]
-
-    def get_evaluation_render(self, request):
+    def publish(self, request):
         return self.render(request)
-
-    def begin_evaluation_render(self, request):
-        from XBrainLab.backend.application.evaluation_work import (
-            EvaluationWorkController,
-        )
-        from XBrainLab.backend.application.owned_work import (
-            OwnedWorkRegistry,
-        )
-
-        if not hasattr(self, "_evaluation_work"):
-            self._evaluation_registry = OwnedWorkRegistry()
-            self._evaluation_work = EvaluationWorkController(
-                registry=self._evaluation_registry,
-                render=self.get_evaluation_render,
-            )
-        return self._evaluation_work.begin(request)
-
-    def run_evaluation_render(self, operation_id, request):
-        return self._evaluation_work.run(operation_id, request)
-
-    def cancel_owned_operation(self, operation_id):
-        return self._evaluation_registry.cancel(operation_id)
-
-    def get_owned_operation(self, operation_id):
-        return self._evaluation_registry.snapshot(operation_id)
-
-    def fail_owned_operation(self, operation_id, *, message):
-        return self._evaluation_registry.fail(operation_id, message=message)
 
 
 def _application_publication(
@@ -811,22 +776,21 @@ def _application_publication(
     )
 
 
-def _install_evaluation_read_side(monkeypatch, execute):
+def _install_evaluation_read_side(monkeypatch, execute, *, host=None):
     publication = {"value": _application_publication()}
-    runtime = _EvaluationReadSideRuntime(execute, publication)
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.evaluation.panel.application_ui_runtime",
-        lambda _panel: runtime,
+        "XBrainLab.backend.application.service.EvaluationRenderPublisher",
+        _EvaluationRenderFixture,
     )
+    study = host.study if host is not None else Study()
+    if host is None:
+        monkeypatch.setattr(EvaluationPanel, "study", study, raising=False)
+    service = get_application_service(study)
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.evaluation.panel.execute_application_command",
-        execute,
+        service, "execute", lambda command, **kwargs: execute(None, command, **kwargs)
     )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.evaluation.panel.get_application_view_publication",
-        lambda _panel, **_kwargs: publication["value"],
-    )
-    return runtime, publication
+    monkeypatch.setattr(service, "get_view_publication", lambda: publication["value"])
+    return service, publication
 
 
 def test_evaluation_panel_logic_uses_detached_identity_bound_render(
@@ -848,7 +812,7 @@ def test_evaluation_panel_logic_uses_detached_identity_bound_render(
         render_thread_ids.append(threading.get_ident())
         return _detached_render(request)
 
-    runtime.render = capture_render_thread
+    runtime.evaluation_render.render = capture_render_thread
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
 
@@ -911,7 +875,7 @@ def test_evaluation_panel_exposes_explicit_cross_fold_summary(
         requests.append(request)
         return _detached_render(request)
 
-    runtime.render = capture_render
+    runtime.evaluation_render.render = capture_render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
@@ -964,7 +928,7 @@ def test_same_trainer_append_preserves_selected_cross_fold_round(
         requests.append(request)
         return _detached_render(request)
 
-    runtime.render = capture_render
+    runtime.evaluation_render.render = capture_render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
@@ -1070,7 +1034,7 @@ def test_all_folds_preparation_keeps_gui_responsive_and_drops_stale_result(
             events.append("prepared")
         return _detached_render(request)
 
-    runtime.render = delayed_cross_fold_render
+    runtime.evaluation_render.render = delayed_cross_fold_render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
@@ -1126,7 +1090,7 @@ def _block_cross_fold_render(monkeypatch):
             release.wait(timeout=1.0)
         return _detached_render(request)
 
-    runtime.render = blocking_render
+    runtime.evaluation_render.render = blocking_render
     return runtime, started, release
 
 
@@ -1153,15 +1117,12 @@ def test_all_folds_internal_cancel_releases_owned_worker_and_retry_publishes_new
     assert not hasattr(panel, "btn_cancel_evaluation")
 
     panel.cancel_evaluation_render()
-    assert (
-        runtime._evaluation_registry.snapshot(first_operation_id).cancel_requested
-        is True
-    )
+    assert runtime.get_owned_operation(first_operation_id).cancel_requested is True
     release.set()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
-    assert runtime._evaluation_registry.active_snapshots() == ()
-    runtime.render = _detached_render
+    assert runtime.owned_work.active_snapshots() == ()
+    runtime.evaluation_render.render = _detached_render
     panel.update_views()
     qtbot.waitUntil(
         lambda: panel._evaluation_render is not None
@@ -1177,7 +1138,7 @@ def test_all_folds_internal_cancel_releases_owned_worker_and_retry_publishes_new
     np.testing.assert_equal(render.data.outputs, [[0.9, 0.1], [0.2, 0.8]])
     assert panel.metrics_table.item(0, 0).text() == "Left hand"
     assert panel.metrics_table.item(0, 4).text() == "20"
-    assert runtime._evaluation_registry.active_snapshots() == ()
+    assert runtime.owned_work.active_snapshots() == ()
 
 
 def test_all_folds_internal_operation_does_not_claim_product_status_surface(
@@ -1201,7 +1162,7 @@ def test_all_folds_internal_operation_does_not_claim_product_status_surface(
 
     release.set()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
-    assert runtime._evaluation_registry.active_snapshots() == ()
+    assert runtime.owned_work.active_snapshots() == ()
 
 
 def test_evaluation_close_cancels_but_retains_worker_until_terminal_cleanup(
@@ -1221,11 +1182,11 @@ def test_evaluation_close_cancels_but_retains_worker_until_terminal_cleanup(
     panel.close()
 
     assert panel._evaluation_render_worker is not None
-    assert runtime._evaluation_registry.snapshot(operation_id).cancel_requested is True
+    assert runtime.get_owned_operation(operation_id).cancel_requested is True
     release.set()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
-    assert runtime._evaluation_registry.active_snapshots() == ()
+    assert runtime.owned_work.active_snapshots() == ()
     assert panel._evaluation_render_worker is None
 
 
@@ -1244,10 +1205,7 @@ def test_cancelled_desktop_close_retries_real_evaluation_panel_render(
 
     panel.begin_evaluation_render_shutdown()
 
-    assert (
-        runtime._evaluation_registry.snapshot(first_operation_id).cancel_requested
-        is True
-    )
+    assert runtime.get_owned_operation(first_operation_id).cancel_requested is True
     assert panel.evaluation_background_work_idle() is False
 
     panel.cancel_evaluation_render_shutdown()
@@ -1261,7 +1219,7 @@ def test_cancelled_desktop_close_retries_real_evaluation_panel_render(
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=1_000)
 
     assert panel.evaluation_background_work_idle() is True
-    assert runtime._evaluation_registry.active_snapshots() == ()
+    assert runtime.owned_work.active_snapshots() == ()
 
 
 def test_all_folds_worker_requeues_active_request_after_discarded_result(
@@ -1427,7 +1385,7 @@ def test_cross_fold_run_selector_keeps_repeats_separate(qtbot, monkeypatch) -> N
         requests.append(request)
         return _detached_render(request)
 
-    runtime.render = capture_render
+    runtime.evaluation_render.render = capture_render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
@@ -1473,7 +1431,7 @@ def test_evaluation_split_selector_requests_and_renders_the_exact_split(
         requests.append(request)
         return _detached_render(request)
 
-    runtime.render = capture_render
+    runtime.evaluation_render.render = capture_render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
@@ -1637,7 +1595,7 @@ def test_noop_publication_keeps_visible_matrix_percentage_toggle_working(
         requests.append(request)
         return _detached_render(request)
 
-    runtime.render = render
+    runtime.evaluation_render.render = render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
@@ -1704,7 +1662,7 @@ def test_evaluation_panel_blocks_non_held_out_render_without_retrying(
         )
 
     runtime, _publication = _install_evaluation_read_side(monkeypatch, fake_execute)
-    runtime.render = unavailable_render
+    runtime.evaluation_render.render = unavailable_render
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
 
@@ -2089,11 +2047,14 @@ def test_evaluation_panel_clears_metrics_when_detached_average_is_unavailable(
 ):
     """A missing pooled publication must clear the prior run metrics."""
 
+    host = StudyHost()
+    qtbot.addWidget(host)
     runtime, _publication = _install_evaluation_read_side(
         monkeypatch,
         lambda *_args, **_kwargs: _serialized_evaluation_result(
             second_run_finished=True
         ),
+        host=host,
     )
 
     def render(request):
@@ -2107,9 +2068,9 @@ def test_evaluation_panel_clears_metrics_when_detached_average_is_unavailable(
             )
         return _detached_render(request)
 
-    runtime.render = render
+    runtime.evaluation_render.render = render
 
-    panel = EvaluationPanel(parent=StudyHost())
+    panel = EvaluationPanel(parent=host)
     qtbot.addWidget(panel)
 
     panel.update_panel()

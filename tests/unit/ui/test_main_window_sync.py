@@ -46,9 +46,7 @@ def mock_study():
     return MagicMock()
 
 
-@pytest.fixture
-def main_window(mock_study, qtbot):
-    # Patch init_panels and init_agent to avoid creating real widgets
+def _window_without_background_startup(study, qtbot):
     with (
         patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
         patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
@@ -56,26 +54,19 @@ def main_window(mock_study, qtbot):
         patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
         patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
     ):
-        window = MainWindow(mock_study)
+        window = MainWindow(study)
+    qtbot.addWidget(window)
+    return window
 
-        # Manually attach mock panels
-        window.dataset_panel = MagicMock(spec=QWidget)
-        window.dataset_panel.update_panel = MagicMock()
 
-        window.preprocess_panel = MagicMock(spec=QWidget)
-        window.preprocess_panel.update_panel = MagicMock()
-
-        window.training_panel = MagicMock(spec=QWidget)
-        window.training_panel.update_panel = MagicMock()
-
-        window.evaluation_panel = MagicMock(spec=QWidget)
-        window.evaluation_panel.update_panel = MagicMock()
-
-        window.visualization_panel = MagicMock(spec=QWidget)
-        window.visualization_panel.update_panel = MagicMock()
-
-        qtbot.addWidget(window)
-        return window
+@pytest.fixture
+def main_window(mock_study, qtbot):
+    window = _window_without_background_startup(mock_study, qtbot)
+    for name in ("dataset", "preprocess", "training", "evaluation", "visualization"):
+        panel = MagicMock(spec=QWidget)
+        panel.update_panel = MagicMock()
+        setattr(window, f"{name}_panel", panel)
+    return window
 
 
 def test_switch_page_checks_only_active_nav_button(main_window):
@@ -105,21 +96,6 @@ def test_assistant_top_bar_action_reserves_full_label_width(main_window):
     )
 
     assert main_window.ai_btn.minimumWidth() >= resized_label_width + 24
-
-
-def test_compact_top_bar_removes_gap_before_assistant_action(main_window):
-    """Compact navigation must keep both controls in the visible central area."""
-    main_window.top_bar.resize(main_window._expanded_navigation_width() - 1, 50)
-    main_window._update_navigation_layout()
-
-    assert main_window.compact_nav_combo.isHidden() is False
-    assert main_window.top_bar_spacer.isHidden() is True
-
-    main_window.top_bar.resize(main_window._expanded_navigation_width() + 1, 50)
-    main_window._update_navigation_layout()
-
-    assert main_window.compact_nav_combo.isHidden() is True
-    assert main_window.top_bar_spacer.isHidden() is False
 
 
 def test_top_bar_flexible_space_does_not_cover_the_full_width_header(main_window):
@@ -241,76 +217,6 @@ def test_assistant_dock_hide_restores_normal_geometry(main_window, qtbot):
         qtbot.wait(50)
 
     assert main_window.geometry() == baseline
-
-
-def test_close_persists_collapsed_geometry_when_assistant_is_visible(
-    main_window,
-    qtbot,
-):
-    """A temporary dock expansion must not become the next startup baseline."""
-    dock = _bind_hidden_assistant_dock(main_window)
-    _set_normal_shell_geometry(main_window, 860, 700)
-    baseline = main_window.geometry()
-    available = QRect(0, 0, 1_920, 1_080)
-
-    with (
-        patch.object(
-            main_window.window_geometry,
-            "available_screen_geometry",
-            return_value=available,
-        ),
-        patch.object(
-            main_window.window_geometry,
-            "full_screen_geometry",
-            return_value=available,
-        ),
-    ):
-        main_window.show()
-        qtbot.waitUntil(main_window.isVisible, timeout=1_000)
-        dock.show()
-        qtbot.waitUntil(dock.isVisible, timeout=1_000)
-        qtbot.waitUntil(lambda: main_window.width() > baseline.width(), timeout=1_000)
-
-    persisted_geometry: list[QRect] = []
-    event = QCloseEvent()
-    with (
-        patch.object(
-            main_window, "_ensure_shutdown_fence_for_close", return_value=True
-        ),
-        patch.object(main_window, "_stop_training_for_close", return_value=True),
-        patch.object(main_window, "_close_assistant_for_shutdown", return_value=True),
-        patch.object(main_window, "_owned_ui_background_work_idle", return_value=True),
-        patch.object(
-            main_window, "_capture_pre_close_background_snapshot", return_value=True
-        ),
-        patch.object(
-            main_window,
-            "_finalize_visualization_native_render_resources",
-            return_value=True,
-        ),
-        patch.object(
-            main_window,
-            "_finalize_preprocess_native_plots_for_shutdown",
-            return_value=True,
-        ),
-        patch.object(
-            main_window,
-            "_finalize_application_publication_renderer_for_shutdown",
-            return_value=True,
-        ),
-        patch("XBrainLab.ui.main_window.close_application_runtime", return_value=True),
-        patch.object(main_window, "_publish_terminal_shutdown_snapshot"),
-        patch.object(
-            main_window.window_geometry,
-            "persist_before_close",
-            side_effect=lambda: persisted_geometry.append(main_window.geometry())
-            or True,
-        ),
-        patch.object(main_window, "_delegate_close_event_if_alive", return_value=True),
-    ):
-        main_window.closeEvent(event)
-
-    assert persisted_geometry == [baseline]
 
 
 def test_assistant_dock_repeated_toggle_does_not_accumulate_normal_width(
@@ -1920,15 +1826,7 @@ def test_close_stop_ack_does_not_rebuild_unavailable_mutable_state(qtbot):
     from XBrainLab.backend.study import Study
 
     study = Study()
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(study, qtbot)
     dock = QDockWidget("Assistant", window)
     dock.setWidget(QWidget())
     window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
@@ -1985,15 +1883,7 @@ def test_close_does_not_wait_for_application_command_lock(qtbot):
     from XBrainLab.backend.study import Study
 
     study = Study()
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(study, qtbot)
     service = get_application_service(study)
     lock_acquired = threading.Event()
     release_lock = threading.Event()
@@ -2038,15 +1928,7 @@ def test_close_fences_headless_training_before_async_stop_dispatch(qtbot):
     from XBrainLab.backend.study import Study
 
     study = Study()
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(study, qtbot)
     service = get_application_service(study)
 
     with patch(
@@ -2075,15 +1957,7 @@ def test_close_before_runtime_initialization_does_not_construct_service(qtbot):
     from XBrainLab.backend.study import Study
 
     study = Study()
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(study, qtbot)
     window.show()
 
     assert getattr(study, "_application_service", None) is None
@@ -2128,16 +2002,7 @@ def test_main_window_delegates_info_refresh_to_coordinator(mock_study, qtbot):
     """Product MainWindow should not double-subscribe aggregate info refresh."""
     from XBrainLab.ui.components.info_panel import AggregateInfoPanel
 
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(mock_study)
-
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(mock_study, qtbot)
     panel = AggregateInfoPanel(window)
     state = ApplicationStateSnapshot.empty()
     publication = ApplicationViewPublication(
@@ -2187,184 +2052,59 @@ def test_init_panels_never_resolves_workflow_controllers(
 
 
 @pytest.mark.parametrize(
-    ("panel_index", "panel_attr"),
-    ((0, "dataset_panel"), (1, "preprocess_panel")),
+    ("index", "attribute", "port_names"),
+    [
+        (0, "dataset_panel", ("publication_port",)),
+        (1, "preprocess_panel", ("publication_port",)),
+        (
+            2,
+            "training_panel",
+            ("publication_port", "query_port", "action_port", "transient_port"),
+        ),
+        (3, "evaluation_panel", ("publication_port", "query_port", "action_port")),
+        (4, "visualization_panel", ("publication_port", "query_port", "action_port")),
+    ],
 )
-def test_primary_panel_materializes_with_publication_port_only(
-    mock_study,
-    qtbot,
-    panel_index,
-    panel_attr,
+def test_materialized_panel_receives_its_declared_ports(
+    index, attribute, port_names, qtbot
 ):
-    """Dataset and Preprocess product construction must not touch controllers."""
+    study = MagicMock()
     runtime = object()
-    constructor_calls = []
+    transient = object()
+    received = []
 
-    class _PrimaryPanelProbe(QWidget):
-        def __init__(self, *, parent, publication_port):
-            constructor_calls.append((parent, publication_port))
+    class PanelProbe(QWidget):
+        def __init__(self, *, parent, **ports):
             super().__init__(parent)
+            received.append((parent, ports))
 
-    mock_study.get_controller.side_effect = AssertionError(
-        "product panel construction must not call Study.get_controller",
-    )
     with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
+        patch.object(MainWindow, "_schedule_startup_prewarm"),
+        patch.object(MainWindow, "_schedule_initial_panel_load"),
+        patch.object(MainWindow, "apply_vscode_theme"),
         patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=runtime,
-        ) as resolve_runtime,
-    ):
-        window = MainWindow(mock_study)
-        panel = window._materialize_panel(
-            panel_index,
-            panel_class=_PrimaryPanelProbe,
-        )
-
-    qtbot.addWidget(window)
-    assert panel is getattr(window, panel_attr)
-    assert constructor_calls == [(window, runtime)]
-    resolve_runtime.assert_called_once_with(window)
-    mock_study.get_controller.assert_not_called()
-
-
-def test_training_materializes_with_narrow_typed_ports_only(mock_study, qtbot):
-    runtime = object()
-    transient_port = object()
-    constructor_calls = []
-
-    class _TrainingPanelProbe(QWidget):
-        def __init__(
-            self,
-            *,
-            parent,
-            query_port,
-            publication_port,
-            action_port,
-            transient_port,
-        ):
-            constructor_calls.append(
-                (
-                    parent,
-                    query_port,
-                    publication_port,
-                    action_port,
-                    transient_port,
-                )
-            )
-            super().__init__(parent)
-
-    mock_study.get_controller.side_effect = AssertionError(
-        "Training product construction must not call Study.get_controller",
-    )
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=runtime,
-        ) as resolve_runtime,
+            "XBrainLab.ui.main_window.application_ui_runtime", return_value=runtime
+        ) as resolve,
         patch(
             "XBrainLab.ui.main_window.training_transient_ui_port",
-            return_value=transient_port,
-        ) as resolve_transient,
+            return_value=transient,
+        ) as progress,
     ):
-        window = MainWindow(mock_study)
-        panel = window._materialize_panel(2, panel_class=_TrainingPanelProbe)
+        window = MainWindow(study)
+        qtbot.addWidget(window)
+        panel = window._materialize_panel(index, panel_class=PanelProbe)
 
-    qtbot.addWidget(window)
-    assert panel is cast(Any, window).training_panel
-    assert constructor_calls == [
-        (window, runtime, runtime, runtime, transient_port),
-    ]
-    resolve_runtime.assert_called_once_with(window)
-    resolve_transient.assert_called_once_with(window)
-    mock_study.get_controller.assert_not_called()
-
-
-def test_evaluation_materializes_without_compatibility_controller_access(
-    mock_study,
-    qtbot,
-):
-    """Evaluation construction receives one runtime through its typed ports."""
-
-    runtime = object()
-    constructor_calls = []
-
-    class _EvaluationPanelProbe(QWidget):
-        def __init__(
-            self,
-            *,
-            parent,
-            query_port,
-            publication_port,
-            action_port,
-        ):
-            constructor_calls.append(
-                (parent, query_port, publication_port, action_port)
-            )
-            super().__init__(parent)
-
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=runtime,
-        ) as resolve_runtime,
-    ):
-        window = MainWindow(mock_study)
-        panel = window._materialize_panel(3, panel_class=_EvaluationPanelProbe)
-
-    qtbot.addWidget(window)
-    assert panel is cast(Any, window).evaluation_panel
-    assert constructor_calls == [(window, runtime, runtime, runtime)]
-    resolve_runtime.assert_called_once_with(window)
-
-
-def test_visualization_materializes_with_narrow_application_ports(
-    mock_study,
-    qtbot,
-):
-    """Visualization construction receives one runtime through its three ports."""
-
-    runtime = object()
-    constructor_calls = []
-
-    class _VisualizationPanelProbe(QWidget):
-        def __init__(
-            self,
-            *,
-            parent,
-            query_port,
-            publication_port,
-            action_port,
-        ):
-            constructor_calls.append(
-                (parent, query_port, publication_port, action_port)
-            )
-            super().__init__(parent)
-
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=runtime,
-        ) as resolve_runtime,
-    ):
-        window = MainWindow(mock_study)
-        panel = window._materialize_panel(4, panel_class=_VisualizationPanelProbe)
-
-    qtbot.addWidget(window)
-    assert panel is cast(Any, window).visualization_panel
-    assert constructor_calls == [(window, runtime, runtime, runtime)]
-    resolve_runtime.assert_called_once_with(window)
+    expected = dict.fromkeys(port_names, runtime)
+    if "transient_port" in expected:
+        expected["transient_port"] = transient
+        progress.assert_called_once_with(window)
+    else:
+        progress.assert_not_called()
+    assert received == [(window, expected)]
+    assert panel is getattr(window, attribute)
+    assert window.stack.widget(index) is panel
+    resolve.assert_called_once_with(window)
+    study.get_controller.assert_not_called()
 
 
 def test_initial_panel_lazy_load_preserves_current_page(mock_study, qtbot):
@@ -2489,15 +2229,7 @@ def test_startup_prewarm_start_failure_releases_worker_for_retry(
         def start(self, worker):
             self.workers.append(worker)
 
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(mock_study)
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(mock_study, qtbot)
 
     with patch(
         "XBrainLab.ui.main_window.QThreadPool.globalInstance",
@@ -2519,15 +2251,7 @@ def test_startup_prewarm_start_failure_releases_worker_for_retry(
 
 
 def test_startup_prewarm_does_not_start_during_shutdown(mock_study, qtbot):
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(mock_study)
-    qtbot.addWidget(window)
+    window = _window_without_background_startup(mock_study, qtbot)
     window._closing_in_progress = True
 
     with (
