@@ -28,6 +28,11 @@ from tests.architecture_compliance import _check_file, check_architecture
         ),
         (
             "llm/agent/new.py",
+            "from ...backend import application\nsvc = application.get_application_service(study)",
+            "injected application port",
+        ),
+        (
+            "llm/agent/new.py",
             "svc = getattr(study, '_application_service')",
             "service cache",
         ),

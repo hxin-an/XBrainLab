@@ -462,7 +462,7 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
     frame_readiness = _mapping(contract.get("frame_readiness"))
     required_regions = _string_list(frame_readiness.get("required_regions"))
     if (
-        frame_readiness.get("consecutive_complete_frames") != 2
+        _positive_int(frame_readiness.get("consecutive_complete_frames")) != 2
         or frame_readiness.get("stable") is not True
         or not required_regions
         or frame_readiness.get("reference_validated") is not True
@@ -520,21 +520,9 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
     if filename == "data-splitting-preview-dialog.png":
         if contract.get("kind") != "data_splitting_preview":
             return False, "Data splitting semantic contract kind is invalid."
-        fold_count = _positive_int(contract.get("k_fold_count"))
-        rows = contract.get("dataset_rows")
-        rows = rows if isinstance(rows, list) else []
-        expected_names = [f"Fold {index + 1}" for index in range(fold_count)]
-        names = [str(_mapping(row).get("name") or "") for row in rows]
-        if contract.get("split_unit") != "K Fold" or fold_count < 2:
-            return False, "Data splitting K-fold control is invalid."
-        if len(rows) != fold_count or names != expected_names:
-            return False, "Data splitting K-fold count and result rows disagree."
-        if any(
-            _positive_int(_mapping(row).get("total"))
-            != _positive_int(contract.get("trial_count"))
-            for row in rows
-        ):
-            return False, "Data splitting row totals disagree with the trial count."
+        reason = data_split_state_error(contract)
+        if reason:
+            return False, reason
 
     epoch_scenarios = {
         "preprocess-epoching-internal-events-dialog.png": "internal_events",
@@ -666,6 +654,41 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
     return True, ""
 
 
+def data_split_state_error(state: Mapping[str, Any]) -> str:
+    """Check the observed K-fold rows both at capture and after serialization."""
+    fold_count = _positive_int(state.get("k_fold_count"))
+    if state.get("split_unit") != "K Fold" or fold_count < 2:
+        return "Data splitting K-fold control is invalid."
+    rows = state.get("dataset_rows")
+    if not isinstance(rows, list) or len(rows) != fold_count:
+        return "Data splitting K-fold count and result rows disagree."
+    trial_count = _positive_int(state.get("trial_count"))
+    if trial_count == 0:
+        return "Data splitting trial count is invalid."
+    testing_trials = 0
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, Mapping) or row.get("name") != f"Fold {index}":
+            return "Data splitting result row names disagree with the controls."
+        allocated = 0
+        for field in ("train", "validation", "test"):
+            count = row.get(field)
+            if type(count) is not int or count < 0:
+                return "Data splitting trial allocations must be nonnegative integers."
+            if count == 0 and field != "validation":
+                return (
+                    "Data splitting train and test trial allocations must be nonempty."
+                )
+            allocated += count
+        if _positive_int(row.get("total")) != trial_count or allocated != trial_count:
+            return "Data splitting trial allocations, total and trial count disagree."
+        testing_trials += row["test"]
+    if testing_trials != trial_count:
+        return (
+            "Data splitting test trial counts across folds must sum to the trial count."
+        )
+    return ""
+
+
 def training_history_state_error(filename: str, state: Mapping[str, Any]) -> str:
     """Check the Training History observation at capture and on published readback."""
     expected_rows, running = TRAINING_HISTORY_SCENARIOS[filename]
@@ -678,12 +701,11 @@ def training_history_state_error(filename: str, state: Mapping[str, Any]) -> str
     vertical = state.get("vertical_scroll_maximum")
     if type(vertical) is not int or vertical < 0 or (vertical > 0) != running:
         return f"{filename} has the wrong row scrolling behavior."
-    statuses = _string_list(state.get("statuses"))
-    expected_status = (
-        "Running" in statuses if running else set(statuses) == {"Completed"}
-    )
+    expected_statuses = ["Completed"] * expected_rows
+    if running:
+        expected_statuses[0] = "Running"
     if (
-        not expected_status
+        state.get("statuses") != expected_statuses
         or state.get("start_enabled") is not (not running)
         or state.get("stop_enabled") is not running
         or state.get("key_columns_fit") is not True
@@ -694,7 +716,12 @@ def training_history_state_error(filename: str, state: Mapping[str, Any]) -> str
     capacity = _positive_int(state.get("visible_row_capacity"))
     if capacity <= 0:
         return f"Training History visible capacity is missing: {filename}."
-    if state.get("fully_visible_rows") != list(range(min(expected_rows, capacity))):
+    visible = state.get("fully_visible_rows")
+    if (
+        not isinstance(visible, list)
+        or visible != list(range(min(expected_rows, capacity)))
+        or any(type(index) is not int for index in visible)
+    ):
         return f"Training History visible rows are incomplete: {filename}."
     if state.get("partially_visible_rows") != []:
         return f"Training History clips a partial row: {filename}."
@@ -849,8 +876,4 @@ def _mapping_list(value: object) -> list[dict[str, Any]]:
 
 
 def _positive_int(value: object) -> int:
-    try:
-        parsed = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0
-    return parsed if parsed > 0 else 0
+    return value if type(value) is int and value > 0 else 0

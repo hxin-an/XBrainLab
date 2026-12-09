@@ -48,6 +48,7 @@ from scripts.validation.app_polish_capture_contract import (
     FILTERING_SURFACES,
     MANIFEST_NAME,
     build_app_polish_evidence,
+    data_split_state_error,
     load_app_polish_evidence,
     training_history_state_error,
     validate_app_polish_evidence,
@@ -1894,23 +1895,16 @@ def _data_splitting_preview_semantics(
                 "total": train + validation + test,
             }
         )
-    expected_names = [f"Fold {index + 1}" for index in range(fold_count)]
-    observed_names = [str(row["name"]) for row in rows]
-    trial_count = int(dialog.split_context.trial_count)
-    if split_unit.currentText() != "K Fold" or fold_count < 2:
-        raise RuntimeError("Data splitting preview is not configured for K Fold.")
-    if len(rows) != fold_count or observed_names != expected_names:
-        raise RuntimeError(
-            "Data splitting K-fold control and result row count are inconsistent."
-        )
-    if any(int(row["total"]) != trial_count for row in rows):
-        raise RuntimeError("Data splitting result row totals are inconsistent.")
-    return {
+    state = {
         "split_unit": split_unit.currentText(),
         "k_fold_count": fold_count,
-        "trial_count": trial_count,
+        "trial_count": dialog.split_context.trial_count,
         "dataset_rows": rows,
     }
+    reason = data_split_state_error(state)
+    if reason:
+        raise RuntimeError(reason)
+    return state
 
 
 def _surface_contract(

@@ -80,6 +80,23 @@ def _imports(node: ast.AST, package: str) -> list[str]:
     return []
 
 
+def _bypasses_application_port(module: str, name: str) -> bool:
+    if name not in {
+        "get_application_service",
+        "get_initialized_application_service",
+        "ApplicationService",
+    }:
+        return False
+    if name == "get_application_service" and module in {
+        "XBrainLab.llm.tools.application_surface",
+        "XBrainLab.llm.agent.tool_execution_coordinator",
+    }:
+        return False
+    return _under(
+        module, "XBrainLab.ui.panels", "XBrainLab.ui.dialogs", "XBrainLab.llm"
+    )
+
+
 def _import_violation(module: str, dependency: str) -> str | None:
     if _under(dependency, "tests", "pytest", "unittest.mock"):
         return "product runtime imports test code"
@@ -103,21 +120,7 @@ def _import_violation(module: str, dependency: str) -> str | None:
         f"{APPLICATION}.saliency_coverage",
     ):
         return "clients cannot own label materialization or saliency projection"
-    if _under(
-        module,
-        "XBrainLab.ui.panels",
-        "XBrainLab.ui.dialogs",
-        "XBrainLab.llm",
-    ) and dependency.rsplit(".", 1)[-1] in {
-        "get_application_service",
-        "get_initialized_application_service",
-        "ApplicationService",
-    }:
-        if dependency == f"{APPLICATION}.get_application_service" and module in {
-            "XBrainLab.llm.tools.application_surface",
-            "XBrainLab.llm.agent.tool_execution_coordinator",
-        }:
-            return None
+    if _bypasses_application_port(module, dependency.rsplit(".", 1)[-1]):
         return "use the injected application port"
     if (
         _under(
@@ -199,6 +202,8 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
             receiver == "agent_controller" and field == "worker"
         ):
             return "use the Assistant runtime snapshot"
+    if _bypasses_application_port(module, field or call):
+        return "use the injected application port"
     if _under(module, "XBrainLab.ui.panels", "XBrainLab.ui.dialogs"):
         if isinstance(node, ast.Attribute) and _name(node.value) in {
             "controller",
@@ -214,8 +219,6 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
             and _name(node.value).strip("_")
             in {"service", "application_service", "backend_facade"}
         ):
-            return "use the injected application port"
-        if call in {"get_application_service", "get_initialized_application_service"}:
             return "use the injected application port"
         if field in {
             "get_trainers",

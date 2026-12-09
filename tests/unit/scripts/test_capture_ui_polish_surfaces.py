@@ -257,7 +257,7 @@ def test_data_splitting_preview_rejects_k_fold_row_mismatch(qtbot) -> None:
     entry.blockSignals(True)
     entry.setText("2")
 
-    with pytest.raises(RuntimeError, match="row count are inconsistent"):
+    with pytest.raises(RuntimeError, match="count and result rows disagree"):
         _data_splitting_preview_semantics(dialog)
 
 
@@ -743,6 +743,14 @@ def test_app_polish_validator_requires_many_row_cell_pixel_evidence(
 
     contract = payload["surface_contracts"][filename]
     for field, invalid, expected in (
+        ("row_count", 9.9, "row count"),
+        ("visible_row_capacity", 1.5, "capacity"),
+        ("statuses", ["Running", *["unknown"] * 8], "state contract"),
+        (
+            "fully_visible_rows",
+            [False, *contract["fully_visible_rows"][1:]],
+            "visible rows",
+        ),
         ("summary_has_data", False, "empty Data Summary"),
         ("vertical_scroll_maximum", 0, "row scrolling"),
     ):
@@ -1186,33 +1194,55 @@ def test_app_polish_validator_rejects_wrong_epoch_baseline_toggle_state(
     assert "baseline toggle" in reason.lower()
 
 
-def test_app_polish_validator_rejects_k_fold_manifest_row_mismatch(
-    qtbot,
-    tmp_path,
-) -> None:
+def test_app_polish_validator_checks_allocations_against_recorded_total(
+    qtbot, tmp_path
+):
     now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
+    filename = "data-splitting-preview-dialog.png"
     dialog = data_split_capture_dialog()
     qtbot.addWidget(dialog)
     payload, identity = _single_surface_payload(
-        tmp_path,
-        filename="data-splitting-preview-dialog.png",
-        widget=dialog,
-        generated_at=now,
+        tmp_path, filename=filename, widget=dialog, generated_at=now
     )
-    payload["surface_contracts"]["data-splitting-preview-dialog.png"][
-        "k_fold_count"
-    ] = 2
+    original = payload["surface_contracts"][filename]
 
-    ok, reason = _validate_test_evidence(
-        payload,
-        tmp_path,
-        identity,
-        now=now,
-        expected_surfaces=("data-splitting-preview-dialog.png",),
-    )
+    def validate(contract):
+        payload["surface_contracts"][filename] = contract
+        return _validate_test_evidence(
+            payload, tmp_path, identity, now=now, expected_surfaces=(filename,)
+        )
 
-    assert ok is False
-    assert "count and result rows disagree" in reason
+    assert validate(original) == (True, "")
+    for changes in (
+        {"train": -1000, "validation": 999, "test": 888},
+        {"train": -1, "validation": 97, "test": 24},
+        {"train": 1},
+        {"train": 96, "validation": 24, "test": 0},
+        {"train": 0, "validation": 96, "test": 24},
+        {"train": 73, "validation": 24, "test": 23},
+        {"train": "72"},
+        {"test": True},
+        {"validation": 24.5},
+        {"total": original["trial_count"] + 0.5},
+    ):
+        corrupted = deepcopy(original)
+        corrupted["dataset_rows"][0].update(changes)
+        ok, reason = validate(corrupted)
+        assert not ok and "trial" in reason, changes
+
+    no_counts = deepcopy(original)
+    del no_counts["trial_count"]
+    for row in no_counts["dataset_rows"]:
+        for field in ("train", "validation", "test", "total"):
+            del row[field]
+    assert not validate(no_counts)[0]
+    assert not validate({**original, "k_fold_count": 2})[0]
+
+    without_validation = deepcopy(original)
+    for row in without_validation["dataset_rows"]:
+        row["train"] += row["validation"]
+        row["validation"] = 0
+    assert validate(without_validation) == (True, "")
 
 
 def test_app_polish_manifest_records_current_source_and_screenshot_integrity(
