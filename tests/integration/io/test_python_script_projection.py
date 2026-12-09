@@ -2,8 +2,10 @@
 
 import ast
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import mne
 import numpy as np
@@ -33,7 +35,7 @@ from XBrainLab.backend.application.commands import (
     TrainCommand,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.application.errors import ApplicationError
+from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.training_snapshot import training_option_snapshot
 from XBrainLab.backend.study import Study
@@ -431,6 +433,56 @@ def test_recipe_export_survives_saving_copies_and_reviewing_another_recipe(
         assert not blocker and replacement != exported
         with closing(build_script_session(replacement)) as replay:
             assert get_application_service(replay.study).get_state().epoch.exists
+
+
+@pytest.mark.parametrize("action", ["preview", "replace"])
+def test_edit_during_recipe_read_discards_stale_script(
+    same_name_recipes, monkeypatch, action
+):
+    original, _ = same_name_recipes
+    reading, resume = Event(), Event()
+    open_file = Path.open
+
+    def delayed_open(path, *args, **kwargs):
+        if path == original and args == ("rb",):
+            reading.set()
+            assert resume.wait(timeout=10)
+        return open_file(path, *args, **kwargs)
+
+    with closing(Session()) as staged, closing(Session()) as live:
+        staged.load_recipe(original, confirmed=True)
+        source = get_application_service(staged.study)
+        destination = get_application_service(live.study)
+        assert source.wait_for_background_tasks(timeout=5)
+        generation = destination.get_view_publication().generation
+        monkeypatch.setattr(Path, "open", delayed_open)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            if action == "replace":
+                future = worker.submit(
+                    destination.apply_python_script_study,
+                    staged.study,
+                    expected_publication_generation=generation,
+                )
+            else:
+                future = worker.submit(source.get_python_script_preview)
+            try:
+                assert reading.wait(timeout=10)
+                for service in (source, destination):
+                    service.check_python_script_run(
+                        expected_publication_generation=service.get_view_publication().generation,
+                        confirmed=True,
+                    )
+                assert source.execute(NewSessionCommand(confirmed=True)).ok
+            finally:
+                resume.set()
+            if action == "replace":
+                with pytest.raises(PreconditionError):
+                    future.result(timeout=5)
+                assert destination.get_view_publication().generation == generation
+            else:
+                script, blocker = future.result(timeout=5)
+                assert not script and blocker
+            assert not staged.study.loaded_data_list and not live.study.loaded_data_list
 
 
 def test_recipe_exports_follow_script_replacement_rollback_retry_and_reset(

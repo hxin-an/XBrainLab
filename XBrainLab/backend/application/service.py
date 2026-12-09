@@ -32,7 +32,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_exception_message,
     safe_exception_type_name,
 )
-from XBrainLab.scripting.projection import project_python_script
+from XBrainLab.scripting.projection import check_script_recipe, project_python_script
 
 from .application_publication_lifecycle import ApplicationPublicationLifecycle
 from .application_shutdown_lifecycle import (
@@ -786,15 +786,24 @@ class ApplicationService(Observable):
             raise PreconditionError(
                 "The script returned a session without an active import."
             )
+        with source._idle_script_boundary() as prepared_publication:
+            self.check_python_script_run(
+                expected_publication_generation=expected_publication_generation,
+                confirmed=confirmed,
+            )
+        # A saved recipe may be on a slow drive. Verify before reserving either study.
+        _, blocker = source.get_python_script_preview()
         with (
-            source._idle_script_boundary(),
+            source._idle_script_boundary() as current_source,
             self._idle_script_boundary() as destination_publication,
         ):
             self._check_script_destination(
                 destination_publication, expected_publication_generation, confirmed
             )
-            # Owned work can be scheduled without the command lock during admission.
-            _, blocker = source.get_python_script_preview()
+            if current_source.revision != prepared_publication.revision:
+                raise PreconditionError(
+                    "The study changed. Review it before running the script."
+                )
             if blocker:
                 raise PreconditionError(blocker)
             origin = source.interpretation.state.import_replay_source()
@@ -905,32 +914,51 @@ class ApplicationService(Observable):
         if not updated.state_reliable:
             raise PreconditionError("The completed Python study could not be verified.")
 
-    def get_python_script_preview(self) -> tuple[str, str]:
-        """Project a script from one verified study publication without waiting."""
+    @contextmanager
+    def _script_preview_publication(self) -> Iterator[ApplicationViewPublication]:
         busy = "Updating study. Reopen Python Script in a moment."
-        if not self._command_lock.acquire(blocking=False):
-            return "", busy
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress or self.owned_work.active_snapshots():
-                return "", busy
+        with self._idle_query(busy=busy, changing=busy):
+            if self.owned_work.active_snapshots():
+                raise PreconditionError(busy)
             publication = self._committed_view_publication()
             if not publication.usable:
-                return "", "The study has no verified publication available for export."
-            interpretation = vars(self).get("interpretation")
-            loaded = self.study.loaded_data_list
-            return project_python_script(
-                loaded,
-                self.study.preprocessed_data_list,
-                interpretation.state.import_replay_source()
-                if loaded and interpretation is not None
-                else None,
-                publication.state,
-                self.training_runtime,
-                self.bids_montage_preparation.effective_montage(),
-            )
-        finally:
-            self._command_lock.release()
+                raise PreconditionError(
+                    "The study has no verified publication available for export."
+                )
+            yield publication
+
+    def get_python_script_preview(self) -> tuple[str, str]:
+        """Render one committed study; verify any external recipe outside its lock."""
+        try:
+            with self._script_preview_publication() as publication:
+                interpretation = vars(self).get("interpretation")
+                loaded = self.study.loaded_data_list
+                origin = (
+                    interpretation.state.import_replay_source()
+                    if loaded and interpretation is not None
+                    else None
+                )
+                script, blocker = project_python_script(
+                    loaded,
+                    self.study.preprocessed_data_list,
+                    origin,
+                    publication.state,
+                    self.training_runtime,
+                    self.bids_montage_preparation.effective_montage(),
+                )
+                if (
+                    not script
+                    or origin is None
+                    or not origin.candidate.choices.get("recipe_id")
+                ):
+                    return script, blocker
+            error = check_script_recipe(origin)
+            with self._script_preview_publication() as current:
+                if current.revision != publication.revision:
+                    return "", "Updating study. Reopen Python Script in a moment."
+        except PreconditionError as exc:
+            return "", exc.message
+        return ("", error) if error else (script, blocker)
 
     @contextmanager
     def _idle_query(

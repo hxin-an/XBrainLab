@@ -63,6 +63,36 @@ if TYPE_CHECKING:
 EMPTY_STUDY_MESSAGE = "Import EEG data and apply its review to create a script."
 
 
+def check_script_recipe(origin: ImportReplaySource) -> str:
+    """Verify the saved file against the original, committed import decision."""
+    path = origin.recipe_path
+    if not path:
+        return "The recipe used for the active recordings is unavailable."
+    candidate = origin.candidate
+    try:
+        if not Path(path).is_file():
+            return "The recipe used for the active recordings is unavailable."
+        saved = load_import_recipe(path)
+        # Apply adds label-import history. Compare only inputs consumed by reload.
+        current = build_import_recipe(
+            recipe_id=candidate.choices["recipe_id"],
+            applied=origin.applied,
+            warnings=candidate.warnings,
+            content_identity=candidate.content_identity,
+        )
+        if (
+            saved.source_path != current.source_path
+            or saved.source_kind != current.source_kind
+            or saved.content_identity.get("scope_sha256")
+            != current.content_identity.get("scope_sha256")
+            or choices_from_import_recipe(saved) != choices_from_import_recipe(current)
+        ):
+            return "The import recipe has changed since it was applied."
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return "The recipe used for the active recordings cannot be read."
+    return ""
+
+
 def project_python_script(
     loaded: Sequence[Raw],
     processed: Sequence[Raw],
@@ -119,36 +149,6 @@ def project_python_script(
         path = origin.recipe_path
         if not path:
             return "", "The recipe used for the active recordings is unavailable."
-        try:
-            if not Path(path).is_file():
-                return "", "The recipe used for the active recordings is unavailable."
-            saved = load_import_recipe(path)
-            # Apply adds label-import history. Compare the settings consumed on
-            # reload, through the same projection used by the desktop recipe writer.
-            current = build_import_recipe(
-                recipe_id=recipe_id,
-                applied=applied,
-                warnings=candidate.warnings,
-                content_identity=candidate.content_identity,
-            )
-            if (
-                saved.source_path != current.source_path
-                or saved.source_kind != current.source_kind
-                or saved.content_identity.get("scope_sha256")
-                != current.content_identity.get("scope_sha256")
-                or choices_from_import_recipe(saved)
-                != choices_from_import_recipe(current)
-            ):
-                return "", "The import recipe has changed since it was applied."
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            KeyError,
-            AttributeError,
-            RecursionError,
-        ):
-            return "", "The recipe used for the active recordings cannot be read."
         assignment = source_assignment("IMPORT_RECIPE", path)
         approval = ", confirmed=True" if applied.confirmations else ""
         import_call = f"session.load_recipe(IMPORT_RECIPE{approval})"
