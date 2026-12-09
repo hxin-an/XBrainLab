@@ -35,14 +35,11 @@ from scripts.validation.fetch_public_eeg_fixtures import (
     resolve_public_fixture_dir,
 )
 from tests.integration.ui.data_import_wizard_harness import (
-    DatasetHost as _DatasetHost,
-)
-from tests.integration.ui.data_import_wizard_harness import (
     P300BidsWizardDriver,
     capture_teacher_ui,
 )
 from tests.integration.ui.data_import_wizard_harness import (
-    build_dataset_panel as _shared_build_dataset_panel,
+    build_dataset_panel as _build_dataset_panel,
 )
 from tests.integration.ui.data_import_wizard_harness import (
     complete_bbci_internal_event_choices as _complete_bbci_internal_event_choices,
@@ -284,10 +281,6 @@ def _require_manifest_group(group_name: str) -> None:
     assert invalid == [], (
         f"Public fixture group {group_name} failed size/hash validation: {invalid}"
     )
-
-
-def _build_dataset_panel(qtbot: Any) -> tuple[_DatasetHost, DatasetPanel, Any]:
-    return _shared_build_dataset_panel(qtbot)
 
 
 def _complete_bids_event_values(dialog: DataInterpretationPreviewDialog) -> None:

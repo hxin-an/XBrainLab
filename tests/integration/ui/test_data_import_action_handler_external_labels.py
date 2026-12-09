@@ -66,9 +66,8 @@ EXPECTED_TARGET_EVENT_CODES = {"769", "770", "771", "772"}
 pytestmark = pytest.mark.usefixtures("allow_real_modals")
 
 
-@pytest.mark.parametrize("check_during_busy", [False, True])
 def test_import_busy_tracks_new_publication_without_disabling_cancel(
-    qtbot, tmp_path: Path, check_during_busy: bool
+    qtbot, tmp_path: Path
 ) -> None:
     """Render the imported capability before releasing the original busy lease."""
     from tests.integration.data_interpretation_support import (
@@ -102,13 +101,12 @@ def test_import_busy_tracks_new_publication_without_disabling_cancel(
             timeout=3_000,
         )
         assert sidebar.import_cancel_btn.isEnabled()
-        if check_during_busy:
-            assert all(
-                not button.isEnabled()
-                for button in sidebar._action_buttons
-                if button is not sidebar.import_cancel_btn
-            )
-            assert not panel.table.isEnabled()
+        assert all(
+            not button.isEnabled()
+            for button in sidebar._action_buttons
+            if button is not sidebar.import_cancel_btn
+        )
+        assert not panel.table.isEnabled()
     finally:
         coordinator.set_busy(False)
         runtime.close()
