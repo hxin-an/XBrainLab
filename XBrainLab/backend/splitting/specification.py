@@ -10,7 +10,6 @@ from typing import Any
 
 from .config import DEFAULT_SPLIT_SEED, DataSplitter, DataSplittingConfig
 from .options import (
-    VALIDATION_SPLIT_TYPES,
     SplitByType,
     SplitUnit,
     TrainingType,
@@ -227,49 +226,13 @@ class DatasetSplitSpecification:
             raise ValueError("Dataset splitting supports at most one validation rule.")
 
         test_rule = test_rules[0]
-        allowed_test = {SplitByType.TRIAL, SplitByType.SESSION, SplitByType.SUBJECT}
-        if test_rule.split_type not in allowed_test:
-            raise ValueError("Test split strategy is not supported by this workflow.")
-        allowed_val = {
-            ValSplitByType.TRIAL,
-            ValSplitByType.SESSION,
-            ValSplitByType.SUBJECT,
-        }
-        if val_rules and val_rules[0].split_type not in allowed_val:
+        # The parser admits only the role's enum. Disabled validation is encoded
+        # as an empty list, never as an enabled rule with a "Disable" strategy.
+        if val_rules and val_rules[0].split_type is ValSplitByType.DISABLE:
             raise ValueError(
                 "Validation split strategy is not supported by this workflow."
             )
-
-        if config.train_type is TrainingType.IND and (
-            test_rule.split_type is SplitByType.SUBJECT
-            or (val_rules and val_rules[0].split_type is ValSplitByType.SUBJECT)
-        ):
-            raise ValueError("Individual training does not support By Subject splits.")
-
-        if (
-            val_rules
-            and val_rules[0].split_type.value
-            not in VALIDATION_SPLIT_TYPES[test_rule.split_type.value]
-        ):
-            raise ValueError(
-                "Validation must use the same or a finer grouping than Test; "
-                "reconfigure data splitting."
-            )
-
-        if config.is_cross_validation:
-            if test_rule.split_unit is not SplitUnit.KFOLD:
-                raise ValueError("Cross-validation test split must use K Fold.")
-            if val_rules and val_rules[0].split_unit not in {
-                SplitUnit.RATIO,
-                SplitUnit.NUMBER,
-            }:
-                raise ValueError(
-                    "Cross-validation validation supports only Ratio or Number."
-                )
-        elif test_rule.split_unit is SplitUnit.KFOLD:
-            raise ValueError("K Fold test splits require cross-validation.")
-        if val_rules and val_rules[0].split_unit is SplitUnit.KFOLD:
-            raise ValueError("Validation split cannot use K Fold.")
+        config.validate_strategy(test_rule, val_rules[0] if val_rules else None)
 
     @property
     def fingerprint(self) -> str:

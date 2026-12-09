@@ -2251,9 +2251,7 @@ def test_staged_saliency_settings_run_only_from_explicit_compute(
 
     panel.stage_saliency_params(
         params,
-        publication_generation=publication.generation,
-        run_identity=run_identity,
-        model_name="EEGNet",
+        reviewed_target=panel.saliency_settings_target(),
     )
 
     assert starts == []
@@ -2335,9 +2333,7 @@ def test_staged_uncomputed_method_stays_out_of_render_combo_through_real_lifecyc
     }
     assert panel.stage_saliency_params(
         params,
-        publication_generation=publication.generation,
-        run_identity=run_identity,
-        model_name="EEGNet",
+        reviewed_target=panel.saliency_settings_target(),
     )
     assert rendered_methods() == ["Gradient"]
 
@@ -2448,9 +2444,7 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
     }
     assert panel.stage_saliency_params(
         params,
-        publication_generation=publication.generation,
-        run_identity=panel.run_combo.currentData(),
-        model_name="EEGNet",
+        reviewed_target=panel.saliency_settings_target(),
     )
     if change == "other_run":
         panel.run_combo.setCurrentIndex(1)
@@ -2737,9 +2731,7 @@ def test_terminal_saliency_success_settles_staged_settings_before_retraining(
             "methods": ["VarGrad"],
             "VarGrad": {"nt_samples": 5},
         },
-        publication_generation=publication.generation,
-        run_identity=run_identity,
-        model_name="EEGNet",
+        reviewed_target=panel.saliency_settings_target(),
     )
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = "saliency-operation-1"

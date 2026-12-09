@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 from ..utils import validate_list_type, validate_type
-from .options import SplitByType, SplitUnit, TrainingType, ValSplitByType
+from .options import (
+    VALIDATION_SPLIT_TYPES,
+    SplitByType,
+    SplitUnit,
+    TrainingType,
+    ValSplitByType,
+    allowed_test_strategies,
+)
 
 DEFAULT_SPLIT_SEED = 42
 
@@ -129,13 +136,45 @@ class DataSplittingConfig:
         self.val_splitter_list = val_splitter_list
         self.test_splitter_list = test_splitter_list
 
+    def validate_strategy(
+        self, test: DataSplitter, validation: DataSplitter | None
+    ) -> None:
+        """Check the grouping and unit rules shared by admission and allocation."""
+        test_type = test.split_type.value
+        val_type = validation.split_type.value if validation is not None else None
+        if test_type not in VALIDATION_SPLIT_TYPES:
+            raise ValueError("Test split strategy is not supported by this workflow.")
+        allowed = allowed_test_strategies(self.train_type)
+        if test_type not in allowed or (
+            val_type is not None and val_type not in allowed
+        ):
+            raise ValueError("Individual training does not support By Subject splits.")
+        if val_type is not None and val_type not in VALIDATION_SPLIT_TYPES[test_type]:
+            raise ValueError(
+                "Validation must use the same or a finer grouping than Test; "
+                "reconfigure data splitting."
+            )
+        if self.is_cross_validation:
+            if test.split_unit is not SplitUnit.KFOLD:
+                raise ValueError("Cross-validation test split must use K Fold.")
+            if validation is not None and validation.split_unit not in (
+                SplitUnit.RATIO,
+                SplitUnit.NUMBER,
+            ):
+                raise ValueError(
+                    "Cross-validation validation supports only Ratio or Number."
+                )
+        elif test.split_unit is SplitUnit.KFOLD:
+            raise ValueError("K Fold test splits require cross-validation.")
+        elif validation is not None and validation.split_unit is SplitUnit.KFOLD:
+            raise ValueError("Validation split cannot use K Fold.")
+
     @property
     def test_rule(self) -> DataSplitter:
         """Return the one admitted test rule.
 
-        Application admission owns the public strategy matrix.  This guard
-        keeps direct domain callers from silently materializing a different
-        workflow when they bypass that command path.
+        Direct domain configurations may contain inactive display options.
+        Only one active, valid rule can contribute the test partition.
         """
         active = [item for item in self.test_splitter_list if item.is_option]
         if len(active) != 1:

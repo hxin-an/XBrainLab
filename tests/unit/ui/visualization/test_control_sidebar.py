@@ -26,6 +26,7 @@ from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import CommandReviewContext
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.visualization.control_sidebar import ControlSidebar
+from XBrainLab.ui.panels.visualization.selection import SaliencySettingsTarget
 
 # Ensure QApplication exists
 app = QApplication.instance() or QApplication(sys.argv)
@@ -302,7 +303,7 @@ def test_sidebar_set_saliency_stages_for_real_study(qtbot):
         plan=SaliencyPlanIdentity(plan_index=0),
         run_index=0,
     )
-    panel.saliency_settings_target.return_value = (
+    panel.saliency_settings_target.return_value = SaliencySettingsTarget(
         29,
         run_identity,
         "EEGNet",
@@ -339,9 +340,7 @@ def test_sidebar_set_saliency_stages_for_real_study(qtbot):
     assert outcome.status is InteractionStatus.ACCEPTED
     panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}},
-        publication_generation=29,
-        run_identity=run_identity,
-        model_name="EEGNet",
+        reviewed_target=SaliencySettingsTarget(29, run_identity, "EEGNet"),
     )
     mock_warning.assert_not_called()
 
@@ -377,7 +376,9 @@ def test_sidebar_set_saliency_stages_params_without_starting_compute(
     assert isinstance(command, SaliencyCommand)
     assert command.params is None
     assert mock_execute.call_count == 1
-    mock_panel.stage_saliency_params.assert_called_once_with({"method": "gradient"})
+    mock_panel.stage_saliency_params.assert_called_once_with(
+        {"method": "gradient"}, reviewed_target=None
+    )
     mock_panel.on_update.assert_not_called()
     mock_panel.mark_refresh_dirty.assert_not_called()
     mock_panel.update_info.assert_not_called()
@@ -424,7 +425,7 @@ def test_sidebar_set_saliency_uses_query_defaults(
     assert first_command.params is None
     assert mock_execute.call_count == 1
     mock_panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}}
+        {"SmoothGrad": {"nt_samples": 5}}, reviewed_target=None
     )
 
 
@@ -507,7 +508,7 @@ def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
         capability=capability,
         publication_generation=41,
     )
-    mock_panel.saliency_settings_target.return_value = (
+    mock_panel.saliency_settings_target.return_value = SaliencySettingsTarget(
         41,
         run_identity,
         "EEGNet",
@@ -540,9 +541,7 @@ def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
     assert mock_execute.call_args.kwargs["expected_publication_generation"] == 41
     mock_panel.stage_saliency_params.assert_called_once_with(
         {"SmoothGrad": {"nt_samples": 5}},
-        publication_generation=41,
-        run_identity=run_identity,
-        model_name="EEGNet",
+        reviewed_target=SaliencySettingsTarget(41, run_identity, "EEGNet"),
     )
 
 
@@ -561,7 +560,7 @@ def test_sidebar_set_saliency_surfaces_selection_change_while_dialog_is_open(
         capability=capability,
         publication_generation=17,
     )
-    mock_panel.saliency_settings_target.return_value = (
+    mock_panel.saliency_settings_target.return_value = SaliencySettingsTarget(
         17,
         run_identity,
         "EEGNet",

@@ -105,7 +105,11 @@ from XBrainLab.ui.panel_navigation import (
     VISUALIZATION_TAB_3D_PLOT,
     VISUALIZATION_TAB_SPECTROGRAM,
 )
-from XBrainLab.ui.panels.visualization.selection import FoldGroup, SaliencyChoices
+from XBrainLab.ui.panels.visualization.selection import (
+    FoldGroup,
+    SaliencyChoices,
+    SaliencySettingsTarget,
+)
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
@@ -192,15 +196,6 @@ def explanation_provenance_text(
         if value.strip()
     ]
     return " · ".join((*identity, aggregation))
-
-
-@dataclass(frozen=True, slots=True)
-class _SaliencySettingsTarget:
-    """Immutable result identity reviewed by the saliency settings dialog."""
-
-    publication_generation: int
-    run_identity: SaliencyRunIdentity | SaliencyCrossFoldIdentity
-    model_name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,7 +293,7 @@ class VisualizationPanel(BasePanel):
         self._saliency_busy_control_states: list[tuple[QWidget, bool]] = []
         self._saliency_compute_attempted: set[tuple[object, ...]] = set()
         self._pending_saliency_params: dict[str, object] | None = None
-        self._pending_saliency_target: _SaliencySettingsTarget | None = None
+        self._pending_saliency_target: SaliencySettingsTarget | None = None
         self._saliency_settings_review_required = False
         self._saliency_settings_review_detail = ""
         self._active_saliency_operation_id: str | None = None
@@ -733,88 +728,35 @@ class VisualizationPanel(BasePanel):
         for column in range(14):
             self.ctrl_layout.setColumnStretch(column, 0)
 
-        controls = (
-            self.plan_label,
-            self.plan_combo,
-            self.run_label,
-            self.run_combo,
-            self.saliency_view_label,
-            self.saliency_combo,
-            self.subject_label,
-            self.subject_combo,
-            self.method_label,
-            self.method_combo,
-            self.normalize_check,
-            self.abs_check,
+        selectors = (
+            (self.plan_label, self.plan_combo),
+            (self.run_label, self.run_combo),
+            (self.subject_label, self.subject_combo),
+            (self.saliency_view_label, self.saliency_combo),
+            (self.method_label, self.method_combo),
         )
-        for control in controls:
-            self.ctrl_layout.removeWidget(control)
-
-        self.subject_combo.setMinimumWidth(105)
-        self.subject_combo.setMaximumWidth(180)
-
-        if layout_mode == "wide":
-            self.saliency_combo.setMinimumWidth(180)
-            self.plan_combo.setMinimumWidth(150)
-            self.plan_combo.setMaximumWidth(210)
-            self.run_combo.setMinimumWidth(105)
-            self.run_combo.setMaximumWidth(145)
-            self.method_combo.setMinimumWidth(150)
-            self.method_combo.setMaximumWidth(190)
-            self.ctrl_layout.addWidget(self.plan_label, 0, 0)
-            self.ctrl_layout.addWidget(self.plan_combo, 0, 1)
-            self.ctrl_layout.addWidget(self.run_label, 0, 2)
-            self.ctrl_layout.addWidget(self.run_combo, 0, 3)
-            self.ctrl_layout.addWidget(self.subject_label, 0, 4)
-            self.ctrl_layout.addWidget(self.subject_combo, 0, 5)
-            self.ctrl_layout.addWidget(self.saliency_view_label, 0, 6)
-            self.ctrl_layout.addWidget(self.saliency_combo, 0, 7)
-            self.ctrl_layout.addWidget(self.method_label, 0, 8)
-            self.ctrl_layout.addWidget(self.method_combo, 0, 9)
-            self.ctrl_layout.setColumnStretch(13, 1)
-            self._position_transform_controls(layout_mode)
-            return
-
-        if layout_mode == "medium":
-            self.plan_combo.setMinimumWidth(150)
-            self.plan_combo.setMaximumWidth(210)
-            self.run_combo.setMinimumWidth(105)
-            self.run_combo.setMaximumWidth(145)
-            self.method_combo.setMinimumWidth(150)
-            self.method_combo.setMaximumWidth(190)
-            self.saliency_combo.setMinimumWidth(160)
-            self.ctrl_layout.addWidget(self.plan_label, 0, 0)
-            self.ctrl_layout.addWidget(self.plan_combo, 0, 1)
-            self.ctrl_layout.addWidget(self.run_label, 0, 2)
-            self.ctrl_layout.addWidget(self.run_combo, 0, 3)
-            self.ctrl_layout.addWidget(self.subject_label, 0, 4)
-            self.ctrl_layout.addWidget(self.subject_combo, 0, 5)
-            self.ctrl_layout.addWidget(self.saliency_view_label, 1, 0)
-            self.ctrl_layout.addWidget(self.saliency_combo, 1, 1)
-            self.ctrl_layout.addWidget(self.method_label, 1, 2)
-            self.ctrl_layout.addWidget(self.method_combo, 1, 3)
-            self.ctrl_layout.setColumnStretch(7, 1)
-            self._position_transform_controls(layout_mode)
-            return
-
-        self.plan_combo.setMinimumWidth(115)
-        self.plan_combo.setMaximumWidth(150)
-        self.run_combo.setMinimumWidth(90)
-        self.run_combo.setMaximumWidth(120)
-        self.method_combo.setMinimumWidth(100)
-        self.method_combo.setMaximumWidth(135)
-        self.saliency_combo.setMinimumWidth(115)
-        self.ctrl_layout.addWidget(self.plan_label, 0, 0)
-        self.ctrl_layout.addWidget(self.plan_combo, 0, 1)
-        self.ctrl_layout.addWidget(self.run_label, 0, 2)
-        self.ctrl_layout.addWidget(self.run_combo, 0, 3)
-        self.ctrl_layout.addWidget(self.subject_label, 1, 0)
-        self.ctrl_layout.addWidget(self.subject_combo, 1, 1)
-        self.ctrl_layout.addWidget(self.saliency_view_label, 1, 2)
-        self.ctrl_layout.addWidget(self.saliency_combo, 1, 3)
-        self.ctrl_layout.addWidget(self.method_label, 2, 0)
-        self.ctrl_layout.addWidget(self.method_combo, 2, 1)
-        self.ctrl_layout.setColumnStretch(5, 1)
+        narrow = layout_mode == "narrow"
+        for combo, minimum, maximum in (
+            (self.plan_combo, 115 if narrow else 150, 150 if narrow else 210),
+            (self.run_combo, 90 if narrow else 105, 120 if narrow else 145),
+            (self.subject_combo, 105, 180),
+            (self.method_combo, 100 if narrow else 150, 135 if narrow else 190),
+        ):
+            combo.setMinimumWidth(minimum)
+            combo.setMaximumWidth(maximum)
+        per_row, saliency_width, stretch_column = {
+            "wide": (5, 180, 13),
+            "medium": (3, 160, 7),
+            "narrow": (2, 115, 5),
+        }[layout_mode]
+        self.saliency_combo.setMinimumWidth(saliency_width)
+        for index, (label, combo) in enumerate(selectors):
+            row, pair = divmod(index, per_row)
+            self.ctrl_layout.removeWidget(label)
+            self.ctrl_layout.removeWidget(combo)
+            self.ctrl_layout.addWidget(label, row, pair * 2)
+            self.ctrl_layout.addWidget(combo, row, pair * 2 + 1)
+        self.ctrl_layout.setColumnStretch(stretch_column, 1)
         self._position_transform_controls(layout_mode)
 
     def _position_transform_controls(self, layout_mode: str) -> None:
@@ -1206,29 +1148,7 @@ class VisualizationPanel(BasePanel):
             return
         self._refresh_explanation_context()
 
-        if self._application_query_blocks_display(self.last_application_query):
-            self._sync_method_options({})
-            message = self._application_query_message()
-            if self._application_query_is_readiness_block(self.last_application_query):
-                current_widget.show_message(message)
-            else:
-                current_widget.show_error(message)
-            publication = self._application_view_publication
-            if publication is not None and self._saliency_compute_awaits_current_render(
-                publication.generation
-            ):
-                self._release_saliency_compute_after_render()
-            return
-
-        blocked_view_message = self._selected_view_blocked_message()
-        if blocked_view_message:
-            self._sync_method_options(self._published_coverage_for_selection() or {})
-            current_widget.show_message(blocked_view_message)
-            publication = self._application_view_publication
-            if publication is not None and self._saliency_compute_awaits_current_render(
-                publication.generation
-            ):
-                self._release_saliency_compute_after_render()
+        if self._show_query_block_if_needed(current_widget):
             return
 
         automatic_status = self._post_training_saliency_status()
@@ -1248,13 +1168,8 @@ class VisualizationPanel(BasePanel):
         ) and isinstance(run_identity, SaliencyCrossFoldIdentity)
         if not single_selection and not cross_fold_selection:
             self._sync_method_options({})
-            setup_message = self._setup_only_message()
-            if setup_message:
-                current_widget.show_message(setup_message)
-                return
-            # Clear or show placeholder
             current_widget.show_message(
-                "Select a fold and run to continue.",
+                self._setup_only_message() or "Select a fold and run to continue."
             )
             return
 
@@ -1310,6 +1225,42 @@ class VisualizationPanel(BasePanel):
         publication_request = self._render_request(
             publication, run_identity, method_name, current_widget
         )
+        self._display_selected_render(
+            current_widget, publication_request, absolute=absolute, normalize=normalize
+        )
+
+    def _show_query_block_if_needed(self, view: _SaliencyView) -> bool:
+        """Display the query or selected-view block and settle the waiting compute."""
+        if self._application_query_blocks_display(self.last_application_query):
+            self._sync_method_options({})
+            message = self._application_query_message()
+            if self._application_query_is_readiness_block(self.last_application_query):
+                view.show_message(message)
+            else:
+                view.show_error(message)
+        else:
+            message = self._selected_view_blocked_message()
+            if not message:
+                return False
+            self._sync_method_options(self._published_coverage_for_selection() or {})
+            view.show_message(message)
+
+        publication = self._application_view_publication
+        if publication is not None and self._saliency_compute_awaits_current_render(
+            publication.generation
+        ):
+            self._release_saliency_compute_after_render()
+        return True
+
+    def _display_selected_render(
+        self,
+        current_widget: _SaliencyView,
+        publication_request: SaliencyRenderRequest,
+        *,
+        absolute: bool,
+        normalize: bool,
+    ) -> None:
+        """Load or display the requested data using this tab's display settings."""
         selected_label_key = self.saliency_combo.currentData()
         display_mode = "all" if selected_label_key is None else "single"
         display_key = (
@@ -1340,7 +1291,7 @@ class VisualizationPanel(BasePanel):
             current_widget.show_message(
                 (
                     "Preparing the All Folds saliency summary..."
-                    if cross_fold_selection
+                    if isinstance(publication_request.run, SaliencyCrossFoldIdentity)
                     else "Loading saliency visualization..."
                 ),
             )
@@ -1384,10 +1335,9 @@ class VisualizationPanel(BasePanel):
                 display_mode=display_mode,
             )
         elif current_widget in {self.tab_map, self.tab_topo}:
-            if current_widget is self.tab_map:
-                target_widget = self.tab_map
-            else:
-                target_widget = self.tab_topo
+            target_widget = (
+                self.tab_map if current_widget is self.tab_map else self.tab_topo
+            )
             target_widget.update_plot(
                 render_publication,
                 absolute,
@@ -1807,7 +1757,7 @@ class VisualizationPanel(BasePanel):
         if (
             not self._saliency_compute_in_progress
             and not self._saliency_settings_review_required
-            and self._current_saliency_settings_target() is None
+            and self.saliency_settings_target() is None
             and (self._application_summary_dirty or self.last_application_query is None)
         ):
             # Panel materialization precedes the asynchronous result catalog.
@@ -1839,7 +1789,7 @@ class VisualizationPanel(BasePanel):
             )
             return InteractionOutcome.blocked(_SALIENCY_SETTINGS_REVIEW_TITLE)
 
-        current_target = self._current_saliency_settings_target()
+        current_target = self.saliency_settings_target()
         if current_target is None:
             self._require_saliency_settings_review(
                 _SALIENCY_RESULTS_CHANGED_DETAIL,
@@ -1887,69 +1837,18 @@ class VisualizationPanel(BasePanel):
         if callable(set_saliency):
             set_saliency()
 
-    def saliency_settings_target(
-        self,
-    ) -> (
-        tuple[
-            int,
-            SaliencyRunIdentity | SaliencyCrossFoldIdentity,
-            str,
-        ]
-        | None
-    ):
-        """Return the immutable publication/run/model identity visible to Settings."""
-        target = self._current_saliency_settings_target()
-        if target is None:
-            return None
-        return (
-            target.publication_generation,
-            target.run_identity,
-            target.model_name,
-        )
-
     def stage_saliency_params(
         self,
         params: dict[str, object],
         *,
-        publication_generation: int | None = None,
-        run_identity: SaliencyRunIdentity | SaliencyCrossFoldIdentity | None = None,
-        model_name: str | None = None,
+        reviewed_target: SaliencySettingsTarget | None = None,
     ) -> bool:
         """Keep dialog choices local and bind them to the reviewed result."""
         if not isinstance(params, dict) or not params:
             raise ValueError("Saliency settings must be a non-empty dictionary.")
-        provided_target = (
-            publication_generation is not None
-            or run_identity is not None
-            or model_name is not None
-        )
-        if provided_target and (
-            publication_generation is None
-            or not isinstance(
-                run_identity,
-                (SaliencyRunIdentity, SaliencyCrossFoldIdentity),
-            )
-            or model_name is None
-        ):
-            raise ValueError(
-                "Saliency settings require publication, run, and model identity."
-            )
-        current_target = self._current_saliency_settings_target()
-        reviewed_target = (
-            _SaliencySettingsTarget(
-                publication_generation=publication_generation,
-                run_identity=run_identity,
-                model_name=str(model_name),
-            )
-            if provided_target
-            and publication_generation is not None
-            and isinstance(
-                run_identity,
-                (SaliencyRunIdentity, SaliencyCrossFoldIdentity),
-            )
-            and model_name is not None
-            else current_target
-        )
+        current_target = self.saliency_settings_target()
+        if reviewed_target is None:
+            reviewed_target = current_target
         if (
             current_target is None
             or reviewed_target is None
@@ -2180,7 +2079,7 @@ class VisualizationPanel(BasePanel):
     ) -> bool:
         """Run configured saliency computation in the ApplicationService worker."""
         if expected_publication_generation is not None:
-            current_target = self._current_saliency_settings_target()
+            current_target = self.saliency_settings_target()
             if (
                 current_target is None
                 or expected_publication_generation
@@ -2795,9 +2694,9 @@ class VisualizationPanel(BasePanel):
             _SALIENCY_RESOURCE_CONFIRMATION_CANCELLED_MESSAGE,
         )
 
-    def _current_saliency_settings_target(
+    def saliency_settings_target(
         self,
-    ) -> _SaliencySettingsTarget | None:
+    ) -> SaliencySettingsTarget | None:
         """Return the selected result identity from one accepted publication."""
         publication = self._application_view_publication
         run_identity = self.run_combo.currentData()
@@ -2838,7 +2737,7 @@ class VisualizationPanel(BasePanel):
             if model_names
             else publication.state.training.model_name or ""
         )
-        return _SaliencySettingsTarget(
+        return SaliencySettingsTarget(
             publication_generation=publication.generation,
             run_identity=run_identity,
             model_name=str(model_name),
@@ -3449,7 +3348,7 @@ class VisualizationPanel(BasePanel):
                     or self._application_query_blocks_display(
                         self.last_application_query
                     )
-                    or self._current_saliency_settings_target() is None
+                    or self.saliency_settings_target() is None
                 ):
                     return InteractionOutcome.blocked(self._application_query_message())
                 return on_ready()

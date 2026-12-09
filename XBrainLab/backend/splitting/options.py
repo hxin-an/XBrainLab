@@ -41,3 +41,13 @@ VALIDATION_SPLIT_TYPES = {
     "By Session": ("By Trial", "By Session"),
     "By Subject": ("By Trial", "By Session", "By Subject"),
 }
+
+
+def allowed_test_strategies(training_type: TrainingType) -> tuple[str, ...]:
+    """Ordered grouping choices for one training mode."""
+    return tuple(
+        strategy
+        for strategy in VALIDATION_SPLIT_TYPES
+        if training_type is not TrainingType.IND
+        or strategy != SplitByType.SUBJECT.value
+    )

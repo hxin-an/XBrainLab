@@ -16,7 +16,11 @@ from XBrainLab.backend.splitting.audit import (
     split_preview_rows,
     split_protocols_for_config,
 )
-from XBrainLab.backend.splitting.options import VALIDATION_SPLIT_TYPES, TrainingType
+from XBrainLab.backend.splitting.options import (
+    VALIDATION_SPLIT_TYPES,
+    TrainingType,
+    allowed_test_strategies,
+)
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 from .errors import PreconditionError
@@ -62,22 +66,14 @@ class DatasetSplitContext:
     minimum_subject_trial_group_count: int = 0
     minimum_subject_session_count: int = 0
     label_choices: tuple[DatasetSplitChoice, ...] = ()
-    full_test_strategies: tuple[str, ...] = (
-        "By Trial",
-        "By Session",
-        "By Subject",
+    full_test_strategies: tuple[str, ...] = allowed_test_strategies(TrainingType.FULL)
+    individual_test_strategies: tuple[str, ...] = allowed_test_strategies(
+        TrainingType.IND
     )
-    individual_test_strategies: tuple[str, ...] = ("By Trial", "By Session")
-    full_validation_strategies: tuple[str, ...] = (
-        "Disable",
-        "By Trial",
-        "By Session",
-        "By Subject",
-    )
+    full_validation_strategies: tuple[str, ...] = ("Disable", *full_test_strategies)
     individual_validation_strategies: tuple[str, ...] = (
         "Disable",
-        "By Trial",
-        "By Session",
+        *individual_test_strategies,
     )
     non_cv_split_units: tuple[str, ...] = ("Ratio", "Number")
     cv_test_split_units: tuple[str, ...] = ("K Fold",)

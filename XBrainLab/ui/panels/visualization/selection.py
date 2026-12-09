@@ -20,6 +20,15 @@ from XBrainLab.ui.product_language import fold_display_label, run_display_label
 
 
 @dataclass(frozen=True, slots=True)
+class SaliencySettingsTarget:
+    """Immutable result identity reviewed by the saliency settings dialog."""
+
+    publication_generation: int
+    run_identity: SaliencyRunIdentity | SaliencyCrossFoldIdentity
+    model_name: str
+
+
+@dataclass(frozen=True, slots=True)
 class FoldGroup:
     plan_indexes: tuple[int, ...]
     display_name: str

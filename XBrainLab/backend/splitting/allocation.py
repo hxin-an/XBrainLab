@@ -14,7 +14,6 @@ from ..utils.filesystem_identity import validate_filesystem_metadata
 from .config import DataSplittingConfig
 from .cross_validation import allocate_group_folds, repair_group_folds
 from .options import (
-    VALIDATION_SPLIT_TYPES,
     SplitByType,
     SplitUnit,
     TrainingType,
@@ -38,6 +37,9 @@ class DatasetGenerator:
         self.preview_failed = False
 
     def _generate_folds(self) -> Iterator[Dataset]:
+        self.config.validate_strategy(
+            self.config.test_rule, self.config.validation_rule
+        )
         if self.config.train_type == TrainingType.FULL:
             scope = np.ones(self.epoch_data.get_data_length(), dtype=bool)
             yield from self._folds_for_scope("Fold", scope)
@@ -59,18 +61,6 @@ class DatasetGenerator:
         if not scope.any():
             raise ValueError("Split scope is empty")
         test_splitter = self.config.test_rule
-        validation = self.config.validation_rule
-        if (
-            self.config.train_type == TrainingType.IND
-            and test_splitter.split_type == SplitByType.SUBJECT
-        ):
-            raise ValueError("Individual training cannot split by Subject")
-        if (
-            validation is not None
-            and validation.split_type.value
-            not in (VALIDATION_SPLIT_TYPES[test_splitter.split_type.value])
-        ):
-            raise ValueError("Validation must use the same or a finer unit than Test")
         scopes = (
             [scope]
             if self.config.train_type == TrainingType.IND
@@ -179,11 +169,7 @@ class DatasetGenerator:
 
     def _fold_count(self, splitter, scope: np.ndarray) -> int:
         if not self.config.is_cross_validation:
-            if splitter.split_unit == SplitUnit.KFOLD:
-                raise ValueError("K Fold requires cross-validation")
             return 1
-        if splitter.split_unit != SplitUnit.KFOLD:
-            raise ValueError("Cross-validation test split must use K Fold")
         count = int(splitter.get_value())
         groups = self._keys(self._target_values(splitter), scope)
         if count < 2 or count > len(groups):
@@ -536,8 +522,6 @@ class DatasetGenerator:
         splitter = self.config.validation_rule
         if splitter is None:
             return np.zeros_like(scope)
-        if splitter.split_unit not in (SplitUnit.RATIO, SplitUnit.NUMBER):
-            raise ValueError("Validation supports only Ratio or Number")
         test = self.config.test_rule
         same_unit = splitter.split_type.value == test.split_type.value
         remainder = scope & ~test_mask

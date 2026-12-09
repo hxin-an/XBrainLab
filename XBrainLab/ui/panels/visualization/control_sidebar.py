@@ -12,8 +12,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     CommandName,
     SaliencyCommand,
-    SaliencyCrossFoldIdentity,
-    SaliencyRunIdentity,
 )
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
@@ -30,6 +28,7 @@ from XBrainLab.ui.dialogs.visualization import (
     SaliencySettingDialog,
 )
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
+from XBrainLab.ui.panels.visualization.selection import SaliencySettingsTarget
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
@@ -265,26 +264,12 @@ class ControlSidebar(QWidget):
             )
         dialog_params = self._saliency_dialog_params(query_result)
 
-        reviewed_target: (
-            tuple[
-                int,
-                SaliencyRunIdentity | SaliencyCrossFoldIdentity,
-                str,
-            ]
-            | None
-        ) = None
-        target_reader = getattr(self.panel, "saliency_settings_target", None)
+        reviewed_target = None
         if reviewed_generation is not None:
-            candidate_target = target_reader() if callable(target_reader) else None
+            reviewed_target = self.panel.saliency_settings_target()
             if (
-                not isinstance(candidate_target, tuple)
-                or len(candidate_target) != 3
-                or candidate_target[0] != reviewed_generation
-                or not isinstance(
-                    candidate_target[1],
-                    (SaliencyRunIdentity, SaliencyCrossFoldIdentity),
-                )
-                or not isinstance(candidate_target[2], str)
+                not isinstance(reviewed_target, SaliencySettingsTarget)
+                or reviewed_target.publication_generation != reviewed_generation
             ):
                 message = (
                     "Visualization results or the selected run changed. "
@@ -296,7 +281,6 @@ class ControlSidebar(QWidget):
                     message,
                 )
                 return InteractionOutcome.blocked(message)
-            reviewed_target = candidate_target
 
         win = SaliencySettingDialog(
             self,
@@ -309,22 +293,9 @@ class ControlSidebar(QWidget):
             return InteractionOutcome.accepted(
                 "The saliency dialog was accepted without an applicable change."
             )
-        stage_params = getattr(self.panel, "stage_saliency_params", None)
-        if not callable(stage_params):
-            self._show_unavailable_warning("Saliency blocked")
-            return InteractionOutcome.blocked(
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            )
-        if reviewed_target is None:
-            staged = stage_params(dict(params))
-        else:
-            target_generation, run_identity, model_name = reviewed_target
-            staged = stage_params(
-                dict(params),
-                publication_generation=target_generation,
-                run_identity=run_identity,
-                model_name=model_name,
-            )
+        staged = self.panel.stage_saliency_params(
+            dict(params), reviewed_target=reviewed_target
+        )
         if staged is False:
             message = (
                 "Visualization results or the selected run changed while settings "
