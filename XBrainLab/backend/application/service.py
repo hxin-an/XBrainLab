@@ -1339,14 +1339,13 @@ class ApplicationService(Observable):
                 blocking=False
             )
             publication = self._committed_view_publication()
-        if expected_publication_generation is not None:
-            rejection = self._expected_publication_rejection_for_publication(
-                command,
-                expected_publication_generation,
-                publication,
-            )
-            if rejection is not None:
-                return rejection
+        rejection = self._expected_publication_rejection(
+            command,
+            expected_publication_generation,
+            publication,
+        )
+        if rejection is not None:
+            return rejection
         diagnostics = {
             "state": publication.state.to_dict(),
             "capabilities": publication.effective_capabilities.to_dict(),
@@ -1391,14 +1390,13 @@ class ApplicationService(Observable):
         if closed is not None:
             return closed
         publication = self._committed_view_publication()
-        if expected_publication_generation is not None:
-            rejection = self._expected_publication_rejection_for_publication(
-                command,
-                expected_publication_generation,
-                publication,
-            )
-            if rejection is not None:
-                return rejection
+        rejection = self._expected_publication_rejection(
+            command,
+            expected_publication_generation,
+            publication,
+        )
+        if rejection is not None:
+            return rejection
         if not publication.usable:
             message = publication.unavailable_reason or (
                 "Dataset summary is temporarily unavailable. Retry shortly."
@@ -2160,14 +2158,13 @@ class ApplicationService(Observable):
                 if rejection is not None:
                     return rejection
                 before_publication = self._committed_view_publication()
-                if expected_publication_generation is not None:
-                    rejection = self._expected_publication_rejection_for_publication(
-                        command,
-                        expected_publication_generation,
-                        before_publication,
-                    )
-                    if rejection is not None:
-                        return rejection
+                rejection = self._expected_publication_rejection(
+                    command,
+                    expected_publication_generation,
+                    before_publication,
+                )
+                if rejection is not None:
+                    return rejection
                 try:
                     before = self._state_before_command(command)
                 except Exception as exc:
@@ -2344,14 +2341,13 @@ class ApplicationService(Observable):
             if rejection is not None:
                 return rejection
             publication = self._committed_view_publication()
-            if expected_publication_generation is not None:
-                rejection = self._expected_publication_rejection_for_publication(
-                    command,
-                    expected_publication_generation,
-                    publication,
-                )
-                if rejection is not None:
-                    return rejection
+            rejection = self._expected_publication_rejection(
+                command,
+                expected_publication_generation,
+                publication,
+            )
+            if rejection is not None:
+                return rejection
             try:
                 before = self.get_state()
             except Exception as exc:
@@ -2619,7 +2615,7 @@ class ApplicationService(Observable):
                 return rejection
             publication = self._committed_view_publication()
             if expected_publication_generation is not None:
-                rejection = self._expected_publication_rejection_for_publication(
+                rejection = self._expected_publication_rejection(
                     command,
                     expected_publication_generation,
                     publication,
@@ -2775,7 +2771,7 @@ class ApplicationService(Observable):
                 return rejection
             publication = self._committed_view_publication()
             if expected_publication_generation is not None:
-                rejection = self._expected_publication_rejection_for_publication(
+                rejection = self._expected_publication_rejection(
                     command,
                     expected_publication_generation,
                     publication,
@@ -3006,39 +3002,28 @@ class ApplicationService(Observable):
                     result = self._closed_command_result(command)
                 elif rejected_by_shutdown:
                     result = self._shutdown_fence_rejection(command)
-                elif expected_publication_generation is not None:
-                    expected_rejection = self._expected_publication_rejection(
-                        command,
-                        expected_publication_generation,
+                else:
+                    rejection = self._expected_publication_rejection(
+                        command, expected_publication_generation
                     )
                     result = (
-                        expected_rejection
-                        if expected_rejection is not None
+                        rejection
+                        if rejection is not None
                         else self._execute_serialized(command)
                     )
-                else:
-                    result = self._execute_serialized(command)
         return result
 
     def _expected_publication_rejection(
         self,
         command: Command | Any,
-        expected_generation: int,
+        expected_generation: int | None,
+        publication: ApplicationViewPublication | None = None,
     ) -> CommandResult | None:
-        """Reject a generation-bound mutation against any other committed view."""
-        return self._expected_publication_rejection_for_publication(
-            command,
-            expected_generation,
-            self._committed_view_publication(),
-        )
-
-    @staticmethod
-    def _expected_publication_rejection_for_publication(
-        command: Command | Any,
-        expected_generation: int,
-        publication: ApplicationViewPublication,
-    ) -> CommandResult | None:
-        """Validate a command against the exact publication it will consume."""
+        """Check generation-bound commands against the committed view they consume."""
+        if expected_generation is None:
+            return None
+        if publication is None:
+            publication = self._committed_view_publication()
         if (
             isinstance(expected_generation, bool)
             or not isinstance(expected_generation, int)
@@ -3109,13 +3094,12 @@ class ApplicationService(Observable):
         try:
             if self.shutdown_lifecycle.snapshot().closed:
                 return self._closed_command_result(command)
-            if expected_publication_generation is not None:
-                rejection = self._expected_publication_rejection(
-                    command,
-                    expected_publication_generation,
-                )
-                if rejection is not None:
-                    return rejection
+            rejection = self._expected_publication_rejection(
+                command,
+                expected_publication_generation,
+            )
+            if rejection is not None:
+                return rejection
             return self._execute_serialized(command)
         finally:
             self._command_lock.release()
