@@ -640,8 +640,11 @@ def build_assistant_dock_contract_review(
             dock.get("panel_inside_bounds")
         ):
             findings.append(f"{phase_name} dock content overflows its outer bounds")
-        if _geometry_int(dock, "horizontal_scrollbar_max") > 0:
-            findings.append(f"{phase_name} exposes horizontal assistant scrolling")
+        maximum = dock.get("horizontal_scrollbar_max")
+        if type(maximum) is not int or maximum != 0:
+            findings.append(
+                f"{phase_name} lacks verified zero horizontal assistant scrolling"
+            )
         overflowing = list(dock.get("overflowing_widgets", []) or [])
         if overflowing:
             findings.append(

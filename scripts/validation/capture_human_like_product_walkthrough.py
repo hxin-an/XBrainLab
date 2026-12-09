@@ -87,7 +87,6 @@ from scripts.validation.human_like_walkthrough.contract import (
 )
 from scripts.validation.human_like_walkthrough.data_interpretation import (
     apply_review_choices,
-    geometry_int_list,
     pairing_rows,
     review_summary_rows,
     show_dialog_step,
@@ -3578,29 +3577,43 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(notes, dict):
             continue
         for widget_name, state in iter_geometry_states(notes.get("ui_geometry")):
-            header_length = geometry_int(state, "header_length")
-            viewport_width = geometry_int(state, "viewport_width")
+            header_length = state["header_length"]
+            viewport_width = state["viewport_width"]
+            if type(header_length) is not int or type(viewport_width) is not int:
+                findings.append(
+                    {
+                        "phase": phase_name,
+                        "widget": widget_name,
+                        "reason": "Missing integer table width measurement.",
+                    }
+                )
+                continue
             if header_length <= 0 or viewport_width <= 0:
                 continue
-            horizontal_scrollbar_max = geometry_int(state, "horizontal_scrollbar_max")
+            horizontal_scrollbar_max = state.get("horizontal_scrollbar_max")
             width_gap = viewport_width - header_length
-            has_right_boundary = "right_gap_to_boundary" in state
-            right_gap_to_boundary = (
-                geometry_int(state, "right_gap_to_boundary")
-                if has_right_boundary
-                else 0
+            has_right_boundary = (
+                "right_boundary_x" in state or "right_gap_to_boundary" in state
             )
-            partial_visible_rows = geometry_int_list(state, "partial_visible_rows")
+            right_gap_to_boundary = state.get(
+                "right_gap_to_boundary", None if has_right_boundary else 0
+            )
+            partial_visible_rows = state.get("partial_visible_rows")
             fits_panel = (
                 header_length <= viewport_width + GEOMETRY_WIDTH_TOLERANCE_PX
+                and type(horizontal_scrollbar_max) is int
                 and horizontal_scrollbar_max == 0
+                and (
+                    widget_name != "file_pairing"
+                    or state.get("overflowing_controls") == []
+                )
             )
             fills_panel = width_gap <= GEOMETRY_WIDTH_TOLERANCE_PX
-            fills_content_boundary = (
-                not has_right_boundary
-                or abs(right_gap_to_boundary) <= GEOMETRY_WIDTH_TOLERANCE_PX
+            fills_content_boundary = not has_right_boundary or (
+                type(right_gap_to_boundary) is int
+                and abs(right_gap_to_boundary) <= GEOMETRY_WIDTH_TOLERANCE_PX
             )
-            shows_only_complete_rows = not partial_visible_rows
+            shows_only_complete_rows = partial_visible_rows == []
             row = {
                 "phase": phase_name,
                 "widget": widget_name,
@@ -3640,7 +3653,7 @@ def build_table_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
             ):
                 findings.append(row)
     clipped_row_findings = [
-        row for row in findings if not row.get("shows_only_complete_rows", True)
+        row for row in findings if row.get("shows_only_complete_rows") is False
     ]
     return {
         "passed": bool(rows) and not findings,
@@ -3899,6 +3912,9 @@ def validate_walkthrough_payload(
     if not isinstance(screenshots, dict) or not isinstance(review, dict):
         return False, "walkthrough screenshot manifest or ui quality review is missing"
     try:
+        geometry = build_table_geometry_review(phases)
+        if not geometry["passed"] or geometry != review.get("table_geometry_review"):
+            return False, "table geometry review disagrees with the observed tables"
         observed = build_pass_fail_summary(
             phases, screenshots, review, resource_notes=payload.get("resource_notes")
         )
@@ -3960,9 +3976,6 @@ def validate_walkthrough_payload(
     recorded_ok, recorded_reason = validate_recorded_assistant_reviews(review)
     if not recorded_ok:
         return False, recorded_reason
-    geometry_review = review.get("table_geometry_review", {})
-    if geometry_review.get("passed") is not True:
-        return False, "table geometry review did not pass"
     if "not human Windows desktop acceptance" not in payload.get(
         "claim_boundary",
         "",

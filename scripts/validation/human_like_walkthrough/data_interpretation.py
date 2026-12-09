@@ -286,20 +286,6 @@ def pairing_rows_state(dialog: DataInterpretationPreviewDialog) -> dict[str, Any
     }
 
 
-def geometry_int_list(state: dict[str, Any], key: str) -> list[int]:
-    """Read a list of integer geometry fields from an artifact row."""
-    value = state.get(key, [])
-    if not isinstance(value, list):
-        return []
-    rows: list[int] = []
-    for item in value:
-        try:
-            rows.append(int(item))
-        except (TypeError, ValueError):
-            continue
-    return rows
-
-
 def partial_visible_tree_rows(tree: QTreeWidget) -> list[int]:
     """Return row indexes that are visibly clipped at the viewport bottom."""
     viewport = tree.viewport()

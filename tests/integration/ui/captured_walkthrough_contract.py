@@ -137,6 +137,12 @@ def test_verified_capture_atomically_replaces_previous_directory(
         ),
         (
             reviews.build_assistant_dock_contract_review,
+            "narrow_panel",
+            "assistant_dock.horizontal_scrollbar_max",
+            "measurement failed",
+        ),
+        (
+            reviews.build_assistant_dock_contract_review,
             "empty_state",
             "open_close",
             [
@@ -251,6 +257,34 @@ def test_observed_assistant_phases_reject_mutated_evidence(
 @pytest.mark.parametrize(
     ("field", "invalid"),
     [
+        ("horizontal_scrollbar_max", "measurement failed"),
+        ("horizontal_scrollbar_max", False),
+        ("horizontal_scrollbar_max", None),
+        ("partial_visible_rows", None),
+        ("right_gap_to_boundary", "measurement failed"),
+        ("right_gap_to_boundary", None),
+        ("header_length", "measurement failed"),
+    ],
+)
+def test_published_artifact_requires_measured_table_geometry(
+    captured_run, field, invalid
+):
+    run = deepcopy(captured_run)
+    phase = next(
+        row for row in run["phases"] if row["phase"] == "main_window_initial_state"
+    )
+    geometry = phase["notes"]["ui_geometry"]["dataset_table"]
+    if invalid is None:
+        del geometry[field]
+    else:
+        geometry[field] = invalid
+    valid, reason = validate_walkthrough_payload(run)
+    assert not valid and "table geometry" in reason
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
         ("passed", "false"),
         ("passed", 1),
         ("failed_checks", ["epoch failed"]),
@@ -279,6 +313,9 @@ def test_published_walkthrough_requires_the_observed_summary(
         ("missing-screenshot", "screenshot"),
         ("raw-tool-transcript", "internal text"),
         ("forged-ui-pass", "ui quality review"),
+        ("table-overflow", "table geometry"),
+        ("invented-table-count", "table geometry"),
+        ("clipped-pairing-selector", "table geometry"),
         ("human-acceptance", "human acceptance"),
         ("unstable-frame", "frame readiness"),
     ],
@@ -309,6 +346,20 @@ def test_published_artifact_rejects_forged_claims(captured_run, mutation, reason
         run["user_facing_message_transcript"].append(
             {"text": "Traceback (most recent call last):"}
         )
+    elif mutation == "table-overflow":
+        phase = next(
+            row for row in run["phases"] if row["phase"] == "main_window_initial_state"
+        )
+        phase["notes"]["ui_geometry"]["dataset_table"]["horizontal_scrollbar_max"] = 95
+    elif mutation == "clipped-pairing-selector":
+        phase = next(
+            row for row in run["phases"] if row["phase"] == "data_source_selection"
+        )
+        phase["notes"]["ui_geometry"]["file_pairing"]["overflowing_controls"] = [
+            "recording.fif"
+        ]
+    elif mutation == "invented-table-count":
+        run["ui_quality_review"]["table_geometry_review"]["checked_widgets"] += 1
     elif mutation == "forged-ui-pass":
         run["ui_quality_review"]["automated_checks_passed"] = False
     elif mutation == "human-acceptance":
