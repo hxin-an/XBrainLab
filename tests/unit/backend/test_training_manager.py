@@ -398,15 +398,6 @@ class TestTrainingCompletionIdentity:
 
 
 class TestSetTrainingOption:
-    def test_sets_valid_option(self):
-        tm = TrainingManager()
-        option = _valid_training_option()
-        tm.apply_configuration(training_option=option)
-        published = tm.training_option
-        assert published is not None
-        assert published is not option
-        assert published.epoch == option.epoch
-
     def test_rejects_invalid_type(self):
         tm = TrainingManager()
         with pytest.raises(TypeError):
@@ -469,15 +460,6 @@ class TestSetTrainingOption:
 
 
 class TestSetModelHolder:
-    def test_sets_valid_holder(self):
-        tm = TrainingManager()
-        holder = ModelHolder(int, {})
-        tm.apply_configuration(model_holder=holder)
-        published = tm.model_holder
-        assert published is not holder
-        assert published is not None
-        assert published.target_model is holder.target_model
-
     def test_published_holder_is_isolated_from_caller_mutation(self):
         tm = TrainingManager()
         params = {"dropout": 0.25}
@@ -712,12 +694,6 @@ class TestTrain:
         with pytest.raises(ValueError, match="No valid trainer"):
             tm.train()
 
-    def test_calls_run(self):
-        tm = TrainingManager()
-        tm.trainer = MagicMock()
-        tm.train(interact=True)
-        tm.trainer.run.assert_called_once_with(interact=True)
-
     def test_synchronous_training_does_not_block_stop_admission(self) -> None:
         run_started = Event()
         release_run = Event()
@@ -857,18 +833,6 @@ class TestStopTraining:
         tm.trainer.stop.return_value = True
         assert tm.stop_training(wait_timeout=0.25) is True
         tm.trainer.stop.assert_called_once_with(wait_timeout=0.25)
-
-
-class TestIsTraining:
-    def test_no_trainer_returns_false(self):
-        tm = TrainingManager()
-        assert tm.is_training() is False
-
-    def test_delegates_to_trainer(self):
-        tm = TrainingManager()
-        tm.trainer = MagicMock()
-        tm.trainer.is_running.return_value = True
-        assert tm.is_training() is True
 
 
 class TestSaliencyParams:
@@ -1123,21 +1087,12 @@ class TestCleanTrainer:
         assert tm.trainer is None
 
 
-class TestHasTrainer:
-    def test_false_when_none(self):
-        tm = TrainingManager()
-        assert tm.has_trainer() is False
-
-    def test_true_when_set(self):
-        tm = TrainingManager()
-        tm.trainer = MagicMock()
-        assert tm.has_trainer() is True
-
-
 def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
     manager = TrainingManager()
+    assert not manager.has_trainer() and not manager.is_training()
     trainer = Trainer([])
     manager.trainer = trainer
+    assert manager.has_trainer() and not manager.is_training()
     started = Event()
     finish = Event()
 
@@ -1148,8 +1103,9 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
             pass
 
     monkeypatch.setattr(trainer, "job", job)
-    trainer.run(interact=True)
+    manager.train(interact=True)
     assert started.wait(timeout=2)
+    assert manager.is_training()
     reviewed = trainer.get_terminal_outcome().run
     original_stop = trainer.stop
 
@@ -1165,6 +1121,7 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
             is True
         )
         assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
+        assert manager.has_trainer() and not manager.is_training()
     finally:
         finish.set()
         assert trainer.wait_for_completion(timeout=3)

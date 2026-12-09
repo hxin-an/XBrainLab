@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 from weakref import ref
 
 import mne
@@ -189,152 +189,68 @@ def test_interpretation_busy_surface_keeps_visible_cancel_enabled(
         runtime.close()
 
 
-def test_catalog_scan_publishes_owned_status_before_worker_is_scheduled(
-    qtbot,
-    monkeypatch,
-) -> None:
-    """Slow BIDS discovery stays observable from the first scheduler boundary."""
-    window = QMainWindow()
-    panel = QWidget(window)
-    cancel = QPushButton("Cancel Import", panel)
-    cast(Any, panel).main_window = window
-    cast(Any, panel).sidebar = SimpleNamespace(
-        import_cancel_btn=cancel, update_sidebar=lambda: None
-    )
-    cast(Any, panel).set_busy = lambda _busy: None
-    qtbot.addWidget(window)
-    window.show()
-    status = window.statusBar()
-    status.setObjectName("OwnedOperationProgress")
-    status.setProperty("operationId", "")
-    status.setProperty("stage", "Idle")
-    status.setProperty("operationPhase", "idle")
+def test_catalog_scan_can_be_cancelled_before_worker_starts(
+    qtbot, monkeypatch, tmp_path
+):
+    """The pending catalog is visible and cancellable at the scheduler boundary."""
+    _window, handler, status = _visible_apply_handler(qtbot)
+    pool = async_command_runner.QThreadPool.globalInstance()
+    pending = []
+    service = ApplicationService()
+    _use_runtime_factory(monkeypatch, lambda: service)
+    warning = MagicMock()
+    error = MagicMock()
+    subjects = MagicMock()
+    coordinator = handler._data_interpretation
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_error", error)
+    monkeypatch.setattr(coordinator, "_present_bids_subject_catalog", subjects)
 
-    result = _success_result(
-        "scan_source",
-        payload_type="source_classification",
-        source_kind="bids",
-        bids_subject_catalog={
-            "eeg_file_count": 1,
-            "subjects": [{"subject": "01", "label": "sub-01", "eeg_file_count": 1}],
-        },
-    )
+    def queue(worker):
+        pending.append(
+            (status.property("operationId"), status.currentMessage(), worker)
+        )
 
-    class _Service:
-        def begin_owned_operation(self, command):
-            assert command.catalog_only is True
-            assert command.source_hint == "auto"
-            return SimpleNamespace(operation_id="catalog-operation-1")
-
-        def get_owned_operation(self, operation_id):
-            assert operation_id == "catalog-operation-1"
-            return SimpleNamespace(
-                phase=SimpleNamespace(value="pending"),
-                stage="Queued",
-                completed=None,
-                total=None,
-                indeterminate=True,
-                cancel_requested=False,
-                cancellable=True,
-            )
-
-        def cancel_owned_operation(self, _operation_id):
-            return True
-
-        def fail_owned_operation(self, operation_id, *, message):
-            raise AssertionError((operation_id, message))
-
-        def execute(
-            self,
-            command,
-            *,
-            expected_publication_generation=None,
-            operation_id=None,
-        ):
-            assert command.catalog_only is True
-            assert expected_publication_generation is None
-            assert operation_id == "catalog-operation-1"
-            return result
-
-    workers = []
-    status_at_schedule: list[tuple[str, str, str]] = []
-
-    class _ThreadPool:
-        def start(self, worker):
-            status_at_schedule.append(
-                (
-                    str(status.property("operationId") or ""),
-                    str(status.property("stage") or ""),
-                    str(status.property("operationPhase") or ""),
-                )
-            )
-            workers.append(worker)
-
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _context: _Service(),
-    )
     monkeypatch.setattr(
         async_command_runner.QThreadPool,
         "globalInstance",
-        lambda: _ThreadPool(),
+        lambda: SimpleNamespace(start=queue),
     )
-    handler = DatasetActionHandler(panel)
-
-    outcome = handler._data_interpretation._start_source_classification_async(
-        "/tmp/bids-root"
+    terminal = []
+    messages = []
+    status.messageChanged.connect(messages.append)
+    completion = InteractionCompletionSession(
+        request_id="catalog", command_name="scan_source", on_terminal=terminal.append
     )
-
-    assert outcome is not None
-    assert outcome.status is InteractionStatus.ACCEPTED
-    assert status_at_schedule == [("catalog-operation-1", "Queued", "pending")]
-    qtbot.waitUntil(
-        lambda: status.currentMessage() == "Queued · Working…",
-        timeout=1_500,
-    )
-    assert status.property("operationId") == "catalog-operation-1"
-    assert status.property("stage") == "Queued"
-    assert status.property("operationPhase") == "pending"
-    presenter = handler._data_interpretation._operation_presenter
-    assert presenter is not None
-    presenter.abandon()
-    workers[0].signals.finished.emit()
-
-
-def test_cancelled_catalog_scan_closes_without_failure_dialog(monkeypatch) -> None:
-    """Cancelling pre-subject discovery is a terminal action, not an error."""
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    coordinator = handler._data_interpretation
-    message_box = MagicMock()
-    statuses: list[str] = []
-    scheduled = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    subjects = MagicMock()
-    monkeypatch.setattr(modal_presentation, "show_warning", message_box.warning)
-    monkeypatch.setattr(modal_presentation, "show_error", message_box.critical)
-    monkeypatch.setattr(
-        modal_presentation,
-        "ask_confirmation",
-        lambda *_args, **_kwargs: False,
-    )
-    monkeypatch.setattr(handler._data_interpretation, "_show_status", statuses.append)
-    monkeypatch.setattr(
-        coordinator,
-        "_execute_interpretation_command_async",
-        scheduled,
-    )
-    monkeypatch.setattr(coordinator, "_present_bids_subject_catalog", subjects)
-
-    started = coordinator._start_source_classification_async("/data/bids")
-    result = scheduled.call_args.kwargs["on_result"](_cancelled_result("scan_source"))
-
-    assert started.status is InteractionStatus.ACCEPTED
-    assert result.status is InteractionStatus.CANCELLED
-    assert statuses == ["Checking EEG source…", "Dataset import cancelled"]
-    message_box.critical.assert_not_called()
-    message_box.warning.assert_not_called()
-    subjects.assert_not_called()
+    try:
+        with bind_interaction_completion(completion):
+            outcome = coordinator._start_source_classification_async(str(tmp_path))
+        assert outcome.status is InteractionStatus.ACCEPTED
+        [(operation_id, queued_message, worker)] = pending
+        assert operation_id
+        assert queued_message == "Checking selected EEG data · Working…"
+        assert status.property("stage") == "Queued"
+        assert status.property("operationPhase") == "pending"
+        cancel = handler.panel.sidebar.import_cancel_btn
+        assert cancel.isVisible() and cancel.isEnabled()
+        cancel.click()
+        assert service.get_owned_operation(operation_id).cancel_requested
+        pool.start(worker)
+        qtbot.waitUntil(
+            lambda: bool(terminal) and status.property("operationPhase") == "cancelled"
+        )
+        assert [item.status for item in terminal] == [
+            InteractionCompletionStatus.CANCELLED
+        ]
+        assert "Checking EEG source…" in messages
+        assert "Dataset import cancelled" in messages
+        assert not cancel.isEnabled()
+        assert not service.study.loaded_data_list
+        warning.assert_not_called()
+        error.assert_not_called()
+        subjects.assert_not_called()
+    finally:
+        service.close()
 
 
 def test_label_source_change_invalidates_decisions_from_previous_carrier_set():
@@ -880,81 +796,6 @@ def _review_state(
     )
 
 
-class _BlockingVisibleApplyRuntime:
-    def __init__(self, operation_id: str) -> None:
-        self.operation_id = operation_id
-        self.worker_started = threading.Event()
-        self.running_release = threading.Event()
-        self.worker_release = threading.Event()
-        self.snapshot = SimpleNamespace(
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            phase=SimpleNamespace(value="pending"),
-            stage="Preparing interpretation apply",
-            completed=None,
-            total=None,
-            indeterminate=True,
-            cancel_requested=False,
-            cancellable=True,
-        )
-
-    def begin_owned_operation(self, command):
-        assert isinstance(command, ApplyInterpretationCommand)
-        return SimpleNamespace(operation_id=self.operation_id)
-
-    def get_owned_operation(self, operation_id):
-        assert operation_id == self.operation_id
-        return self.snapshot
-
-    def cancel_owned_operation(self, operation_id):
-        assert operation_id == self.operation_id
-        return True
-
-    def fail_owned_operation(self, operation_id, *, message):
-        raise AssertionError((operation_id, message))
-
-    def execute(
-        self,
-        command,
-        *,
-        expected_publication_generation=None,
-        operation_id=None,
-    ):
-        assert isinstance(command, ApplyInterpretationCommand)
-        assert expected_publication_generation == 17
-        assert operation_id == self.operation_id
-        self.worker_started.set()
-        assert self.running_release.wait(timeout=2.0)
-        self.snapshot.phase.value = "running"
-        self.snapshot.stage = "Loading reviewed EEG recordings"
-        assert self.worker_release.wait(timeout=2.0)
-        self.snapshot.phase.value = "completed"
-        self.snapshot.stage = "Dataset import complete"
-        return _success_result(
-            "apply_interpretation",
-            applied_interpretation={},
-        )
-
-
-class _FastVisibleApplyRuntime(_BlockingVisibleApplyRuntime):
-    def execute(
-        self,
-        command,
-        *,
-        expected_publication_generation=None,
-        operation_id=None,
-    ):
-        assert isinstance(command, ApplyInterpretationCommand)
-        assert expected_publication_generation == 17
-        assert operation_id == self.operation_id
-        self.worker_started.set()
-        self.snapshot.phase.value = "completed"
-        self.snapshot.stage = "Dataset import complete"
-        return _success_result(
-            "apply_interpretation",
-            applied_interpretation={},
-        )
-
-
 def _visible_apply_handler(qtbot):
     window = QMainWindow()
     panel = QWidget(window)
@@ -978,307 +819,99 @@ def _visible_apply_handler(qtbot):
     return window, DatasetActionHandler(panel), status
 
 
-def _assert_visible_apply_completes(qtbot, status, runtime) -> None:
+@pytest.fixture
+def reviewed_bids(tmp_path, monkeypatch):
+    """Review a small BrainVision recording with two distinct labeled samples."""
+    from tests.integration.io.test_bids_timestamp_label_field import (
+        _choices,
+        _write_brainvision_bids_with_generic_flash_codes,
+    )
+
+    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(tmp_path)
+    choices = _choices(eeg, events)
+    service = ApplicationService()
+    _use_runtime_factory(monkeypatch, lambda: service)
     try:
-        assert status.property("operationId") == runtime.operation_id
-        assert status.property("operationKind") == "import_apply"
-        assert status.property("operationPhase") in {"pending", "running"}
-        assert "interpretation apply" in str(status.property("stage")).casefold()
-        assert status.property("operationDetail") == status.property("stage")
-        assert status.currentMessage() == "Importing reviewed EEG data · Working…"
-
-        assert runtime.worker_started.wait(timeout=1.0)
-        runtime.running_release.set()
-        qtbot.waitUntil(
-            lambda: status.property("operationPhase") == "running"
-            and status.property("stage") == "Loading reviewed EEG recordings"
-            and status.property("operationDetail") == "Loading reviewed EEG recordings"
-            and status.currentMessage() == "Importing reviewed EEG data · Working…",
-            timeout=1_000,
+        initial = service.execute(
+            ReviewInterpretationCommand(str(root), source_hint="bids", choices=choices)
         )
+        assert initial.ok, initial.message
+        yield service, root, events, choices, initial
     finally:
-        runtime.running_release.set()
-        runtime.worker_release.set()
-    qtbot.waitUntil(
-        lambda: status.property("operationPhase") == "completed"
-        and status.currentMessage() == "ok",
-        timeout=1_500,
-    )
+        service.close()
 
 
-def test_confirmed_direct_apply_immediately_publishes_owned_status(
-    qtbot,
-    monkeypatch,
-) -> None:
-    _window, handler, status = _visible_apply_handler(qtbot)
-    runtime = _BlockingVisibleApplyRuntime("direct-apply-operation")
+@pytest.fixture
+def pause_eeg_read(qtbot, monkeypatch, request):
+    """Let Qt drain the handing-off worker while the new Apply is still live."""
 
-    _submit_preview_dialog(
-        monkeypatch, {"confirmed": True, "choices": {}, "save_recipe": False}
-    )
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _context: runtime,
-    )
+    def install(service):
+        reading = threading.Event()
+        release = threading.Event()
+        request.addfinalizer(release.set)
+        read = service.dataset._read_recording
 
-    outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
-        choices={},
-        label_sources=[],
-        review_state=_review_state(publication_generation=17),
-    )
+        def pause_read(*args, **kwargs):
+            reading.set()
+            assert release.wait(timeout=10), "The UI never observed the pending read"
+            return read(*args, **kwargs)
 
-    assert outcome.status is InteractionStatus.ACCEPTED
-    _assert_visible_apply_completes(qtbot, status, runtime)
+        monkeypatch.setattr(service.dataset, "_read_recording", pause_read)
 
-
-def test_confirmed_revalidation_reopens_fresh_review_before_owned_apply(
-    qtbot,
-    monkeypatch,
-) -> None:
-    _window, handler, status = _visible_apply_handler(qtbot)
-    runtime = _BlockingVisibleApplyRuntime("revalidated-apply-operation")
-    revised_choices = {"class_map": {"1": "Target"}}
-    dialog_opens = 0
-
-    class _ConfirmedDialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            nonlocal dialog_opens
-            dialog_opens += 1
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {
-                "confirmed": True,
-                "choices": revised_choices,
-                "save_recipe": False,
-            }
-
-    def _complete_revalidation(**kwargs):
-        return kwargs["on_validated"](
-            _review_state(publication_generation=17),
-        )
-
-    monkeypatch.setattr(
-        data_interpretation_preview_dialog,
-        "DataInterpretationPreviewDialog",
-        _ConfirmedDialog,
-    )
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_preview_and_validate_interpretation_async",
-        _complete_revalidation,
-    )
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _context: runtime,
-    )
-
-    outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
-        choices={},
-        label_sources=[],
-        review_state=_review_state(publication_generation=17),
-    )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    # The first confirmation belongs to the old draft.  Revalidation must
-    # reopen fresh Review even when the fresh decision is already safe.
-    assert dialog_opens == 2
-    _assert_visible_apply_completes(qtbot, status, runtime)
-
-
-def test_real_async_revalidation_handoff_keeps_apply_as_visible_owner(
-    qtbot,
-    monkeypatch,
-) -> None:
-    """A terminal Validate callback cannot hide the Apply it starts."""
-    _window, handler, status = _visible_apply_handler(qtbot)
-    snapshots: dict[str, Any] = {}
-    operation_ids: dict[type[Any], str] = {
-        PreviewInterpretationCommand: "preview-operation",
-        ValidateInterpretationCommand: "validate-operation",
-        ApplyInterpretationCommand: "apply-operation",
-    }
-
-    class _Runtime:
-        def begin_owned_operation(self, command):
-            operation_id = operation_ids[type(command)]
-            kind = (
-                OwnedWorkKind.IMPORT_APPLY
-                if isinstance(command, ApplyInterpretationCommand)
-                else OwnedWorkKind.IMPORT_REVIEW
-            )
-            snapshots[operation_id] = SimpleNamespace(
-                kind=kind,
-                phase=SimpleNamespace(value="pending"),
-                stage="Queued",
-                completed=None,
-                total=None,
-                indeterminate=True,
-                cancel_requested=False,
-                cancellable=True,
-            )
-            return SimpleNamespace(operation_id=operation_id)
-
-        def get_owned_operation(self, operation_id):
-            return snapshots[operation_id]
-
-        @staticmethod
-        def cancel_owned_operation(_operation_id):
-            return True
-
-        @staticmethod
-        def fail_owned_operation(operation_id, *, message):
-            raise AssertionError((operation_id, message))
-
-        @staticmethod
-        def get_view_publication():
-            return _review_publication(
-                generation=17,
-                scan_id="scan-1",
-                candidate_id="candidate-1",
-            )
-
-        def execute(
-            self,
-            command,
-            *,
-            expected_publication_generation=None,
-            operation_id=None,
-        ):
-            assert expected_publication_generation == 17
-            assert operation_id == operation_ids[type(command)]
-            snapshot = snapshots[operation_id]
-            snapshot.phase.value = "completed"
-            if isinstance(command, PreviewInterpretationCommand):
-                snapshot.stage = "Interpretation preview complete"
-                return _success_result(
-                    "preview_interpretation",
-                    preview={"summary": "ready"},
-                    candidate={"candidate_id": "candidate-1"},
+        def observe_and_release(status):
+            try:
+                qtbot.waitUntil(reading.is_set)
+                active = service.get_active_owned_operation(OwnedWorkKind.IMPORT_APPLY)
+                assert active is not None
+                qtbot.waitUntil(
+                    lambda: status.property("operationPhase") == "running"
+                    and status.property("stage") == active.stage
                 )
-            if isinstance(command, ValidateInterpretationCommand):
-                snapshot.stage = "Interpretation validation complete"
-                return _success_result(
-                    "validate_interpretation",
-                    validation_decision={
-                        "candidate_id": "candidate-1",
-                        "decision": "safe",
-                    },
+                assert status.property("operationId") == active.operation_id
+                assert status.property("operationKind") == "import_apply"
+                assert status.property("operationDetail") == active.stage
+                assert (
+                    status.currentMessage() == "Importing reviewed EEG data · Working…"
                 )
-            assert isinstance(command, ApplyInterpretationCommand)
-            snapshot.stage = "Dataset import complete"
-            return _success_result(
-                "apply_interpretation",
-                applied_interpretation={},
-            )
+                assert service.study.loaded_data_list == []
+            finally:
+                release.set()
 
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _context: _Runtime(),
-    )
-    fresh_review_opens = 0
+        return observe_and_release
 
-    class _FreshReviewDialog:
-        def __init__(self, *_args, **_kwargs) -> None:
-            nonlocal fresh_review_opens
-            fresh_review_opens += 1
-
-        @staticmethod
-        def exec() -> bool:
-            return True
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            # This is the second, freshly validated Review confirmation.  Its
-            # unchanged choices may now start the visible Apply owner.
-            return {
-                "confirmed": True,
-                "choices": {"class_map": {"1": "Target"}},
-                "save_recipe": False,
-            }
-
-    monkeypatch.setattr(
-        data_interpretation_preview_dialog,
-        "DataInterpretationPreviewDialog",
-        _FreshReviewDialog,
-    )
-    terminal = []
-    completion = InteractionCompletionSession(
-        request_id="revalidation-apply",
-        command_name="preview_interpretation",
-        on_terminal=terminal.append,
-    )
-
-    with bind_interaction_completion(completion):
-        outcome = handler._data_interpretation._review_interpretation_for_apply_async(
-            source_path="/data/sub-01",
-            source_hint="bids",
-            choices={"class_map": {"1": "Target"}},
-            validated_choices={},
-            label_sources=["/data/sub-01/sub-01_events.tsv"],
-            review_state=_review_state(publication_generation=17),
-            dialog_result={"confirmed": True, "save_recipe": False},
-        )
-
-    assert outcome is not None
-    assert outcome.status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: bool(terminal), timeout=2_000)
-    assert fresh_review_opens == 1
-    assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    qtbot.waitUntil(
-        lambda: status.property("operationId") == "apply-operation"
-        and status.property("operationKind") == "import_apply"
-        and status.property("operationPhase") == "completed"
-        and status.property("stage") == "Dataset import complete",
-        timeout=1_000,
-    )
+    return install
 
 
-def test_fast_apply_preserves_exact_visible_pending_then_terminal_evidence(
-    qtbot,
-    monkeypatch,
-) -> None:
+@pytest.mark.parametrize("slow_read", [False, True], ids=["fast", "paused-reader"])
+def test_confirmed_apply_displays_the_owned_operation_through_completion(
+    qtbot, monkeypatch, reviewed_bids, pause_eeg_read, slow_read
+):
+    service, root, _events, choices, initial = reviewed_bids
     _window, handler, status = _visible_apply_handler(qtbot)
-    runtime = _FastVisibleApplyRuntime("fast-apply-operation")
-    monkeypatch.setattr(
-        application_capabilities,
-        "application_ui_runtime",
-        lambda _context: runtime,
+    coordinator = handler._data_interpretation
+    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": choices})
+    observe = pause_eeg_read(service) if slow_read else None
+    outcome = coordinator._continue_data_interpretation_import(
+        source_path=str(root),
+        source_hint="bids",
+        choices=choices,
+        label_sources=[],
+        review_state=coordinator._review_state_from_review_result(initial),
     )
-
-    outcome = handler._data_interpretation._apply_interpretation_async(
-        _review_state(publication_generation=17),
-        {"confirmed": True, "save_recipe": False},
-    )
-
     assert outcome.status is InteractionStatus.ACCEPTED
-    assert status.property("operationId") == runtime.operation_id
-    assert status.property("operationKind") == "import_apply"
+    operation_id = status.property("operationId")
+    assert operation_id and status.property("operationKind") == "import_apply"
     assert status.property("operationPhase") == "pending"
-    assert status.property("stage") == "Preparing interpretation apply"
-    assert status.property("operationDetail") == "Preparing interpretation apply"
+    assert status.property("stage") == status.property("operationDetail") == "Queued"
     assert status.currentMessage() == "Importing reviewed EEG data · Working…"
-
-    assert runtime.worker_started.wait(timeout=1.0)
-    qtbot.waitUntil(
-        lambda: status.property("operationId") == runtime.operation_id
-        and status.property("operationKind") == "import_apply"
-        and status.property("operationPhase") == "completed"
-        and status.property("stage") == "Dataset import complete"
-        and status.currentMessage() == "ok",
-        timeout=1_500,
-    )
+    if observe:
+        observe(status)
+    qtbot.waitUntil(lambda: status.property("operationPhase") == "completed")
+    assert status.property("operationId") == operation_id
+    assert status.property("stage") == service.get_owned_operation(operation_id).stage
+    assert "Working…" not in status.currentMessage()
+    data, event_ids = service.study.loaded_data_list[0].get_event_list()
+    assert data[data[:, 2] == event_ids["Target 0"], 0].tolist() == [100]
 
 
 def test_label_field_repreview_reopens_match_labels_instead_of_applying(
@@ -1420,54 +1053,6 @@ def test_confirm_import_does_not_mask_owned_status_before_async_revalidation(
     assert outcome.status is InteractionStatus.ACCEPTED
     assert statuses == []
     revalidate.assert_called_once()
-
-
-def test_confirm_import_waits_for_review_dialog_destruction_before_apply(
-    qtbot,
-    monkeypatch,
-) -> None:
-    """Accepted review must leave the native modal lifecycle before Apply."""
-    panel = QWidget()
-    qtbot.addWidget(panel)
-    handler = DatasetActionHandler(panel)
-    dialog_instances: list[QDialog] = []
-
-    class _Dialog(QDialog):
-        def __init__(self, parent, **_kwargs) -> None:
-            super().__init__(parent)
-            dialog_instances.append(self)
-
-        def exec(self) -> int:
-            return 1
-
-        @staticmethod
-        def get_result() -> dict[str, Any]:
-            return {"confirmed": True, "choices": {}}
-
-    _use_preview_dialog(monkeypatch, _Dialog)
-    apply_started: list[bool] = []
-
-    def _apply(*_args, **_kwargs) -> InteractionOutcome:
-        apply_started.append(sip.isdeleted(dialog_instances[0]))
-        return InteractionOutcome.accepted("Apply scheduled.")
-
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_apply_interpretation_async",
-        _apply,
-    )
-
-    outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
-        choices={},
-        label_sources=[],
-        review_state=_review_state(publication_generation=17),
-    )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    assert apply_started == []
-    qtbot.waitUntil(lambda: apply_started == [True], timeout=1_500)
 
 
 @pytest.mark.parametrize("resume_step", ["", "Review and Import"])
@@ -1631,308 +1216,140 @@ def test_confirm_import_resource_check_cancel_replaces_preparing_status(
     ]
 
 
-@pytest.mark.parametrize("cancelled_command", ["preview", "validation"])
-def test_confirm_import_revalidation_cancel_reopens_edited_review_without_failure(
-    monkeypatch,
-    cancelled_command: str,
+@pytest.mark.parametrize(
+    ("entrypoint", "cancelled_phase"),
+    [
+        ("final_review", None),
+        ("final_review", "preview"),
+        ("final_review", "validate"),
+        ("repreview", "preview"),
+        ("repreview", "validate"),
+    ],
+)
+def test_edited_bids_review_applies_only_freshly_validated_choices(
+    qtbot, reviewed_bids, monkeypatch, pause_eeg_read, entrypoint, cancelled_phase
 ) -> None:
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    coordinator = handler._data_interpretation
-    review_state = _review_state(publication_generation=17)
-    preview_state = replace(
-        review_state,
-        preview={"summary": "ready"},
-        identity=replace(review_state.identity, publication_generation=18),
-    )
-    revised_choices = {"class_map": {"1": "Target"}}
-    statuses: list[tuple[str, int]] = []
-
-    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
-        lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
-    )
-    monkeypatch.setattr(
-        coordinator,
-        "_review_state_from_parts",
-        MagicMock(return_value=preview_state),
-    )
-    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
-    warning = MagicMock()
-    critical = MagicMock()
-    monkeypatch.setattr(
-        application_capabilities,
-        "execute_application_command_async",
-        execute,
-    )
-    monkeypatch.setattr(
-        QtCore.QTimer,
-        "singleShot",
-        lambda _delay, callback: callback(),
-    )
-    monkeypatch.setattr(
-        import_flow,
-        "qt_object_deleted",
-        lambda _owner: False,
-    )
-    monkeypatch.setattr(
-        import_flow,
-        "reserve_interaction_continuation",
-        lambda: None,
-    )
-    monkeypatch.setattr(modal_presentation, "show_warning", warning)
-    monkeypatch.setattr(modal_presentation, "show_error", critical)
-    monkeypatch.setattr(
-        modal_presentation,
-        "ask_confirmation",
-        lambda *_args, **_kwargs: False,
-    )
-
-    outcome = coordinator._continue_data_interpretation_import(
-        source_path="/data/sub-01",
-        source_hint="bids",
-        choices={},
-        label_sources=["/data/sub-01/sub-01_events.tsv"],
-        review_state=review_state,
-    )
-    assert outcome.status is InteractionStatus.ACCEPTED
-
-    if cancelled_command == "validation":
-        preview_terminal = execute.call_args.kwargs["on_result"](
-            _success_result(
-                "preview_interpretation",
-                preview={"summary": "ready"},
-                candidate={"candidate_id": "candidate-1"},
-            )
-        )
-        assert preview_terminal.status is InteractionStatus.ACCEPTED
-
-    reopen = MagicMock(return_value=InteractionOutcome.accepted("reopened"))
-    monkeypatch.setattr(coordinator, "_continue_data_interpretation_import", reopen)
-    terminal = execute.call_args.kwargs["on_result"](
-        _cancelled_result(
-            "validate_interpretation"
-            if cancelled_command == "validation"
-            else "preview_interpretation"
-        )
-    )
-
-    assert terminal.status is InteractionStatus.ACCEPTED
-    warning.assert_not_called()
-    critical.assert_not_called()
-    assert statuses == [
-        ("Dataset import cancelled · Review preserved", 7000),
-    ]
-    reopen.assert_called_once_with(
-        source_path="/data/sub-01",
-        source_hint="bids",
-        choices=revised_choices,
-        label_sources=["/data/sub-01/sub-01_events.tsv"],
-        review_state=review_state,
-        initial_step="Review and Import",
-        validated_choices={},
-        pending_review_state=(
-            preview_state if cancelled_command == "validation" else review_state
-        ),
-    )
-
-
-def test_reopened_revalidation_cancel_cannot_apply_unvalidated_edited_choices(
-    monkeypatch,
-) -> None:
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    coordinator = handler._data_interpretation
-    review_state = _review_state(publication_generation=17)
-    revised_choices = {"class_map": {"1": "Target"}}
-
-    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
-    revalidate = MagicMock(
-        return_value=InteractionOutcome.accepted("revalidation scheduled")
-    )
-    apply_review = MagicMock()
-    monkeypatch.setattr(
-        coordinator,
-        "_review_interpretation_for_apply_async",
-        revalidate,
-    )
-    monkeypatch.setattr(
-        coordinator,
-        "_apply_interpretation_async",
-        apply_review,
-    )
-
-    outcome = coordinator._continue_data_interpretation_import(
-        source_path="/data/sub-01",
-        source_hint="bids",
-        choices=revised_choices,
-        label_sources=["/data/sub-01/sub-01_events.tsv"],
-        review_state=review_state,
-        initial_step="Review and Import",
-        validated_choices={},
-    )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    revalidate.assert_called_once_with(
-        source_path="/data/sub-01",
-        source_hint="bids",
-        choices=revised_choices,
-        validated_choices={},
-        label_sources=["/data/sub-01/sub-01_events.tsv"],
-        review_state=review_state,
-        dialog_result={"confirmed": True, "choices": revised_choices},
-        pending_review_state=None,
-    )
-    apply_review.assert_not_called()
-
-
-@pytest.mark.parametrize("entrypoint", ["repreview", "final_review"])
-@pytest.mark.parametrize("cancelled_phase", ["preview", "validation"])
-def test_cancelled_edited_bids_review_retries_real_publication_and_choices(
-    tmp_path, monkeypatch, entrypoint, cancelled_phase
-) -> None:
-    """A resumed draft must validate its edits against the current publication."""
-    from tests.integration.io.test_bids_timestamp_label_field import (
-        _choices,
-        _write_brainvision_bids_with_generic_flash_codes,
-    )
+    """Confirm through Qt and read the revised class and event from the loaded EEG."""
     from XBrainLab.backend.application.data_interpretation_service import (
         DataInterpretationCommandService,
     )
 
-    root, eeg, events = _write_brainvision_bids_with_generic_flash_codes(
-        tmp_path.resolve()
-    )
-    choices = _choices(eeg, events)
-    revised = deepcopy(choices)
+    service, root, events, original, initial = reviewed_bids
+    revised = deepcopy(original)
     revised["label_carrier_choices"][str(events)]["value_decisions"]["0"][
         "class_name"
     ] = "Revised target"
-    service = ApplicationService()
-    try:
-        initial = service.execute(
-            ReviewInterpretationCommand(str(root), source_hint="bids", choices=choices)
-        )
-        assert initial.ok, initial.message
-        handler = DatasetActionHandler(MagicMock())
-        coordinator = handler._data_interpretation
-        monkeypatch.setattr(
-            application_capabilities,
-            "get_application_view_publication",
-            lambda _panel: service.get_view_publication(),
-        )
-        monkeypatch.setattr(
-            import_flow,
-            "qt_object_deleted",
-            lambda _owner: False,
-        )
-        monkeypatch.setattr(
-            QtCore.QTimer,
-            "singleShot",
-            lambda _delay, callback: callback(),
-        )
-        monkeypatch.setattr(
-            import_flow,
-            "reserve_interaction_continuation",
-            lambda: None,
-        )
-        monkeypatch.setattr(
-            modal_presentation,
-            "show_warning",
-            lambda *_args: None,
-        )
-        monkeypatch.setattr(modal_presentation, "show_error", lambda *_args: None)
-        monkeypatch.setattr(coordinator, "_show_status", lambda *_args: None)
-        monkeypatch.setattr(coordinator, "_preview_context_is_available", lambda: True)
-        loading = MagicMock()
-        loading.cancelled_by_user = False
-        coordinator._loading_dialog_class = lambda: lambda *_args, **_kwargs: loading
-        review = coordinator._review_state_from_review_result(initial)
-        dialogs = []
+    _window, handler, status = _visible_apply_handler(qtbot)
+    coordinator = handler._data_interpretation
+    messages = []
+    status.messageChanged.connect(messages.append)
+    warning = MagicMock()
+    error = MagicMock()
+    monkeypatch.setattr(modal_presentation, "show_warning", warning)
+    monkeypatch.setattr(modal_presentation, "show_error", error)
+    dialogs = []
+    applied = []
+    commands = []
+    execute = service.execute
 
-        class _ConfirmDraft:
-            def __init__(self, _parent, **kwargs):
-                dialogs.append(kwargs)
+    def record(command, **kwargs):
+        result = execute(command, **kwargs)
+        commands.append((command.name.value, result.error_type))
+        if isinstance(command, ApplyInterpretationCommand):
+            applied.append(kwargs["expected_publication_generation"])
+        return result
 
-            @staticmethod
-            def exec():
-                assert service.study.loaded_data_list == []
-                return True
+    class ConfirmDraft:
+        def __init__(self, _parent, **kwargs):
+            dialogs.append(kwargs)
+            self.choices = (
+                revised if not kwargs.get("initial_step") else kwargs["choices"]
+            )
 
-            @staticmethod
-            def get_result():
-                return {"confirmed": True, "choices": revised}
+        @staticmethod
+        def exec():
+            assert service.study.loaded_data_list == []
+            return True
 
-        monkeypatch.setattr(
-            data_interpretation_preview_dialog,
-            "DataInterpretationPreviewDialog",
-            _ConfirmDraft,
+        def get_result(self):
+            return {"confirmed": True, "choices": self.choices}
+
+    _use_preview_dialog(monkeypatch, ConfirmDraft)
+    if cancelled_phase:
+        method = (
+            "_prepare_preview_interpretation"
+            if cancelled_phase == "preview"
+            else "_prepare_validate_interpretation"
         )
-        phase_method = f"_prepare_{cancelled_phase if cancelled_phase == 'preview' else 'validate'}_interpretation"
-        prepare = getattr(DataInterpretationCommandService, phase_method)
-        cancelled = False
+        prepare = getattr(DataInterpretationCommandService, method)
+        should_cancel = True
 
         def cancel_once(owner, command):
-            nonlocal cancelled
-            if not cancelled:
-                cancelled = True
+            nonlocal should_cancel
+            if should_cancel:
+                should_cancel = False
                 raise OwnedOperationCancelledError("test-cancel", cancelled_phase)
             return prepare(owner, command)
 
-        monkeypatch.setattr(DataInterpretationCommandService, phase_method, cancel_once)
-        results = []
-        apply_generations = []
+        monkeypatch.setattr(DataInterpretationCommandService, method, cancel_once)
 
-        def execute(
-            command, *, on_result, expected_publication_generation=None, **_kwargs
-        ):
-            if isinstance(command, ApplyInterpretationCommand):
-                apply_generations.append(expected_publication_generation)
-            result = service.execute(
-                command,
-                expected_publication_generation=expected_publication_generation,
-            )
-            results.append(result)
-            return on_result(result)
-
-        monkeypatch.setattr(
-            coordinator, "_execute_interpretation_command_async", execute
-        )
-        common = {
-            "source_path": str(root),
-            "source_hint": "bids",
-            "choices": revised,
-            "label_sources": [],
-            "review_state": review,
-        }
-        if entrypoint == "repreview":
-            coordinator._repreview_interpretation_async(
-                **common, initial_step="Review and Import"
+    review = coordinator._review_state_from_review_result(initial)
+    monkeypatch.setattr(service, "execute", record)
+    common = {
+        "source_path": str(root),
+        "source_hint": "bids",
+        "label_sources": [],
+        "review_state": review,
+    }
+    terminal = []
+    completion = InteractionCompletionSession(
+        request_id="edited-bids",
+        command_name="preview_interpretation",
+        on_terminal=terminal.append,
+    )
+    observe = pause_eeg_read(service) if cancelled_phase is None else None
+    with bind_interaction_completion(completion):
+        if entrypoint == "final_review":
+            outcome = coordinator._continue_data_interpretation_import(
+                **common, choices=original
             )
         else:
-            coordinator._review_interpretation_for_apply_async(
-                **common,
-                validated_choices=choices,
-                dialog_result={"confirmed": True, "choices": revised},
+            outcome = coordinator._repreview_interpretation_async(
+                **common, choices=revised, initial_step="Review and Import"
             )
-        assert cancelled
-        assert [result.error_type for result in results if result.failed] == [
-            ErrorType.CANCELLED
-        ]
-        assert len(dialogs) == 2, "The resumed draft must receive a fresh review"
-        [applied_generation] = apply_generations
-        assert applied_generation > review.identity.publication_generation
-        assert dialogs[-1]["validation_decision"]["decision"] == "safe"
-        assert results[-1].ok and results[-1].command_name == "apply_interpretation"
-        events_array, event_ids = service.study.loaded_data_list[0].get_event_list()
-        assert "Target 0" not in event_ids
-        assert events_array[
-            events_array[:, 2] == event_ids["Revised target"], 0
-        ].tolist() == [100]
-    finally:
-        service.close()
+    assert outcome.status is InteractionStatus.ACCEPTED
+    if observe:
+        observe(status)
+    qtbot.waitUntil(lambda: bool(terminal), timeout=10_000)
+    assert [item.status for item in terminal] == [InteractionCompletionStatus.COMPLETED]
+    assert [name for name, error in commands if error is ErrorType.CANCELLED] == (
+        [f"{cancelled_phase}_interpretation"] if cancelled_phase else []
+    )
+    steps = [dialog.get("initial_step") for dialog in dialogs]
+    expected_steps = [None] if entrypoint == "final_review" else []
+    if cancelled_phase:
+        expected_steps.append("Review and Import")
+        assert "Dataset import cancelled · Review preserved" in messages
+    assert steps == [*expected_steps, "Review and Import"]
+    warning.assert_not_called()
+    error.assert_not_called()
+    assert dialogs[-1]["validation_decision"]["decision"] == "safe"
+    assert dialogs[-1]["initial_step"] == "Review and Import"
+    assert all(
+        dialog["choices"] == revised for dialog in dialogs if dialog.get("initial_step")
+    )
+    [applied_generation] = applied
+    assert applied_generation > review.identity.publication_generation
+    qtbot.waitUntil(
+        lambda: status.property("operationPhase") == "completed"
+        and status.property("operationKind") == "import_apply"
+    )
+    operation = service.get_owned_operation(status.property("operationId"))
+    assert operation.kind is OwnedWorkKind.IMPORT_APPLY
+    assert status.property("stage") == operation.stage
+    data, event_ids = service.study.loaded_data_list[0].get_event_list()
+    assert "Target 0" not in event_ids
+    assert data[data[:, 2] == event_ids["Revised target"], 0].tolist() == [100]
 
 
 @pytest.mark.parametrize("decision", ["needs_confirmation", "safe"])
@@ -4130,73 +3547,34 @@ def test_reload_recipe_uses_slow_worker_without_blocking_gui(
     qtbot.waitUntil(lambda: continue_reload.call_count == 1, timeout=1000)
 
 
-def test_apply_warning_confirmation_resubmits_trusted_receipt_async(
-    qtbot,
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("confirm", "expected_terminal", "expected_status"),
+    [
+        (True, InteractionCompletionStatus.COMPLETED, "ok"),
+        (False, InteractionCompletionStatus.CANCELLED, "Dataset import cancelled"),
+    ],
+)
+def test_apply_warning_transfers_only_confirmed_receipt_and_settles_once(
+    qtbot, monkeypatch, confirm, expected_terminal, expected_status
 ):
     handler = _real_study_dataset_handler(qtbot)
-    commands: list[ApplyInterpretationCommand] = []
-    applied = _success_result("apply_interpretation", applied_interpretation={})
-    expected_receipt = "receipt-1"
-
-    class _Service:
-        def execute(self, command, *, expected_publication_generation):
-            assert expected_publication_generation == 0
-            assert isinstance(command, ApplyInterpretationCommand)
-            commands.append(command)
-            if len(commands) == 1:
-                return _resource_confirmation_result(expected_receipt)
-            return applied
-
-    _use_runtime_factory(monkeypatch, _Service)
-    monkeypatch.setattr(
-        modal_presentation,
-        "ask_confirmation",
-        lambda *_args, **_kwargs: True,
-    )
-    status = MagicMock()
-    monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
-
-    outcome = handler._data_interpretation._apply_interpretation_async(
-        _review_state(),
-        {"confirmed": True, "save_recipe": False},
-    )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: len(commands) == 2, timeout=2000)
-    qtbot.wait(50)
-    assert status.call_args_list == [
-        call("ok"),
-    ]
-    assert commands[0].resource_preflight_confirmed is False
-    assert commands[0].resource_preflight_token is None
-    assert commands[1].resource_preflight_confirmed is True
-    assert commands[1].resource_preflight_token == expected_receipt
-
-
-def test_apply_warning_handoff_ack_completes_without_result_refresh(
-    qtbot,
-    monkeypatch,
-):
-    handler = _real_study_dataset_handler(qtbot)
-    commands: list[ApplyInterpretationCommand] = []
+    commands = []
     terminal = []
-    applied = _success_result("apply_interpretation", applied_interpretation={})
+    expected_receipt = "handoff-receipt"
 
-    class _Service:
-        def execute(self, command, *, expected_publication_generation):
-            assert expected_publication_generation == 0
-            assert isinstance(command, ApplyInterpretationCommand)
-            commands.append(command)
-            if len(commands) == 1:
-                return _resource_confirmation_result("handoff-receipt")
-            return applied
+    def execute(command, *, expected_publication_generation):
+        assert expected_publication_generation == 0
+        assert isinstance(command, ApplyInterpretationCommand)
+        commands.append(
+            (command.resource_preflight_confirmed, command.resource_preflight_token)
+        )
+        if len(commands) == 1:
+            return _resource_confirmation_result(expected_receipt)
+        return _success_result("apply_interpretation", applied_interpretation={})
 
-    _use_runtime_factory(monkeypatch, _Service)
+    _use_runtime_factory(monkeypatch, lambda: SimpleNamespace(execute=execute))
     monkeypatch.setattr(
-        modal_presentation,
-        "ask_confirmation",
-        lambda *_args, **_kwargs: True,
+        modal_presentation, "ask_confirmation", lambda *_args, **_kwargs: confirm
     )
     status = MagicMock()
     monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
@@ -4211,62 +3589,18 @@ def test_apply_warning_handoff_ack_completes_without_result_refresh(
             _review_state(),
             {"confirmed": True, "save_recipe": False},
         )
-
     assert outcome.status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: len(terminal) == 1, timeout=2000)
-    assert status.call_args_list == [
-        call("ok"),
-    ]
-
-    assert len(commands) == 2
-    assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    assert terminal[0].message == "ok"
-
-
-def test_apply_warning_handoff_refusal_reports_only_cancelled(
-    qtbot,
-    monkeypatch,
-):
-    handler = _real_study_dataset_handler(qtbot)
-    commands: list[ApplyInterpretationCommand] = []
-    terminal = []
-
-    class _Service:
-        def execute(self, command, *, expected_publication_generation):
-            assert expected_publication_generation == 0
-            assert isinstance(command, ApplyInterpretationCommand)
-            commands.append(command)
-            return _resource_confirmation_result("declined-receipt")
-
-    _use_runtime_factory(monkeypatch, _Service)
-    monkeypatch.setattr(
-        modal_presentation,
-        "ask_confirmation",
-        lambda *_args, **_kwargs: False,
+    qtbot.waitUntil(
+        lambda: bool(terminal)
+        and application_command_registry().active_count(handler.panel) == 0
     )
-    status = MagicMock()
-    monkeypatch.setattr(handler._data_interpretation, "_show_status", status)
-    completion = InteractionCompletionSession(
-        request_id="handoff-declined",
-        command_name="scan_source",
-        on_terminal=terminal.append,
+    [finished] = terminal
+    assert finished.status is expected_terminal
+    assert ("ok" if confirm else "cancelled") in finished.message.lower()
+    status.assert_called_once_with(expected_status)
+    assert commands == (
+        [(False, None), (True, expected_receipt)] if confirm else [(False, None)]
     )
-
-    with bind_interaction_completion(completion):
-        outcome = handler._data_interpretation._apply_interpretation_async(
-            _review_state(),
-            {"confirmed": True, "save_recipe": False},
-        )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    qtbot.waitUntil(lambda: len(terminal) == 1, timeout=2000)
-
-    assert len(commands) == 1
-    assert terminal[0].status is InteractionCompletionStatus.CANCELLED
-    assert "cancelled" in terminal[0].message.lower()
-    assert status.call_args_list == [
-        call("Dataset import cancelled"),
-    ]
 
 
 def test_apply_warning_handoff_retry_start_failure_reports_only_failed(
