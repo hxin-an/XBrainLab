@@ -556,7 +556,6 @@ def _capture_render_tab(
     canvas = getattr(widget, "canvas", None)
     evidence = _render_evidence(widget, window)
     explanation_context = _explanation_context_from_panel(panel)
-    expected_context = spec["expected_context"]
     screenshot_path = output_dir / spec["screenshot"]
     capture_code = _capture_matplotlib_window(
         window,
@@ -575,45 +574,21 @@ def _capture_render_tab(
         window_size=evidence["window_size"],
         require_chromatic_content=True,
     )
-    render_evidence = {
+    render = {
         **evidence,
-        "render_settled": render_settled,
-        "screenshot_region": screenshot_region,
-    }
-    colorbar_margin_ok = (
-        tab_name != "Topographic Map"
-        or float(evidence["artist_layout"].get("right_margin_pixels") or 0.0)
-        >= TOPOGRAPHIC_COLORBAR_MIN_MARGIN_PX
-    )
-    render_evidence["colorbar_margin_ok"] = colorbar_margin_ok
-    ok = (
-        capture_code == 0
-        and render_settled
-        and not evidence["error_visible"]
-        and evidence["canvas_visible"]
-        and evidence["canvas_geometry"]["ok"]
-        and evidence["artist_layout"]["ok"]
-        and colorbar_margin_ok
-        and evidence["axes_count"] > 0
-        and evidence["image_count"] > 0
-        and screenshot_region["ok"]
-        and _provenance_context_matches(explanation_context, expected_context)
-    )
-    return {
         "tab": tab_name,
         "transform_controls": _transform_control_evidence(panel),
         "screenshot": _artifact_path(screenshot_path),
         "screenshot_sha256": screenshot_sha256,
-        "ok": ok,
-        "failure_reason": ""
-        if ok
-        else _render_failure_reason(tab_name, render_evidence),
         "render_settled": render_settled,
-        "colorbar_margin_ok": colorbar_margin_ok,
+        "colorbar_margin_ok": _colorbar_margin_ok(tab_name, evidence["artist_layout"]),
         "screenshot_region": screenshot_region,
         "explanation_context": explanation_context,
-        **evidence,
     }
+    failure = _render_failure_reason(spec, render)
+    if not failure and capture_code != 0:
+        failure = f"{tab_name} screenshot capture failed."
+    return {**render, "ok": not failure, "failure_reason": failure}
 
 
 def _explanation_context_from_panel(panel: Any) -> str:
@@ -1691,52 +1666,12 @@ def validate_visualization_render_payload(
             return False, f"Missing render evidence for {tab}."
         if not render.get("ok"):
             return False, render.get("failure_reason") or f"{tab} render failed."
-        if render.get("error_visible"):
-            return False, f"{tab} showed an error instead of a render."
-        if not render.get("canvas_visible"):
-            return False, f"{tab} canvas was not visible."
-        if not _provenance_context_matches(
-            str(render.get("explanation_context") or ""),
-            spec["expected_context"],
-        ):
-            return False, f"{tab} scientific context is stale or incorrect."
-        if int(render.get("image_count") or 0) < 1:
-            return False, f"{tab} did not contain a rendered image artist."
-        canvas_geometry = render.get("canvas_geometry") or {}
-        if not canvas_geometry.get("ok"):
-            detail = canvas_geometry.get("reason") or "canvas geometry is invalid"
-            return False, f"{tab} {detail}."
-        artist_layout = render.get("artist_layout") or {}
-        if not artist_layout.get("ok"):
-            detail = artist_layout.get("reason") or "plot labels are clipped"
-            return False, f"{tab} {detail}."
-        if (
-            tab == "Topographic Map"
-            and float(artist_layout.get("right_margin_pixels") or 0.0)
-            < TOPOGRAPHIC_COLORBAR_MIN_MARGIN_PX
-        ):
-            return (
-                False,
-                "Topographic Map colorbar does not leave a readable right margin.",
-            )
-        screenshot_region = render.get("screenshot_region") or {}
-        if not screenshot_region.get("ok"):
-            detail = screenshot_region.get("reason") or "plot region is invalid"
-            return False, f"{tab} {detail}."
-        screenshot_ok, screenshot_reason = _validate_screenshot(
-            render.get("screenshot"),
-            f"{tab} screenshot",
-        )
-        if not screenshot_ok:
-            return False, screenshot_reason
-        digest_ok, digest_reason = _validate_screenshot_digest(
-            render.get("screenshot"),
-            render.get("screenshot_sha256"),
-            f"{tab} screenshot",
-        )
-        if not digest_ok:
-            return False, digest_reason
-        digest = str(render.get("screenshot_sha256") or "")
+        failure = _render_failure_reason(spec, render)
+        if failure:
+            return False, failure
+        digest, reason = _verified_screenshot_digest(render, f"{tab} screenshot")
+        if digest is None:
+            return False, reason
         duplicate_tab = screenshot_digests.get(digest)
         if duplicate_tab is not None:
             return (
@@ -1889,19 +1824,11 @@ def _validate_blocked_3d_evidence(payload: dict[str, Any]) -> tuple[bool, str]:
                 or "blocked message region was not painted"
             )
             return False, f"{tab} {detail}."
-        screenshot_ok, screenshot_reason = _validate_screenshot(
-            render.get("screenshot"),
-            f"{tab} blocked screenshot",
+        digest, reason = _verified_screenshot_digest(
+            render, f"{tab} blocked screenshot"
         )
-        if not screenshot_ok:
-            return False, screenshot_reason
-        digest_ok, digest_reason = _validate_screenshot_digest(
-            render.get("screenshot"),
-            render.get("screenshot_sha256"),
-            f"{tab} blocked screenshot",
-        )
-        if not digest_ok:
-            return False, digest_reason
+        if digest is None:
+            return False, reason
     return True, ""
 
 
@@ -1951,19 +1878,11 @@ def _validate_interactive_3d_evidence(
             return False, f"{tab} {detail}."
         if float(screenshot_region.get("sentinel_fraction") or 0.0) > 0.001:
             return False, f"{tab} contains unpainted capture pixels."
-        screenshot_ok, screenshot_reason = _validate_screenshot(
-            render.get("screenshot"),
-            f"{tab} interactive screenshot",
+        digest, reason = _verified_screenshot_digest(
+            render, f"{tab} interactive screenshot"
         )
-        if not screenshot_ok:
-            return False, screenshot_reason
-        digest_ok, digest_reason = _validate_screenshot_digest(
-            render.get("screenshot"),
-            render.get("screenshot_sha256"),
-            f"{tab} interactive screenshot",
-        )
-        if not digest_ok:
-            return False, digest_reason
+        if digest is None:
+            return False, reason
     return True, ""
 
 
@@ -1985,21 +1904,20 @@ def _validate_screenshot(path: Any, label: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _validate_screenshot_digest(
-    path: Any,
-    expected_digest: Any,
-    label: str,
-) -> tuple[bool, str]:
-    screenshot = Path(str(path or "").strip())
-    digest = str(expected_digest or "").strip().lower()
+def _verified_screenshot_digest(
+    render: dict[str, Any], label: str
+) -> tuple[str | None, str]:
+    screenshot = Path(str(render.get("screenshot") or "").strip())
+    ok, reason = _validate_screenshot(screenshot, label)
+    if not ok:
+        return None, reason
+    digest = str(render.get("screenshot_sha256") or "").strip().lower()
     if len(digest) != 64:
-        return False, f"{label} did not record a complete SHA-256 digest."
-    if not screenshot.is_file():
-        return False, f"{label} file was not found: {screenshot}."
+        return None, f"{label} did not record a complete SHA-256 digest."
     actual = hashlib.sha256(screenshot.read_bytes()).hexdigest()
     if actual != digest:
-        return False, f"{label} SHA-256 did not match the captured artifact."
-    return True, ""
+        return None, f"{label} SHA-256 did not match the captured artifact."
+    return actual, ""
 
 
 def _capture_fully_rendered_window(
@@ -2766,16 +2684,24 @@ def _find_tab_index(panel: Any, tab_name: str) -> int:
     return -1
 
 
-def _render_failure_reason(tab_name: str, evidence: dict[str, Any]) -> str:
-    if evidence.get("render_settled") is False:
+def _colorbar_margin_ok(tab_name: str, artist_layout: dict[str, Any]) -> bool:
+    return tab_name != "Topographic Map" or (
+        float(artist_layout.get("right_margin_pixels") or 0.0)
+        >= TOPOGRAPHIC_COLORBAR_MIN_MARGIN_PX
+    )
+
+
+def _render_failure_reason(spec: dict[str, str], evidence: dict[str, Any]) -> str:
+    tab_name = spec["tab"]
+    if evidence.get("render_settled") is not True:
         return f"{tab_name} render did not finish before the capture timeout."
-    if evidence["error_visible"]:
-        return f"{tab_name} showed error: {evidence['error_text']}"
-    if not evidence["canvas_visible"]:
+    if evidence.get("error_visible"):
+        return f"{tab_name} showed an error: {evidence.get('error_text', '')}"
+    if not evidence.get("canvas_visible"):
         return f"{tab_name} canvas was not visible."
-    if evidence["axes_count"] < 1:
+    if int(evidence.get("axes_count") or 0) < 1:
         return f"{tab_name} did not contain rendered axes."
-    if evidence["image_count"] < 1:
+    if int(evidence.get("image_count") or 0) < 1:
         return f"{tab_name} did not contain a rendered image artist."
     geometry = evidence.get("canvas_geometry") or {}
     if not geometry.get("ok"):
@@ -2783,12 +2709,16 @@ def _render_failure_reason(tab_name: str, evidence: dict[str, Any]) -> str:
     artist_layout = evidence.get("artist_layout") or {}
     if not artist_layout.get("ok"):
         return f"{tab_name} {artist_layout.get('reason') or 'plot labels are clipped'}."
-    if evidence.get("colorbar_margin_ok") is False:
+    if not _colorbar_margin_ok(tab_name, artist_layout):
         return f"{tab_name} colorbar does not leave a readable right margin."
     region = evidence.get("screenshot_region") or {}
     if not region.get("ok"):
         return f"{tab_name} {region.get('reason') or 'plot region is invalid'}."
-    return f"{tab_name} screenshot capture failed."
+    if not _provenance_context_matches(
+        str(evidence.get("explanation_context") or ""), spec["expected_context"]
+    ):
+        return f"{tab_name} scientific context is stale or incorrect."
+    return ""
 
 
 def _schedule_message_box_dismissal(payload: dict[str, Any]) -> None:

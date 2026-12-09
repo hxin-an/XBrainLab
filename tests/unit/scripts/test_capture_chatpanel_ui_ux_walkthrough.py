@@ -60,50 +60,12 @@ def test_scenario_contract_covers_required_surfaces_once() -> None:
             "runtime_unavailable",
         )
     }.issubset(responsive_states)
-    multiline = next(
-        spec for spec in SCENARIOS if spec.review_state == "multiline_composer"
-    )
-    assert multiline.logical_width == 320
-    assert multiline.expected_send_enabled is True
-    assert multiline.expected_composer_text.count("\n") == 2
-    assert multiline.minimum_composer_height >= 68
-    assert any(
-        spec.logical_width == 320
-        and spec.logical_height == 520
-        and spec.review_state == "long_clarification_action"
+    assert {
+        spec.logical_height
         for spec in SCENARIOS
-    )
-    dpi_evidence = [spec for spec in SCENARIOS if spec.review_state == "dpi_evidence"]
-    assert [spec.logical_width for spec in dpi_evidence] == [320, 420, 760]
-
-    assert all(spec.required_kinds == ("user", "error") for spec in dpi_evidence)
-    assert all(spec.confirmation_visible for spec in dpi_evidence)
-    assert all(
-        spec.expected_confirmation_title == "Start training" for spec in dpi_evidence
-    )
-    assert all(spec.expected_confirmation_values == () for spec in dpi_evidence)
-    assert all(
-        spec.expected_confirmation_actions == ("Cancel", "Confirm")
-        for spec in dpi_evidence
-    )
-    ordinary_confirmations = [
-        spec for spec in SCENARIOS if spec.review_state == "ordinary_confirmation"
-    ]
-    assert [spec.logical_width for spec in ordinary_confirmations] == [320, 420, 760]
-    assert all(
-        spec.expected_confirmation_title == "Compute saliency"
-        for spec in ordinary_confirmations
-    )
-    assert all(
-        spec.expected_confirmation_actions == ("Cancel", "Compute saliency")
-        for spec in ordinary_confirmations
-    )
-    assert any(
-        spec.logical_width == 320
-        and spec.logical_height == 650
+        if spec.logical_width == 320
         and spec.review_state == "long_clarification_action"
-        for spec in SCENARIOS
-    )
+    } == {520, 650}
     message_boundaries = next(
         spec for spec in SCENARIOS if spec.review_state == "message_content_boundaries"
     )
@@ -209,6 +171,24 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     assert tuple(screen["file"] for screen in payload["screens"]) == (
         EXPECTED_SCREEN_FILES
     )
+    screens = {screen["file"]: screen for screen in payload["screens"]}
+    multiline = screens["responsive-320-multiline-composer.png"]
+    assert multiline["logical_size"][0] == 320
+    assert multiline["send_enabled"] is True
+    assert multiline["composer_text"].count("\n") == 2
+    assert multiline["composer_height"] >= 68
+    for width in (320, 420, 760):
+        dpi = screens[f"dpi-{width}-message-error-confirmation.png"]
+        ordinary = screens[f"ordinary-confirmation-{width}.png"]
+        assert dpi["logical_size"][0] == ordinary["logical_size"][0] == width
+        assert dpi["message_kinds"] == ["user", "error"]
+        for screen, title, primary in (
+            (dpi, "Start training", "Confirm"),
+            (ordinary, "Compute saliency", "Compute saliency"),
+        ):
+            assert screen["confirmation"]["visible"] is True
+            assert screen["confirmation"]["title"] == title
+            assert screen["confirmation"]["actions"] == ("Cancel", primary)
     for screen in payload["screens"]:
         assert all(screen["checks"].values()), screen
         path = tmp_path / screen["file"]
@@ -421,9 +401,8 @@ def test_scaled_child_regions_maps_logical_geometry_to_physical_pixels(
     qapp.processEvents()
 
 
-def test_real_widget_capture_records_observed_device_pixel_ratio(
-    qapp,
-    tmp_path,
+def test_real_widget_capture_requires_consecutive_painted_frames_at_observed_dpr(
+    qapp, tmp_path, monkeypatch
 ) -> None:
     panel = ChatPanel()
     panel.resize(320, 520)
@@ -431,11 +410,24 @@ def test_real_widget_capture_records_observed_device_pixel_ratio(
     panel.show()
     qapp.processEvents()
 
+    grab = panel.grab
+    frame_index = 0
+
+    def grab_with_interrupted_repaint():
+        nonlocal frame_index
+        frame_index += 1
+        frame = grab()
+        if frame_index == 2:
+            frame.fill(Qt.GlobalColor.black)
+        return frame
+
+    monkeypatch.setattr(panel, "grab", grab_with_interrupted_repaint)
     evidence = walkthrough_module._capture_widget(
         panel,
         tmp_path / "observed-dpr.png",
     )
 
+    assert evidence["render_attempts"] == frame_index == 4
     observed_dpr = panel.devicePixelRatioF()
     assert evidence["capture_method"] == "widget_grab"
     assert evidence["capture_device_pixel_ratio"] == observed_dpr

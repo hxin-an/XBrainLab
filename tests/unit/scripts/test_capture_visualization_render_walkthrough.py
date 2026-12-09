@@ -846,54 +846,14 @@ def _base_payload():
         },
         "renders": [
             {
-                "tab": "Saliency Map",
+                "tab": tab,
                 "transform_controls": _transform_controls(
-                    "Saliency Map", absolute_visible=True
+                    tab, absolute_visible=tab != "Spectrogram"
                 ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean over EEG epochs"
-                ),
-                "screenshot": "map.png",
+                "explanation_context": f"A01T.gdf +2 files · Fold 1 · Run 1 · {context}",
+                "screenshot": screenshot,
                 "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True},
-                "screenshot_region": {"ok": True},
-            },
-            {
-                "tab": "Spectrogram",
-                "transform_controls": _transform_controls(
-                    "Spectrogram", absolute_visible=False
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean magnitude over EEG epochs and channels"
-                ),
-                "screenshot": "spectrogram.png",
-                "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True},
-                "screenshot_region": {"ok": True},
-            },
-            {
-                "tab": "Topographic Map",
-                "transform_controls": _transform_controls(
-                    "Topographic Map", absolute_visible=True
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean over EEG epochs and time"
-                ),
-                "screenshot": "topomap.png",
-                "ok": True,
+                "render_settled": True,
                 "error_visible": False,
                 "axes_count": 3,
                 "image_count": 2,
@@ -901,7 +861,20 @@ def _base_payload():
                 "canvas_geometry": {"ok": True},
                 "artist_layout": {"ok": True, "right_margin_pixels": 12.0},
                 "screenshot_region": {"ok": True},
-            },
+            }
+            for tab, screenshot, context in (
+                ("Saliency Map", "map.png", "True class · Mean over EEG epochs"),
+                (
+                    "Spectrogram",
+                    "spectrogram.png",
+                    "True class · Mean magnitude over EEG epochs and channels",
+                ),
+                (
+                    "Topographic Map",
+                    "topomap.png",
+                    "True class · Mean over EEG epochs and time",
+                ),
+            )
         ],
         "blocked_renders": [
             {
@@ -1346,15 +1319,25 @@ def test_validate_visualization_payload_requires_each_render_tab(tmp_path):
     assert "Topographic Map" in reason
 
 
-def test_validate_visualization_payload_rejects_placeholder_canvas(tmp_path):
+@pytest.mark.parametrize(
+    ("field", "invalid_value", "expected_reason"),
+    [
+        ("render_settled", False, "capture timeout"),
+        ("axes_count", 0, "rendered axes"),
+        ("image_count", 0, "rendered image"),
+    ],
+)
+def test_validate_visualization_payload_rejects_unfinished_or_empty_render(
+    tmp_path, field, invalid_value, expected_reason
+):
     payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0]["image_count"] = 0
+    payload["renders"][0][field] = invalid_value
 
     ok, reason = validate_visualization_render_payload(payload)
 
     assert ok is False
     assert "Saliency Map" in reason
-    assert "rendered image" in reason
+    assert expected_reason in reason
 
 
 def test_validate_visualization_payload_rejects_blank_render_region(tmp_path):
@@ -1389,9 +1372,8 @@ def test_validate_visualization_payload_rejects_stale_explanation_context(tmp_pa
 def test_validate_visualization_payload_rejects_duplicate_tab_capture(tmp_path):
     payload = _payload_with_screenshots(tmp_path)
     payload["renders"][2]["screenshot"] = payload["renders"][1]["screenshot"]
-    payload["renders"][2]["screenshot_sha256"] = payload["renders"][1][
-        "screenshot_sha256"
-    ]
+    digest = payload["renders"][1]["screenshot_sha256"]
+    payload["renders"][2]["screenshot_sha256"] = f" {digest.upper()} "
 
     ok, reason = validate_visualization_render_payload(payload)
 

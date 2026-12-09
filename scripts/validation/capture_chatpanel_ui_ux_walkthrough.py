@@ -864,38 +864,19 @@ SCENARIOS = (
         )
         for width in (320, 420, 760)
     ),
-    ScenarioSpec(
-        "ordinary_confirmation_320",
-        320,
-        520,
-        _prepare_ordinary_confirmation,
-        required_kinds=("user",),
-        confirmation_visible=True,
-        expected_confirmation_title="Compute saliency",
-        expected_confirmation_actions=("Cancel", "Compute saliency"),
-        review_state="ordinary_confirmation",
-    ),
-    ScenarioSpec(
-        "ordinary_confirmation_420",
-        420,
-        520,
-        _prepare_ordinary_confirmation,
-        required_kinds=("user",),
-        confirmation_visible=True,
-        expected_confirmation_title="Compute saliency",
-        expected_confirmation_actions=("Cancel", "Compute saliency"),
-        review_state="ordinary_confirmation",
-    ),
-    ScenarioSpec(
-        "ordinary_confirmation_760",
-        760,
-        520,
-        _prepare_ordinary_confirmation,
-        required_kinds=("user",),
-        confirmation_visible=True,
-        expected_confirmation_title="Compute saliency",
-        expected_confirmation_actions=("Cancel", "Compute saliency"),
-        review_state="ordinary_confirmation",
+    *(
+        ScenarioSpec(
+            f"ordinary_confirmation_{width}",
+            width,
+            520,
+            _prepare_ordinary_confirmation,
+            required_kinds=("user",),
+            confirmation_visible=True,
+            expected_confirmation_title="Compute saliency",
+            expected_confirmation_actions=("Cancel", "Compute saliency"),
+            review_state="ordinary_confirmation",
+        )
+        for width in (320, 420, 760)
     ),
     ScenarioSpec(
         "responsive_320_idle",
@@ -1360,16 +1341,10 @@ def _capture_widget(
     text_content_regions: Collection[str] = (),
 ) -> dict[str, Any]:
     """Capture two content-ready frames while preserving Qt's observed DPR."""
-    widget_device_pixel_ratio = float(widget.devicePixelRatioF())
-
     app = QApplication.instance()
     consecutive_ready = 0
     content: dict[str, Any] = {}
-    render_attempts = 0
-    capture_device_pixel_ratio = 0.0
-    required_regions: dict[str, tuple[int, int, int, int]] = {}
-    for _attempt in range(10):
-        render_attempts += 1
+    for attempt in range(1, 11):
         widget.ensurePolished()
         layout = widget.layout()
         if layout is not None:
@@ -1379,55 +1354,26 @@ def _capture_widget(
         if isinstance(app, QApplication):
             app.processEvents()
 
-        pixmap = widget.grab()
-        if pixmap.isNull():
-            raise RuntimeError(f"Could not grab {output_path}.")
-        capture_device_pixel_ratio = float(pixmap.devicePixelRatio())
-        required_regions = _scaled_child_regions(
+        frame = _capture_immediate_widget_frame(
             widget,
-            required_content_widgets or {},
-            pixel_width=pixmap.width(),
-            pixel_height=pixmap.height(),
-        )
-        if not pixmap.save(str(output_path)):
-            raise RuntimeError(f"Could not save {output_path}.")
-        with Image.open(output_path) as rendered:
-            normalized = rendered.convert("RGB")
-            normalized.save(output_path, format="PNG")
-        content = image_content_evidence(
             output_path,
-            required_regions=required_regions,
-            text_region_names=text_content_regions,
+            required_content_widgets=required_content_widgets or {},
+            text_content_regions=text_content_regions,
         )
+        content = frame["render_content"]
         consecutive_ready = consecutive_ready + 1 if content["passed"] else 0
-        if consecutive_ready >= 2:
-            break
-    else:
-        failed_regions = [
-            name
-            for name, region in content.get("regions", {}).items()
-            if not region.get("passed")
-        ]
-        detail = ", ".join(failed_regions) or "full frame"
-        raise RuntimeError(
-            f"Captured screenshot did not become content-ready ({detail}): "
-            f"{output_path}. Regions: {content.get('regions', {})!r}"
-        )
+        if consecutive_ready == 2:
+            frame["render_attempts"] = attempt
+            return frame
 
-    with Image.open(output_path) as captured:
-        pixel_size = list(captured.size)
-    return {
-        "pixel_size": pixel_size,
-        "image_sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
-        "capture_method": "widget_grab",
-        "widget_device_pixel_ratio": widget_device_pixel_ratio,
-        "capture_device_pixel_ratio": capture_device_pixel_ratio,
-        "render_pixel_ratio": capture_device_pixel_ratio,
-        "render_scale_evidence": "observed_widget_device_pixel_ratio",
-        "render_attempts": render_attempts,
-        "png_color_mode": "RGB",
-        "render_content": content,
-    }
+    failed_regions = [
+        name for name, region in content["regions"].items() if not region["passed"]
+    ]
+    detail = ", ".join(failed_regions) or "full frame"
+    raise RuntimeError(
+        f"Captured screenshot did not become content-ready ({detail}): "
+        f"{output_path}. Regions: {content['regions']!r}"
+    )
 
 
 def _physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
@@ -1519,6 +1465,7 @@ def _capture_immediate_widget_frame(
     output_path: Path,
     *,
     required_content_widgets: Mapping[str, QWidget],
+    text_content_regions: Collection[str] = (),
 ) -> dict[str, Any]:
     """Save a widget-grab frame without a settle/retry loop."""
     pixmap = widget.grab()
@@ -1547,6 +1494,7 @@ def _capture_immediate_widget_frame(
         "render_content": image_content_evidence(
             output_path,
             required_regions=required_regions,
+            text_region_names=text_content_regions,
         ),
     }
 
