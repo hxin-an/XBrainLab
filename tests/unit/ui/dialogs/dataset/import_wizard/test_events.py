@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QWidget,
 )
 
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
@@ -499,6 +500,7 @@ def test_excluding_last_event_does_not_restore_the_original_class_map(qtbot):
     }
     assert set(choices["event_roles"].values()) == {"not a label"}
     _click_button(dialog, "Use for training", event_code="770")
+    qtbot.waitUntil(lambda: _assert_internal_tables_fit(dialog))
     assert list(_visible_class_editors(dialog)) == ["770"]
     assert dialog.get_result()["choices"]["class_map"] == {"770": "right"}
 
@@ -539,9 +541,28 @@ def test_exclusions_from_map_only_preview_reach_review(qtbot):
     }
 
 
+def _assert_internal_tables_fit(dialog):
+    group = dialog.event_group
+    training = group.findChild(QWidget, "DataImportInternalLabelsTable")
+    other = group.findChild(QWidget, "DataImportInternalOtherEventsTable")
+    title = next(
+        label
+        for label in group.findChildren(QLabel, "DataImportSourceTitle")
+        if label.text() == "Other EEG events"
+    )
+    assert training.geometry().bottom() < title.y() < other.y()
+    area = dialog.scroll_area
+    if (
+        dialog.step_stack.currentWidget().minimumSizeHint().height()
+        > area.viewport().height()
+    ):
+        assert area.verticalScrollBar().maximum() > 0
+
+
 def test_switching_label_sources_keeps_internal_edits_private(qtbot):
     dialog = _embedded_event_dialog(qtbot)
     combo = dialog.label_source_mode_combo
+    qtbot.waitUntil(lambda: _assert_internal_tables_fit(dialog))
     editors = _visible_class_editors(dialog)
     editors["769"].setCurrentText("Revised")
     editors["770"].setCurrentText("")
@@ -551,6 +572,7 @@ def test_switching_label_sources_keeps_internal_edits_private(qtbot):
     assert "Revised" not in external.get("class_map", {}).values()
 
     combo.setCurrentIndex(combo.findData("internal_events"))
+    qtbot.waitUntil(lambda: _assert_internal_tables_fit(dialog))
     restored = _visible_class_editors(dialog)
     assert restored["769"].currentText() == "Revised"
     assert restored["770"].currentText() == ""

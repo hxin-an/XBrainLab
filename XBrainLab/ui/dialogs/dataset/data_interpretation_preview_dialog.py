@@ -870,6 +870,9 @@ class DataInterpretationPreviewDialog(
         self._fit_event_tree_height()
         if self._label_source_mode() == "internal_events" and not unread_bids_events:
             self._build_internal_event_rules_view()
+            # Newly inserted rows enter the layout on the next Qt event turn.
+            if self.isVisible():
+                QTimer.singleShot(0, self._sync_scroll_policy)
         elif self._original_class_names:
             self.event_group.setTitle("")
             self._add_event_section_title("Class names")
