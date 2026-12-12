@@ -11,6 +11,7 @@ import os
 import shutil
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -520,11 +521,6 @@ def _download_policy_error(repo_id: str, cache_dir: str) -> str | None:
     return None
 
 
-def _requires_samefile_hardlink_fallback() -> bool:
-    """Return whether file metadata needs a same-file identity fallback."""
-    return os.name == "nt"
-
-
 def _directory_size_bytes(
     path: Path,
     *,
@@ -548,9 +544,6 @@ def _directory_size_bytes(
             raise CacheInspectionError("Cache scan was cancelled.")
         if deadline is not None and time.monotonic() >= deadline:
             raise CacheInspectionError("Cache scan exceeded its deadline.")
-
-    def _raise_scan_limit(limit_name: str) -> None:
-        raise CacheInspectionError(f"Cache scan exceeded its {limit_name} limit.")
 
     _check_budget()
     try:
@@ -581,61 +574,55 @@ def _directory_size_bytes(
     if not stat.S_ISDIR(root_stat.st_mode):
         return 0
 
-    total = 0
-    entry_count = 0
-    seen: set[tuple[int, int]] = set()
-    linked_files_by_size: dict[int, list[Path]] = {}
-    pending: list[tuple[Path, int]] = [(path, 0)]
     try:
-        while pending:
-            _check_budget()
-            directory, depth = pending.pop()
-            child_directories: list[tuple[Path, int]] = []
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    _check_budget()
-                    entry_count += 1
-                    if entry_count > max_entries:
-                        _raise_scan_limit("entry")
-                    entry_stat = entry.stat(follow_symlinks=False)
-                    entry_path = Path(entry.path)
-                    if stat.S_ISLNK(entry_stat.st_mode):
-                        total += entry_stat.st_size
-                        continue
-                    if stat.S_ISDIR(entry_stat.st_mode):
-                        if depth >= max_depth:
-                            _raise_scan_limit("depth")
-                        child_directories.append((entry_path, depth + 1))
-                        continue
-                    if not stat.S_ISREG(entry_stat.st_mode):
-                        continue
-                    inode_key = (entry_stat.st_dev, entry_stat.st_ino)
-                    if entry_stat.st_ino and inode_key in seen:
-                        continue
-                    if (
-                        entry_stat.st_nlink > 1
-                        or _requires_samefile_hardlink_fallback()
-                    ):
-                        linked_files = linked_files_by_size.setdefault(
-                            entry_stat.st_size,
-                            [],
-                        )
-                        if any(
-                            os.path.samefile(entry_path, linked_path)
-                            for linked_path in linked_files
-                        ):
-                            continue
-                        linked_files.append(entry_path)
-                    if entry_stat.st_ino:
-                        seen.add(inode_key)
-                    total += entry_stat.st_size
-            pending.extend(reversed(child_directories))
-    except CacheInspectionError:
-        raise
+        return _scan_cache_tree(path, _check_budget, max_entries, max_depth)
     except OSError as exc:
         raise CacheInspectionError(
             f"Could not measure local model cache {path}: {exc}"
         ) from exc
+
+
+def _scan_cache_tree(
+    path: Path, check_budget: Callable[[], None], max_entries: int, max_depth: int
+) -> int:
+    """Count regular files once per identity without following child links."""
+    total = 0
+    entry_count = 0
+    seen: set[tuple[int, int]] = set()
+    pending: list[tuple[Path, int]] = [(path, 0)]
+    while pending:
+        check_budget()
+        directory, depth = pending.pop()
+        child_directories: list[tuple[Path, int]] = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                check_budget()
+                entry_count += 1
+                if entry_count > max_entries:
+                    raise CacheInspectionError("Cache scan exceeded its entry limit.")
+                # Windows DirEntry.stat can omit file identity. Query each
+                # path once without following links, even for equal-size files.
+                entry_path = Path(entry.path)
+                entry_stat = entry_path.lstat()
+                if stat.S_ISLNK(entry_stat.st_mode):
+                    total += entry_stat.st_size
+                    continue
+                if stat.S_ISDIR(entry_stat.st_mode):
+                    if depth >= max_depth:
+                        raise CacheInspectionError(
+                            "Cache scan exceeded its depth limit."
+                        )
+                    child_directories.append((entry_path, depth + 1))
+                    continue
+                if not stat.S_ISREG(entry_stat.st_mode):
+                    continue
+                if entry_stat.st_ino:
+                    key = (entry_stat.st_dev, entry_stat.st_ino)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                total += entry_stat.st_size
+        pending.extend(reversed(child_directories))
     return total
 
 
