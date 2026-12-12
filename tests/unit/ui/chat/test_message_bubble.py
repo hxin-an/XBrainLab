@@ -5,10 +5,60 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, Qt, QUrl
 from PyQt6.QtGui import QColor, QFont, QPalette
-from PyQt6.QtWidgets import QApplication, QStyle, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QAbstractScrollArea,
+    QApplication,
+    QPlainTextEdit,
+    QScrollBar,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
 
 from XBrainLab.ui.chat.message_bubble import MessageBubble, MessagePresentationKind
 from XBrainLab.ui.styles.theme import Theme
+
+
+def _horizontal_scrollbar(view: QAbstractScrollArea) -> QScrollBar:
+    scrollbar = view.horizontalScrollBar()
+    assert scrollbar is not None
+    return scrollbar
+
+
+def _viewport(view: QAbstractScrollArea) -> QWidget:
+    viewport = view.viewport()
+    assert viewport is not None
+    return viewport
+
+
+def _rendered_code_width(code: QPlainTextEdit) -> int:
+    document = code.document()
+    assert document is not None
+    widths: list[float] = []
+    block = document.begin()
+    while block.isValid():
+        layout = block.layout()
+        assert layout is not None
+        widths.extend(
+            layout.lineAt(index).naturalTextWidth()
+            for index in range(layout.lineCount())
+        )
+        block = block.next()
+    return ceil(max(widths)) + 24
+
+
+def _assert_scrollable_code_height(code: QPlainTextEdit) -> None:
+    scrollbar = _horizontal_scrollbar(code)
+    style = code.style()
+    assert style is not None
+    scroll_extent = max(
+        scrollbar.sizeHint().height(),
+        style.pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, code),
+    )
+    text_height = code.blockCount() * code.fontMetrics().lineSpacing()
+    assert scrollbar.maximum() > 0
+    assert code.height() >= text_height + 20 + scroll_extent
+    assert _viewport(code).height() >= text_height
 
 
 class TestMessageBubble:
@@ -31,26 +81,30 @@ class TestMessageBubble:
         assert bubble.kind_label.isHidden()
 
     @pytest.mark.parametrize(
-        ("width", "text"),
+        ("is_user", "width", "text"),
         [
-            (320, "Assistant response with enough text to wrap at a narrow width."),
-            (420, "中文 EEG 回答內容"),
-            (760, "First line.\n\nSecond line."),
+            (
+                False,
+                320,
+                "Assistant response with enough text to wrap at a narrow width.",
+            ),
+            (False, 420, "中文 EEG 回答內容"),
+            (False, 760, "First line.\n\nSecond line."),
+            (True, 320, "Short user message"),
+            (True, 420, "中文使用者訊息"),
+            (True, 760, "First line.\n\nSecond line."),
         ],
     )
-    def test_assistant_answer_prose_is_vertically_centered_in_blue_bubble(
-        self,
-        qtbot,
-        width,
-        text,
+    def test_prose_is_vertically_centered_in_bubble(
+        self, qtbot, is_user, width, text
     ) -> None:
         container = QWidget()
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         bubble = MessageBubble(
             text,
-            is_user=False,
-            presentation_kind=MessagePresentationKind.ASSISTANT,
+            is_user=is_user,
+            presentation_kind=None if is_user else MessagePresentationKind.ASSISTANT,
         )
         layout.addWidget(bubble)
         qtbot.addWidget(container)
@@ -65,50 +119,7 @@ class TestMessageBubble:
         assert document_layout is not None
         document_height = document_layout.documentSize().height()
         document_top = text_view.mapTo(
-            bubble.bubble_frame,
-            text_view.viewport().pos(),
-        ).y()
-        top_space = float(document_top)
-        bottom_space = float(bubble.bubble_frame.height()) - (
-            top_space + document_height
-        )
-
-        assert text_view.height() >= ceil(document_height) + 8
-        assert abs(top_space - bottom_space) <= 1.0
-
-    @pytest.mark.parametrize(
-        ("width", "text"),
-        [
-            (320, "Short user message"),
-            (420, "中文使用者訊息"),
-            (760, "First line.\n\nSecond line."),
-        ],
-    )
-    def test_user_message_prose_is_vertically_centered_in_bubble(
-        self,
-        qtbot,
-        width,
-        text,
-    ) -> None:
-        container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        bubble = MessageBubble(text, is_user=True)
-        layout.addWidget(bubble)
-        qtbot.addWidget(container)
-        container.resize(width, 300)
-        container.show()
-        bubble.adjust_width(width)
-        qtbot.wait(20)
-
-        text_view = bubble.content_view.text_views[0]
-        document = text_view.document()
-        document_layout = document.documentLayout() if document is not None else None
-        assert document_layout is not None
-        document_height = document_layout.documentSize().height()
-        document_top = text_view.mapTo(
-            bubble.bubble_frame,
-            text_view.viewport().pos(),
+            bubble.bubble_frame, _viewport(text_view).pos()
         ).y()
         top_space = float(document_top)
         bottom_space = float(bubble.bubble_frame.height()) - (
@@ -139,13 +150,13 @@ class TestMessageBubble:
             bubble.adjust_width(420)
         qtbot.wait(20)
 
-        assert assistant.content_view.text_views[0].viewport().y() > 0
-        assert attention.content_view.text_views[0].viewport().y() == 0
-        assert user.content_view.text_views[0].viewport().y() > 0
+        assert _viewport(assistant.content_view.text_views[0]).y() > 0
+        assert _viewport(attention.content_view.text_views[0]).y() == 0
+        assert _viewport(user.content_view.text_views[0]).y() > 0
 
         assistant.set_presentation_kind(MessagePresentationKind.ATTENTION)
         qtbot.wait(20)
-        assert assistant.content_view.text_views[0].viewport().y() == 0
+        assert _viewport(assistant.content_view.text_views[0]).y() == 0
 
     def test_initialization(self, qtbot):
         text = "Hello **World**"
@@ -311,10 +322,13 @@ class TestMessageBubble:
             assert tuple(bubble.content_view.text_views) == text_views
             for view in bubble.content_view.text_views:
                 document = view.document()
-                layout = document.documentLayout() if document is not None else None
-                assert layout is not None
-                assert view.horizontalScrollBar().maximum() == 0
-                assert view.height() >= ceil(layout.documentSize().height()) + 8
+                assert document is not None
+                document_layout = document.documentLayout()
+                assert document_layout is not None
+                assert _horizontal_scrollbar(view).maximum() == 0
+                assert (
+                    view.height() >= ceil(document_layout.documentSize().height()) + 8
+                )
 
         assert heights[320] > heights[420] > heights[760]
         assert layout_changes == []
@@ -352,7 +366,7 @@ class TestMessageBubble:
         document = bubble.content_view.text_views[0].document()
         layout = document.documentLayout() if document is not None else None
         assert layout is not None
-        assert bubble.content_view.text_views[0].horizontalScrollBar().maximum() == 0
+        assert _horizontal_scrollbar(bubble.content_view.text_views[0]).maximum() == 0
         assert (
             bubble.content_view.text_views[0].height()
             >= ceil(layout.documentSize().height()) + 8
@@ -389,8 +403,10 @@ class TestMessageBubble:
             assert bubble.code_blocks[0] is code_block
             assert bubble.bubble_frame.width() <= ceil(width * 0.84)
             assert code_block.width() <= bubble.content_view.width()
-            assert code_block.horizontalScrollBar().maximum() > 0
-            assert all(view.horizontalScrollBar().maximum() == 0 for view in text_views)
+            assert _horizontal_scrollbar(code_block).maximum() > 0
+            assert all(
+                _horizontal_scrollbar(view).maximum() == 0 for view in text_views
+            )
 
     def test_long_code_line_scrolls_inside_code_block_without_widening_bubble(
         self,
@@ -417,7 +433,7 @@ class TestMessageBubble:
         assert code_block.horizontalScrollBarPolicy() == (
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
-        assert code_block.horizontalScrollBar().maximum() > 0
+        assert _horizontal_scrollbar(code_block).maximum() > 0
         assert code_block.toPlainText().endswith('"')
 
     def test_code_height_uses_scaled_scrollbar_extent_for_tabs_and_cjk(
@@ -437,25 +453,7 @@ class TestMessageBubble:
         bubble.adjust_width(container.width())
         qtbot.wait(20)
 
-        code_block = bubble.code_blocks[0]
-        style = code_block.style()
-        expected_scroll_extent = max(
-            code_block.horizontalScrollBar().sizeHint().height(),
-            style.pixelMetric(
-                QStyle.PixelMetric.PM_ScrollBarExtent,
-                None,
-                code_block,
-            ),
-        )
-        expected_content_height = (
-            code_block.blockCount() * code_block.fontMetrics().lineSpacing()
-        ) + 20
-
-        assert code_block.horizontalScrollBar().maximum() > 0
-        assert code_block.height() >= expected_content_height + expected_scroll_extent
-        assert code_block.viewport().height() >= (
-            code_block.blockCount() * code_block.fontMetrics().lineSpacing()
-        )
+        _assert_scrollable_code_height(bubble.code_blocks[0])
 
     def test_cjk_before_tabs_uses_qt_layout_at_scroll_threshold(
         self,
@@ -468,43 +466,15 @@ class TestMessageBubble:
         qtbot.addWidget(bubble)
         bubble.show()
         qtbot.wait(20)
-        code_block = bubble.code_blocks[0]
-
-        document = code_block.document()
-        rendered_widths = []
-        block = document.begin()
-        while block.isValid():
-            block_layout = block.layout()
-            assert block_layout is not None
-            rendered_widths.extend(
-                block_layout.lineAt(index).naturalTextWidth()
-                for index in range(block_layout.lineCount())
-            )
-            block = block.next()
-        qt_layout_width = ceil(max(rendered_widths)) + 24
+        code_block = bubble.content_view.code_blocks[0]
+        qt_layout_width = _rendered_code_width(code_block)
         assert code_block.natural_content_width() == qt_layout_width
 
-        style = code_block.style()
-        expected_scroll_extent = max(
-            code_block.horizontalScrollBar().sizeHint().height(),
-            style.pixelMetric(
-                QStyle.PixelMetric.PM_ScrollBarExtent,
-                None,
-                code_block,
-            ),
-        )
-        content_height = (
-            code_block.blockCount() * code_block.fontMetrics().lineSpacing()
-        ) + 20
         threshold_width = max(qt_layout_width - 12, 1)
         code_block.fit_to_width(threshold_width)
         qtbot.wait(20)
 
-        assert code_block.horizontalScrollBar().maximum() > 0
-        assert code_block.height() >= content_height + expected_scroll_extent
-        assert code_block.viewport().height() >= (
-            code_block.blockCount() * code_block.fontMetrics().lineSpacing()
-        )
+        _assert_scrollable_code_height(code_block)
 
     def test_cjk_tab_measurement_tracks_a_live_font_change(self, qtbot) -> None:
         bubble = MessageBubble(
@@ -514,26 +484,14 @@ class TestMessageBubble:
         qtbot.addWidget(bubble)
         bubble.show()
         qtbot.wait(20)
-        code_block = bubble.code_blocks[0]
+        code_block = bubble.content_view.code_blocks[0]
         enlarged = QFont(code_block.font())
         enlarged.setPointSize(max(enlarged.pointSize() + 4, 14))
 
         code_block.setFont(enlarged)
         qtbot.wait(20)
 
-        document = code_block.document()
-        rendered_widths = []
-        block = document.begin()
-        while block.isValid():
-            block_layout = block.layout()
-            assert block_layout is not None
-            rendered_widths.extend(
-                block_layout.lineAt(index).naturalTextWidth()
-                for index in range(block_layout.lineCount())
-            )
-            block = block.next()
-        qt_layout_width = ceil(max(rendered_widths)) + 24
-        assert code_block.natural_content_width() == qt_layout_width
+        assert code_block.natural_content_width() == _rendered_code_width(code_block)
 
     def test_offscreen_cjk_tab_line_sets_scrollbar_before_user_scrolls(
         self,
@@ -546,13 +504,13 @@ class TestMessageBubble:
             is_user=False,
         )
         qtbot.addWidget(bubble)
-        code_block = bubble.code_blocks[0]
+        code_block = bubble.content_view.code_blocks[0]
 
         natural_width = code_block.natural_content_width()
-        final_block = code_block.document().findBlockByNumber(
-            code_block.blockCount() - 1,
-        )
-        document_layout = code_block.document().documentLayout()
+        document = code_block.document()
+        assert document is not None
+        final_block = document.findBlockByNumber(code_block.blockCount() - 1)
+        document_layout = document.documentLayout()
         assert document_layout is not None
         document_layout.blockBoundingRect(final_block)
         final_layout = final_block.layout()
@@ -565,8 +523,9 @@ class TestMessageBubble:
         bubble.show()
         qtbot.wait(20)
 
-        assert code_block.verticalScrollBar().maximum() > 0
-        assert code_block.horizontalScrollBar().maximum() > 0
+        vertical = code_block.verticalScrollBar()
+        assert vertical is not None and vertical.maximum() > 0
+        assert _horizontal_scrollbar(code_block).maximum() > 0
 
     def test_mixed_markdown_and_code_keep_code_overflow_isolated(
         self,
@@ -586,10 +545,10 @@ class TestMessageBubble:
         assert len(bubble.content_view.text_views) == 2
         assert len(bubble.code_blocks) == 1
         assert all(
-            view.horizontalScrollBar().maximum() == 0
+            _horizontal_scrollbar(view).maximum() == 0
             for view in bubble.content_view.text_views
         )
-        assert bubble.code_blocks[0].horizontalScrollBar().maximum() > 0
+        assert _horizontal_scrollbar(bubble.code_blocks[0]).maximum() > 0
         assert bubble.get_text().endswith("After code.")
 
     def test_streaming_unclosed_fence_uses_code_surface_before_completion(
@@ -606,9 +565,9 @@ class TestMessageBubble:
         qtbot.wait(20)
 
         assert len(bubble.code_blocks) == 1
-        assert bubble.code_blocks[0].horizontalScrollBar().maximum() > 0
+        assert _horizontal_scrollbar(bubble.code_blocks[0]).maximum() > 0
         assert all(
-            view.horizontalScrollBar().maximum() == 0
+            _horizontal_scrollbar(view).maximum() == 0
             for view in bubble.content_view.text_views
         )
 
@@ -633,7 +592,7 @@ class TestMessageBubble:
         bubble.adjust_width(280)
 
         assert bubble.bubble_frame.width() <= int(280 * 0.84) + 1
-        assert bubble.content_view.text_views[0].horizontalScrollBar().maximum() == 0
+        assert _horizontal_scrollbar(bubble.content_view.text_views[0]).maximum() == 0
         assert bubble.height() >= wide_height
         document = bubble.content_view.text_views[0].document()
         assert document is not None
@@ -710,16 +669,16 @@ class TestMessageBubble:
         bubble.adjust_width(320)
         qtbot.wait(20)
         code_block = bubble.code_blocks[0]
-        code_block.horizontalScrollBar().setValue(
-            code_block.horizontalScrollBar().maximum()
-        )
-        scroll_value = code_block.horizontalScrollBar().value()
+        horizontal = _horizontal_scrollbar(code_block)
+        horizontal.setValue(horizontal.maximum())
+        scroll_value = horizontal.value()
+        assert scroll_value > 0
 
         bubble.set_text(initial + "\n\nAfter code.")
         qtbot.wait(20)
 
         assert bubble.code_blocks[0] is code_block
-        assert code_block.horizontalScrollBar().value() == scroll_value
+        assert _horizontal_scrollbar(code_block).value() == scroll_value
         assert len(bubble.content_view.text_views) == 2
 
     def test_streaming_unclosed_code_preserves_reader_scroll_position(self, qtbot):
@@ -732,8 +691,9 @@ class TestMessageBubble:
         bubble.adjust_width(320)
         qtbot.wait(20)
         code_block = bubble.code_blocks[0]
-        horizontal = code_block.horizontalScrollBar()
+        horizontal = _horizontal_scrollbar(code_block)
         vertical = code_block.verticalScrollBar()
+        assert vertical is not None
         horizontal.setValue(max(horizontal.maximum() // 2, 1))
         vertical.setValue(max(vertical.maximum() // 2, 1))
         old_horizontal = horizontal.value()
@@ -819,12 +779,19 @@ class TestMessageBubble:
             >= ceil(document.size().height()) + 8
         )
 
-    def test_deferred_reflow_is_owned_by_the_bubble(self, qapp):
-        bubble = MessageBubble("Starting.", is_user=False)
-        bubble.show()
+    def test_deferred_reflow_is_owned_by_the_bubble(self, qapp, qtbot):
+        container = QWidget()
+        qtbot.addWidget(container)
+        bubble = MessageBubble("Starting.", is_user=False, parent=container)
+        container.show()
         qapp.processEvents()
 
+        timer = bubble._reflow_timer
+        qtbot.waitUntil(lambda: not timer.isActive())
         bubble.set_text("Updated text that schedules a deferred reflow.")
+        assert timer.isActive()
         bubble.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         qapp.processEvents()
+        assert sip.isdeleted(bubble)
+        assert sip.isdeleted(timer)

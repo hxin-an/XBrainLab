@@ -93,7 +93,7 @@ def _advance_to_history_reflow(view):
 class TestChatPanelInit:
     def test_first_paint_keeps_runtime_settings_inside_narrow_panel(self, panel, qtbot):
         panel.resize(320, 520)
-        observed = []
+        observed: list[list[QRect]] = []
 
         class FirstPaintBounds(QObject):
             def eventFilter(self, watched, event):
@@ -2030,7 +2030,7 @@ class TestChatPanelInit:
         view = chat_panel.transcript_view
         scrollbar = view.verticalScrollBar()
         qtbot.waitUntil(lambda: scrollbar.value() == scrollbar.maximum() > 0)
-        positions = []
+        positions: list[int] = []
         scrollbar.valueChanged.connect(positions.append)
         view.follow_tail()
         assert all(position == scrollbar.maximum() for position in positions)
@@ -2300,7 +2300,7 @@ class TestChatPanelInit:
 
 class TestChatPanelSendMessage:
     def test_send_ignores_blank_then_submits_text_once(self, chat_panel):
-        sent = []
+        sent: list[str] = []
         chat_panel.send_message.connect(sent.append)
         chat_panel.input_field.clear()
         chat_panel.send_btn.click()
@@ -2404,7 +2404,8 @@ class TestChatPanelSendMessage:
         with qtbot.waitSignal(composer.submit_requested, timeout=1000):
             qtbot.keyClick(composer, Qt.Key.Key_Return)
 
-        assert list(submit_requested) == [[]]
+        assert len(submit_requested) == 1
+        assert submit_requested[0] == []
 
     def test_completed_turn_restores_focus_only_for_the_submitting_composer(
         self,
@@ -2531,7 +2532,7 @@ class TestChatPanelSendMessage:
                 cancelability_text=("You can stop before an XBrainLab action starts."),
             )
         )
-        events = []
+        events: list[str | tuple[str, str]] = []
         chat_panel.stop_generation.connect(lambda: events.append("stop"))
         chat_panel.send_message.connect(lambda text: events.append(("sent", text)))
         chat_panel.send_btn.click()
@@ -2688,8 +2689,11 @@ class TestChatPanelCallbacks:
         bubble = latest_visible_bubble(chat_panel.transcript_view)
         assert bubble is not None
         code = bubble.code_blocks[0]
-        code.horizontalScrollBar().setValue(code.horizontalScrollBar().maximum())
-        old_scroll = code.horizontalScrollBar().value()
+        scrollbar = code.horizontalScrollBar()
+        assert scrollbar is not None
+        scrollbar.setValue(scrollbar.maximum())
+        old_scroll = scrollbar.value()
+        assert old_scroll > 0
 
         updated = replace(record, content=record.content + "\nprint(value)")
         assert controller.restore_history([updated.to_history_dict()]) == 1
@@ -2697,7 +2701,8 @@ class TestChatPanelCallbacks:
 
         assert latest_visible_bubble(chat_panel.transcript_view) is bubble
         assert bubble.get_text() == updated.content
-        assert code.horizontalScrollBar().value() == old_scroll
+        assert code.horizontalScrollBar() is scrollbar
+        assert scrollbar.value() == old_scroll
         assert controller.get_typed_history() == (updated,)
 
     def test_messages_added_while_hidden_reflow_to_actual_narrow_viewport(
@@ -2760,7 +2765,8 @@ class TestChatPanelCallbacks:
         viewport = chat_panel.transcript_view.viewport()
         assert viewport is not None
         assert bubble.code_blocks[0].width() < wide_code_width
-        assert bubble.code_blocks[0].horizontalScrollBar().maximum() > 0
+        code_scrollbar = bubble.code_blocks[0].horizontalScrollBar()
+        assert code_scrollbar is not None and code_scrollbar.maximum() > 0
         assert chat_panel.transcript_view.horizontalScrollBar().maximum() == 0
         assert bubble.bubble_frame.width() <= int(viewport.width() * 0.84) + 1
 
@@ -3092,16 +3098,22 @@ class TestChatPanelCallbacks:
     def test_deferred_empty_state_scroll_is_owned_by_panel(
         self,
         qapp,
+        qtbot,
     ):
         panel = ChatPanel()
         panel.resize(320, 520)
         panel.set_runtime_state("ready")
         panel.show()
         qapp.processEvents()
+        timer = panel.transcript_view._empty_state_scroll_timer
+        qtbot.waitUntil(lambda: not timer.isActive())
         panel.transcript_view._scroll_empty_state_to_top()
+        assert timer.isActive()
         panel.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         qapp.processEvents()
+        assert sip.isdeleted(panel)
+        assert sip.isdeleted(timer)
 
     @pytest.mark.parametrize("width", [320, 380, 460])
     def test_user_bubble_fits_short_word_without_trailing_void_in_narrow_dock(
