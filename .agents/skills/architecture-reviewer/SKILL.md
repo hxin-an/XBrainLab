@@ -13,7 +13,7 @@ Check how multiple readers observe a consistent revision.
 ## Cleanup decisions
 
 If this layer disappeared, which behavior, data guarantee, caller or engineering task would break?
-If none depends on it, remove it within the authorized scope. Compare a realistic change to that behavior with and without the layer. Which
+If none depends on it, recommend removal. Compare a realistic change with and without the layer. Which
 places would need edits, and who would own error handling, state or compatibility afterward?
 Apply the same question to substantial layers proposed for retention. Keep boundaries that localize
 a real change or protect a contract, lifecycle or data invariant.

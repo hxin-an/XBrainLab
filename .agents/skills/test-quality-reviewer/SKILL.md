@@ -9,9 +9,8 @@ For each disputed test, name a realistic defect and the assertion that would fai
 data, mocks and setup back to the supported entry and its preconditions. For important side
 effects, look for a workflow that observes the result with the real owner in place.
 
-Delete checks that only pin private structure or a retired contract. Remove redundant tests
-when another assertion catches the same failure. Replace a weak test only when a live behavior
-loses meaningful protection or a required claim still lacks evidence. Choose the smallest check
-that actually observes the failure.
+Recommend removing checks that only pin private structure or a retired contract. For duplicates,
+identify the remaining test that catches the same failure under the same conditions. For a gap,
+propose the smallest check that observes the failure. Explain what protection would be lost.
 
 Use the [test audit workflow](../../workflows/test-audit.md) for a suite-level review.

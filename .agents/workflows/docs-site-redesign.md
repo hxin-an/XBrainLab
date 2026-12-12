@@ -1,7 +1,8 @@
 # Workflow: Documentation Site Redesign
 
-Use `docs-site-product-designer` as primary. Add `docs-curator` for content authority and
-`ui-product-reviewer` for visual review.
+Use [docs-site-product-designer](../skills/docs-site-product-designer/SKILL.md) for site design.
+Consult [docs-curator](../skills/docs-curator/SKILL.md) for content authority and
+[ui-product-reviewer](../skills/ui-product-reviewer/SKILL.md) for visual review when needed.
 
 ## Brief
 

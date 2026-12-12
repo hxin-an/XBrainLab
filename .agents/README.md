@@ -1,9 +1,6 @@
 # XBrainLab Agent Operations
 
-最後更新：`2026-09-07`
-
-`.agents/` 只保存 repo-local capability 與可重用流程。Repo 授權、scope、safety、complexity 與
-handoff 不變量以 `AGENTS.md` 為唯一權威；這裡不複製清單或 current product truth。
+根目錄 `AGENTS.md` 決定授權及完成條件。Skill 與 workflow 不增加寫入權限。
 
 ## Progressive loading
 
@@ -11,34 +8,33 @@ handoff 不變量以 `AGENTS.md` 為唯一權威；這裡不複製清單或 curr
 2. 使用者點名的 skill 必須載入；否則先載入處理目前 phase 所需的 primary skill，只有實際跨領域
    時才加入其他 skill。
 3. 當某個 workflow 的程序治理目前工作時才載入它；不要以步數、skill 數或 routine task 強制載入。
-4. Thesis/tool-call claim 才讀 `.agents/context/thesis.md`；已退役的MCP surface不再dispatch。
-
-## Skills
-
-Skill names/descriptions in the discovered `.agents/skills/` catalog own task routing; select by actual
-scope. This index does not duplicate that catalog or require a reviewer for every domain mentioned.
+4. 論文證據或研究宣稱才讀 `.agents/context/thesis.md`。
 
 ## Workflows
 
 | Workflow | Use |
 | --- | --- |
-| `architecture-review.md` | 將 current/target gap 收斂為一個可交付 slice。 |
-| `documentation-review.md` | 合併 conflicting authority 與修復 links。 |
-| `docs-site-redesign.md` | 已取得 UI/docs-site 授權後調整 portal。 |
-| `refactor-slice.md` | 分段重構並完成已授權 outcome。 |
-| `tdd-change.md` | Bug/core behavior 的 red-green loop。 |
-| `test-audit.md` | 評估測試是否能抓到真實 defect。 |
-| `agent-toolcall-scoring.md` | 產品穩定後的 tool-call experiment。 |
-| `handoff-candidate.md` | Focused evidence 與同版本 CI 的交付判定。 |
+| `workflows/architecture-review.md` | 比對實作與目標，列出差距與建議。 |
+| `workflows/documentation-review.md` | 釐清文件權責與修復連結。 |
+| `workflows/docs-site-redesign.md` | 已授權的網站設計。 |
+| `workflows/refactor-slice.md` | 分段重構與整體清理核對。 |
+| `workflows/tdd-change.md` | 重現缺陷與驗證行為。 |
+| `workflows/test-audit.md` | 判讀測試能抓到的錯誤。 |
+| `workflows/agent-toolcall-scoring.md` | 核對研究封存的工具決策評分。 |
+| `workflows/handoff-candidate.md` | 交付、CI 與合併。 |
 
 ## Context recovery
 
-Resume after compaction per `workflows/handoff-candidate.md`.
+核對使用者要求、目標工作樹、HEAD、未提交修改與該版本指引。若載入的是其他分支，
+先核對差異。對照 `docs/planning/now.md`、實際證據、進行中程序及阻礙，續做原範圍
+尚未完成的工作。保留交付階段的 PR、來源與 CI 身分。壓縮不改變授權或工作階段。
 
 ## Model dispatch
 
-Default to `gpt-6-astra`; leave repo effort and worker model/effort unset to inherit session/parent
-settings. No silent fallback. Verify effective settings at launch. Product Assistant is unchanged.
+Repository defaults live in `.codex/config.toml`. Inherit session effort and parent worker settings.
+At launch, check visible model, effort, instruction and skill discovery. Report overrides or unknowns.
+Do not infer runtime settings from defaults, silently substitute models or change global settings
+or permissions. Product Assistant settings are separate.
 
 ## Delegation and review
 
@@ -48,10 +44,10 @@ resource and conflict costs. Keep write ownership separate; regroup when depende
 Small coherent changes can stay local. No repo headcount/role quota; respect runtime resource limits.
 The main agent may implement and must inspect actual diffs/evidence before integrating results.
 
-Review every change against its requirement, diff and meaningful tests. Use independent review for
+Review changes against requirements, diffs and meaningful tests. Use independent review for
 high-risk lifecycle/data/publication boundaries, cross-owner changes or repeatedly failed repairs.
 Give the reviewer a concrete risk question; do not duplicate broad reviews or use review as a substitute
-for real tests. See `skills/code-reviewer/SKILL.md` for findings. Pending CI/manual acceptance does not
+for real tests. See [code review](skills/code-reviewer/SKILL.md) for findings. Pending CI/manual acceptance does not
 pause independent authorized work.
 
 Use deterministic commands for Git/CI identity, counts, schemas, widget visibility/enabled state,
@@ -67,6 +63,4 @@ Reviewed 2026-09-07: [Astra guidance](https://developers.openai.com/api/docs/gui
 [subagents](https://learn.chatgpt.com/docs/agent-configuration/subagents).
 Official mechanisms inform these repo choices, not a universal architecture or preferred effort.
 
-In a fresh trusted checkout session, verify model/effort and instruction/skill discovery; disclose
-global/nested overrides and missing context without changing global config or permissions.
-Use the validation contract's no-history takeover and real-behavior evidence, not parsing alone.
+Fresh-session claims require the no-history evidence in `docs/validation/README.md`.

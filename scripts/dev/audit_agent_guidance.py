@@ -51,6 +51,8 @@ MAX_TOTAL_WORKFLOW_LINES = 200
 MAX_DESCRIPTION_CHARS = 220
 MAX_TOTAL_DESCRIPTION_CHARS = 2_920
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+# Simple relative Markdown links in guidance. Ignore URLs and same-page anchors.
+LOCAL_LINK_RE = re.compile(r"\]\((?!/)([^:\\\s?#)]+)(?:[?#][^\s)]*)?\)")
 
 
 def _repo_root_from_script() -> Path:
@@ -177,6 +179,12 @@ def _audit_references(root: Path, guidance_files: Sequence[Path]) -> list[str]:
         for token in FORBIDDEN_GUIDANCE_TOKENS:
             if token in text:
                 errors.append(f"{path.relative_to(root)} contains stale token: {token}")
+        for target in LOCAL_LINK_RE.findall(text):
+            referenced = (path.parent / target).resolve()
+            if not referenced.is_relative_to(root) or not referenced.exists():
+                errors.append(
+                    f"{path.relative_to(root)} references missing path: {target}"
+                )
         for token in INLINE_CODE_RE.findall(text):
             if any(marker in token for marker in ("*", "{", "}", "$", " ")):
                 continue

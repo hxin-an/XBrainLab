@@ -1,31 +1,36 @@
 ---
 name: code-reviewer
-description: "Use for XBrainLab diffs with regression, lifecycle, data, test, maintainability, duplication, or architecture risks. Do not use for architecture-only planning."
+description: "Review XBrainLab changes for regressions and check cleanup completeness across the requested scope, including unchanged code. Excludes architecture-only planning."
 ---
 
 # Code Reviewer
 
-Review changed behavior first, then maintainability and evidence.
-This skill can guide self-review or an independent reviewer; it does not require another agent.
-Follow the delegation criteria in `../../README.md`. Independent review needs a bounded risk question,
-the actual diff and evidence, not the implementer's preferred conclusion. Findings need a reachable
-failure path and supporting evidence; label uncertainty instead of demanding speculative safeguards.
+Follow the [delegation criteria](../../README.md#delegation-and-review). Give reviewers the original
+requirement, a risk question, the actual source, diff and evidence. Let them reach their own verdict.
 
 ## Review order
 
 1. Read the diff, owning public contract, and directly affected tests.
 2. Trace each changed state transition, callback, async boundary, and error path.
 3. Check EEG/data semantics, persistence, cancellation, cleanup, and UI refresh where applicable.
-4. Search only the changed owner and directly coupled call sites for the same defect.
+4. For a defect, search the owner and directly coupled call sites for the same failure.
 5. Inspect tests for observable outcomes rather than mock choreography.
 6. Assess responsibility, naming, duplication, fallback creep, and module size.
 7. Compare the change with relevant architecture boundaries and validation claims.
 
+## Cleanup completeness
+
+For a cleanup request, compare the original scope with the remaining implementation, including
+unchanged areas. Challenge retention using the [cleanup criteria](../architecture-reviewer/SKILL.md#cleanup-decisions).
+Check what a simpler alternative would preserve or lose. Report unexamined areas separately.
+Passing regression checks supports behavior preservation. It cannot establish cleanup completeness.
+
 ## Findings
 
-Classify findings as blocking or advisory. Report at most three blocking findings that can reproduce
-the defect, break the declared contract, create direct safety/data loss, or invalidate focused
-evidence. Keep independent areas advisory; a review finding does not authorize implementation.
+Apply root scope rules. Report every demonstrated acceptance gap with its location and evidence.
+Show a reachable failure for a defect. For redundant work, show which responsibility or check
+is duplicated or obsolete and how you verified that. Mark unresolved assumptions explicitly.
+A finding grants no permission to edit.
 
 ## Maintainability guard
 

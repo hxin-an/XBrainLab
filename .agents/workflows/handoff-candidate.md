@@ -1,7 +1,5 @@
 # Workflow: Handoff Candidate
 
-最後更新：`2026-09-07`
-
 For authorized delivery/merge, follow `docs/validation/README.md`; no duplicate local full manifest.
 
 ## 1. Scope and source
@@ -31,13 +29,10 @@ A pass from another SHA/platform does not fill the gap.
 
 Apply the validation contract's data/native/Assistant triggers; run specialized checks locally only if CI
 lacks applicable evidence. Neither run the full manifest for unrelated changes nor call a reduced one complete.
+For installer or distribution claims, check [installed-user evidence](../skills/release-packaging-reviewer/SKILL.md).
 When a full release dossier is explicitly needed, run the unmodified canonical manifest.
 
 ## 4. Delivery and continuation
-
-After compaction, check plan, Git/PR and running sessions; execute the next unfinished step, not a
-final recovery summary. Preserve endpoint, source/worktree, remaining work, evidence, session IDs
-and blockers. Use commentary for progress; no duplicate work, new memory layer or expanded authority.
 
 Report exact commit/PR, scoped changes, local/CI evidence and manual steps. Apply root completion labels;
 desktop readiness can retain accepted Assistant limits, without promoting the Assistant to Stable.
