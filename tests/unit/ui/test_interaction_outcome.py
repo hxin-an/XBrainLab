@@ -63,7 +63,7 @@ def _named_result(command_name: str, *, failed: bool = False) -> CommandResult:
 
 
 def _completion_session(request_id: str, command: str):
-    terminal = []
+    terminal: list[InteractionCompletionEvent] = []
     session = InteractionCompletionSession(
         request_id=request_id, command_name=command, on_terminal=terminal.append
     )
@@ -225,7 +225,7 @@ def test_rejected_confirmation_reports_cancelled_and_ignores_late_result() -> No
 
 
 def _pending_retry(request_id: str):
-    terminal = []
+    terminal: list[InteractionCompletionEvent] = []
     leases = []
     session = InteractionCompletionSession(
         request_id=request_id, command_name="scan_source", on_terminal=terminal.append
@@ -277,6 +277,41 @@ def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> Non
     assert len(terminal) == 1
     assert terminal[0].status is InteractionCompletionStatus.COMPLETED
     assert terminal[0].message == "Data imported."
+
+
+def test_reopened_review_can_pass_ownership_to_deferred_dialog_close() -> None:
+    session, terminal, reopen = _pending_retry("review-reopened")
+    assert session.reserve_continuation() is None
+    pending = []
+
+    def close_dialog() -> InteractionOutcome:
+        successor = reserve_interaction_continuation()
+        assert successor is not None
+        pending.append(successor)
+        return InteractionOutcome.accepted("Waiting for the dialog to close.")
+
+    assert reopen.start(close_dialog)
+    assert terminal == []
+    session.cancel("The handoff was stopped.")
+    assert not pending[0].start(lambda: pytest.fail("Cancelled review applied"))
+    assert [event.status for event in terminal] == [
+        InteractionCompletionStatus.CANCELLED
+    ]
+
+
+def test_retry_cannot_claim_an_unrelated_pending_continuation() -> None:
+    session, terminal, retry = _pending_retry("unrelated-retry")
+    callbacks = session.prepare_command(
+        context=object(),
+        on_result=lambda _result: InteractionOutcome.completed(),
+        on_error=None,
+    )
+    callbacks.mark_started(True)
+    unrelated = session.reserve_continuation()
+    assert unrelated is not None
+    assert not retry.start(lambda: InteractionOutcome.accepted("No actual follow-up"))
+    assert [event.status for event in terminal] == [InteractionCompletionStatus.FAILED]
+    assert not unrelated.start(lambda: pytest.fail("Terminal handoff resumed"))
 
 
 def test_retry_that_completes_during_lease_start_still_settles_once() -> None:
@@ -497,7 +532,7 @@ def test_shared_surface_releases_settled_sessions_before_deferred_deletion(qtbot
     qtbot.addWidget(parent)
     surface = QWidget(parent)
     initial_receivers = surface.receivers(surface.destroyed)
-    observed = []
+    observed: list[InteractionCompletionEvent] = []
     settled = []
     for index in range(8):
         session = InteractionCompletionSession(

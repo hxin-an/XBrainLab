@@ -356,7 +356,13 @@ class InteractionCompletionSession:
     def reserve_continuation(self) -> InteractionContinuationLease | None:
         """Reserve ownership for a follow-up dispatched after this callback returns."""
         with self._lock:
-            if self._terminal_event is not None or self._active_commands == 0:
+            if self._terminal_event is not None:
+                return None
+            # A bound retry may reopen a dialog whose destruction must precede
+            # dispatch. The originating command has already handed off by then.
+            if self._active_commands == 0 and not (
+                self._pending_continuations and current_interaction_completion() is self
+            ):
                 return None
             self._pending_continuations += 1
         return InteractionContinuationLease(self)
@@ -375,7 +381,8 @@ class InteractionCompletionSession:
                 return
             self._active_commands += 1
             self._scheduled_commands += 1
-        self._watch_context(context)
+        if isinstance(context, QObject):
+            self._watch_context(context)
 
     def _command_finished(
         self,
@@ -413,21 +420,25 @@ class InteractionCompletionSession:
                 "The UI command did not start its reported follow-up action.",
             )
 
-    def _can_start_continuation(self) -> bool:
+    def _continuation_baseline(self) -> tuple[int, int] | None:
         with self._lock:
-            return self._terminal_event is None and self._pending_continuations > 0
+            if self._terminal_event is not None or not self._pending_continuations:
+                return None
+            return self._scheduled_commands, self._pending_continuations
 
     def _continuation_start_finished(
         self,
         outcome: object,
         *,
-        scheduled_before: int,
+        baseline: tuple[int, int],
     ) -> bool:
         finish: tuple[InteractionCompletionStatus, str] | None = None
         accepted = False
         with self._lock:
             if self._terminal_event is not None:
                 return False
+            scheduled_before, pending_before = baseline
+            handed_off = self._pending_continuations > pending_before
             self._pending_continuations = max(0, self._pending_continuations - 1)
             if not isinstance(outcome, InteractionOutcome):
                 finish = (
@@ -435,7 +446,7 @@ class InteractionCompletionSession:
                     "The confirmed UI retry returned an invalid outcome.",
                 )
             elif outcome.status is InteractionStatus.ACCEPTED:
-                accepted = self._scheduled_commands > scheduled_before
+                accepted = handed_off or self._scheduled_commands > scheduled_before
                 if not accepted:
                     finish = (
                         InteractionCompletionStatus.FAILED,
@@ -477,13 +488,7 @@ class InteractionCompletionSession:
         )
         return True
 
-    def _scheduled_command_count(self) -> int:
-        with self._lock:
-            return self._scheduled_commands
-
-    def _watch_context(self, context: object) -> None:
-        if not isinstance(context, QObject):
-            return
+    def _watch_context(self, context: QObject) -> None:
         try:
             with self._lock:
                 if self._terminal_event is not None:
@@ -544,9 +549,11 @@ class InteractionContinuationLease:
         """Bind the session explicitly while starting exactly one continuation."""
         if not callable(callback):
             raise TypeError("Interaction continuation callback must be callable.")
-        if not self._claim() or not self._session._can_start_continuation():
+        if not self._claim():
             return False
-        scheduled_before = self._session._scheduled_command_count()
+        baseline = self._session._continuation_baseline()
+        if baseline is None:
+            return False
         try:
             with bind_interaction_completion(self._session):
                 outcome = callback()
@@ -558,7 +565,7 @@ class InteractionContinuationLease:
             return False
         return self._session._continuation_start_finished(
             outcome,
-            scheduled_before=scheduled_before,
+            baseline=baseline,
         )
 
     def fail(self, message: str) -> bool:

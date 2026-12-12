@@ -11,16 +11,18 @@ import mne
 import numpy as np
 import pytest
 import torch
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractButton,
+    QDialog,
     QLabel,
     QMessageBox,
     QWidget,
 )
 
 import XBrainLab.backend.application.training_service as training_service_module
-from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
+from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
+from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplyInterpretationCommand,
@@ -36,6 +38,7 @@ from XBrainLab.backend.application import (
     ValidateInterpretationCommand,
     get_application_service,
 )
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.application.workflow_projection import (
     build_workflow_projection,
 )
@@ -64,19 +67,20 @@ from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchPhase,
     AssistantGenerationRequest,
     AssistantTurnCorrelation,
+    AssistantTurnDeliveryAcknowledgement,
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.ui_handoff import WorkflowUiHandoffRequest
 from XBrainLab.llm.agent.worker import AgentWorker
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
+from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
 from XBrainLab.ui.components.agent_manager import AgentManager
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
+    AssistantRuntimeLifecycle,
     RuntimeActivationResult,
     RuntimeActivationStatus,
-    RuntimeCommandAdmissionResult,
-    RuntimeCommandAdmissionStatus,
 )
 from XBrainLab.ui.components.assistant_status_projection import (
     build_assistant_status_projection,
@@ -100,96 +104,19 @@ EXPECTED_PRODUCT_WALKTHROUGH_SPLIT_SUMMARY = {
 }
 
 
-class _ReadyAssistantIntegrationRuntime(QObject):
-    """Admit real controller turns without loading an external model."""
-
-    controller_created = pyqtSignal(object)
-    runtime_snapshot_changed = pyqtSignal(object)
-    turn_finished = pyqtSignal(object)
-    deactivation_finished = pyqtSignal(bool, str)
-    restart_started = pyqtSignal()
-    restart_progress = pyqtSignal(str)
-    restart_finished = pyqtSignal(bool, str)
-    _turn_requested = pyqtSignal(object)
-
-    def __init__(self, controller: LLMController) -> None:
-        super().__init__()
-        self.controller = controller
-        self.initialized = True
-        self.restart_in_progress = False
-        self.current = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="integration-test-model",
-        )
-        self.submissions: list[str] = []
-        self.delivery_phases: list[AssistantTurnDeliveryPhase] = []
-        self._started = False
-        self._next_turn_id = 1
-        self._turn_requested.connect(
-            self._deliver_turn, Qt.ConnectionType.QueuedConnection
-        )
-        controller.turn_finished.connect(self.turn_finished.emit)
-
-    def _deliver_turn(self, request: AssistantTurnRequest) -> None:
-        delivery = self.controller.handle_user_turn(request)
-        self.delivery_phases.append(delivery.phase)
-
-    def replay_runtime_snapshot(self) -> None:
-        self.runtime_snapshot_changed.emit(self.current)
-
-    def start(self) -> bool:
-        if not self._started:
-            self._started = True
-            self.controller_created.emit(self.controller)
-        self.runtime_snapshot_changed.emit(self.current)
-        return True
-
-    def submit(
-        self,
-        text: str,
-        *,
-        generation: int | None = None,
-    ) -> RuntimeCommandAdmissionResult:
-        correlation = AssistantTurnCorrelation(
-            generation=1 if generation is None else generation,
-            turn_id=self._next_turn_id,
-        )
-        self._next_turn_id += 1
-        self.submissions.append(text)
-        self._turn_requested.emit(
-            AssistantTurnRequest(
-                correlation=correlation,
-                text=text,
-            )
-        )
-        return RuntimeCommandAdmissionResult(
-            command_name="submit",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            turn_id=correlation.turn_id,
-            generation=correlation.generation,
-        )
-
-    def resolve_ui_handoff(self, resolution) -> RuntimeCommandAdmissionResult:
-        self.controller.on_workflow_ui_handoff_resolved(resolution)
-        return RuntimeCommandAdmissionResult(
-            command_name="resolve_ui_handoff",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-        )
-
-    def activate_persisted(self) -> RuntimeActivationResult:
-        return RuntimeActivationResult(RuntimeActivationStatus.ALREADY_READY)
-
-    def active_local_runtime_blocks_model_deletion(self) -> bool:
-        return False
-
-    def close(self) -> bool:
-        return bool(self.controller.close())
-
-
 class _ImportEegToolWorker(AgentWorker):
     """Return one strict target action at the external model boundary."""
+
+    def initialize_agent(self, launch_spec: AssistantRuntimeLaunchSpec) -> None:
+        self.runtime_snapshot_changed.emit(
+            AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.READY,
+                initialized=True,
+                backend_mode=launch_spec.backend_mode,
+                model_id=launch_spec.model_id,
+                activation_id=self._activation_id(launch_spec),
+            )
+        )
 
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         generation_id = request.generation_id
@@ -741,12 +668,18 @@ def test_model_import_action_opens_typed_product_surface_directly(
     monkeypatch,
 ) -> None:
     """Route one strict model action through the typed product handoff."""
-    with patch("XBrainLab.llm.agent.controller.AgentWorker", _ImportEegToolWorker):
-        controller = LLMController(
-            test_app.study,
+    runtime = AssistantRuntimeLifecycle(
+        test_app.study,
+        controller_factory=lambda study: LLMController(
+            study,
+            worker_factory=_ImportEegToolWorker,
             rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, EmptyRagLifecycle()),
-        )
-    runtime = _ReadyAssistantIntegrationRuntime(controller)
+        ),
+    )
+    submissions: list[AssistantTurnRequest] = []
+    deliveries: list[AssistantTurnDeliveryAcknowledgement] = []
+    runtime.dispatcher.input_requested.connect(submissions.append)
+    runtime.dispatcher.turn_delivery_acknowledged.connect(deliveries.append)
     manager = AgentManager(
         test_app,
         test_app.study,
@@ -773,18 +706,28 @@ def test_model_import_action_opens_typed_product_surface_directly(
 
     try:
         manager.init_ui()
-        assert runtime.start()
+        assert runtime.start(launch_spec=local_test_launch_spec())
+        qtbot.waitUntil(lambda: runtime.accepts_commands, timeout=2_000)
+        controller = runtime.controller
+        assert isinstance(controller, LLMController)
         controller.workflow_ui_handoff_requested.connect(handoff_requests.append)
+        assert manager.chat_dock is not None
         manager.chat_dock.show()
         qtbot.waitUntil(manager.chat_dock.isVisible, timeout=2_000)
 
         panel = manager.chat_panel
+        assert panel is not None
         panel.input_field.setText("Import an EEG data file.")
         qtbot.waitUntil(panel.send_btn.isEnabled, timeout=2_000)
         _click(qtbot, panel.send_btn)
-        qtbot.waitUntil(lambda: bool(chooser_calls), timeout=2_000)
-        assert runtime.submissions == ["Import an EEG data file."]
-        assert runtime.delivery_phases == [AssistantTurnDeliveryPhase.ACCEPTED]
+        qtbot.waitUntil(
+            lambda: bool(chooser_calls) and not runtime.turn_in_flight, timeout=2_000
+        )
+        [submitted] = submissions
+        [delivered] = deliveries
+        assert submitted.text == "Import an EEG data file."
+        assert delivered.correlation == submitted.correlation
+        assert delivered.phase is AssistantTurnDeliveryPhase.ACCEPTED
         assert len(handoff_requests) == 1
         assert handoff_requests[0].command is CommandName.SCAN_SOURCE
         assert not hasattr(panel, "response_actions_widget")
@@ -799,7 +742,14 @@ def test_model_import_action_opens_typed_product_surface_directly(
             for message in manager.chat_controller.messages
         )
     finally:
-        close_controller_and_wait(controller, qtbot)
+        shutdown: list[tuple[bool, str]] = []
+        runtime.cleanup_finished.connect(
+            lambda ok, detail: shutdown.append((ok, detail))
+        )
+        if not runtime.close():
+            qtbot.waitUntil(lambda: bool(shutdown), timeout=2_000)
+            assert shutdown == [(True, "")]
+        assert runtime.close()
 
 
 def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
@@ -827,7 +777,7 @@ def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
         ),
     )
     assert homepage_copy[0] == "Get started with XBrainLab"
-    terminal_publications = []
+    terminal_publications: list[ApplicationViewPublication] = []
     service.subscribe(
         APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         terminal_publications.append,
@@ -895,6 +845,19 @@ def test_backend_observer_refresh_keeps_fixed_assistant_homepage(
     ) == homepage_copy
 
 
+class _ConfirmEmbeddedEvents(QDialog):
+    """Drive the regular deferred dialog destruction before applying the import."""
+
+    def __init__(self, parent, **_kwargs):
+        super().__init__(parent)
+
+    def exec(self):
+        return QDialog.DialogCode.Accepted
+
+    def get_result(self):
+        return {"confirmed": True, "choices": {"label_carrier": "embedded_events"}}
+
+
 def test_import_command_success_refreshes_dataset_table_without_stale_controller(
     test_app,
     qtbot,
@@ -914,18 +877,14 @@ def test_import_command_success_refreshes_dataset_table_without_stale_controller
         ) as SourceChooser,
         patch(
             "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
-        ) as PreviewDialog,
+            _ConfirmEmbeddedEvents,
+        ),
     ):
         SourceChooser.return_value.exec.return_value = True
         SourceChooser.return_value.get_result.return_value = EegSourceSelection(
             kind="files",
             paths=(str(fif_path),),
         )
-        PreviewDialog.return_value.exec.return_value = True
-        PreviewDialog.return_value.get_result.return_value = {
-            "confirmed": True,
-            "choices": {"label_carrier": "embedded_events"},
-        }
         _click(qtbot, test_app.dataset_panel.sidebar.import_btn)
         _wait_for_raw_count(qtbot, test_app.study, 1)
 
@@ -971,8 +930,8 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         ),
     )
     fif_path = _write_synthetic_raw_fif(tmp_path)
-    training_option_holder = {}
-    fake_train_calls = []
+    training_option_holder: dict[str, TrainingOption] = {}
+    fake_train_calls: list[TrainCommand] = []
 
     def fake_start_train_after_preflight(
         _training_commands,
@@ -1071,18 +1030,14 @@ def test_pipeline_product_walkthrough_uses_user_facing_actions(
         ) as SourceChooser,
         patch(
             "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
-        ) as PreviewDialog,
+            _ConfirmEmbeddedEvents,
+        ),
     ):
         SourceChooser.return_value.exec.return_value = True
         SourceChooser.return_value.get_result.return_value = EegSourceSelection(
             kind="files",
             paths=(str(fif_path),),
         )
-        PreviewDialog.return_value.exec.return_value = True
-        PreviewDialog.return_value.get_result.return_value = {
-            "confirmed": True,
-            "choices": {"label_carrier": "embedded_events"},
-        }
         assert test_app.dataset_panel.sidebar.import_btn.text() == "Import Data"
         _click(qtbot, test_app.dataset_panel.sidebar.import_btn)
         _wait_for_raw_count(qtbot, test_app.study, 1)
