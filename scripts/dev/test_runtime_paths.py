@@ -48,6 +48,13 @@ def remove_owned_pytest_temp_root(test_temp_root: Path, owned_root: Path) -> Non
     """Remove only a direct, non-symlink child created for this runner."""
     import shutil
 
+    if os.name == "nt":
+        from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
+
+        # Descendants can exceed MAX_PATH even when the shard root is short.
+        test_temp_root = Path(_windows_extended_path(test_temp_root))
+        owned_root = Path(_windows_extended_path(owned_root))
+
     root = test_temp_root.resolve()
     if owned_root.is_symlink() or owned_root.parent.resolve() != root:
         return

@@ -5,12 +5,15 @@ import stat
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.dev.test_runtime_paths import (
     create_owned_pytest_temp_root,
     matplotlib_cache_root,
     remove_owned_pytest_temp_root,
     select_test_temp_root,
 )
+from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 
 def test_explicit_test_temp_override_is_resolved(monkeypatch, tmp_path: Path) -> None:
@@ -47,11 +50,16 @@ def test_wsl_default_uses_shared_memory_when_available(
         assert selected == (tmp_path / "repo" / ".test-tmp").resolve()
 
 
-def test_owned_cleanup_retries_readonly_git_fixture_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("leaf", ["object", "x" * 220], ids=["short", "long"])
+def test_owned_cleanup_retries_readonly_git_fixture_file(
+    tmp_path: Path, leaf: str
+) -> None:
     root = tmp_path / "test-root"
     root.mkdir()
     owned = create_owned_pytest_temp_root(root)
-    git_object = owned / "repo" / ".git" / "objects" / "35" / "object"
+    git_object = owned / "repo" / ".git" / "objects" / "35" / leaf
+    if os.name == "nt":
+        git_object = Path(_windows_extended_path(git_object))
     git_object.parent.mkdir(parents=True)
     git_object.write_bytes(b"fixture")
     git_object.chmod(stat.S_IREAD)
