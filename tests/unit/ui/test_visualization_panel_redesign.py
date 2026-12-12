@@ -72,24 +72,22 @@ def _info_panel_factory(*args, **kwargs):
     return QWidget()
 
 
-def _show_background_status(qtbot, phase):
+def _panel_with_saliency(qtbot, status, coverage=None, *, training_is_running=False):
     panel = _make_panel(qtbot)
     panel.refresh_combos()
-    missing = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                available=False,
-            ),
-        ],
-    )
+    if coverage is None:
+        coverage = SaliencyMethodCoverageSnapshot(
+            method="Gradient",
+            classes=[
+                SaliencyClassCoverageSnapshot(
+                    class_index=0, display_name="left", available=False
+                )
+            ],
+        )
     _publish_panel_state(
         panel,
         _application_query_with_saliency_state(
-            _post_training_saliency_status(phase),
-            missing,
+            status, coverage, training_is_running=training_is_running
         ),
     )
     panel._application_summary_dirty = False
@@ -549,6 +547,17 @@ def _publish_panel_state(panel, result: CommandResult) -> None:
         panel.refresh_combos()
 
 
+def _motor_imagery_run() -> SaliencyRunCoverageSnapshot:
+    return SaliencyRunCoverageSnapshot(
+        plan_index=0,
+        run_index=0,
+        plan_name="motor-imagery",
+        model_name="EEGNet",
+        run_name="Run 1",
+        methods=[_complete_coverage()],
+    )
+
+
 def _publish_run_for_settings(panel):
     _publish_panel_state(
         panel,
@@ -654,6 +663,19 @@ def _install_panel_publication_runtime(monkeypatch, result: CommandResult) -> No
     )
 
 
+def _visualization_summary() -> CommandResult:
+    return CommandResult.success_result(
+        command_name="visualize",
+        message="Visualization summary ready.",
+        state={},
+        changed_state=ChangedState(),
+        diagnostics={
+            "payload_type": "visualization_summary",
+            "available": True,
+        },
+    )
+
+
 def _schedule_visualize_result(
     panel,
     command,
@@ -723,14 +745,7 @@ def test_visualization_panel_keeps_aggregation_tooltip_without_extra_row(qtbot):
     _publish_panel_state(
         panel,
         _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                plan_name="motor-imagery",
-                model_name="EEGNet",
-                run_name="Run 1",
-                methods=[_complete_coverage()],
-            ),
+            _motor_imagery_run(),
             raw_files=("A01T.gdf", "A02T.gdf", "A03T.gdf"),
         ),
     )
@@ -744,14 +759,7 @@ def test_visualization_panel_keeps_aggregation_tooltip_without_extra_row(qtbot):
     _publish_panel_state(
         panel,
         _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                plan_name="motor-imagery",
-                model_name="EEGNet",
-                run_name="Run 1",
-                methods=[_complete_coverage()],
-            ),
+            _motor_imagery_run(),
             raw_files=("new-current-file.edf",),
         ),
     )
@@ -767,14 +775,7 @@ def test_visualization_panel_clears_result_identity_after_publication_rejection(
     _publish_panel_state(
         panel,
         _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                plan_name="motor-imagery",
-                model_name="EEGNet",
-                run_name="Run 1",
-                methods=[_complete_coverage()],
-            ),
+            _motor_imagery_run(),
         ),
     )
     panel._refresh_explanation_context()
@@ -802,22 +803,15 @@ def test_visualization_panel_invalidates_rendered_views_when_runtime_disappears(
     _publish_panel_state(
         panel,
         _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                plan_name="motor-imagery",
-                model_name="EEGNet",
-                run_name="Run 1",
-                methods=[_complete_coverage()],
-            ),
+            _motor_imagery_run(),
         ),
     )
-    invalidations: list[MagicMock] = []
-    for attribute in ("tab_map", "tab_spectro", "tab_topo", "tab_3d"):
-        invalidate = MagicMock()
-        view = cast(Any, getattr(panel, attribute))
-        view.invalidate_render_publication = invalidate
-        invalidations.append(invalidate)
+    invalidations = [
+        view.invalidate_render_publication
+        for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d)
+    ]
+    for invalidate in invalidations:
+        invalidate.reset_mock()
     panel._query_port = None
 
     with patch(
@@ -845,12 +839,12 @@ def test_visualization_panel_invalidates_rendered_views_when_publication_read_fa
             ),
         ),
     )
-    invalidations: list[MagicMock] = []
-    for attribute in ("tab_map", "tab_spectro", "tab_topo", "tab_3d"):
-        invalidate = MagicMock()
-        view = cast(Any, getattr(panel, attribute))
-        view.invalidate_render_publication = invalidate
-        invalidations.append(invalidate)
+    invalidations = [
+        view.invalidate_render_publication
+        for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo, panel.tab_3d)
+    ]
+    for invalidate in invalidations:
+        invalidate.reset_mock()
     runtime = MagicMock()
     runtime.get_view_publication.side_effect = RuntimeError("publication failed")
     panel._query_port = runtime
@@ -1416,7 +1410,9 @@ def test_visualization_panel_reports_active_background_saliency_without_recomput
     qtbot,
     phase,
 ):
-    panel, current_widget = _show_background_status(qtbot, phase)
+    panel, current_widget = _panel_with_saliency(
+        qtbot, _post_training_saliency_status(phase)
+    )
 
     with patch.object(panel, "_start_saliency_compute") as start_compute:
         panel.on_update()
@@ -1559,27 +1555,9 @@ def test_visualization_panel_unavailable_status_survives_late_3d_probe(
 
 
 def test_visualization_panel_hides_compute_saliency_while_training(qtbot):
-    panel = _make_panel(qtbot)
-    panel.refresh_combos()
-    missing = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                available=False,
-            ),
-        ],
+    panel, _ = _panel_with_saliency(
+        qtbot, PostTrainingSaliencyStatus.idle(), training_is_running=True
     )
-    _publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            PostTrainingSaliencyStatus.idle(),
-            missing,
-            training_is_running=True,
-        ),
-    )
-    panel._application_summary_dirty = False
 
     with patch.object(panel, "_start_saliency_compute") as start_compute:
         panel.on_update()
@@ -1598,7 +1576,9 @@ def test_visualization_panel_reports_terminal_background_saliency_action(
     qtbot,
     phase,
 ):
-    panel, current_widget = _show_background_status(qtbot, phase)
+    panel, current_widget = _panel_with_saliency(
+        qtbot, _post_training_saliency_status(phase)
+    )
 
     with patch.object(panel, "_start_saliency_compute") as start_compute:
         panel.on_update()
@@ -1612,8 +1592,6 @@ def test_visualization_panel_reports_terminal_background_saliency_action(
 
 
 def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot):
-    panel = _make_panel(qtbot)
-    panel.refresh_combos()
     partial = SaliencyMethodCoverageSnapshot(
         method="Gradient",
         available=True,
@@ -1631,16 +1609,11 @@ def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot)
             ),
         ],
     )
-    _publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            _post_training_saliency_status(PostTrainingSaliencyPhase.RUNNING),
-            partial,
-        ),
+    panel, current_widget = _panel_with_saliency(
+        qtbot,
+        _post_training_saliency_status(PostTrainingSaliencyPhase.RUNNING),
+        partial,
     )
-    panel._application_summary_dirty = False
-    current_widget = _current_mock_widget(panel)
-    current_widget.show_message.reset_mock()
 
     panel.on_update()
 
@@ -1651,29 +1624,12 @@ def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot)
 
 
 def test_visualization_panel_renders_complete_coverage_after_background_failure(qtbot):
-    panel = _make_panel(qtbot)
-    panel.refresh_combos()
-    complete = SaliencyMethodCoverageSnapshot(
-        method="Gradient",
-        available=True,
-        complete=True,
-        classes=[
-            SaliencyClassCoverageSnapshot(
-                class_index=0,
-                display_name="left",
-                available=True,
-            ),
-        ],
+    complete = _complete_coverage()
+    panel, current_widget = _panel_with_saliency(
+        qtbot,
+        _post_training_saliency_status(PostTrainingSaliencyPhase.FAILED),
+        complete,
     )
-    _publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            _post_training_saliency_status(PostTrainingSaliencyPhase.FAILED),
-            complete,
-        ),
-    )
-    panel._application_summary_dirty = False
-    current_widget = _current_mock_widget(panel)
     current_widget.update_plot.reset_mock()
 
     panel.on_update()
@@ -1683,13 +1639,12 @@ def test_visualization_panel_renders_complete_coverage_after_background_failure(
         timeout=3000,
     )
 
+    assert panel.method_combo.currentText() == "Gradient"
+    assert not panel.saliency_action_bar.isVisibleTo(panel)
     current_widget.update_plot.assert_called_once()
 
 
 def test_visualization_panel_partial_multiclass_method_requires_recompute(qtbot):
-    panel = _make_panel(qtbot)
-
-    panel.refresh_combos()
     partial = SaliencyMethodCoverageSnapshot(
         method="Gradient",
         available=True,
@@ -1709,17 +1664,12 @@ def test_visualization_panel_partial_multiclass_method_requires_recompute(qtbot)
             ),
         ],
     )
-    _publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-            partial,
-        ),
+    panel, current_widget = _panel_with_saliency(
+        qtbot,
+        _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
+        partial,
     )
-    panel._application_summary_dirty = False
-    current_widget = _current_mock_widget(panel)
     current_widget.update_plot.reset_mock()
-    current_widget.show_message.reset_mock()
     panel.method_combo.setCurrentText("Gradient")
 
     panel.on_update()
@@ -1813,16 +1763,7 @@ def test_visualization_panel_configured_saliency_requires_explicit_action(
                 },
             )
         if isinstance(command, VisualizeCommand):
-            return CommandResult.success_result(
-                command_name="visualize",
-                message="Visualization summary ready.",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={
-                    "payload_type": "visualization_summary",
-                    "available": True,
-                },
-            )
+            return _visualization_summary()
         raise AssertionError(f"unexpected command: {command!r}")
 
     def fake_execute_async(_panel, command, *, on_result, **_kwargs):
@@ -2664,16 +2605,7 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
                 },
             )
         if isinstance(command, VisualizeCommand):
-            return CommandResult.success_result(
-                command_name="visualize",
-                message="Visualization summary ready.",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={
-                    "payload_type": "visualization_summary",
-                    "available": True,
-                },
-            )
+            return _visualization_summary()
         raise AssertionError(f"unexpected command: {command!r}")
 
     monkeypatch.setattr(
@@ -2775,16 +2707,7 @@ def test_visualization_panel_compute_button_uses_recommended_profile(
                 },
             )
         if isinstance(command, VisualizeCommand):
-            return CommandResult.success_result(
-                command_name="visualize",
-                message="Visualization summary ready.",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={
-                    "payload_type": "visualization_summary",
-                    "available": True,
-                },
-            )
+            return _visualization_summary()
         raise AssertionError(f"unexpected command: {command!r}")
 
     def fake_execute_async(_panel, command, *, on_result, **_kwargs):
@@ -3259,16 +3182,7 @@ def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
                 },
             )
         if isinstance(command, VisualizeCommand):
-            return CommandResult.success_result(
-                command_name="visualize",
-                message="Visualization summary ready.",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={
-                    "payload_type": "visualization_summary",
-                    "available": True,
-                },
-            )
+            return _visualization_summary()
         raise AssertionError(f"unexpected command: {command!r}")
 
     monkeypatch.setattr(
@@ -3462,6 +3376,8 @@ def test_visualization_panel_shows_setup_message_without_training_results(
     panel.update_panel()
     qtbot.waitUntil(lambda: panel.last_application_query is not None)
 
+    assert panel.plan_combo.count() == 0
+    assert not panel.compute_saliency_btn.isVisibleTo(panel)
     current_widget.show_message.assert_called_with(
         "Complete training to view saliency plots. "
         "Configure Electrode Layout in Dataset."
@@ -3653,16 +3569,7 @@ def test_visualization_panel_unpublished_state_uses_detached_summary_query(
             )
         assert isinstance(command, VisualizeCommand)
         commands.append(command)
-        return CommandResult.success_result(
-            command_name="visualize",
-            message="Visualization summary ready.",
-            state={},
-            changed_state=ChangedState(),
-            diagnostics={
-                "payload_type": "visualization_summary",
-                "available": True,
-            },
-        )
+        return _visualization_summary()
 
     _install_scheduled_query(monkeypatch, fake_execute)
     panel = _make_panel(qtbot, parent=StudyHost())

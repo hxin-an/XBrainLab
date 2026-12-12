@@ -1,5 +1,6 @@
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
@@ -151,6 +152,16 @@ def _set_normal_shell_geometry(
     main_window.setGeometry(QRect(120, 120, width, height))
 
 
+@contextmanager
+def _screen_bounds(main_window, available):
+    geometry = main_window.window_geometry
+    with (
+        patch.object(geometry, "available_screen_geometry", return_value=available),
+        patch.object(geometry, "full_screen_geometry", return_value=available),
+    ):
+        yield
+
+
 def test_assistant_dock_expands_normal_shell_without_shrinking_workflow(
     main_window,
     qtbot,
@@ -164,18 +175,7 @@ def test_assistant_dock_expands_normal_shell_without_shrinking_workflow(
     available = QRect(0, 0, 1_920, 1_080)
     _set_normal_shell_geometry(main_window, 860, 700)
 
-    with (
-        patch.object(
-            main_window.window_geometry,
-            "available_screen_geometry",
-            return_value=available,
-        ),
-        patch.object(
-            main_window.window_geometry,
-            "full_screen_geometry",
-            return_value=available,
-        ),
-    ):
+    with _screen_bounds(main_window, available):
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
         workflow_width_before = central.width()
@@ -195,18 +195,7 @@ def test_assistant_dock_hide_restores_normal_geometry(main_window, qtbot):
     baseline = main_window.geometry()
 
     available = QRect(0, 0, 1_920, 1_080)
-    with (
-        patch.object(
-            main_window.window_geometry,
-            "available_screen_geometry",
-            return_value=available,
-        ),
-        patch.object(
-            main_window.window_geometry,
-            "full_screen_geometry",
-            return_value=available,
-        ),
-    ):
+    with _screen_bounds(main_window, available):
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
         dock.show()
@@ -229,18 +218,7 @@ def test_assistant_dock_repeated_toggle_does_not_accumulate_normal_width(
     baseline_width = main_window.width()
 
     available = QRect(0, 0, 1_920, 1_080)
-    with (
-        patch.object(
-            main_window.window_geometry,
-            "available_screen_geometry",
-            return_value=available,
-        ),
-        patch.object(
-            main_window.window_geometry,
-            "full_screen_geometry",
-            return_value=available,
-        ),
-    ):
+    with _screen_bounds(main_window, available):
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
         for _ in range(3):
@@ -266,18 +244,7 @@ def test_assistant_dock_uses_responsive_bounds_when_screen_space_is_insufficient
     baseline = main_window.geometry()
 
     available = QRect(0, 0, 760, 620)
-    with (
-        patch.object(
-            main_window.window_geometry,
-            "available_screen_geometry",
-            return_value=available,
-        ),
-        patch.object(
-            main_window.window_geometry,
-            "full_screen_geometry",
-            return_value=available,
-        ),
-    ):
+    with _screen_bounds(main_window, available):
         main_window.show()
         qtbot.waitUntil(main_window.isVisible, timeout=1_000)
         dock.show()
@@ -322,18 +289,7 @@ def test_hiding_assistant_after_maximizing_preserves_collapsed_normal_geometry(
     baseline = main_window.geometry()
     available = QRect(0, 0, 1_920, 1_080)
 
-    with (
-        patch.object(
-            main_window.window_geometry,
-            "available_screen_geometry",
-            return_value=available,
-        ),
-        patch.object(
-            main_window.window_geometry,
-            "full_screen_geometry",
-            return_value=available,
-        ),
-    ):
+    with _screen_bounds(main_window, available):
         main_window.show()
         dock.show()
         qtbot.waitUntil(lambda: main_window.width() > baseline.width(), timeout=1_000)
@@ -669,18 +625,9 @@ def test_switch_page_does_not_present_stale_backend_state_as_current(main_window
 
 def test_close_shutdown_requests_nonblocking_training_stop(main_window):
     result = SimpleNamespace(failed=False, diagnostics={"stopped": True})
-    callbacks = {}
-
-    def fake_async(_context, command, *, on_result, on_error, **_kwargs):
-        callbacks["result"] = on_result
-        callbacks["error"] = on_error
-        callbacks["command"] = command
-        return True
-
     with (
         patch(
-            "XBrainLab.ui.main_window.has_real_application_context",
-            return_value=True,
+            "XBrainLab.ui.main_window.has_real_application_context", return_value=True
         ),
         patch(
             "XBrainLab.ui.main_window.application_runtime_initialized",
@@ -688,55 +635,32 @@ def test_close_shutdown_requests_nonblocking_training_stop(main_window):
         ),
         patch(
             "XBrainLab.ui.main_window.execute_application_command_async",
-            side_effect=fake_async,
-        ),
-        patch("XBrainLab.ui.main_window.QTimer.singleShot") as retry,
-    ):
-        main_window._closing_in_progress = True
-        stopped = main_window._stop_training_for_close()
-        assert stopped is False
-        assert main_window._training_close_check_in_flight is True
-
-        callbacks["result"](result)
-
-    command = callbacks["command"]
-    assert isinstance(command, StopTrainingCommand)
-    assert command.wait_timeout == 0.0
-    assert main_window._training_close_ready is True
-    assert main_window._training_close_check_in_flight is False
-    retry.assert_called_once()
-
-
-def test_close_does_not_self_wait_inside_training_stop_callback(main_window):
-    result = SimpleNamespace(failed=False, diagnostics={"stopped": True})
-    callbacks = {}
-
-    def fake_async(_context, _command, *, on_result, **_kwargs):
-        callbacks["result"] = on_result
-        return True
-
-    with (
-        patch(
-            "XBrainLab.ui.main_window.has_real_application_context",
             return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_runtime_initialized",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.execute_application_command_async",
-            side_effect=fake_async,
-        ),
-        patch.object(main_window, "_schedule_close_retry") as retry,
+        ) as dispatch,
+        patch("XBrainLab.ui.main_window.application_background_tasks_idle") as idle,
+        patch.object(
+            main_window,
+            "_schedule_close_retry",
+            wraps=main_window._schedule_close_retry,
+        ) as retry,
+        patch("XBrainLab.ui.main_window.QTimer.singleShot") as timer,
     ):
         main_window._closing_in_progress = True
         assert main_window._stop_training_for_close() is False
-        callbacks["result"](result)
+        assert main_window._training_close_check_in_flight is True
+        dispatch.assert_called_once()
+        command = dispatch.call_args.args[1]
+        assert isinstance(command, StopTrainingCommand)
+        assert command.wait_timeout == 0.0
+        assert callable(dispatch.call_args.kwargs["on_error"])
+        # The callback still owns the async handle, so an idle check here would wait on itself.
+        dispatch.call_args.kwargs["on_result"](result)
 
     assert main_window._training_close_ready is True
     assert main_window._training_close_check_in_flight is False
+    idle.assert_not_called()
     retry.assert_called_once_with()
+    timer.assert_called_once()
 
 
 def test_close_waits_when_training_thread_does_not_stop(main_window):
@@ -808,32 +732,10 @@ def test_owned_background_gate_includes_application_workers(main_window) -> None
         patch(
             "XBrainLab.ui.main_window.application_background_tasks_idle",
             return_value=False,
-            create=True,
         ) as application_idle,
     ):
         assert main_window._owned_ui_background_work_idle() is False
-
-    application_idle.assert_called_once_with(main_window, timeout=0.0)
-
-
-def test_background_snapshot_does_not_invent_worker_for_busy_application(
-    main_window,
-) -> None:
-    main_window._startup_prewarm_worker = None
-    main_window._panel_prepare_workers = {}
-    main_window._panel_prepare_active_index = None
-
-    with (
-        patch.object(
-            main_window,
-            "_visualization_native_render_idle",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_background_tasks_idle",
-            return_value=False,
-        ),
-    ):
+        application_idle.assert_called_once_with(main_window, timeout=0.0)
         snapshot = main_window.background_work_snapshot()
 
     assert snapshot["idle"] is False

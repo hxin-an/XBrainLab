@@ -5,7 +5,6 @@ from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QFrame,
     QGroupBox,
     QLabel,
     QPushButton,
@@ -35,6 +34,7 @@ from XBrainLab.ui.application_capabilities import (
     get_epoch_dialog_context,
     has_real_application_context,
     is_stale_publication_result,
+    published_capability,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
 from XBrainLab.ui.components.modal_presentation import (
@@ -127,7 +127,6 @@ class PreprocessSidebar(QWidget):
 
         # 1. Aggregate Info
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         layout.addWidget(self.info_panel)
 
         self.import_finishing_label = QLabel(_IMPORT_FINISHING_MESSAGE)
@@ -137,14 +136,7 @@ class PreprocessSidebar(QWidget):
         layout.addWidget(self.import_finishing_label)
 
         # Separator
-        layout.addSpacing(10)
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFrameShadow(QFrame.Shadow.Sunken)
-        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        layout.addSpacing(10)
+        self.scroll_area.add_separator()
 
         # 2. Operations Group
         ops_group = QGroupBox("OPERATIONS")
@@ -810,10 +802,8 @@ class PreprocessSidebar(QWidget):
         if self._guard_import_finishing():
             return
         publication = get_application_view_publication(self)
-        reset_capability = (
-            publication.effective_capabilities.get(CommandName.RESET_PREPROCESS)
-            if publication is not None
-            else None
+        reset_capability = published_capability(
+            publication, CommandName.RESET_PREPROCESS
         )
         if reset_capability is None:
             show_warning(

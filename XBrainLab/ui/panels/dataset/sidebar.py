@@ -35,6 +35,7 @@ from XBrainLab.ui.application_capabilities import (
     has_real_application_context,
     is_application_runtime_deferred,
     is_stale_publication_result,
+    published_capability,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
 from XBrainLab.ui.components.modal_presentation import (
@@ -157,7 +158,6 @@ class DatasetSidebar(QWidget):
 
         # 1. Aggregate Info
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         layout.addWidget(self.info_panel)
 
         # Separator
@@ -331,29 +331,10 @@ class DatasetSidebar(QWidget):
             return InteractionOutcome.cancelled("Electrode layout was cancelled.")
         restore_bids_requested = getattr(dialog, "restore_bids_requested", None)
         if callable(restore_bids_requested) and restore_bids_requested() is True:
-            result = execute_application_command(
-                self,
+            return self._apply_electrode_layout(
                 ApplyMontageCommand(restore_bids=True),
-                expected_publication_generation=reviewed_generation,
+                reviewed_generation,
             )
-            if result is None or result.failed:
-                message = (
-                    result.message
-                    if result is not None
-                    else CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-                )
-                show_warning(
-                    self,
-                    (
-                        "Review Electrode Layout Again"
-                        if result is not None and is_stale_publication_result(result)
-                        else "Electrode Layout blocked"
-                    ),
-                    message,
-                )
-                return InteractionOutcome.blocked(message)
-            self._show_status("BIDS electrode layout restored")
-            return InteractionOutcome.completed("BIDS electrode layout restored.")
         selected_channels, positions = dialog.get_result()
         if not selected_channels or positions is None or len(positions) == 0:
             return InteractionOutcome.blocked("No electrode layout was selected.")
@@ -368,14 +349,24 @@ class DatasetSidebar(QWidget):
             if isinstance(montage_combo, QComboBox) and montage_combo is not None
             else None
         )
-        result = execute_application_command(
-            self,
+        return self._apply_electrode_layout(
             ApplyMontageCommand(
                 channels=list(selected_channels),
                 positions=normalized,
                 montage_name=montage_name,
                 electrode_names=dialog.get_electrode_names(),
             ),
+            reviewed_generation,
+        )
+
+    def _apply_electrode_layout(
+        self,
+        command: ApplyMontageCommand,
+        reviewed_generation: int | None,
+    ) -> InteractionOutcome:
+        result = execute_application_command(
+            self,
+            command,
             expected_publication_generation=reviewed_generation,
         )
         if result is None or result.failed:
@@ -394,8 +385,13 @@ class DatasetSidebar(QWidget):
                 message,
             )
             return InteractionOutcome.blocked(message)
-        self._show_status("Electrode layout applied")
-        return InteractionOutcome.completed("Electrode layout applied.")
+        status = (
+            "BIDS electrode layout restored"
+            if command.restore_bids
+            else "Electrode layout applied"
+        )
+        self._show_status(status)
+        return InteractionOutcome.completed(f"{status}.")
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Refit action labels after the fixed sidebar viewport settles."""
@@ -709,10 +705,8 @@ class DatasetSidebar(QWidget):
             return InteractionOutcome.blocked(
                 _CHANNEL_SELECTION_AVAILABILITY_UNAVAILABLE
             )
-        preprocess_capability = (
-            publication.effective_capabilities.get(CommandName.PREPROCESS)
-            if publication is not None
-            else get_command_capability(self, CommandName.PREPROCESS)
+        preprocess_capability = published_capability(
+            publication, CommandName.PREPROCESS
         )
         if preprocess_capability is not None and not preprocess_capability.enabled:
             show_warning(

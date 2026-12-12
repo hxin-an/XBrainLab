@@ -1893,6 +1893,35 @@ def test_settings_recompute_keeps_completed_methods_and_reports_actual_work(
         assert panel.grab().save(str(tmp_path / f"saliency-{method or 'baseline'}.png"))
 
 
+def _pause_saliency_computation(monkeypatch):
+    saliency_started = Event()
+    release_saliency = Event()
+    compute_saliency_update = TrainingPlanHolder.compute_saliency_update
+
+    def compute_behind_barrier(
+        holder,
+        plan,
+        *,
+        should_cancel=None,
+        epoch_data_fingerprints=None,
+    ):
+        saliency_started.set()
+        assert release_saliency.wait(timeout=30.0)
+        return compute_saliency_update(
+            holder,
+            plan,
+            should_cancel=should_cancel,
+            epoch_data_fingerprints=epoch_data_fingerprints,
+        )
+
+    monkeypatch.setattr(
+        TrainingPlanHolder,
+        "compute_saliency_update",
+        compute_behind_barrier,
+    )
+    return saliency_started, release_saliency
+
+
 def test_training_refreshes_metrics_before_explicit_saliency_click(
     qtbot,
     tmp_path: Path,
@@ -1919,32 +1948,7 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
         "training_analysis_published",
         analysis_publications.append,
     )
-    saliency_started = Event()
-    release_saliency = Event()
-    compute_saliency_update = TrainingPlanHolder.compute_saliency_update
-
-    def compute_after_terminal_publication(
-        holder,
-        plan,
-        *,
-        should_cancel=None,
-        epoch_data_fingerprints=None,
-    ):
-        saliency_started.set()
-        assert release_saliency.wait(timeout=30.0)
-        return compute_saliency_update(
-            holder,
-            plan,
-            should_cancel=should_cancel,
-            epoch_data_fingerprints=epoch_data_fingerprints,
-        )
-
-    monkeypatch.setattr(
-        TrainingPlanHolder,
-        "compute_saliency_update",
-        compute_after_terminal_publication,
-    )
-
+    saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
     qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
     def training_terminal_rendered() -> bool:
@@ -2172,32 +2176,8 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
-    saliency_started = Event()
-    release_saliency = Event()
+    saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
     saliency_published = Event()
-    compute_saliency_update = TrainingPlanHolder.compute_saliency_update
-
-    def compute_behind_barrier(
-        holder,
-        plan,
-        *,
-        should_cancel=None,
-        epoch_data_fingerprints=None,
-    ):
-        saliency_started.set()
-        assert release_saliency.wait(timeout=30.0)
-        return compute_saliency_update(
-            holder,
-            plan,
-            should_cancel=should_cancel,
-            epoch_data_fingerprints=epoch_data_fingerprints,
-        )
-
-    monkeypatch.setattr(
-        TrainingPlanHolder,
-        "compute_saliency_update",
-        compute_behind_barrier,
-    )
     service.visualization.subscribe(
         "saliency_changed",
         saliency_published.set,

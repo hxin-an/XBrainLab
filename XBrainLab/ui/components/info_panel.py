@@ -88,6 +88,18 @@ class SidebarScrollArea(QScrollArea):
         self.setWidget(self.content)
         self._fit_content_to_viewport()
 
+    def add_separator(self) -> None:
+        """Separate the summary from the sidebar controls."""
+        layout = self.content_layout
+        layout.addSpacing(10)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
+        line.setFixedHeight(1)
+        layout.addWidget(line)
+        layout.addSpacing(10)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Keep the single sidebar surface at the live viewport width."""
         super().resizeEvent(event)

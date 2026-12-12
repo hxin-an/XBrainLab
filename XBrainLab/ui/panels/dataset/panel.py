@@ -43,6 +43,7 @@ from XBrainLab.ui.application_capabilities import (
     get_application_view_publication,
     is_application_runtime_deferred,
     is_stale_publication_result,
+    published_capability,
 )
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
@@ -495,8 +496,8 @@ class DatasetPanel(BasePanel):
         )
         self.table.setProperty("eventLabels", event_labels)
         self.table.setProperty("publicationGeneration", render_generation)
-        metadata_capability = publication.effective_capabilities.get(
-            CommandName.UPDATE_METADATA
+        metadata_capability = published_capability(
+            publication, CommandName.UPDATE_METADATA
         )
         self._table_metadata_capability = metadata_capability
         metadata_editable = (
@@ -872,16 +873,8 @@ class DatasetPanel(BasePanel):
             )
             return
 
-        if selection.publication_generation is None:
-            show_warning(
-                self,
-                "Metadata blocked",
-                _METADATA_AVAILABILITY_UNAVAILABLE,
-            )
-            self.update_panel()
-            return
         metadata_capability = self._table_metadata_capability
-        if metadata_capability is None:
+        if selection.publication_generation is None or metadata_capability is None:
             show_warning(
                 self,
                 "Metadata blocked",
@@ -889,7 +882,7 @@ class DatasetPanel(BasePanel):
             )
             self.update_panel()
             return
-        if metadata_capability is not None and not metadata_capability.enabled:
+        if not metadata_capability.enabled:
             show_warning(
                 self,
                 "Metadata blocked",
@@ -909,51 +902,28 @@ class DatasetPanel(BasePanel):
         if resolved_rows is None or len(resolved_rows) != 1:
             return
         resolved_row = resolved_rows[0]
-        expected_generation = selection.publication_generation
-
-        if col == 1:  # Subject
-            result = execute_application_command(
+        command = (
+            UpdateMetadataCommand(index=resolved_row, subject=new_value)
+            if col == 1
+            else UpdateMetadataCommand(index=resolved_row, session=new_value)
+        )
+        result = execute_application_command(
+            self,
+            command,
+            expected_publication_generation=selection.publication_generation,
+        )
+        if result is None:
+            show_warning(
                 self,
-                UpdateMetadataCommand(index=resolved_row, subject=new_value),
-                expected_publication_generation=expected_generation,
+                "Metadata blocked",
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
-            if result is None:
-                show_warning(
-                    self,
-                    "Metadata blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                self._restore_rejected_metadata_edit()
-                return
-            if result.failed:
-                title = (
-                    "Refresh Dataset and Edit Again"
-                    if is_stale_publication_result(result)
-                    else "Metadata blocked"
-                )
-                show_warning(self, title, result.message)
-                self._restore_rejected_metadata_edit()
-                return
-        elif col == 2:  # Session
-            result = execute_application_command(
-                self,
-                UpdateMetadataCommand(index=resolved_row, session=new_value),
-                expected_publication_generation=expected_generation,
+            self._restore_rejected_metadata_edit()
+        elif result.failed:
+            title = (
+                "Refresh Dataset and Edit Again"
+                if is_stale_publication_result(result)
+                else "Metadata blocked"
             )
-            if result is None:
-                show_warning(
-                    self,
-                    "Metadata blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                self._restore_rejected_metadata_edit()
-                return
-            if result.failed:
-                title = (
-                    "Refresh Dataset and Edit Again"
-                    if is_stale_publication_result(result)
-                    else "Metadata blocked"
-                )
-                show_warning(self, title, result.message)
-                self._restore_rejected_metadata_edit()
-                return
+            show_warning(self, title, result.message)
+            self._restore_rejected_metadata_edit()

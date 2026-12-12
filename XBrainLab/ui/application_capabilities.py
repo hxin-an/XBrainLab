@@ -105,12 +105,14 @@ class DatasetSplitQueryPort(Protocol):
         ...
 
 
-class EvaluationQueryPort(Protocol):
-    """Narrow read port used by the Evaluation panel."""
-
+class _PublicationReader(Protocol):
     def get_view_publication(self) -> ApplicationViewPublication:
         """Return one committed state/capability publication."""
         ...
+
+
+class EvaluationQueryPort(_PublicationReader, Protocol):
+    """Narrow read port used by the Evaluation panel."""
 
     def begin_evaluation_render(
         self,
@@ -141,12 +143,8 @@ class ApplicationCommandPort(Protocol):
         ...
 
 
-class PreprocessQueryPort(Protocol):
+class PreprocessQueryPort(_PublicationReader, Protocol):
     """Narrow detached read port used by the Preprocess panel."""
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
     def get_preprocess_render(
         self,
@@ -169,22 +167,15 @@ class ApplicationPublicationSubscriptionPort(Protocol):
 
 
 class ApplicationViewPublicationPort(
+    _PublicationReader,
     ApplicationPublicationSubscriptionPort,
     Protocol,
 ):
     """Narrow query/subscription port for committed application publications."""
 
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
-
-class TrainingQueryPort(Protocol):
+class TrainingQueryPort(_PublicationReader, Protocol):
     """Narrow detached query port used by the Training panel."""
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
     def query_training_history(
         self,
@@ -258,12 +249,8 @@ class TrainingTransientProgressPort(Protocol):
         ...
 
 
-class VisualizationQueryPort(Protocol):
+class VisualizationQueryPort(_PublicationReader, Protocol):
     """Narrow read port used by the Visualization panel."""
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
     def get_saliency_render(
         self,
@@ -889,6 +876,20 @@ def get_application_view_publication(
     return publication
 
 
+def published_capability(
+    publication: ApplicationViewPublication | None,
+    command_name: CommandName | str,
+) -> CommandCapability | None:
+    """Read a single published decision without falling back to a newer generation."""
+    if publication is None:
+        return None
+    try:
+        capability = publication.effective_capabilities.get(command_name)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return capability if isinstance(capability, CommandCapability) else None
+
+
 def get_command_capability(
     context: Any,
     command_name: CommandName | str,
@@ -897,9 +898,7 @@ def get_command_capability(
 ) -> CommandCapability | None:
     """Read one command capability from the shared ApplicationService policy."""
     publication = get_application_view_publication(context, runtime=runtime)
-    if publication is None:
-        return None
-    return publication.effective_capabilities.get(command_name)
+    return published_capability(publication, command_name)
 
 
 def get_command_review_context(
@@ -910,10 +909,11 @@ def get_command_review_context(
 ) -> CommandReviewContext | None:
     """Bind a reviewed command capability to one immutable publication."""
     publication = get_application_view_publication(context, runtime=runtime)
-    if publication is None:
+    capability = published_capability(publication, command_name)
+    if publication is None or capability is None:
         return None
     return CommandReviewContext(
-        capability=publication.effective_capabilities.get(command_name),
+        capability=capability,
         publication_generation=publication.generation,
     )
 

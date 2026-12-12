@@ -2615,6 +2615,25 @@ class VisualizationPanel(BasePanel):
             current_widget=current_widget,
         )
 
+    def _restore_saliency_action(
+        self, phase: str, message: str, attempt_key: tuple[object, ...] | None
+    ) -> None:
+        """Release the current operation and make its request retryable."""
+        self._set_saliency_compute_terminal_phase(phase)
+        self._saliency_compute_in_progress = False
+        self._clear_active_saliency_operation()
+        if attempt_key is None:
+            self._saliency_compute_attempted.clear()
+        else:
+            self._saliency_compute_attempted.discard(attempt_key)
+        if phase == "failed":
+            self._saliency_summary_dirty = True
+        if hasattr(self, "saliency_action_bar"):
+            self.saliency_action_title.setText(f"Saliency compute {phase}")
+            self.saliency_action_detail.setText(message)
+            self.saliency_action_bar.setVisible(True)
+        self._set_saliency_action_busy(False)
+
     def _finish_saliency_compute_failure(
         self,
         *,
@@ -2623,19 +2642,7 @@ class VisualizationPanel(BasePanel):
         current_widget,
     ) -> None:
         """Restore a retryable, visibly failed saliency action."""
-        self._set_saliency_compute_terminal_phase("failed")
-        self._saliency_compute_in_progress = False
-        self._clear_active_saliency_operation()
-        if attempt_key is None:
-            self._saliency_compute_attempted.clear()
-        else:
-            self._saliency_compute_attempted.discard(attempt_key)
-        self._saliency_summary_dirty = True
-        if hasattr(self, "saliency_action_bar"):
-            self.saliency_action_title.setText("Saliency compute failed")
-            self.saliency_action_detail.setText(message)
-            self.saliency_action_bar.setVisible(True)
-        self._set_saliency_action_busy(False)
+        self._restore_saliency_action("failed", message, attempt_key)
         if current_widget is not None:
             current_widget.show_error(message)
         show_status_message(self, message)
@@ -2648,18 +2655,7 @@ class VisualizationPanel(BasePanel):
         current_widget,
     ) -> InteractionOutcome:
         """Restore the retryable action without presenting cancellation as failure."""
-        self._set_saliency_compute_terminal_phase("cancelled")
-        self._saliency_compute_in_progress = False
-        self._clear_active_saliency_operation()
-        if attempt_key is None:
-            self._saliency_compute_attempted.clear()
-        else:
-            self._saliency_compute_attempted.discard(attempt_key)
-        if hasattr(self, "saliency_action_bar"):
-            self.saliency_action_title.setText("Saliency compute cancelled")
-            self.saliency_action_detail.setText(message)
-            self.saliency_action_bar.setVisible(True)
-        self._set_saliency_action_busy(False)
+        self._restore_saliency_action("cancelled", message, attempt_key)
         if current_widget is not None:
             current_widget.show_message(message)
         show_status_message(self, message)

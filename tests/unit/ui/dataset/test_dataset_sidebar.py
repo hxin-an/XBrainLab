@@ -8,6 +8,7 @@ import pytest
 from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
 
 from XBrainLab.backend.application import ApplyMontageCommand, QueryStateCommand
+from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.dataset.sidebar import (
     _ACTION_TEXT_HORIZONTAL_PADDING,
     _DATASET_SIDEBAR_BUTTON_STYLE,
@@ -171,7 +172,7 @@ def test_bids_layout_restore_dispatches_only_the_restore_command(sidebar, monkey
 
     outcome = sidebar.open_electrode_layout()
 
-    assert outcome.is_completed is True
+    assert outcome.status is InteractionStatus.COMPLETED
     assert isinstance(dispatched[0], QueryStateCommand)
     assert dispatched[1].restore_bids is True
     assert dispatched[1].channels == []
@@ -327,7 +328,7 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
 
     outcome = sidebar.open_electrode_layout()
 
-    assert outcome.is_completed is True
+    assert outcome.status is InteractionStatus.COMPLETED
     assert isinstance(dispatched[0], QueryStateCommand)
     applied = dispatched[1]
     assert isinstance(applied, ApplyMontageCommand)
@@ -339,16 +340,10 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
     ]
 
 
-def test_bids_layout_publication_keeps_tooltip_and_notifies_once(sidebar, monkeypatch):
-    layout = SimpleNamespace(
-        status="ready",
-        source="bids",
-        positioned_channel_count=4,
-        channel_count=4,
-    )
+def _publish_layout(monkeypatch, layout, **state):
     publication = SimpleNamespace(
         effective_capabilities={},
-        state=SimpleNamespace(electrode_layout=layout),
+        state=SimpleNamespace(electrode_layout=layout, **state),
     )
     monkeypatch.setattr(
         "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
@@ -358,6 +353,16 @@ def test_bids_layout_publication_keeps_tooltip_and_notifies_once(sidebar, monkey
         "XBrainLab.ui.panels.dataset.sidebar.has_real_application_context",
         lambda *_: False,
     )
+
+
+def test_bids_layout_publication_keeps_tooltip_and_notifies_once(sidebar, monkeypatch):
+    layout = SimpleNamespace(
+        status="ready",
+        source="bids",
+        positioned_channel_count=4,
+        channel_count=4,
+    )
+    _publish_layout(monkeypatch, layout)
     status = MagicMock()
     monkeypatch.setattr(sidebar, "_show_status", status)
 
@@ -380,18 +385,7 @@ def test_layout_status_projects_loading_and_manual_partial_states(sidebar, monke
         positioned_channel_count=0,
         channel_count=22,
     )
-    publication = SimpleNamespace(
-        effective_capabilities={},
-        state=SimpleNamespace(electrode_layout=layout),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-        lambda *_: publication,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.has_real_application_context",
-        lambda *_: False,
-    )
+    _publish_layout(monkeypatch, layout)
 
     sidebar.update_sidebar()
     assert sidebar.electrode_layout_btn.toolTip() == "Preparing BIDS electrode layout"
@@ -443,23 +437,12 @@ def test_publication_refreshes_only_an_active_pending_electrode_summary(
         channel_count=4,
         name=None,
     )
-    publication = SimpleNamespace(
-        effective_capabilities={},
-        state=SimpleNamespace(
-            electrode_layout=layout,
-            visualization=SimpleNamespace(
-                montage_preparation_state="ready",
-                montage_preparation_reason=None,
-            ),
+    _publish_layout(
+        monkeypatch,
+        layout,
+        visualization=SimpleNamespace(
+            montage_preparation_state="ready", montage_preparation_reason=None
         ),
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-        lambda *_: publication,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar.has_real_application_context",
-        lambda *_: False,
     )
 
     sidebar.update_sidebar()
@@ -651,14 +634,9 @@ def test_open_channel_selection_refuses_real_study_preflight_fallback(qtbot):
     )
 
 
-def test_channel_selection_binds_reviewed_publication_without_false_warning(
-    qtbot,
-):
-    from XBrainLab.backend.application import (
-        PreprocessCommand,
-        QueryStateCommand,
-        get_application_service,
-    )
+@pytest.fixture
+def reviewed_channels(qtbot):
+    from XBrainLab.backend.application import get_application_service
     from XBrainLab.backend.study import Study
 
     study = Study()
@@ -673,6 +651,15 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
     widget = DatasetSidebar(panel, parent=None)
     qtbot.addWidget(widget)
     publication = get_application_service(study).get_view_publication()
+    return widget, raw, publication
+
+
+def test_channel_selection_binds_reviewed_publication_without_false_warning(
+    reviewed_channels,
+):
+    from XBrainLab.backend.application import PreprocessCommand
+
+    widget, raw, publication = reviewed_channels
     success_result = MagicMock(failed=False)
 
     def execute(_context, command, **kwargs):
@@ -710,7 +697,7 @@ def test_channel_selection_binds_reviewed_publication_without_false_warning(
     warning.assert_not_called()
     critical.assert_not_called()
     show_status.assert_called_once_with("Channel selection applied")
-    panel.update_panel.assert_not_called()
+    widget.panel.update_panel.assert_not_called()
 
 
 def test_channel_selection_uses_captured_channels_when_montage_settles(
@@ -778,12 +765,17 @@ def test_channel_selection_uses_captured_channels_when_montage_settles(
 
 
 @pytest.mark.parametrize(
-    "stale_diagnostic",
-    ["stale_publication", "stale_prepared_preprocess"],
+    ("stale_diagnostic", "raw_change", "warning_subject"),
+    [
+        ("stale_publication", {}, "Dataset"),
+        ("stale_prepared_preprocess", {}, "Dataset"),
+        ("stale_publication", {"channels": ["C3"]}, "Channels"),
+        ("stale_publication", {"files": ["sub-02_task-mi_raw.fif"]}, "Channels"),
+    ],
+    ids=["metadata", "prepared-preprocess", "channels", "source"],
 )
-def test_channel_selection_metadata_change_uses_dataset_warning(
-    qtbot,
-    stale_diagnostic,
+def test_channel_selection_warns_about_changed_review(
+    reviewed_channels, stale_diagnostic, raw_change, warning_subject
 ):
     from XBrainLab.backend.application import (
         ChangedState,
@@ -791,27 +783,16 @@ def test_channel_selection_metadata_change_uses_dataset_warning(
         CommandResult,
         ErrorType,
         PreprocessCommand,
-        QueryStateCommand,
-        get_application_service,
     )
-    from XBrainLab.backend.study import Study
 
-    study = Study()
-    raw = MagicMock()
-    raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-    study.data_manager.loaded_data_list = [raw]
-    panel = MagicMock()
-    panel.action_handler = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QWidget()
-    panel.main_window.study = study
-    widget = DatasetSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
-    publication = get_application_service(study).get_view_publication()
+    widget, raw, publication = reviewed_channels
+    state = publication.state
+    if raw_change:
+        state = replace(state, raw=replace(state.raw, **raw_change))
     stale_result = CommandResult.failure_result(
         command_name=CommandName.PREPROCESS.value,
         message="generic backend stale message",
-        state=publication.state,
+        state=state,
         changed_state=ChangedState(),
         error_type=ErrorType.PRECONDITION,
         recoverable=True,
@@ -846,84 +827,11 @@ def test_channel_selection_metadata_change_uses_dataset_warning(
 
     warning.assert_called_once_with(
         widget,
-        "Dataset Changed",
-        "Nothing was applied. Review the latest dataset and try again.",
+        f"{warning_subject} Changed",
+        f"Nothing was applied. Review the latest {warning_subject.lower()} and try again.",
     )
     critical.assert_not_called()
     show_status.assert_not_called()
-
-
-@pytest.mark.parametrize("raw_change", ["channels", "source"])
-def test_channel_selection_raw_change_uses_channels_warning(qtbot, raw_change):
-    from XBrainLab.backend.application import (
-        ChangedState,
-        CommandName,
-        CommandResult,
-        ErrorType,
-        PreprocessCommand,
-        QueryStateCommand,
-        get_application_service,
-    )
-    from XBrainLab.backend.study import Study
-
-    study = Study()
-    raw = MagicMock()
-    raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-    study.data_manager.loaded_data_list = [raw]
-    panel = MagicMock()
-    panel.action_handler = MagicMock()
-    panel.action_handler._data_interpretation.is_busy = False
-    panel.main_window = QWidget()
-    panel.main_window.study = study
-    widget = DatasetSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
-    publication = get_application_service(study).get_view_publication()
-    changed_raw = (
-        replace(publication.state.raw, channels=["C3"])
-        if raw_change == "channels"
-        else replace(publication.state.raw, files=["sub-02_task-mi_raw.fif"])
-    )
-    stale_result = CommandResult.failure_result(
-        command_name=CommandName.PREPROCESS.value,
-        message="generic backend stale message",
-        state=replace(publication.state, raw=changed_raw),
-        changed_state=ChangedState(),
-        error_type=ErrorType.PRECONDITION,
-        recoverable=True,
-        diagnostics={"stale_publication": True},
-    )
-
-    def execute(_context, command, **kwargs):
-        if isinstance(command, QueryStateCommand):
-            return MagicMock(
-                failed=False,
-                diagnostics={"loaded_data_list": [raw]},
-                runtime={},
-            )
-        assert isinstance(command, PreprocessCommand)
-        return stale_result
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-        ) as dialog,
-        patch(
-            "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-            side_effect=execute,
-        ),
-        patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
-        patch("XBrainLab.ui.panels.dataset.sidebar.show_error") as critical,
-    ):
-        dialog.return_value.exec.return_value = True
-        dialog.return_value.get_result.return_value = ["C3", "C4"]
-        widget.open_channel_selection()
-
-    warning.assert_called_once_with(
-        widget,
-        "Channels Changed",
-        "Nothing was applied. Review the latest channels and try again.",
-    )
-    critical.assert_not_called()
 
 
 def test_button_connections(sidebar):

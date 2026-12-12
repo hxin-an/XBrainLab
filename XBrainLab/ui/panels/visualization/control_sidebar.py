@@ -2,7 +2,6 @@
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QFrame,
     QGroupBox,
     QPushButton,
     QVBoxLayout,
@@ -73,17 +72,9 @@ class ControlSidebar(QWidget):
 
         # 1. Data Summary
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         layout.addWidget(self.info_panel)
 
-        layout.addSpacing(10)
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFrameShadow(QFrame.Shadow.Sunken)
-        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        layout.addSpacing(10)
+        self.scroll_area.add_separator()
 
         # Group 1: Configuration
         config_group = QGroupBox("CONFIGURATION")

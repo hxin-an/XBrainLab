@@ -1123,6 +1123,39 @@ class MainWindow(QMainWindow):
         """Instantiate a workflow panel on first navigation to that panel."""
         return self._materialize_panel(index)
 
+    def _create_panel_widget(
+        self, spec: _PanelSpec, panel_class: Any | None
+    ) -> QWidget:
+        """Wire only the application ports used by this panel."""
+        if panel_class is None:
+            panel_class = _load_panel_class(spec.module, spec.class_name)
+        if not callable(panel_class):
+            raise TypeError(f"{spec.class_name} did not resolve to a panel class")
+        runtime = application_ui_runtime(self)
+        if spec.attr in {"dataset_panel", "preprocess_panel"}:
+            panel = panel_class(parent=self, publication_port=runtime)
+        elif spec.attr in {"training_panel", "evaluation_panel", "visualization_panel"}:
+            extra = (
+                {"transient_port": training_transient_ui_port(self)}
+                if spec.attr == "training_panel"
+                else {}
+            )
+            panel = panel_class(
+                parent=self,
+                query_port=runtime,
+                publication_port=runtime,
+                action_port=runtime,
+                **extra,
+            )
+        else:
+            raise RuntimeError(f"No typed product bootstrap for {spec.class_name}")
+        if isinstance(panel, QWidget):
+            return panel
+        if isinstance(panel, QObject) and not sip.isdeleted(panel):
+            panel.setParent(None)
+            sip.delete(panel)
+        raise TypeError(f"{spec.class_name} did not create a QWidget")
+
     def _materialize_panel(
         self,
         index: int,
@@ -1145,44 +1178,9 @@ class MainWindow(QMainWindow):
         if self.stack.count() <= index:
             return existing
 
-        resolved_panel_class = panel_class or self._prepared_panel_classes.get(index)
-        if resolved_panel_class is None:
-            resolved_panel_class = _load_panel_class(spec.module, spec.class_name)
-        if not callable(resolved_panel_class):
-            raise TypeError(f"{spec.class_name} did not resolve to a panel class")
-        if spec.attr in {"dataset_panel", "preprocess_panel"}:
-            runtime = application_ui_runtime(self)
-            panel = resolved_panel_class(
-                parent=self,
-                publication_port=runtime,
-            )
-        elif spec.attr == "training_panel":
-            runtime = application_ui_runtime(self)
-            panel = resolved_panel_class(
-                parent=self,
-                query_port=runtime,
-                publication_port=runtime,
-                action_port=runtime,
-                transient_port=training_transient_ui_port(self),
-            )
-        elif spec.attr in {"evaluation_panel", "visualization_panel"}:
-            runtime = application_ui_runtime(self)
-            panel = resolved_panel_class(
-                parent=self,
-                query_port=runtime,
-                publication_port=runtime,
-                action_port=runtime,
-            )
-        else:
-            raise RuntimeError(f"No typed product bootstrap for {spec.class_name}")
-        if not isinstance(panel, QWidget):
-            if isinstance(panel, QObject) and not sip.isdeleted(panel):
-                qt_object = cast(QObject, panel)
-                qt_object.setParent(None)
-                sip.delete(qt_object)
-            raise TypeError(f"{spec.class_name} did not create a QWidget")
-        panel_widget = cast(QWidget, panel)
-
+        panel_widget = self._create_panel_widget(
+            spec, panel_class or self._prepared_panel_classes.get(index)
+        )
         old_widget = self.stack.widget(index)
         was_current = self.stack.currentIndex() == index
         try:

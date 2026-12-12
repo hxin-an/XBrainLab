@@ -1543,7 +1543,6 @@ class EvaluationPanel(BasePanel):
 
         # Aggregate Info
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         self.right_layout.addWidget(self.info_panel)
 
         self.right_layout.addStretch()

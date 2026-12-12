@@ -92,6 +92,37 @@ def test_training_history_requires_a_publication(qtbot):
     query.query_training_history.assert_not_called()
 
 
+def test_history_button_tracks_its_own_decision_and_publication_loss(qtbot):
+    ports = _typed_training_ports()
+    panel = _panel(ports)
+    qtbot.addWidget(panel)
+    initial = ports.get_view_publication()
+    clear = CommandName.CLEAR_TRAINING_HISTORY.value
+    for revision, (included, verified, expected) in enumerate(
+        [
+            (True, True, True),
+            (False, True, False),
+            (True, True, True),
+            (True, False, False),
+        ],
+        start=1,
+    ):
+        decisions = dict(initial.capabilities.capabilities)
+        if included:
+            decisions[clear] = CommandCapability(command_name=clear, enabled=True)
+        publication = replace(
+            initial,
+            revision=revision,
+            capabilities=CapabilityPolicy(decisions),
+            verified=verified,
+        )
+        ports.get_view_publication.return_value = publication
+        assert panel._on_application_view_publication_changed(publication)
+        qtbot.waitUntil(lambda rev=revision: panel._last_application_revision == rev)
+        assert panel.sidebar.btn_clear.isEnabled() is expected
+        assert not panel.sidebar.btn_start.isEnabled()
+
+
 def test_training_panel_acknowledges_unrelated_publication_without_redraw(qtbot):
     ports = _typed_training_ports()
     panel = _panel(ports)

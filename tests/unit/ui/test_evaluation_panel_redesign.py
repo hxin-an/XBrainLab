@@ -1,6 +1,6 @@
 import threading
 from dataclasses import replace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -1286,10 +1286,7 @@ def test_all_folds_worker_requeues_active_request_after_discarded_result(
     request_render.assert_called_once_with(request)
 
 
-def test_evaluation_render_accepts_same_target_after_global_generation_advance(
-    qtbot,
-    monkeypatch,
-) -> None:
+def _active_evaluation_render(qtbot, monkeypatch):
     _install_evaluation_read_side(
         monkeypatch,
         lambda *_args, **_kwargs: _serialized_evaluation_result(),
@@ -1307,6 +1304,14 @@ def test_evaluation_render_accepts_same_target_after_global_generation_advance(
     panel._evaluation_render_worker = worker
     panel._evaluation_render_active_request = request
     panel._evaluation_render_active_operation_id = "active-render"
+    return panel, request, worker
+
+
+def test_evaluation_render_accepts_same_target_after_global_generation_advance(
+    qtbot,
+    monkeypatch,
+) -> None:
+    panel, request, worker = _active_evaluation_render(qtbot, monkeypatch)
 
     monkeypatch.setattr(
         panel,
@@ -1340,23 +1345,7 @@ def test_evaluation_render_ignores_changed_semantic_target_callback(
     monkeypatch,
     current_request,
 ) -> None:
-    _install_evaluation_read_side(
-        monkeypatch,
-        lambda *_args, **_kwargs: _serialized_evaluation_result(),
-    )
-    panel = EvaluationPanel()
-    qtbot.addWidget(panel)
-    request = EvaluationRenderRequest(
-        publication_generation=4,
-        selection=EvaluationPlanIdentity(0),
-        trainer_identity="trainer-1",
-        split_specification_fingerprint="split-specification-sha256",
-        split_epoch_revision=12,
-    )
-    worker = MagicMock()
-    panel._evaluation_render_worker = worker
-    panel._evaluation_render_active_request = request
-    panel._evaluation_render_active_operation_id = "active-render"
+    panel, request, worker = _active_evaluation_render(qtbot, monkeypatch)
     monkeypatch.setattr(
         panel,
         "_current_evaluation_render_request",
@@ -1535,19 +1524,23 @@ def test_evaluation_selectors_hide_incomplete_runs_and_folds(qtbot, monkeypatch)
     assert panel.run_combo.count() == 0
 
 
-def test_invalid_evaluation_selection_clears_cached_split_render(qtbot, monkeypatch):
-    def fake_execute(_panel, _command, **_kwargs):
-        return _serialized_evaluation_result()
-
-    _install_evaluation_read_side(monkeypatch, fake_execute)
+def _rendered_evaluation_panel(qtbot, monkeypatch):
+    _install_evaluation_read_side(
+        monkeypatch, lambda *_args, **_kwargs: _serialized_evaluation_result()
+    )
     panel = EvaluationPanel()
     qtbot.addWidget(panel)
     panel.update_panel()
     qtbot.waitUntil(
-        lambda: panel._evaluation_render is not None,
+        lambda: panel._evaluation_render is not None
+        and panel.evaluation_background_work_idle(),
         timeout=1_000,
     )
+    return panel
 
+
+def test_invalid_evaluation_selection_clears_cached_split_render(qtbot, monkeypatch):
+    panel = _rendered_evaluation_panel(qtbot, monkeypatch)
     panel.run_combo.setCurrentIndex(1)
 
     assert panel._evaluation_render is None
@@ -1557,26 +1550,24 @@ def test_invalid_evaluation_selection_clears_cached_split_render(qtbot, monkeypa
 
 
 def test_show_percentages_redraws_only_the_confusion_matrix(qtbot, monkeypatch):
-    def fake_execute(_panel, _command, **_kwargs):
-        return _serialized_evaluation_result()
+    panel = _rendered_evaluation_panel(qtbot, monkeypatch)
+    matrix = panel.matrix_widget
+    with (
+        patch.object(matrix, "update_plot", wraps=matrix.update_plot) as redraw,
+        patch.object(panel.metrics_table, "update_data") as metrics,
+        patch.object(panel.bar_chart, "update_plot") as bars,
+    ):
+        panel.chk_percentage.setChecked(True)
 
-    _install_evaluation_read_side(monkeypatch, fake_execute)
-    panel = EvaluationPanel()
-    qtbot.addWidget(panel)
-    panel.update_panel()
-    qtbot.waitUntil(
-        lambda: panel._evaluation_render is not None,
-        timeout=1_000,
-    )
-
-    panel.matrix_widget.update_plot = MagicMock()
-    panel.metrics_table.update_data = MagicMock()
-    panel.bar_chart.update_plot = MagicMock()
-    panel.chk_percentage.setChecked(True)
-
-    panel.matrix_widget.update_plot.assert_called_once()
-    panel.metrics_table.update_data.assert_not_called()
-    panel.bar_chart.update_plot.assert_not_called()
+    redraw.assert_called_once()
+    metrics.assert_not_called()
+    bars.assert_not_called()
+    assert [t.get_text() for t in matrix.fig.axes[0].texts] == [
+        "100.0%",
+        "0.0%",
+        "0.0%",
+        "100.0%",
+    ]
 
 
 @pytest.mark.parametrize("delivery", ["notification", "queued"])

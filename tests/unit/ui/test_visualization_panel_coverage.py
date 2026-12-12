@@ -1869,79 +1869,71 @@ class TestOnPlanChanged:
         assert panel.run_combo.count() == 0
 
 
+def _assert_placeholder(panel, expected):
+    """Exercise the real view while refusing any attempt to dispatch a render."""
+    view = _current_widget(panel)
+    with (
+        patch(
+            "XBrainLab.ui.panels.visualization.panel.begin_saliency_render_operation"
+        ) as begin,
+        patch.object(view, "update_plot") as plot,
+        patch.object(view, "show_error", wraps=view.show_error) as error,
+        patch.object(view, "show_message", wraps=view.show_message) as show,
+    ):
+        panel.on_update()
+
+    begin.assert_not_called()
+    plot.assert_not_called()
+    error.assert_not_called()
+    show.assert_called_once_with(expected)
+    assert view.error_label.isVisibleTo(view)
+    assert view.error_label.text() == expected
+
+
 class TestOnUpdate:
     def test_without_valid_selection_shows_placeholder(
         self,
-        visualization_panel,
+        qtbot,
     ):
-        panel = visualization_panel
+        panel = _make_panel(qtbot)
         _publish_panel_state(panel, _visualization_result())
-        current_widget = _current_widget(panel)
-        current_widget.show_message.reset_mock()
-        current_widget.show_error.reset_mock()
-        current_widget.update_plot.reset_mock()
-
-        panel.on_update()
-
-        current_widget.update_plot.assert_not_called()
-        current_widget.show_error.assert_not_called()
-        current_widget.show_message.assert_called_once_with(
-            "Select a fold and run to continue."
-        )
+        _assert_placeholder(panel, "Select a fold and run to continue.")
 
     def test_without_run_identity_shows_placeholder(
         self,
-        visualization_panel,
+        qtbot,
     ):
-        panel = visualization_panel
+        panel = _make_panel(qtbot)
         _publish_eegnet_run(panel)
         panel.run_combo.blockSignals(True)
         panel.run_combo.clear()
         panel.run_combo.blockSignals(False)
-        current_widget = _current_widget(panel)
-        current_widget.show_message.reset_mock()
-        current_widget.update_plot.reset_mock()
-
-        panel.on_update()
-
         assert isinstance(panel.plan_combo.currentData(), SaliencyPlanIdentity)
         assert panel.run_combo.currentData() is None
-        current_widget.update_plot.assert_not_called()
-        current_widget.show_message.assert_called_once_with(
-            "Select a fold and run to continue."
-        )
+        _assert_placeholder(panel, "Select a fold and run to continue.")
 
     def test_missing_publication_with_typed_selection_fails_closed(
         self,
-        visualization_panel,
+        qtbot,
     ):
-        panel = visualization_panel
+        panel = _make_panel(qtbot)
         _publish_eegnet_run(panel)
         assert isinstance(panel.plan_combo.currentData(), SaliencyPlanIdentity)
         assert isinstance(panel.run_combo.currentData(), SaliencyRunIdentity)
         panel._application_view_publication = None
-        current_widget = _current_widget(panel)
-        current_widget.show_message.reset_mock()
-        current_widget.update_plot.reset_mock()
-
-        with patch(
-            "XBrainLab.ui.panels.visualization.panel.begin_saliency_render_operation",
-        ) as begin_render:
-            panel.on_update()
-
-        begin_render.assert_not_called()
-        current_widget.set_saliency_coverage.assert_called_with(None)
-        current_widget.update_plot.assert_not_called()
-        current_widget.show_message.assert_called_once_with(
-            "Saliency coverage is unavailable because application state could "
-            "not be verified."
+        view = _current_widget(panel)
+        view.set_saliency_coverage(_complete_coverage())
+        _assert_placeholder(
+            panel,
+            "Saliency coverage is unavailable because application state could not be verified.",
         )
+        assert view._saliency_coverage is None
 
     def test_unknown_typed_run_identity_fails_closed(
         self,
-        visualization_panel,
+        qtbot,
     ):
-        panel = visualization_panel
+        panel = _make_panel(qtbot)
         _publish_eegnet_run(panel)
         plan_identity = cast(
             SaliencyPlanIdentity,
@@ -1952,27 +1944,19 @@ class TestOnUpdate:
         panel.run_combo.clear()
         panel.run_combo.addItem("Stale run", stale_run)
         panel.run_combo.blockSignals(False)
-        current_widget = _current_widget(panel)
-        current_widget.show_message.reset_mock()
-        current_widget.update_plot.reset_mock()
-
-        with patch(
-            "XBrainLab.ui.panels.visualization.panel.begin_saliency_render_operation",
-        ) as begin_render:
-            panel.on_update()
-
-        begin_render.assert_not_called()
-        current_widget.set_saliency_coverage.assert_called_with(None)
-        current_widget.update_plot.assert_not_called()
-        current_widget.show_message.assert_called_once_with(
-            "Saliency coverage is unavailable for the selected result."
+        view = _current_widget(panel)
+        view.set_saliency_coverage(_complete_coverage())
+        _assert_placeholder(
+            panel,
+            "Saliency coverage is unavailable for the selected result.",
         )
+        assert view._saliency_coverage is None
 
     def test_unavailable_published_method_never_requests_render(
         self,
-        visualization_panel,
+        qtbot,
     ):
-        panel = visualization_panel
+        panel = _make_panel(qtbot)
         unavailable = SaliencyMethodCoverageSnapshot(
             method="Gradient",
             available=False,
@@ -1996,22 +1980,13 @@ class TestOnUpdate:
                 ),
             ),
         )
-        current_widget = _current_widget(panel)
-        current_widget.show_message.reset_mock()
-        current_widget.update_plot.reset_mock()
-
-        with patch(
-            "XBrainLab.ui.panels.visualization.panel.begin_saliency_render_operation",
-        ) as begin_render:
-            panel.on_update()
-
-        begin_render.assert_not_called()
-        current_widget.set_saliency_coverage.assert_called_with(unavailable)
-        current_widget.update_plot.assert_not_called()
-        current_widget.show_message.assert_called_once_with(
-            "Gradient saliency has not been computed for this run. "
-            "Use Compute Saliency to continue."
+        view = _current_widget(panel)
+        view.set_saliency_coverage(_complete_coverage())
+        _assert_placeholder(
+            panel,
+            "Gradient saliency has not been computed for this run. Use Compute Saliency to continue.",
         )
+        assert view._saliency_coverage == unavailable
 
     def test_render_request_uses_exact_publication_and_run_identity(
         self,

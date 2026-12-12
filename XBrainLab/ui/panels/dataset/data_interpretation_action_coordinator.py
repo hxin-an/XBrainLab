@@ -600,8 +600,9 @@ class DataInterpretationActionCoordinator:
             if result.failed and error_type == ErrorType.CANCELLED.value:
                 self._show_status("Dataset import cancelled")
                 return InteractionOutcome.cancelled(result.message)
-            if self._result_failed(result, "EEG source discovery failed"):
-                return self._interaction_failure_outcome(result, result.message)
+            failure = self._command_failure(result, "EEG source discovery failed")
+            if failure is not None:
+                return failure
             diagnostics = getattr(result, "diagnostics", {})
             if not isinstance(diagnostics, dict):
                 diagnostics = {}
@@ -750,7 +751,7 @@ class DataInterpretationActionCoordinator:
         self, reload_result: Any
     ) -> InteractionOutcome | None:
         """Open the recipe review after its backend state is ready."""
-        if self._result_failed(reload_result, "Recipe reload failed"):
+        if self._command_failure(reload_result, "Recipe reload failed") is not None:
             return
 
         scan = diagnostic_payload(reload_result, "scan_result")
@@ -1232,16 +1233,13 @@ class DataInterpretationActionCoordinator:
                         resource_outcome.message,
                     )
                 return resource_outcome
-            if self._result_failed(
+            failure = self._command_failure(
                 review_result,
                 "Interpretation review failed",
-                present=False,
-            ):
-                self._show_loading_error(loading_token, review_result.message)
-                return self._interaction_failure_outcome(
-                    review_result,
-                    review_result.message,
-                )
+                loading_token=loading_token,
+            )
+            if failure is not None:
+                return failure
             try:
                 review_state = self._review_state_from_review_result(review_result)
             except (
@@ -1373,6 +1371,15 @@ class DataInterpretationActionCoordinator:
         scan = dict(review_state.scan)
         scan_id = review_state.identity.scan_id
 
+        def _review_changed(message: str) -> InteractionOutcome:
+            if loading_token is not None:
+                self._show_loading_error(loading_token, message)
+            else:
+                modal_presentation.show_warning(
+                    self.panel, "Import review changed", message
+                )
+            return _terminal(InteractionOutcome.blocked(message))
+
         def _handle_validation(
             validation_result,
             *,
@@ -1386,19 +1393,13 @@ class DataInterpretationActionCoordinator:
             )
             if cancelled is not None:
                 return cancelled
-            if self._result_failed(
+            failure = self._command_failure(
                 validation_result,
                 "Interpretation validation failed",
-                present=loading_token is None,
-            ):
-                if loading_token is not None:
-                    self._show_loading_error(loading_token, validation_result.message)
-                return _terminal(
-                    self._interaction_failure_outcome(
-                        validation_result,
-                        validation_result.message,
-                    )
-                )
+                loading_token=loading_token,
+            )
+            if failure is not None:
+                return _terminal(failure)
             decision = diagnostic_payload(
                 validation_result,
                 "validation_decision",
@@ -1414,15 +1415,7 @@ class DataInterpretationActionCoordinator:
                 ApplicationError,
                 ControllerCompatibilityUnavailableError,
             ) as exc:
-                if loading_token is not None:
-                    self._show_loading_error(loading_token, str(exc))
-                else:
-                    modal_presentation.show_warning(
-                        self.panel,
-                        "Import review changed",
-                        str(exc),
-                    )
-                return _terminal(InteractionOutcome.blocked(str(exc)))
+                return _review_changed(str(exc))
             return on_validated(validated_state)
 
         def _handle_preview_result(preview_result) -> InteractionOutcome:
@@ -1446,19 +1439,11 @@ class DataInterpretationActionCoordinator:
                             resource_outcome.message,
                         )
                 return _terminal(resource_outcome)
-            if self._result_failed(
-                preview_result,
-                error_title,
-                present=loading_token is None,
-            ):
-                if loading_token is not None:
-                    self._show_loading_error(loading_token, preview_result.message)
-                return _terminal(
-                    self._interaction_failure_outcome(
-                        preview_result,
-                        preview_result.message,
-                    )
-                )
+            failure = self._command_failure(
+                preview_result, error_title, loading_token=loading_token
+            )
+            if failure is not None:
+                return _terminal(failure)
             preview = diagnostic_payload(preview_result, "preview")
             candidate = diagnostic_payload(preview_result, "candidate")
             try:
@@ -1472,15 +1457,7 @@ class DataInterpretationActionCoordinator:
                 ApplicationError,
                 ControllerCompatibilityUnavailableError,
             ) as exc:
-                if loading_token is not None:
-                    self._show_loading_error(loading_token, str(exc))
-                else:
-                    modal_presentation.show_warning(
-                        self.panel,
-                        "Import review changed",
-                        str(exc),
-                    )
-                return _terminal(InteractionOutcome.blocked(str(exc)))
+                return _review_changed(str(exc))
             started = self._execute_interpretation_command_async(
                 ValidateInterpretationCommand(
                     candidate_id=preview_state.identity.candidate_id
@@ -1889,12 +1866,10 @@ class DataInterpretationActionCoordinator:
                     apply_result,
                     apply_result.message,
                 )
-            if self._result_failed(apply_result, "Interpretation apply failed"):
+            failure = self._command_failure(apply_result, "Interpretation apply failed")
+            if failure is not None:
                 self._show_status("Dataset import failed · Review the import settings")
-                return self._interaction_failure_outcome(
-                    apply_result,
-                    apply_result.message,
-                )
+                return failure
 
             self._show_status(apply_result.message)
 
@@ -2069,12 +2044,14 @@ class DataInterpretationActionCoordinator:
             decision=decision,
         )
 
-    def _result_failed(self, result, title: str, *, present: bool = True) -> bool:
+    def _command_failure(
+        self, result, title: str, *, loading_token: object | None = None
+    ) -> InteractionOutcome | None:
         if not result.failed:
-            return False
-        if not present:
-            return True
-        if capabilities.is_stale_publication_result(result):
+            return None
+        if loading_token is not None:
+            self._show_loading_error(loading_token, result.message)
+        elif capabilities.is_stale_publication_result(result):
             modal_presentation.show_warning(
                 self.panel,
                 "Review Data Import Again",
@@ -2082,7 +2059,7 @@ class DataInterpretationActionCoordinator:
             )
         else:
             modal_presentation.show_error(self.panel, title, result.message)
-        return True
+        return self._interaction_failure_outcome(result, result.message)
 
     @staticmethod
     def _interaction_failure_outcome(result, message: str) -> InteractionOutcome:
@@ -2130,10 +2107,13 @@ class DataInterpretationActionCoordinator:
                 and expected_interpretation_id == current.latest_interpretation_id
             ):
                 return None
+            capability = capabilities.published_capability(
+                publication, CommandName.SAVE_INTERPRETATION_RECIPE
+            )
+            if capability is None:
+                return None
             return CommandReviewContext(
-                capability=publication.effective_capabilities.get(
-                    CommandName.SAVE_INTERPRETATION_RECIPE
-                ),
+                capability=capability,
                 publication_generation=publication.generation,
             )
 

@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
+    split_config_payload,
     split_context,
     successful_preview,
 )
@@ -41,19 +42,6 @@ class _HostileExceptionMeta(type):
 class _HostileSplitError(Exception, metaclass=_HostileExceptionMeta):
     def __str__(self) -> str:
         raise AssertionError("hostile exception string protocol executed")
-
-
-def _split_config_payload() -> dict[str, object]:
-    return {
-        "train_type": "Individual",
-        "is_cross_validation": False,
-        "val_splitters": [
-            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
-        ],
-        "test_splitters": [
-            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
-        ],
-    }
 
 
 # DataSplittingDialog unit behavior is owned by dialogs/test_data_splitting.py.
@@ -871,7 +859,7 @@ class TestDataSplittingPreviewDialogSplitters:
         self, dlg, qtbot, action
     ):
         config = DatasetSplitSpecification.from_payload(
-            _split_config_payload()
+            split_config_payload()
         ).to_config()
         dlg.config = config
         factory_entered = threading.Event()

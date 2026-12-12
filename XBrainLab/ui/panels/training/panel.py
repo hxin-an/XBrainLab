@@ -40,6 +40,7 @@ from XBrainLab.ui.application_capabilities import (
     TrainingQueryPort,
     TrainingTransientProgressPort,
     application_ui_runtime,
+    published_capability,
     training_transient_ui_port,
 )
 from XBrainLab.ui.application_publication_renderer import (
@@ -76,6 +77,7 @@ class _TrainingPublicationSignature:
     training_missing_requirements: tuple[str, ...]
     training_history_signature: tuple[tuple[object, ...], ...] | None
     train_capability: CommandCapability | None
+    clear_capability: CommandCapability | None
 
 
 class TrainingPanel(BasePanel):
@@ -226,9 +228,6 @@ class TrainingPanel(BasePanel):
         state = publication.state
         training = state.training
         boundary = publication.training_boundary
-        train_capability = publication.effective_capabilities.capabilities.get(
-            CommandName.TRAIN.value
-        )
         return _TrainingPublicationSignature(
             usable=publication.usable,
             state_reliable=state.state_reliable,
@@ -247,7 +246,10 @@ class TrainingPanel(BasePanel):
             training_history_signature=TrainingPanel._training_history_signature(
                 publication.training_history
             ),
-            train_capability=train_capability,
+            train_capability=published_capability(publication, CommandName.TRAIN),
+            clear_capability=published_capability(
+                publication, CommandName.CLEAR_TRAINING_HISTORY
+            ),
         )
 
     @classmethod
@@ -650,17 +652,14 @@ class TrainingPanel(BasePanel):
     def _update_panel_content(self, *args):
         """Update state-changing content from committed application truth."""
         publication = self._read_panel_publication(self._publication_port)
-        if self._publication_port is not None and (
-            publication is None or not publication.usable
-        ):
-            if hasattr(self, "sidebar"):
-                self.sidebar.check_ready_to_train(publication=None)
-            return
-        if publication is not None:
+        if publication is not None and publication.usable:
             self._render_training_publication(publication)
         if hasattr(self, "sidebar"):
             self.sidebar.check_ready_to_train(publication=publication)
-        self.update_loop()
+        if self._publication_port is None or (
+            publication is not None and publication.usable
+        ):
+            self.update_loop()
 
     def update_loop(self, force_active=False, log_epochs=False):
         """Handle real-time training updates."""
