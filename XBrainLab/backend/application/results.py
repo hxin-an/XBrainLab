@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
 from typing import Any, cast
@@ -71,6 +71,41 @@ class ChangedState:
     interpretation_changed: bool = False
     error_changed: bool = False
     state_unknown: bool = False
+
+    @classmethod
+    def between(
+        cls,
+        before: ApplicationStateSnapshot,
+        after: ApplicationStateSnapshot,
+    ) -> ChangedState:
+        before_dict = before.to_dict()
+        after_dict = after.to_dict()
+        return cls(
+            raw_changed=before_dict["raw"] != after_dict["raw"],
+            preprocessed_changed=(
+                before_dict["preprocessed"] != after_dict["preprocessed"]
+            ),
+            epoch_changed=before_dict["epoch"] != after_dict["epoch"],
+            datasets_changed=before_dict["dataset"] != after_dict["dataset"],
+            training_changed=before_dict["training"] != after_dict["training"],
+            evaluation_changed=before_dict["evaluation"] != after_dict["evaluation"],
+            visualization_changed=(
+                before_dict["visualization"] != after_dict["visualization"]
+            ),
+            interpretation_changed=(
+                before_dict["interpretation"] != after_dict["interpretation"]
+            ),
+            error_changed=before_dict["last_error"] != after_dict["last_error"],
+        )
+
+    def merged_with(self, other: ChangedState) -> ChangedState:
+        """Keep every changed area from either phase of synchronous training."""
+        return ChangedState(
+            **{
+                f.name: getattr(self, f.name) or getattr(other, f.name)
+                for f in fields(self)
+            }
+        )
 
     def any_changed(self) -> bool:
         """Return whether any tracked state area changed."""
@@ -218,6 +253,25 @@ class CommandResult:
             "error_message": PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
             "diagnostics": {"truncated": True},
         }
+
+
+def rejected_precondition(
+    *,
+    command_name: str,
+    message: str,
+    state: ApplicationStateSnapshot,
+    diagnostics: dict[str, Any],
+) -> CommandResult:
+    """A recoverable rejection against an unchanged state snapshot."""
+    return CommandResult.failure_result(
+        command_name=command_name,
+        message=message,
+        state=state,
+        changed_state=ChangedState(),
+        error_type=ErrorType.PRECONDITION,
+        recoverable=True,
+        diagnostics=diagnostics,
+    )
 
 
 def _copy_result_state(value: Any) -> Any:

@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import cached_property
 from threading import Lock, RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -43,7 +43,6 @@ from .bids_montage_preparation import MontagePreparationSnapshot
 from .capabilities import (
     RECOVERY_COMMAND_NAMES,
     CapabilityPolicy,
-    build_capability_policy,
 )
 from .command_gate import ensure_command_allowed
 from .commands import (
@@ -54,7 +53,6 @@ from .commands import (
     CreateEpochCommand,
     EvaluateCommand,
     PreprocessCommand,
-    PreprocessOperation,
     PreviewInterpretationCommand,
     QueryStateCommand,
     ReloadInterpretationRecipeCommand,
@@ -110,7 +108,9 @@ from .owned_work import (
 )
 from .pipeline_transaction import PipelineStateTransaction
 from .preprocess_preparation import (
-    PreprocessMutationPlan,
+    preprocess_boundary_matches,
+    reviewed_channel_selection_matches,
+    uses_prepared_preprocess,
 )
 from .preprocess_render import (
     PreprocessRenderPublication,
@@ -129,6 +129,7 @@ from .results import (
     CommandResult,
     ErrorType,
     HandlerResult,
+    rejected_precondition,
     unpack_handler_result,
 )
 from .saliency_coverage import SaliencyCoverageProjector
@@ -144,6 +145,7 @@ from .state import (
     ErrorSnapshot,
     InterpretationStateSnapshot,
     PreparedCommandBoundary,
+    only_montage_preparation_status_changed,
 )
 from .state_read_models import TrainingStateReadModel
 from .state_service import StateSnapshotService
@@ -411,7 +413,7 @@ class ApplicationService(Observable):
             committed_publication=self._committed_view_publication,
             clear_last_error=self._clear_last_error,
             state_after_command=self._state_after_command,
-            changed_state=self._changed_state,
+            changed_state=ChangedState.between,
             post_state_verification_failure=(
                 self._post_state_verification_failure_result
             ),
@@ -517,14 +519,10 @@ class ApplicationService(Observable):
         """Return a stable rejection without rebuilding closed backend state."""
         publication = self._committed_view_publication()
         name = self._command_identity(command)
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=name,
             message=_CLOSED_SERVICE_MESSAGE,
             state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=_CLOSED_SERVICE_MESSAGE,
             diagnostics={
                 "application_service_closed": True,
                 "publication_generation": publication.generation,
@@ -1615,16 +1613,13 @@ class ApplicationService(Observable):
                     expected_run=command.expected_run,
                 )
                 if stopped is None:
-                    return CommandResult.failure_result(
+                    return rejected_precondition(
                         command_name=CommandName.STOP_TRAINING.value,
                         message=(
                             "The confirmed training run is no longer running "
                             "or already has a stop request."
                         ),
                         state=before,
-                        changed_state=ChangedState(),
-                        error_type=ErrorType.PRECONDITION,
-                        recoverable=True,
                         diagnostics={
                             "stale_confirmation": True,
                             "expected_training_run": command.expected_run.to_dict(),
@@ -1657,7 +1652,6 @@ class ApplicationService(Observable):
                 changed_state=ChangedState(),
                 error_type=app_error.error_type,
                 recoverable=app_error.recoverable,
-                error_message=str(app_error),
                 diagnostics={
                     **app_error.diagnostics,
                     "control_path": "lock_independent",
@@ -1743,14 +1737,10 @@ class ApplicationService(Observable):
         if error.snapshot is not None:
             diagnostics.update(owned_operation_diagnostics(error.snapshot))
         message = "The scheduled operation could not be admitted."
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=self._command_identity(command),
             message=message,
             state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics=diagnostics,
         )
 
@@ -1892,10 +1882,10 @@ class ApplicationService(Observable):
         closed = self._closed_command_result_if_any(command)
         if closed is not None:
             return closed, None
-        if self._uses_prepared_preprocess(command):
+        if uses_prepared_preprocess(command):
             return (
                 self._execute_preprocess_two_phase(
-                    cast(PreprocessCommand | CreateEpochCommand, command),
+                    command,
                     expected_publication_generation=expected_publication_generation,
                     reviewed_preprocess_boundary=reviewed_preprocess_boundary,
                 ),
@@ -2175,14 +2165,10 @@ class ApplicationService(Observable):
             "Evaluation results changed while the model summary was prepared. "
             "Refresh Evaluation and try again."
         )
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=CommandName.EVALUATE.value,
             message=message,
             state=current_publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics={
                 "stale_evaluation_summary": True,
                 "state_preserved": True,
@@ -2228,7 +2214,7 @@ class ApplicationService(Observable):
                         publication, expected_generation, reviewed_revision
                     )
                 elif isinstance(command, (PreprocessCommand, CreateEpochCommand)):
-                    allowed = self._reviewed_channel_selection_boundary_matches(
+                    allowed = reviewed_channel_selection_matches(
                         command,
                         expected_generation=expected_generation,
                         reviewed_boundary=reviewed_preprocess_boundary,
@@ -2267,14 +2253,10 @@ class ApplicationService(Observable):
                 "Application state changed before Data Import could start. "
                 "Review the current interpretation and retry."
             )
-            return CommandResult.failure_result(
+            return rejected_precondition(
                 command_name=name.value,
                 message=message,
                 state=publication.state,
-                changed_state=ChangedState(),
-                error_type=ErrorType.PRECONDITION,
-                recoverable=True,
-                error_message=message,
                 diagnostics={
                     "stale_prepared_interpretation_apply": True,
                     "state_preserved": True,
@@ -2463,14 +2445,10 @@ class ApplicationService(Observable):
         message: str,
     ) -> CommandResult:
         """Expose the current verified state when a prepared mutation is stale."""
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=name.value,
             message=message,
             state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics={
                 diagnostic: True,
                 "state_preserved": True,
@@ -2548,7 +2526,6 @@ class ApplicationService(Observable):
             changed_state=ChangedState(),
             error_type=app_error.error_type,
             recoverable=app_error.recoverable,
-            error_message=message,
             diagnostics=diagnostics,
         )
 
@@ -2643,21 +2620,6 @@ class ApplicationService(Observable):
             and publication.revision == self._montage_only_publication_revision
         )
 
-    @staticmethod
-    def _uses_prepared_preprocess(command: Command | Any) -> bool:
-        """Return whether a command has a detached preprocess implementation."""
-        if isinstance(command, CreateEpochCommand):
-            return True
-        if not isinstance(command, PreprocessCommand):
-            return False
-        try:
-            operation = PreprocessOperation(command.operation)
-        except ValueError:
-            return False
-        return operation not in {
-            PreprocessOperation.SET_MONTAGE,
-        }
-
     def _execute_preprocess_two_phase(
         self,
         command: PreprocessCommand | CreateEpochCommand,
@@ -2686,8 +2648,7 @@ class ApplicationService(Observable):
             return self._prepared_command_failed(
                 command,
                 exc,
-                is_current=lambda state,
-                publication: self._preprocess_application_boundary_matches(
+                is_current=lambda state, publication: preprocess_boundary_matches(
                     plan, current_state=state, publication=publication
                 ),
             )
@@ -2698,7 +2659,7 @@ class ApplicationService(Observable):
             if isinstance(current, CommandResult):
                 return current
             current_state, current_publication = current
-            if not self._preprocess_application_boundary_matches(
+            if not preprocess_boundary_matches(
                 plan,
                 current_state=current_state,
                 publication=current_publication,
@@ -2726,91 +2687,6 @@ class ApplicationService(Observable):
                 ),
             )
 
-    @staticmethod
-    def _reviewed_channel_selection_boundary_matches(
-        command: PreprocessCommand | CreateEpochCommand,
-        *,
-        expected_generation: int,
-        reviewed_boundary: PreparedCommandBoundary | None,
-        publication: ApplicationViewPublication,
-    ) -> bool:
-        """Allow only advisory montage drift from one reviewed channel dialog."""
-        if reviewed_boundary is None or not isinstance(command, PreprocessCommand):
-            return False
-        try:
-            operation = PreprocessOperation(command.operation)
-        except ValueError:
-            return False
-        if operation is not PreprocessOperation.SELECT_CHANNELS:
-            return False
-        if (
-            reviewed_boundary.publication_generation != expected_generation
-            or not reviewed_boundary.state.state_reliable
-            or not publication.usable
-            or not publication.state.state_reliable
-        ):
-            return False
-        reviewed_capability = build_capability_policy(
-            reviewed_boundary.state,
-        ).get(CommandName.PREPROCESS)
-        current_capability = publication.effective_capabilities.get(
-            CommandName.PREPROCESS,
-        )
-        if not reviewed_capability.enabled or not current_capability.enabled:
-            return False
-        return ApplicationService._only_montage_preparation_status_changed(
-            reviewed_boundary.state,
-            publication.state,
-        )
-
-    @staticmethod
-    def _preprocess_application_boundary_matches(
-        plan: PreprocessMutationPlan,
-        *,
-        current_state: ApplicationStateSnapshot,
-        publication: ApplicationViewPublication,
-    ) -> bool:
-        boundary = plan.application
-        if not publication.usable or publication.state != current_state:
-            return False
-        if publication.matches_boundary(boundary):
-            return True
-        return ApplicationService._only_montage_preparation_status_changed(
-            boundary.state,
-            current_state,
-        )
-
-    @staticmethod
-    def _only_montage_preparation_status_changed(
-        expected: ApplicationStateSnapshot,
-        current: ApplicationStateSnapshot,
-    ) -> bool:
-        """Allow advisory BIDS geometry progress without staling EEG work."""
-        expected_visualization = expected.visualization
-        current_visualization = current.visualization
-        progress_changed = (
-            expected_visualization.montage_preparation_state
-            != current_visualization.montage_preparation_state
-            or expected_visualization.montage_preparation_reason
-            != current_visualization.montage_preparation_reason
-        )
-        if not progress_changed:
-            return False
-        normalized_expected = replace(
-            expected,
-            visualization=replace(
-                expected_visualization,
-                montage_preparation_state=(
-                    current_visualization.montage_preparation_state
-                ),
-                montage_preparation_reason=(
-                    current_visualization.montage_preparation_reason
-                ),
-            ),
-            electrode_layout=current.electrode_layout,
-        )
-        return normalized_expected == current
-
     def _retry_synchronous_training_terminal_delivery(
         self,
         _generation: int,
@@ -2825,14 +2701,10 @@ class ApplicationService(Observable):
             "The previous training run is still finalizing. Retry after its final "
             "status is published."
         )
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=CommandName.TRAIN.value,
             message=message,
             state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics={"training_restart_pending": True},
         )
 
@@ -2901,14 +2773,10 @@ class ApplicationService(Observable):
                 "it recovers."
             )
         )
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=name,
             message=message,
             state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics={
                 "stale_publication": True,
                 "publication_usable": publication.usable,
@@ -2930,14 +2798,10 @@ class ApplicationService(Observable):
         if not acquired:
             publication = self._committed_view_publication()
             message = "Application state is changing. Retry this query shortly."
-            return CommandResult.failure_result(
+            return rejected_precondition(
                 command_name=CommandName.QUERY_STATE.value,
                 message=message,
                 state=publication.state,
-                changed_state=ChangedState(),
-                error_type=ErrorType.PRECONDITION,
-                recoverable=True,
-                error_message=message,
                 diagnostics={
                     "application_busy": True,
                     "query": command.query,
@@ -2979,14 +2843,10 @@ class ApplicationService(Observable):
         except Exception as exc:
             state = self._state_fallback(exc)
         message = "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=name,
             message=message,
             state=state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics={"shutdown_fenced": True},
         )
 
@@ -3140,7 +3000,7 @@ class ApplicationService(Observable):
                 and before.training_boundary == publication.training_boundary
                 and before.training_history == publication.training_history
                 and before.data_summary_rows == publication.data_summary_rows
-                and self._only_montage_preparation_status_changed(
+                and only_montage_preparation_status_changed(
                     before.state, publication.state
                 )
             ):
@@ -3233,7 +3093,6 @@ class ApplicationService(Observable):
                 changed_state=ChangedState(),
                 error_type=app_error.error_type,
                 recoverable=app_error.recoverable,
-                error_message=public_message,
                 diagnostics={
                     **failure_diagnostics,
                     "read_only_query": True,
@@ -3274,7 +3133,6 @@ class ApplicationService(Observable):
                     changed_state=ChangedState(),
                     error_type=app_error.error_type,
                     recoverable=app_error.recoverable,
-                    error_message=public_message,
                     diagnostics={
                         **failure_diagnostics,
                         "control_flow_outcome": True,
@@ -3319,7 +3177,7 @@ class ApplicationService(Observable):
                 state_reliable=False,
                 read_errors=read_errors,
             )
-        changed_state = self._changed_state(before, after)
+        changed_state = ChangedState.between(before, after)
         if explicit_state_unknown:
             changed_state = replace(changed_state, state_unknown=True)
         return CommandResult.failure_result(
@@ -3329,7 +3187,6 @@ class ApplicationService(Observable):
             changed_state=changed_state,
             error_type=app_error.error_type,
             recoverable=app_error.recoverable,
-            error_message=public_message,
             diagnostics=failure_diagnostics,
         )
 
@@ -3380,7 +3237,7 @@ class ApplicationService(Observable):
             command_name=name.value,
             message=message,
             state=after,
-            changed_state=self._changed_state(before, after),
+            changed_state=ChangedState.between(before, after),
             diagnostics=diagnostics,
         )
 
@@ -3426,7 +3283,6 @@ class ApplicationService(Observable):
             changed_state=ChangedState(error_changed=True, state_unknown=True),
             error_type=ErrorType.INTERNAL,
             recoverable=False,
-            error_message=message,
             diagnostics={
                 **diagnostics,
                 "state_refresh_failed": True,
@@ -3483,7 +3339,6 @@ class ApplicationService(Observable):
             changed_state=ChangedState(error_changed=True, state_unknown=True),
             error_type=ErrorType.INTERNAL,
             recoverable=False,
-            error_message=message,
             diagnostics={
                 "exception_type": safe_exception_type_name(exc),
                 "state_read_failed": True,
@@ -3501,14 +3356,10 @@ class ApplicationService(Observable):
         message = str(app_error) or (
             "Application state is changing. Retry this query shortly."
         )
-        return CommandResult.failure_result(
+        return rejected_precondition(
             command_name=CommandName.QUERY_STATE.value,
             message=message,
             state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            error_message=message,
             diagnostics={
                 **app_error.diagnostics,
                 "read_only_query": True,
@@ -3634,7 +3485,7 @@ class ApplicationService(Observable):
             command_name=ErrorType.UNSUPPORTED_COMMAND.value,
             message=public_exception_message(exc),
             state=after,
-            changed_state=self._changed_state(before, after),
+            changed_state=ChangedState.between(before, after),
             error_type=ErrorType.UNSUPPORTED_COMMAND,
             recoverable=True,
             error_message=public_exception_message(exc),
@@ -3660,29 +3511,4 @@ class ApplicationService(Observable):
             and isinstance(command, SaliencyCommand)
             and not command.method
             and not command.params
-        )
-
-    @staticmethod
-    def _changed_state(
-        before: ApplicationStateSnapshot,
-        after: ApplicationStateSnapshot,
-    ) -> ChangedState:
-        before_dict = before.to_dict()
-        after_dict = after.to_dict()
-        return ChangedState(
-            raw_changed=before_dict["raw"] != after_dict["raw"],
-            preprocessed_changed=(
-                before_dict["preprocessed"] != after_dict["preprocessed"]
-            ),
-            epoch_changed=before_dict["epoch"] != after_dict["epoch"],
-            datasets_changed=before_dict["dataset"] != after_dict["dataset"],
-            training_changed=before_dict["training"] != after_dict["training"],
-            evaluation_changed=before_dict["evaluation"] != after_dict["evaluation"],
-            visualization_changed=(
-                before_dict["visualization"] != after_dict["visualization"]
-            ),
-            interpretation_changed=(
-                before_dict["interpretation"] != after_dict["interpretation"]
-            ),
-            error_changed=before_dict["last_error"] != after_dict["last_error"],
         )

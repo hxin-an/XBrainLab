@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -340,3 +340,32 @@ class PreparedCommandBoundary:
             value = getattr(self, field_name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field_name} must be a non-negative integer")
+
+
+def only_montage_preparation_status_changed(
+    expected: ApplicationStateSnapshot,
+    current: ApplicationStateSnapshot,
+) -> bool:
+    """Allow advisory BIDS geometry progress without staling EEG work."""
+    expected_visualization = expected.visualization
+    current_visualization = current.visualization
+    progress_changed = (
+        expected_visualization.montage_preparation_state
+        != current_visualization.montage_preparation_state
+        or expected_visualization.montage_preparation_reason
+        != current_visualization.montage_preparation_reason
+    )
+    if not progress_changed:
+        return False
+    normalized_expected = replace(
+        expected,
+        visualization=replace(
+            expected_visualization,
+            montage_preparation_state=(current_visualization.montage_preparation_state),
+            montage_preparation_reason=(
+                current_visualization.montage_preparation_reason
+            ),
+        ),
+        electrode_layout=current.electrode_layout,
+    )
+    return normalized_expected == current
