@@ -42,13 +42,14 @@ class InternalEventStepMixin(WizardStepHost):
         self.event_layout.insertWidget(1, summary)
         self._event_detail_widgets.append(summary)
 
+        if candidate_rows or self._original_class_names:
+            self._ensure_class_name_items_from_event_rows(candidate_rows)
         if candidate_rows:
             self._add_event_section_spacing(7)
             self._add_event_section_title("Suggested training labels")
             candidate_help = self._event_section_help(
                 "Confirm which EEG events become training labels.",
             )
-            self._ensure_class_name_items_from_event_rows(candidate_rows)
             candidate_table = self._internal_training_labels_table(candidate_rows)
             self.event_layout.addWidget(candidate_table)
             self._event_detail_widgets.extend([candidate_help, candidate_table])
@@ -143,12 +144,9 @@ class InternalEventStepMixin(WizardStepHost):
             self._grid_text(grid, row_index, 0, code, primary=True)
             self._grid_text(grid, row_index, 1, "Training class")
             self._grid_text(grid, row_index, 2, str(row.get("coverage") or ""))
-            if code in self._original_class_names:
-                selector = self._class_name_editor(code, table)
-                selector.setMinimumHeight(28)
-                grid.addWidget(selector, row_index, 3)
-            else:
-                self._grid_text(grid, row_index, 3, "")
+            selector = self._class_name_editor(code, table)
+            selector.setMinimumHeight(28)
+            grid.addWidget(selector, row_index, 3)
             button = self._internal_event_action_button(
                 "Exclude from training",
                 code,
@@ -284,7 +282,6 @@ class InternalEventStepMixin(WizardStepHost):
         code = str(code).strip()
         if not code:
             return
-        self._internal_class_name_edits.update(self._current_class_names())
         self._internal_event_user_roles[code] = role
         self._refresh_event_detail_view()
         if hasattr(self, "event_group"):
@@ -484,7 +481,7 @@ class InternalEventStepMixin(WizardStepHost):
                     "code": code,
                     "use_as": str(raw.get("use_as") or "Class label"),
                     "coverage": self._event_coverage_text(raw),
-                    "class_name": self._internal_event_class_name(code, raw, payload),
+                    "class_name": self._internal_event_class_name(raw, payload),
                     "evidence": self._event_evidence_text(raw),
                 }
             )
@@ -497,31 +494,11 @@ class InternalEventStepMixin(WizardStepHost):
                     "code": code,
                     "use_as": "Class label",
                     "coverage": str(row.get("coverage") or ""),
-                    "class_name": self._internal_class_name_edits.get(code, ""),
+                    "class_name": "",
                     "evidence": "Changed by user",
                 }
             )
-        if rows:
-            return sorted(rows, key=self._event_code_sort_key)
-        class_map = self._class_map_for_current_label_source()
-        if class_map:
-            return [
-                {
-                    "code": str(code),
-                    "use_as": "Class label",
-                    "coverage": self._default_event_coverage_text(),
-                    "class_name": self._internal_class_name_edits.get(
-                        str(code),
-                        str(label),
-                    ),
-                    "evidence": "Existing class map",
-                }
-                for code, label in sorted(
-                    class_map.items(),
-                    key=self._class_map_sort_key,
-                )
-            ]
-        return []
+        return sorted(rows, key=self._event_code_sort_key)
 
     def _internal_not_used_event_rows(self) -> list[dict[str, str]]:
         payload = self._internal_event_preview_payload()
@@ -547,28 +524,30 @@ class InternalEventStepMixin(WizardStepHost):
         code = str(item.get("code") or "").strip()
         return event_code_sort_key(code)
 
-    @staticmethod
     def _preview_event_rows(
-        payload: dict[str, Any], *, candidates: bool
+        self, payload: dict[str, Any], *, candidates: bool
     ) -> Iterable[tuple[str, dict[str, Any]]]:
         """Use the same source codes for both sides of a role change."""
-        if candidates:
-            rows = payload.get("candidate_label_events") or payload.get(
-                "candidate_events"
-            )
-        else:
-            rows = (
-                payload.get("not_used_events")
-                or payload.get("non_label_events")
-                or payload.get("excluded_events")
-            )
-        if not isinstance(rows, list):
-            return
-        for row in rows:
-            if isinstance(row, dict):
-                code = internal_event_code_from_row(row)
-                if code:
-                    yield code, row
+        other = (
+            payload.get("not_used_events")
+            or payload.get("non_label_events")
+            or payload.get("excluded_events")
+        )
+        rows = (
+            (payload.get("candidate_label_events") or payload.get("candidate_events"))
+            if candidates
+            else other
+        )
+        if isinstance(rows, list) and rows:
+            for row in rows:
+                if isinstance(row, dict):
+                    code = internal_event_code_from_row(row)
+                    if code:
+                        yield code, row
+        elif candidates and not other:
+            # A map without event evidence supplies defaults *before* user choices.
+            for code, name in self._class_map_for_current_label_source().items():
+                yield code, {"class_name": name, "evidence": "Existing class map"}
 
     def _base_not_used_event_rows(
         self, payload: dict[str, Any]
@@ -689,14 +668,11 @@ class InternalEventStepMixin(WizardStepHost):
         file_count = len(self._recording_keys)
         return f"{file_count}/{file_count} files" if file_count else ""
 
+    @staticmethod
     def _internal_event_class_name(
-        self,
-        code: str,
         row: dict[str, Any],
         payload: dict[str, Any],
     ) -> str:
-        if code in self._internal_class_name_edits:
-            return self._internal_class_name_edits[code]
         if payload.get("names_reliable") is False:
             return ""
         return str(row.get("class_name") or row.get("name") or "").strip()
@@ -710,14 +686,13 @@ class InternalEventStepMixin(WizardStepHost):
         self,
         rows: list[dict[str, str]],
     ) -> None:
-        if self._original_class_names:
-            return
         # Replacing the event tree destroys its embedded role selectors. Clear
         # the matching Python registries first so later review serialization
         # cannot retain deleted Qt wrappers.
         self._event_role_items.clear()
         self._event_role_widgets.clear()
         self.event_tree.clear()
-        self._original_class_names.update(
-            (row["code"], str(row.get("class_name") or "").strip()) for row in rows
-        )
+        self._original_class_names = {
+            row["code"]: self._original_class_names.get(row["code"], row["class_name"])
+            for row in rows
+        }

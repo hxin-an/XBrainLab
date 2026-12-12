@@ -2086,7 +2086,15 @@ class DataInterpretationPreviewDialog(
         internal_event_selection = None
         event_roles = self._event_role_overrides()
         internal = self._label_source_mode() == "internal_events"
-        if internal and self._internal_event_preview_payload():
+        # Older reviews can carry only a class map. Once an event changes
+        # role, replace both buckets so a prior selection cannot survive merge.
+        if internal and (
+            self._internal_event_preview_payload()
+            or (
+                self._internal_event_user_roles
+                and self._class_map_for_current_label_source()
+            )
+        ):
             internal_event_selection = self._current_internal_event_selection()
             class_map = dict(internal_event_selection["class_map"])
             event_roles.update(selected_event_roles(internal_event_selection))
@@ -2190,15 +2198,18 @@ class DataInterpretationPreviewDialog(
         elif current_value:
             selector.setEditText(self._label_choice_display(current_value))
         self._class_editors[code] = selector
+        if self._label_source_mode() == "internal_events":
+            # Restore the text over the original choices. Creating a new suggestion
+            # from a draft would lowercase custom names when switching sources.
+            if code in self._internal_class_name_edits:
+                selector.setEditText(self._internal_class_name_edits[code])
+            selector.currentTextChanged.connect(
+                lambda text: self._internal_class_name_edits.update({code: text})
+            )
         selector.currentTextChanged.connect(self._handle_event_value_decisions_changed)
         return selector
 
     def _initial_class_name(self, code: str) -> str:
-        if (
-            self._label_source_mode() == "internal_events"
-            and code in self._internal_class_name_edits
-        ):
-            return self._internal_class_name_edits[code]
         return self._saved_class_names.get(code, self._original_class_names[code])
 
     def _current_class_names(self) -> dict[str, str]:

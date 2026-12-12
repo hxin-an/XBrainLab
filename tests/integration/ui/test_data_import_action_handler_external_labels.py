@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
-from scipy.io import loadmat
+from scipy.io import loadmat, savemat
 
 from tests.integration.ui.data_import_wizard_harness import (
     SuggestedLabelWizardDriver,
@@ -650,9 +650,14 @@ def _install_file_dialogs(
 
 
 @pytest.mark.parametrize(
-    ("save_recipe", "restore_labels"),
-    [(False, False), (True, False), (False, True)],
-    ids=["False", "True", "restore-after-skip-rescan"],
+    ("save_recipe", "restore_labels", "event_table"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, False, True),
+    ],
+    ids=["False", "True", "restore-after-skip-rescan", "mat-event-table"],
 )
 def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     qtbot: Any,
@@ -660,6 +665,7 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     tmp_path: Path,
     save_recipe: bool,
     restore_labels: bool,
+    event_table: bool,
 ) -> None:
     """The visible Dataset action must publish one reviewed label import."""
     if not GDF_PATH.exists() or not LABEL_PATH.exists():
@@ -673,7 +679,16 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     external_label = label_dir / LABEL_PATH.name
     recipe_path = tmp_path / "import-recipe.json"
     shutil.copyfile(GDF_PATH, selected_gdf)
-    shutil.copyfile(LABEL_PATH, external_label)
+    if event_table:
+        # The source vector remains the independent oracle for import and replay.
+        codes = loadmat(LABEL_PATH)["classlabel"].ravel()
+        samples = np.arange(1, len(codes) + 1) * 100
+        savemat(
+            external_label,
+            {"classlabel": np.column_stack((samples, np.zeros_like(codes), codes))},
+        )
+    else:
+        shutil.copyfile(LABEL_PATH, external_label)
     if restore_labels:
         # Removing the auto-detected copy must survive restoring the external one.
         shutil.copyfile(LABEL_PATH, eeg_dir / LABEL_PATH.name)
@@ -766,7 +781,7 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
     assert set(carrier["selected_target_event_codes"]) == EXPECTED_TARGET_EVENT_CODES
 
     _assert_external_labels_and_epochs(
-        get_application_service(host.study), selected_gdf, external_label
+        get_application_service(host.study), selected_gdf, LABEL_PATH
     )
     if save_recipe:
         replay = ApplicationService()
@@ -778,7 +793,7 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
             ):
                 result = replay.execute(command)
                 assert result.ok, result.message
-            _assert_external_labels_and_epochs(replay, selected_gdf, external_label)
+            _assert_external_labels_and_epochs(replay, selected_gdf, LABEL_PATH)
         finally:
             replay.close()
     assert {path: path.read_bytes() for path in source_bytes} == source_bytes

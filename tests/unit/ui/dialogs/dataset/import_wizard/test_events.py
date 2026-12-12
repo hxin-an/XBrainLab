@@ -408,12 +408,13 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     assert dialog.next_button.isEnabled()
 
 
-def test_internal_event_role_transition_immediately_disables_match_next(qtbot):
-    """Adding a blank embedded-event class updates Match Labels immediately."""
+def _embedded_event_dialog(qtbot, *, mapped=True):
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
         preview={
+            "class_map": {"769": "left", "770": "right"} if mapped else {},
+            "class_map_source": "internal_events",
             "metadata_preview": [
                 {
                     "file": "A01T.gdf",
@@ -461,22 +462,102 @@ def test_internal_event_role_transition_immediately_disables_match_next(qtbot):
     qtbot.wait(0)
 
     assert dialog.next_button.isEnabled()
-    add_768 = next(
-        (
-            button
-            for button in dialog.findChildren(QPushButton, "DataImportInlineAction")
-            if button.property("event_code") == "768"
-            and button.text() == "Use for training"
-        ),
-        None,
-    )
-    assert add_768 is not None
-    qtbot.mouseClick(add_768, Qt.MouseButton.LeftButton)
-    qtbot.wait(0)
+    return dialog
 
-    assert "768" in dialog._current_internal_event_selection()["label_event_codes"]
-    assert dialog._label_placement_needs_review() is True
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_internal_event_role_transition_immediately_disables_match_next(qtbot, mapped):
+    dialog = _embedded_event_dialog(qtbot, mapped=mapped)
+    _click_button(dialog, "Use for training", event_code="768")
     assert not dialog.next_button.isEnabled()
+
+    editors = _visible_class_editors(dialog)
+    assert list(editors) == ["768", "769", "770"]
+    editors["768"].setCurrentText("New cue")
+    assert dialog.next_button.isEnabled()
+    choices = dialog.get_result()["choices"]
+    assert choices["internal_event_selection"] == {
+        "label_event_codes": ["768", "769", "770"],
+        "not_label_event_codes": [],
+        "class_map": {"768": "New cue", "769": "left", "770": "right"},
+    }
+    assert choices["class_map"] == choices["internal_event_selection"]["class_map"]
+
+
+def test_excluding_last_event_does_not_restore_the_original_class_map(qtbot):
+    dialog = _embedded_event_dialog(qtbot)
+    for code in ("769", "770"):
+        _click_button(dialog, "Exclude from training", event_code=code)
+
+    assert not _visible_class_editors(dialog)
+    choices = dialog.get_result()["choices"]
+    assert "class_map" not in choices
+    assert choices["internal_event_selection"] == {
+        "label_event_codes": [],
+        "not_label_event_codes": ["768", "769", "770"],
+        "class_map": {},
+    }
+    assert set(choices["event_roles"].values()) == {"not a label"}
+    _click_button(dialog, "Use for training", event_code="770")
+    assert list(_visible_class_editors(dialog)) == ["770"]
+    assert dialog.get_result()["choices"]["class_map"] == {"770": "right"}
+
+
+def test_exclusions_from_map_only_preview_reach_review(qtbot):
+    from XBrainLab.ui.panels.dataset.data_interpretation_ui_payload import (
+        merge_interpretation_choices,
+    )
+
+    dialog = _make_dialog(
+        qtbot,
+        scan_result=_gdf_scan(),
+        preview={"class_map": {"769": "left", "770": "right"}},
+        choices={"label_carrier": "embedded_events"},
+        validation_decision={"decision": "needs_confirmation"},
+    )
+    dialog.show()
+    _show_step(dialog, "Match Labels")
+    _click_button(dialog, "Exclude from training", event_code="769")
+    choices = dialog.get_result()["choices"]
+    assert choices["class_map"] == {"770": "right"}
+    assert choices["event_roles"] == {"769": "not a label", "770": "class label"}
+    _click_button(dialog, "Exclude from training", event_code="770")
+    choices = dialog.get_result()["choices"]
+    assert "class_map" not in choices
+    merged = merge_interpretation_choices(
+        {
+            "class_map": {"770": "right"},
+            "internal_event_selection": {"label_event_codes": ["770"]},
+        },
+        choices,
+    )
+    assert "class_map" not in merged
+    assert merged["internal_event_selection"] == {
+        "label_event_codes": [],
+        "not_label_event_codes": ["769", "770"],
+        "class_map": {},
+    }
+
+
+def test_switching_label_sources_keeps_internal_edits_private(qtbot):
+    dialog = _embedded_event_dialog(qtbot)
+    combo = dialog.label_source_mode_combo
+    editors = _visible_class_editors(dialog)
+    editors["769"].setCurrentText("Revised")
+    editors["770"].setCurrentText("")
+    combo.setCurrentIndex(combo.findData("loaded_label_files"))
+    external = dialog.get_result()["choices"]
+    assert "internal_event_selection" not in external
+    assert "Revised" not in external.get("class_map", {}).values()
+
+    combo.setCurrentIndex(combo.findData("internal_events"))
+    restored = _visible_class_editors(dialog)
+    assert restored["769"].currentText() == "Revised"
+    assert restored["770"].currentText() == ""
+    assert not dialog.next_button.isEnabled()
+    restored["770"].setCurrentText("Right hand")
+    assert dialog.next_button.isEnabled()
+    assert dialog.get_result()["choices"]["class_map"]["769"] == "Revised"
 
 
 def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
