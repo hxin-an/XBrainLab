@@ -220,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     "Product source changed during app-polish capture; discard this run."
                 )
+            screen = app.primaryScreen()
             evidence = build_app_polish_evidence(
                 staging_dir,
                 expected_surfaces=expected_surfaces,
@@ -232,9 +233,7 @@ def main(argv: list[str] | None = None) -> int:
                 platform_system=platform.system(),
                 requested_scale_factor=float(os.environ.get("QT_SCALE_FACTOR", "1.0")),
                 observed_device_pixel_ratio=(
-                    app.primaryScreen().devicePixelRatio()
-                    if app.primaryScreen() is not None
-                    else 0.0
+                    screen.devicePixelRatio() if screen is not None else 0.0
                 ),
             )
             ok, reason = validate_app_polish_evidence(
@@ -352,6 +351,8 @@ def _training_setting_dialog() -> QWidget:
     _fit_dialog_to_native_layout(dialog, QSize(560, 420))
     if dialog.content_scroll is not None:
         scrollbar = dialog.content_scroll.verticalScrollBar()
+        if scrollbar is None:
+            raise RuntimeError("Cannot measure a dialog without its scrollbar.")
         screen = dialog.screen()
         available_height = (
             screen.availableGeometry().height() - 48
@@ -1138,6 +1139,8 @@ def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> b
         if content is None or not (control is content or content.isAncestorOf(control)):
             continue
         viewport = scroll.viewport()
+        if viewport is None:
+            return False
         viewport_top_left = control.mapTo(viewport, QPoint(0, 0))
         if not viewport.rect().contains(QRect(viewport_top_left, control.size())):
             return False
@@ -1771,6 +1774,9 @@ def _epoch_control_is_visible_or_scroll_reachable(
         app.processEvents()
     if not _fully_visible():
         viewport = scroll.viewport()
+        if viewport is None:
+            scrollbar.setValue(original_value)
+            return False
         control_top = control.mapTo(viewport, QPoint(0, 0)).y()
         overflow = control_top + control.height() - viewport.rect().bottom()
         if overflow > 0:

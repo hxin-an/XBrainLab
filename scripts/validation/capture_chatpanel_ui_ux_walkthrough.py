@@ -291,6 +291,10 @@ class _AssistantSettingsCaptureLifecycle(QObject):
         self.active_target = ModelDownloadTarget.create(repo_id, cache_dir)
         return True
 
+    def ensure_download(self, repo_id: str, cache_dir: str) -> bool:
+        # The isolated Settings fixture has no preinstalled model.
+        return self.start_download(repo_id, cache_dir)
+
     def request_cancel(self) -> bool:
         self.idle = True
         self.active_target = None

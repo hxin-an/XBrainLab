@@ -37,6 +37,8 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QScrollArea,
+    QScrollBar,
     QStyle,
     QStyleOptionComboBox,
     QVBoxLayout,
@@ -553,6 +555,18 @@ def _capture_preprocess_dialogs(app: QApplication, output_dir: Path) -> None:
     )
 
 
+def _training_scroll_controls(
+    dialog: TrainingSettingDialog,
+) -> tuple[QScrollArea, QScrollBar]:
+    scroll = dialog.content_scroll
+    if scroll is None:
+        raise RuntimeError("Training Setting scroll content is unavailable.")
+    bar = scroll.verticalScrollBar()
+    if bar is None:
+        raise RuntimeError("Training Setting vertical scrollbar is unavailable.")
+    return scroll, bar
+
+
 def _capture_training_setting_surfaces(
     app: QApplication,
     output_dir: Path,
@@ -565,9 +579,7 @@ def _capture_training_setting_surfaces(
             _apply_training_setting_font_scale(dialog, scale)
             dialog.show()
             _settle_widget(app, dialog)
-            if dialog.content_scroll is None:
-                raise RuntimeError("Training Setting scroll content is unavailable.")
-            scroll_bar = dialog.content_scroll.verticalScrollBar()
+            _, scroll_bar = _training_scroll_controls(dialog)
             scroll_bar.setValue(0)
             _capture(
                 app,
@@ -821,14 +833,9 @@ def _observe_training_setting_geometry(
         for index, left in enumerate(footer_button_rects)
         for right in footer_button_rects[index + 1 :]
     )
-    scroll_rect = (
-        _widget_rect_in(dialog, dialog.content_scroll)
-        if dialog.content_scroll is not None
-        else QRect()
-    )
-    footer_below_content = (
-        dialog.content_scroll is not None and footer_rect.top() >= scroll_rect.bottom()
-    )
+    content_scroll, scroll_bar = _training_scroll_controls(dialog)
+    scroll_rect = _widget_rect_in(dialog, content_scroll)
+    footer_below_content = footer_rect.top() >= scroll_rect.bottom()
     footer = {
         "geometry": _rect_payload(footer_rect),
         "button_geometries": [_rect_payload(rect) for rect in footer_button_rects],
@@ -848,12 +855,8 @@ def _observe_training_setting_geometry(
         ),
     }
     resource_preview_note = dialog.resource_preview_note
-    content_scroll = dialog.content_scroll
-    if resource_preview_note is None or content_scroll is None:
+    if resource_preview_note is None:
         raise RuntimeError("Training Setting resource preview UI is unavailable.")
-    scroll_bar = content_scroll.verticalScrollBar()
-    if scroll_bar is None:
-        raise RuntimeError("Training Setting vertical scrollbar is unavailable.")
     scroll_bar_rect = _widget_rect_in(dialog, scroll_bar)
     scrollbar_right_gap = dialog.rect().right() - scroll_bar_rect.right()
     set_to_scrollbar_gaps = [
@@ -875,6 +878,8 @@ def _observe_training_setting_geometry(
     scroll_bar.setValue(scroll_bar.maximum())
     QApplication.processEvents()
     resource_viewport = content_scroll.viewport()
+    if resource_viewport is None:
+        raise RuntimeError("Training Setting scroll viewport is unavailable.")
     resource_note_top_left = resource_preview_note.mapTo(
         resource_viewport,
         QPoint(0, 0),
