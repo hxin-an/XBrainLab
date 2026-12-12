@@ -18,9 +18,9 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 from types import MethodType
-from typing import Any, Concatenate, Never, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Concatenate, Never, ParamSpec, TypeAlias, TypeVar
 
-if __package__:
+if TYPE_CHECKING or __package__:
     from scripts.validation.active_checkout import assert_active_checkout_import
 else:
     from active_checkout import assert_active_checkout_import
@@ -37,6 +37,11 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingRunIdentity,
+    TrainingTerminalOutcome,
+)
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
@@ -171,6 +176,9 @@ class PrecisionCase:
     requested_tool: str | None
 
 
+_EvalCase: TypeAlias = TargetEvalCase | TargetChallengeCase | PrecisionCase
+
+
 @dataclass(frozen=True, slots=True)
 class PrecisionProductOutcome:
     """Product admission and presentation outcome for one precision response."""
@@ -253,7 +261,7 @@ class _ProductRAGCaseMessages:
 
     def messages(
         self,
-        case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+        case: _EvalCase,
         *,
         recovery_messages: tuple[str, ...] = (),
         trace_case_id: str | None = None,
@@ -270,7 +278,7 @@ class _ProductRAGCaseMessages:
 
     def projection(
         self,
-        case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+        case: _EvalCase,
         *,
         trace_case_id: str | None = None,
     ) -> tuple[list[dict[str, str]], PromptToolPublication, ApplicationViewPublication]:
@@ -281,7 +289,7 @@ class _ProductRAGCaseMessages:
 
     def evidence_for(
         self,
-        case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+        case: _EvalCase,
         *,
         trace_case_id: str | None = None,
     ) -> ProductRAGContextEvidence:
@@ -297,7 +305,7 @@ class _ProductRAGCaseMessages:
 
     def _context_for(
         self,
-        case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+        case: _EvalCase,
         *,
         trace_case_id: str | None = None,
     ) -> tuple[str, ProductRAGContextEvidence]:
@@ -321,7 +329,7 @@ class _ProductRAGCaseMessages:
 
     def _record_assembled_context(
         self,
-        case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+        case: _EvalCase,
         evidence: ProductRAGContextEvidence,
         messages: list[dict[str, str]],
     ) -> None:
@@ -976,7 +984,7 @@ class _EvaluatorControllerHarness:
 
 
 def _case_application_publication(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
 ) -> ApplicationViewPublication:
     """Build the smallest internally consistent product state for one stage."""
     stage = PipelineStage(case.workflow_stage)
@@ -1068,6 +1076,9 @@ def _case_application_publication(
                 has_trainer=True,
                 is_running=True,
                 progress_message="Synthetic training run in progress.",
+                terminal_outcome=TrainingTerminalOutcome(
+                    TrainingOutcomeState.RUNNING, TrainingRunIdentity("eval-trainer", 1)
+                ),
             ),
             active_training=replace(
                 state.active_training,
@@ -1106,7 +1117,7 @@ def _case_application_publication(
 
 
 def _case_assembler(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     registry: Mapping[str, BaseTool],
 ) -> tuple[ContextAssembler, ApplicationViewPublication]:
     """Create the production assembler against one evaluator publication fixture."""
@@ -1223,7 +1234,7 @@ def _retrieve_product_rag_context(
 
 
 def _case_projection(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     registry: Mapping[str, BaseTool],
     *,
     recovery_messages: tuple[str, ...] = (),
@@ -1252,7 +1263,7 @@ def _case_projection(
 
 
 def build_case_messages(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     registry: Mapping[str, BaseTool],
 ) -> list[dict[str, str]]:
     """Build every active first turn through the product context assembler."""
@@ -1264,7 +1275,7 @@ def build_case_messages(
 
 
 def build_product_rag_case_messages(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     *,
     lifecycle: ProcessRAGRetrieverLifecycle,
 ) -> tuple[list[dict[str, str]], ProductRAGContextEvidence]:
@@ -1274,7 +1285,7 @@ def build_product_rag_case_messages(
 
 
 def _build_recovery_case_messages(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     registry: Mapping[str, BaseTool],
     recovery_messages: tuple[str, ...],
 ) -> list[dict[str, str]]:
@@ -1553,7 +1564,7 @@ def score_raw_precision_response(
 
 
 def _score_case_response(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     response: str,
     registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
@@ -1736,7 +1747,7 @@ def _evaluate_trajectory(
 
 
 def evaluate_case_trajectory(
-    case: TargetEvalCase | TargetChallengeCase | PrecisionCase,
+    case: _EvalCase,
     registry: Mapping[str, BaseTool],
     generate_response: Callable[[list[dict[str, str]]], str],
     *,
@@ -2124,7 +2135,7 @@ def load_single_turn_cases(
         raise ValueError("Frozen single-turn manifest changed")
     manifest = json.loads(content)
     precision = {case.case_id: case for case in load_precision_cases()}
-    cases = []
+    cases: list[TargetEvalCase | PrecisionCase] = []
     for row in manifest["cases"]:
         if row["tool_name"] == "respond_to_user":
             source = precision.get(row["id"])
@@ -2144,7 +2155,7 @@ def load_single_turn_cases(
 
 def load_eval_profile(
     profile: str,
-) -> tuple[TargetEvalCase | TargetChallengeCase | PrecisionCase, ...]:
+) -> tuple[_EvalCase, ...]:
     """Select fixed engineering cases; keep historical manifests and scores intact."""
     if profile == "core":
         return load_single_turn_cases()
@@ -2163,7 +2174,7 @@ def load_eval_profile(
     content = path.read_bytes()
     if hashlib.sha256(content).hexdigest() != digest:
         raise ValueError(f"Frozen {profile} manifest changed")
-    cases: list[TargetEvalCase | TargetChallengeCase | PrecisionCase] = []
+    cases: list[_EvalCase] = []
     for row in json.loads(content)["cases"]:
         if row["tool_name"] == "respond_to_user":
             # Approved tool-decision scope: require a valid nonempty reply, without
@@ -2327,7 +2338,7 @@ def report_automated_model_checks_passed(report: object) -> bool:
 
 def run_eval(
     config: LLMConfig,
-    cases: tuple[TargetEvalCase | TargetChallengeCase | PrecisionCase, ...],
+    cases: tuple[_EvalCase, ...],
     *,
     checkpoint_path: Path | None = None,
     product_rag: bool = False,
@@ -2354,7 +2365,7 @@ def run_eval(
     policy = _evaluation_generation_policy(config)
     capture_request = _capture_audit_request()
     recorder = GenerationTraceRecorder()
-    results = []
+    results: list[dict[str, Any]] = []
     selected_cases = [asdict(case) for case in cases]
     case_set_identity = {
         "case_ids": [case.case_id for case in cases],
@@ -2477,7 +2488,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args(effective_argv)
-    cases = (
+    cases: tuple[_EvalCase, ...] = (
         (*load_target_cases(), *load_challenge_cases(), *load_precision_cases())
         if args.breadth
         else load_eval_profile(args.profile)
@@ -2490,7 +2501,7 @@ def main(argv: list[str] | None = None) -> int:
     config = _stable_eval_config(LLMConfig.load_from_file(), device=args.device)
     try:
         report = run_eval(
-            config, tuple(cases), checkpoint_path=args.json_out, rag_mode=args.rag_mode
+            config, cases, checkpoint_path=args.json_out, rag_mode=args.rag_mode
         )
     except Exception as exc:
         report = {

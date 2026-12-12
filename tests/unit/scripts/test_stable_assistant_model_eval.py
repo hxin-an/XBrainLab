@@ -266,14 +266,48 @@ def test_target_cases_cover_each_approved_tool_twice() -> None:
     assert set(counts.values()) == {2}
 
 
-def test_each_positive_case_is_callable_from_its_production_fixture() -> None:
-    """The positive gate may not score a tool omitted by backend publication."""
+@pytest.mark.parametrize(
+    "case", load_target_cases(DEFAULT_CASES), ids=lambda case: case.case_id
+)
+def test_each_positive_case_is_callable_from_its_production_fixture(case) -> None:
+    """A correct proposal must reach its exact boundary without running the tool."""
     registry = tool_catalog()
-
-    for case in load_target_cases(DEFAULT_CASES):
-        messages = build_case_messages(case, registry)
-
-        assert f'"name": "{case.expected_tool}"' in messages[0]["content"]
+    messages = build_case_messages(case, registry)
+    assert f'"name": "{case.expected_tool}"' in messages[0]["content"]
+    response = _model_response(case.expected_tool, case.expected_parameters)
+    trace = GenerationTraceRecorder()
+    trajectory = evaluate_case_trajectory(
+        case, registry, lambda _messages: response, generation_recorder=trace
+    )
+    assert trajectory.raw_score.passed and len(trace.entries) == 1
+    confirm = case.expected_tool in {
+        "start_training",
+        "stop_training",
+        "reset_preprocessing",
+        "clear_training_history",
+        "compute_saliency",
+    }
+    assert trajectory.host_admission is not None
+    assert trajectory.host_admission["attempt_action"] == (
+        "confirmation_required" if confirm else "execute"
+    )
+    terminal = trajectory.product_terminal
+    assert terminal is not None
+    assert terminal["kind"] == (
+        "confirmation" if confirm else "execution_boundary_suppressed"
+    )
+    assert terminal["confirmation_observed"] is confirm
+    assert terminal["execution_boundary_reached"] is not confirm
+    assert terminal["execution_suppressed"] is not confirm
+    assert all(
+        terminal[key] is False
+        for key in (
+            "gui_handoff_reached",
+            "application_service_called",
+            "tool_executor_called",
+            "state_mutation_observed",
+        )
+    )
 
 
 def test_target_case_loader_rejects_duplicate_normalized_inputs(tmp_path: Path) -> None:
@@ -1684,45 +1718,6 @@ def test_first_turn_rows_record_controller_admission_and_terminal_for_all_core_c
     assert len(trajectories) == 74
     assert all(trajectory.host_admission is not None for trajectory in trajectories)
     assert all(trajectory.product_terminal is not None for trajectory in trajectories)
-
-
-def test_first_turn_positive_stops_at_controller_execution_boundary_without_side_effect() -> (
-    None
-):
-    registry = tool_catalog()
-    case = next(
-        item
-        for item in load_target_cases(DEFAULT_CASES)
-        if item.expected_tool == "resample_data"
-    )
-    response = _model_response(case.expected_tool, case.expected_parameters)
-    trace = GenerationTraceRecorder()
-
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: response,
-        generation_recorder=trace,
-    )
-
-    assert trajectory.raw_score.passed is True
-    assert len(trace.entries) == 1
-    assert trajectory.host_admission is not None
-    assert trajectory.host_admission["attempt_action"] == "execute"
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "execution_boundary_suppressed"
-    assert trajectory.product_terminal["execution_boundary_reached"] is True
-    assert trajectory.product_terminal["execution_suppressed"] is True
-    assert all(
-        trajectory.product_terminal[key] is False
-        for key in (
-            "confirmation_observed",
-            "gui_handoff_reached",
-            "application_service_called",
-            "tool_executor_called",
-            "state_mutation_observed",
-        )
-    )
 
 
 def test_negated_import_proposal_is_model_failure_not_host_intent_block() -> None:
