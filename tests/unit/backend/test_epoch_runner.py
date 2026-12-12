@@ -51,6 +51,12 @@ def test_interrupt_preserves_weights_and_skips_the_epoch_record(run_epoch):
     record.step.assert_not_called()
     record.update_train.assert_not_called()
 
+    stopped.clear()
+    run(EpochRunner(interrupt=stopped), record)
+    assert not torch.equal(model.weight, original)
+    record.step.assert_called_once()
+    record.update_train.assert_called_once()
+
 
 def test_recorded_validation_uses_the_validation_loss(run_epoch, batch):
     model, run = run_epoch
@@ -87,9 +93,11 @@ def test_epoch_checkpoint_selection_excludes_test_loader():
 
 
 def test_run_keeps_cuda_allocator_between_epochs(run_epoch):
-    _, run = run_epoch
+    model, run = run_epoch
+    original = model.weight.detach().clone()
     with patch(
         "XBrainLab.backend.training.epoch_runner.torch.cuda.empty_cache"
     ) as empty_cache:
         run(EpochRunner(interrupt=Event()), MagicMock())
+    assert not torch.equal(model.weight, original)
     empty_cache.assert_not_called()

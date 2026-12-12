@@ -1,5 +1,5 @@
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -21,22 +21,13 @@ from XBrainLab.ui.panels.preprocess.preview_widget import (
 
 
 @pytest.fixture
-def mock_widget():
-    widget = MagicMock()
-    widget.plot_time = MagicMock()
-    widget.plot_freq = MagicMock()
-    widget.plot_tabs = MagicMock()
-    widget.plot_tabs.currentIndex.return_value = 0
-    widget.clear_plot_data = MagicMock()
-    widget.show_time_event_markers = MagicMock()
-    widget.show_unavailable_message = MagicMock()
-    widget.time_original_curve = MagicMock()
-    widget.time_current_curve = MagicMock()
-    widget.freq_original_curve = MagicMock()
-    widget.freq_current_curve = MagicMock()
-    widget.yscale_spin = MagicMock()
-    widget.yscale_spin.value.return_value = 0.0
-    return widget
+def widget(qtbot):
+    preview = PreviewWidget()
+    qtbot.addWidget(
+        preview, before_close_func=lambda owned: owned.prepare_for_shutdown()
+    )
+    preview.chan_combo.addItem("C3")
+    return preview
 
 
 def _series(
@@ -85,23 +76,18 @@ def _publication(
     )
 
 
-def test_plotter_init_has_no_backend_controller(mock_widget) -> None:
-    plotter = PreprocessPlotter(mock_widget)
+def test_plotter_init_has_no_backend_controller(widget) -> None:
+    plotter = PreprocessPlotter(widget)
 
-    assert plotter.widget is mock_widget
+    assert plotter.widget is widget
     assert not hasattr(plotter, "controller")
 
 
 @pytest.mark.parametrize("frequency_tab", [False, True], ids=["time", "psd"])
 @pytest.mark.parametrize("with_original", [False, True], ids=["current", "overlay"])
 def test_native_curves_render_detached_signals_at_each_sampling_rate(
-    qtbot, frequency_tab: bool, with_original: bool
+    widget, frequency_tab: bool, with_original: bool
 ) -> None:
-    widget = PreviewWidget()
-    qtbot.addWidget(
-        widget, before_close_func=lambda owned: owned.prepare_for_shutdown()
-    )
-    widget.chan_combo.addItem("C3")
     widget.plot_tabs.setCurrentIndex(int(frequency_tab))
     current = _series(start=1.0)
     original = (
@@ -173,7 +159,7 @@ def test_native_curves_render_detached_signals_at_each_sampling_rate(
 
 
 def test_time_domain_aligns_raw_baseline_without_changing_filtered_signal(
-    mock_widget,
+    widget,
 ) -> None:
     """A large recording offset must not flatten the filtered preview."""
     current = _series(scale=20.0)
@@ -184,12 +170,12 @@ def test_time_domain_aligns_raw_baseline_without_changing_filtered_signal(
         sampling_frequency=current.sampling_frequency,
     )
     publication = _publication(current=current, original=original)
-    plotter = PreprocessPlotter(mock_widget)
+    plotter = PreprocessPlotter(widget)
 
     plotter.plot_sample_data(publication)
 
-    _, plotted_raw = mock_widget.time_original_curve.setData.call_args.args
-    _, plotted_current = mock_widget.time_current_curve.setData.call_args.args
+    _, plotted_raw = widget.time_original_curve.getData()
+    _, plotted_current = widget.time_current_curve.getData()
     assert np.median(plotted_raw) == pytest.approx(
         np.median(plotted_current),
         abs=1e-9,
@@ -201,38 +187,66 @@ def test_time_domain_aligns_raw_baseline_without_changing_filtered_signal(
     )
 
 
-def test_time_tab_defers_psd_work(mock_widget) -> None:
-    plotter = PreprocessPlotter(mock_widget)
-
+def test_time_tab_defers_psd_work(widget) -> None:
+    plotter = PreprocessPlotter(widget)
     with patch.object(plotter, "_calc_psd_task") as calculate:
         plotter.plot_sample_data(_publication(current=_series()))
 
     calculate.assert_not_called()
-    mock_widget.freq_current_curve.setData.assert_not_called()
+    times, _ = widget.time_current_curve.getData()
+    assert times is not None and times.size == 500
+    frequencies, _ = widget.freq_current_curve.getData()
+    assert frequencies is None or len(frequencies) == 0
 
 
-def test_reentrant_refresh_is_ignored(mock_widget) -> None:
-    plotter = PreprocessPlotter(mock_widget)
+def test_reentrant_refresh_is_ignored(widget) -> None:
+    plotter = PreprocessPlotter(widget)
+    current = _series(scale=2.0)
+    publication = _publication(current=current)
+    nested = _publication(current=_series(scale=3.0))
+    clear = widget.clear_plot_data
+
+    def interrupt_refresh():
+        clear()
+        plotter.plot_sample_data(nested)
+
+    with patch.object(
+        widget, "clear_plot_data", side_effect=interrupt_refresh
+    ) as redraw:
+        plotter.plot_sample_data(publication)
+
+    redraw.assert_called_once()
+    np.testing.assert_allclose(
+        widget.time_current_curve.getData()[1], current.values_volts * 1e6
+    )
+
+
+def test_render_failure_surfaces_product_message(widget) -> None:
+    plotter = PreprocessPlotter(widget)
     publication = _publication(current=_series())
-
-    mock_widget.clear_plot_data.side_effect = lambda: plotter.plot_sample_data(
-        publication
-    )
     plotter.plot_sample_data(publication)
+    assert widget.preview_stack.currentWidget() is widget.plot_content
+    times, _ = widget.time_current_curve.getData()
+    assert times is not None and times.size == 500
+    set_data = widget.time_current_curve.setData
 
-    mock_widget.clear_plot_data.assert_called_once()
-    mock_widget.time_current_curve.setData.assert_called_once()
+    def fail_on_signal(x, y):
+        if len(x):
+            raise RuntimeError("native error")
+        set_data(x, y)
 
+    with patch.object(widget.time_current_curve, "setData", side_effect=fail_on_signal):
+        plotter.plot_sample_data(publication)
 
-def test_render_failure_surfaces_product_message(mock_widget) -> None:
-    plotter = PreprocessPlotter(mock_widget)
-    mock_widget.time_current_curve.setData.side_effect = RuntimeError("native error")
+    assert widget.preview_stack.currentWidget() is widget.unavailable_state
+    assert widget.unavailable_state_detail.text() == PREVIEW_RENDER_FAILED_MESSAGE
+    values, _ = widget.time_current_curve.getData()
+    assert values is None or len(values) == 0
 
-    plotter.plot_sample_data(_publication(current=_series()))
-
-    mock_widget.show_unavailable_message.assert_called_once_with(
-        PREVIEW_RENDER_FAILED_MESSAGE
-    )
+    plotter.plot_sample_data(publication)
+    assert widget.preview_stack.currentWidget() is widget.plot_content
+    times, _ = widget.time_current_curve.getData()
+    assert times is not None and times.size == 500
 
 
 def test_plotter_source_has_no_mutable_eeg_object_accessors() -> None:

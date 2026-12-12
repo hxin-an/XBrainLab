@@ -271,18 +271,17 @@ def test_training_plan_holder_check_data(
         "option": training_option,
         "saliency_params": {},
     }
-    if test_arg is None:
-        holder = TrainingPlanHolder(**args)
-        assert len(holder.train_record_list) == REPEAT
-        for record in holder.train_record_list:
-            assert isinstance(record, TrainRecord)
-    else:
+    if test_arg is not None:
         args[test_arg] = None
-        if test_arg == "saliency_params":
-            pass
-        else:
-            with pytest.raises(ValueError):
-                TrainingPlanHolder(**args)
+    if test_arg in {"model_holder", "dataset", "option"}:
+        with pytest.raises(ValueError):
+            TrainingPlanHolder(**args)
+        return
+
+    holder = TrainingPlanHolder(**args)
+    assert holder.saliency_params == {}
+    assert len(holder.train_record_list) == REPEAT
+    assert all(isinstance(record, TrainRecord) for record in holder.train_record_list)
 
 
 def test_balanced_weighting_is_fold_local_and_does_not_mutate_shared_option(
@@ -1091,66 +1090,43 @@ def test_training_plan_ids_do_not_collide_within_one_second(
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("interrupt", [True, False])
 def test_training_plan_holder_one_epoch(base_holder, interrupt):
-    model = base_holder.model_holder.get_model({})
-    train_record = base_holder.train_record_list[0]
-    trainLoader, valLoader, _ = base_holder.get_loader(train_record)
-    optimizer = train_record.optim
-    criterion = train_record.criterion
+    record = base_holder.train_record_list[0]
+    train_loader, val_loader, _ = base_holder.get_loader(record)
+    model = record.model
+    initial = model.fc.weight.detach().clone()
 
-    fake_test_result = {"test": "test"}
+    def train_epoch():
+        base_holder.train_one_epoch(
+            model, train_loader, val_loader, record.optim, record.criterion, record
+        )
 
-    with (
-        patch.object(train_record, "update_train") as update_train_mock,
-        patch.object(train_record, "update_validation") as update_val_mock,
-        patch.object(train_record, "update_statistic") as update_statistic_mock,
-        patch.object(train_record, "export_checkpoint") as export_checkpoint_mock,
-        patch(
-            "XBrainLab.backend.training.evaluator.Evaluator.evaluate_metrics",
-            return_value=fake_test_result,
-        ),
-    ):
+    with patch.object(record, "export_checkpoint") as export:
         if interrupt:
             base_holder.set_interrupt()
-
-        start_time = time.time()
-        base_holder.train_one_epoch(
-            model,
-            trainLoader,
-            valLoader,
-            optimizer,
-            criterion,
-            train_record,
-        )
-        total_time = time.time() - start_time
-
-        if interrupt:
-            assert update_train_mock.call_count == 0
-            assert update_val_mock.call_count == 0
-            assert update_statistic_mock.call_count == 0
-            assert export_checkpoint_mock.call_count == 0
+            train_epoch()
+            assert record.get_epoch() == 0
+            assert all(not values for values in record.train.values())
+            assert all(not values for values in record.val.values())
+            assert torch.equal(model.fc.weight, initial)
+            export.assert_not_called()
             return
 
-        update_train_mock.assert_called_once()
-        update_val_mock.assert_called_once()
-        update_statistic_mock.assert_called_once()
-        export_checkpoint_mock.assert_not_called()
+        start = time.monotonic()
+        train_epoch()
+        elapsed = time.monotonic() - start
+        assert record.get_epoch() == 1
+        assert not torch.equal(model.fc.weight, initial)
+        assert record.train["lr"] == [0.01]
+        assert 0 <= record.train["time"][0] <= elapsed + 0.1
+        assert record.train[RecordKey.LOSS][0] > 0
+        assert record.val[RecordKey.LOSS][0] > 0
+        assert record.best_record["best_val_loss"] == record.val[RecordKey.LOSS][0]
+        export.assert_not_called()
 
-        step_called_args = update_statistic_mock.call_args[0]
-        assert (step_called_args[0]["time"] - total_time) < 0.1
-        assert step_called_args[0]["lr"] == 0.01
-
-        update_val_called_args = update_val_mock.call_args[0][0]
-        assert update_val_called_args == fake_test_result
-
-        base_holder.train_one_epoch(
-            model,
-            trainLoader,
-            valLoader,
-            optimizer,
-            criterion,
-            train_record,
-        )
-        export_checkpoint_mock.assert_called_once()
+        train_epoch()
+        assert record.get_epoch() == 2
+        assert len(record.val[RecordKey.LOSS]) == 2
+        export.assert_called_once()
 
 
 @pytest.mark.timeout(10)
@@ -1170,6 +1146,8 @@ def test_training_plan_holder_train_one_repeat(base_holder):
 
         train_one_epoch_mock.assert_called_once()
         export_checkpoint_mock.assert_called_once()
+        assert train_record.get_epoch() == 0
+        assert train_record.eval_record is None
 
 
 @pytest.mark.timeout(15)
