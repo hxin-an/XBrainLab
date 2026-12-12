@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from XBrainLab.backend.evaluation.results import EvaluationCrossFoldIdentity
+from XBrainLab.backend.evaluation.results import (
+    EvaluationCrossFoldIdentity,
+    validate_cross_fold_indices,
+    validate_result_index,
+)
 from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
 from XBrainLab.backend.training.state import TrainingReadBoundary
 
@@ -51,12 +55,7 @@ class SaliencyPlanIdentity:
     plan_index: int
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.plan_index, bool)
-            or not isinstance(self.plan_index, int)
-            or self.plan_index < 0
-        ):
-            raise ValueError("plan_index must be a non-negative integer")
+        validate_result_index(self.plan_index, "plan_index")
 
     def to_dict(self) -> dict[str, int]:
         return {"plan_index": self.plan_index}
@@ -72,12 +71,7 @@ class SaliencyRunIdentity:
     def __post_init__(self) -> None:
         if not isinstance(self.plan, SaliencyPlanIdentity):
             raise TypeError("plan must be a SaliencyPlanIdentity")
-        if (
-            isinstance(self.run_index, bool)
-            or not isinstance(self.run_index, int)
-            or self.run_index < 0
-        ):
-            raise ValueError("run_index must be a non-negative integer")
+        validate_result_index(self.run_index, "run_index")
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -97,13 +91,12 @@ class SaliencyCrossFoldIdentity:
             raise ValueError("cross-fold saliency requires at least two folds")
         if any(not isinstance(member, SaliencyRunIdentity) for member in self.members):
             raise TypeError("cross-fold members must be SaliencyRunIdentity values")
-        plan_indexes = tuple(member.plan.plan_index for member in self.members)
-        if len(set(plan_indexes)) != len(plan_indexes):
-            raise ValueError("cross-fold saliency members must use distinct folds")
-        if plan_indexes != tuple(sorted(plan_indexes)):
-            raise ValueError("cross-fold saliency members must use canonical order")
-        if len({member.run_index for member in self.members}) != 1:
-            raise ValueError("cross-fold saliency members must use one run index")
+        validate_cross_fold_indices(
+            ((member.plan.plan_index, member.run_index) for member in self.members),
+            duplicate="cross-fold saliency members must use distinct folds",
+            unordered="cross-fold saliency members must use canonical order",
+            mixed="cross-fold saliency members must use one run index",
+        )
 
     @classmethod
     def from_evaluation(

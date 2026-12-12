@@ -301,6 +301,24 @@ def _only_saliency_choice(holders):
     return choice
 
 
+@pytest.mark.parametrize(
+    ("second", "error"),
+    [
+        ((1, 0), "distinct folds"),
+        ((0, 0), "canonical order"),
+        ((2, 1), "one run index"),
+    ],
+)
+def test_saliency_rejects_invalid_fold_cohorts(second, error):
+    plan, run = second
+    members = (
+        SaliencyRunIdentity(SaliencyPlanIdentity(1), 0),
+        SaliencyRunIdentity(SaliencyPlanIdentity(plan), run),
+    )
+    with pytest.raises(ValueError, match=error):
+        SaliencyCrossFoldIdentity(members)
+
+
 def test_cross_fold_choices_require_matching_verified_runs_and_split() -> None:
     choice = _only_saliency_choice(_fold_holders())
     assert choice.display_name == "All Folds"

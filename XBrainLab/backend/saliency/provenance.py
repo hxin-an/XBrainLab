@@ -42,7 +42,7 @@ class SaliencyContextError(ValueError):
     """Raised when saliency cannot be tied to the current EEG identity."""
 
 
-def _canonical_identity_value(value: object) -> object:
+def canonicalize_saliency_identity(value: object) -> object:
     """Convert provenance metadata into deterministic JSON values."""
     if isinstance(value, np.generic):
         value = cast(np.generic, value).item()
@@ -69,44 +69,39 @@ def _canonical_identity_value(value: object) -> object:
     if isinstance(value, np.ndarray) or torch.is_tensor(value):
         return {"array": _exact_array_descriptor(value)}
     if isinstance(value, Mapping):
-        normalized: dict[str, object] = {}
-        for key, item in value.items():
-            key_text = str(key)
-            if key_text in normalized:
-                raise SaliencyContextError(
-                    "Saliency provenance contains ambiguous mapping keys."
-                )
-            normalized[key_text] = _canonical_identity_value(item)
-        return {key: normalized[key] for key in sorted(normalized)}
+        return _canonical_mapping(value)
     if isinstance(value, (set, frozenset)):
-        normalized_items = [_canonical_identity_value(item) for item in value]
-        return sorted(
-            normalized_items,
-            key=lambda item: json.dumps(
-                item,
-                ensure_ascii=True,
-                separators=(",", ":"),
-                sort_keys=True,
-            ),
-        )
+        return sorted(map(canonicalize_saliency_identity, value), key=_identity_json)
     if isinstance(value, Sequence) and not isinstance(
         value,
         (str, bytes, bytearray),
     ):
-        return [_canonical_identity_value(item) for item in value]
+        return [canonicalize_saliency_identity(item) for item in value]
     raise SaliencyContextError(
         "Saliency provenance contains an unsupported value of type "
         f"{type(value).__module__}.{type(value).__qualname__}."
     )
 
 
-def _fingerprint_identity_payload(value: object) -> str:
-    canonical = json.dumps(
-        _canonical_identity_value(value),
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+def _canonical_mapping(value: Mapping[Any, Any]) -> dict[str, object]:
+    normalized: dict[str, object] = {}
+    for key, item in value.items():
+        key_text = str(key)
+        if key_text in normalized:
+            raise SaliencyContextError(
+                "Saliency provenance contains ambiguous mapping keys."
+            )
+        normalized[key_text] = canonicalize_saliency_identity(item)
+    return {key: normalized[key] for key in sorted(normalized)}
+
+
+def _identity_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+
+def fingerprint_saliency_identity(value: object) -> str:
+    """Hash the shared JSON representation used by saved and live saliency."""
+    canonical = _identity_json(canonicalize_saliency_identity(value))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -259,16 +254,6 @@ def _fingerprint_torch_tensor_content(
     return digest.hexdigest()
 
 
-def canonicalize_saliency_identity(value: object) -> object:
-    """Return the one canonical identity representation used by saliency."""
-    return _canonical_identity_value(value)
-
-
-def fingerprint_saliency_identity(value: object) -> str:
-    """Hash one saliency identity through the shared canonical JSON contract."""
-    return _fingerprint_identity_payload(value)
-
-
 def describe_saliency_array(
     value: object,
     *,
@@ -361,7 +346,7 @@ def _bounded_sequence_descriptor(
             {
                 "index": index,
                 "value": {
-                    field: _canonical_identity_value(getattr(item, field, None))
+                    field: canonicalize_saliency_identity(getattr(item, field, None))
                     for field in fields
                 },
             }
@@ -509,7 +494,7 @@ def fingerprint_saliency_epoch_data(epoch_data: Any) -> str:
             ),
         ),
     }
-    return _fingerprint_identity_payload(payload)
+    return fingerprint_saliency_identity(payload)
 
 
 def fingerprint_saliency_split_mask(mask: object) -> str:
@@ -532,7 +517,7 @@ def fingerprint_saliency_model_state(state: object) -> str:
         raise SaliencyContextError(
             "Selected model state is unavailable for saliency provenance."
         )
-    return _fingerprint_identity_payload(state)
+    return fingerprint_saliency_identity(state)
 
 
 @dataclass(frozen=True, slots=True)
@@ -548,7 +533,7 @@ class SaliencyProducerIdentity:
 
     def __post_init__(self) -> None:
         component_payload = self._component_payload()
-        expected = _fingerprint_identity_payload(component_payload)
+        expected = fingerprint_saliency_identity(component_payload)
         if not self.fingerprint:
             object.__setattr__(self, "fingerprint", expected)
         self._validate(expected)
@@ -564,10 +549,10 @@ class SaliencyProducerIdentity:
     ) -> SaliencyProducerIdentity:
         """Build one identity from deterministic, structured producer components."""
         return cls(
-            dataset_fingerprint=_fingerprint_identity_payload(dataset),
-            split_fingerprint=_fingerprint_identity_payload(split),
-            run_fingerprint=_fingerprint_identity_payload(run),
-            model_fingerprint=_fingerprint_identity_payload(model),
+            dataset_fingerprint=fingerprint_saliency_identity(dataset),
+            split_fingerprint=fingerprint_saliency_identity(split),
+            run_fingerprint=fingerprint_saliency_identity(run),
+            model_fingerprint=fingerprint_saliency_identity(model),
         )
 
     def _component_payload(self) -> dict[str, object]:
@@ -658,7 +643,7 @@ class SaliencyArtifactContext:
     schema_version: int = SALIENCY_CONTEXT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
-        expected_fingerprint = _fingerprint_identity_payload(self._identity_payload())
+        expected_fingerprint = fingerprint_saliency_identity(self._identity_payload())
         if not self.context_fingerprint:
             object.__setattr__(self, "context_fingerprint", expected_fingerprint)
         self._validate_self()

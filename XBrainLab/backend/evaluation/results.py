@@ -2,9 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypedDict, cast
+
+
+def validate_result_index(value: int, name: str) -> None:
+    """Evaluation and saliency must address the same saved plans and runs."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+
+
+def validate_cross_fold_indices(
+    indices: Iterable[tuple[int, int]], *, duplicate: str, unordered: str, mixed: str
+) -> None:
+    """Each fold contributes exactly once to the same repeat, in plan order."""
+    folds, runs = zip(*indices, strict=True)
+    if len(set(folds)) != len(folds):
+        raise ValueError(duplicate)
+    if folds != tuple(sorted(folds)):
+        raise ValueError(unordered)
+    if len(set(runs)) != 1:
+        raise ValueError(mixed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,12 +33,7 @@ class EvaluationPlanIdentity:
     plan_index: int
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.plan_index, bool)
-            or not isinstance(self.plan_index, int)
-            or self.plan_index < 0
-        ):
-            raise ValueError("plan_index must be a non-negative integer")
+        validate_result_index(self.plan_index, "plan_index")
 
     def to_dict(self) -> dict[str, int]:
         return {"plan_index": self.plan_index}
@@ -35,12 +49,7 @@ class EvaluationRunIdentity:
     def __post_init__(self) -> None:
         if not isinstance(self.plan, EvaluationPlanIdentity):
             raise TypeError("plan must be an EvaluationPlanIdentity")
-        if (
-            isinstance(self.run_index, bool)
-            or not isinstance(self.run_index, int)
-            or self.run_index < 0
-        ):
-            raise ValueError("run_index must be a non-negative integer")
+        validate_result_index(self.run_index, "run_index")
 
     @classmethod
     def from_payload(cls, value: object) -> EvaluationRunIdentity:
@@ -72,14 +81,12 @@ class EvaluationCrossFoldIdentity:
             not isinstance(member, EvaluationRunIdentity) for member in self.members
         ):
             raise TypeError("cross-fold members must be EvaluationRunIdentity values")
-        plan_indexes = tuple(member.plan.plan_index for member in self.members)
-        if len(set(plan_indexes)) != len(plan_indexes):
-            raise ValueError("cross-fold members must reference unique folds")
-        if plan_indexes != tuple(sorted(plan_indexes)):
-            raise ValueError("cross-fold members must use canonical fold order")
-        run_indexes = {member.run_index for member in self.members}
-        if len(run_indexes) != 1:
-            raise ValueError("cross-fold members must reference the same run index")
+        validate_cross_fold_indices(
+            ((member.plan.plan_index, member.run_index) for member in self.members),
+            duplicate="cross-fold members must reference unique folds",
+            unordered="cross-fold members must use canonical fold order",
+            mixed="cross-fold members must reference the same run index",
+        )
 
     @classmethod
     def from_payload(cls, value: object) -> EvaluationCrossFoldIdentity:
