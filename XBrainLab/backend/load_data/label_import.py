@@ -294,10 +294,7 @@ class LabelImportService:
             f"Applying labels to {data.get_filename()}. Label count: {len(labels)}",
         )
 
-        # Check Mode
-        is_timestamp_mode = (
-            isinstance(labels, list) and len(labels) > 0 and isinstance(labels[0], dict)
-        )
+        is_timestamp_mode = self._is_timestamp_labels(labels)
 
         selected_ids = None
         if not is_timestamp_mode and data.is_raw():
