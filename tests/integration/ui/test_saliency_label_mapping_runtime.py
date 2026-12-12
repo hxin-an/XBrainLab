@@ -62,15 +62,9 @@ def _render_evidence(widget: Any) -> dict[str, Any]:
     }
 
 
-@pytest.mark.skipif(
-    not GDF_PATH.exists() or not LABEL_PATH.exists(),
-    reason="Graz label-mapping fixtures are not available.",
-)
-def test_data_import_label_mapping_renders_saliency_maps(
-    qtbot, tmp_path, request
-) -> None:
-    """Wizard-applied external labels must survive through saliency rendering."""
-
+@pytest.fixture
+def trained_service(tmp_path, request) -> ApplicationService:
+    """Import and train an independent four-class study for each rendering path."""
     service = ApplicationService()
     request.addfinalizer(service.close)
     scan_result = service.execute(
@@ -125,6 +119,19 @@ def test_data_import_label_mapping_renders_saliency_maps(
         result = service.execute(command)
         assert result.ok is True, result.message
 
+    return service
+
+
+@pytest.mark.skipif(
+    not GDF_PATH.exists() or not LABEL_PATH.exists(),
+    reason="Graz label-mapping fixtures are not available.",
+)
+def test_data_import_label_mapping_renders_saliency_maps(
+    qtbot, tmp_path, trained_service
+) -> None:
+    """Wizard-applied external labels must survive through saliency rendering."""
+
+    service = trained_service
     holder = service.study.trainer.get_training_plan_holders()[0]
     eval_record = holder.get_plans()[0].get_eval_record()
     assert eval_record.gradient == {}
@@ -206,64 +213,11 @@ def test_data_import_label_mapping_renders_saliency_maps(
     reason="Graz label-mapping fixtures are not available.",
 )
 def test_training_is_metric_only_until_explicit_saliency_command(
-    tmp_path, request
+    trained_service,
 ) -> None:
     """Training publishes metrics without computing saliency on its own."""
 
-    service = ApplicationService()
-    request.addfinalizer(service.close)
-    scan_result = service.execute(
-        ScanSourceCommand(
-            source_path=str(GDF_PATH),
-            label_sources=[str(LABEL_PATH)],
-        ),
-    )
-    assert scan_result.ok is True
-
-    choices = {
-        "selected_eeg_files": [str(GDF_PATH)],
-        "label_carrier_choices": {
-            str(LABEL_PATH): {
-                "label_field": "classlabel",
-                "placement_method": "eeg_event",
-                "target_event_codes": ["768"],
-                "value_decisions": class_value_decisions(
-                    {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"}
-                ),
-            }
-        },
-    }
-    commands = [
-        PreviewInterpretationCommand(choices=choices),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
-        PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z-score"),
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=1.2,
-            baseline=None,
-            event_ids=["left hand", "right hand", "feet", "tongue"],
-        ),
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-        ConfigureTrainingCommand(model_name="EEGNet"),
-        ConfigureTrainingCommand(
-            epoch=1,
-            batch_size=64,
-            learning_rate=0.001,
-            device="cpu",
-            output_dir=str(tmp_path / "training-output"),
-        ),
-        TrainCommand(confirmed=True, interactive=False),
-    ]
-    for command in commands:
-        result = service.execute(command)
-        assert result.ok is True, result.message
-
+    service = trained_service
     holder = service.study.trainer.get_training_plan_holders()[0]
     eval_record = holder.get_plans()[0].get_eval_record()
     assert eval_record is not None

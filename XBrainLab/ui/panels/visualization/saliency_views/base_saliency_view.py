@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain, islice
 from types import ModuleType
 from typing import Any, cast
 
@@ -89,90 +90,78 @@ def _disconnect_figure_canvas(figure: Figure | None, canvas: object) -> None:
             cast(Any, canvas).figure = None
 
 
+def _callable_captures_widget(
+    value: object, visit: Callable[[object], bool], limit: int
+) -> bool:
+    """Keep recursive reads inside the guard for empty cells and deleted Qt objects."""
+    bound_self = getattr(value, "__self__", None)
+    if bound_self is not None and visit(bound_self):
+        return True
+    for cell in getattr(value, "__closure__", None) or ():
+        with suppress(ValueError):
+            if visit(cell.cell_contents):
+                return True
+    for field in ("__defaults__", "__kwdefaults__"):
+        defaults = getattr(value, field, None)
+        if defaults is not None and visit(defaults):
+            return True
+    if not callable(value):
+        return False
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, dict) and any(
+        visit(child) for child in islice(attributes.values(), limit)
+    ):
+        return True
+    return _slots_capture_widget(value, visit, limit)
+
+
+def _slots_capture_widget(
+    value: object, visit: Callable[[object], bool], limit: int
+) -> bool:
+    for cls in getattr(type(value), "__mro__", ())[:8]:
+        declared = getattr(cls, "__slots__", ())
+        if isinstance(declared, str):
+            declared = (declared,)
+        for slot in declared:
+            if slot in {"__dict__", "__weakref__"}:
+                continue
+            with suppress(AttributeError, RuntimeError):
+                if visit(getattr(value, str(slot))):
+                    return True
+            limit -= 1
+            if not limit:
+                return False
+    return False
+
+
 def _render_callable_captures_qwidget(render_fn: Callable[[], object]) -> bool:
-    """Return whether a bounded callable graph captures a QWidget."""
+    """Reject QWidget captures before sending rendering to a worker thread."""
     seen: set[int] = set()
-    max_nodes = 512
-    max_depth = 10
     max_attributes = 128
 
-    def captures(value: object, *, depth: int = 0) -> bool:
-        if depth > max_depth or len(seen) >= max_nodes:
+    def captures(value: object, depth: int) -> bool:
+        if depth > 10 or len(seen) >= 512 or id(value) in seen:
             return False
-        value_id = id(value)
-        if value_id in seen:
-            return False
-        seen.add(value_id)
+        seen.add(id(value))
         if isinstance(value, QWidget):
             return True
         if isinstance(value, (ModuleType, type)):
             return False
         if isinstance(value, partial):
-            return (
-                captures(value.func, depth=depth + 1)
-                or any(captures(item, depth=depth + 1) for item in value.args)
-                or any(
-                    captures(item, depth=depth + 1)
-                    for item in (value.keywords or {}).values()
-                )
+            children = chain((value.func,), value.args, (value.keywords or {}).values())
+        elif isinstance(value, dict):
+            children = (
+                item for pair in islice(value.items(), max_attributes) for item in pair
             )
-        if isinstance(value, dict):
-            items = list(value.items())[:max_attributes]
-            return any(
-                captures(item, depth=depth + 1) for pair in items for item in pair
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            children = islice(value, max_attributes)
+        else:
+            return _callable_captures_widget(
+                value, lambda child: captures(child, depth + 1), max_attributes
             )
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return any(
-                captures(item, depth=depth + 1) for item in list(value)[:max_attributes]
-            )
-        bound_self = getattr(value, "__self__", None)
-        if bound_self is not None and captures(bound_self, depth=depth + 1):
-            return True
-        closure = getattr(value, "__closure__", None)
-        if closure is not None:
-            for cell in closure:
-                with suppress(ValueError):
-                    if captures(cell.cell_contents, depth=depth + 1):
-                        return True
-        defaults = getattr(value, "__defaults__", None)
-        if defaults is not None and captures(defaults, depth=depth + 1):
-            return True
-        keyword_defaults = getattr(value, "__kwdefaults__", None)
-        if keyword_defaults is not None and captures(
-            keyword_defaults,
-            depth=depth + 1,
-        ):
-            return True
-        attributes = getattr(value, "__dict__", None)
-        if not callable(value):
-            return False
-        if isinstance(attributes, dict) and any(
-            captures(attribute, depth=depth + 1)
-            for attribute in list(attributes.values())[:max_attributes]
-        ):
-            return True
-        slot_names: list[str] = []
-        for cls in getattr(type(value), "__mro__", ())[:8]:
-            declared_slots = getattr(cls, "__slots__", ())
-            if isinstance(declared_slots, str):
-                declared_slots = (declared_slots,)
-            slot_names.extend(
-                str(slot)
-                for slot in declared_slots
-                if slot not in {"__dict__", "__weakref__"}
-            )
-            if len(slot_names) >= max_attributes:
-                break
-        for slot_name in slot_names[:max_attributes]:
-            with suppress(AttributeError, RuntimeError):
-                if captures(
-                    getattr(value, slot_name),
-                    depth=depth + 1,
-                ):
-                    return True
-        return False
+        return any(captures(child, depth + 1) for child in children)
 
-    return captures(render_fn)
+    return captures(render_fn, 0)
 
 
 def _start_worker_atomically(

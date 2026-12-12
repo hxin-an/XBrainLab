@@ -28,7 +28,11 @@ from .montage_capability import (
 )
 from .render_arrays import readonly_array
 from .training_runtime import TrainingRuntimePort
-from .view_publication import ApplicationViewPublication
+from .view_publication import (
+    ApplicationViewPublication,
+    stale_render_diagnostics,
+    validate_render_source,
+)
 
 
 def _saliency_producer_identity_class() -> type[SaliencyProducerIdentity]:
@@ -423,23 +427,11 @@ class SaliencyRenderPublication:
             raise ValueError("training_generation must be a non-negative integer")
         if not isinstance(self.data, SaliencyRenderData):
             raise TypeError("data must be SaliencyRenderData")
-        if self.operation_id is not None and (
-            not isinstance(self.operation_id, str) or not self.operation_id.strip()
-        ):
-            raise TypeError("operation_id must be a non-empty string or None")
-        if self.split_specification_fingerprint is not None and (
-            not isinstance(self.split_specification_fingerprint, str)
-            or not self.split_specification_fingerprint.strip()
-        ):
-            raise TypeError(
-                "split_specification_fingerprint must be a non-empty string or None"
-            )
-        if self.split_epoch_revision is not None and (
-            isinstance(self.split_epoch_revision, bool)
-            or not isinstance(self.split_epoch_revision, int)
-            or self.split_epoch_revision < 1
-        ):
-            raise TypeError("split_epoch_revision must be a positive integer or None")
+        validate_render_source(
+            operation_id=self.operation_id,
+            split_specification_fingerprint=self.split_specification_fingerprint,
+            split_epoch_revision=self.split_epoch_revision,
+        )
 
 
 def _plan_runs(holder: Any) -> list[Any]:
@@ -482,7 +474,7 @@ def _record_source_split(eval_record: Any) -> str:
     return str(getattr(eval_record, "evaluation_split", None) or "unknown").strip()
 
 
-def _epoch_data_for_holder(holder: Any) -> Any:
+def _dataset_and_epochs(holder: Any) -> tuple[Any, Any]:
     dataset_getter = getattr(holder, "get_dataset", None)
     dataset = (
         dataset_getter()
@@ -495,7 +487,7 @@ def _epoch_data_for_holder(holder: Any) -> Any:
         raise SaliencyRenderPublisher._target_error(
             "EEG epoch data is no longer available"
         )
-    return epoch_data
+    return dataset, epoch_data
 
 
 def _saliency_producer_identity(
@@ -635,7 +627,7 @@ def _validate_saliency_cross_fold_choice(
         validator = getattr(record, "validate_sealed_saliency_render_snapshot", None)
         if producer_identity is None or not callable(validator):
             raise ValueError("saliency provenance is unavailable")
-        epoch_data = _epoch_data_for_holder(holder)
+        _, epoch_data = _dataset_and_epochs(holder)
         context = validator(
             epoch_data,
             producer_identity=producer_identity,
@@ -1066,17 +1058,7 @@ class SaliencyRenderPublisher:
         if eval_record is None:
             raise self._target_error("The selected run has no evaluation record")
 
-        dataset_getter = getattr(holder, "get_dataset", None)
-        dataset = (
-            dataset_getter()
-            if callable(dataset_getter)
-            else getattr(holder, "dataset", None)
-        )
-        epoch_getter = getattr(dataset, "get_epoch_data", None)
-        epoch_data = epoch_getter() if callable(epoch_getter) else None
-        if epoch_data is None:
-            raise self._target_error("EEG epoch data is no longer available")
-
+        dataset, epoch_data = _dataset_and_epochs(holder)
         saliency_store = self._saliency_store(eval_record, request.method)
         class_map, producer_identities = self._validated_class_map(
             eval_record,
@@ -1539,18 +1521,12 @@ class SaliencyRenderPublisher:
             "Refresh Visualization and try again.",
             diagnostics={
                 "saliency_render_stale": True,
-                "training_state_changed": before_boundary != after_boundary
-                or not after_boundary.stable,
-                "retryable": True,
-                "publication_generation_before": request.publication_generation,
-                "publication_generation_after": after_publication.generation,
-                "observed_publication_generation_before": (
-                    before_publication.generation
-                ),
-                "training_generation_before": before_boundary.token.generation,
-                "training_generation_after": after_boundary.token.generation,
-                "trainer_identity_changed": (
-                    before_boundary.trainer_identity != after_boundary.trainer_identity
+                **stale_render_diagnostics(
+                    request.publication_generation,
+                    before_publication,
+                    after_publication,
+                    before_boundary,
+                    after_boundary,
                 ),
             },
         )

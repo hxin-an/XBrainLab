@@ -35,7 +35,11 @@ from .owned_work import (
 )
 from .render_arrays import readonly_array
 from .training_runtime import TrainingProjectionReadPort
-from .view_publication import ApplicationViewPublication
+from .view_publication import (
+    ApplicationViewPublication,
+    stale_render_diagnostics,
+    validate_render_source,
+)
 
 AVAILABLE_EVALUATION_SPLITS = frozenset({"training", "validation", "test"})
 
@@ -382,23 +386,11 @@ class EvaluationRenderPublication:
             raise TypeError("training_boundary must be a TrainingReadBoundary")
         if not isinstance(self.data, EvaluationRenderData):
             raise TypeError("data must be EvaluationRenderData")
-        if self.operation_id is not None and (
-            not isinstance(self.operation_id, str) or not self.operation_id.strip()
-        ):
-            raise TypeError("operation_id must be a non-empty string or None")
-        if self.split_specification_fingerprint is not None and (
-            not isinstance(self.split_specification_fingerprint, str)
-            or not self.split_specification_fingerprint.strip()
-        ):
-            raise TypeError(
-                "split_specification_fingerprint must be a non-empty string or None"
-            )
-        if self.split_epoch_revision is not None and (
-            isinstance(self.split_epoch_revision, bool)
-            or not isinstance(self.split_epoch_revision, int)
-            or self.split_epoch_revision < 1
-        ):
-            raise TypeError("split_epoch_revision must be a positive integer or None")
+        validate_render_source(
+            operation_id=self.operation_id,
+            split_specification_fingerprint=self.split_specification_fingerprint,
+            split_epoch_revision=self.split_epoch_revision,
+        )
 
 
 class EvaluationRenderPublisher:
@@ -726,19 +718,12 @@ class EvaluationRenderPublisher:
             "Refresh Evaluation and try again.",
             diagnostics={
                 "evaluation_render_stale": True,
-                "training_state_changed": (
-                    before_boundary != after_boundary or not after_boundary.stable
-                ),
-                "retryable": True,
-                "publication_generation_before": request.publication_generation,
-                "publication_generation_after": after_publication.generation,
-                "observed_publication_generation_before": (
-                    before_publication.generation
-                ),
-                "training_generation_before": before_boundary.token.generation,
-                "training_generation_after": after_boundary.token.generation,
-                "trainer_identity_changed": (
-                    before_boundary.trainer_identity != after_boundary.trainer_identity
+                **stale_render_diagnostics(
+                    request.publication_generation,
+                    before_publication,
+                    after_publication,
+                    before_boundary,
+                    after_boundary,
                 ),
             },
         )

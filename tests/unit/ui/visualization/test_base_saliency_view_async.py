@@ -735,17 +735,27 @@ def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot):
     assert "Saliency could not be rendered" in view.error_label.text()
 
 
-def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(qtbot):
+@pytest.mark.parametrize("deleted_wrapper", [False, True])
+def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(
+    qtbot, deleted_wrapper
+):
     view = BaseSaliencyView()
     qtbot.addWidget(view)
     captured_widget = QWidget()
     qtbot.addWidget(captured_widget)
     called = threading.Event()
 
+    class DeletedWrapper:
+        @property
+        def __self__(self):
+            raise RuntimeError("wrapped instance is no longer available")
+
     class SlottedWidgetCapturingRenderer:
-        __slots__ = ("widget",)
+        __slots__ = ("deleted_wrapper", "widget")
 
         def __init__(self, widget: QWidget) -> None:
+            if deleted_wrapper:
+                self.deleted_wrapper = DeletedWrapper()
             self.widget = widget
 
         def __call__(self) -> Figure:

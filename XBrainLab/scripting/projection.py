@@ -93,6 +93,29 @@ def check_script_recipe(origin: ImportReplaySource) -> str:
     return ""
 
 
+def _project_without_recordings(
+    state: ApplicationStateSnapshot, training_runtime: TrainingProjectionReadPort
+) -> tuple[str, str]:
+    """Allow training configuration scripts, but never skip a pending review."""
+    if state.interpretation.latest_scan_id is not None:
+        return "", "Apply or discard the pending import review before running."
+    if not (
+        state.training.has_model
+        or state.training.has_training_option
+        or state.visualization.saliency_configured
+    ):
+        return "", EMPTY_STUDY_MESSAGE
+    steps: list[str] = []
+    try:
+        blocker = _project_training(state, training_runtime, steps)
+        return render_session(steps), blocker
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return (
+            "",
+            "The saved configuration cannot be represented in a Python script.",
+        )
+
+
 def project_python_script(
     loaded: Sequence[Raw],
     processed: Sequence[Raw],
@@ -103,23 +126,7 @@ def project_python_script(
 ) -> tuple[str, str]:
     """Read the active applied candidate while the calling service holds its lock."""
     if not loaded:
-        if state.interpretation.latest_scan_id is not None:
-            return "", "Apply or discard the pending import review before running."
-        if not (
-            state.training.has_model
-            or state.training.has_training_option
-            or state.visualization.saliency_configured
-        ):
-            return "", EMPTY_STUDY_MESSAGE
-        steps: list[str] = []
-        try:
-            blocker = _project_training(state, training_runtime, steps)
-            return render_session(steps), blocker
-        except (TypeError, ValueError, OverflowError, RecursionError):
-            return (
-                "",
-                "The saved configuration cannot be represented in a Python script.",
-            )
+        return _project_without_recordings(state, training_runtime)
     if origin is None:
         return "", "The active recordings have no applied import review to replay."
     applied, candidate = origin.applied, origin.candidate
@@ -459,6 +466,46 @@ def _saliency_arguments(configured: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
+def _saliency_replay_coverage(
+    state: ApplicationStateSnapshot, plans: tuple[TrainingPlanHolder, ...]
+) -> (
+    tuple[
+        dict[str, set[tuple[int, int]]],
+        dict[str, dict[str, Any]],
+        set[tuple[int, int]],
+    ]
+    | None
+):
+    """Collect covered runs and reject incomplete or conflicting stored settings."""
+    view = state.visualization
+    reached: dict[str, set[tuple[int, int]]] = {}
+    parameters: dict[str, dict[str, Any]] = {}
+    eligible = set()
+    for run in view.saliency_coverage:
+        plan = plans[run.plan_index]
+        record = plan.get_plans()[run.run_index]
+        key = (run.plan_index, run.run_index)
+        if any(method.available for method in run.methods) or (
+            plan.get_saliency_evaluation_split(record) is not None
+        ):
+            eligible.add(key)
+        for method in run.methods:
+            if any(c.store_key is not None and not c.available for c in method.classes):
+                return None
+            if not method.available:
+                continue
+            if record.eval_record is None:
+                return None
+            effective = record.eval_record.saliency_method_parameters.get(method.method)
+            if (
+                not isinstance(effective, dict)
+                or parameters.setdefault(method.method, effective) != effective
+            ):
+                return None
+            reached.setdefault(method.method, set()).add(key)
+    return reached, parameters, eligible
+
+
 def _project_saliency(
     state: ApplicationStateSnapshot,
     plans: tuple[TrainingPlanHolder, ...],
@@ -482,31 +529,10 @@ def _project_saliency(
     ):
         return blocker
     latest = _saliency_arguments(view.saliency_params)
-    reached: dict[str, set[tuple[int, int]]] = {}
-    parameters: dict[str, dict[str, Any]] = {}
-    eligible = set()
-    for run in view.saliency_coverage:
-        plan = plans[run.plan_index]
-        record = plan.get_plans()[run.run_index]
-        key = (run.plan_index, run.run_index)
-        if any(method.available for method in run.methods) or (
-            plan.get_saliency_evaluation_split(record) is not None
-        ):
-            eligible.add(key)
-        for method in run.methods:
-            if any(c.store_key is not None and not c.available for c in method.classes):
-                return blocker
-            if not method.available:
-                continue
-            if record.eval_record is None:
-                return blocker
-            effective = record.eval_record.saliency_method_parameters.get(method.method)
-            if (
-                not isinstance(effective, dict)
-                or parameters.setdefault(method.method, effective) != effective
-            ):
-                return blocker
-            reached.setdefault(method.method, set()).add(key)
+    coverage = _saliency_replay_coverage(state, plans)
+    if coverage is None:
+        return blocker
+    reached, parameters, eligible = coverage
     if not reached and status.phase == PostTrainingSaliencyPhase.IDLE:
         # A pre-training configuration has no saliency artifacts or completion event.
         if any(plan.saliency_params != view.saliency_params for plan in plans):

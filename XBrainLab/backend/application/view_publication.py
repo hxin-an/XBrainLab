@@ -28,6 +28,56 @@ PUBLIC_VIEW_UNAVAILABLE_MESSAGE = "Workflow state is temporarily unavailable."
 _STABLE_CAPTURE_ATTEMPTS = 3
 
 
+def stale_render_diagnostics(
+    requested_generation: int,
+    before_publication: ApplicationViewPublication,
+    after_publication: ApplicationViewPublication,
+    before_boundary: TrainingReadBoundary,
+    after_boundary: TrainingReadBoundary,
+) -> dict[str, int | bool]:
+    """Describe changes observed while reading a training result for display."""
+    return {
+        "training_state_changed": (
+            before_boundary != after_boundary or not after_boundary.stable
+        ),
+        "retryable": True,
+        "publication_generation_before": requested_generation,
+        "publication_generation_after": after_publication.generation,
+        "observed_publication_generation_before": (before_publication.generation),
+        "training_generation_before": before_boundary.token.generation,
+        "training_generation_after": after_boundary.token.generation,
+        "trainer_identity_changed": (
+            before_boundary.trainer_identity != after_boundary.trainer_identity
+        ),
+    }
+
+
+def validate_render_source(
+    *,
+    operation_id: str | None,
+    split_specification_fingerprint: str | None,
+    split_epoch_revision: int | None,
+) -> None:
+    """Check optional operation and split identity shared by both result views."""
+    if operation_id is not None and (
+        not isinstance(operation_id, str) or not operation_id.strip()
+    ):
+        raise TypeError("operation_id must be a non-empty string or None")
+    if split_specification_fingerprint is not None and (
+        not isinstance(split_specification_fingerprint, str)
+        or not split_specification_fingerprint.strip()
+    ):
+        raise TypeError(
+            "split_specification_fingerprint must be a non-empty string or None"
+        )
+    if split_epoch_revision is not None and (
+        isinstance(split_epoch_revision, bool)
+        or not isinstance(split_epoch_revision, int)
+        or split_epoch_revision < 1
+    ):
+        raise TypeError("split_epoch_revision must be a positive integer or None")
+
+
 @dataclass(frozen=True)
 class InterpretationReviewIdentity:
     """Immutable domain identity for one published Data Import review."""
