@@ -207,21 +207,27 @@ class Raw:
             event_id: Raw event id. Same as `mne` format, {event_name: event_id}.
 
         """
-        validate_type(events, np.ndarray, "events")
-        validate_type(event_id, dict, "event_id")
-        if not (len(events.shape) == 2 and events.shape[1] == 3):
-            raise ValueError("Events must be a 2D array with 3 columns (MNE format)")
+        self.validate_events(events, event_id)
         if isinstance(self.mne_data, mne.BaseEpochs):
-            if self.get_epochs_length() != len(events):
-                raise ValueError(
-                    f"Number of events ({len(events)}) does not match "
-                    f"epochs length ({self.get_epochs_length()})",
-                )
             self.mne_data.events = events
             self.mne_data.event_id = event_id
         self._detected_events_cache = None
         self.raw_events = events
         self.raw_event_id = event_id
+
+    def validate_events(self, events: np.ndarray, event_id: dict[str, int]) -> None:
+        """Check the same constraints before a batch update and at assignment."""
+        validate_type(events, np.ndarray, "events")
+        validate_type(event_id, dict, "event_id")
+        if events.ndim != 2 or events.shape[1] != 3:
+            raise ValueError("Events must be a 2D array with 3 columns (MNE format)")
+        if isinstance(self.mne_data, mne.BaseEpochs):
+            count = self.get_epochs_length()
+            if count != len(events):
+                raise ValueError(
+                    f"Number of events ({len(events)}) does not match "
+                    f"epochs length ({count})",
+                )
 
     def set_mne(self, data: mne.io.BaseRaw | mne.BaseEpochs) -> None:
         """Set new MNE data, transferring loaded events if applicable.

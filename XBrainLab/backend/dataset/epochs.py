@@ -559,46 +559,9 @@ class Epochs:
 
         self.data: np.ndarray = np.array([])
 
-        # event_id
-        for preprocessed_data in preprocessed_data_list:
-            _, event_id = preprocessed_data.get_event_list()
-            self.event_id.update(event_id)
-        ## fix
-        fixed_event_id: dict[str, int] = {}
-        for event_name in self.event_id:
-            fixed_event_id[event_name] = len(fixed_event_id)
-        ## update
-        self.event_id = fixed_event_id
-        for preprocessed_data in preprocessed_data_list:
-            old_events, old_event_id = preprocessed_data.get_event_list()
-
-            old_event_id = old_event_id.copy()
-
-            events = old_events.copy()
-            event_id = old_event_id.copy()
-            old_labels = old_events[:, 2].copy()
-
-            if len(set(old_event_id.values())) != len(old_event_id):
-                raise ValueError(
-                    "Epoch event names must map to unique source event codes.",
-                )
-            unknown_codes = set(np.unique(old_labels)) - set(old_event_id.values())
-            if unknown_codes:
-                raise ValueError(
-                    "Epoch events contain code(s) missing from event_id: "
-                    + ", ".join(str(code) for code in sorted(unknown_codes)),
-                )
-            for old_event_name, old_event_label in old_event_id.items():
-                events[:, 2][old_labels == old_event_label] = fixed_event_id[
-                    old_event_name
-                ]
-                event_id[old_event_name] = fixed_event_id[old_event_name]
-            preprocessed_data.set_event(events, event_id)
-
-        # label map
-        self.label_map = {}
-        for event_name, event_label in self.event_id.items():
-            self.label_map[event_label] = event_name
+        # Do not rewrite any recording until every source and the aggregate
+        # have been validated. IDs follow first appearance across recordings.
+        remapped: list[tuple[np.ndarray, dict[str, int]]] = []
 
         # info
         map_subject: dict[str, int] = {}
@@ -617,6 +580,8 @@ class Epochs:
         ):
             data = epoch_sources[source_wrapper_index]
             epoch_len = preprocessed_data.get_epochs_length()
+            events, event_id = self._remap_events(preprocessed_data)
+            remapped.append((events, event_id))
             subject_name = preprocessed_data.get_subject_name()
             session_name = preprocessed_data.get_session_name()
             if subject_name not in map_subject:
@@ -628,9 +593,10 @@ class Epochs:
 
             subject_parts.append(np.full(epoch_len, subject_idx))
             session_parts.append(np.full(epoch_len, session_idx))
-            label_parts.append(data.events[:, 2])
+            label_parts.append(events[:, 2])
             idx_parts.append(np.arange(epoch_len))
-            data_parts.append(data.get_data())
+            # Concatenation below owns the aggregate, even for one recording.
+            data_parts.append(data.get_data(copy=False))
             provenance_parts.extend(
                 _epoch_window_provenance(
                     preprocessed_data,
@@ -654,6 +620,31 @@ class Epochs:
 
         self.session_map = {map_session[i]: i for i in map_session}
         self.subject_map = {map_subject[i]: i for i in map_subject}
+        self.label_map = {code: name for name, code in self.event_id.items()}
+        for source, (events, event_id) in zip(
+            preprocessed_data_list, remapped, strict=True
+        ):
+            source.set_event(events, event_id)
+
+    def _remap_events(self, source: Raw) -> tuple[np.ndarray, dict[str, int]]:
+        original, codes = source.get_event_list()
+        source.validate_events(original, codes)
+        labels = original[:, 2]
+        known = set(codes.values())
+        if len(known) != len(codes):
+            raise ValueError("Epoch event names must map to unique source event codes.")
+        unknown = set(np.unique(labels)) - known
+        if unknown:
+            raise ValueError(
+                "Epoch events contain code(s) missing from event_id: "
+                + ", ".join(str(code) for code in sorted(unknown)),
+            )
+        events = original.copy()
+        mapped: dict[str, int] = {}
+        for name, code in codes.items():
+            mapped[name] = self.event_id.setdefault(name, len(self.event_id))
+            events[labels == code, 2] = mapped[name]
+        return events, mapped
 
     @staticmethod
     def _validate_signal_axes(epoch_sources: list[mne.BaseEpochs]) -> None:

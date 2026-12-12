@@ -121,7 +121,36 @@ def test_epochs_remaps_each_file_by_event_name_not_numeric_shape() -> None:
 
     assert merged.event_id == {"left": 0, "right": 1}
     assert merged.label.tolist() == [0, 1, 0, 1]
+    for source in (first, second):
+        assert source.event_id == merged.event_id
+        np.testing.assert_array_equal(source.events[:, 2], [0, 1])
+        assert not np.shares_memory(merged.get_data(), source.get_data(copy=False))
     assert merged.label_map == {0: "left", 1: "right"}
+
+
+@pytest.mark.parametrize(
+    ("second_map", "error"),
+    [({"right": 3, "alias": 3}, "unique source"), ({"right": 8}, "missing from")],
+)
+def test_later_event_error_keeps_earlier_recording_intact(second_map, error):
+    info = mne.create_info(["Cz"], 10.0, "eeg")
+    recordings = []
+    for name, code in [("left", 7), ("right", 3)]:
+        data = mne.EpochsArray(
+            np.zeros((1, 1, 10)),
+            info,
+            events=np.array([[10, 0, code]]),
+            event_id={name: code},
+            verbose=False,
+        )
+        recordings.append(Raw(f"{name}-epo.fif", data))
+    first, second = recordings
+    second.set_event(second.get_mne().events.copy(), second_map)
+    with pytest.raises(ValueError, match=error):
+        Epochs(recordings)
+
+    assert first.get_event_list()[1] == first.get_mne().event_id == {"left": 7}
+    np.testing.assert_array_equal(first.get_mne().events, [[10, 0, 7]])
 
 
 def test_epochs_rejects_channel_order_mismatch_before_concatenation() -> None:
