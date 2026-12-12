@@ -1437,44 +1437,20 @@ def test_test_model_metrics():
     assert RecordKey.LOSS in result
 
 
-def test_train_one_repeat_uses_basic_evaluation_without_saliency(base_holder):
-    base_holder.option.evaluation_option = TrainingEvaluation.LAST_EPOCH
-    record = base_holder.get_plans()[0]
-    record.epoch = base_holder.option.epoch
-    _mark_process_local_evaluation_pause(record)
-    record.eval_record = None
-
-    sentinel = object()
-    with (
-        patch.object(Evaluator, "evaluate", return_value=sentinel) as mock_evaluate,
-        patch.object(attribution, "evaluate_with_saliency") as mock_saliency,
-        patch.object(record, "export_checkpoint"),
-    ):
-        base_holder.train_one_repeat(record)
-
-    assert [
-        call.kwargs["evaluation_split"] for call in mock_evaluate.call_args_list
-    ] == [
-        "training",
-        "validation",
-        "test",
-    ]
-    mock_saliency.assert_not_called()
-    assert record.eval_record is sentinel
-
-
-def test_train_one_repeat_keeps_saliency_out_of_training_thread_when_configured(
-    base_holder,
+@pytest.mark.parametrize("configured", [False, True], ids=["default", "configured"])
+def test_train_one_repeat_keeps_saliency_out_of_training_thread(
+    base_holder, configured
 ):
     base_holder.option.evaluation_option = TrainingEvaluation.LAST_EPOCH
-    prepared = base_holder.prepare_saliency_update(
-        {
-            "SmoothGrad": {"nt_samples": 1},
-            "SmoothGrad_Squared": {"nt_samples": 1},
-            "VarGrad": {"nt_samples": 1},
-        }
-    )
-    publish_prepared_saliency_updates([prepared])
+    if configured:
+        prepared = base_holder.prepare_saliency_update(
+            {
+                "SmoothGrad": {"nt_samples": 1},
+                "SmoothGrad_Squared": {"nt_samples": 1},
+                "VarGrad": {"nt_samples": 1},
+            }
+        )
+        publish_prepared_saliency_updates([prepared])
     record = base_holder.get_plans()[0]
     record.epoch = base_holder.option.epoch
     _mark_process_local_evaluation_pause(record)

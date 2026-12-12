@@ -17,6 +17,16 @@ from .utils import (
 )
 
 
+def _evaluate_batch(
+    model: torch.nn.Module, inputs: torch.Tensor, labels: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run both metric and prediction batches with the same device and output checks."""
+    inputs, labels = move_batch_to_model_device(model, inputs, labels)
+    outputs = model(inputs)
+    require_finite_tensor(outputs, context="Evaluation model output")
+    return outputs, labels
+
+
 class Evaluator:
     """Helper class for model evaluation, testing, and metric computation."""
 
@@ -113,16 +123,7 @@ class Evaluator:
 
         with torch.no_grad():
             for inputs, labels in data_loader:
-                batch_inputs, batch_labels = move_batch_to_model_device(
-                    model,
-                    inputs,
-                    labels,
-                )
-                outputs = model(batch_inputs)
-                require_finite_tensor(
-                    outputs,
-                    context="Evaluation model output",
-                )
+                outputs, batch_labels = _evaluate_batch(model, inputs, labels)
                 loss = criterion(outputs, batch_labels)
                 require_finite_tensor(
                     loss,
@@ -131,7 +132,7 @@ class Evaluator:
                 batch_count = len(batch_labels)
                 running_loss += loss.item() * batch_count
 
-                correct += (outputs.argmax(axis=1) == batch_labels).float().sum().item()
+                correct += (outputs.argmax(dim=1) == batch_labels).float().sum().item()
                 total_count += batch_count
 
                 y_true_parts.append(batch_labels.detach().cpu())
@@ -170,34 +171,13 @@ class Evaluator:
 
         with torch.no_grad():
             for inputs, labels in data_loader:
-                batch_inputs, batch_labels = move_batch_to_model_device(
-                    model,
-                    inputs,
-                    labels,
-                )
-                outputs = model(batch_inputs)
-                require_finite_tensor(
-                    outputs,
-                    context="Evaluation model output",
-                )
+                outputs, batch_labels = _evaluate_batch(model, inputs, labels)
                 output_list.append(outputs.detach().cpu().numpy())
                 label_list.append(batch_labels.detach().cpu().numpy())
 
-        if not output_list or not label_list:
-            return EvalRecord(
-                np.array([], dtype=int),
-                np.empty((0, 0)),
-                {},
-                {},
-                {},
-                {},
-                {},
-                evaluation_split=evaluation_split,
-            )
-
         return EvalRecord(
-            np.concatenate(label_list),
-            np.concatenate(output_list),
+            np.concatenate(label_list) if label_list else np.array([], dtype=int),
+            np.concatenate(output_list) if output_list else np.empty((0, 0)),
             {},
             {},
             {},

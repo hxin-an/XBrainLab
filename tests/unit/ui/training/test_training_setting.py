@@ -583,20 +583,17 @@ class TestTrainingSetting:
         window.checkpoint_entry.setText("5")
         window.repeat_entry.setText("1")
 
-        # Mock Optimizer and Device setting (since they open dialogs)
         window.optim = torch.optim.Adam
         window.optim_params = {}  # lr is separate parameter
-        window.use_cpu = True
-        window.gpu_idx = None
+        window.device_combo.setCurrentIndex(window.device_combo.findData("cpu"))
+        assert window.get_device_value() == "cpu"
         window.output_dir = "/mock/output"
 
         # Select Evaluation
         window.evaluation_combo.setCurrentIndex(0)
 
-        # Confirm
-        with patch("PyQt6.QtWidgets.QDialog.accept") as mock_accept:
-            window.accept()
-            mock_accept.assert_called_once()
+        window.accept()
+        assert window.result() == window.DialogCode.Accepted
 
         # Verify result
         option = window.get_result()
@@ -780,8 +777,8 @@ class TestTrainingSetting:
         assert dialog.optim_params == {}
         assert dialog.opt_label.text() == "AdamW"
 
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
 
         option = dialog.get_result()
         assert option is not None
@@ -841,8 +838,8 @@ class TestTrainingSetting:
             {TrainingRecommendationField.EPOCHS}
         )
 
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
+        dialog.accept()
+        assert dialog.result() == dialog.DialogCode.Accepted
 
         option = dialog.get_result()
         assert option is not None
@@ -1532,10 +1529,9 @@ class TestSetOptimizer:
             dialog = OptimizerSettingDialog(None)
             qtbot.addWidget(dialog)
             dialog.algo_combo.setCurrentText(optimizer_name)
-            with patch("PyQt6.QtWidgets.QDialog.accept") as accepted:
-                dialog.accept()
+            dialog.accept()
 
-        accepted.assert_called_once()
+        assert dialog.result() == dialog.DialogCode.Accepted
         warning.assert_not_called()
         optimizer, params = dialog.get_result()
         assert optimizer is getattr(torch.optim, optimizer_name)

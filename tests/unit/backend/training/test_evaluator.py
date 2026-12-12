@@ -120,40 +120,30 @@ class TestComputeAuc:
 
 
 class TestEvaluateMetrics:
-    @pytest.fixture
-    def simple_model_and_loader(self):
-        """Create a simple linear model and data loader for testing."""
-        model = torch.nn.Linear(4, 2)
-        model.eval()
+    def test_metrics_and_record_match_ordered_predictions_across_batches(self):
+        logits = torch.tensor(
+            [[4.0, 0.0], [1.0, 3.0], [0.0, 4.0], [2.0, 1.0], [4.0, 1.0]]
+        )
+        labels = torch.tensor([0, 1, 1, 0, 1])
+        loader = torch.utils.data.DataLoader(
+            torch.utils.data.TensorDataset(logits.flip(1), labels), batch_size=2
+        )
+        model = torch.nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            model.weight.copy_(torch.eye(2).flip(1))
 
-        x = torch.randn(20, 4)
-        y = torch.randint(0, 2, (20,))
-        dataset = torch.utils.data.TensorDataset(x, y)
-        loader = torch.utils.data.DataLoader(dataset, batch_size=10)
+        metrics = Evaluator.evaluate_metrics(model, loader, torch.nn.CrossEntropyLoss())
+        record = Evaluator.evaluate(model, loader, evaluation_split="test")
 
-        return model, loader
-
-    def test_returns_dict_with_keys(self, simple_model_and_loader):
-        model, loader = simple_model_and_loader
-        criterion = torch.nn.CrossEntropyLoss()
-        result = Evaluator.evaluate_metrics(model, loader, criterion)
-
-        assert isinstance(result, dict)
-        assert RecordKey.ACC in result
-        assert RecordKey.AUC in result
-        assert RecordKey.LOSS in result
-
-    def test_accuracy_range(self, simple_model_and_loader):
-        model, loader = simple_model_and_loader
-        criterion = torch.nn.CrossEntropyLoss()
-        result = Evaluator.evaluate_metrics(model, loader, criterion)
-        assert 0.0 <= result[RecordKey.ACC] <= 100.0
-
-    def test_loss_nonnegative(self, simple_model_and_loader):
-        model, loader = simple_model_and_loader
-        criterion = torch.nn.CrossEntropyLoss()
-        result = Evaluator.evaluate_metrics(model, loader, criterion)
-        assert result[RecordKey.LOSS] >= 0.0
+        assert isinstance(metrics, dict)
+        assert metrics[RecordKey.ACC] == pytest.approx(80)
+        assert metrics[RecordKey.AUC] == pytest.approx(5 / 6)
+        assert metrics[RecordKey.LOSS] == pytest.approx(
+            torch.nn.functional.cross_entropy(logits, labels).item()
+        )
+        assert record.evaluation_split == "test"
+        np.testing.assert_array_equal(record.label, labels.numpy())
+        np.testing.assert_array_equal(record.output, logits.numpy())
 
     def test_loss_is_weighted_by_sample_count_for_uneven_batches(self):
         logits = torch.tensor(
@@ -188,39 +178,23 @@ class TestEvaluateMetrics:
         assert result[RecordKey.AUC] is None
         assert result[RecordKey.LOSS] == 0
 
-    def test_rejects_nonfinite_model_outputs(self):
-        class NonFiniteModel(torch.nn.Module):
-            def forward(self, inputs):
-                return torch.full((len(inputs), 2), torch.nan)
-
-        loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(
-                torch.ones((4, 3)),
-                torch.tensor([0, 1, 0, 1]),
-            ),
-            batch_size=2,
-        )
-
-        with pytest.raises(
-            ValueError,
-            match="Evaluation model output contains NaN or infinite values",
-        ):
-            Evaluator.evaluate_metrics(
-                NonFiniteModel(),
-                loader,
-                torch.nn.CrossEntropyLoss(),
-            )
+        record = Evaluator.evaluate(model, loader, evaluation_split="val")
+        assert record.evaluation_split == "val"
+        assert record.label.shape == (0,)
+        assert record.output.shape == (0, 0)
 
 
-def test_evaluate_rejects_nonfinite_model_outputs():
+@pytest.mark.parametrize("invalid", [torch.nan, torch.inf])
+@pytest.mark.parametrize("metrics", [True, False], ids=["metrics", "record"])
+def test_evaluate_rejects_nonfinite_model_outputs(invalid, metrics):
     class NonFiniteModel(torch.nn.Module):
         def forward(self, inputs):
-            return torch.full((len(inputs), 2), torch.inf)
+            return torch.full((len(inputs), 2), invalid)
 
     loader = torch.utils.data.DataLoader(
         torch.utils.data.TensorDataset(
-            torch.ones((2, 3)),
-            torch.tensor([0, 1]),
+            torch.ones((4, 3)),
+            torch.tensor([0, 1, 0, 1]),
         ),
         batch_size=2,
     )
@@ -229,4 +203,9 @@ def test_evaluate_rejects_nonfinite_model_outputs():
         ValueError,
         match="Evaluation model output contains NaN or infinite values",
     ):
-        Evaluator.evaluate(NonFiniteModel(), loader, evaluation_split="test")
+        if metrics:
+            Evaluator.evaluate_metrics(
+                NonFiniteModel(), loader, torch.nn.CrossEntropyLoss()
+            )
+        else:
+            Evaluator.evaluate(NonFiniteModel(), loader, evaluation_split="test")

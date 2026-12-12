@@ -43,35 +43,40 @@ class FakeTrainingPlanHolder(TrainingPlanHolder):
 
 @pytest.fixture
 def training_plan_holders():
-    result = [FakeTrainingPlanHolder(i) for i in range(2)]
-    return result
+    return [FakeTrainingPlanHolder(i) for i in range(2)]
 
 
-def test_trainer(training_plan_holders):
+def test_trainer_interrupt_propagates_and_clears_across_plans(
+    training_plan_holders, monkeypatch
+):
     trainer = Trainer(training_plan_holders)
     assert trainer.get_training_plan_holders() == training_plan_holders
     assert trainer.get_progress_text() == "Pending"
-    holder = training_plan_holders[-1]
+    initial = trainer.get_state_generation()
 
-    with (
-        patch.object(holder, "set_interrupt") as interrupt_mock,
-        patch.object(holder, "clear_interrupt") as clear_interrupt_mock,
-    ):
+    progress_at_stop = []
+    set_interrupt = TrainingPlanHolder.set_interrupt
 
-        def interrupt():
-            assert trainer.get_progress_text() == "Interrupting"
+    def observe_stop(holder):
+        progress_at_stop.append(trainer.get_progress_text())
+        set_interrupt(holder)
 
-        interrupt_mock.side_effect = interrupt
+    monkeypatch.setattr(TrainingPlanHolder, "set_interrupt", observe_stop)
+    trainer.set_interrupt()
+    interrupted = trainer.get_state_generation()
 
-        trainer.set_interrupt()
-        interrupt_mock.assert_called_once()
-        assert trainer.interrupt
-        assert trainer.get_progress_text() == "Interrupting"
+    assert interrupted > initial
+    assert progress_at_stop == ["Interrupting", "Interrupting"]
+    assert trainer.interrupt
+    assert trainer.get_progress_text() == "Interrupting"
+    assert all(holder.interrupt for holder in training_plan_holders)
 
-        trainer.clear_interrupt()
-        clear_interrupt_mock.assert_called_once()
-        assert trainer.interrupt is False
-        assert trainer.get_progress_text() == "Pending"
+    trainer.clear_interrupt()
+
+    assert trainer.get_state_generation() > interrupted
+    assert trainer.interrupt is False
+    assert trainer.get_progress_text() == "Pending"
+    assert all(not holder.interrupt for holder in training_plan_holders)
 
 
 def test_trainer_custom_progress_text(training_plan_holders):
@@ -105,18 +110,6 @@ def test_typed_outcome_reader_fails_closed_for_invalid_backend() -> None:
     assert malformed.state is TrainingOutcomeState.UNKNOWN
     assert missing.detail
     assert malformed.detail
-
-
-def test_trainer_runtime_generation_tracks_state_transitions(training_plan_holders):
-    trainer = Trainer(training_plan_holders)
-    initial = trainer.get_state_generation()
-
-    trainer.set_interrupt()
-    interrupted = trainer.get_state_generation()
-    trainer.clear_interrupt()
-
-    assert interrupted > initial
-    assert trainer.get_state_generation() > interrupted
 
 
 def test_trainer_runtime_generation_tracks_nested_record_mutations():
@@ -631,15 +624,15 @@ def test_new_run_preserves_terminal_error_on_prior_history_holder() -> None:
     trainer.current_idx = 1
     trainer.add_training_plan_holders([next_holder])
 
-    with (
-        patch.object(failed_holder, "clear_interrupt") as clear_failed,
-        patch.object(next_holder, "clear_interrupt") as clear_next,
-        patch.object(trainer, "job"),
-    ):
+    next_holder.set_interrupt()
+    next_holder.error = "previous attempt"
+    with patch.object(next_holder, "train") as train:
         trainer.run(interact=False)
 
-    clear_failed.assert_not_called()
-    clear_next.assert_called_once_with()
+    train.assert_called_once_with()
+    assert next_holder.interrupt is False
+    assert next_holder.error is None
+    assert trainer.get_terminal_outcome().state is TrainingOutcomeState.COMPLETED
     assert failed_holder.error == "CUDA out of memory during training."
 
 
