@@ -106,15 +106,32 @@ def _pytest_validator(
     )
 
 
-def _dpi_gate_failure(payload: Mapping[str, Any]) -> str | None:
-    from scripts.validation.run_app_polish_ui_dpi_gate import validate_dpi_gate_manifest
+def _dpi_gate_failure(payload: Mapping[str, Any], *, directory: Path) -> str | None:
+    from scripts.validation import run_app_polish_ui_dpi_gate as dpi
 
-    source = payload.get("source_identity")
-    digest = source.get("source_digest") if isinstance(source, Mapping) else None
-    if not isinstance(digest, str) or not digest:
-        return "Windows DPI source identity is missing"
-    valid, reason = validate_dpi_gate_manifest(payload, expected_source_digest=digest)
-    return None if valid else reason
+    source = dpi.collect_source_identity(dpi.ROOT, refresh=True)
+    valid, reason = dpi.validate_dpi_gate_manifest(
+        payload, expected_source_digest=source["source_digest"]
+    )
+    if not valid:
+        return reason
+    if payload["source_identity"] != source:
+        return "Windows DPI source identity does not match the checkout"
+    for scale, declared in zip(
+        dpi.REQUIRED_SCALE_FACTORS, payload["captures"], strict=True
+    ):
+        try:
+            observed = dpi.read_scale_capture(
+                scale=scale, output_dir=directory, source_identity=source
+            )
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            return f"Cannot read Windows DPI evidence at {scale:g}x: {error}"
+        if not observed["evidence_valid"]:
+            return f"Windows DPI evidence failed at {scale:g}x: {observed['validation_reason']}"
+        for key, value in observed.items():
+            if key != "validation_reason" and declared.get(key) != value:
+                return f"Windows DPI {key} disagrees with evidence at {scale:g}x"
+    return None
 
 
 def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str | None:
@@ -281,11 +298,12 @@ _ARTIFACT_VALIDATORS: dict[str, ArtifactValidator] = {
     "data-interpretation-format": _format_matrix_failure,
     "dataset-validation": _dataset_matrix_failure,
     "public-cross-source": _public_cross_source_failure,
-    "windows-dpi": _dpi_gate_failure,
 }
 
 
 def _validator_for(contract: str, directory: Path) -> ArtifactValidator | None:
+    if contract == "windows-dpi":
+        return partial(_dpi_gate_failure, directory=directory)
     if contract == "human-like":
         from scripts.validation.capture_human_like_product_walkthrough import (
             validate_walkthrough_payload,

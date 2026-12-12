@@ -6,13 +6,15 @@ from pathlib import Path
 
 import pytest
 import yaml
+from PIL import Image
 
 from scripts.dev import verify_required_ci_artifacts as verifier
-from scripts.validation.run_app_polish_ui_dpi_gate import (
-    DPI_APP_POLISH_SURFACES,
-    REQUIRED_SCALE_FACTORS,
-    build_dpi_gate_manifest,
+from scripts.validation import run_app_polish_ui_dpi_gate as dpi
+from scripts.validation.app_polish_capture_contract import (
+    APP_POLISH_SURFACES,
+    build_app_polish_evidence,
 )
+from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
 
 
 @pytest.fixture
@@ -155,8 +157,8 @@ def test_public_ci_consumer_checks_actual_cases(
         assert "failed 'public-cross-source'" in failures[0]
 
 
-def _dpi_payload():
-    return build_dpi_gate_manifest(
+def _dpi_payload(identity):
+    return dpi.build_dpi_gate_manifest(
         captures=[
             {
                 "requested_scale_factor": scale,
@@ -164,20 +166,20 @@ def _dpi_payload():
                 "platform_system": "Windows",
                 "qt_platform": "windows",
                 "evidence_valid": True,
-                "selected_surfaces": list(DPI_APP_POLISH_SURFACES),
+                "selected_surfaces": list(dpi.DPI_APP_POLISH_SURFACES),
                 "evidence_path": (
                     f"scale-{round(scale * 100):03d}/app-polish-evidence.json"
                 ),
             }
-            for scale in REQUIRED_SCALE_FACTORS
+            for scale in dpi.REQUIRED_SCALE_FACTORS
         ],
-        source_identity={"source_digest": "a" * 64},
+        source_identity=identity,
     )
 
 
 @pytest.mark.parametrize("damage", ["nonfinite", "missing-scale", "offscreen"])
 def test_ci_dpi_consumer_rejects_invalid_matrix_file(verify, tmp_path, damage):
-    payload = _dpi_payload()
+    payload = _dpi_payload(dpi.collect_source_identity())
     if damage == "nonfinite":
         payload["captures"][0]["observed_device_pixel_ratio"] = "NaN"
     elif damage == "missing-scale":
@@ -360,10 +362,71 @@ def test_visual_artifacts_cannot_pass_with_only_success_flags(
     assert verify([(contract, path)])
 
 
-def test_windows_dpi_artifact_accepts_successful_payload(verify, tmp_path):
-    path = tmp_path / "result.json"
-    path.write_text(json.dumps(_dpi_payload()), encoding="utf-8")
-    assert verify([("windows-dpi", path)]) == ()
+@pytest.fixture
+def dpi_artifacts(tmp_path, monkeypatch):
+    # Keep real PNG and app-polish validation with two generic surfaces per scale.
+    surfaces = dpi.DPI_APP_POLISH_SURFACES[:2]
+    monkeypatch.setattr(dpi, "DPI_APP_POLISH_SURFACES", surfaces)
+    identity = dpi.collect_source_identity()
+    payload = _dpi_payload(identity)
+    for capture in payload["captures"]:
+        path = tmp_path / capture["evidence_path"]
+        path.parent.mkdir()
+        scale = capture["requested_scale_factor"]
+        contracts = {}
+        for filename in surfaces:
+            Image.new("RGB", (20, 12), (40, 80, 120)).save(path.parent / filename)
+            contracts[filename] = {
+                "contract_version": 1,
+                "passed": True,
+                "verified_controls": ["Primary action"],
+                "frame_readiness": stable_frame_readiness("Primary action"),
+            }
+        evidence = build_app_polish_evidence(
+            path.parent,
+            expected_surfaces=APP_POLISH_SURFACES,
+            selected_surfaces=surfaces,
+            surface_contracts=contracts,
+            source_identity=identity,
+            qt_platform="windows",
+            platform_system="Windows",
+            requested_scale_factor=scale,
+            observed_device_pixel_ratio=scale,
+        )
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+    result = tmp_path / "dpi-gate.json"
+    result.write_text(json.dumps(payload), encoding="utf-8")
+    return result
+
+
+def test_windows_dpi_artifact_requires_current_source(verify, dpi_artifacts):
+    assert verify([("windows-dpi", dpi_artifacts)]) == ()
+    payload = json.loads(dpi_artifacts.read_text(encoding="utf-8"))
+    payload["source_identity"]["source_digest"] = "0" * 64
+    dpi_artifacts.write_text(json.dumps(payload), encoding="utf-8")
+
+    failures = verify([("windows-dpi", dpi_artifacts)])
+    assert len(failures) == 1 and "stale" in failures[0]
+
+
+@pytest.mark.parametrize("scale", ["100", "125", "150"])
+@pytest.mark.parametrize("damage", ["missing-manifest", "tampered-png", "wrong-dpr"])
+def test_windows_dpi_requires_matching_scale_files(
+    verify, dpi_artifacts, scale, damage
+):
+    directory = dpi_artifacts.parent / f"scale-{scale}"
+    manifest = directory / "app-polish-evidence.json"
+    if damage == "missing-manifest":
+        manifest.unlink()
+    elif damage == "tampered-png":
+        (directory / dpi.DPI_APP_POLISH_SURFACES[-1]).write_bytes(b"invalid")
+    else:
+        evidence = json.loads(manifest.read_text(encoding="utf-8"))
+        evidence["capture_environment"]["observed_device_pixel_ratio"] += 0.01
+        manifest.write_text(json.dumps(evidence), encoding="utf-8")
+
+    failures = verify([("windows-dpi", dpi_artifacts)])
+    assert len(failures) == 1 and "failed 'windows-dpi'" in failures[0]
 
 
 @pytest.mark.parametrize(

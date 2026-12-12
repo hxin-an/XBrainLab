@@ -91,6 +91,7 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
     monkeypatch.setattr(
         "scripts.validation.run_app_polish_ui_dpi_gate.load_app_polish_evidence",
         lambda _path: {
+            "source_identity": {"source_digest": "a" * 64},
             "capture_scope": {"selected_surfaces": [DPI_APP_POLISH_SURFACES[0]]},
             "capture_environment": {
                 "requested_scale_factor": 1.25,

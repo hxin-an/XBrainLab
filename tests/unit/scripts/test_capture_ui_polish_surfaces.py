@@ -61,6 +61,7 @@ from scripts.validation.training_evidence_fixture import (
     data_split_capture_dialog,
     data_split_capture_provider,
 )
+from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
 from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
 from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
 from XBrainLab.ui.styles.stylesheets import Stylesheets
@@ -1015,32 +1016,7 @@ def _evidence_payload(tmp_path, *, generated_at: datetime) -> tuple[dict, dict]:
                 "kind": "test_surface",
                 "passed": True,
                 "verified_controls": ["Primary action"],
-                "frame_readiness": {
-                    "consecutive_complete_frames": 2,
-                    "stable": True,
-                    "max_changed_pixel_ratio": 0.0,
-                    "required_regions": ["Primary action"],
-                    "reference_validated": True,
-                    "reference_comparison_count": 1,
-                    "minimum_reference_edge_recall": 1.0,
-                    "maximum_reference_changed_pixel_ratio": 0.0,
-                    "reference_regions": [
-                        {
-                            "surface_name": "Primary action",
-                            "bounds": [0, 0, 12, 10],
-                            "minimum_required_edge_recall": 0.42,
-                            "maximum_allowed_changed_pixel_ratio": 0.55,
-                            "maximum_allowed_missing_detail_tile_ratio": 0.35,
-                            "minimum_reference_edge_pixels": 4,
-                            "edge_recall": 1.0,
-                            "changed_pixel_ratio": 0.0,
-                            "reference_edge_pixels": 12,
-                            "detail_tile_count": 1,
-                            "missing_detail_tile_ratio": 0.0,
-                        }
-                    ],
-                    "capture_method": "QWidget.grab",
-                },
+                "frame_readiness": stable_frame_readiness("Primary action"),
             }
             for filename in filenames
         },
@@ -1087,32 +1063,7 @@ def _single_surface_payload(
             filename: _surface_contract(
                 filename,
                 widget,
-                frame_readiness={
-                    "consecutive_complete_frames": 2,
-                    "stable": True,
-                    "max_changed_pixel_ratio": 0.0,
-                    "required_regions": ["test surface"],
-                    "reference_validated": True,
-                    "reference_comparison_count": 1,
-                    "minimum_reference_edge_recall": 1.0,
-                    "maximum_reference_changed_pixel_ratio": 0.0,
-                    "reference_regions": [
-                        {
-                            "surface_name": "test surface",
-                            "bounds": [0, 0, 12, 10],
-                            "minimum_required_edge_recall": 0.42,
-                            "maximum_allowed_changed_pixel_ratio": 0.55,
-                            "maximum_allowed_missing_detail_tile_ratio": 0.35,
-                            "minimum_reference_edge_pixels": 4,
-                            "edge_recall": 1.0,
-                            "changed_pixel_ratio": 0.0,
-                            "reference_edge_pixels": 12,
-                            "detail_tile_count": 1,
-                            "missing_detail_tile_ratio": 0.0,
-                        }
-                    ],
-                    "capture_method": "QWidget.grab",
-                },
+                frame_readiness=stable_frame_readiness("test surface"),
             )
         },
         generated_at=generated_at,
@@ -1452,6 +1403,22 @@ def test_app_polish_validator_rejects_stale_source_content(tmp_path) -> None:
 
     assert ok is False
     assert "stale (source_content_digest)" in reason.lower()
+
+
+def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path):
+    now = datetime(2026, 7, 16, 8, 0, tzinfo=UTC)
+    payload, identity = _evidence_payload(tmp_path, generated_at=now)
+    filename = "surface-a.png"
+    path = tmp_path / filename
+    Image.new("RGB", (20, 12), (40, 80, 120)).save(path, format="JPEG")
+    payload["screenshots"][filename] = {
+        **capture_artifacts.inspect_screenshot_artifact(path),
+        "path": filename,
+    }
+
+    ok, reason = _validate_test_evidence(payload, tmp_path, identity, now=now)
+
+    assert not ok and "PNG" in reason
 
 
 def test_app_polish_validator_rejects_tampered_screenshot_bytes(tmp_path) -> None:

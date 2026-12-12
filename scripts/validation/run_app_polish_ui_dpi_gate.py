@@ -171,6 +171,16 @@ def _capture_scale(
             f"App-polish capture failed at {scale:g}x with exit "
             f"{completed.returncode}: {detail}"
         )
+    return read_scale_capture(
+        scale=scale, output_dir=output_dir, source_identity=source_identity
+    )
+
+
+def read_scale_capture(
+    *, scale: float, output_dir: Path, source_identity: Mapping[str, Any]
+) -> dict[str, object]:
+    """Rebuild the scale record from its app-polish manifest and retained PNGs."""
+    scale_dir = output_dir / f"scale-{dpi_scale_label(scale)}"
     evidence = load_app_polish_evidence(scale_dir)
     valid, reason = validate_app_polish_evidence(
         evidence,
@@ -179,6 +189,8 @@ def _capture_scale(
         current_source_identity=source_identity,
         require_complete=False,
     )
+    if valid and evidence.get("source_identity") != source_identity:
+        valid, reason = False, "App-polish capture does not match the DPI checkout."
     environment_record = evidence.get("capture_environment")
     if not isinstance(environment_record, Mapping):
         environment_record = {}
