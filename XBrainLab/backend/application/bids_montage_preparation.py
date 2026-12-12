@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 from XBrainLab.backend.load_data.bids_dataset_index import (
     BidsDatasetIndex,
@@ -460,10 +460,6 @@ def _prepare_one_recording(
     expected_resource_sha256: tuple[str, ...] | None,
 ) -> tuple[RecordingMontagePreparation, bool]:
     recording_path = _canonical_or_lexical(request.recording_path)
-    base = {
-        "recording_path": recording_path,
-        "recording_channel_names": request.channel_names,
-    }
     try:
         resolved = _resolve_resources(
             Path(request.recording_path),
@@ -478,7 +474,8 @@ def _prepare_one_recording(
             )
         return (
             RecordingMontagePreparation(
-                **base,
+                recording_path=recording_path,
+                recording_channel_names=request.channel_names,
                 state="failed",
                 reason=reason,
             ),
@@ -491,7 +488,8 @@ def _prepare_one_recording(
     ):
         return (
             RecordingMontagePreparation(
-                **base,
+                recording_path=recording_path,
+                recording_channel_names=request.channel_names,
                 state="failed",
                 reason=(
                     "BIDS montage resources changed after admission; review the "
@@ -507,7 +505,8 @@ def _prepare_one_recording(
     ):
         return (
             RecordingMontagePreparation(
-                **base,
+                recording_path=recording_path,
+                recording_channel_names=request.channel_names,
                 state="unavailable",
                 reason=resolved.reason,
             ),
@@ -552,7 +551,8 @@ def _prepare_one_recording(
             reason = f"BIDS montage resources could not be parsed: {exc}"
         return (
             RecordingMontagePreparation(
-                **base,
+                recording_path=recording_path,
+                recording_channel_names=request.channel_names,
                 state="unavailable"
                 if isinstance(exc, _MontageUnavailableError)
                 else "failed",
@@ -615,9 +615,14 @@ def _map_recording_electrodes(
     requested = set(requested_names)
     missing = tuple(name for name in requested_names if name not in available)
     unexpected = tuple(name for name in electrode_names if name not in requested)
-    positioned = tuple(
-        row for row in parsed if row.name in requested and row.position_m is not None
-    )
+    positioned: dict[str, tuple[float, float, float]] = {}
+    dimensions: set[MontageCoordinateDimension] = set()
+    for row in parsed:
+        if row.name not in requested or row.position_m is None:
+            continue
+        positioned[row.name] = row.position_m
+        if row.coordinate_dimension is not None:
+            dimensions.add(row.coordinate_dimension)
     if not positioned:
         reason = (
             "BIDS electrode channel mapping does not match any recording EEG channel."
@@ -631,15 +636,7 @@ def _map_recording_electrodes(
             unexpected_channel_names=unexpected,
             reason=reason,
         )
-    positioned_names = {row.name for row in positioned}
-    unpositioned = tuple(
-        name for name in requested_names if name not in positioned_names
-    )
-    dimensions = {
-        row.coordinate_dimension
-        for row in positioned
-        if row.coordinate_dimension is not None
-    }
+    unpositioned = tuple(name for name in requested_names if name not in positioned)
     if len(dimensions) != 1:
         return replace(
             base,
@@ -648,17 +645,16 @@ def _map_recording_electrodes(
             unexpected_channel_names=unexpected,
             reason="BIDS electrode coordinate dimensions are inconsistent.",
         )
-    coordinate_dimension = cast(MontageCoordinateDimension, dimensions.pop())
     return replace(
         base,
         state="ready",
-        channel_names=tuple(row.name for row in positioned),
-        positions_m=tuple(row.position_m for row in positioned),  # type: ignore[arg-type]
+        channel_names=tuple(positioned),
+        positions_m=tuple(positioned.values()),
         unpositioned_channel_names=unpositioned,
         missing_channel_names=missing,
         unexpected_channel_names=unexpected,
         coordinate_units="m",
-        coordinate_dimension=coordinate_dimension,
+        coordinate_dimension=dimensions.pop(),
     )
 
 

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .bids_resources import is_bids_events_file, is_bids_events_name
 from .resource_reader import AdmittedResourceReader
 
 SUPPORTED_EEG_EXTENSIONS = (
@@ -198,7 +199,7 @@ def format_capability(
             "Human-readable text summary detected. XBrainLab keeps it as context "
             "instead of interpreting every line as a label sequence.",
         )
-    if _is_bids_events_file(path):
+    if is_bids_events_file(path):
         return _capability(
             path,
             "BIDS events",
@@ -366,10 +367,11 @@ def _capability(
     }
 
 
-def _is_bids_events_file(path: Path) -> bool:
-    return path.name.lower() == "events.tsv" or path.name.lower().endswith(
-        "_events.tsv"
-    )
+def label_carrier_format(path: Path) -> str:
+    """Describe the parser's label format in preview and post-load plans."""
+    if is_bids_events_name(path.name):
+        return "BIDS events"
+    return path.suffix.lower().lstrip(".").upper() or "Unknown"
 
 
 def is_bids_metadata_table(path: Path) -> bool:

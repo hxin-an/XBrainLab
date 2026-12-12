@@ -17,6 +17,7 @@ from . import bids_dataset_index as bids_index_module
 from .bids_dataset_index import BidsDatasetIndex
 from .bids_resources import (
     bids_events_json_resources_by_carrier,
+    is_bids_events_name,
 )
 from .formats import (
     LABEL_CARRIER_EXTENSIONS,
@@ -685,7 +686,7 @@ def discover_source_preflight_scope(
             external_events_json.get(carrier, ()),
         )
         for carrier in label_carriers
-        if _is_bids_events_file(Path(carrier))
+        if is_bids_events_name(Path(carrier).name)
     }
     source_label_files = [
         carrier for carriers in source_label_carriers.values() for carrier in carriers
@@ -1141,18 +1142,14 @@ def _auto_label_carriers_for_source(
     budget: _ScanBudget,
 ) -> list[Path]:
     if not source_path.is_file():
-        return [
-            item
-            for item in files
-            if _is_label_carrier(item) or _is_bids_events_file(item)
-        ]
+        return [item for item in files if _is_label_carrier(item)]
     source_key = label_mapping_key(source_path)
     candidates: list[Path] = []
     for item in _nearby_label_candidates_for_file(source_path, budget):
         if not item.is_file():
             continue
         resolved = item.resolve()
-        if not (_is_label_carrier(resolved) or _is_bids_events_file(resolved)):
+        if not _is_label_carrier(resolved):
             continue
         if _nearby_label_matches_source(source_key, resolved):
             candidates.append(resolved)
@@ -1233,11 +1230,7 @@ def _label_carriers_from_sources(
             carriers = [item for item in candidates if _is_explicit_label_carrier(item)]
         else:
             folders.append(resolved)
-            carriers = [
-                item
-                for item in candidates
-                if _is_label_carrier(item) or _is_bids_events_file(item)
-            ]
+            carriers = [item for item in candidates if _is_label_carrier(item)]
         if not carriers:
             warnings.append(
                 "Label source did not contain a supported label/event file: "
@@ -1298,10 +1291,6 @@ def _is_explicit_label_carrier(path: Path) -> bool:
     if is_bids_metadata_table(path):
         return False
     return _has_supported_suffix(path, LABEL_CARRIER_EXTENSIONS)
-
-
-def _is_bids_events_file(path: Path) -> bool:
-    return path.name.endswith("_events.tsv") or path.name == "events.tsv"
 
 
 def _provisional_bids_root(

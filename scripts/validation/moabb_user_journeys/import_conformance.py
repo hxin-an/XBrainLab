@@ -10,6 +10,7 @@ import re
 import sys
 from collections import Counter
 from copy import deepcopy
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +50,7 @@ def run_import_case(
         "environment": {
             "python": sys.version,
             "platform": platform.platform(),
-            "mne": mne.__version__,
+            "mne": version("mne"),
         },
     }
     reference_raw = None
@@ -290,7 +291,7 @@ def _bids_root(data_root: Path, case: dict[str, Any]) -> Path:
 
 def _selected_recording(data_root: Path, case: dict[str, Any], root: Path) -> Path:
     selected = resolve_data_path(data_root, _required_text(case, "selected_recording"))
-    if not selected.is_file() or not _is_within(selected, root):
+    if not selected.is_file() or not selected.is_relative_to(root):
         raise ValueError("selected_recording must be a file inside bids_root")
     return selected
 
@@ -658,25 +659,18 @@ def _contained_file(path: Path, root: Path) -> Path:
     if path.is_symlink():
         raise ValueError("catalog symlink paths are not allowed")
     resolved = path.resolve(strict=True)
-    if not _is_within(resolved, root.resolve(strict=True)):
-        raise ValueError("catalog path escapes its declared root")
+    current = root.resolve(strict=True)
+    try:
+        relative = resolved.relative_to(current)
+    except ValueError as exc:
+        raise ValueError("catalog path escapes its declared root") from exc
     if not resolved.is_file() and not resolved.is_dir():
         raise ValueError("catalog path is not a regular file or directory")
-    relative = resolved.relative_to(root.resolve(strict=True))
-    current = root.resolve(strict=True)
     for part in relative.parts:
         current = current / part
         if current.is_symlink():
             raise ValueError("catalog symlink paths are not allowed")
     return resolved
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def _required_text(value: dict[str, Any], key: str) -> str:

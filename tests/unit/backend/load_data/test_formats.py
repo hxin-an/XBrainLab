@@ -7,6 +7,31 @@ from XBrainLab.backend.load_data.formats import (
     SUPPORTED_EEG_EXTENSIONS,
     format_capabilities,
 )
+from XBrainLab.backend.load_data.label_carriers import review_label_carriers
+
+
+@pytest.mark.parametrize(
+    ("filename", "report", "carrier", "time_model", "granularity"),
+    [
+        ("events.tsv", "BIDS events", "BIDS events", "seconds", "event"),
+        ("run_events.tsv", "BIDS events", "BIDS events", "seconds", "event"),
+        ("run_EVENTS.TSV", "BIDS events", "TSV", "sample_index", "trial"),
+        ("myevents.tsv", "CSV / TSV labels", "TSV", "sample_index", "trial"),
+    ],
+)
+def test_events_detection_does_not_imply_bids_timing(
+    tmp_path, filename, report, carrier, time_model, granularity
+):
+    path = tmp_path / filename
+    path.write_text("onset\tsample\ttrial_type\n0.5\t50\tleft\n", encoding="utf-8")
+    assert format_capabilities([path])[0]["format"] == report
+    plan, _, _ = review_label_carriers([str(path)], {})
+    row = plan[0]
+    assert (row["format"], row["time_model"], row["granularity"]) == (
+        carrier,
+        time_model,
+        granularity,
+    )
 
 
 @pytest.mark.parametrize(

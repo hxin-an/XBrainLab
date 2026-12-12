@@ -23,10 +23,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
-from XBrainLab.backend.application.label_resource_admission import (
-    LabelResourceSpec,
-    session_from_resource_preflight,
-)
+from XBrainLab.backend.application.label_resource_admission import admit_label_resources
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import bids as data_interpretation_bids
 from XBrainLab.backend.load_data import (
@@ -36,6 +33,7 @@ from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
     build_interpretation_candidate,
 )
+from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 from XBrainLab.backend.load_data.review import validate_interpretation_candidate
 from XBrainLab.backend.load_data.scan import scan_source_path
 
@@ -1403,7 +1401,7 @@ def test_timestamp_label_apply_uses_per_run_mapping_instead_of_global_mapping(
         },
     )
 
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(path),

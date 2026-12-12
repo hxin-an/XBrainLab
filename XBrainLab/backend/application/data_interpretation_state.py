@@ -23,6 +23,7 @@ from XBrainLab.backend.load_data.event_values import (
     derive_class_views,
     unresolved_values_for_plan,
 )
+from XBrainLab.backend.load_data.formats import label_carrier_format
 from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
 from XBrainLab.backend.load_data.path_identity import (
     deduplicate_resolved_paths,
@@ -1452,7 +1453,7 @@ class DataInterpretationSessionState:
                 )
             item: dict[str, Any] = {
                 "path": carrier,
-                "format": DataInterpretationSessionState._label_carrier_format(carrier),
+                "format": label_carrier_format(Path(carrier)),
                 "selected_target_file": targets[0] if len(targets) == 1 else "",
                 "selected_target_files": targets,
                 "selected_target_event_codes": target_event_codes,
@@ -1702,19 +1703,6 @@ class DataInterpretationSessionState:
         if len(observed) != len(targets) or not observed:
             return {}
         return observed[0] if all(item == observed[0] for item in observed[1:]) else {}
-
-    @staticmethod
-    def _label_carrier_format(path: str) -> str:
-        carrier = Path(path)
-        if carrier.name.endswith("_events.tsv") or carrier.name == "events.tsv":
-            return "BIDS events"
-        suffix = carrier.suffix.casefold()
-        return {
-            ".mat": "MAT",
-            ".csv": "CSV",
-            ".tsv": "TSV",
-            ".txt": "TXT",
-        }.get(suffix, suffix.lstrip(".").upper() or "Unknown")
 
     @staticmethod
     def _merge_label_carrier_plans(

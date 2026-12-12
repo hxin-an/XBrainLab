@@ -575,14 +575,14 @@ def build_bids_dataset_index(
         [str(selection_root), str(root), *budget.traversed_directories]
     )
     identities: list[_IndexedPathIdentity] = []
-    for index, path in enumerate(identity_paths, start=1):
+    for index, identity_path in enumerate(identity_paths, start=1):
         owned_work_checkpoint(
             "Capturing BIDS resource identities",
             completed=index,
             total=max(len(identity_paths), 1),
         )
         try:
-            identities.append(_IndexedPathIdentity.capture(Path(path)))
+            identities.append(_IndexedPathIdentity.capture(Path(identity_path)))
         except OSError:
             completeness = BidsDatasetCompleteness(
                 complete=False,
@@ -591,7 +591,8 @@ def build_bids_dataset_index(
                     dict.fromkeys(
                         [
                             *completeness.blocked_reasons,
-                            f"Indexed BIDS path identity became unavailable: {path}.",
+                            "Indexed BIDS path identity became unavailable: "
+                            f"{identity_path}.",
                         ]
                     )
                 ),

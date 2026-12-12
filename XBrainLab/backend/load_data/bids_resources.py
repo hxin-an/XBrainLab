@@ -31,7 +31,11 @@ BIDS_EVENTS_JSON_READ_BUDGET_BYTES = 1_048_576
 
 def is_bids_events_file(path: Path) -> bool:
     """Return whether a path is a BIDS-style events TSV carrier."""
-    name = path.name.lower()
+    return is_bids_events_name(path.name.lower())
+
+
+def is_bids_events_name(name: str) -> bool:
+    """Match exact names for BIDS timing. Discovery also probes lowercase names."""
     return name == "events.tsv" or name.endswith("_events.tsv")
 
 
@@ -51,7 +55,7 @@ def bids_events_json_candidates(
     if not is_bids_events_file(path):
         return []
     directories = (
-        _bids_inheritance_directories(path.parent, _lexical_path_key(dataset_root))
+        _bids_inheritance_directories(path.parent, lexical_path_identity(dataset_root))
         if dataset_root is not None
         else _bids_inheritance_scope(path)[0]
     )
@@ -70,7 +74,9 @@ def _bids_events_json_candidates_in_directories(
     available: dict[str, list[Path]] = {}
     if indexed_sidecars is not None:
         for sidecar in indexed_sidecars:
-            available.setdefault(_lexical_path_key(sidecar.parent), []).append(sidecar)
+            available.setdefault(lexical_path_identity(sidecar.parent), []).append(
+                sidecar
+            )
     else:
         # Generic/external carriers have no retained BIDS index. Reuse bounded
         # discovery only there; formal BIDS projection supplies its sealed inventory.
@@ -83,7 +89,7 @@ def _bids_events_json_candidates_in_directories(
         if indexed_sidecars is None and scan_budget is not None:
             entries = scan_budget.directory_entries(directory)
         else:
-            entries = available.get(_lexical_path_key(directory), [])
+            entries = available.get(lexical_path_identity(directory), [])
         for candidate in sorted(entries, key=lambda item: item.name.casefold()):
             if not is_bids_events_json_sidecar(candidate) or not all(
                 entities.get(key) == value
@@ -215,23 +221,21 @@ def bids_eeg_json_resources_by_recording(
     if not root_text:
         return {}
     root = Path(root_text)
-    root_key = _lexical_path_key(root)
+    root_key = lexical_path_identity(root)
     available_by_directory: dict[str, list[tuple[str, str]]] = {}
     for raw_path in bids.get("json_sidecar_files", []) or []:
         path = Path(str(raw_path))
         if not _is_bids_eeg_json_sidecar(path):
             continue
-        path_key = _lexical_path_key(path)
-        directory_key = _lexical_path_key(path.parent)
+        path_key = lexical_path_identity(path)
+        directory_key = lexical_path_identity(path.parent)
         available_by_directory.setdefault(directory_key, []).append(
             (path_key, str(path))
         )
     result: dict[str, tuple[str, ...]] = {}
     for eeg_file in selected_eeg_files:
         recording = Path(eeg_file)
-        try:
-            recording.relative_to(root)
-        except ValueError:
+        if not recording.is_relative_to(root):
             continue
         directories = _bids_inheritance_directories(recording.parent, root_key)
         if directories is None:
@@ -244,16 +248,16 @@ def bids_eeg_json_resources_by_recording(
             matching = [
                 (key, path)
                 for key, path in available_by_directory.get(
-                    _lexical_path_key(directory), []
+                    lexical_path_identity(directory), []
                 )
                 if _eeg_sidecar_matches_recording(Path(path), recording)
                 and key not in seen
             ]
-            for key, path in sorted(
+            for key, sidecar in sorted(
                 matching,
                 key=lambda item: _eeg_sidecar_specificity(Path(item[1])),
             ):
-                candidates.append(path)
+                candidates.append(sidecar)
                 seen.add(key)
         result[str(recording)] = tuple(candidates)
     return result
@@ -268,7 +272,7 @@ def _bids_inheritance_directories(
     directory = local_directory
     while True:
         directories.append(directory)
-        if _lexical_path_key(directory) == root_key:
+        if lexical_path_identity(directory) == root_key:
             return directories
         parent = directory.parent
         if parent == directory:
@@ -502,7 +506,7 @@ class BidsEventsJsonReader:
 
     def candidate_paths_for(self, carrier: Path) -> tuple[Path, ...]:
         """Return the admitted inheritance order captured during discovery."""
-        carrier_key = _lexical_path_key(carrier)
+        carrier_key = lexical_path_identity(carrier)
         cached = self.candidates_by_carrier.get(carrier_key)
         if cached is not None:
             candidates = tuple(Path(path) for path in cached)
@@ -520,7 +524,7 @@ class BidsEventsJsonReader:
             )
         by_directory: dict[str, list[Path]] = {}
         for candidate in candidates:
-            by_directory.setdefault(_lexical_path_key(candidate.parent), []).append(
+            by_directory.setdefault(lexical_path_identity(candidate.parent), []).append(
                 candidate
             )
         for matching in by_directory.values():
@@ -728,7 +732,7 @@ class BidsEventsJsonReader:
         return copy.deepcopy(payload)
 
     def _path_key(self, path: Path) -> str:
-        lexical = _lexical_path_key(path)
+        lexical = lexical_path_identity(path)
         return self.canonical_path_aliases.get(lexical) or _path_key(path)
 
     def diagnostics(self) -> dict[str, Any]:
@@ -949,12 +953,8 @@ def _path_key(path: Path) -> str:
     return str(path.expanduser().resolve(strict=False))
 
 
-def _lexical_path_key(path: Path) -> str:
-    return lexical_path_identity(path)
-
-
 def _canonical_path_aliases(paths: Iterable[str]) -> dict[str, str]:
-    return {_lexical_path_key(Path(path)): path for path in paths}
+    return {lexical_path_identity(Path(path)): path for path in paths}
 
 
 def _normalize_candidate_catalog(
@@ -967,7 +967,7 @@ def _normalize_candidate_catalog(
         normalized = tuple(
             candidate for candidate in candidates if candidate in admitted
         )
-        result[_lexical_path_key(Path(carrier))] = normalized
+        result[lexical_path_identity(Path(carrier))] = normalized
     return result
 
 

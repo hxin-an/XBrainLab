@@ -32,6 +32,7 @@ from .bids_resources import (
     BidsEventsJsonReader,
     bids_events_json_candidates,
     bids_events_json_resource_paths,
+    is_bids_events_name,
 )
 from .choices import CARRIER_CHOICE_FIELDS
 from .event_values import (
@@ -39,6 +40,7 @@ from .event_values import (
     class_map_from_value_decisions,
     review_event_values,
 )
+from .formats import label_carrier_format
 from .pairing import LabelPairingResult, resolve_label_file_pairing
 from .parsed_cache import (
     ParsedContentTooLargeError,
@@ -122,28 +124,20 @@ def review_label_carriers(
             if bounds is not None:
                 paired_bounds.setdefault(carrier, set()).add(bounds)
     carrier_sources = dict(carrier_sources or {})
-    label_field_recommendation: dict[str, Any] = {}
-    recommendation_carriers = [
-        carrier
-        for carrier in label_carriers
-        if _is_bids_events_file(Path(carrier))
-        and not str(choices.get(str(carrier), {}).get("label_field") or "").strip()
-    ]
-    if recommend_bids_label_field and recommendation_carriers:
-        recommendation_guard = (
-            resource_reader.guard(
-                recommendation_carriers,
-                purpose="BIDS label-field recommendation preview",
-            )
-            if resource_reader is not None
-            else contextlib.nullcontext()
+    label_field_recommendation = (
+        _bids_label_field_recommendation(
+            [
+                Path(carrier)
+                for carrier in label_carriers
+                if is_bids_events_name(Path(carrier).name)
+                and not str(choices.get(carrier, {}).get("label_field") or "").strip()
+            ],
+            sidecar_reader=sidecar_reader,
+            resource_reader=resource_reader,
         )
-        with recommendation_guard:
-            label_field_recommendation = _bids_label_field_recommendation(
-                recommendation_carriers,
-                choices,
-                sidecar_reader=sidecar_reader,
-            )
+        if recommend_bids_label_field
+        else {}
+    )
     carrier_recommendation = _label_field_recommendation_summary(
         label_field_recommendation
     )
@@ -280,7 +274,8 @@ def _label_carrier_plan_for_path(
 ) -> dict[str, Any]:
     source_path = target_plan["path"]
     carrier_choice = choices.get(source_path, {})
-    fields = _carrier_fields(path)
+    mat = _read_mat_preview(path) if path.suffix.lower() == ".mat" else {}
+    fields = _carrier_fields(path, mat)
     label_candidates = fields.labels
     anchor_candidates = fields.anchors
     time_field_candidates = fields.times
@@ -331,21 +326,21 @@ def _label_carrier_plan_for_path(
     )
     if selected_target_event_codes and selected_anchor in {"", "trial order"}:
         selected_anchor = selected_target_event_codes[0]
-    label_stats = _observed_label_stats(path, selected_label)
+    label_stats = _observed_label_stats(path, selected_label, mat)
     level_suggestions = (
         _bids_event_level_labels(
             path,
             selected_label,
             sidecar_reader=sidecar_reader,
         )
-        if _is_bids_events_file(path)
+        if is_bids_events_name(path.name)
         else {}
     )
     selected_label_field_levels_available = bool(level_suggestions)
     value_review = review_event_values(
         value_counts=label_stats["value_counts"],
         selected_field=selected_label,
-        carrier_format=_label_carrier_format(path),
+        carrier_format=label_carrier_format(path),
         carrier_role=str(carrier_choice.get("role") or "external labels"),
         suggested_names=level_suggestions,
         choices=carrier_choice.get("value_decisions")
@@ -353,12 +348,13 @@ def _label_carrier_plan_for_path(
         else {},
     )
     run_class_map = class_map_from_value_decisions(value_review.decisions)
-    anchor_stats = _observed_field_stats(path, selected_anchor)
-    duration_stats = _observed_field_stats(path, selected_duration)
+    anchor_stats = _observed_field_stats(path, selected_anchor, mat)
+    duration_stats = _observed_field_stats(path, selected_duration, mat)
     event_code_label_counts = _event_code_label_counts(
         path,
         selected_anchor,
         selected_label,
+        mat,
     )
     bids_event_columns = fields.bids_columns
     events_json_sidecar_present = bool(
@@ -378,7 +374,7 @@ def _label_carrier_plan_for_path(
     plan = {
         **target_plan,
         "name": path.name,
-        "format": _label_carrier_format(path),
+        "format": label_carrier_format(path),
         "source_kind": "auto_discovered"
         if source_location in {"", "auto"}
         else "user_added",
@@ -417,9 +413,9 @@ def _label_carrier_plan_for_path(
         "reason": _label_carrier_reason(path, label_candidates, anchor_candidates),
     }
     plan["time_label_preview"] = _time_label_preview(
-        path, plan, bounds=bounds, timing_errors=timing_errors, limit=3
+        path, plan, mat, bounds=bounds, timing_errors=timing_errors, limit=3
     )
-    if recommendation and _is_bids_events_file(path):
+    if recommendation and is_bids_events_name(path.name):
         plan["label_field_recommendation"] = recommendation
     if run_class_map:
         plan["run_class_map"] = run_class_map
@@ -427,44 +423,41 @@ def _label_carrier_plan_for_path(
 
 
 def _bids_label_field_recommendation(
-    label_carriers: list[str],
-    choices: dict[str, dict[str, Any]],
+    automatic_paths: list[Path],
     *,
     sidecar_reader: BidsEventsJsonReader | None,
+    resource_reader: AdmittedResourceReader | None,
 ) -> dict[str, Any]:
-    paths = [Path(carrier) for carrier in label_carriers]
-    paths = [path for path in paths if _is_bids_events_file(path)]
-    if not paths:
-        return {}
-
-    automatic_paths = [
-        path
-        for path in paths
-        if not str(choices.get(str(path), {}).get("label_field") or "").strip()
-    ]
     if not automatic_paths:
         return {}
-
-    reader = sidecar_reader or BidsEventsJsonReader.from_paths(
-        bids_events_json_resource_paths(str(path) for path in automatic_paths),
-    )
-    row_limit = min(
-        BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN,
-        BIDS_LABEL_RECOMMENDATION_TOTAL_ROW_LIMIT // len(automatic_paths),
-    )
-    byte_limit = min(
-        BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN,
-        BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT // len(automatic_paths),
-    )
-    profiles = [
-        _bids_label_field_profile(
-            path,
-            sidecar_reader=reader,
-            row_limit=row_limit,
-            byte_limit=byte_limit,
+    guard = (
+        resource_reader.guard(
+            automatic_paths, purpose="BIDS label-field recommendation preview"
         )
-        for path in automatic_paths
-    ]
+        if resource_reader is not None
+        else contextlib.nullcontext()
+    )
+    with guard:
+        reader = sidecar_reader or BidsEventsJsonReader.from_paths(
+            bids_events_json_resource_paths(str(path) for path in automatic_paths),
+        )
+        row_limit = min(
+            BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN,
+            BIDS_LABEL_RECOMMENDATION_TOTAL_ROW_LIMIT // len(automatic_paths),
+        )
+        byte_limit = min(
+            BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN,
+            BIDS_LABEL_RECOMMENDATION_TOTAL_BYTE_LIMIT // len(automatic_paths),
+        )
+        profiles = [
+            _bids_label_field_profile(
+                path,
+                sidecar_reader=reader,
+                row_limit=row_limit,
+                byte_limit=byte_limit,
+            )
+            for path in automatic_paths
+        ]
     evidence = _aggregate_bids_label_field_evidence(profiles)
     if evidence["row_truncated_run_count"] or evidence["byte_truncated_run_count"]:
         return {}
@@ -615,7 +608,7 @@ def _bids_label_field_profile(
     row_limit: int = BIDS_LABEL_RECOMMENDATION_ROW_LIMIT_PER_RUN,
     byte_limit: int = BIDS_LABEL_RECOMMENDATION_BYTE_LIMIT_PER_RUN,
 ) -> dict[str, Any]:
-    counts = {"trial_type": Counter(), "value": Counter()}
+    counts: dict[str, Counter[str]] = {"trial_type": Counter(), "value": Counter()}
     sampled_row_count = 0
     sampled_byte_count = 0
     byte_truncated = False
@@ -892,21 +885,6 @@ def _ratio(numerator: int, denominator: int) -> float:
     return round(numerator / denominator, 4) if denominator else 0.0
 
 
-def _label_carrier_format(path: Path) -> str:
-    suffix = path.suffix.lower()
-    if _is_bids_events_file(path):
-        return "BIDS events"
-    if suffix == ".mat":
-        return "MAT"
-    if suffix == ".csv":
-        return "CSV"
-    if suffix == ".tsv":
-        return "TSV"
-    if suffix == ".txt":
-        return "TXT"
-    return suffix.lstrip(".").upper() or "Unknown"
-
-
 class _CarrierFields(NamedTuple):
     labels: list[str]
     anchors: list[str]
@@ -916,13 +894,15 @@ class _CarrierFields(NamedTuple):
     bids_columns: list[str]
 
 
-def _carrier_fields(path: Path) -> _CarrierFields:
+def _carrier_fields(path: Path, mat: dict[str, Any]) -> _CarrierFields:
     """Derive all candidate roles from one ordered header or variable list."""
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv"}:
-        return _tabular_fields(_tabular_columns(path), bids=_is_bids_events_file(path))
+        return _tabular_fields(
+            _tabular_columns(path), bids=is_bids_events_name(path.name)
+        )
     if suffix == ".mat":
-        variables = _mat_variables(path)
+        variables = _mat_variables(mat)
 
         def matching(*tokens: str) -> list[str]:
             return [
@@ -1044,9 +1024,7 @@ def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]
 
 
 def _tabular_columns(path: Path) -> list[str]:
-    delimiter = (
-        "\t" if path.suffix.lower() == ".tsv" or _is_bids_events_file(path) else ","
-    )
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     try:
         table = parsed_delimited_table(path, delimiter=delimiter)
         header = table.fieldnames
@@ -1054,7 +1032,7 @@ def _tabular_columns(path: Path) -> list[str]:
         try:
             with path.open("r", encoding="utf-8-sig", newline="") as handle:
                 reader = csv.reader(handle, delimiter=delimiter)
-                header = next(reader, [])
+                header = tuple(next(reader, []))
         except (OSError, UnicodeDecodeError, csv.Error, StopIteration):
             return []
     except (OSError, UnicodeDecodeError, csv.Error, StopIteration):
@@ -1062,33 +1040,38 @@ def _tabular_columns(path: Path) -> list[str]:
     return [str(column).strip() for column in header if str(column).strip()]
 
 
-def _observed_label_stats(path: Path, label_field: str) -> dict[str, Any]:
+def _observed_label_stats(
+    path: Path, label_field: str, mat: dict[str, Any]
+) -> dict[str, Any]:
     if not label_field:
         return {"row_count": 0, "value_counts": {}}
     suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
+    if suffix in {".csv", ".tsv"}:
         return _tabular_label_stats(path, label_field)
     if suffix == ".mat":
-        return _mat_label_stats(path, label_field)
+        return _mat_label_stats(mat, label_field)
     if suffix == ".txt":
         return _text_label_stats(path)
     return {"row_count": 0, "value_counts": {}}
 
 
-def _observed_field_stats(path: Path, field_name: str) -> dict[str, Any]:
+def _observed_field_stats(
+    path: Path, field_name: str, mat: dict[str, Any]
+) -> dict[str, Any]:
     if not field_name or field_name == "trial order":
         return _empty_field_stats()
     suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
+    if suffix in {".csv", ".tsv"}:
         return _tabular_field_stats(path, field_name)
     if suffix == ".mat":
-        return _mat_field_stats(path, field_name)
+        return _field_stats_from_values(_mat_values(mat, field_name))
     return _empty_field_stats()
 
 
 def _time_label_preview(
     path: Path,
     plan: dict[str, Any],
+    mat: dict[str, Any],
     *,
     bounds: set[AdmittedRecordingBounds] | None,
     timing_errors: dict[str, str],
@@ -1104,12 +1087,8 @@ def _time_label_preview(
     if not time_field or not label_field or time_field == "trial order" or limit <= 0:
         return []
     if suffix == ".mat":
-        return _mat_time_label_preview(
-            path,
-            time_field,
-            label_field,
-            limit=limit,
-        )
+        pairs = _mat_label_pairs(mat, time_field, label_field)
+        return [{"time": time, "label": label} for time, label in islice(pairs, limit)]
     return []
 
 
@@ -1117,16 +1096,20 @@ def _event_code_label_counts(
     path: Path,
     event_code_field: str,
     label_field: str,
+    mat: dict[str, Any],
 ) -> dict[str, dict[str, int]]:
     event_code_field = str(event_code_field or "").strip()
     label_field = str(label_field or "").strip()
     if not event_code_field or not label_field or event_code_field == "trial order":
         return {}
     suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
+    if suffix in {".csv", ".tsv"}:
         return _tabular_event_code_label_counts(path, event_code_field, label_field)
     if suffix == ".mat":
-        return _mat_event_code_label_counts(path, event_code_field, label_field)
+        counts: dict[str, Counter[str]] = {}
+        for code, label in _mat_label_pairs(mat, event_code_field, label_field):
+            counts.setdefault(code, Counter())[label] += 1
+        return _nested_counter_dict(counts)
     return {}
 
 
@@ -1135,9 +1118,7 @@ def _tabular_event_code_label_counts(
     event_code_field: str,
     label_field: str,
 ) -> dict[str, dict[str, int]]:
-    delimiter = (
-        "\t" if path.suffix.lower() == ".tsv" or _is_bids_events_file(path) else ","
-    )
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     counts: dict[str, Counter[str]] = {}
     try:
         table = parsed_delimited_table(path, delimiter=delimiter)
@@ -1194,43 +1175,17 @@ def _legacy_tabular_event_code_label_counts(
     return _nested_counter_dict(counts)
 
 
-def _mat_event_code_label_counts(
-    path: Path,
-    event_code_field: str,
-    label_field: str,
-) -> dict[str, dict[str, int]]:
-    try:
-        payload = loadmat(str(path), squeeze_me=True, struct_as_record=False)
-    except Exception:
-        return {}
-    code_value = _mat_variable(payload, event_code_field)
-    label_value = _mat_variable(payload, label_field)
-    if code_value is None or label_value is None:
-        return {}
-    code_array = np.asarray(code_value)
-    label_array = np.asarray(label_value)
-    if (
-        code_array.dtype.names is not None
-        or label_array.dtype.names is not None
-        or object in (code_array.dtype, label_array.dtype)
+def _mat_label_pairs(
+    mat: dict[str, Any], anchor: str, label: str
+) -> Iterable[tuple[str, str]]:
+    # Keep missing values in place until the two columns are paired.
+    for raw_anchor, raw_label in zip(
+        _mat_values(mat, anchor), _mat_values(mat, label), strict=False
     ):
-        return {}
-    counts: dict[str, Counter[str]] = {}
-    for code_item, label_item in zip(
-        code_array.reshape(-1),
-        label_array.reshape(-1),
-        strict=False,
-    ):
-        code = _clean_label_value(
-            code_item.item() if hasattr(code_item, "item") else code_item
-        )
-        label = _clean_label_value(
-            label_item.item() if hasattr(label_item, "item") else label_item
-        )
-        if not code or not label:
-            continue
-        counts.setdefault(code, Counter())[label] += 1
-    return _nested_counter_dict(counts)
+        anchor_text = _clean_label_value(raw_anchor)
+        label_text = _clean_label_value(raw_label)
+        if anchor_text and label_text:
+            yield anchor_text, label_text
 
 
 def _nested_counter_dict(counts: dict[str, Counter[str]]) -> dict[str, dict[str, int]]:
@@ -1309,47 +1264,6 @@ def _tabular_time_label_preview(
         return []
 
 
-def _mat_time_label_preview(
-    path: Path,
-    time_field: str,
-    label_field: str,
-    *,
-    limit: int,
-) -> list[dict[str, str]]:
-    try:
-        payload = loadmat(str(path), squeeze_me=True, struct_as_record=False)
-    except Exception:
-        return []
-    time_value = _mat_variable(payload, time_field)
-    label_value = _mat_variable(payload, label_field)
-    if time_value is None or label_value is None:
-        return []
-    time_array = np.asarray(time_value)
-    label_array = np.asarray(label_value)
-    if (
-        time_array.dtype.names is not None
-        or label_array.dtype.names is not None
-        or object in (time_array.dtype, label_array.dtype)
-    ):
-        return []
-    rows: list[dict[str, str]] = []
-    time_values = time_array.reshape(-1)
-    label_values = label_array.reshape(-1)
-    for time_item, label_item in zip(time_values, label_values, strict=False):
-        time_text = _clean_label_value(
-            time_item.item() if hasattr(time_item, "item") else time_item
-        )
-        label_text = _clean_label_value(
-            label_item.item() if hasattr(label_item, "item") else label_item
-        )
-        if not time_text or not label_text:
-            continue
-        rows.append({"time": time_text, "label": label_text})
-        if len(rows) >= limit:
-            break
-    return rows
-
-
 def _empty_field_stats() -> dict[str, Any]:
     return {
         "row_count": 0,
@@ -1417,22 +1331,6 @@ def _review_external_timestamp(
         )
 
 
-def _mat_field_stats(path: Path, field_name: str) -> dict[str, Any]:
-    try:
-        payload = loadmat(str(path), squeeze_me=True, struct_as_record=False)
-    except Exception:
-        return _empty_field_stats()
-    value = _mat_variable(payload, field_name)
-    if value is None:
-        return _empty_field_stats()
-    array = np.asarray(value)
-    if array.dtype.names is not None or array.dtype == object:
-        return _empty_field_stats()
-    return _field_stats_from_values(
-        item.item() if hasattr(item, "item") else item for item in array.reshape(-1)
-    )
-
-
 def _field_stats_from_values(values: Iterable[Any]) -> dict[str, Any]:
     counts: Counter[str] = Counter()
     numeric_values: list[float] = []
@@ -1469,9 +1367,7 @@ def _numeric_value(value: Any) -> float | None:
 
 
 def _tabular_label_stats(path: Path, label_field: str) -> dict[str, Any]:
-    delimiter = (
-        "\t" if path.suffix.lower() == ".tsv" or _is_bids_events_file(path) else ","
-    )
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     counts: Counter[str] = Counter()
     try:
         table = parsed_delimited_table(path, delimiter=delimiter)
@@ -1496,20 +1392,10 @@ def _tabular_label_stats(path: Path, label_field: str) -> dict[str, Any]:
     return _label_stats_from_counts(counts)
 
 
-def _mat_label_stats(path: Path, label_field: str) -> dict[str, Any]:
-    try:
-        payload = loadmat(str(path), squeeze_me=True, struct_as_record=False)
-    except Exception:
-        return {"row_count": 0, "value_counts": {}}
-    value = _mat_variable(payload, label_field)
-    if value is None:
-        return {"row_count": 0, "value_counts": {}}
-    array = np.asarray(value)
-    if array.dtype.names is not None or array.dtype == object:
-        return {"row_count": 0, "value_counts": {}}
+def _mat_label_stats(mat: dict[str, Any], label_field: str) -> dict[str, Any]:
     counts: Counter[str] = Counter()
-    for item in array.reshape(-1):
-        label = _clean_label_value(item.item() if hasattr(item, "item") else item)
+    for item in _mat_values(mat, label_field):
+        label = _clean_label_value(item)
         if label:
             counts[label] += 1
     return _label_stats_from_counts(counts)
@@ -1609,42 +1495,45 @@ def _clean_label_value(value: Any) -> str:
     return text
 
 
-def _mat_variable(payload: dict[str, Any], label_field: str) -> Any | None:
-    requested = str(label_field).strip()
-    if not requested:
-        return None
-    for key, value in payload.items():
-        if str(key).startswith("__"):
-            continue
-        if key == requested:
-            return value
-    normalized = requested.lower()
-    for key, value in payload.items():
-        if str(key).startswith("__"):
-            continue
-        if str(key).lower() == normalized:
-            return value
-    return None
-
-
-def _mat_variables(path: Path) -> list[str]:
+def _read_mat_preview(path: Path) -> dict[str, Any]:
+    """Read one carrier inside its review guard. Never reuse it for apply."""
     try:
         payload = loadmat(str(path), squeeze_me=True, struct_as_record=False)
     except Exception:
-        return []
+        return {}
+    return {key: value for key, value in payload.items() if not key.startswith("__")}
+
+
+def _mat_values(mat: dict[str, Any], field: str) -> Iterable[Any]:
+    requested = str(field).strip()
+    if not requested:
+        return
+    if requested in mat:
+        value = mat[requested]
+    else:
+        normalized = requested.lower()
+        value = next((v for key, v in mat.items() if key.lower() == normalized), None)
+    if value is None:
+        return
+    array = np.asarray(value)
+    if array.dtype.names is not None or array.dtype == object:
+        return
+    for item in array.reshape(-1):
+        yield item.item() if hasattr(item, "item") else item
+
+
+def _mat_variables(mat: dict[str, Any]) -> list[str]:
     variables: list[str] = []
-    for key, value in payload.items():
-        if str(key).startswith("__"):
-            continue
+    for key, value in mat.items():
         size = getattr(value, "size", 1)
         if isinstance(size, int | float) and size <= 0:
             continue
-        variables.append(str(key))
+        variables.append(key)
     return sorted(variables)
 
 
 def _default_time_model(path: Path, anchor_candidates: list[str]) -> str:
-    if _is_bids_events_file(path):
+    if is_bids_events_name(path.name):
         return "seconds"
     if any("sample" in candidate.lower() for candidate in anchor_candidates):
         return "sample_index"
@@ -1658,7 +1547,7 @@ def _default_time_model(path: Path, anchor_candidates: list[str]) -> str:
 
 
 def _default_granularity(path: Path) -> str:
-    if _is_bids_events_file(path):
+    if is_bids_events_name(path.name):
         return "event"
     if path.suffix.lower() in {".csv", ".tsv", ".mat", ".txt"}:
         return "trial"
@@ -1744,7 +1633,7 @@ def _label_carrier_reason(
     label_candidates: list[str],
     anchor_candidates: list[str],
 ) -> str:
-    carrier_format = _label_carrier_format(path)
+    carrier_format = label_carrier_format(path)
     if label_candidates and anchor_candidates:
         return (
             f"{carrier_format} carrier has candidate label fields and anchors; "
@@ -1761,10 +1650,6 @@ def _label_carrier_reason(
     )
 
 
-def _is_bids_events_file(path: Path) -> bool:
-    return path.name.endswith("_events.tsv") or path.name == "events.tsv"
-
-
 def _label_carrier_warnings(
     path: Path,
     *,
@@ -1776,7 +1661,7 @@ def _label_carrier_warnings(
     selected_label_field: str = "",
     selected_label_field_levels_available: bool | None = None,
 ) -> list[str]:
-    if not _is_bids_events_file(path):
+    if not is_bids_events_name(path.name):
         return []
     warnings: list[str] = []
     sidecar_present = (

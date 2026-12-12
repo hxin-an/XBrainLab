@@ -1,7 +1,10 @@
 import json
-from contextlib import contextmanager
 from pathlib import Path
 
+import pytest
+
+from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.load_data import label_carriers
 from XBrainLab.backend.load_data.bids_resources import (
     BidsEventsJsonReader,
@@ -11,10 +14,10 @@ from XBrainLab.backend.load_data.event_values import (
 )
 from XBrainLab.backend.load_data.label_carriers import (
     _bids_label_field_profile,
-    _bids_label_field_recommendation,
     normalize_label_carrier_choices,
     review_label_carriers,
 )
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 
 def test_label_carrier_plan_uses_user_choices_for_bids_events(tmp_path):
@@ -302,10 +305,18 @@ def test_label_carrier_preserves_column_order_and_distinct_anchor_roles(tmp_path
     assert row["bids_event_columns"] == []
 
 
-def test_label_carrier_plan_exposes_mat_interval_fields(tmp_path):
+def test_mat_interval_preview_reads_once_per_review(tmp_path, monkeypatch):
     import numpy as np
-    from scipy.io import savemat
+    from scipy.io import loadmat, savemat
 
+    reads = 0
+
+    def counted_loadmat(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return loadmat(*args, **kwargs)
+
+    monkeypatch.setattr(label_carriers, "loadmat", counted_loadmat)
     labels = tmp_path / "segments.mat"
     savemat(
         labels,
@@ -328,6 +339,35 @@ def test_label_carrier_plan_exposes_mat_interval_fields(tmp_path):
     assert row["selected_duration_field"] == "duration"
     assert row["placement_method"] == "interval"
     assert row["selected_duration_stats"]["numeric_count"] == 3
+    assert row["selected_anchor_stats"]["max"] == 4
+    assert row["label_value_counts"] == {"1": 2, "2": 1}
+    assert row["event_code_label_counts"] == {
+        "0": {"1": 1},
+        "2": {"2": 1},
+        "4": {"1": 1},
+    }
+    assert row["time_label_preview"] == [
+        {"time": "0", "label": "1"},
+        {"time": "2", "label": "2"},
+        {"time": "4", "label": "1"},
+    ]
+    assert reads == 1
+
+    labels.write_bytes(b"corrupt MAT")
+    choices = {
+        labels.name: {
+            "label_field": "classlabel",
+            "anchor": "onset",
+            "duration_field": "duration",
+        }
+    }
+    [invalid], _, _ = review_label_carriers([str(labels)], choices)
+    assert invalid["label_candidates"] == []
+    assert invalid["label_row_count"] == 0
+    assert invalid["selected_duration_stats"]["numeric_count"] == 0
+    assert invalid["event_code_label_counts"] == {}
+    assert invalid["time_label_preview"] == []
+    assert reads == 2
 
 
 def test_infer_class_map_from_tabular_label_carrier_plan(tmp_path):
@@ -827,30 +867,21 @@ def test_bids_multi_run_recommendation_is_computed_once_per_preview(
         )
         events_files.append(str(events))
 
-    calls = []
+    observed = []
+    profile = label_carriers._bids_label_field_profile
 
-    def recommend_once(paths, choices, *, sidecar_reader):
-        calls.append((tuple(paths), choices, sidecar_reader))
-        return {
-            "field": "trial_type",
-            "source": "bids_multi_run_evidence",
-            "reason": "test recommendation",
-        }
+    def count_profile(path, **kwargs):
+        observed.append(str(path))
+        return profile(path, **kwargs)
 
-    monkeypatch.setattr(
-        label_carriers,
-        "_bids_label_field_recommendation",
-        recommend_once,
-    )
-
+    monkeypatch.setattr(label_carriers, "_bids_label_field_profile", count_profile)
     plan, _, _ = review_label_carriers(
         events_files,
         {},
         recommend_bids_label_field=True,
     )
 
-    assert len(calls) == 1
-    assert calls[0][0] == tuple(events_files)
+    assert observed == events_files
     assert {row["selected_label_field"] for row in plan} == {"trial_type"}
 
 
@@ -864,28 +895,20 @@ def test_bids_recommendation_tsv_reads_enter_admitted_resource_guard(tmp_path):
         )
         events_files.append(str(events))
 
-    class RecordingResourceReader:
-        def __init__(self):
-            self.calls = []
-
-        @contextmanager
-        def guard(self, paths, *, purpose):
-            self.calls.append((tuple(Path(path) for path in paths), purpose))
-            yield
-
-    reader = RecordingResourceReader()
-
-    review_label_carriers(
-        events_files,
-        {},
-        resource_reader=reader,
-        recommend_bids_label_field=True,
+    reader = AdmittedResourceReader.from_resource_preflight(
+        events_files, check_import_resource_preflight(events_files)
     )
+    # The second recording must be checked before either contributes a recommendation.
+    Path(events_files[1]).write_text("unreviewed data", encoding="utf-8")
+    with pytest.raises(PreconditionError) as rejected:
+        review_label_carriers(
+            events_files, {}, resource_reader=reader, recommend_bids_label_field=True
+        )
 
-    assert reader.calls[0] == (
-        tuple(Path(path) for path in events_files),
-        "BIDS label-field recommendation preview",
-    )
+    diagnostics = rejected.value.diagnostics
+    assert diagnostics["code"] == "interpretation_resource_changed_after_admission"
+    assert diagnostics["purpose"] == "BIDS label-field recommendation preview"
+    assert diagnostics["parse_started"] is False
 
 
 def test_bids_recommendation_declines_truncated_total_sample(tmp_path):
@@ -900,13 +923,11 @@ def test_bids_recommendation_declines_truncated_total_sample(tmp_path):
         events.write_text("\n".join(rows) + "\n", encoding="utf-8")
         events_files.append(str(events))
 
-    recommendation = _bids_label_field_recommendation(
-        events_files,
-        {},
-        sidecar_reader=BidsEventsJsonReader.from_paths([]),
+    plan, _, _ = review_label_carriers(
+        events_files, {}, recommend_bids_label_field=True
     )
-
-    assert recommendation == {}
+    assert len(plan) == len(events_files)
+    assert all(not row.get("label_field_recommendation") for row in plan)
 
 
 def test_bids_recommendation_publication_is_linear_and_run_samples_are_bounded(
@@ -1002,9 +1023,14 @@ def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
 
     plan, _, _ = review_label_carriers(
         [str(labels)],
-        {labels.name: {"label_field": "classlabel", "anchor": "cue_onset"}},
+        {labels.name: {"label_field": "classlabel", "anchor": "CUE_ONSET"}},
     )
 
+    assert plan[0]["time_label_preview"] == [
+        {"time": "100", "label": "1"},
+        {"time": "250", "label": "2"},
+        {"time": "550", "label": "2"},
+    ]
     assert derive_class_views(plan)[0] == {
         "1": "1",
         "2": "2",
