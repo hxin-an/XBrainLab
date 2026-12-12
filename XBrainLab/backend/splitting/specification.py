@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .config import DEFAULT_SPLIT_SEED, DataSplitter, DataSplittingConfig
+from .config import DEFAULT_SPLIT_SEED, DataSplitter, DataSplittingConfig, is_split_seed
 from .options import (
     SplitByType,
     SplitUnit,
@@ -105,7 +105,7 @@ class DatasetSplitSpecification:
     seed: int = DEFAULT_SPLIT_SEED
 
     def __post_init__(self) -> None:
-        if type(self.seed) is not int or not 0 <= self.seed < 2**32:
+        if not is_split_seed(self.seed):
             raise ValueError("split seed must be an unsigned 32-bit integer")
         train_type = str(self.train_type).strip()
         if not train_type:

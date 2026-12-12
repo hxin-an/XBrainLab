@@ -1148,7 +1148,9 @@ def estimate_training_resources(
     peak_input_batch_bytes = 0
     peak_validation_batch_bytes = 0
     peak_batch_samples = 0
-    seen_epoch_data: set[int] = set()
+    # Folds share epochs but have independent masks. Keep the owner alive
+    # during this estimate so distinct temporary epochs cannot reuse an id.
+    epoch_sizes: dict[int, tuple[Any, int, int]] = {}
     batch_size = max(_positive_int(getattr(option, "bs", None), default=1), 1)
     repeat_count = max(
         _positive_int(getattr(option, "repeat_num", None), default=1),
@@ -1171,16 +1173,18 @@ def estimate_training_resources(
             args = read_optional_resource_input(epoch_data, "get_model_args")
             if isinstance(args, dict):
                 model_args = dict(args)
-        data = read_optional_resource_input(epoch_data, "get_data")
-        labels = read_optional_resource_input(epoch_data, "get_label_list")
-        data_bytes = _nbytes(data)
-        label_bytes = _nbytes(labels)
-        if id(epoch_data) not in seen_epoch_data:
-            seen_epoch_data.add(id(epoch_data))
-            dataset_bytes += data_bytes + label_bytes
-        n_samples = max(_first_dim(data), 1)
-        class_count = max(class_count, _epoch_class_count(epoch_data, labels))
-        per_sample_gpu_bytes = _per_sample_tensor_bytes(data)
+        key = id(epoch_data)
+        if key not in epoch_sizes:
+            data = read_optional_resource_input(epoch_data, "get_data")
+            labels = read_optional_resource_input(epoch_data, "get_label_list")
+            dataset_bytes += _nbytes(data) + _nbytes(labels)
+            class_count = max(class_count, _epoch_class_count(epoch_data, labels))
+            epoch_sizes[key] = (
+                epoch_data,
+                max(_first_dim(data), 1),
+                _per_sample_tensor_bytes(data),
+            )
+        _, n_samples, per_sample_gpu_bytes = epoch_sizes[key]
         train_count = _mask_count(getattr(dataset, "train_mask", None), n_samples)
         val_count = max(
             _mask_count(getattr(dataset, "val_mask", None), n_samples),
@@ -1752,7 +1756,7 @@ def _per_sample_tensor_bytes(data: Any) -> int:
         except (TypeError, ValueError):
             pass
     n_samples = max(_first_dim(data), 1)
-    return int(_nbytes(data) / n_samples) if n_samples else _nbytes(data)
+    return int(_nbytes(data) / n_samples)
 
 
 def _mask_count(mask: Any, fallback: int) -> int:

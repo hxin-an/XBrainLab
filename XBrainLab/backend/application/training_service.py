@@ -112,14 +112,11 @@ class TrainingCommandService:
 
         option_values = (command.epoch, command.batch_size, command.learning_rate)
         wants_option = (
-            any(value is not None for value in option_values)
+            not command.model_name
             or command.seed is not None
+            or any(value is not None for value in option_values)
         )
-        if wants_option and not all(value is not None for value in option_values):
-            raise PreconditionError(
-                "Training epochs, batch size, and learning rate are required.",
-            )
-        if not command.model_name and not wants_option:
+        if wants_option and any(value is None for value in option_values):
             raise PreconditionError(
                 "Training epochs, batch size, and learning rate are required.",
             )
@@ -137,8 +134,12 @@ class TrainingCommandService:
 
         option: TrainingOption | None = None
         if wants_option:
-            epoch, batch_size, learning_rate = self._normalize_training_numbers(
-                command,
+            training_input = normalize_training_input(
+                {
+                    "epoch": command.epoch,
+                    "batch_size": command.batch_size,
+                    "learning_rate": command.learning_rate,
+                }
             )
             weight_mode = normalize_class_weight_mode(command.class_weight_mode)
             class_identity = None
@@ -160,9 +161,9 @@ class TrainingCommandService:
                 optim_params=dict(command.optimizer_params),
                 use_cpu=use_cpu,
                 gpu_idx=gpu_idx,
-                epoch=epoch,
-                bs=batch_size,
-                lr=learning_rate,
+                epoch=training_input.epoch,
+                bs=training_input.batch_size,
+                lr=training_input.learning_rate,
                 checkpoint_epoch=save_checkpoints_every,
                 evaluation_option=evaluation_option,
                 repeat_num=repeat,
@@ -715,21 +716,3 @@ class TrainingCommandService:
             if normalized in {option.name.lower(), option.value.lower()}:
                 return option
         raise ValueError(f"Unknown training evaluation: {value}")
-
-    @staticmethod
-    def _normalize_training_numbers(
-        command: ConfigureTrainingCommand,
-    ) -> tuple[int, int, float]:
-        training_input = normalize_training_input(
-            {
-                "epoch": command.epoch,
-                "batch_size": command.batch_size,
-                "learning_rate": command.learning_rate,
-            }
-        )
-
-        return (
-            training_input.epoch,
-            training_input.batch_size,
-            training_input.learning_rate,
-        )

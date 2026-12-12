@@ -15,6 +15,11 @@ from .options import (
 DEFAULT_SPLIT_SEED = 42
 
 
+def is_split_seed(value: object) -> bool:
+    """Split seeds are uint32 integers. Reject booleans even though bool extends int."""
+    return type(value) is int and 0 <= value < 2**32
+
+
 class DataSplitter:
     """Configuration for a single data splitting action.
 
@@ -128,7 +133,7 @@ class DataSplittingConfig:
         validate_list_type(val_splitter_list, DataSplitter, "val_splitter_list")
         validate_list_type(test_splitter_list, DataSplitter, "test_splitter_list")
 
-        if type(seed) is not int or not 0 <= seed < 2**32:
+        if not is_split_seed(seed):
             raise ValueError("Split seed must be an unsigned 32-bit integer")
         self.seed = seed
         self.train_type = train_type  # TrainingType

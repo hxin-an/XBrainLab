@@ -1245,7 +1245,10 @@ def test_training_preflight_model_and_dataset_work(
         constructions.append(kwargs)
         return torch.nn.Linear(2, 2)
 
-    dataset = _Dataset(CountingEpoch(np.zeros((10, 2, 5)), np.zeros(10)))
+    epoch = CountingEpoch(np.zeros((10, 2, 5)), np.zeros(10))
+    first, second = _Dataset(epoch), _Dataset(epoch)
+    first.train_mask = [True] * 2 + [False] * 8
+    second.train_mask = [True] * 8 + [False] * 2
     option = SimpleNamespace(use_cpu=use_cpu, gpu_idx=0, bs=4, optim="Adam")
     memory = {
         "available_bytes": 10**12,
@@ -1264,11 +1267,13 @@ def test_training_preflight_model_and_dataset_work(
         resource_guard.ResourceChecker, "get_gpu_vram_status", gpu_memory
     )
     result = resource_guard.check_training_resource_preflight(
-        (item for item in [dataset]), option, ModelHolder(model_factory, {})
+        iter((first, second)), option, ModelHolder(model_factory, {})
     )
 
     assert len(constructions) == expected_estimates
-    assert len(data_reads) == expected_estimates
+    assert len(data_reads) == 1
+    assert result.diagnostics["fold_count"] == 2
+    assert result.diagnostics["peak_input_batch_bytes"] == 4 * 2 * 5 * 4
     assert result.risk_level is resource_guard.ResourceRiskLevel.SAFE
     assert result.diagnostics["model_parameter_bytes"] == 24
     assert result.diagnostics["dataset_bytes"] == 880
