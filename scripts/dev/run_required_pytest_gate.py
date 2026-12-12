@@ -18,6 +18,7 @@ from scripts.dev.pytest_completion_attestation import (
     build_attestation,
     write_attestation,
 )
+from scripts.dev.test_runtime_paths import windows_shard_basetemp
 
 OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER = "optional_public_fixture"
 _CONFIGURABLE_SKIP_MARKERS = (OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER,)
@@ -198,6 +199,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     logical_args = tuple(args)
     pytest_args = list(logical_args)
+    if basetemp := windows_shard_basetemp(args):
+        pytest_args.insert(0, f"--basetemp={basetemp}")
     if faulthandler_timeout is not None:
         pytest_args[:0] = ("-o", f"faulthandler_timeout={faulthandler_timeout}")
     result_path.unlink(missing_ok=True)

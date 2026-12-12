@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import tempfile
+from collections.abc import Sequence
 from hashlib import sha256
 from pathlib import Path
 
@@ -39,9 +40,29 @@ def configure_test_temp_root(repo_root: Path) -> Path:
     return test_temp_root
 
 
+_SHARD_PREFIX = "pytest-run-"
+
+
+def explicit_basetemp(args: Sequence[str]) -> bool:
+    return "--basetemp" in os.environ.get("PYTEST_ADDOPTS", "") or any(
+        arg == "--basetemp" or arg.startswith("--basetemp=") for arg in args
+    )
+
+
+def windows_shard_basetemp(args: Sequence[str]) -> Path | None:
+    """Avoid pytest-of-USERNAME/pytest-N pushing model fixtures past MAX_PATH."""
+    root = os.environ.get("XBRAINLAB_TEST_TMPDIR")
+    if sys.platform != "win32" or not root or explicit_basetemp(args):
+        return None
+    if not Path(root).name.startswith(_SHARD_PREFIX):
+        return None
+    # pytest clears basetemp, so allocate a fresh child, never the shard root.
+    return Path(tempfile.mkdtemp(prefix="", dir=root))
+
+
 def create_owned_pytest_temp_root(test_temp_root: Path) -> Path:
     """Create one runner-owned child root safe to remove after a passed shard."""
-    return Path(tempfile.mkdtemp(prefix="pytest-run-", dir=test_temp_root))
+    return Path(tempfile.mkdtemp(prefix=_SHARD_PREFIX, dir=test_temp_root))
 
 
 def remove_owned_pytest_temp_root(test_temp_root: Path, owned_root: Path) -> None:
@@ -58,7 +79,7 @@ def remove_owned_pytest_temp_root(test_temp_root: Path, owned_root: Path) -> Non
     root = test_temp_root.resolve()
     if owned_root.is_symlink() or owned_root.parent.resolve() != root:
         return
-    if not owned_root.name.startswith("pytest-run-") or not owned_root.is_dir():
+    if not owned_root.name.startswith(_SHARD_PREFIX) or not owned_root.is_dir():
         return
     if (
         getattr(owned_root.lstat(), "st_file_attributes", 0)

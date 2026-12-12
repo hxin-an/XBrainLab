@@ -62,7 +62,11 @@ def test_attested_runner_cleans_only_successful_owned_fake_weight_temp(
     test_file = child_test_project / "test_fake_weight.py"
     test_file.write_text(
         "from pathlib import Path\n"
+        "import os, sys\n"
         "def test_fake_weight(tmp_path):\n"
+        "    if sys.platform == 'win32':\n"
+        "        root = Path(os.environ['XBRAINLAB_TEST_TMPDIR'])\n"
+        "        assert tmp_path.parent.parent == root\n"
         "    (tmp_path / 'fake-weight.bin').write_bytes(b'weight')\n"
         f"    assert {passes!r}\n",
         encoding="utf-8",

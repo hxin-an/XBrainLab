@@ -34,6 +34,7 @@ from scripts.dev.run_required_pytest_gate import OPTIONAL_PUBLIC_FIXTURE_SKIP_MA
 from scripts.dev.test_runtime_paths import (
     configure_test_temp_root,
     create_owned_pytest_temp_root,
+    explicit_basetemp,
     matplotlib_cache_root,
     remove_owned_pytest_temp_root,
 )
@@ -365,13 +366,11 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
     prlimit = shutil.which("prlimit") if os.name == "posix" else None
     cmd = [prlimit, "--core=0", "--", *python_cmd] if prlimit else python_cmd
     print(f"Running: {' '.join(cmd)}")
-    explicit_basetemp = any(
-        argument == "--basetemp" or argument.startswith("--basetemp=")
-        for argument in args
-    )
     test_temp_root = configure_test_temp_root(ROOT)
     owned_temp_root = (
-        None if explicit_basetemp else create_owned_pytest_temp_root(test_temp_root)
+        None
+        if explicit_basetemp(args)
+        else create_owned_pytest_temp_root(test_temp_root)
     )
     environment = _shard_diagnostic_env()
     if owned_temp_root is not None:
