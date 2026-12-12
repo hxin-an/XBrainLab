@@ -690,6 +690,21 @@ class TestSaliencyTopographicMapWidget:
 # ============ Saliency3DPlotWidget ============
 
 
+def _head_scene(plotter):
+    from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
+        Saliency3D,
+    )
+
+    scene = Saliency3D.__new__(Saliency3D)
+    cast(Any, scene).engine = SimpleNamespace(
+        saliency_cap=object(), brain_scaled=object(), scalar_bar_range=[0.0, 1.0]
+    )
+    scene.plotter = plotter
+    scene.chs = []
+    cast(Any, scene).cmap = "coolwarm"
+    return scene
+
+
 class TestSaliency3DPlotWidget:
     def test_prepared_scene_uses_owned_plotter_and_sidebar_toggles(self, qtbot):
         from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
@@ -1309,10 +1324,6 @@ class TestSaliency3DPlotWidget:
     def test_3d_head_plot_keeps_full_pixel_stable_xyz_widget_across_repeated_builds(
         self,
     ):
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
-            Saliency3D,
-        )
-
         class RepresentationStub:
             def __init__(self):
                 self.anchor = ""
@@ -1435,19 +1446,7 @@ class TestSaliency3DPlotWidget:
             def show_bounds(self, *_args, **_kwargs):
                 pass
 
-        saliency = Saliency3D.__new__(Saliency3D)
-        saliency.engine = MagicMock()
-        saliency.engine.saliency = np.zeros((3, 24))
-        saliency.engine.saliency_cap = object()
-        saliency.engine.brain_scaled = object()
-        saliency.engine.scalar_bar_range = [0.0, 1.0]
-        saliency.engine.time_range_seconds = (-0.2, 0.72)
-        saliency.engine.initial_time_seconds = -0.2
-        saliency.plotter = PlotterStub()
-        saliency.show_electrodes = True
-        saliency.show_head = True
-        saliency.chs = []
-        cast(Any, saliency).cmap = "coolwarm"
+        saliency = _head_scene(PlotterStub())
         CameraOrientationWidgetStub.expected_interactor = (
             saliency.plotter.iren.interactor
         )
@@ -1460,55 +1459,22 @@ class TestSaliency3DPlotWidget:
             {"animate": False},
             {"animate": False},
         ]
-        assert [
-            (
-                widget.representation.anchor,
-                widget.representation.size,
-                widget.representation.padding,
-                widget.process_events,
-                widget.keypress_activation,
-                widget.GetInteractor(),
-                widget.parent_renderer,
-                widget.GetDefaultRenderer() is not saliency.plotter.renderer,
-                widget.representation.renderer is widget.GetDefaultRenderer(),
-                widget.representation.build_count,
-                widget.animate,
-                widget.enabled,
-                widget.square_resize_count,
-            )
-            for widget in saliency.plotter.camera_widgets
-        ] == [
-            (
-                "upper-right",
-                (112, 112),
-                (16, 16),
-                False,
-                False,
-                saliency.plotter.iren.interactor,
-                saliency.plotter.renderer,
-                True,
-                True,
-                1,
-                False,
-                True,
-                1,
-            ),
-            (
-                "upper-right",
-                (112, 112),
-                (16, 16),
-                False,
-                False,
-                saliency.plotter.iren.interactor,
-                saliency.plotter.renderer,
-                True,
-                True,
-                1,
-                False,
-                True,
-                1,
-            ),
-        ]
+        assert len(saliency.plotter.camera_widgets) == 2
+        for widget in saliency.plotter.camera_widgets:
+            representation = widget.representation
+            assert representation.anchor == "upper-right"
+            assert representation.size == (112, 112)
+            assert representation.padding == (16, 16)
+            assert not widget.process_events
+            assert not widget.keypress_activation
+            assert widget.GetInteractor() is saliency.plotter.iren.interactor
+            assert widget.parent_renderer is saliency.plotter.renderer
+            assert widget.GetDefaultRenderer() is not saliency.plotter.renderer
+            assert representation.renderer is widget.GetDefaultRenderer()
+            assert representation.build_count == 1
+            assert not widget.animate
+            assert widget.enabled
+            assert widget.square_resize_count == 1
         assert saliency.plotter.clear_camera_widget_calls == 2
         assert saliency.plotter.render_calls == 4
 
@@ -1541,10 +1507,6 @@ class TestSaliency3DPlotWidget:
         qtbot.waitUntil(lambda: scene.refresh_count == 1, timeout=1000)
 
     def test_3d_head_plot_centers_scene_after_adding_meshes(self):
-        from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
-            Saliency3D,
-        )
-
         class CameraStub:
             def __init__(self, calls):
                 self.calls = calls
@@ -1568,7 +1530,7 @@ class TestSaliency3DPlotWidget:
                 self.calls.append(("camera_position", value))
 
             def add_camera_orientation_widget(self, **_kwargs):
-                return MagicMock()
+                raise AssertionError("An orientation widget needs a renderer")
 
             def clear_camera_widgets(self):
                 pass
@@ -1598,21 +1560,12 @@ class TestSaliency3DPlotWidget:
             def show_bounds(self, *_args, **_kwargs):
                 raise AssertionError("3D saliency should not display debug bounds")
 
-        saliency = Saliency3D.__new__(Saliency3D)
-        saliency.engine = MagicMock()
-        saliency.engine.saliency = np.zeros((3, 24))
-        saliency.engine.saliency_cap = object()
-        saliency.engine.brain_scaled = object()
-        saliency.engine.scalar_bar_range = [0.0, 1.0]
-        saliency.plotter = PlotterStub()
-        saliency.show_electrodes = True
-        saliency.show_head = True
-        saliency.chs = []
-        cast(Any, saliency).cmap = "coolwarm"
+        saliency = _head_scene(PlotterStub())
 
         result = saliency.get_3d_head_plot()
 
         assert result is saliency.plotter
+        assert saliency._orientation_widget is None
         calls = saliency.plotter.calls
         first_reset = calls.index(("reset_camera", None))
         assert first_reset > max(

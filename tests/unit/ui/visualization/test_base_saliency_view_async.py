@@ -560,10 +560,12 @@ def test_replace_figure_failure_releases_candidate_and_shows_recovery(
     candidate = Figure()
     candidate.add_subplot(111)
 
-    def fail_canvas(_figure):
-        raise RuntimeError("native canvas construction failed")
+    def fail_timer(_parent):
+        # Matplotlib has already assigned the partially constructed canvas.
+        assert candidate.canvas.figure is candidate
+        raise RuntimeError("native timer construction failed")
 
-    monkeypatch.setattr(base_saliency_view, "FigureCanvas", fail_canvas)
+    monkeypatch.setattr("XBrainLab.ui.core.figure_canvas.QTimer", fail_timer)
     replaced = view._replace_figure(candidate)
 
     assert replaced is False
@@ -594,6 +596,7 @@ def test_replace_figure_install_failure_deletes_candidate_canvas_and_figure(
         return canvas
 
     def fail_fit() -> None:
+        created_canvases[-1].draw_idle()
         raise RuntimeError("native canvas draw failed")
 
     monkeypatch.setattr(base_saliency_view, "FigureCanvas", create_canvas)
@@ -606,6 +609,7 @@ def test_replace_figure_install_failure_deletes_candidate_canvas_and_figure(
     assert view.canvas is original_canvas
     assert len(created_canvases) == 1
     candidate_canvas = created_canvases.pop()
+    assert not candidate_canvas._draw_timer.isActive()
     assert candidate.canvas is None
     assert candidate_canvas.figure is None
     assert candidate.axes == []

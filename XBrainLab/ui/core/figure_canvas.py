@@ -46,8 +46,10 @@ class OwnedDrawFigureCanvas(FigureCanvasQTAgg):
                 logger.exception("Qt figure canvas redraw failed")
 
     def cancel_pending_draw(self) -> None:
-        if not sip.isdeleted(self._draw_timer):
-            self._draw_timer.stop()
+        # Matplotlib attaches the canvas to its figure before QTimer is built.
+        timer = getattr(self, "_draw_timer", None)
+        if timer is not None and not sip.isdeleted(timer):
+            timer.stop()
             with suppress(TypeError, RuntimeError):
-                self._draw_timer.timeout.disconnect(self._draw_idle)
+                timer.timeout.disconnect(self._draw_idle)
         self._draw_pending = False

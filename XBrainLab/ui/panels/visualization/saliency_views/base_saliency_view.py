@@ -60,20 +60,28 @@ class SaliencyViewUnavailableError(ValueError):
     """Controlled, user-facing saliency readiness message."""
 
 
+def _dispose_canvas(canvas: QWidget) -> None:
+    """Stop queued draws before the figure is unlinked and Qt deletes the widget."""
+    cancel = getattr(canvas, "cancel_pending_draw", None)
+    if callable(cancel):
+        cancel()
+    elif hasattr(canvas, "_draw_pending"):
+        cast(Any, canvas)._draw_pending = False
+    with suppress(RuntimeError):
+        canvas.hide()
+        canvas.close()
+        canvas.setParent(None)
+    with suppress(RuntimeError):
+        canvas.deleteLater()
+
+
 def _dispose_figure(figure: Figure | None) -> None:
     """Release a Matplotlib figure and break its canvas reference cycle."""
     if figure is None:
         return
     canvas = getattr(figure, "canvas", None)
     if isinstance(canvas, QWidget):
-        widget_canvas = cast(QWidget, canvas)
-        if hasattr(widget_canvas, "_draw_pending"):
-            cast(Any, widget_canvas)._draw_pending = False
-        with suppress(RuntimeError):
-            widget_canvas.hide()
-            widget_canvas.close()
-            widget_canvas.setParent(None)
-            widget_canvas.deleteLater()
+        _dispose_canvas(cast(QWidget, canvas))
     with suppress(Exception):
         plt.close(figure)
     with suppress(Exception):
@@ -287,13 +295,7 @@ class _NativePlotCleanupOwner(QObject):
         if figure is not None:
             _dispose_figure(figure)
         elif canvas is not None:
-            if hasattr(canvas, "_draw_pending"):
-                cast(Any, canvas)._draw_pending = False
-            with suppress(RuntimeError):
-                canvas.hide()
-                canvas.close()
-                canvas.setParent(None)
-                canvas.deleteLater()
+            _dispose_canvas(canvas)
         self._state.finalized = True
         self._on_finalized(self)
         _ACTIVE_NATIVE_PLOT_CLEANUP_OWNERS.discard(self)
@@ -849,13 +851,14 @@ class BaseSaliencyView(QWidget):
         self.main_layout.setContentsMargins(0, 0, 0, 0)
 
         # 1. Matplotlib Canvas (Default, subclasses can override)
-        self.fig: Figure | None = Figure(figsize=(5, 4), dpi=100)
-        self.canvas: FigureCanvas | None = FigureCanvas(self.fig)
+        figure = Figure(figsize=(5, 4), dpi=100)
+        self.fig: Figure | None = figure
+        self.canvas: FigureCanvas | None = FigureCanvas(figure)
 
         # Apply Theme
-        Theme.apply_matplotlib_dark_theme(self.fig)
-        axis = self.fig.add_subplot(111)
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=axis)
+        Theme.apply_matplotlib_dark_theme(figure)
+        axis = figure.add_subplot(111)
+        Theme.apply_matplotlib_dark_theme(figure, ax=axis)
         axis.text(
             0.5,
             0.5,
@@ -1036,31 +1039,17 @@ class BaseSaliencyView(QWidget):
             "Recompute saliency before opening a multi-class view."
         )
 
-    def _close_current_figure(self) -> None:
-        figure = self.fig
-        self.fig = None
+    def _release_plot(self, canvas: FigureCanvas | None, figure: Figure | None) -> None:
+        if canvas is not None:
+            with suppress(RuntimeError):
+                area = self._canvas_scroll_area
+                if area is None:
+                    self.main_layout.removeWidget(canvas)
+                elif area.widget() is canvas:
+                    area.takeWidget()
+            _dispose_canvas(canvas)
+            _disconnect_figure_canvas(figure, canvas)
         _dispose_figure(figure)
-
-    def _release_canvas(self) -> None:
-        if self.canvas is None:
-            return
-        canvas = self.canvas
-        figure = self.fig
-        self.canvas = None
-        if hasattr(canvas, "_draw_pending"):
-            canvas._draw_pending = False
-        with suppress(RuntimeError):
-            if self._canvas_scroll_area is not None:
-                self._canvas_scroll_area.takeWidget()
-            else:
-                self.main_layout.removeWidget(canvas)
-        with suppress(RuntimeError):
-            canvas.hide()
-            canvas.close()
-            canvas.setParent(None)
-        _disconnect_figure_canvas(figure, canvas)
-        with suppress(RuntimeError):
-            canvas.deleteLater()
 
     def _replace_figure(self, figure: Figure) -> bool:
         """Install one worker Figure transactionally on the GUI thread."""
@@ -1068,22 +1057,17 @@ class BaseSaliencyView(QWidget):
             _dispose_figure(figure)
             return False
 
-        candidate_canvas: FigureCanvas | None = None
         try:
             Theme.apply_matplotlib_dark_theme(figure)
-            candidate_canvas = FigureCanvas(figure)
+            installed_canvas = FigureCanvas(figure)
         except Exception as exc:
             logger.error("Could not create the saliency Qt canvas: %s", exc)
-            if candidate_canvas is not None:
-                self._dispose_candidate_canvas(candidate_canvas, figure)
-            else:
-                _dispose_figure(figure)
+            _dispose_figure(figure)
             self._display_error(SALIENCY_RENDER_FAILED_TEXT)
             return False
 
         old_figure = self.fig
         old_canvas = self.canvas
-        installed_canvas = cast(FigureCanvas, candidate_canvas)
         self.fig = figure
         self.canvas = installed_canvas
         try:
@@ -1103,13 +1087,13 @@ class BaseSaliencyView(QWidget):
             logger.error("Could not install the saliency Qt canvas: %s", exc)
             self.fig = old_figure
             self.canvas = old_canvas
-            self._dispose_candidate_canvas(installed_canvas, figure)
+            self._release_plot(installed_canvas, figure)
             if self._canvas_scroll_area is not None and old_canvas is not None:
                 self._canvas_scroll_area.setWidget(old_canvas)
             self._display_error(SALIENCY_RENDER_FAILED_TEXT)
             return False
 
-        self._release_previous_plot(old_canvas, old_figure)
+        self._release_plot(old_canvas, old_figure)
         self._install_canvas_interactions(installed_canvas)
         self.error_label.hide()
         return True
@@ -1206,43 +1190,6 @@ class BaseSaliencyView(QWidget):
     def _on_canvas_release(self, _event: Event) -> None:
         self._pan_state = None
 
-    def _dispose_candidate_canvas(
-        self,
-        canvas: FigureCanvas,
-        figure: Figure,
-    ) -> None:
-        with suppress(RuntimeError):
-            if self._canvas_scroll_area is not None:
-                self._canvas_scroll_area.takeWidget()
-            else:
-                self.main_layout.removeWidget(canvas)
-            canvas.hide()
-            canvas.close()
-            canvas.setParent(None)
-        _disconnect_figure_canvas(figure, canvas)
-        with suppress(RuntimeError):
-            canvas.deleteLater()
-        _dispose_figure(figure)
-
-    def _release_previous_plot(
-        self,
-        canvas: FigureCanvas | None,
-        figure: Figure | None,
-    ) -> None:
-        if canvas is not None:
-            if hasattr(canvas, "_draw_pending"):
-                canvas._draw_pending = False
-            if self._canvas_scroll_area is None:
-                self.main_layout.removeWidget(canvas)
-            with suppress(RuntimeError):
-                canvas.hide()
-                canvas.close()
-                canvas.setParent(None)
-            _disconnect_figure_canvas(figure, canvas)
-            with suppress(RuntimeError):
-                canvas.deleteLater()
-        _dispose_figure(figure)
-
     def _fit_current_figure(self) -> None:
         if self.fig is None or self.canvas is None:
             return
@@ -1296,8 +1243,10 @@ class BaseSaliencyView(QWidget):
         if not self._is_current_render_request(request):
             return
         if request.publication_generation is None:
-            self._release_canvas()
-            self._close_current_figure()
+            canvas, figure = self.canvas, self.fig
+            self.canvas = None
+            self.fig = None
+            self._release_plot(canvas, figure)
         if self.canvas is None:
             self._display_message("Rendering saliency...")
 
