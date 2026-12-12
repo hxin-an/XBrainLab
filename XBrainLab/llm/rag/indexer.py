@@ -21,15 +21,13 @@ try:
     from langchain_qdrant import Qdrant as _Qdrant
     from qdrant_client.http import models as _rest
 except ImportError:
-    _Document = None
-    _Qdrant = None
-    _rest = None
-
-# Keep these runtime names patchable for dependency-isolation tests while
-# preventing optional-import unions from leaking into the typed API.
-Document: Any = _Document
-Qdrant: Any = _Qdrant
-rest: Any = _rest
+    Document: Any = None
+    Qdrant: Any = None
+    rest: Any = None
+else:
+    Document = _Document
+    Qdrant = _Qdrant
+    rest = _rest
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +51,7 @@ class RAGIndexer:
         self.embeddings = embeddings
         self.client = client
 
-    def load_gold_set(self, json_path: str) -> list[_DocumentLike]:
+    def load_gold_set(self, json_path: str | None = None) -> list[_DocumentLike]:
         """Parses a gold-set JSON file into LangChain Documents.
 
         Each entry in the JSON array is expected to have an ``input``
@@ -62,7 +60,8 @@ class RAGIndexer:
         metadata).
 
         Args:
-            json_path: Path to the gold-set JSON file.
+            json_path: Explicit input for standalone tools. The retriever always
+                uses the default digest-verified bundled corpus.
 
         Returns:
             A list of ``Document`` objects ready for indexing.
@@ -71,12 +70,11 @@ class RAGIndexer:
             Exception: If the JSON file cannot be read or parsed.
 
         """
-        try:
+        if json_path is None:
+            data = json.loads(RAGConfig.verified_gold_set())
+        else:
             with open(json_path, encoding="utf-8") as f:
                 data = json.load(f)
-        except Exception as e:
-            logger.error("Failed to load gold set: %s", e)
-            raise
 
         docs = []
         for item in data:
@@ -91,7 +89,7 @@ class RAGIndexer:
                     Document(page_content=metadata["source_text"], metadata=metadata)
                 )
 
-        logger.info("Loaded %s documents from %s", len(docs), json_path)
+        logger.info("Loaded %s gold-set documents", len(docs))
         return docs
 
     def index_data(self, docs: list[_DocumentLike]) -> bool:

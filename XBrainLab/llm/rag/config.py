@@ -88,13 +88,21 @@ class RAGConfig:
         return Path(__file__).resolve().parent / "data" / "gold_set.json"
 
     @classmethod
+    def verified_gold_set(cls) -> bytes:
+        """Return the same bytes checked against the reviewed digest."""
+        payload = cls.get_gold_set_path().read_bytes()
+        if hashlib.sha256(payload).hexdigest() != cls.GOLD_SET_SHA256:
+            raise ValueError("Bundled gold set failed integrity verification.")
+        return payload
+
+    @classmethod
     def gold_set_integrity_ok(cls) -> bool:
         """Return whether the bundled corpus matches its reviewed digest."""
         try:
-            digest = hashlib.sha256(cls.get_gold_set_path().read_bytes()).hexdigest()
-        except OSError:
+            cls.verified_gold_set()
+        except (OSError, ValueError):
             return False
-        return digest == cls.GOLD_SET_SHA256
+        return True
 
     @classmethod
     def expected_index_manifest(

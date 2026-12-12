@@ -55,6 +55,7 @@ class BM25Index:
         self._tf: list[Counter] = []  # per-doc term freq
         self._df: Counter = Counter()  # document freq
         self._dl: list[int] = []  # doc lengths
+        self._total_tokens = 0
         self.avg_dl: float = 0.0
         self.doc_count: int = 0
 
@@ -76,7 +77,8 @@ class BM25Index:
         for term in tf:
             self._df[term] += 1
         self.doc_count = len(self._docs)
-        self.avg_dl = sum(self._dl) / self.doc_count if self.doc_count else 0
+        self._total_tokens += len(tokens)
+        self.avg_dl = self._total_tokens / self.doc_count
 
     def build_from_json(self, json_path: str | Path):
         """Bulk-loads documents from a gold-set JSON file.

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import time
@@ -9,27 +10,20 @@ import pytest
 
 from XBrainLab.llm.rag.bm25 import BM25Index
 from XBrainLab.llm.rag.config import RAGConfig
+from XBrainLab.llm.rag.indexer import RAGIndexer
 from XBrainLab.llm.rag.retriever import RAGRetriever
 
 
 @pytest.fixture
 def mock_retriever():
-    with (
-        patch("langchain_huggingface.HuggingFaceEmbeddings"),
-        patch("qdrant_client.QdrantClient") as mock_client_cls,
-        patch("langchain_qdrant.Qdrant"),
-        patch.object(RAGRetriever, "_auto_initialize", return_value=MagicMock()),
-        patch.object(RAGRetriever, "_build_bm25_index", return_value=BM25Index()),
-        patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
-    ):
-        # Setup mock client to pass info check
-        # self.client.get_collections().collections
-        mock_instance = mock_client_cls.return_value
-        mock_instance.get_collections.return_value.collections = []
-
-        retriever = RAGRetriever()
-        retriever.initialize()
-        return retriever
+    """Query-only tests supply deterministic hits without a model or disk index."""
+    retriever = RAGRetriever()
+    retriever.client = MagicMock()
+    retriever.embeddings = MagicMock()
+    retriever.bm25_index = BM25Index()
+    retriever.is_initialized = True
+    yield retriever
+    retriever.close()
 
 
 def _metadata(example_id, action="start_training", text="Start training now."):
@@ -87,6 +81,47 @@ def test_get_similar_examples_empty(mock_retriever):
     assert result == ""
 
 
+def test_indexes_share_one_verified_corpus_even_when_file_is_replaced(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "gold_set.json"
+    first = json.loads(RAGConfig.get_gold_set_path().read_bytes())[0]
+    payload = json.dumps([first]).encode()
+    path.write_bytes(payload)
+    monkeypatch.setattr(RAGConfig, "get_gold_set_path", lambda: path)
+    monkeypatch.setattr(
+        RAGConfig, "GOLD_SET_SHA256", hashlib.sha256(payload).hexdigest()
+    )
+    monkeypatch.setattr(RAGConfig, "embedding_cache_ready", lambda: True)
+    dense = []
+
+    def replace_after_index(_self, docs):
+        dense.extend(doc.page_content for doc in docs)
+        path.write_bytes(b"[]")
+
+    monkeypatch.setattr(RAGIndexer, "index_data", replace_after_index)
+    monkeypatch.setattr(RAGRetriever, "_create_embeddings", lambda self: object())
+    monkeypatch.setattr(RAGRetriever, "_create_client", lambda self: MagicMock())
+    retriever = RAGRetriever()
+    try:
+        retriever.initialize()
+        assert retriever.is_initialized
+        assert dense == [first["input"]]
+        assert retriever.bm25_index.doc_count == len(dense)
+        assert retriever.bm25_index.query(first["input"])[0][1] == first["id"]
+    finally:
+        retriever.close()
+
+    changed = RAGRetriever()
+    try:
+        changed.initialize()
+        assert not changed.is_initialized
+        assert changed.bm25_index is None
+        assert dense == [first["input"]]
+    finally:
+        changed.close()
+
+
 @pytest.mark.parametrize("dense_only", [False, True])
 def test_sparse_failure_is_not_misreported_as_successful_hybrid(dense_only):
     client = MagicMock()
@@ -94,8 +129,10 @@ def test_sparse_failure_is_not_misreported_as_successful_hybrid(dense_only):
         patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
         patch.object(RAGRetriever, "_create_embeddings", return_value=MagicMock()),
         patch.object(RAGRetriever, "_create_client", return_value=client),
-        patch.object(RAGRetriever, "_auto_initialize", return_value=MagicMock()),
-        patch.object(RAGRetriever, "_build_bm25_index", return_value=None) as sparse,
+        patch.object(RAGIndexer, "index_data"),
+        patch.object(
+            BM25Index, "add_document", side_effect=RuntimeError("sparse failed")
+        ) as sparse,
     ):
         retriever = RAGRetriever(dense_only=dense_only)
         retriever.initialize()
@@ -105,7 +142,7 @@ def test_sparse_failure_is_not_misreported_as_successful_hybrid(dense_only):
                 assert retriever.is_initialized
                 assert retriever.bm25_index is None
             else:
-                sparse.assert_called_once_with()
+                sparse.assert_called_once()
                 assert not retriever.is_initialized
                 client.close.assert_called_once_with()
         finally:
@@ -322,8 +359,8 @@ def test_initialize_failure_remains_unavailable_and_closes_created_client(
     )
     monkeypatch.setattr(retriever, "_create_client", MagicMock(return_value=client))
     monkeypatch.setattr(
-        retriever,
-        "_auto_initialize",
+        RAGIndexer,
+        "index_data",
         MagicMock(side_effect=RuntimeError("index inspection failed")),
     )
 
@@ -331,7 +368,7 @@ def test_initialize_failure_remains_unavailable_and_closes_created_client(
 
     assert retriever.is_initialized is False
     assert retriever.client is None
-    assert retriever.vectorstore is None
+    assert retriever.bm25_index is None
     assert retriever.embeddings is None
     assert retriever.get_similar_examples("inspect the dataset") == ""
     client.close.assert_called_once_with()
@@ -380,8 +417,7 @@ def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
     with (
         patch("langchain_huggingface.HuggingFaceEmbeddings"),
         patch("qdrant_client.QdrantClient", _FakeClient),
-        patch("langchain_qdrant.Qdrant", return_value=object()),
-        patch.object(RAGRetriever, "_build_bm25_index", return_value=BM25Index()),
+        patch.object(RAGIndexer, "index_data"),
         patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
     ):
         init_thread = threading.Thread(target=retriever.initialize)
@@ -396,7 +432,7 @@ def test_close_fences_in_flight_initialize_and_prevents_resource_republish():
     assert created_clients
     assert created_clients[0].closed
     assert retriever.client is None
-    assert retriever.vectorstore is None
+    assert retriever.bm25_index is None
     assert retriever.embeddings is None
     assert retriever.is_initialized is False
     assert retriever.get_similar_examples("query") == ""
@@ -423,9 +459,7 @@ def test_concurrent_initialize_has_single_initializer():
     with (
         patch("langchain_huggingface.HuggingFaceEmbeddings", _fake_embeddings),
         patch("qdrant_client.QdrantClient") as mock_client_cls,
-        patch("langchain_qdrant.Qdrant", return_value=object()),
-        patch.object(RAGRetriever, "_auto_initialize", return_value=object()),
-        patch.object(RAGRetriever, "_build_bm25_index", return_value=BM25Index()),
+        patch.object(RAGIndexer, "index_data"),
         patch.object(RAGConfig, "embedding_cache_ready", return_value=True),
     ):
         mock_client_cls.return_value.get_collections.return_value.collections = []

@@ -25,7 +25,6 @@ from XBrainLab.llm.agent.decision_contract import MODEL_RESPONSE_TOOL_NAME
 
 if TYPE_CHECKING:
     from langchain_huggingface import HuggingFaceEmbeddings
-    from langchain_qdrant import Qdrant
     from qdrant_client import QdrantClient
 
 from .bm25 import BM25Index
@@ -59,7 +58,6 @@ class RAGRetriever:
 
     Attributes:
         client: The ``QdrantClient`` instance (``None`` until initialized).
-        vectorstore: The LangChain ``Qdrant`` vectorstore wrapper.
         embeddings: The HuggingFace embedding model.
         is_initialized: Whether initialization has completed successfully.
         bm25_index: In-memory BM25 index for keyword scoring.
@@ -72,7 +70,6 @@ class RAGRetriever:
         if type(dense_only) is not bool:
             raise ValueError("dense_only must be a boolean")
         self.client: QdrantClient | None = None
-        self.vectorstore: Qdrant | None = None
         self.embeddings: HuggingFaceEmbeddings | None = None
         self.is_initialized = False
         self._lifecycle = threading.Condition(threading.Lock())
@@ -101,27 +98,12 @@ class RAGRetriever:
             return
 
         local_client: QdrantClient | None = None
-        local_embeddings: HuggingFaceEmbeddings | None = None
-        local_vectorstore: Qdrant | None = None
-        local_bm25_index: BM25Index | None = None
         try:
             logger.info("Initializing RAGRetriever...")
             local_embeddings = self._create_embeddings()
             local_client = self._create_client()
 
-            local_vectorstore = self._auto_initialize(
-                local_client,
-                local_embeddings,
-            )
-            self._require_verified_vectorstore(local_vectorstore)
-            if not self.dense_only:
-                local_bm25_index = self._build_bm25_index()
-                if local_bm25_index is None:
-                    # Keep resource cleanup in the initialization failure path.
-                    raise RuntimeError(  # noqa: TRY301
-                        "Hybrid retrieval requires a valid BM25 index"
-                    )
-
+            local_bm25_index = self._initialize_indexes(local_client, local_embeddings)
         except Exception as e:
             logger.error("Failed to init RAGRetriever: %s", e)
             self._finish_initialize_failed()
@@ -139,7 +121,6 @@ class RAGRetriever:
 
             self.embeddings = local_embeddings
             self.client = local_client
-            self.vectorstore = local_vectorstore
             self.bm25_index = local_bm25_index
             self.is_initialized = True
             self._initializing = False
@@ -150,11 +131,6 @@ class RAGRetriever:
             "RAGRetriever initialized (dense_only=%s).",
             self.dense_only,
         )
-
-    @staticmethod
-    def _require_verified_vectorstore(vectorstore: Qdrant | None) -> None:
-        if vectorstore is None:
-            raise RuntimeError("The local RAG index could not be verified.")
 
     def _begin_initialize(self) -> bool:
         """Reserve the single initializer slot unless closed or ready."""
@@ -172,7 +148,6 @@ class RAGRetriever:
         with self._lifecycle:
             if not self._closed:
                 self.client = None
-                self.vectorstore = None
                 self.embeddings = None
                 self.bm25_index = None
                 self.is_initialized = False
@@ -198,76 +173,30 @@ class RAGRetriever:
 
         return QdrantClient(path=RAGConfig.get_storage_path())
 
-    @staticmethod
-    def _create_vectorstore(
-        client: QdrantClient,
-        embeddings: HuggingFaceEmbeddings,
-    ) -> Qdrant:
-        from langchain_qdrant import Qdrant
-
-        return Qdrant(
-            client=client,
-            collection_name=RAGConfig.COLLECTION_NAME,
-            embeddings=embeddings,
-        )
-
-    def _auto_initialize(
+    def _initialize_indexes(
         self,
         client: QdrantClient,
         embeddings: HuggingFaceEmbeddings,
-    ) -> Qdrant | None:
-        """Auto-indexes from the bundled ``gold_set.json`` via RAGIndexer.
-
-        Looks for the gold-set file at ``rag/data/gold_set.json`` and
-        delegates indexing to ``RAGIndexer``.
-        """
+    ) -> BM25Index | None:
+        """Build both branches from the same verified, validated examples."""
         from .indexer import RAGIndexer
 
-        gold_set_path = RAGConfig.get_gold_set_path()
-        if not RAGConfig.gold_set_integrity_ok():
-            logger.warning("Gold set not found: %s", gold_set_path)
-            return None
+        indexer = RAGIndexer(client=client, embeddings=embeddings)
+        docs = indexer.load_gold_set()
+        if not docs:
+            raise RuntimeError("The local RAG corpus has no valid examples.")
 
-        try:
-            logger.info("Delegating auto-initialization to RAGIndexer...")
-            indexer = RAGIndexer(
-                client=client,
-                embeddings=embeddings,
-            )
-            docs = indexer.load_gold_set(str(gold_set_path))
-            if docs:
-                indexer.index_data(docs)
-                vectorstore = self._create_vectorstore(
-                    client,
-                    embeddings,
-                )
-                return vectorstore
-        except Exception as e:
-            logger.error("RAG auto-init failed: %s", e)
-        return None
+        sparse = None
+        if not self.dense_only:
+            sparse = BM25Index()
+            for doc in docs:
+                metadata = dict(doc.metadata)
+                # Only Qdrant needs this derived filter field.
+                metadata.pop("decision_name", None)
+                sparse.add_document(str(metadata["id"]), doc.page_content, metadata)
 
-    def _build_bm25_index(self) -> BM25Index | None:
-        """Builds the in-memory BM25 index from the bundled gold-set.
-
-        Failure leaves hybrid initialization unavailable, never silently labelled
-        as a successful hybrid run. Explicit dense-only mode skips this build.
-        """
-        from pathlib import Path
-
-        gold_set_path = Path(__file__).parent / "data" / "gold_set.json"
-        if not gold_set_path.exists():
-            logger.warning("BM25: gold set not found — hybrid disabled.")
-            return None
-
-        try:
-            idx = BM25Index()
-            idx.build_from_json(gold_set_path)
-            logger.info("BM25 index ready (%d docs).", idx.doc_count)
-        except Exception as e:
-            logger.error("BM25 index build failed: %s", e)
-            return None
-        else:
-            return idx
+        indexer.index_data(docs)
+        return sparse
 
     def close(self) -> None:
         """Closes the Qdrant client connection and releases resources."""
@@ -276,7 +205,6 @@ class RAGRetriever:
             self._closed = True
             client = self.client
             self.client = None
-            self.vectorstore = None
             self.embeddings = None
             self.bm25_index = None
             self.is_initialized = False
