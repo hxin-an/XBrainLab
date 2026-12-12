@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -18,7 +19,9 @@ from tests.unit.backend.application.application_test_support import (
     _use_test_raw_factory,
 )
 from tests.unit.backend.application.preprocess_test_support import (
+    _apply_reviewed_epoch_fixture,
     _minimal_raw,
+    _write_reviewed_epoch_fixture,
 )
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -42,7 +45,6 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
 from XBrainLab.backend.dataset.recording import Raw
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 
@@ -104,6 +106,22 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     assert result.state.interpretation.has_applied_interpretation is False
 
 
+def _review_replacement(service: ApplicationService, eeg_path: Path) -> str:
+    assert service.execute(ScanSourceCommand(source_path=str(eeg_path.parent))).ok
+    preview = service.execute(
+        PreviewInterpretationCommand(
+            choices={
+                "selected_eeg_files": [str(eeg_path)],
+                "skip_labels": True,
+            }
+        )
+    )
+    assert preview.ok
+    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
+    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    return candidate_id
+
+
 def test_apply_retirement_failure_restores_pipeline_and_training_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -137,6 +155,8 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     assert saved.ok
     interpretation = service.interpretation
     previous_recipe = interpretation.state.checkpoint_session_state().recipe.to_dict()
+    replay = interpretation.state.import_replay_source()
+    assert replay is not None
     previous_interpretation_id = applied.state.interpretation.latest_interpretation_id
     trainer = Trainer([])
     history_holder = MagicMock(name="completed_apply_training_history")
@@ -144,17 +164,7 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     study.training_manager.trainer = trainer
     # This fixture injects completed history directly; publish it before review.
     service.get_state()
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            }
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, eeg_path)
     pipeline_before = service.pipeline_transaction.capture()
     publication_before = service.get_view_publication()
     # Exercise the transaction invariant independently of today's capability
@@ -195,6 +205,8 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     assert study.training_manager.trainer is trainer
     assert trainer.get_training_plan_holders() == [history_holder]
     assert result.state.interpretation.has_applied_interpretation is True
+    assert result.state.interpretation.latest_candidate_id == candidate_id
+    assert interpretation.state.import_replay_source() == replay
     assert result.state.interpretation.latest_interpretation_id == (
         previous_interpretation_id
     )
@@ -217,63 +229,39 @@ def test_apply_retirement_failure_restores_pipeline_and_training_history(
     assert publication_after.training_history == publication_before.training_history
 
 
+@pytest.mark.parametrize("previously_applied", [False, True])
 def test_apply_stale_training_boundary_preserves_newer_training_truth(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    previously_applied: bool,
+    request: pytest.FixtureRequest,
 ) -> None:
-    source_dir = tmp_path / "apply-stale-training"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    eeg_path.write_bytes(b"reviewed EEG identity")
-    study = Study()
-    previous_raw = _minimal_raw(tmp_path / "previous.fif")
-    study.set_loaded_data_list([previous_raw], force_update=True)
-    previous_trainer = Trainer([])
-    replacement_trainer = Trainer([])
-    study.training_manager.trainer = previous_trainer
-    service = ApplicationService(study)
-    _use_test_raw_factory(service, _minimal_raw(eeg_path))
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            }
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    study = service.study
+    if previously_applied:
+        previous = tmp_path / "previous_raw.fif"
+        _write_reviewed_epoch_fixture(previous)
+        _apply_reviewed_epoch_fixture(service, previous)
+    eeg_path = tmp_path / "replacement_raw.fif"
+    _write_reviewed_epoch_fixture(eeg_path)
+    candidate_id = _review_replacement(service, eeg_path)
     pipeline_before = service.pipeline_transaction.capture()
-    # Exercise the transaction invariant independently of today's capability
-    # and raw-admission policies, which both block replacement after trainer
-    # creation before the prepared commit contract is reached.
-    monkeypatch.setattr(service, "_ensure_command_allowed", lambda *_args: None)
-    monkeypatch.setattr(
-        service.pipeline_transaction,
-        "begin_raw_replacement",
-        service.pipeline_transaction.begin_downstream_replacement,
-    )
-    restore_training = MagicMock(
-        side_effect=AssertionError("stale boundary must not restore old training"),
-    )
-    monkeypatch.setattr(
-        study.training_manager,
-        "restore_startup_rollback_snapshot",
-        restore_training,
-    )
+    session = service.interpretation.state
+    review = session.snapshot()
+    replay = session.import_replay_source()
+    assert (replay is not None) == previously_applied
+    replacement_trainer = Trainer([])
+    owner = study.training_manager
+    commit = owner.commit_pipeline_replacement
 
-    def _replace_training_then_reject(expected, *, publish) -> bool:
-        del expected, publish
-        study.training_manager.trainer = replacement_trainer
-        raise StaleTrainingPipelineMutationError
+    def _replace_training_then_commit(expected, *, publish) -> bool:
+        owner.trainer = replacement_trainer
+        return commit(expected, publish=publish)
 
     monkeypatch.setattr(
-        study.training_manager,
-        "commit_pipeline_replacement",
-        _replace_training_then_reject,
+        owner, "commit_pipeline_replacement", _replace_training_then_commit
     )
-
     result = service.execute(
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     )
@@ -281,11 +269,14 @@ def test_apply_stale_training_boundary_preserves_newer_training_truth(
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
     assert result.diagnostics["code"] == "training_pipeline_boundary_changed"
+    assert result.diagnostics["state_preserved"] is True
     assert service.pipeline_transaction.capture() == pipeline_before
-    assert study.training_manager.trainer is replacement_trainer
+    assert owner.trainer is replacement_trainer
     assert result.state.training.has_trainer is True
-    assert result.state.interpretation.has_applied_interpretation is False
-    restore_training.assert_not_called()
+    assert session.snapshot().latest_candidate_id == candidate_id
+    assert session.snapshot() == review
+    assert session.import_replay_source() == replay
+    assert result.state.interpretation == review
 
 
 def test_apply_base_exception_survives_best_effort_rollback_failure(
@@ -304,17 +295,7 @@ def test_apply_base_exception_survives_best_effort_rollback_failure(
     study.set_loaded_data_list([previous_raw], force_update=True)
     service = ApplicationService(study)
     _use_test_raw_factory(service, _minimal_raw(eeg_path))
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            }
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, eeg_path)
     pipeline_before = service.pipeline_transaction.capture()
     restore_training = MagicMock(
         side_effect=RuntimeError("training rollback failed"),
@@ -348,10 +329,9 @@ def test_apply_base_exception_survives_best_effort_rollback_failure(
     assert service.get_state().interpretation.has_applied_interpretation is False
 
 
-def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
+def _review_two_recordings(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[ApplicationService, ApplyInterpretationCommand, list[Path]]:
     source_dir = tmp_path / "reviewed"
     source_dir.mkdir()
     recording_paths = [
@@ -367,12 +347,6 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     study = Study()
     study.set_loaded_data_list([old_raw], force_update=True)
     service = ApplicationService(study)
-    publications = []
-    service.subscribe(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        publications.append,
-    )
-
     assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
     preview = service.execute(
         PreviewInterpretationCommand(
@@ -385,51 +359,75 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     assert preview.ok
     candidate_id = preview.diagnostics["candidate"]["candidate_id"]
     assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
-    before_apply = service.get_view_publication()
-    assert service._last_error is None
+    return (
+        service,
+        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
+        recording_paths,
+    )
 
-    second_load_started = Event()
-    release_second_load = Event()
+
+@contextmanager
+def _pause_second_recording(
+    service: ApplicationService, command: ApplyInterpretationCommand
+):
+    """Keep the real apply in flight, releasing its worker even on assertion failure."""
+    started = Event()
+    release = Event()
     load_count = 0
 
-    class _BlockingFactory:
-        @staticmethod
-        def load(path: str) -> Raw:
-            nonlocal load_count
-            load_count += 1
-            if load_count == 2:
-                second_load_started.set()
-                assert release_second_load.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return _minimal_raw(Path(path))
+    def read_recording(path: str) -> Raw:
+        nonlocal load_count
+        load_count += 1
+        if load_count == 2:
+            started.set()
+            assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        return _minimal_raw(Path(path))
 
-    service.dataset._read_recording = _BlockingFactory.load
-    command = ApplyInterpretationCommand(
-        candidate_id=candidate_id,
-        confirmed=True,
-    )
+    service.dataset._read_recording = read_recording
     operation = service.begin_owned_operation(command)
     results: list[CommandResult] = []
     worker = Thread(
         target=lambda: results.append(
             service.execute(command, operation_id=operation.operation_id)
         ),
-        name="apply-interpretation-cancel",
+        name="apply-interpretation-second-recording",
     )
-    publications_before_apply = len(publications)
-
     worker.start()
-    assert second_load_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    progress_during_second_load = service.get_owned_operation(operation.operation_id)
-    command_lock_available = service._command_lock.acquire(blocking=False)
-    if command_lock_available:
-        service._command_lock.release()
-    started_at = time.monotonic()
-    cancelled = service.cancel_owned_operation(operation.operation_id)
-    cancel_elapsed = time.monotonic() - started_at
-    release_second_load.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
+    try:
+        assert started.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        yield operation, results
+    finally:
+        release.set()
+        worker.join(timeout=THREAD_WATCHDOG_SECONDS)
     assert not worker.is_alive()
+
+
+def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, command, recording_paths = _review_two_recordings(tmp_path)
+    study = service.study
+    old_raw = study.data_manager.loaded_data_list[0]
+    candidate_id = command.candidate_id
+    publications = []
+    service.subscribe(
+        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+        publications.append,
+    )
+
+    before_apply = service.get_view_publication()
+    assert service._last_error is None
+    with _pause_second_recording(service, command) as (operation, results):
+        progress_during_second_load = service.get_owned_operation(
+            operation.operation_id
+        )
+        command_lock_available = service._command_lock.acquire(blocking=False)
+        if command_lock_available:
+            service._command_lock.release()
+        started_at = time.monotonic()
+        cancelled = service.cancel_owned_operation(operation.operation_id)
+        cancel_elapsed = time.monotonic() - started_at
     assert command_lock_available is True
     assert cancelled is True
     assert cancel_elapsed < 0.1
@@ -460,7 +458,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     assert cancelled_publication == before_apply
     assert all(
         not publication.state.interpretation.has_applied_interpretation
-        for publication in publications[publications_before_apply:]
+        for publication in publications
     )
 
     interpretation = service.interpretation
@@ -511,7 +509,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     assert commit_cancelled_publication.state == before_apply.state
     assert all(
         not publication.state.interpretation.has_applied_interpretation
-        for publication in publications[publications_before_apply:]
+        for publication in publications
     )
 
     monkeypatch.setattr(
@@ -538,74 +536,15 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
 def test_apply_interpretation_rejects_preparation_staled_by_concurrent_mutation(
     tmp_path: Path,
 ) -> None:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    recording_paths = [
-        source_dir / "subject01_run1.fif",
-        source_dir / "subject01_run2.fif",
-    ]
-    for path in recording_paths:
-        path.write_bytes(b"reviewed EEG identity")
-    old_path = tmp_path / "previous.fif"
-    old_path.write_bytes(b"previous EEG identity")
-    old_raw = _minimal_raw(old_path)
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
-
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path) for path in recording_paths],
-                "skip_labels": True,
-            },
-        )
-    )
-    assert preview.ok
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
-
-    second_load_started = Event()
-    release_second_load = Event()
-    load_count = 0
-
-    class _BlockingFactory:
-        @staticmethod
-        def load(path: str) -> Raw:
-            nonlocal load_count
-            load_count += 1
-            if load_count == 2:
-                second_load_started.set()
-                assert release_second_load.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return _minimal_raw(Path(path))
-
-    service.dataset._read_recording = _BlockingFactory.load
-    command = ApplyInterpretationCommand(
-        candidate_id=candidate_id,
-        confirmed=True,
-    )
-    operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
-        name="apply-interpretation-stale-prepare",
-    )
-
-    worker.start()
-    assert second_load_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert service._command_lock.acquire(blocking=False) is True
-    service._command_lock.release()
-    concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-    assert concurrent.ok
-    concurrent_raw = study.data_manager.loaded_data_list[0]
-    assert concurrent_raw.get_subject_name() == "S99"
-    release_second_load.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
+    service, command, _paths = _review_two_recordings(tmp_path)
+    study = service.study
+    with _pause_second_recording(service, command) as (operation, results):
+        assert service._command_lock.acquire(blocking=False) is True
+        service._command_lock.release()
+        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
+        assert concurrent.ok
+        concurrent_raw = study.data_manager.loaded_data_list[0]
+        assert concurrent_raw.get_subject_name() == "S99"
     assert len(results) == 1
     stale = results[0]
     assert stale.failed

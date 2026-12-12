@@ -114,9 +114,8 @@ def test_discovery_commit_publishes_prepared_state_without_commit_time_copy(
     assert service.state.snapshot().has_scan_result is True
 
 
-def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def prepared_discovery(tmp_path: Path):
     eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
     eeg_path.write_bytes(b"stable EEG header")
     service, _dataset = _service()
@@ -129,6 +128,13 @@ def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
         ),
     )
     prepared = service.prepare_interpretation_discovery(plan)
+    return service, prepared
+
+
+def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
+    prepared_discovery,
+):
+    service, prepared = prepared_discovery
     service.commit_prepared_interpretation_discovery(prepared)
     committed = service.state.checkpoint_session_state()
 
@@ -139,20 +145,9 @@ def test_discovery_prepared_state_is_one_shot_without_second_live_mutation(
 
 
 def test_discovery_commit_validates_cache_payload_before_live_publication(
-    tmp_path: Path,
-) -> None:
-    eeg_path = tmp_path / "sub-01_task-mi_raw.fif"
-    eeg_path.write_bytes(b"stable EEG header")
-    service, _dataset = _service()
-    plan = service.begin_interpretation_discovery(
-        ScanSourceCommand(source_path=str(eeg_path)),
-        application_boundary=PreparedCommandBoundary(
-            publication_generation=0,
-            publication_revision=0,
-            state=ApplicationStateSnapshot.empty(),
-        ),
-    )
-    prepared = service.prepare_interpretation_discovery(plan)
+    prepared_discovery,
+):
+    service, prepared = prepared_discovery
     malformed = replace(
         prepared,
         safe_preview_admissions=(([], object()),),

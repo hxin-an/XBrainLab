@@ -290,7 +290,7 @@ def choices_from_import_recipe(recipe: ImportRecipe) -> dict[str, Any]:
     if include_label_choices and recipe.excluded_label_carriers:
         choices["excluded_label_carriers"] = list(recipe.excluded_label_carriers)
     required_label_carriers = (
-        _required_label_carriers_from_recipe(recipe) if include_label_choices else []
+        required_label_carriers_from_recipe(recipe) if include_label_choices else []
     )
     if required_label_carriers:
         choices["required_label_carriers"] = required_label_carriers
@@ -320,13 +320,14 @@ def choices_from_import_recipe(recipe: ImportRecipe) -> dict[str, Any]:
     return choices
 
 
-def _required_label_carriers_from_recipe(recipe: ImportRecipe) -> list[str]:
+def required_label_carriers_from_recipe(recipe: ImportRecipe | None) -> list[str]:
+    """Read persisted carrier and plan identities together for replay and review."""
     carriers: list[str] = []
-    for value in recipe.label_carriers:
-        text = str(value).strip()
+    for value in getattr(recipe, "label_carriers", []):
+        text = str(value or "").strip()
         if text and text not in carriers:
             carriers.append(text)
-    for item in recipe.label_carrier_plan:
+    for item in getattr(recipe, "label_carrier_plan", []):
         if not isinstance(item, dict):
             continue
         text = str(item.get("path") or "").strip()

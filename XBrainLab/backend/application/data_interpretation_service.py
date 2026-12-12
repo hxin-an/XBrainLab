@@ -32,6 +32,7 @@ from XBrainLab.backend.load_data.candidate import (
     InterpretationResourceScope,
     build_interpretation_candidate,
     resolve_interpretation_resource_scope,
+    selected_eeg_paths,
 )
 from XBrainLab.backend.load_data.content_identity import (
     assert_review_content_unchanged,
@@ -94,6 +95,7 @@ from .data_interpretation_discovery_preparation import (
 )
 from .data_interpretation_state import (
     DataInterpretationSessionState,
+    InterpretationSessionCheckpoint,
     StagedInterpretationSessionState,
 )
 from .errors import (
@@ -507,19 +509,21 @@ class DataInterpretationCommandService:
         scan = self.state.resolve_scan(command.scan_id)
         replace_scan = False
         preserve_discovery_scan = False
-        selected_eeg_files = self._explicit_selected_eeg_files(command.choices)
+        selected_eeg_files = {
+            str(Path(path).expanduser().resolve(strict=False))
+            for path in selected_eeg_paths(command.choices).values()
+        }
         scanned_eeg_files = {
             str(Path(path).expanduser().resolve(strict=False))
-            for path in list(getattr(scan, "eeg_files", []) or [])
+            for path in scan.eeg_files
         }
-        selected_scope_changed = any(
-            str(Path(path).expanduser().resolve(strict=False)) not in scanned_eeg_files
-            for path in selected_eeg_files
-        )
+        selected_scope_changed = not selected_eeg_files.issubset(scanned_eeg_files)
         if not bool(scan.bids.get("metadata_materialized")) or selected_scope_changed:
-            preserve_discovery_scan = self._preview_narrows_discovered_scope(
-                scan,
-                command.choices,
+            # Keep discovery available when the preview selects a subset.
+            preserve_discovery_scan = bool(
+                selected_eeg_files
+                and scanned_eeg_files
+                and selected_eeg_files != scanned_eeg_files
             )
             cached_materialization = self._materialize_cached_bids_scan(
                 scan=scan,
@@ -830,22 +834,25 @@ class DataInterpretationCommandService:
         )
         assert_source_file_boundaries_current(prepared.source_files)
         owned_work_commit_boundary("Committing interpreted dataset")
-        rollback_state = StagedInterpretationSessionState(
-            self.state.stage_session_state()
-        )
+        rollback_state: InterpretationSessionCheckpoint | None = None
 
         def publish() -> None:
+            nonlocal rollback_state
             self.dataset.commit_prepared_import(prepared.dataset)
-            self.state.publish_staged_session_state(prepared.take_staged_state())
+            rollback_state = self.state.publish_staged_session_state(
+                prepared.take_staged_state()
+            )
+
+        def restore_session() -> None:
+            if rollback_state is not None:
+                self.state.publish_staged_session_state(rollback_state)
 
         trainer_retired = transaction.commit_pipeline_replacement(
             plan.training,
             publish=publish,
             training_snapshot=plan.training_startup_snapshot,
             pipeline_snapshot=plan.pipeline_snapshot,
-            restore_session=lambda: self.state.publish_staged_session_state(
-                rollback_state.take()
-            ),
+            restore_session=restore_session,
         )
         applied_payload = self.state.resolve_applied_interpretation().to_dict()
         label_message = ""
@@ -1488,7 +1495,7 @@ class DataInterpretationCommandService:
         additional_admission_paths: list[str] | None = None,
     ) -> tuple[Any, _PreviewResourceAdmission]:
         """Admit scan payloads and metadata before BIDS tables are parsed."""
-        selected_eeg_files = self._explicit_selected_eeg_files(choices)
+        selected_eeg_files = list(selected_eeg_paths(choices).values())
         if str(source_hint).strip().lower() == "file" and selected_eeg_files:
             scope = discover_explicit_file_preflight_scope(
                 source_path=source_path,
@@ -1562,51 +1569,11 @@ class DataInterpretationCommandService:
         return scan, materialized_admission
 
     @staticmethod
-    def _explicit_selected_eeg_files(choices: dict[str, Any]) -> list[str]:
-        """Return selected EEG paths after applying an optional recipe remap."""
-        raw_selected = choices.get(
-            "eeg_files",
-            choices.get("selected_eeg_files", []),
-        )
-        if not isinstance(raw_selected, (list, tuple)):
-            return []
-        raw_remap = choices.get("eeg_file_remap")
-        remap = raw_remap if isinstance(raw_remap, dict) else {}
-        selected: list[str] = []
-        for value in raw_selected:
-            source = str(value).strip()
-            if not source:
-                continue
-            target = str(remap.get(source, source)).strip()
-            if target and target not in selected:
-                selected.append(target)
-        return selected
-
-    @staticmethod
     def _selected_bids_subjects(choices: dict[str, Any]) -> list[str]:
         raw_subjects = choices.get("selected_bids_subjects", [])
         if not isinstance(raw_subjects, (list, tuple)):
             return []
         return [str(value).strip() for value in raw_subjects if str(value).strip()]
-
-    @classmethod
-    def _preview_narrows_discovered_scope(
-        cls,
-        scan: Any,
-        choices: dict[str, Any],
-    ) -> bool:
-        """Keep the full discovery scope available when a preview selects a subset."""
-        if not cls._explicit_selected_eeg_files(choices):
-            return False
-        discovered_files = {
-            str(Path(path).expanduser().resolve(strict=False))
-            for path in list(getattr(scan, "eeg_files", []) or [])
-        }
-        selected_files = {
-            str(Path(path).expanduser().resolve(strict=False))
-            for path in cls._explicit_selected_eeg_files(choices)
-        }
-        return bool(discovered_files and selected_files != discovered_files)
 
     @staticmethod
     def _candidate_resource_paths(candidate: InterpretationCandidate) -> list[str]:

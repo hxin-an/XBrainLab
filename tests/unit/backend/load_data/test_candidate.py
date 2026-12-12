@@ -1261,6 +1261,22 @@ def test_duplicate_basename_required_label_carrier_requires_explicit_remap(
         for reason in candidate.blocked_reasons
     )
 
+    optional = build_interpretation_candidate(
+        candidate_id="candidate-optional",
+        scan=scan,
+        choices={
+            "required_label_carriers": [str(second)],
+            "excluded_label_carriers": [str(first)],
+            "label_carrier_choices": {
+                str(first): {"label_field": "other"},
+                str(second): {"label_field": "trial_type"},
+            },
+        },
+    )
+    assert optional.label_carriers == [str(second)]
+    assert optional.label_carrier_plan[0]["selected_label_field"] == "trial_type"
+    assert not any("Saved label/event" in reason for reason in optional.blocked_reasons)
+
 
 def test_resource_scope_includes_referenced_eeglab_external_data(tmp_path: Path):
     from scipy.io import savemat
@@ -1709,7 +1725,10 @@ def test_build_interpretation_candidate_skip_labels_suppresses_external_carriers
     assert "choices:label_carriers" not in candidate.recipe_trace
 
 
-def test_build_interpretation_candidate_remaps_saved_label_carrier_choices(tmp_path):
+@pytest.mark.parametrize("basename", [False, True])
+def test_build_interpretation_candidate_remaps_saved_label_carrier_choices(
+    tmp_path, basename
+):
     original = tmp_path / "original_events.tsv"
     renamed = tmp_path / "renamed_events.tsv"
     renamed.write_text(
@@ -1727,7 +1746,7 @@ def test_build_interpretation_candidate_remaps_saved_label_carrier_choices(tmp_p
             "recipe_id": "recipe-1",
             "required_label_carriers": [str(original)],
             "label_carrier_remap": {
-                str(original): str(renamed),
+                original.name if basename else str(original): str(renamed),
             },
             "label_carrier_choices": {
                 str(original): {
@@ -2063,17 +2082,10 @@ def test_build_interpretation_candidate_blocks_missing_event_order_target(
     )
 
 
-def test_build_interpretation_candidate_reviews_event_code_placement(
-    tmp_path,
-    monkeypatch,
-):
+def _review_event_code_table(tmp_path, monkeypatch, *, rows, counts):
     labels = tmp_path / "labels.tsv"
-    labels.write_text(
-        "event_code\tcondition\n11\tleft\n12\tright\n",
-        encoding="utf-8",
-    )
-    stub_internal_event_counts(monkeypatch, {"11": 2, "12": 1})
-
+    labels.write_text("event_code\tcondition\n" + rows, encoding="utf-8")
+    stub_internal_event_counts(monkeypatch, counts)
     candidate = build_interpretation_candidate(
         candidate_id="candidate-1",
         scan=_scan(
@@ -2092,7 +2104,19 @@ def test_build_interpretation_candidate_reviews_event_code_placement(
         },
     )
 
-    review = candidate.label_carrier_plan[0]["placement_review"]
+    return candidate.label_carrier_plan[0]["placement_review"]
+
+
+def test_build_interpretation_candidate_reviews_event_code_placement(
+    tmp_path,
+    monkeypatch,
+):
+    review = _review_event_code_table(
+        tmp_path,
+        monkeypatch,
+        rows="11\tleft\n12\tright\n",
+        counts={"11": 2, "12": 1},
+    )
 
     assert review["method"] == "event_code"
     assert review["status"] == "ready"
@@ -2127,32 +2151,12 @@ def test_build_interpretation_candidate_flags_repeated_event_code_rows(
     tmp_path,
     monkeypatch,
 ):
-    labels = tmp_path / "labels.tsv"
-    labels.write_text(
-        "event_code\tcondition\n11\tleft\n12\tright\n11\tleft\n",
-        encoding="utf-8",
+    review = _review_event_code_table(
+        tmp_path,
+        monkeypatch,
+        rows="11\tleft\n12\tright\n11\tleft\n",
+        counts={"11": 2, "12": 1},
     )
-    stub_internal_event_counts(monkeypatch, {"11": 2, "12": 1})
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=["/data/session.edf"],
-            label_carriers=[str(labels)],
-            bids={"is_bids": False, "events_files": []},
-        ),
-        choices={
-            "label_carrier_choices": {
-                str(labels): {
-                    "label_field": "condition",
-                    "anchor": "event_code",
-                    "placement_method": "event_code",
-                }
-            }
-        },
-    )
-
-    review = candidate.label_carrier_plan[0]["placement_review"]
 
     assert review["status"] == "needs_review"
     assert review["duplicate_codes"] == ["11"]
@@ -2166,32 +2170,12 @@ def test_build_interpretation_candidate_flags_conflicting_event_code_labels(
     tmp_path,
     monkeypatch,
 ):
-    labels = tmp_path / "labels.tsv"
-    labels.write_text(
-        "event_code\tcondition\n11\tleft\n11\tright\n",
-        encoding="utf-8",
+    review = _review_event_code_table(
+        tmp_path,
+        monkeypatch,
+        rows="11\tleft\n11\tright\n",
+        counts={"11": 2},
     )
-    stub_internal_event_counts(monkeypatch, {"11": 2})
-
-    candidate = build_interpretation_candidate(
-        candidate_id="candidate-1",
-        scan=_scan(
-            eeg_files=["/data/session.edf"],
-            label_carriers=[str(labels)],
-            bids={"is_bids": False, "events_files": []},
-        ),
-        choices={
-            "label_carrier_choices": {
-                str(labels): {
-                    "label_field": "condition",
-                    "anchor": "event_code",
-                    "placement_method": "event_code",
-                }
-            }
-        },
-    )
-
-    review = candidate.label_carrier_plan[0]["placement_review"]
 
     assert review["status"] == "needs_review"
     assert review["conflict_codes"] == ["11"]

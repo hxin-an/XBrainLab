@@ -278,6 +278,30 @@ def test_label_carrier_plan_does_not_treat_trial_column_as_eeg_event(tmp_path):
     assert row["selected_target_event_codes"] == []
 
 
+def test_label_carrier_preserves_column_order_and_distinct_anchor_roles(tmp_path):
+    labels = tmp_path / "labels.csv"
+    labels.write_text(
+        "Notes,SAMPLE_INDEX,Trigger,Label,Onset,Trial,Duration,Code\n"
+        "run1,10,31,left,0,1,1,11\nrun2,20,32,right,1,2,1,12\n",
+        encoding="utf-8",
+    )
+
+    [row], _, _ = review_label_carriers([str(labels)], {})
+
+    assert row["label_candidates"] == [
+        "Label",
+        "Code",
+        "Notes",
+        "SAMPLE_INDEX",
+        "Trigger",
+    ]
+    assert row["anchor_candidates"] == ["Onset", "Trial"]
+    assert row["time_field_candidates"] == ["SAMPLE_INDEX", "Onset", "Trial"]
+    assert row["event_code_candidates"] == ["Trigger", "Code"]
+    assert row["duration_candidates"] == ["Duration"]
+    assert row["bids_event_columns"] == []
+
+
 def test_label_carrier_plan_exposes_mat_interval_fields(tmp_path):
     import numpy as np
     from scipy.io import savemat
@@ -288,6 +312,8 @@ def test_label_carrier_plan_exposes_mat_interval_fields(tmp_path):
         {
             "classlabel": np.array([1, 2, 1]),
             "onset": np.array([0.0, 2.0, 4.0]),
+            "event": np.array([11, 12, 11]),
+            "sample_latency": np.array([0, 200, 400]),
             "duration": np.array([1.0, 1.5, 1.0]),
         },
     )
@@ -295,7 +321,9 @@ def test_label_carrier_plan_exposes_mat_interval_fields(tmp_path):
     plan, _, _ = review_label_carriers([str(labels)], {})
 
     row = plan[0]
-    assert "onset" in row["time_field_candidates"]
+    assert row["anchor_candidates"] == ["event", "onset", "sample_latency"]
+    assert row["time_field_candidates"] == ["onset", "sample_latency"]
+    assert row["event_code_candidates"] == ["event"]
     assert row["duration_candidates"] == ["duration"]
     assert row["selected_duration_field"] == "duration"
     assert row["placement_method"] == "interval"
@@ -349,28 +377,31 @@ def test_bids_events_json_levels_are_suggestions_not_classes(tmp_path):
     assert plan[0]["value_decisions"]["right"]["suggested_name"] == "Right hand"
 
 
+def _p300_events(tmp_path, run, extra_rows=""):
+    events = tmp_path / f"sub-01_task-P300_run-{run}_events.tsv"
+    events.write_text(
+        "onset\tduration\ttrial_type\tvalue\n"
+        "0\t0\tstimulus\tstandard\n"
+        "1\t0\tstimulus\toddball\n"
+        "2\t0\tresponse\tresponse\n" + extra_rows,
+        encoding="utf-8",
+    )
+    events.with_suffix(".json").write_text(
+        "{"
+        '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
+        '"response":"Behavioral response"}},'
+        '"value":{"Levels":{"standard":"Standard tone",'
+        '"oddball":"Oddball tone","response":"Button response"}}'
+        "}",
+        encoding="utf-8",
+    )
+    return events
+
+
 def test_bids_multi_run_recommendation_prefers_described_value_refinement(tmp_path):
-    events_files = []
-    for run in (1, 2):
-        events = tmp_path / f"sub-01_task-P300_run-{run}_events.tsv"
-        events.write_text(
-            "onset\tduration\ttrial_type\tvalue\n"
-            "0\t0\tstimulus\tstandard\n"
-            "1\t0\tstimulus\toddball\n"
-            "2\t0\tresponse\tresponse\n"
-            "3\t0\tstimulus\tstandard\n",
-            encoding="utf-8",
-        )
-        events.with_suffix(".json").write_text(
-            "{"
-            '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
-            '"response":"Behavioral response"}},'
-            '"value":{"Levels":{"standard":"Standard tone",'
-            '"oddball":"Oddball tone","response":"Button response"}}'
-            "}",
-            encoding="utf-8",
-        )
-        events_files.append(str(events))
+    events_files = [
+        str(_p300_events(tmp_path, run, "3\t0\tstimulus\tstandard\n")) for run in (1, 2)
+    ]
 
     plan, _, _ = review_label_carriers(
         events_files,
@@ -591,26 +622,7 @@ def test_bids_explicit_label_field_precedes_multi_run_recommendation(tmp_path):
 
 
 def test_bids_partial_explicit_label_field_does_not_leak_to_other_runs(tmp_path):
-    events_files = []
-    for run in (1, 2):
-        events = tmp_path / f"sub-01_task-P300_run-{run}_events.tsv"
-        events.write_text(
-            "onset\tduration\ttrial_type\tvalue\n"
-            "0\t0\tstimulus\tstandard\n"
-            "1\t0\tstimulus\toddball\n"
-            "2\t0\tresponse\tresponse\n",
-            encoding="utf-8",
-        )
-        events.with_suffix(".json").write_text(
-            "{"
-            '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
-            '"response":"Behavioral response"}},'
-            '"value":{"Levels":{"standard":"Standard tone",'
-            '"oddball":"Oddball tone","response":"Button response"}}'
-            "}",
-            encoding="utf-8",
-        )
-        events_files.append(str(events))
+    events_files = [str(_p300_events(tmp_path, run)) for run in (1, 2)]
 
     plan, _, _ = review_label_carriers(
         events_files,
@@ -644,23 +656,7 @@ def test_bids_explicit_heterogeneous_run_is_excluded_from_automatic_evidence(
         "}",
         encoding="utf-8",
     )
-    automatic_events = tmp_path / "sub-01_task-P300_run-2_events.tsv"
-    automatic_events.write_text(
-        "onset\tduration\ttrial_type\tvalue\n"
-        "0\t0\tstimulus\tstandard\n"
-        "1\t0\tstimulus\toddball\n"
-        "2\t0\tresponse\tresponse\n",
-        encoding="utf-8",
-    )
-    automatic_events.with_suffix(".json").write_text(
-        "{"
-        '"trial_type":{"Levels":{"stimulus":"Auditory stimulus",'
-        '"response":"Behavioral response"}},'
-        '"value":{"Levels":{"standard":"Standard tone",'
-        '"oddball":"Oddball tone","response":"Button response"}}'
-        "}",
-        encoding="utf-8",
-    )
+    automatic_events = _p300_events(tmp_path, 2)
 
     plan, _, _ = review_label_carriers(
         [str(explicit_events), str(automatic_events)],

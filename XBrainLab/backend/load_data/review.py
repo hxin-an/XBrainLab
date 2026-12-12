@@ -11,14 +11,16 @@ from XBrainLab.backend.application.errors import PreconditionError
 
 from .content_identity import assert_review_content_unchanged
 from .path_identity import (
+    ScanPathMatch,
     normalized_path_identity,
     path_basename,
-    resolve_scan_paths,
+    resolve_required_paths,
 )
 from .public_projection import (
     project_bids_review,
     project_label_carrier_plan,
 )
+from .recipe import required_label_carriers_from_recipe
 
 
 @dataclass(frozen=True)
@@ -559,14 +561,20 @@ def _recipe_reload_summary(
         )
     else:
         message = "Saved recipe source was rescanned before validation."
+    available = remap_scan or scan
+    saved_carriers = required_label_carriers_from_recipe(recipe)
+    available_files = _raw_paths(getattr(available, "eeg_files", []))
+    available_carriers = _raw_paths(getattr(available, "label_carriers", []))
     diff_rows = _recipe_reload_diff_rows(
         recipe=recipe,
+        available_carriers=available_carriers,
+        available_files=available_files,
+        saved_carriers=saved_carriers,
         scan=scan,
         candidate=candidate,
         reapplied_choice_types=reapplied,
     )
     changed = any(row.get("status") == "Changed" for row in diff_rows)
-    available = remap_scan or scan
     return {
         "recipe_id": recipe_id,
         "status": "needs_review" if changed else "matched",
@@ -574,25 +582,27 @@ def _recipe_reload_summary(
         "message": message,
         "diff_rows": diff_rows,
         "eeg_file_remap_options": _replacement_options(
-            saved=_raw_paths(getattr(recipe, "selected_eeg_files", [])),
-            current=_raw_paths(getattr(available, "eeg_files", [])),
+            matches=resolve_required_paths(
+                _raw_paths(getattr(recipe, "selected_eeg_files", [])), available_files
+            ),
+            current=available_files,
         ),
         "label_carrier_remap_options": _replacement_options(
-            saved=_raw_label_carrier_paths(recipe),
-            current=_raw_paths(getattr(available, "label_carriers", [])),
+            matches=resolve_required_paths(saved_carriers, available_carriers),
+            current=available_carriers,
         ),
     }
 
 
 def _replacement_options(
     *,
-    saved: list[str],
+    matches: list[ScanPathMatch],
     current: list[str],
 ) -> list[dict[str, Any]]:
-    if not saved or not current:
+    if not current:
         return []
     options: list[dict[str, Any]] = []
-    for match in resolve_scan_paths(saved, current):
+    for match in matches:
         saved_path = match.requested
         if match.accepted:
             continue
@@ -612,17 +622,6 @@ def _replacement_options(
     return options
 
 
-def _raw_label_carrier_paths(recipe: Any) -> list[str]:
-    values = _raw_paths(getattr(recipe, "label_carriers", []))
-    if values:
-        return values
-    return _raw_paths(
-        item.get("path")
-        for item in getattr(recipe, "label_carrier_plan", [])
-        if isinstance(item, dict)
-    )
-
-
 def _raw_paths(values: Any) -> list[str]:
     result: list[str] = []
     for value in values or []:
@@ -635,6 +634,9 @@ def _raw_paths(values: Any) -> list[str]:
 def _recipe_reload_diff_rows(
     *,
     recipe: Any | None,
+    available_carriers: list[str],
+    available_files: list[str],
+    saved_carriers: list[str],
     scan: Any | None,
     candidate: Any | None,
     reapplied_choice_types: list[str],
@@ -653,21 +655,16 @@ def _recipe_reload_diff_rows(
     rows.append(
         _path_diff_row(
             item="EEG files",
-            saved=saved_files,
+            matches=resolve_required_paths(
+                saved_files,
+                available_files if scan is not None else current_files,
+                active=current_files,
+            ),
             current=current_files,
             saved_label="saved file",
         )
     )
 
-    saved_carriers = _raw_paths(
-        getattr(recipe, "label_carriers", []) if recipe is not None else []
-    )
-    if not saved_carriers and recipe is not None:
-        saved_carriers = _raw_paths(
-            item.get("path")
-            for item in getattr(recipe, "label_carrier_plan", [])
-            if isinstance(item, dict)
-        )
     current_carriers = _raw_paths(
         getattr(scan, "label_carriers", [])
         if scan is not None
@@ -677,7 +674,11 @@ def _recipe_reload_diff_rows(
         rows.append(
             _path_diff_row(
                 item="Label carriers",
-                saved=saved_carriers,
+                matches=resolve_required_paths(
+                    saved_carriers,
+                    available_carriers if scan is not None else current_carriers,
+                    active=current_carriers,
+                ),
                 current=current_carriers,
                 saved_label="saved carrier",
             )
@@ -717,11 +718,10 @@ def _recipe_reload_diff_rows(
 def _path_diff_row(
     *,
     item: str,
-    saved: list[str],
+    matches: list[ScanPathMatch],
     current: list[str],
     saved_label: str,
 ) -> dict[str, str]:
-    matches = resolve_scan_paths(saved, current)
     matched = [match for match in matches if match.accepted]
     unresolved = [match for match in matches if not match.accepted]
     consumed = {
@@ -771,7 +771,7 @@ def _path_diff_row(
         }
     detail = (
         f"Saved recipe still matches {len(matched)} {saved_label}(s)."
-        if saved
+        if matches
         else f"Current scan has {len(current)} item(s); recipe had no saved selection."
     )
     return {

@@ -201,13 +201,67 @@ def resolve_scan_path(requested: str, scanned: list[str]) -> ScanPathMatch:
     return resolve_scan_paths([requested], scanned)[0]
 
 
+def resolve_required_paths(
+    required: list[str],
+    known: list[str],
+    *,
+    active: list[str] | None = None,
+    remapped: dict[str, str] | None = None,
+) -> list[ScanPathMatch]:
+    """Resolve against discovery before narrowing or deduplicating a selection."""
+    targets = [remapped.get(path, path) for path in required] if remapped else required
+    matches = resolve_scan_paths(targets, known)
+    # A bare alias denotes its same-named full path, never a different basename.
+    full_paths = {
+        path_basename(path).casefold(): normalized_path_identity(path)
+        for path in required
+        if path != path_basename(path)
+    }
+    sources: dict[str, set[str]] = {}
+    for index, match in enumerate(matches):
+        path = required[index]
+        if (
+            match.status == "unique_basename"
+            and match.requested != path
+            and match.requested != path_basename(match.requested)
+        ):
+            # A user-specified replacement path must identify the actual file.
+            matches[index] = ScanPathMatch(match.requested, "missing")
+        elif match.accepted:
+            source = full_paths.get(path.casefold()) or normalized_path_identity(path)
+            sources.setdefault(match.resolved, set()).add(source)
+    active_keys = (
+        None if active is None else {normalized_path_identity(path) for path in active}
+    )
+    for index, match in enumerate(matches):
+        if not match.accepted:
+            continue
+        original = required[index]
+        target = normalized_path_identity(match.resolved)
+        if len(sources[match.resolved]) > 1 and (
+            normalized_path_identity(original) != target
+            and original.casefold() != path_basename(match.resolved).casefold()
+        ):
+            matches[index] = ScanPathMatch(original, "missing")
+        elif active_keys is not None and target not in active_keys:
+            matches[index] = ScanPathMatch(match.requested, "missing")
+    return matches
+
+
 def unresolved_scan_path_descriptions(
     required: list[str],
     scanned: list[str],
 ) -> list[str]:
+    """Describe unresolved paths against the current scan."""
+    return describe_unresolved_matches(resolve_scan_paths(required, scanned))
+
+
+def describe_unresolved_matches(
+    matches: Iterable[ScanPathMatch],
+) -> list[str]:
     """Return actionable full-identity descriptions for unresolved paths."""
     issues: list[str] = []
-    for match in resolve_scan_paths(required, scanned):
+    for match in matches:
         if match.accepted:
             continue
         if match.status == "ambiguous":

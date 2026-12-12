@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from itertools import islice
 from numbers import Real
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from scipy.io import loadmat
@@ -280,15 +280,13 @@ def _label_carrier_plan_for_path(
 ) -> dict[str, Any]:
     source_path = target_plan["path"]
     carrier_choice = choices.get(source_path, {})
-    label_candidates = _label_candidates_for_carrier(path)
-    anchor_candidates = _anchor_candidates_for_carrier(path, label_candidates)
-    time_field_candidates = _time_field_candidates_for_carrier(path, label_candidates)
+    fields = _carrier_fields(path)
+    label_candidates = fields.labels
+    anchor_candidates = fields.anchors
+    time_field_candidates = fields.times
     interval_start_candidates = list(time_field_candidates)
-    event_code_candidates = _event_code_candidates_for_carrier(
-        path,
-        label_candidates,
-    )
-    duration_candidates = _duration_candidates_for_carrier(path)
+    event_code_candidates = fields.event_codes
+    duration_candidates = fields.durations
     recommendation = dict(label_field_recommendation or {})
     explicit_label = str(carrier_choice.get("label_field") or "").strip()
     if explicit_label:
@@ -362,7 +360,7 @@ def _label_carrier_plan_for_path(
         selected_anchor,
         selected_label,
     )
-    bids_event_columns = _bids_event_columns(path)
+    bids_event_columns = fields.bids_columns
     events_json_sidecar_present = bool(
         _existing_bids_events_json_candidates(path, sidecar_reader=sidecar_reader)
     )
@@ -909,55 +907,100 @@ def _label_carrier_format(path: Path) -> str:
     return suffix.lstrip(".").upper() or "Unknown"
 
 
-def _label_candidates_for_carrier(path: Path) -> list[str]:
+class _CarrierFields(NamedTuple):
+    labels: list[str]
+    anchors: list[str]
+    times: list[str]
+    event_codes: list[str]
+    durations: list[str]
+    bids_columns: list[str]
+
+
+def _carrier_fields(path: Path) -> _CarrierFields:
+    """Derive all candidate roles from one ordered header or variable list."""
     suffix = path.suffix.lower()
+    if suffix in {".csv", ".tsv"}:
+        return _tabular_fields(_tabular_columns(path), bids=_is_bids_events_file(path))
     if suffix == ".mat":
-        return _mat_variables(path)
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
-        columns = _tabular_columns(path)
-        anchor_like = {
-            "onset",
-            "duration",
-            "sample",
-            "time",
-            "timestamp",
-            "latency",
-            "trial",
-            "trial_index",
-            "index",
-        }
-        label_like = [
-            column
-            for column in columns
-            if column.lower()
-            in {
-                "trial_type",
-                "value",
-                "label",
-                "labels",
-                "class",
-                "classlabel",
-                "classlabels",
-                "class_label",
-                "class_labels",
-                "target",
-                "condition",
-                "event",
-                "marker",
-                "code",
-                "stimulus",
-                "hed",
-            }
-        ]
-        remaining = [
-            column
-            for column in columns
-            if column not in label_like and column.lower() not in anchor_like
-        ]
-        return [*label_like, *remaining]
+        variables = _mat_variables(path)
+
+        def matching(*tokens: str) -> list[str]:
+            return [
+                name
+                for name in variables
+                if any(token in name.lower() for token in tokens)
+            ]
+
+        return _CarrierFields(
+            labels=variables,
+            anchors=matching("onset", "cue", "trial", "sample", "event", "time"),
+            times=matching("onset", "cue", "trial", "sample", "time", "latency"),
+            event_codes=matching("event", "code", "marker", "trigger", "stim"),
+            durations=matching("duration", "dur", "end", "offset", "stop"),
+            bids_columns=[],
+        )
     if suffix == ".txt":
-        return ["line label sequence"]
-    return []
+        return _CarrierFields(["line label sequence"], ["trial order"], [], [], [], [])
+    return _CarrierFields([], [], [], [], [], [])
+
+
+def _tabular_fields(columns: list[str], *, bids: bool) -> _CarrierFields:
+    anchors = {
+        "onset",
+        "sample",
+        "time",
+        "timestamp",
+        "latency",
+        "trial",
+        "trial_index",
+        "index",
+    }
+    preferred_labels = {
+        "trial_type",
+        "value",
+        "label",
+        "labels",
+        "class",
+        "classlabel",
+        "classlabels",
+        "class_label",
+        "class_labels",
+        "target",
+        "condition",
+        "event",
+        "marker",
+        "code",
+        "stimulus",
+        "hed",
+    }
+    event_codes = {
+        "event_code",
+        "event",
+        "code",
+        "value",
+        "marker",
+        "marker_code",
+        "trigger",
+        "trigger_code",
+        "stimulus",
+        "stimulus_code",
+    }
+    durations = {"duration", "dur", "end", "end_time", "offset", "stop", "stop_time"}
+
+    def matching(names: set[str]) -> list[str]:
+        return [column for column in columns if column.lower() in names]
+
+    # sample_index is selectable as a time field but does not imply an anchor.
+    excluded = preferred_labels | anchors | {"duration"}
+    remaining = [column for column in columns if column.lower() not in excluded]
+    return _CarrierFields(
+        labels=matching(preferred_labels) + remaining,
+        anchors=matching(anchors),
+        times=matching(anchors | {"sample_index"}),
+        event_codes=matching(event_codes),
+        durations=matching(durations),
+        bids_columns=columns if bids else [],
+    )
 
 
 def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]:
@@ -998,146 +1041,6 @@ def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]
         if decision:
             result[value] = decision
     return result
-
-
-def _anchor_candidates_for_carrier(
-    path: Path,
-    label_candidates: list[str],
-) -> list[str]:
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
-        return [
-            column
-            for column in _tabular_columns(path)
-            if column.lower()
-            in {
-                "onset",
-                "sample",
-                "time",
-                "timestamp",
-                "latency",
-                "trial",
-                "trial_index",
-                "index",
-            }
-        ]
-    if suffix == ".mat":
-        return [
-            name
-            for name in label_candidates
-            if any(
-                token in name.lower()
-                for token in ("onset", "cue", "trial", "sample", "event", "time")
-            )
-        ]
-    if suffix == ".txt":
-        return ["trial order"]
-    return []
-
-
-def _time_field_candidates_for_carrier(
-    path: Path,
-    label_candidates: list[str],
-) -> list[str]:
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
-        return [
-            column
-            for column in _tabular_columns(path)
-            if column.lower()
-            in {
-                "onset",
-                "sample",
-                "sample_index",
-                "time",
-                "timestamp",
-                "latency",
-                "trial",
-                "trial_index",
-                "index",
-            }
-        ]
-    if suffix == ".mat":
-        return [
-            name
-            for name in label_candidates
-            if any(
-                token in name.lower()
-                for token in (
-                    "onset",
-                    "cue",
-                    "trial",
-                    "sample",
-                    "time",
-                    "latency",
-                )
-            )
-        ]
-    return []
-
-
-def _event_code_candidates_for_carrier(
-    path: Path,
-    label_candidates: list[str],
-) -> list[str]:
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
-        return [
-            column
-            for column in _tabular_columns(path)
-            if column.lower()
-            in {
-                "event_code",
-                "event",
-                "code",
-                "value",
-                "marker",
-                "marker_code",
-                "trigger",
-                "trigger_code",
-                "stimulus",
-                "stimulus_code",
-            }
-        ]
-    if suffix == ".mat":
-        return [
-            name
-            for name in label_candidates
-            if any(
-                token in name.lower()
-                for token in ("event", "code", "marker", "trigger", "stim")
-            )
-        ]
-    return []
-
-
-def _duration_candidates_for_carrier(path: Path) -> list[str]:
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"} or _is_bids_events_file(path):
-        return [
-            column
-            for column in _tabular_columns(path)
-            if column.lower()
-            in {
-                "duration",
-                "dur",
-                "end",
-                "end_time",
-                "offset",
-                "stop",
-                "stop_time",
-            }
-        ]
-    if suffix == ".mat":
-        return [
-            name
-            for name in _mat_variables(path)
-            if any(
-                token in name.lower()
-                for token in ("duration", "dur", "end", "offset", "stop")
-            )
-        ]
-    return []
 
 
 def _tabular_columns(path: Path) -> list[str]:
@@ -1860,10 +1763,6 @@ def _label_carrier_reason(
 
 def _is_bids_events_file(path: Path) -> bool:
     return path.name.endswith("_events.tsv") or path.name == "events.tsv"
-
-
-def _bids_event_columns(path: Path) -> list[str]:
-    return _tabular_columns(path) if _is_bids_events_file(path) else []
 
 
 def _label_carrier_warnings(

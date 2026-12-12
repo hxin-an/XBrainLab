@@ -386,39 +386,47 @@ def test_bids_epoch_duration_evidence_counts_only_selected_class_rows() -> None:
     }
 
 
-def test_sequence_label_plan_requires_eeg_event_placement_and_target() -> None:
+@pytest.mark.parametrize(
+    "placement, codes, reason",
+    [
+        ("eeg_event", ["768"], "admitted bounded reader"),
+        ("event_code", ["768"], "No reviewed label carrier"),
+        ("eeg_event", [], "Label placement is not ready"),
+    ],
+)
+def test_sequence_label_application_requires_eeg_event_placement_and_target(
+    placement, codes, reason
+) -> None:
     plan = {
         "format": "MAT labels",
-        "placement_method": "eeg_event",
+        "placement_review": {"status": "ready"},
+        "placement_method": placement,
         "selected_label_field": "classlabel",
-        "selected_target_event_codes": ["768"],
+        "selected_target_event_codes": codes,
         "time_model": "trial_order",
         "granularity": "trial",
     }
-    class_map = {"1": "Left hand", "2": "Right hand"}
-
-    assert (
-        DataInterpretationApplyService._is_auto_applicable_sequence_label_plan(
-            plan,
-            class_map,
-        )
-        is True
+    candidate = InterpretationCandidate(
+        candidate_id="candidate",
+        scan_id="scan",
+        source_path=".",
+        source_kind="folder",
+        label_carrier_plan=[plan],
+        class_map={"1": "Left hand", "2": "Right hand"},
     )
-
-    assert (
-        DataInterpretationApplyService._is_auto_applicable_sequence_label_plan(
-            {**plan, "placement_method": "event_code"},
-            class_map,
-        )
-        is False
+    service = DataInterpretationApplyService(
+        [],
+        data_filepath=lambda row: row.get_filepath(),
+        record_label_import=lambda **_kwargs: None,
     )
-    assert (
-        DataInterpretationApplyService._is_auto_applicable_sequence_label_plan(
-            {**plan, "selected_target_event_codes": []},
-            class_map,
-        )
-        is False
-    )
+    # Only an admissible sequence may reach the reader, never an unresolved target.
+    if placement == "eeg_event" and codes:
+        with pytest.raises(ValueError, match=reason):
+            service.apply_label_carriers(candidate)
+    else:
+        result = service.apply_label_carriers(candidate)
+        assert result["status"] == "failed"
+        assert reason in result["reason"]
 
 
 def _decision(

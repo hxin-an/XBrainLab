@@ -90,14 +90,11 @@ class InterpretationSessionCheckpoint:
     candidates: dict[str, InterpretationCandidate] = field(default_factory=dict)
     previews: dict[str, InterpretationPreview] = field(default_factory=dict)
     validation_decisions: dict[str, ValidationDecision] = field(default_factory=dict)
-    applied_interpretations: dict[str, AppliedInterpretation] = field(
-        default_factory=dict
-    )
+    applied: AppliedInterpretation | None = None
     recipe: ImportRecipe | None = None
     latest_scan_id: str | None = None
     latest_candidate_id: str | None = None
     latest_preview_id: str | None = None
-    latest_interpretation_id: str | None = None
     latest_recipe_path: str | None = None
     interpretation_counter: int = 0
     edited_import: ImportReplaySource | None = None
@@ -110,12 +107,11 @@ class InterpretationSessionCheckpoint:
                 self.candidates,
                 self.previews,
                 self.validation_decisions,
-                self.applied_interpretations,
+                self.applied,
                 self.recipe,
                 self.latest_scan_id,
                 self.latest_candidate_id,
                 self.latest_preview_id,
-                self.latest_interpretation_id,
                 self.latest_recipe_path,
             )
         )
@@ -206,17 +202,17 @@ class DataInterpretationSessionState:
     def publish_staged_session_state(
         self,
         checkpoint: InterpretationSessionCheckpoint,
-    ) -> None:
-        """Adopt the isolated review records and their identities in one assignment."""
+    ) -> InterpretationSessionCheckpoint:
+        """Adopt the prepared session and return the displaced state for rollback."""
         if not isinstance(checkpoint, InterpretationSessionCheckpoint):
             raise TypeError("checkpoint must be InterpretationSessionCheckpoint")
+        previous = self._session
         self._session = replace(
             checkpoint,
-            session_revision=max(
-                self._session.session_revision, checkpoint.session_revision
-            )
+            session_revision=max(previous.session_revision, checkpoint.session_revision)
             + 1,
         )
+        return previous
 
     def record_scan(self, scan: ScanResult) -> None:
         """Store a scan result and make it the latest review source."""
@@ -258,11 +254,10 @@ class DataInterpretationSessionState:
 
     def record_applied(self, applied: AppliedInterpretation) -> None:
         """Store an applied interpretation as downstream workflow truth."""
-        self._session.applied_interpretations[applied.interpretation_id] = applied
         self._session = replace(
             self._session,
             edited_import=None,
-            latest_interpretation_id=applied.interpretation_id,
+            applied=applied,
             session_revision=self._session.session_revision + 1,
         )
 
@@ -338,10 +333,9 @@ class DataInterpretationSessionState:
 
     def resolve_applied_interpretation(self) -> AppliedInterpretation:
         """Return owned read-only state; mutations must use session mutators."""
-        target_id = self._session.latest_interpretation_id
-        if not target_id or target_id not in self._session.applied_interpretations:
+        if self._session.applied is None:
             raise PreconditionError("Apply an interpretation before saving a recipe.")
-        return self._session.applied_interpretations[target_id]
+        return self._session.applied
 
     def current_review(self) -> dict[str, Any]:
         """Return a detached payload for reopening the exact pending review."""
@@ -379,7 +373,7 @@ class DataInterpretationSessionState:
             if self._session.latest_candidate_id
             else None
         )
-        applied = self._latest_applied()
+        applied = self._session.applied
         applied_review = self._applied_for_current_review(
             applied=applied,
             scan=scan,
@@ -424,7 +418,7 @@ class DataInterpretationSessionState:
             latest_scan_id=self._session.latest_scan_id,
             latest_candidate_id=self._session.latest_candidate_id,
             latest_preview_id=self._session.latest_preview_id,
-            latest_interpretation_id=self._session.latest_interpretation_id,
+            latest_interpretation_id=applied.interpretation_id if applied else None,
             latest_recipe_id=self._session.recipe.recipe_id
             if self._session.recipe is not None
             else None,
@@ -507,7 +501,7 @@ class DataInterpretationSessionState:
         """Read the committed origin even after table edits retire the active review."""
         if self._session.edited_import is not None:
             return self._session.edited_import
-        applied = self._latest_applied()
+        applied = self._session.applied
         if applied is None:
             return None
         candidate = self._session.candidates.get(applied.candidate_id)
@@ -549,11 +543,7 @@ class DataInterpretationSessionState:
         """Record a complete reviewed label apply into recipe state atomically."""
         if success_count <= 0 or success_count != len(target_files):
             return None
-        if not self._session.latest_interpretation_id:
-            return None
-        applied = self._session.applied_interpretations.get(
-            self._session.latest_interpretation_id
-        )
+        applied = self._session.applied
         if applied is None:
             return None
 
@@ -771,10 +761,7 @@ class DataInterpretationSessionState:
             candidates=session.candidates.copy(),
             previews=session.previews.copy(),
             validation_decisions=session.validation_decisions.copy(),
-            applied_interpretations={
-                **session.applied_interpretations,
-                updated.interpretation_id: updated,
-            },
+            applied=updated,
             session_revision=session.session_revision + 1,
         )
         if updated_recipe is not None:
@@ -817,13 +804,6 @@ class DataInterpretationSessionState:
         if not self._session.latest_preview_id:
             return None
         return self._session.previews.get(self._session.latest_preview_id)
-
-    def _latest_applied(self) -> AppliedInterpretation | None:
-        if not self._session.latest_interpretation_id:
-            return None
-        return self._session.applied_interpretations.get(
-            self._session.latest_interpretation_id
-        )
 
     @staticmethod
     def _source_identity(

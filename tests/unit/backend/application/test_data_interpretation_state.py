@@ -95,6 +95,11 @@ def _candidate(scan: ScanResult, candidate_id: str) -> InterpretationCandidate:
     )
 
 
+def _scanned_candidate(state: DataInterpretationSessionState):
+    scan = _scan(state.next_id("scan"))
+    return scan, _candidate(scan, state.next_id("candidate"))
+
+
 def _preview(
     candidate: InterpretationCandidate, preview_id: str
 ) -> InterpretationPreview:
@@ -164,8 +169,7 @@ def _recipe(
 
 def test_session_state_owns_lifecycle_snapshot_and_clear() -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    candidate = _candidate(scan, state.next_id("candidate"))
+    scan, candidate = _scanned_candidate(state)
     preview = _preview(candidate, state.next_id("preview"))
     decision = _decision(candidate)
     applied = _applied(state, candidate)
@@ -217,8 +221,7 @@ def test_session_state_owns_lifecycle_snapshot_and_clear() -> None:
 
 def test_legacy_raw_mutation_invalidation_clears_the_whole_lifecycle() -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    candidate = _candidate(scan, state.next_id("candidate"))
+    scan, candidate = _scanned_candidate(state)
     applied = _applied(state, candidate)
     state.record_scan(scan)
     state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
@@ -236,8 +239,7 @@ def test_legacy_raw_mutation_invalidation_clears_the_whole_lifecycle() -> None:
 
 def test_session_identity_is_lightweight_and_tracks_same_value_mutation() -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    candidate = _candidate(scan, state.next_id("candidate"))
+    scan, candidate = _scanned_candidate(state)
     decision = _decision(candidate)
     state.record_scan(scan)
     state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
@@ -264,8 +266,8 @@ def test_saving_again_releases_obsolete_payload_and_preserves_saved_recipe(
     tmp_path,
 ) -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    applied = _applied(state, _candidate(scan, state.next_id("candidate")))
+    _, candidate = _scanned_candidate(state)
+    applied = _applied(state, candidate)
     first = _recipe(state, applied)
     saved = tmp_path / "first.json"
     first.write_json(str(saved))
@@ -295,8 +297,7 @@ def test_saving_again_releases_obsolete_payload_and_preserves_saved_recipe(
 
 def test_checkpoint_isolates_prepare_input_before_staged_publish() -> None:
     source = _state()
-    scan = _scan(source.next_id("scan"))
-    candidate = _candidate(scan, source.next_id("candidate"))
+    scan, candidate = _scanned_candidate(source)
     preview = _preview(candidate, source.next_id("preview"))
     source.record_scan(scan)
     source.record_preview(candidate, preview)
@@ -331,15 +332,26 @@ def test_staged_session_transfer_clears_old_owner_and_publishes_new_owner() -> N
 
 def test_new_label_import_does_not_mutate_previous_recipe() -> None:
     state = _state()
-    old_scan = _scan(state.next_id("scan"))
-    old_candidate = _candidate(old_scan, state.next_id("candidate"))
+    _, old_candidate = _scanned_candidate(state)
     old_applied = _applied(state, old_candidate)
     old_recipe = _recipe(state, old_applied)
     state.record_applied(old_applied)
     state.record_recipe(old_recipe, recipe_path="/tmp/xbrainlab/old-recipe.json")
-    new_scan = _scan(state.next_id("scan"))
-    new_candidate = _candidate(new_scan, state.next_id("candidate"))
-    state.record_applied(_applied(state, new_candidate))
+    saved = state.checkpoint_session_state()
+    previous = weakref.ref(old_applied)
+    del old_applied
+    _, new_candidate = _scanned_candidate(state)
+    current = _applied(state, new_candidate)
+    state.record_applied(current)
+    gc.collect()
+    assert previous() is None
+    assert state.snapshot().latest_interpretation_id == current.interpretation_id
+    restored = _state()
+    restored.publish_staged_session_state(saved)
+    assert (
+        restored.resolve_applied_interpretation().candidate_id
+        == old_candidate.candidate_id
+    )
     target = _LoadedData(new_candidate.selected_eeg_files[0])
     carrier = new_candidate.label_carriers[0]
 
@@ -364,8 +376,7 @@ def test_new_label_import_does_not_mutate_previous_recipe() -> None:
 
 def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> None:
     state = _state()
-    old_scan = _scan(state.next_id("scan"))
-    old_candidate = _candidate(old_scan, state.next_id("candidate"))
+    old_scan, old_candidate = _scanned_candidate(state)
     state.record_scan(old_scan)
     state.record_preview(
         old_candidate, _preview(old_candidate, state.next_id("preview"))
@@ -398,8 +409,7 @@ def test_snapshot_uses_latest_review_state_before_previous_applied_truth() -> No
 
 def test_label_import_record_updates_applied_and_recipe_state(tmp_path: Path) -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    candidate = _candidate(scan, state.next_id("candidate"))
+    scan, candidate = _scanned_candidate(state)
     state.record_scan(scan)
     state.record_preview(candidate, _preview(candidate, state.next_id("preview")))
     applied = _applied(state, candidate)
@@ -454,8 +464,7 @@ def test_external_label_import_supersedes_a_saved_skip_labels_decision(
     tmp_path: Path,
 ) -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    candidate = _candidate(scan, state.next_id("candidate"))
+    _, candidate = _scanned_candidate(state)
     applied = replace(
         _applied(state, candidate),
         skip_labels=True,
@@ -888,8 +897,7 @@ def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_eve
 
 def test_partial_label_import_count_cannot_update_recipe_truth() -> None:
     state = _state()
-    scan = _scan(state.next_id("scan"))
-    candidate = _candidate(scan, state.next_id("candidate"))
+    _, candidate = _scanned_candidate(state)
     applied = _applied(state, candidate)
     recipe = _recipe(state, applied)
     state.record_applied(applied)
@@ -1068,45 +1076,35 @@ def test_pending_recipe_review_does_not_replace_active_epoch_handoff() -> None:
     assert snapshot.epoch_handoff["default_epoch_events"] == ["769", "770"]
 
 
-def test_internal_event_handoff_requires_two_distinct_selected_classes() -> None:
-    applied = AppliedInterpretation(
-        interpretation_id="interpretation-one-class",
-        candidate_id="candidate-one-class",
-        source_path="/tmp/xbrainlab/source",
-        source_kind="file",
-        loaded_files=["/tmp/xbrainlab/source/run.gdf"],
-        label_carrier="embedded_events",
-        class_map={"769": "Left hand"},
-        internal_event_selection={
-            "label_event_codes": ["769"],
-            "class_map": {"769": "Left hand"},
-        },
+@pytest.mark.parametrize(
+    ("classes", "counts"),
+    [
+        pytest.param({"769": "Left hand"}, {}, id="only-one-selected"),
+        pytest.param(
+            {"769": "Left hand", "770": "Right hand"},
+            {"769": 12, "770": 0},
+            id="no-trials-for-second",
+        ),
+    ],
+)
+def test_internal_event_handoff_requires_two_usable_classes(classes, counts) -> None:
+    state = _state()
+    selection = {"label_event_codes": list(classes), "class_map": classes}
+    if counts:
+        selection["label_event_counts"] = counts
+    state.record_applied(
+        AppliedInterpretation(
+            interpretation_id="one-usable",
+            candidate_id="candidate",
+            source_path="/tmp/xbrainlab/source",
+            source_kind="file",
+            loaded_files=["/tmp/xbrainlab/source/run.gdf"],
+            label_carrier="embedded_events",
+            class_map=classes,
+            internal_event_selection=selection,
+        )
     )
-
-    handoff = DataInterpretationSessionState._epoch_handoff(None, applied)
-
-    assert handoff["supervised_ready"] is False
-    assert handoff["supervised_blocker_codes"] == ["insufficient_usable_classes"]
-
-
-def test_internal_event_handoff_requires_trials_for_each_selected_class() -> None:
-    applied = AppliedInterpretation(
-        interpretation_id="interpretation-one-usable-class",
-        candidate_id="candidate-one-usable-class",
-        source_path="/tmp/xbrainlab/source",
-        source_kind="file",
-        loaded_files=["/tmp/xbrainlab/source/run.gdf"],
-        label_carrier="embedded_events",
-        class_map={"769": "Left hand", "770": "Right hand"},
-        internal_event_selection={
-            "label_event_codes": ["769", "770"],
-            "label_event_counts": {"769": 12, "770": 0},
-            "class_map": {"769": "Left hand", "770": "Right hand"},
-        },
-    )
-
-    handoff = DataInterpretationSessionState._epoch_handoff(None, applied)
-
+    handoff = state.snapshot().epoch_handoff
     assert handoff["usable_class_labels"] == ["Left hand"]
     assert handoff["supervised_ready"] is False
     assert handoff["supervised_blocker_codes"] == ["insufficient_usable_classes"]
@@ -1136,7 +1134,9 @@ def test_epoch_handoff_compacts_bids_event_evidence() -> None:
         },
     )
 
-    handoff = DataInterpretationSessionState._epoch_handoff(None, applied)
+    state = _state()
+    state.record_applied(applied)
+    handoff = state.snapshot().epoch_handoff
 
     [run] = handoff["bids"]["event_validation"]["runs"]
     assert "row_evidence" not in run

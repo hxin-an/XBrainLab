@@ -15,10 +15,12 @@ from XBrainLab.backend.application import (
     CreateEpochCommand,
     PreviewInterpretationCommand,
     ReloadInterpretationRecipeCommand,
+    ReviewInterpretationCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.load_data.recipe import ImportRecipe
 
 
 def _write_runs(root: Path, *, same_name: bool = False) -> list[Path]:
@@ -106,6 +108,194 @@ def test_shared_internal_class_choices_survive_apply_recipe_and_epoch(
         finally:
             service.close()
     assert {path: path.read_bytes() for path in paths} == original
+
+
+def test_recipe_cannot_replace_a_missing_recording_with_its_namesake(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    root = tmp_path.resolve() / "source"
+    first, second = _write_runs(root, same_name=True)
+    selected = [str(first), str(second)]
+    recipe = tmp_path / "saved.json"
+    ImportRecipe(
+        recipe_id="namesakes",
+        interpretation_id="reviewed",
+        source_path=str(root),
+        source_kind="folder",
+        selected_eeg_files=selected,
+        skip_labels=True,
+    ).write_json(str(recipe))
+    renamed = first.rename(first.with_name("moved_raw.fif"))
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    replay = service.execute(ReloadInterpretationRecipeCommand(str(recipe)))
+    assert replay.ok, replay.message
+    assert replay.diagnostics["validation_decision"]["decision"] == "blocked"
+    summary = replay.diagnostics["preview"]["recipe_reload_summary"]
+    assert [option["saved"] for option in summary["eeg_file_remap_options"]] == [
+        str(first)
+    ]
+    eeg = next(row for row in summary["diff_rows"] if row["item"] == "EEG files")
+    assert "Matched 1 saved file" in eeg["detail"]
+    assert "Missing from scan" in eeg["detail"]
+    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+    assert not service.study.loaded_data_list
+
+    repair = service.execute(
+        PreviewInterpretationCommand(
+            choices={
+                "skip_labels": True,
+                "selected_eeg_files": selected,
+                "eeg_file_remap": {str(first): str(renamed)},
+                "metadata_overrides": {str(first): {"subject": "repaired"}},
+            }
+        )
+    )
+    assert repair.ok, repair.message
+    assert service.execute(ValidateInterpretationCommand()).ok
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok, applied.message
+    assert [Path(item.get_filepath()) for item in service.study.loaded_data_list] == [
+        renamed,
+        second,
+    ]
+    assert [
+        row["subject"]["value"] for row in applied.state.interpretation.metadata_preview
+    ] == ["repaired", "2"]
+
+
+@pytest.mark.parametrize(
+    "alias", ["same_name", "short_source", "short_target", "both_short"]
+)
+def test_remap_cannot_overwrite_another_recordings_metadata(tmp_path, request, alias):
+    root = tmp_path.resolve() / "source"
+    first, second = _write_runs(root, same_name=alias == "same_name")
+    source = first.name if alias in {"short_source", "both_short"} else str(first)
+    target = second.name if alias in {"short_target", "both_short"} else str(second)
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    review = service.execute(
+        ReviewInterpretationCommand(
+            str(root),
+            source_hint="folder",
+            choices={
+                "skip_labels": True,
+                "selected_eeg_files": [source, target],
+                "eeg_file_remap": {source: str(second)},
+                "metadata_overrides": {
+                    target: {"subject": "kept"},
+                    source: {"subject": "wrong"},
+                },
+            },
+        )
+    )
+    assert review.ok, review.message
+    assert review.diagnostics["validation_decision"]["decision"] == "blocked"
+    metadata = review.state.interpretation.metadata_preview
+    assert "kept" in {row["subject"]["value"] for row in metadata}
+    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+    assert not service.study.loaded_data_list
+
+
+@pytest.mark.parametrize(
+    "case", ["unused_remap", "missing_target", "moved", "explicit", "original"]
+)
+def test_recording_remaps_apply_only_to_selected_sources_and_exact_destinations(
+    tmp_path: Path, request: pytest.FixtureRequest, case: str
+):
+    root = tmp_path.resolve() / "source"
+    current, _ = _write_runs(root)
+    old = current.with_name("old_raw.fif")
+    missing = root / "absent" / current.name
+    selected, remap = {
+        "unused_remap": (current, {str(old): str(current)}),
+        "missing_target": (old, {str(old): str(missing)}),
+        "moved": (missing, {}),
+        "explicit": (old, {str(old): str(current)}),
+        "original": (current, {}),
+    }[case]
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    review = service.execute(
+        ReviewInterpretationCommand(
+            str(root),
+            source_hint="folder",
+            choices={
+                "skip_labels": True,
+                "selected_eeg_files": [str(selected)],
+                "eeg_file_remap": remap,
+                "metadata_overrides": {
+                    str(current): {"subject": "current"},
+                    str(old): {"subject": "old"},
+                },
+            },
+        )
+    )
+    assert review.ok, review.message
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    if case == "missing_target":
+        assert review.diagnostics["validation_decision"]["decision"] == "blocked"
+        assert not applied.ok
+        assert not service.study.loaded_data_list
+    else:
+        assert applied.ok, applied.message
+        assert [
+            Path(item.get_filepath()) for item in service.study.loaded_data_list
+        ] == [current]
+        metadata = applied.state.interpretation.metadata_preview
+        assert metadata[0]["subject"]["value"] == (
+            "old" if case == "explicit" else "current"
+        )
+
+
+def test_file_review_admits_the_unique_basename_remap_before_reading(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    current, _ = _write_runs(tmp_path.resolve() / "source")
+    old = current.with_name("old_raw.fif")
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    reviewed = service.execute(
+        ReviewInterpretationCommand(
+            str(current),
+            source_hint="file",
+            choices={
+                "skip_labels": True,
+                "selected_eeg_files": [str(old)],
+                "eeg_file_remap": {old.name: str(current)},
+                "metadata_overrides": {str(old): {"subject": "renamed"}},
+            },
+        )
+    )
+    assert reviewed.ok, reviewed.message
+    assert reviewed.diagnostics["candidate"]["selected_eeg_files"] == [str(current)]
+    assert (
+        reviewed.state.interpretation.metadata_preview[0]["subject"]["value"]
+        == "renamed"
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid", ["recording_raw.fif", {"path": "recording_raw.fif"}, [" "]]
+)
+def test_invalid_selection_cannot_import_the_whole_folder(tmp_path, request, invalid):
+    root = tmp_path.resolve() / "source"
+    _write_runs(root)
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    review = service.execute(
+        ReviewInterpretationCommand(
+            str(root),
+            source_hint="folder",
+            choices={
+                "selected_eeg_files": invalid,
+                "skip_labels": True,
+            },
+        )
+    )
+    assert not review.ok
+    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+    assert not service.study.loaded_data_list
 
 
 def test_selected_recording_does_not_include_same_named_sibling_metadata(

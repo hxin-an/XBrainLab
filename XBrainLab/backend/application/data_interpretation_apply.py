@@ -226,49 +226,19 @@ class DataInterpretationApplyService:
                 "success_count": 0,
             }
 
-        timestamp_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_timestamp_label_plan(item)
-        ]
-        anchored_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_anchored_label_plan(item, candidate.class_map)
-        ]
-        sequence_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_sequence_label_plan(item, candidate.class_map)
-        ]
-        event_code_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_event_code_label_plan(item, candidate.class_map)
-        ]
-        if (
-            not timestamp_applicable
-            and not anchored_applicable
-            and not sequence_applicable
-            and not event_code_applicable
-        ):
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in candidate.label_carrier_plan:
+            placement = self._automatic_label_mode(item, candidate.class_map)
+            if placement is not None:
+                groups.setdefault(placement, []).append(item)
+        if not groups:
             return {
                 "status": "failed",
                 "reason": ("No reviewed label carrier is safe to apply automatically."),
                 "success_count": 0,
             }
 
-        applicable_groups = [
-            group
-            for group in (
-                timestamp_applicable,
-                anchored_applicable,
-                event_code_applicable,
-                sequence_applicable,
-            )
-            if group
-        ]
-        if len(applicable_groups) > 1:
+        if len(groups) > 1:
             return {
                 "status": "failed",
                 "reason": (
@@ -278,24 +248,11 @@ class DataInterpretationApplyService:
                 "success_count": 0,
             }
 
-        applicable = (
-            timestamp_applicable
-            or anchored_applicable
-            or event_code_applicable
-            or sequence_applicable
-        )
+        ((mode, applicable),) = groups.items()
         if label_resources is None:
             raise ValueError(
                 "Reviewed external labels require an admitted bounded reader."
             )
-        if timestamp_applicable:
-            mode = "timestamp"
-        elif anchored_applicable:
-            mode = "anchored"
-        elif event_code_applicable:
-            mode = "event_code"
-        else:
-            mode = "sequence"
 
         target_files = list(self._recordings)
         if not target_files:
@@ -1251,7 +1208,7 @@ class DataInterpretationApplyService:
     def _selected_event_names_for_sequence_plans(
         label_plans: list[dict[str, Any]],
     ) -> set[str] | None:
-        selected: list[str] = []
+        selected: set[str] = set()
         for carrier in label_plans:
             if str(carrier.get("placement_method") or "").strip() not in {
                 "",
@@ -1263,10 +1220,8 @@ class DataInterpretationApplyService:
             )
             if not target_events:
                 return None
-            for event_name in sorted(target_events):
-                if event_name not in selected:
-                    selected.append(event_name)
-        return set(selected) if selected else None
+            selected.update(target_events)
+        return selected or None
 
     @staticmethod
     def _sequence_target_event_names(plan: dict[str, Any]) -> set[str]:
@@ -1313,68 +1268,39 @@ class DataInterpretationApplyService:
         return str(path)
 
     @staticmethod
-    def _is_auto_applicable_timestamp_label_plan(plan: dict[str, Any]) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        placement_method = str(plan.get("placement_method") or "").strip().lower()
+    def _automatic_label_mode(
+        plan: dict[str, Any], class_map: dict[str, str]
+    ) -> str | None:
+        """Select the placement allowed by the reviewed carrier and time model."""
+        if not str(plan.get("selected_label_field") or "").strip():
+            return None
+        carrier = str(plan.get("format") or "").strip()
+        placement = str(plan.get("placement_method") or "").strip().lower()
+        anchor = str(plan.get("selected_anchor") or "").strip()
         time_model = str(plan.get("time_model") or "").strip().lower()
-        return (
-            carrier_format in {"BIDS events", "CSV", "TSV"}
-            and placement_method != "event_code"
-            and bool(str(plan.get("selected_label_field") or "").strip())
-            and bool(str(plan.get("selected_anchor") or "").strip())
-            and time_model in {"seconds", "relative_time", "sample_index"}
-        )
+        table = carrier in {"BIDS events", "CSV", "TSV"}
+        mat = carrier in {"MAT", "MAT labels"}
+        if table and anchor:
+            if placement == "event_code":
+                return "event_code" if class_map else None
+            if time_model in {"seconds", "relative_time", "sample_index"}:
+                return "timestamp"
 
-    @staticmethod
-    def _is_auto_applicable_anchored_label_plan(
-        plan: dict[str, Any],
-        class_map: dict[str, str],
-    ) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        time_model = str(plan.get("time_model") or "").strip().lower()
-        granularity = str(plan.get("granularity") or "").strip().lower()
-        return (
-            carrier_format in {"MAT", "MAT labels"}
-            and bool(str(plan.get("selected_label_field") or "").strip())
-            and bool(str(plan.get("selected_anchor") or "").strip())
-            and time_model == "sample_index"
-            and granularity == "trial"
-            and bool(class_map)
-        )
-
-    @staticmethod
-    def _is_auto_applicable_sequence_label_plan(
-        plan: dict[str, Any],
-        class_map: dict[str, str],
-    ) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        placement_method = str(plan.get("placement_method") or "").strip().lower()
-        time_model = str(plan.get("time_model") or "").strip().lower()
-        granularity = str(plan.get("granularity") or "").strip().lower()
-        return (
-            carrier_format in {"MAT", "MAT labels", "TXT", "CSV", "TSV", "BIDS events"}
-            and placement_method in {"", "eeg_event"}
-            and bool(str(plan.get("selected_label_field") or "").strip())
+        if (
+            not class_map
+            or str(plan.get("granularity") or "").strip().lower() != "trial"
+        ):
+            return None
+        if mat and anchor and time_model == "sample_index":
+            return "anchored"
+        if (
+            (table or mat or carrier == "TXT")
+            and placement in {"", "eeg_event"}
             and time_model == "trial_order"
-            and granularity == "trial"
-            and bool(DataInterpretationApplyService._sequence_target_event_names(plan))
-            and bool(class_map)
-        )
-
-    @staticmethod
-    def _is_auto_applicable_event_code_label_plan(
-        plan: dict[str, Any],
-        class_map: dict[str, str],
-    ) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        placement_method = str(plan.get("placement_method") or "").strip().lower()
-        return (
-            carrier_format in {"CSV", "TSV", "BIDS events"}
-            and placement_method == "event_code"
-            and bool(str(plan.get("selected_label_field") or "").strip())
-            and bool(str(plan.get("selected_anchor") or "").strip())
-            and bool(class_map)
-        )
+            and DataInterpretationApplyService._sequence_target_event_names(plan)
+        ):
+            return "sequence"
+        return None
 
     @staticmethod
     def _label_import_mapping_from_class_map(

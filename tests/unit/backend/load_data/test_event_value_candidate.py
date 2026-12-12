@@ -84,6 +84,15 @@ def test_mixed_bids_values_require_complete_decisions_and_levels_only_suggest(
         "Button press"
     )
     assert incomplete_plan["value_decisions"]["button_press"]["use_as_class"] is None
+    run = incomplete.bids["event_validation"]["runs"][0]
+    assert "unresolved_event_value_decisions" in {
+        issue["code"] for issue in run["issues"]
+    }
+    assert {
+        row["selected_label"]
+        for row in run["row_evidence"]
+        if row["placement_code"] == "value_decision_unresolved"
+    } == {"button_press", "bad_segment", "boundary"}
     assert validate_interpretation_candidate(incomplete).decision == "blocked"
     assert any(
         "button_press" in reason and "boundary" in reason
@@ -228,6 +237,7 @@ def test_multi_run_same_raw_value_keeps_distinct_confirmed_semantics(
     )
 
     assert candidate.class_map == {}
+    assert candidate.class_map_source == "value_decisions"
     assert {
         plan["selected_target_file"]: plan["run_class_map"]
         for plan in candidate.label_carrier_plan

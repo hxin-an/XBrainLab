@@ -578,6 +578,56 @@ def test_data_interpretation_scan_reports_format_capability_boundaries(tmp_path)
     }
 
 
+def _check_timestamp_import(
+    eeg_path, label_path, *, sfreq, placement, samples, onsets, duration
+):
+    service = ApplicationService(Study())
+    raw = _minimal_raw(eeg_path, sfreq=sfreq)
+    _use_test_raw_factory(service, raw)
+    assert service.execute(ScanSourceCommand(source_path=str(eeg_path.parent))).ok
+    preview = service.execute(
+        PreviewInterpretationCommand(
+            choices={
+                "label_carrier_choices": {
+                    str(label_path): {
+                        **placement,
+                        "granularity": "trial",
+                        "value_decisions": class_value_decisions(
+                            {"left": "left hand", "right": "right hand"}
+                        ),
+                    }
+                }
+            }
+        )
+    )
+    assert preview.ok
+    assert service.execute(ValidateInterpretationCommand()).ok
+    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
+
+    assert apply_result.ok is True
+    assert apply_result.diagnostics["label_apply"]["status"] == "applied"
+    events, event_id = raw.get_event_list()
+    np.testing.assert_array_equal(
+        events,
+        np.array([[samples[0], 0, 1], [samples[1], 0, 2]]),
+    )
+    assert event_id == {"left hand": 1, "right hand": 2}
+    mne_raw = raw.get_mne()
+    assert mne_raw is not None
+    annotations = mne_raw.annotations
+    assert annotations is not None
+    np.testing.assert_allclose(annotations.onset, onsets)
+    np.testing.assert_allclose(annotations.duration, [duration, duration])
+    assert list(annotations.description) == ["left hand", "right hand"]
+    assert raw.is_labels_imported() is True
+    assert apply_result.state.interpretation.label_import_count == 1
+    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
+    assert (
+        "label_import:timestamp:1"
+        in apply_result.diagnostics["applied_interpretation"]["recipe_trace"]
+    )
+
+
 def test_apply_interpretation_applies_reviewed_timestamp_label_carrier(tmp_path):
     source_dir = tmp_path / "reviewed_bids_events"
     source_dir.mkdir()
@@ -588,52 +638,18 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carrier(tmp_path)
         "onset\tduration\ttrial_type\n0.5\t0.1\tleft\n1.5\t0.1\tright\n",
         encoding="utf-8",
     )
-    service = ApplicationService(Study())
-    raw = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, raw)
-
-    service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"left": "left hand", "right": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
-    )
-    service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert apply_result.ok is True
-    assert apply_result.diagnostics["label_apply"]["status"] == "applied"
-    events, event_id = raw.get_event_list()
-    np.testing.assert_array_equal(
-        events,
-        np.array([[50, 0, 1], [150, 0, 2]]),
-    )
-    assert event_id == {"left hand": 1, "right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, [0.5, 1.5])
-    np.testing.assert_allclose(annotations.duration, [0.1, 0.1])
-    assert list(annotations.description) == ["left hand", "right hand"]
-    assert raw.is_labels_imported() is True
-    assert apply_result.state.interpretation.label_import_count == 1
-    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
-    assert (
-        "label_import:timestamp:1"
-        in apply_result.diagnostics["applied_interpretation"]["recipe_trace"]
+    _check_timestamp_import(
+        eeg_path,
+        events_path,
+        sfreq=100.0,
+        placement={
+            "label_field": "trial_type",
+            "anchor": "onset",
+            "time_model": "seconds",
+        },
+        samples=(50, 150),
+        onsets=(0.5, 1.5),
+        duration=0.1,
     )
 
 
@@ -647,50 +663,23 @@ def test_apply_interpretation_converts_sample_index_csv_labels_to_seconds(tmp_pa
         "sample,duration,label\n128,64,left\n256,64,right\n",
         encoding="utf-8",
     )
-    service = ApplicationService(Study())
-    raw = _minimal_raw(eeg_path, sfreq=128.0)
-    _use_test_raw_factory(service, raw)
-
-    service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(labels_path): {
-                        "label_field": "label",
-                        "anchor": "sample",
-                        "duration_field": "duration",
-                        "placement_method": "time_field",
-                        "time_model": "sample_index",
-                        "sample_index_base": "zero_based",
-                        "sample_index_origin": "recording_relative",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"left": "left hand", "right": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+    _check_timestamp_import(
+        eeg_path,
+        labels_path,
+        sfreq=128.0,
+        placement={
+            "label_field": "label",
+            "anchor": "sample",
+            "duration_field": "duration",
+            "placement_method": "time_field",
+            "time_model": "sample_index",
+            "sample_index_base": "zero_based",
+            "sample_index_origin": "recording_relative",
+        },
+        samples=(128, 256),
+        onsets=(1.0, 2.0),
+        duration=0.5,
     )
-    service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert apply_result.ok is True
-    events, event_id = raw.get_event_list()
-    np.testing.assert_array_equal(
-        events,
-        np.array([[128, 0, 1], [256, 0, 2]]),
-    )
-    assert event_id == {"left hand": 1, "right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, [1.0, 2.0])
-    np.testing.assert_allclose(annotations.duration, [0.5, 0.5])
-    assert list(annotations.description) == ["left hand", "right hand"]
-    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
 
 
 def test_apply_interpretation_applies_reviewed_csv_tsv_event_order_labels(
