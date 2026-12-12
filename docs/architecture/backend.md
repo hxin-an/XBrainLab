@@ -34,6 +34,17 @@ surface 不在 current architecture 內。Headless JSON command CLI 與專屬 au
 
 ## Current responsibilities
 
+`ChangedState.between` compares the published snapshots before and after a command.
+Synchronous training merges these flags across its phases so an intermediate change
+remains visible in the result. The flags describe changes and grant no permission
+to mutate a Study. The service still checks the current revision before committing.
+
+During import, the resource scope carries the ordered path matches from admission.
+Only resolved recordings can be read. Missing selections remain available for review.
+Both the live label import and recipe replay use `event_values.external_label_decisions`.
+The live import supplies counts only when its selected targets agree. Replay preserves
+explicitly reviewed decisions. Event codes keep their original identity when sorted.
+
 | Area | Current owner and boundary |
 | --- | --- |
 | Command admission and result envelope | `backend/application/service.py:ApplicationService` serializes product commands, maps failures to `CommandResult`, owns confirmation/admission boundaries and exposes read APIs. Its command handlers compose focused services instead of duplicating their mutations. |
