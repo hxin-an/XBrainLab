@@ -1,6 +1,6 @@
 import logging
 import warnings
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import call, patch
 
 import mne
 import numpy as np
@@ -20,17 +20,30 @@ from XBrainLab.backend.load_data.raw_data_loader import (
 )
 
 
+def _raw(names, types="eeg"):
+    data = np.arange(len(names) * 100, dtype=float).reshape(-1, 100) * 1e-6
+    return mne.io.RawArray(
+        data, mne.create_info(names, sfreq=100.0, ch_types=types), verbose="ERROR"
+    )
+
+
+def _epochs():
+    return mne.EpochsArray(
+        np.zeros((2, 1, 20)),
+        mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
+        events=np.array([[0, 0, 1], [30, 0, 1]]),
+        event_id={"event": 1},
+        verbose="ERROR",
+    )
+
+
 def test_real_fif_loader_retains_lazy_source_dependency(tmp_path) -> None:
     """Characterize the source-file lifetime required by prepared imports."""
     path = tmp_path / "subject01_raw.fif"
-    source = mne.io.RawArray(
-        np.zeros((1, 100)),
-        mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
-        verbose="ERROR",
-    )
+    source = _raw(["Cz"])
     source.save(path, overwrite=True, verbose="ERROR")
 
-    loaded = load_fif_file(str(path))
+    loaded = load_raw_data(str(path))
 
     assert isinstance(loaded, Raw)
     assert loaded.get_mne().preload is False
@@ -43,13 +56,7 @@ def test_real_epochs_fif_fallback_is_debug_not_warning(
 ) -> None:
     """MNE-native epoched FIF support must not warn while probing Raw first."""
     path = tmp_path / "subject01_epo.fif"
-    epochs = mne.EpochsArray(
-        np.zeros((2, 1, 20)),
-        mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
-        events=np.array([[0, 0, 1], [30, 0, 1]]),
-        event_id={"event": 1},
-        verbose="ERROR",
-    )
+    epochs = _epochs()
     epochs.save(path, overwrite=True, verbose="ERROR")
 
     with warnings.catch_warnings(record=True) as caught_warnings:
@@ -70,13 +77,7 @@ def test_real_epochs_fif_fallback_is_debug_not_warning(
 
 def test_set_epochs_probe_is_debug_not_warning(capture_product_logs) -> None:
     """An expected EEGLAB raw-reader rejection must stay diagnostic-only."""
-    epochs = mne.EpochsArray(
-        np.zeros((2, 1, 20)),
-        mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg"),
-        events=np.array([[0, 0, 1], [30, 0, 1]]),
-        event_id={"event": 1},
-        verbose="ERROR",
-    )
+    epochs = _epochs()
     with (
         patch(
             "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab",
@@ -100,39 +101,9 @@ def test_set_epochs_probe_is_debug_not_warning(capture_product_logs) -> None:
 
 
 class TestRawDataLoaderUnit:
-    """
-    Unit tests for raw_data_loader.py
-    Uses mocking to avoid actual file I/O.
-    """
-
-    @patch("XBrainLab.backend.dataset.recording.validate_type")
-    @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf")
-    def test_load_gdf_success(self, mock_read_gdf, mock_validate):
-        """Test successful GDF loading with mocked MNE."""
-        # Setup mock return value
-        mock_raw = MagicMock()
-        mock_read_gdf.return_value = mock_raw
-
-        # Execute
-        result = load_gdf_file("dummy.gdf")
-
-        # Verify
-        mock_read_gdf.assert_called_once_with("dummy.gdf", preload=False)
-        assert isinstance(result, Raw)
-        assert result.get_mne() == mock_raw
-
-    @patch("XBrainLab.backend.dataset.recording.validate_type")
-    @patch("XBrainLab.backend.load_data.raw_data_loader.logger.warning")
-    @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf")
-    def test_load_gdf_logs_duplicate_channel_signal(
-        self,
-        mock_read_gdf,
-        mock_logger_warning,
-        mock_validate,
-    ):
-        """Surface a repo-specific warning when MNE auto-renames duplicate names."""
-        mock_raw = MagicMock()
-        mock_raw.info = {"ch_names": ["EEG-Fz", "EEG-0", "EEG-1", "EEG-Cz"]}
+    def test_load_gdf_logs_duplicate_channel_signal(self, capture_product_logs):
+        """Surface a warning when MNE auto-renames duplicate names."""
+        source = _raw(["EEG-Fz", "EEG-0", "EEG-1", "EEG-Cz"])
 
         def fake_read(*args, **kwargs):
             warnings.warn(
@@ -141,22 +112,22 @@ class TestRawDataLoaderUnit:
                 RuntimeWarning,
                 stacklevel=1,
             )
-            return mock_raw
+            return source
 
-        mock_read_gdf.side_effect = fake_read
-
-        with warnings.catch_warnings(record=True) as caught_warnings:
+        with (
+            patch.object(mne.io, "read_raw_gdf", side_effect=fake_read),
+            warnings.catch_warnings(record=True) as caught_warnings,
+            capture_product_logs(level=logging.WARNING) as caplog,
+        ):
             warnings.simplefilter("always")
             result = load_gdf_file("dummy.gdf")
 
         assert isinstance(result, Raw)
-        assert result.get_mne() == mock_raw
-        mock_logger_warning.assert_called_once()
-        assert (
-            "auto-renaming duplicate channel names"
-            in mock_logger_warning.call_args[0][1]
-        )
-        assert "dummy.gdf" in mock_logger_warning.call_args[0][1]
+        assert result.get_mne() is source
+        assert [
+            record.getMessage() for record in caplog.records
+        ] == result.get_runtime_signals()
+        assert "dummy.gdf" in result.get_runtime_signals()[0]
         assert result.get_runtime_signals()
         assert (
             "auto-renaming duplicate channel names" in result.get_runtime_signals()[0]
@@ -335,96 +306,61 @@ class TestRawDataLoaderUnit:
                 if record.getMessage() == detail["message"]
             ] == [logging.WARNING]
 
-    @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_gdf")
-    def test_load_gdf_failure(self, mock_read_gdf):
-        """Test GDF loading failure handling."""
-        # Setup mock to raise exception
-        mock_read_gdf.side_effect = Exception("File corrupted")
-
-        # Execute & Verify
-        # Execute & Verify
-
-        with pytest.raises(FileCorruptedError):
-            load_gdf_file("corrupted.gdf")
+    _continuous_formats = (
+        (load_bdf_file, "read_raw_bdf", "bdf"),
+        (load_cnt_file, "read_raw_cnt", "cnt"),
+        (load_brainvision_file, "read_raw_brainvision", "vhdr"),
+    )
+    _edf = (load_edf_file, "read_raw_edf", "edf")
+    _fif = (load_fif_file, "read_raw_fif", "fif")
+    _gdf = (load_gdf_file, "read_raw_gdf", "gdf")
 
     @pytest.mark.parametrize(
-        ("loader", "reader_path", "filename"),
-        [
-            (
-                load_bdf_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_bdf",
-                "recording.bdf",
-            ),
-            (
-                load_cnt_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_cnt",
-                "recording.cnt",
-            ),
-            (
-                load_brainvision_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_brainvision",
-                "recording.vhdr",
-            ),
-            (
-                load_fif_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_fif",
-                "recording.fif",
-            ),
-        ],
-        ids=("bdf", "cnt", "brainvision", "fif"),
+        ("loader", "reader_name", "extension"), _continuous_formats
     )
-    def test_format_loader_wraps_reader_result(
-        self,
-        loader,
-        reader_path,
-        filename,
+    def test_lazy_reader_import_failure_has_file_context(
+        self, loader, reader_name, extension
     ):
-        mne_raw = MagicMock()
+        class UnavailableReaders:
+            def __getattr__(self, name):
+                raise ImportError(f"cannot import {name}")
+
+        filename = f"unavailable.{extension}"
         with (
-            patch("XBrainLab.backend.dataset.recording.validate_type"),
-            patch(reader_path, return_value=mne_raw) as reader,
+            patch.object(mne, "io", UnavailableReaders()),
+            pytest.raises(FileCorruptedError) as raised,
         ):
+            loader(filename)
+
+        assert isinstance(raised.value.__cause__, ImportError)
+        assert reader_name in str(raised.value)
+        assert filename in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("loader", "reader_name", "extension"),
+        [*_continuous_formats, _fif, _gdf],
+    )
+    def test_format_loader_wraps_reader_result(self, loader, reader_name, extension):
+        filename = f"recording.{extension}"
+        source = _raw(["Cz"])
+        with patch.object(mne.io, reader_name, return_value=source) as reader:
             result = loader(filename)
 
         assert isinstance(result, Raw)
-        assert result.get_mne() is mne_raw
+        assert result.get_mne() is source
         reader.assert_called_once_with(filename, preload=False)
 
     @pytest.mark.parametrize(
-        ("loader", "reader_path", "filename"),
-        [
-            (
-                load_edf_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_edf",
-                "broken.edf",
-            ),
-            (
-                load_bdf_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_bdf",
-                "broken.bdf",
-            ),
-            (
-                load_cnt_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_cnt",
-                "broken.cnt",
-            ),
-            (
-                load_brainvision_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_brainvision",
-                "broken.vhdr",
-            ),
-        ],
-        ids=("edf", "bdf", "cnt", "brainvision"),
+        ("loader", "reader_name", "extension"),
+        [*_continuous_formats, _edf, _gdf],
     )
     def test_format_loader_translates_reader_failure(
-        self,
-        loader,
-        reader_path,
-        filename,
+        self, loader, reader_name, extension
     ):
+        filename = f"broken.{extension}"
         reader_error = RuntimeError("corrupted payload")
         with (
-            patch(reader_path, side_effect=reader_error),
+            patch.object(mne.io, reader_name, side_effect=reader_error),
             pytest.raises(FileCorruptedError) as raised,
         ):
             loader(filename)
@@ -434,64 +370,29 @@ class TestRawDataLoaderUnit:
         assert "corrupted payload" in str(raised.value)
 
     @pytest.mark.parametrize(
-        ("loader", "reader_path", "filename"),
-        [
-            (
-                load_edf_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_edf",
-                "empty.edf",
-            ),
-            (
-                load_bdf_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_bdf",
-                "empty.bdf",
-            ),
-            (
-                load_cnt_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_cnt",
-                "empty.cnt",
-            ),
-            (
-                load_brainvision_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_brainvision",
-                "empty.vhdr",
-            ),
-            (
-                load_fif_file,
-                "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_fif",
-                "empty.fif",
-            ),
-        ],
-        ids=("edf", "bdf", "cnt", "brainvision", "fif"),
+        ("loader", "reader_name", "extension"),
+        [*_continuous_formats, _edf, _fif],
     )
     def test_format_loader_preserves_empty_reader_result(
-        self,
-        loader,
-        reader_path,
-        filename,
+        self, loader, reader_name, extension
     ):
-        with patch(reader_path, return_value=None):
-            assert loader(filename) is None
+        with patch.object(mne.io, reader_name, return_value=None):
+            assert loader(f"empty.{extension}") is None
 
-    @patch("XBrainLab.backend.dataset.recording.validate_type")
-    @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_edf")
-    def test_load_edf_applies_inferred_types_without_renaming_channels(
-        self,
-        mock_read_edf,
-        mock_validate,
-    ):
-        preserved_raw = MagicMock()
-        preserved_raw.ch_names = ["EOG horizontal", "Marker"]
-        preserved_raw.get_channel_types.return_value = ["eeg", "eeg"]
-        inferred_raw = MagicMock()
-        inferred_raw.ch_names = ["horizontal", "Marker"]
-        inferred_raw.get_channel_types.return_value = ["eog", "eeg"]
-        mock_read_edf.side_effect = [preserved_raw, inferred_raw]
-
-        result = load_edf_file("recording.edf")
+    def test_load_edf_applies_inferred_types_without_renaming_channels(self):
+        preserved_raw = _raw(["EOG horizontal", "Marker"])
+        waveform = preserved_raw.get_data().copy()
+        inferred_raw = _raw(["horizontal", "Marker"], ["eog", "eeg"])
+        with (
+            patch.object(
+                mne.io, "read_raw_edf", side_effect=[preserved_raw, inferred_raw]
+            ) as reader,
+            patch.object(inferred_raw, "close", wraps=inferred_raw.close) as close,
+        ):
+            result = load_edf_file("recording.edf")
 
         assert result.get_mne() is preserved_raw
-        assert mock_read_edf.call_args_list == [
+        assert reader.call_args_list == [
             call("recording.edf", preload=False),
             call(
                 "recording.edf",
@@ -500,10 +401,10 @@ class TestRawDataLoaderUnit:
                 verbose="ERROR",
             ),
         ]
-        preserved_raw.set_channel_types.assert_called_once_with(
-            {"EOG horizontal": "eog", "Marker": "eeg"},
-            on_unit_change="ignore",
-        )
+        close.assert_called_once_with()
+        assert preserved_raw.ch_names == ["EOG horizontal", "Marker"]
+        assert preserved_raw.get_channel_types() == ["eog", "eeg"]
+        np.testing.assert_array_equal(preserved_raw.get_data(), waveform)
         assert result.get_runtime_detail("edf_channel_type_inference") == {
             "status": "applied",
             "method": "mne_edf_infer_types",
@@ -519,7 +420,6 @@ class TestRawDataLoaderUnit:
                 "reader's default EEG type; XBrainLab does not guess from names."
             ),
         }
-        inferred_raw.close.assert_called_once_with()
 
     @pytest.mark.parametrize(
         "raw_error",
@@ -527,9 +427,8 @@ class TestRawDataLoaderUnit:
         ids=("type-error", "value-error"),
     )
     def test_load_fif_falls_back_to_epochs(self, raw_error):
-        epochs = MagicMock()
+        epochs = _epochs()
         with (
-            patch("XBrainLab.backend.dataset.recording.validate_type"),
             patch(
                 "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_fif",
                 side_effect=raw_error,
@@ -563,12 +462,11 @@ class TestRawDataLoaderUnit:
         assert raised.value.__cause__ is raw_error
         assert "Failed to load FIF as Raw or Epochs: not raw" in str(raised.value)
 
-    @patch("XBrainLab.backend.dataset.recording.validate_type")
     @patch("XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab")
-    def test_load_set_raw_success(self, mock_read_eeglab, mock_validate):
+    def test_load_set_raw_success(self, mock_read_eeglab):
         """Test successful SET loading as Raw."""
-        mock_raw = MagicMock()
-        mock_read_eeglab.return_value = mock_raw
+        source = _raw(["Cz"])
+        mock_read_eeglab.return_value = source
 
         result = load_set_file("dummy.set")
 
@@ -576,7 +474,7 @@ class TestRawDataLoaderUnit:
             "dummy.set", uint16_codec="latin1", preload=False
         )
         assert isinstance(result, Raw)
-        assert result.get_mne() == mock_raw
+        assert result.get_mne() is source
 
     @pytest.mark.parametrize(
         "raw_error",
@@ -584,9 +482,8 @@ class TestRawDataLoaderUnit:
         ids=("type-error", "value-error"),
     )
     def test_load_set_falls_back_to_epochs(self, raw_error):
-        epochs = MagicMock()
+        epochs = _epochs()
         with (
-            patch("XBrainLab.backend.dataset.recording.validate_type"),
             patch(
                 "XBrainLab.backend.load_data.raw_data_loader.mne.io.read_raw_eeglab",
                 side_effect=raw_error,
@@ -634,23 +531,15 @@ class TestRawDataLoaderUnit:
             assert "Failed to load as Raw or Epochs: not raw" in str(raised.value)
             assert raised.value.__cause__ is raw_error
 
-    @patch("XBrainLab.backend.load_data.raw_data_loader.read_recording")
-    def test_load_raw_data_returns_factory_result(self, factory_load):
-        raw = MagicMock(spec=Raw)
-        factory_load.return_value = raw
-
-        assert load_raw_data("recording.edf") is raw
-        factory_load.assert_called_once_with("recording.edf")
-
-    @patch("XBrainLab.backend.load_data.raw_data_loader.read_recording")
-    def test_load_raw_data_rejects_empty_factory_result(self, factory_load):
-        factory_load.return_value = None
-
-        with pytest.raises(
-            ValueError,
-            match=r"Failed to load raw data from recording\.edf",
+    def test_load_raw_data_rejects_empty_reader_result(self, tmp_path):
+        path = tmp_path / "recording.edf"
+        path.touch()
+        with (
+            patch.object(mne.io, "read_raw_edf", return_value=None),
+            pytest.raises(ValueError) as raised,
         ):
-            load_raw_data("recording.edf")
+            load_raw_data(str(path))
+        assert str(raised.value) == f"Failed to load raw data from {path}"
 
 
 @pytest.mark.parametrize("filename", ["absent.fif", "unsupported.xyz", "broken.fif.gz"])

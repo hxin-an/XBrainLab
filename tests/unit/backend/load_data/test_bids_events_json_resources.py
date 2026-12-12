@@ -13,6 +13,7 @@ import pytest
 
 from XBrainLab.backend.application import (
     ApplicationService,
+    CommandResult,
     PreviewInterpretationCommand,
     ReviewInterpretationCommand,
     ScanSourceCommand,
@@ -75,6 +76,57 @@ def _safe_preflight(paths: list[str]) -> ResourcePreflightResult:
     )
 
 
+def _review_with_sidecar_tracking(
+    root: Path, observed_sidecars: set[Path], monkeypatch: pytest.MonkeyPatch
+) -> tuple[CommandResult, set[Path], Counter[Path]]:
+    checked_scopes: list[list[str]] = []
+    real_preflight = service_module.check_import_resource_preflight
+
+    def _capture_preflight(paths: list[str]) -> ResourcePreflightResult:
+        scope = list(paths)
+        checked_scopes.append(scope)
+        return real_preflight(scope)
+
+    opened: Counter[Path] = Counter()
+    real_path_open = Path.open
+
+    def _observed_open(path: Path, *args, **kwargs):
+        resolved = path.resolve()
+        if resolved in observed_sidecars:
+            opened[resolved] += 1
+        return real_path_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        service_module,
+        "check_import_resource_preflight",
+        _capture_preflight,
+    )
+    monkeypatch.setattr(
+        ResourceChecker,
+        "get_system_ram_status",
+        staticmethod(
+            lambda: {
+                "available_bytes": 10**12,
+                "total_bytes": 10**12,
+                "used_bytes": 0,
+            }
+        ),
+    )
+    monkeypatch.setattr(Path, "open", _observed_open)
+
+    result = ApplicationService().execute(
+        ReviewInterpretationCommand(
+            source_path=str(root),
+            source_hint="bids",
+        ),
+    )
+
+    assert result.failed is False
+    assert checked_scopes
+    admitted = {Path(path).resolve() for path in checked_scopes[0]}
+    return result, admitted, opened
+
+
 def test_events_json_candidates_stop_at_dataset_root_and_keep_inheritance(
     tmp_path: Path,
 ) -> None:
@@ -125,51 +177,9 @@ def test_review_does_not_admit_or_read_events_json_outside_dataset_root(
         encoding="utf-8",
     )
     observed_sidecars = {*legal_sidecars, outside_sidecar}
-    checked_scopes: list[list[str]] = []
-    real_preflight = service_module.check_import_resource_preflight
-
-    def _capture_preflight(paths: list[str]) -> ResourcePreflightResult:
-        scope = list(paths)
-        checked_scopes.append(scope)
-        return real_preflight(scope)
-
-    opened: Counter[Path] = Counter()
-    real_path_open = Path.open
-
-    def _observed_open(path: Path, *args, **kwargs):
-        resolved = path.resolve()
-        if resolved in observed_sidecars:
-            opened[resolved] += 1
-        return real_path_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _capture_preflight,
+    result, admitted, opened = _review_with_sidecar_tracking(
+        root, observed_sidecars, monkeypatch
     )
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
-    monkeypatch.setattr(Path, "open", _observed_open)
-
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
-
-    assert result.failed is False
-    assert checked_scopes
-    admitted = {Path(path).resolve() for path in checked_scopes[0]}
     assert legal_sidecars <= admitted
     assert outside_sidecar not in admitted
     assert opened == Counter({path.resolve(): 2 for path in legal_sidecars})
@@ -395,51 +405,9 @@ def test_review_admits_parses_and_rechecks_each_materializable_events_json(
         encoding="utf-8",
     )
     sidecars = {local_sidecar.resolve(), inherited_sidecar.resolve()}
-    checked_scopes: list[list[str]] = []
-    real_preflight = service_module.check_import_resource_preflight
-
-    def _capture_preflight(paths: list[str]) -> ResourcePreflightResult:
-        scope = list(paths)
-        checked_scopes.append(scope)
-        return real_preflight(scope)
-
-    opened: Counter[Path] = Counter()
-    real_path_open = Path.open
-
-    def _observed_open(path: Path, *args, **kwargs):
-        resolved = path.resolve()
-        if resolved in sidecars:
-            opened[resolved] += 1
-        return real_path_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _capture_preflight,
+    result, admitted, opened = _review_with_sidecar_tracking(
+        root, sidecars, monkeypatch
     )
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
-    monkeypatch.setattr(Path, "open", _observed_open)
-
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
-
-    assert result.failed is False
-    assert checked_scopes
-    admitted = {Path(path).resolve() for path in checked_scopes[0]}
     assert sidecars <= admitted
     assert opened == Counter(dict.fromkeys(sidecars, 2))
     candidate = result.diagnostics["candidate"]
@@ -849,68 +817,14 @@ def test_events_json_inheritance_stops_at_dataset_root(
         candidate.resolve()
         for candidate in bids_resources.bids_events_json_candidates(events_path)
     }
-    checked_scopes: list[list[str]] = []
-    real_preflight = service_module.check_import_resource_preflight
-
-    def _capture_preflight(paths: list[str]) -> ResourcePreflightResult:
-        scope = list(paths)
-        checked_scopes.append(scope)
-        return real_preflight(scope)
-
-    opened: Counter[Path] = Counter()
-    real_path_open = Path.open
-
-    def _observed_open(path: Path, *args, **kwargs):
-        resolved = path.resolve()
-        if resolved in legal_sidecars | outside_sidecars:
-            opened[resolved] += 1
-        return real_path_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _capture_preflight,
+    _, admitted, opened = _review_with_sidecar_tracking(
+        root, legal_sidecars | outside_sidecars, monkeypatch
     )
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 10**12,
-                "used_bytes": 0,
-            }
-        ),
-    )
-    monkeypatch.setattr(Path, "open", _observed_open)
-
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
-
-    assert result.failed is False
-    assert checked_scopes
-    admitted = {Path(path).resolve() for path in checked_scopes[0]}
-    assert {
-        "legal_candidates_preserved": legal_sidecars <= candidates,
-        "outside_candidates_excluded": candidates.isdisjoint(outside_sidecars),
-        "legal_sidecars_admitted": legal_sidecars <= admitted,
-        "outside_sidecars_not_admitted": admitted.isdisjoint(outside_sidecars),
-        "legal_sidecars_rechecked": all(opened[path] == 2 for path in legal_sidecars),
-        "outside_sidecars_not_read": all(
-            opened[path] == 0 for path in outside_sidecars
-        ),
-    } == {
-        "legal_candidates_preserved": True,
-        "outside_candidates_excluded": True,
-        "legal_sidecars_admitted": True,
-        "outside_sidecars_not_admitted": True,
-        "legal_sidecars_rechecked": True,
-        "outside_sidecars_not_read": True,
-    }
+    assert legal_sidecars <= candidates
+    assert candidates.isdisjoint(outside_sidecars)
+    assert legal_sidecars <= admitted
+    assert admitted.isdisjoint(outside_sidecars)
+    assert opened == Counter(dict.fromkeys(legal_sidecars, 2))
 
 
 def test_events_json_candidates_without_bids_root_stay_local(tmp_path: Path) -> None:

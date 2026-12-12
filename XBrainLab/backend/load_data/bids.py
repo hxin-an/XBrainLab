@@ -323,15 +323,15 @@ def _review_one_run(
     }
     eeg_file = Path(eeg_path)
     events_file = Path(events_path)
-    if not eeg_file.is_file() or not events_file.is_file():
+    if eeg_file.is_file() and events_file.is_file():
+        rows, columns, issue = _read_events_rows(events_file)
+    else:
         issue = _issue(
             "selected_run_file_unavailable",
             None,
             "paired EEG or events.tsv file is unavailable",
         )
         rows, columns = [], {}
-    else:
-        rows, columns, issue = _read_events_rows(events_file)
     if issue is not None:
         evidence["status"] = "blocked"
         evidence["placement"]["status"] = "blocked"
@@ -411,21 +411,18 @@ def _review_event_table(
     """Accumulate schema, placement and class evidence in source-row order."""
     schema = evidence["bids_schema"]
     schema_issues = schema["issues"]
-    legal_special_values = schema["legal_special_values"]
-    onset_column = columns.get("onset")
-    duration_column = columns.get("duration")
     label_field = str(plan.get("selected_label_field") or "trial_type").lower()
-    label_column = columns.get(label_field)
-    code_column = columns.get("value") or label_column
-    if onset_column is None:
-        schema_issues.append(
-            _issue("missing_onset_column", None, "onset column is missing")
-        )
-    if duration_column is None:
-        schema_issues.append(
-            _issue("missing_duration_column", None, "duration column is missing")
-        )
-    if label_column is None:
+    code_field = "value" if "value" in columns else label_field
+    for field_name in ("onset", "duration"):
+        if field_name not in columns:
+            schema_issues.append(
+                _issue(
+                    f"missing_{field_name}_column",
+                    None,
+                    f"{field_name} column is missing",
+                )
+            )
+    if label_field not in columns:
         compatibility_issues.insert(
             0,
             _issue(
@@ -448,68 +445,31 @@ def _review_event_table(
     value_decisions = raw_decisions if isinstance(raw_decisions, dict) else {}
     unresolved_values: set[str] = set()
     row_issues: list[dict[str, Any]] = []
-    zero_duration_count = 0
     for index, raw_row in enumerate(rows, start=2):
-        raw_onset = str(raw_row.get(onset_column) or "").strip() if onset_column else ""
-        raw_duration = (
-            str(raw_row.get(duration_column) or "").strip() if duration_column else ""
+        source_row = {name: raw_row.get(column, "") for name, column in columns.items()}
+        raw_onset = source_row.get("onset", "").strip()
+        raw_duration = source_row.get("duration", "").strip()
+        row_schema_issues, duration_unknown = _review_bids_timing(
+            index, source_row, evidence
         )
-        onset, onset_kind = _bids_numeric_value(raw_onset)
-        event_duration, duration_kind = _bids_numeric_value(raw_duration)
-        row_schema_issues: list[dict[str, Any]] = []
-        if onset_column is not None and onset_kind == "malformed":
-            row_schema_issues.append(
-                _issue(
-                    "malformed_onset",
-                    index,
-                    "onset is neither finite numeric nor canonical n/a",
-                )
-            )
-        if duration_column is not None and duration_kind == "malformed":
-            row_schema_issues.append(
-                _issue(
-                    "malformed_duration",
-                    index,
-                    "duration is neither finite numeric nor canonical n/a",
-                )
-            )
-        if event_duration is not None and event_duration < 0:
-            row_schema_issues.append(
-                _issue("negative_duration", index, "known duration is negative")
-            )
         schema_issues.extend(row_schema_issues)
-        if onset_kind == "unknown":
-            legal_special_values["unknown_onset_count"] += 1
-        elif onset is not None and onset < 0:
-            legal_special_values["negative_onset_count"] += 1
-        if duration_kind == "unknown":
-            legal_special_values["unknown_duration_count"] += 1
-        elif event_duration == 0:
-            zero_duration_count += 1
-        raw_label = str(raw_row.get(label_column) or "").strip() if label_column else ""
-        selected_label = _selected_label(raw_label)
-        event_code = (
-            str(raw_row.get(code_column) or "").strip()
-            if code_column is not None
-            else ""
-        )
+        selected_label = _selected_label(source_row.get(label_field, ""))
+        event_code = source_row.get(code_field, "").strip()
         value_decision = value_decisions.get(selected_label)
-        if selected_label and (
-            not isinstance(value_decision, dict)
-            or value_decision.get("decision") != RESOLVED
-        ):
+        decision = value_decision if isinstance(value_decision, dict) else {}
+        resolved = decision.get("decision") == RESOLVED
+        if selected_label and not resolved:
             unresolved_values.add(selected_label)
         placement_status, placement_code, placement_message, timing = _row_placement(
-            raw_row,
-            columns,
+            source_row,
             selected_label=selected_label,
-            decision=value_decision,
+            decision=decision if resolved else None,
             schema_invalid=bool(row_schema_issues),
             recording=recording,
             plan=plan,
             timestamp_placement=timestamp_placement,
         )
-        duration_unknown = timing.get("duration_unknown", duration_kind == "unknown")
+        duration_unknown = timing.get("duration_unknown", duration_unknown)
         row_review = {
             "row": index,
             "raw_onset": raw_onset,
@@ -529,9 +489,7 @@ def _review_event_table(
                 if timestamp_placement
                 else {}
             ),
-            "value_decision": dict(value_decision)
-            if isinstance(value_decision, dict)
-            else {},
+            "value_decision": dict(decision),
         }
         row_evidence.append(row_review)
         if placement_status == "usable":
@@ -606,11 +564,10 @@ def _review_event_table(
 
     all_issues = [*schema_issues, *compatibility_issues]
     if all_issues:
-        placement_status = "blocked"
-    elif excluded_rows:
-        placement_status = "ready_with_exclusions"
+        status = placement_status = "blocked"
     else:
-        placement_status = "ready"
+        placement_status = "ready_with_exclusions" if excluded_rows else "ready"
+        status = "needs_review" if excluded_rows or unknown_duration_rows else "safe"
     evidence["placement"].update(
         {
             "status": placement_status,
@@ -621,16 +578,9 @@ def _review_event_table(
             "unknown_duration_rows": unknown_duration_rows,
         }
     )
-    if all_issues:
-        status = "blocked"
-    elif excluded_rows or unknown_duration_rows:
-        status = "needs_review"
-    else:
-        status = "safe"
     evidence.update(
         {
             "status": status,
-            "zero_duration_event_count": zero_duration_count,
             "event_code_class_map": event_code_class_map,
             "row_evidence": row_evidence,
             "issues": all_issues,
@@ -639,12 +589,48 @@ def _review_event_table(
     return effective_class_map
 
 
+def _review_bids_timing(
+    index: int,
+    source_row: dict[str, str],
+    evidence: dict[str, Any],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Check required BIDS fields independently of the selected placement clock."""
+    issues: list[dict[str, Any]] = []
+    special = evidence["bids_schema"]["legal_special_values"]
+    duration_unknown = False
+    for name in ("onset", "duration"):
+        if name not in source_row:
+            continue  # Missing columns are reported once at the table level.
+        value, kind = _bids_numeric_value(source_row[name])
+        if kind == "malformed":
+            issues.append(
+                _issue(
+                    f"malformed_{name}",
+                    index,
+                    f"{name} is neither finite numeric nor canonical n/a",
+                )
+            )
+        elif kind == "unknown":
+            special[f"unknown_{name}_count"] += 1
+            if name == "duration":
+                duration_unknown = True
+        elif value is not None and value < 0:
+            if name == "duration":
+                issues.append(
+                    _issue("negative_duration", index, "known duration is negative")
+                )
+            else:
+                special["negative_onset_count"] += 1
+        elif name == "duration" and value == 0:
+            evidence["zero_duration_event_count"] += 1
+    return issues, duration_unknown
+
+
 def _row_placement(
-    raw_row: dict[str, str],
-    columns: dict[str, str],
+    source_row: dict[str, str],
     *,
     selected_label: str,
-    decision: Any,
+    decision: dict[str, Any] | None,
     schema_invalid: bool,
     recording: dict[str, Any],
     plan: dict[str, Any],
@@ -660,7 +646,7 @@ def _row_placement(
             "selected label is empty or BIDS n/a",
             {},
         )
-    if not isinstance(decision, dict) or decision.get("decision") != RESOLVED:
+    if decision is None:
         return (
             "blocked",
             "value_decision_unresolved",
@@ -681,7 +667,7 @@ def _row_placement(
         return "usable", "", "", {}
     try:
         timing = _selected_timestamp_timing(
-            {name: raw_row.get(column, "") for name, column in columns.items()},
+            source_row,
             plan=plan,
             recording=recording,
         )

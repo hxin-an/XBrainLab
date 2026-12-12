@@ -510,78 +510,35 @@ def _edf_inference_unavailable_detail(selected_data, preserved_names, *, reason)
     }
 
 
-def load_bdf_file(filepath):
-    """Load a BioSemi ``.bdf`` file and return a Raw wrapper.
-
-    Args:
-        filepath: Path to the ``.bdf`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If loading fails.
-
-    """
+def _load_continuous_recording(
+    filepath, reader_name: str, format_name: str
+) -> Raw | None:
+    """Wrap formats with a single lazy MNE reader and no channel conversion."""
     try:
-        selected_data = mne.io.read_raw_bdf(filepath, preload=False)
-        if selected_data:
-            return Raw(filepath, selected_data)
+        # MNE resolves reader modules lazily, so lookup itself can fail.
+        reader = getattr(mne.io, reader_name)
+        selected_data = reader(filepath, preload=False)
+        return Raw(filepath, selected_data) if selected_data else None
     except Exception as e:
-        logger.error("Failed to load BDF file %s: %s", filepath, e, exc_info=True)
+        logger.error(
+            "Failed to load %s file %s: %s", format_name, filepath, e, exc_info=True
+        )
         raise FileCorruptedError(filepath, str(e)) from e
-    return None
+
+
+def load_bdf_file(filepath):
+    """Load a BioSemi ``.bdf`` recording."""
+    return _load_continuous_recording(filepath, "read_raw_bdf", "BDF")
 
 
 def load_cnt_file(filepath):
-    """Load a Neuroscan ``.cnt`` file and return a Raw wrapper.
-
-    Args:
-        filepath: Path to the ``.cnt`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If loading fails.
-
-    """
-    try:
-        selected_data = mne.io.read_raw_cnt(filepath, preload=False)
-        if selected_data:
-            return Raw(filepath, selected_data)
-    except Exception as e:
-        logger.error("Failed to load CNT file %s: %s", filepath, e, exc_info=True)
-        raise FileCorruptedError(filepath, str(e)) from e
-    return None
+    """Load a Neuroscan ``.cnt`` recording."""
+    return _load_continuous_recording(filepath, "read_raw_cnt", "CNT")
 
 
 def load_brainvision_file(filepath):
-    """Load a BrainVision ``.vhdr`` file and return a Raw wrapper.
-
-    Args:
-        filepath: Path to the ``.vhdr`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If loading fails.
-
-    """
-    try:
-        selected_data = mne.io.read_raw_brainvision(filepath, preload=False)
-        if selected_data:
-            return Raw(filepath, selected_data)
-    except Exception as e:
-        logger.error(
-            "Failed to load BrainVision file %s: %s",
-            filepath,
-            e,
-            exc_info=True,
-        )
-        raise FileCorruptedError(filepath, str(e)) from e
-    return None
+    """Load a BrainVision ``.vhdr`` recording."""
+    return _load_continuous_recording(filepath, "read_raw_brainvision", "BrainVision")
 
 
 _READERS = {
