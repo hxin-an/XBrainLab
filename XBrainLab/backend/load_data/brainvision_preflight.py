@@ -1,10 +1,9 @@
 """Bounded BrainVision dependency parsing shared by admission and RAM estimation."""
 
-from collections import deque
 from pathlib import Path, PureWindowsPath
 
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.utils.filesystem_identity import entry_version
+from XBrainLab.backend.utils.filesystem_identity import dependency_links
 
 from .bids_dataset_index import current_bids_dataset_index_for_path
 
@@ -57,10 +56,10 @@ def brainvision_parser_dependencies(vhdr_file: str) -> list[str]:
 
 def brainvision_dependency_links(
     header: Path, reviewed: list[str]
-) -> dict[Path, tuple[int, int, int]]:
+) -> dict[str, tuple[int, int, int]]:
     """Bind MNE's literal header paths to the reviewed files, including aliases."""
     root = header.parent
-    links: dict[Path, tuple[int, int, int]] = {}
+    links: dict[str, tuple[int, int, int]] = {}
     targets = set()
     for reference in _header_references(header).values():
         # MNE joins the literal DataFile and MarkerFile values to the header folder.
@@ -69,38 +68,13 @@ def brainvision_dependency_links(
             raise _brainvision_dependency_error(header, reference, "Unsafe path.")
         # Stamp links before resolving their targets. A later alias change must
         # invalidate the load even if the original reviewed file is unchanged.
-        for link, version in _dependency_links(root, relative).items():
+        for link, version in dependency_links(root, relative).items():
             links.setdefault(link, version)
         targets.add(str((root / relative).resolve(strict=True)))
     if targets != set(reviewed):
         raise _brainvision_dependency_error(
             header, header.name, "Parser dependencies changed after review."
         )
-    return links
-
-
-def _dependency_links(root: Path, relative: Path) -> dict[Path, tuple[int, int, int]]:
-    """Follow each hop, since resolve() returns only the final file."""
-    pending = deque(relative.parts)
-    hops = 0
-    current = root
-    links: dict[Path, tuple[int, int, int]] = {}
-    while pending:
-        part = pending.popleft()
-        if part == "..":
-            current = current.parent
-            continue
-        current /= part
-        if current.is_symlink():
-            # The same link can occur twice with different remaining filenames.
-            # Bound traversal even if a link changes while we follow it.
-            hops += 1
-            if hops > 64:
-                raise ValueError("Too many BrainVision dependency links.")
-            links.setdefault(current, entry_version(current))
-            target = current.readlink()
-            current = current.parent
-            pending.extendleft(reversed(target.parts))
     return links
 
 

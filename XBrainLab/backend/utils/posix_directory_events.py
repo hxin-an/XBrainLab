@@ -19,7 +19,11 @@ def _linux_directory_moves(
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.inotify_init1(getattr(os, "O_CLOEXEC", 0))
     if fd < 0:
-        raise OSError(ctypes.get_errno(), "Cannot monitor import directories.")
+        error = ctypes.get_errno()
+        if error == errno.EMFILE:  # Includes the per-user inotify instance quota.
+            fallback.extend(directories)
+            return lambda: False
+        raise OSError(error, "Cannot monitor import directories.")
     stack.callback(os.close, fd)
     os.set_blocking(fd, False)
     # linux/inotify.h: IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW

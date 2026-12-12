@@ -14,6 +14,7 @@ from XBrainLab.backend.load_data.brainvision_preflight import (
     brainvision_dependency_links,
 )
 from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.eeglab_set_preflight import eeglab_dependency_links
 from XBrainLab.backend.load_data.review import ValidationDecision
 from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 from XBrainLab.backend.utils.filesystem_identity import (
@@ -131,6 +132,16 @@ def _source_folders(rows: list[Mapping[str, object]]) -> Iterator[str]:
         yield folder
 
 
+def _parser_links(header: Path, reviewed: list[str]) -> dict[str, tuple[int, int, int]]:
+    suffix = header.suffix.casefold()
+    if suffix == ".vhdr":
+        return brainvision_dependency_links(header, reviewed)
+    if suffix != ".set":
+        return {}
+
+    return eeglab_dependency_links(header, reviewed)
+
+
 def capture_source_file_boundaries(
     content_identity: Mapping[str, Any], parents: ExitStack
 ) -> tuple[tuple[SourceFileBoundary, ...], Callable[[], None]]:
@@ -148,17 +159,18 @@ def capture_source_file_boundaries(
     )
     try:
         # A restored parent leaves file timestamps and digests intact.
-        links: dict[Path, tuple[int, int, int]] = {}
+        # String keys preserve distinct names on case-sensitive Windows shares.
+        links: dict[str, tuple[int, int, int]] = {}
         for binding in content_identity.get("parser_dependencies", ()):
-            header = Path(binding["path"])
-            if header.suffix.casefold() == ".vhdr":
-                owned_work_checkpoint("Preparing EEG import")
-                aliases = brainvision_dependency_links(header, binding["dependencies"])
-                for link, version in aliases.items():
-                    links.setdefault(link, version)
+            owned_work_checkpoint("Preparing EEG import")
+            aliases = _parser_links(Path(binding["path"]), binding["dependencies"])
+            for link, version in aliases.items():
+                links.setdefault(link, version)
 
-        folders = chain(_source_folders(rows), (str(link.parent) for link in links))
-        moved = guard_source_directories(folders, parents, links=links)
+        folders = chain(
+            _source_folders(rows), (str(Path(link).parent) for link in links)
+        )
+        moved = guard_source_directories(folders, parents, links=map(Path, links))
         boundaries = tuple(_capture_source_identity_row(item) for item in rows)
     except (OSError, FilesystemIdentityError, TypeError, ValueError) as exc:
         raise PreconditionError(
@@ -171,7 +183,7 @@ def capture_source_file_boundaries(
 
     def ensure_current() -> None:
         try:
-            if moved() or any(entry_version(p) != v for p, v in links.items()):
+            if moved() or any(entry_version(Path(p)) != v for p, v in links.items()):
                 raise _source_resource_changed()
         except OSError as exc:
             raise _source_resource_changed() from exc

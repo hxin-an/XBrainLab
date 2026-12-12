@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
+from XBrainLab.backend.utils.filesystem_identity import dependency_links
+
 from .bids_dataset_index import current_bids_dataset_index_for_path
 
 MAT_FILE_HEADER_BYTES = 128
@@ -114,10 +116,6 @@ class _HeaderAccumulator:
     time_samples: int | None = None
     trials: int | None = None
     sampling_rate_hz: float | None = None
-
-    @property
-    def reference(self) -> str | None:
-        return self.data_reference or self.datfile_reference
 
     @property
     def external_shape(self) -> tuple[int, int, int] | None:
@@ -417,6 +415,24 @@ def eeglab_external_data_dependency(path: str | Path) -> str | None:
     return inspection.external_data_file
 
 
+def eeglab_dependency_links(
+    header: Path, reviewed: list[str]
+) -> dict[str, tuple[int, int, int]]:
+    """Bind the literal FDT path used for loading to its reviewed target."""
+    # MNE may silently substitute a sibling .fdt when the literal reference
+    # does not exist. Discovery can match case-insensitively, loading cannot.
+    reference = inspect_eeglab_set_header(header).data_reference
+    if not reference:
+        raise ValueError("Missing external EEGLAB data reference.")
+    relative = Path(reference)
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError("Unsafe EEGLAB data reference.")
+    links = dependency_links(header.parent, relative)
+    if [str((header.parent / relative).resolve(strict=True))] != reviewed:
+        raise ValueError("EEGLAB data reference changed after review.")
+    return links
+
+
 def _parse_matrix(
     reader: _FileReader | _ZlibReader,
     matrix_bytes: int,
@@ -541,7 +557,7 @@ def _parse_eeg_struct(
         _apply_matrix_value(accumulator, value)
         if (
             isinstance(reader, _ZlibReader) and accumulator.source_shape is not None
-        ) or (accumulator.reference and accumulator.external_shape_complete):
+        ) or (accumulator.data_reference and accumulator.external_shape_complete):
             return _MatrixValue(name="EEG", kind="complete", shape=dimensions)
     _skip_to(reader, matrix_end)
     return _MatrixValue(name="EEG", kind="struct", shape=dimensions)
@@ -556,7 +572,8 @@ def _apply_matrix_value(
         accumulator.source_dtype = value.dtype
         return
     if value.kind == "text":
-        text = str(value.text or "").strip().strip("\x00")
+        # MNE joins EEG.data literally, including leading spaces.
+        text = str(value.text or "").strip("\x00")
         if value.name == "data" and text:
             accumulator.data_reference = text
         elif value.name == "datfile" and text:
@@ -619,7 +636,10 @@ def _inspection_if_complete(
             decoded_header_bytes=decoded_header_bytes,
         )
 
-    reference = accumulator.reference
+    # datfile is metadata. Only use it when the header has no EEG.data.
+    reference = accumulator.data_reference
+    if final and not reference:
+        reference = accumulator.datfile_reference
     if reference and (accumulator.external_shape_complete or final):
         external_path, path_reason = _resolve_external_reference(set_path, reference)
         external_shape = accumulator.external_shape

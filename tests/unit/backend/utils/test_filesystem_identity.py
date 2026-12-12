@@ -4,6 +4,7 @@ import ctypes
 import gc
 import inspect
 import os
+import sys
 from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -299,3 +300,30 @@ def test_traversable_shared_parent_does_not_require_a_directory_listing(
             assert moved()
     finally:
         shared.chmod(0o700)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux inotify instance limit")
+def test_import_checks_directory_versions_when_inotify_instances_run_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    def exhausted(flags):
+        ctypes.set_errno(errno.EMFILE)
+        return -1
+
+    leaf = tmp_path / "recordings"
+    leaf.mkdir()
+    with ExitStack() as stack:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ctypes,
+                "CDLL",
+                lambda *a, **kw: SimpleNamespace(inotify_init1=exhausted),
+            )
+            moved = filesystem_identity.guard_source_directories([str(leaf)], stack)
+        assert not moved()
+        leaf.rename(tmp_path / "previous")
+        leaf.mkdir()
+        assert moved()

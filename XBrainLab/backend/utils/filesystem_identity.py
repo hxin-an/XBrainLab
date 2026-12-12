@@ -12,6 +12,7 @@ import re
 import stat
 import sys
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, suppress
 from ctypes import wintypes
@@ -765,6 +766,35 @@ def guard_source_directories(
     return lambda: changed() or any(
         entry_version(path) != before for path, before in snapshots
     )
+
+
+def dependency_links(root: Path, relative: Path) -> dict[str, tuple[int, int, int]]:
+    """Follow each hop, since resolve() returns only the final file."""
+    pending = deque(relative.parts)
+    hops = 0
+    current = root
+    links: dict[str, tuple[int, int, int]] = {}
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        current /= part
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or (
+            sys.platform == "win32"
+            and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        ):
+            # The same link can occur twice with different remaining filenames.
+            # Bound traversal even if a link changes while we follow it.
+            hops += 1
+            if hops > 64:
+                raise ValueError("Too many recording dependency links.")
+            links.setdefault(str(current), (info.st_dev, info.st_ino, info.st_ctime_ns))
+            target = current.readlink()
+            current = current.parent
+            pending.extendleft(reversed(target.parts))
+    return links
 
 
 def entry_version(path: Path) -> tuple[int, int, int]:

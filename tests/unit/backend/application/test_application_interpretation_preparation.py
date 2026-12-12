@@ -1712,6 +1712,24 @@ def test_apply_never_verifies_a_different_fif_than_it_loaded(
     reviewed.rename(active)
 
 
+@contextmanager
+def _redirect_during_read(link: Path, target: Path):
+    # Windows pins the entry. POSIX permits the change but must reject publication.
+    parked = link.with_name("parked")
+    if os.name == "nt":
+        with pytest.raises(PermissionError):
+            link.rename(parked)
+        yield
+        return
+    link.rename(parked)
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+        yield
+    finally:
+        link.unlink(missing_ok=True)
+        parked.rename(link)
+
+
 @pytest.mark.platform_contract
 @pytest.mark.parametrize(
     "alias", ["directory", "chain", "marker", "case", "stable", "revisit"]
@@ -1778,17 +1796,8 @@ def test_brainvision_apply_uses_only_reviewed_marker(
                 return read(path)
             finally:
                 active.rename(other)
-        if os.name == "nt":
-            with pytest.raises(PermissionError):
-                link.rename(root / "parked")
+        with _redirect_during_read(link, target):
             return read(path)
-        parked = link.rename(root / "parked")
-        link.symlink_to(target, target_is_directory=target.is_dir())
-        try:
-            return read(path)
-        finally:
-            link.unlink()
-            parked.rename(link)
 
     monkeypatch.setattr(service.dataset, "_read_recording", load)
     result = service.execute(command)
@@ -1805,4 +1814,104 @@ def test_brainvision_apply_uses_only_reviewed_marker(
             else "interpretation_apply_resource_changed"
         )
         assert not result.state.interpretation.has_applied_interpretation
+        assert not study.data_manager.loaded_data_list
+
+
+@pytest.mark.platform_contract
+@pytest.mark.parametrize(
+    "mode", ["stable", "swap", "fallback", "junction", "leading_space", "datfile_first"]
+)
+def test_eeglab_apply_uses_reviewed_external_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    import numpy as np
+    from scipy.io import savemat
+
+    header = tmp_path / "subject.set"
+    reviewed = tmp_path / "reviewed"
+    reviewed.mkdir()
+    active = tmp_path / "active"
+    samples = np.ones(200, dtype="<f4")
+    samples.tofile(reviewed / "signal.fdt")
+    (samples * 7).tofile(header.with_suffix(".fdt"))
+    reference = "active/signal.fdt"
+    if mode == "leading_space":
+        reference = " reviewed/signal.fdt"
+    elif mode == "datfile_first":
+        reference = "reviewed/signal.fdt"
+    elif mode == "junction":
+        if os.name != "nt":
+            pytest.skip("Windows directory junction")
+        import importlib
+
+        importlib.import_module("_winapi").CreateJunction(str(reviewed), str(active))
+    elif mode == "fallback":
+        reference = "Reviewed/signal.fdt"
+        if (tmp_path / "Reviewed").exists():
+            pytest.skip("Requires a case-sensitive filesystem")
+    else:
+        try:
+            active.symlink_to(reviewed, target_is_directory=True)
+        except OSError as exc:
+            if os.name == "nt" and exc.winerror == 1314:
+                pytest.skip("Windows symlink privilege unavailable")
+            raise
+    savemat(
+        header,
+        {
+            "EEG": {
+                "nbchan": 1,
+                "pnts": 100,
+                "trials": 2,
+                **({"datfile": "subject.fdt"} if mode == "datfile_first" else {}),
+                "data": reference,
+                "srate": 100,
+                "xmin": 0.0,
+                "xmax": 0.99,
+                "chanlocs": [],
+                "epoch": [{"eventtype": "A"}, {"eventtype": "B"}],
+                "event": [{"type": "A", "latency": 1}, {"type": "B", "latency": 101}],
+            }
+        },
+    )
+    if mode == "datfile_first":
+        from XBrainLab.backend.load_data.eeglab_set_preflight import (
+            eeglab_external_data_dependency,
+        )
+
+        assert eeglab_external_data_dependency(header) == str(
+            (reviewed / "signal.fdt").resolve()
+        )
+
+    study = Study()
+    service = ApplicationService(study)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, header), confirmed=True
+    )
+    if mode in {"swap", "junction"}:
+        other = tmp_path / "other"
+        other.mkdir()
+        (samples * 7).tofile(other / "signal.fdt")
+        read = service.dataset._read_recording
+
+        def load(path):
+            with _redirect_during_read(active, other):
+                return read(path)
+
+        monkeypatch.setattr(service.dataset, "_read_recording", load)
+    result = service.execute(command)
+    if result.ok:
+        epochs = study.data_manager.loaded_data_list[0].get_mne()
+        np.testing.assert_allclose(epochs.get_data(), 1e-6)
+    if mode in {"stable", "datfile_first"} or (
+        os.name == "nt" and mode in {"swap", "junction"}
+    ):
+        assert result.ok, result.diagnostics
+    else:
+        assert result.failed
+        assert result.diagnostics["code"] == (
+            "interpretation_apply_resource_unavailable"
+            if mode in {"fallback", "leading_space"}
+            else "interpretation_apply_resource_changed"
+        )
         assert not study.data_manager.loaded_data_list
