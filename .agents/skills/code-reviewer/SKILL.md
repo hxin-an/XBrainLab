@@ -5,8 +5,9 @@ description: "Review XBrainLab changes for regressions and check cleanup complet
 
 # Code Reviewer
 
-Follow the [delegation criteria](../../README.md#delegation-and-review). Give reviewers the original
-requirement, a risk question, the actual source, diff and evidence. Let them reach their own verdict.
+Follow the [delegation criteria](../../README.md#delegation-and-review). For independent cleanup review, give the reviewer
+the original requirement, source revision and risk question first. Have them identify gaps before
+showing the author's list, then reconcile both lists against the diff and evidence.
 
 ## Review order
 

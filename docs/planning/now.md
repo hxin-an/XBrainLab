@@ -33,13 +33,40 @@ Python Session → ApplicationService → 領域服務 → Study 與發布。沿
 4. 重構先跑基線，再驗相同入口。審核實際 diff、斷言和跨入口資料。高風險及反覆失敗部分由非作者獨立挑戰保留理由與功能回歸。未讀、待查、確認應修或未驗不結案。
 5. 分類回報產品、測試、腳本、文件與設定。整合後核對 Ruff、型別、架構、全套測試、文件及適用的同版本平台、來源多樣性、原生 UI、Assistant 與 Script 證據，依[驗證契約](../validation/README.md)區分本機與正式交付。
 
-## 當前工作
+## 本輪判定與剩餘工作
 
-已進入整合驗證。高風險資料覆核涵蓋同名 EEG 與標籤一對一綁定、明示重綁失效、
-反覆匯入只持有最新已套用結果，以及訓練邊界改變或發布失敗時的資料與重播回復。
-UI 仍沿用既有設計。驗證跨世代命令阻擋、訓練清除權限、對話重排、首次繪製證據及結果來源。
-腳本另檢查改檔的直接型別診斷，保留對不完整證據的拒絕，禁止以放寬檢查解決。
+從 `2dba8ce5` 重開審查。舊索引的 464 份測試共用保留說明，無法判定每個案例的必要性。
+逐一比對測試函式、呼叫、可觀察斷言與被委派的檢查。缺少局部 assert 時，先追 fixture、
+子程序與測試輔助函式。對高 mock、初始即滿足和僅呼叫的案例，實際移除行為驗證其敏感度。
+本機索引僅供定位，不代表每個函式均經人工簽核。
 
-本機證據與決策放在工作樹的 `build/review/`，不放入產品或新增檢查框架。
-後續依同一提交核對本機結果、PR head、跨平台 CI 及適用 gate。原 PR 的舊 SHA 不能代表新版。
-待取得現行分支推送授權後才可更新遠端。未完成的 gate 仍按驗證契約追蹤，不宣告可合併。
+| 責任 | 本輪處理與驗收觀察 |
+| --- | --- |
+| 產品入口 | ApplicationService 保管鎖、准入與發布，QueryStateCommandService 組裝查詢。過期快照或停止後返回的選擇視窗不得執行變更，Script 與 Assistant 走相同契約。 |
+| 資料 | 統一 BIDS 檔名、標籤讀取與資源範圍。用真實 FIF、BrainVision、外部標籤驗證預覽及提交間輸入變動不會發布錯誤資料。保留一次末次雜湊與既有延遲讀取，限制見[資料流程](../architecture/data_pipeline.md)。 |
+| 訓練與結果 | 核對真實模型參數估算、訓練失敗回復、測試輸出隔離、數值檔案讀回及回復。確認畫面反映正確資料及類別，3D 頁籤與取消重跑要實際觸發。 |
+| 工具與交接 | 三個擷取入口共用輸出、發布與失敗回復，保留不同的畫面契約。核對實際 PNG、來源身分、平台選取、長路徑清理及故障案例。 |
+| 獨立覆核 | 已用實際資料核對同名目錄換入與還原、連結改指和正常重訪。檢查遺失取消通知、頁面未切換及圖層未更新的反例。 |
+
+## 可重跑的關鍵驗證
+
+在安裝專案依賴的工作樹根目錄執行。Windows 請使用短的測試暫存路徑。
+平台與來源 gate 的完整條件依[驗證契約](../validation/README.md)。
+
+```sh
+python scripts/dev/audit_agent_guidance.py
+python tests/architecture_compliance.py
+python scripts/dev/run_basedpyright_regression.py
+python -m pytest tests/unit/backend/application tests/unit/backend/load_data tests/unit/backend/utils tests/unit/backend/training/record tests/integration/io tests/integration/backend/test_python_session.py
+python -m pytest tests/unit/llm tests/unit/ui tests/unit/scripts
+python -m scripts.validation.run_public_cross_source_training_smoke --strict --format json
+```
+
+正式型別基線須維持零診斷。全產品 mypy 仍包含固定上游 Braindecode 原始碼診斷，
+不能改鎖定來源或排除檔案來過關。原生 Windows 以 `QT_QPA_PLATFORM=windows`、
+`PYVISTA_OFF_SCREEN=false` 執行 `python -m pytest tests/integration/ui/test_saliency_compute_entrypoints.py -k tab_3d`。
+本機驗證未涵蓋原生 macOS、跨主機共用磁碟和所有資料集。
+
+下一步依同一提交核對遠端 CI、適用的資料與原生 UI gate，再進行一次整合驗收。
+尚未授權更新遠端。舊 PR 的結果不能替代本版。未解決、未驗證或未逐項確認的項目
+不得填作已完成。研究封存、使用者設定與共用環境保持原狀。
