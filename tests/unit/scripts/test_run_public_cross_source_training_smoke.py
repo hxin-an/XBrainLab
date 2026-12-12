@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import scripts.validation.run_public_cross_source_training_smoke as smoke_script
+from scripts.validation.capture_artifacts import publication_io_path
 from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
 from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
@@ -75,6 +76,32 @@ def test_public_runner_real_case_finishes_and_releases_resources(real_smoke_case
     assert result.artifacts_reloaded is (result.protocol == "training")
     assert result.dataset_count == (1 if result.protocol == "training" else 0)
     assert not output_parent.exists() or not list(output_parent.iterdir())
+
+
+@pytest.mark.parametrize("real_smoke_case", ["training"], indirect=True)
+def test_public_runner_reports_owned_output_cleanup_failure(
+    real_smoke_case, monkeypatch
+):
+    service, fixture, runner, output_parent = real_smoke_case
+    remove = smoke_script.shutil.rmtree
+
+    def deny_output_cleanup(path, *args, **kwargs):
+        if Path(path).parent.name == output_parent.name:
+            raise PermissionError("owned training output locked")
+        return remove(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(smoke_script.shutil, "rmtree", deny_output_cleanup)
+            result = runner(fixture)
+    finally:
+        if output_parent.exists():
+            remove(publication_io_path(output_parent))
+
+    assert service.is_closed
+    assert result.artifacts_reloaded
+    assert result.status == "failed"
+    assert "owned training output locked" in result.message
 
 
 @pytest.mark.parametrize("real_smoke_case", ["training"], indirect=True)
@@ -263,7 +290,7 @@ def test_training_artifact_evidence_rejects_corrupt_record(
         verify_real_training_artifacts(artifact_dir)
 
 
-def test_build_snapshot_summarizes_runner_results(monkeypatch):
+def test_build_snapshot_summarizes_and_renders_runner_results(monkeypatch):
     fixture_names = {fixture["name"] for fixture in PUBLIC_TRAINING_FIXTURES}
 
     def fake_run_fixture_smoke(fixture):
@@ -319,36 +346,12 @@ def test_build_snapshot_summarizes_runner_results(monkeypatch):
     assert snapshot["summary"]["missing"] == 1
     assert snapshot["summary"]["failed"] == 1
 
-
-def test_render_markdown_includes_summary():
-    snapshot = {
-        "results": [
-            {
-                "name": "bbci-gdf",
-                "filename": "bbci-competition-iii-O3VR.gdf",
-                "source_family": "BBCI",
-                "status": "passed",
-                "dataset_count": 1,
-                "message": "ok",
-                "protocol": "training",
-            }
-        ],
-        "summary": {
-            "passed": 1,
-            "missing": 0,
-            "failed": 0,
-            "required_case_count": 4,
-            "passed_required_case_count": 1,
-            "all_required_passed": False,
-            "message": "Event-rich public local-only fixtures provide repeatable training smoke where class-balanced splits are viable.",
-        },
-    }
-
     rendered = render_markdown(snapshot)
 
     assert "# Public Cross-Source Training Smoke" in rendered
     assert "bbci-competition-iii-O3VR.gdf" in rendered
-    assert "passed" in rendered
+    assert "| BBCI | training | passed | True | 1 | ok |" in rendered
+    assert "| PhysioNet | training | failed | False | 0 | boom |" in rendered
     assert "training smoke" in rendered
 
 

@@ -160,6 +160,7 @@ _PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/unit/ui/dataset/test_smart_parser.py",
             "tests/unit/ui/dialogs/dataset/import_wizard/test_events.py",
             "tests/unit/ui/dialogs/dataset/import_wizard/test_navigation.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_pairing.py",
             "tests/unit/ui/dialogs/dataset/import_wizard/test_placement.py",
             "tests/unit/ui/dialogs/dataset/import_wizard/test_review.py",
             "tests/unit/ui/dialogs/dataset/import_wizard/test_sources.py",

@@ -18,11 +18,14 @@ os.environ.setdefault("MNE_DONTWRITE_HOME", "true")
 if __package__:
     from scripts.validation.active_checkout import assert_active_checkout_import
 else:
-    from active_checkout import assert_active_checkout_import
+    import active_checkout
+
+    assert_active_checkout_import = active_checkout.assert_active_checkout_import
 
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
+from scripts.validation.capture_artifacts import publication_io_path
 from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from XBrainLab.backend.application import (
@@ -327,7 +330,13 @@ def _run_fixture_case(fixture: dict[str, object], *, training: bool) -> SmokeRes
             result.message += f"; cleanup failed: {type(exc).__name__}: {exc}"
         finally:
             if output_root is not None:
-                shutil.rmtree(output_root, ignore_errors=True)
+                try:
+                    shutil.rmtree(publication_io_path(output_root))
+                except OSError as exc:
+                    result.status = "failed"
+                    result.message += (
+                        f"; output cleanup failed: {type(exc).__name__}: {exc}"
+                    )
     return result
 
 
@@ -548,8 +557,7 @@ def render_markdown(snapshot: dict[str, Any]) -> str:
     for result in snapshot["results"]:
         lines.append(
             "| {filename} | {source_family} | {protocol} | {status} | {artifacts_reloaded} | {dataset_count} | {message} |".format(
-                artifacts_reloaded=result.get("artifacts_reloaded", False),
-                **result,
+                **({"artifacts_reloaded": False} | result),
             )
         )
     summary = snapshot["summary"]

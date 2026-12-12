@@ -425,6 +425,8 @@ def test_platform_gate_runs_only_explicit_cross_platform_regressions(
     assert len(selected_paths) == len(set(selected_paths))
     selected_files = [Path(path.split("::", 1)[0]) for path in selected_paths]
     assert all(path.is_file() for path in selected_files)
+    wizard = Path("tests/unit/ui/dialogs/dataset/import_wizard")
+    assert set(wizard.glob("test_*.py")) <= set(selected_files)
     assert all(path.name.startswith("test_") for path in selected_files)
     assert "tests/unit" not in selected_paths
     assert "tests/integration" not in selected_paths
