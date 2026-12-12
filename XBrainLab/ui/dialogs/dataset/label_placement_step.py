@@ -1062,7 +1062,7 @@ class LabelPlacementStepMixin(WizardStepHost):
                 combined[key] = sum(values)
         missing_codes: list[str] = []
         matched_codes: list[str] = []
-        seen_codes = {
+        seen_codes: dict[str, set[str]] = {
             "missing_codes": set(),
             "matched_codes": set(),
         }

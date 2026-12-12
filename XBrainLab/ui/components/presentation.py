@@ -29,11 +29,14 @@ class _LabelElideFilter(QObject):
         super().__init__(label)
         self._label = label
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if watched is self._label and event.type() in {
-            QEvent.Type.Resize,
-            QEvent.Type.Show,
-        }:
+    def eventFilter(  # noqa: N802
+        self, watched: QObject | None, event: QEvent | None
+    ) -> bool:
+        if (
+            watched is self._label
+            and event is not None
+            and event.type() in {QEvent.Type.Resize, QEvent.Type.Show}
+        ):
             self._label._fit_text()
         return False
 

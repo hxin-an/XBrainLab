@@ -750,7 +750,7 @@ class EpochingDialog(BaseDialog):
         grid.setVerticalSpacing(6)
         label_field = str(self.epoch_context.get("label_field") or "").strip()
         if self._is_bids_epoch_context():
-            rows = []
+            rows: list[tuple[str, str | None]] = []
             if label_field:
                 rows.append(("Label field", label_field))
             rows.append(("Window mode", self._effective_window_mode_text()))

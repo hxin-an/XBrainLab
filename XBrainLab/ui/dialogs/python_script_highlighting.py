@@ -44,7 +44,7 @@ def highlight_python_source(preview: QTextEdit | QPlainTextEdit) -> None:
         else:
             offsets[-1].append(position)
 
-    selections = []
+    selections: list[QTextEdit.ExtraSelection] = []
     cursor = QTextCursor(document)
     try:
         for item in tokenize.generate_tokens(StringIO(text).readline):

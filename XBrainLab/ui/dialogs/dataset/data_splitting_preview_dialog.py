@@ -528,7 +528,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if is_test and self.config.is_cross_validation:
             layout.addWidget(QLabel("Cross Validation"), row, 0, 1, 2)
             row += 1
-        widgets = []
+        widgets: list[tuple[QComboBox, QLineEdit]] = []
         for splitter in splitters:
             layout.addWidget(QLabel(splitter.split_type.value), row, 0, 1, 2)
             if not splitter.is_option:

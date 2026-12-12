@@ -5,7 +5,7 @@ import threading
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
@@ -147,6 +147,7 @@ def _render_callable_captures_qwidget(render_fn: Callable[[], object]) -> bool:
             return True
         if isinstance(value, (ModuleType, type)):
             return False
+        children: Iterator[object]
         if isinstance(value, partial):
             children = chain((value.func,), value.args, (value.keywords or {}).values())
         elif isinstance(value, dict):
@@ -1090,7 +1091,7 @@ class BaseSaliencyView(QWidget):
             if min_height > 0:
                 installed_canvas.setMinimumHeight(min_height)
             if self._canvas_scroll_area is not None:
-                old_canvas = self._canvas_scroll_area.takeWidget()
+                self._canvas_scroll_area.takeWidget()
                 self._canvas_scroll_area.setWidget(installed_canvas)
             else:
                 self.main_layout.insertWidget(0, installed_canvas)

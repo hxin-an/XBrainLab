@@ -82,7 +82,7 @@ class EvaluationChartCanvas(OwnedDrawFigureCanvas):
         matrix = bool(axis.images)
         cell_width = max((box.width / scale for box in x_boxes), default=0) + 8
         cell_height = max((box.height / scale for box in y_boxes), default=0) + 8
-        right = 65 if matrix else 20
+        right: float = 65 if matrix else 20
         plot_width = max(160, len(x_boxes) * cell_width)
         plot_height = max(120, len(y_boxes) * cell_height) if matrix else 180
         if matrix:

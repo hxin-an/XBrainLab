@@ -290,7 +290,9 @@ class PythonScriptDialog(QDialog):
         if self._discard_changes(dirty):
             super().reject()
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # noqa: N802
+        if event is None:
+            return
         if self._busy:
             event.ignore()
         else:

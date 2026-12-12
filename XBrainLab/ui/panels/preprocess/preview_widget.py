@@ -511,8 +511,12 @@ class PreviewWidget(QWidget):
             slot=slot,
         )
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+    def eventFilter(  # noqa: N802
+        self, watched: QObject | None, event: QEvent | None
+    ) -> bool:
         """Hide the matching crosshair before its plot receives a leave event."""
+        if event is None:
+            return False
         if event.type() == QEvent.Type.Leave:
             if watched is self.plot_time:
                 self.v_line_time.hide()

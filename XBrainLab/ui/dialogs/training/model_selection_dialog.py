@@ -579,8 +579,10 @@ class ModelSelectionDialog(BaseDialog):
     def eventFilter(  # noqa: N802
         self,
         watched: QObject | None,
-        event: QEvent,
+        event: QEvent | None,
     ) -> bool:
+        if event is None:
+            return False
         if (
             watched is self.search_input
             and isinstance(event, QKeyEvent)

@@ -4,6 +4,8 @@ Dynamically loads available PyTorch optimizers and their parameters,
 allowing users to configure training optimization settings.
 """
 
+from typing import TYPE_CHECKING
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -32,6 +34,11 @@ from XBrainLab.ui.components.user_error_presentation import (
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
 
+if TYPE_CHECKING:
+    from torch.optim import Optimizer
+
+    _OptimizerValue = float | int | bool | tuple[int | float | None, ...] | None
+
 
 class OptimizerSettingDialog(BaseDialog):
     """Dialog for configuring the training optimizer (e.g., Adam, SGD).
@@ -55,16 +62,16 @@ class OptimizerSettingDialog(BaseDialog):
         optimizer=None,
         optimizer_params: dict | None = None,
     ):
-        self.optim = None
-        self.optim_params = None
+        self.optim: type[Optimizer] | None = None
+        self.optim_params: dict[str, _OptimizerValue] | None = None
         self._initial_optimizer = optimizer
         self._initial_optimizer_params = dict(optimizer_params or {})
 
         self.algo_map = get_optimizer_classes()
 
         # UI
-        self.algo_combo = None
-        self.params_table = None
+        self.algo_combo: QComboBox | None = None
+        self.params_table: QTableWidget | None = None
 
         super().__init__(parent, title="Optimizer Setting")
         self.resize(400, 500)

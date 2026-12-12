@@ -160,7 +160,7 @@ class Session:
 
     def apply_filename_metadata(self, results: dict[str, list[str]]) -> None:
         """Apply reviewed filename-parser results as subject/session pairs by path."""
-        self._execute(ApplySmartParseCommand(results))
+        self._execute(ApplySmartParseCommand({**results}))
 
     def remove_recordings(self, indices: Sequence[int]) -> None:
         """Remove zero-based rows from the study. Source files stay on disk."""

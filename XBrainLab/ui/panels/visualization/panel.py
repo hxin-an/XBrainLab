@@ -486,8 +486,8 @@ class VisualizationPanel(BasePanel):
             self.saliency_combo,
         ):
             # The popup is a separate window; its margin is outside the item view.
-            view = combo.view()
-            popup = view.window() if view is not None else None
+            item_view = combo.view()
+            popup = item_view.window() if item_view is not None else None
             if popup is not None:
                 popup.setStyleSheet(f"background-color: {Theme.BACKGROUND_DARK};")
         self.saliency_view_label = QLabel("Saliency:")
@@ -533,13 +533,17 @@ class VisualizationPanel(BasePanel):
         self.tab_3d = Saliency3DPlotWidget(self)
         self.tabs.addTab(self.tab_3d, "3D Plot")
         for view in self._saliency_views():
-            view.set_render_commit_guard(
-                lambda generation, publication_generation, owned_view=view: (
-                    self._admit_native_render_commit(
-                        owned_view, generation, publication_generation
-                    )
+
+            def admit_render(
+                generation: int,
+                publication_generation: int,
+                owned_view: _SaliencyView = view,
+            ) -> bool:
+                return self._admit_native_render_commit(
+                    owned_view, generation, publication_generation
                 )
-            )
+
+            view.set_render_commit_guard(admit_render)
             # PyQt's bundled stub omits the optional connection type.
             cast(Any, view.render_terminal).connect(
                 lambda generation, publication_generation, phase, owned_view=view: (
@@ -1238,11 +1242,11 @@ class VisualizationPanel(BasePanel):
             else:
                 view.show_error(message)
         else:
-            message = self._selected_view_blocked_message()
-            if not message:
+            blocked_message = self._selected_view_blocked_message()
+            if not blocked_message:
                 return False
             self._sync_method_options(self._published_coverage_for_selection() or {})
-            view.show_message(message)
+            view.show_message(blocked_message)
 
         publication = self._application_view_publication
         if publication is not None and self._saliency_compute_awaits_current_render(
@@ -3277,7 +3281,7 @@ class VisualizationPanel(BasePanel):
                     return InteractionOutcome.cancelled(
                         _SALIENCY_RESULTS_CHANGED_DETAIL
                     )
-                return
+                return None
             self._active_application_summary_request = None
             self._application_summary_dirty = not self._accept_application_query_result(
                 result,

@@ -249,6 +249,7 @@ def _project_preprocessing(
                     "# Review BIDS event durations again when replaying this window."
                 )
             events = command.event_ids
+            selection: dict[str, object]
             # MNE can return NumPy string labels. Emit native Python literals.
             if isinstance(events, dict):
                 selection = {
@@ -618,7 +619,7 @@ def _training_arguments(
     model: ModelHolder | None,
     options: dict[str, Any],
 ) -> dict[str, Any] | None:
-    args = {}
+    args: dict[str, object] = {}
     if model is not None:
         if model.provider == "legacy-braindecode" and model.model_id.startswith(
             "legacy.braindecode."
@@ -631,8 +632,9 @@ def _training_arguments(
             args["model"] = model_name(model)
         else:
             return None
-        if model.model_params_map:
-            args["model_params"] = model.model_params_map
+        params = model.model_params_map
+        if params:
+            args["model_params"] = params
         if model.pretrained_weight_path:
             args["pretrained_weight_path"] = str(model.pretrained_weight_path)
     if not options:
