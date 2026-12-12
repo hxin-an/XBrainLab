@@ -108,7 +108,6 @@ from .owned_work import (
     owned_operation_diagnostics,
     owned_work_checkpoint,
 )
-from .pipeline_stage import pipeline_stage_readiness_summary
 from .pipeline_transaction import PipelineStateTransaction
 from .preprocess_preparation import (
     PreprocessMutationPlan,
@@ -483,14 +482,6 @@ class ApplicationService(Observable):
             get_state=self.get_state,
         )
 
-    # These lazy services hold receipts or candidates tied to the current recordings.
-    _recording_services = (
-        interpretation,
-        dataset_generation,
-        training_commands,
-        analysis,
-    )
-
     def _wait_for_synchronous_training_quiescence(self, timeout: float) -> bool:
         return self.synchronous_training_lifecycle.wait_until_quiescent(timeout=timeout)
 
@@ -525,10 +516,7 @@ class ApplicationService(Observable):
     def _closed_command_result(self, command: Command | Any) -> CommandResult:
         """Return a stable rejection without rebuilding closed backend state."""
         publication = self._committed_view_publication()
-        try:
-            name = command_name(command).value
-        except Exception:
-            name = _UNRECOGNIZED_COMMAND_NAME
+        name = self._command_identity(command)
         return CommandResult.failure_result(
             command_name=name,
             message=_CLOSED_SERVICE_MESSAGE,
@@ -828,8 +816,13 @@ class ApplicationService(Observable):
     def _take_recording_services(self) -> dict[str, Any]:
         """Detach cached handlers whose receipts belong to the outgoing recordings."""
         handlers = vars(self)
-        names = (service.attrname for service in self._recording_services)
-        return {name: handlers.pop(name) for name in names if name and name in handlers}
+        names = (
+            "interpretation",
+            "dataset_generation",
+            "training_commands",
+            "analysis",
+        )
+        return {name: handlers.pop(name) for name in names if name in handlers}
 
     def _commit_python_study(self, source: ApplicationService) -> None:
         transaction = self.pipeline_transaction
@@ -1047,6 +1040,24 @@ class ApplicationService(Observable):
         finally:
             self._command_lock.release()
 
+    def _training_publication(
+        self, expected_generation: int | None, unavailable: str
+    ) -> ApplicationViewPublication:
+        """Read settings against one verified revision under the caller's lock."""
+        publication = self._committed_view_publication()
+        if (
+            expected_generation is not None
+            and publication.generation != expected_generation
+        ):
+            raise PreconditionError(
+                "Training context changed. Review the settings again."
+            )
+        if not publication.usable:
+            raise PreconditionError(
+                publication.public_unavailable_reason or unavailable
+            )
+        return publication
+
     def get_training_recommendation(
         self,
         *,
@@ -1060,19 +1071,10 @@ class ApplicationService(Observable):
             busy="Training recommendation is busy. Wait and retry.",
             changing="Training context is changing. Wait and retry.",
         ):
-            publication = self._committed_view_publication()
-            if (
-                expected_publication_generation is not None
-                and publication.generation != expected_publication_generation
-            ):
-                raise PreconditionError(
-                    "Training context changed. Review the settings again."
-                )
-            if not publication.usable:
-                raise PreconditionError(
-                    publication.public_unavailable_reason
-                    or "Training recommendation is unavailable."
-                )
+            publication = self._training_publication(
+                expected_publication_generation,
+                "Training recommendation is unavailable.",
+            )
             return self.state_snapshot.refresh_training_recommendation(
                 publication.state,
                 prospective_model_name=prospective_model_name,
@@ -1106,16 +1108,10 @@ class ApplicationService(Observable):
                 )
             if self._mutation_in_progress:
                 raise PreconditionError("Training context is changing. Wait and retry.")
-            publication = self._committed_view_publication()
-            if publication.generation != request.publication_generation:
-                raise PreconditionError(
-                    "Training context changed. Review the settings again."
-                )
-            if not publication.usable:
-                raise PreconditionError(
-                    publication.public_unavailable_reason
-                    or "Training resource preview is unavailable."
-                )
+            publication = self._training_publication(
+                request.publication_generation,
+                "Training resource preview is unavailable.",
+            )
             signal_context = (
                 build_model_signal_context_snapshot(self.training)
                 if request.model_name and request.device != "cpu"
@@ -1199,58 +1195,13 @@ class ApplicationService(Observable):
             busy="Data Import review is busy. Wait for the current action and retry.",
             changing="Data Import review is changing. Wait for the action to finish.",
         ):
-            publication = self._committed_view_publication()
             if expected_identity is not None:
-                current = publication.state.interpretation
-                matches = bool(
-                    publication.usable
-                    and publication.generation
-                    == expected_identity.publication_generation
-                    and current.latest_scan_id == expected_identity.scan_id
-                    and current.latest_candidate_id == expected_identity.candidate_id
+                expected_identity.require_publication(
+                    self._committed_view_publication()
                 )
-                if not matches:
-                    raise PreconditionError(
-                        "The Data Import review changed before it could be opened. "
-                        "Open the current review and try again.",
-                        diagnostics={
-                            "stale_interpretation_review": True,
-                            "publication_usable": publication.usable,
-                            "expected_publication_generation": (
-                                expected_identity.publication_generation
-                            ),
-                            "current_publication_generation": publication.generation,
-                            "expected_scan_id": expected_identity.scan_id,
-                            "current_scan_id": current.latest_scan_id,
-                            "expected_candidate_id": expected_identity.candidate_id,
-                            "current_candidate_id": current.latest_candidate_id,
-                        },
-                    )
             review = self.interpretation.current_review()
             if expected_identity is not None:
-                scan = review.get("scan_result")
-                candidate = review.get("candidate")
-                scan_id = scan.get("scan_id") if isinstance(scan, dict) else None
-                candidate_id = (
-                    candidate.get("candidate_id")
-                    if isinstance(candidate, dict)
-                    else None
-                )
-                if (
-                    scan_id != expected_identity.scan_id
-                    or candidate_id != expected_identity.candidate_id
-                ):
-                    raise PreconditionError(
-                        "The Data Import review identity could not be verified.",
-                        diagnostics={
-                            "stale_interpretation_review": True,
-                            "review_payload_mismatch": True,
-                            "expected_scan_id": expected_identity.scan_id,
-                            "current_scan_id": scan_id,
-                            "expected_candidate_id": expected_identity.candidate_id,
-                            "current_candidate_id": candidate_id,
-                        },
-                    )
+                expected_identity.require_payload(review)
             return review
 
     def wait_for_background_tasks(
@@ -1327,57 +1278,8 @@ class ApplicationService(Observable):
         expected_publication_generation: int | None = None,
     ) -> CommandResult:
         """Return a safe UI read model without waiting for an active mutation."""
-        command = QueryStateCommand(query="state")
-        closed = self._closed_command_result_if_any(command)
-        if closed is not None:
-            return closed
-        publication = self._committed_view_publication()
-        if (
-            not publication.usable
-            and self.publication_lifecycle.pending_saliency_terminal() is not None
-        ):
-            self.publication_lifecycle.reconcile_pending_saliency_terminal(
-                blocking=False
-            )
-            publication = self._committed_view_publication()
-        rejection = self._expected_publication_rejection(
-            command,
-            expected_publication_generation,
-            publication,
-        )
-        if rejection is not None:
-            return rejection
-        diagnostics = {
-            "state": publication.state.to_dict(),
-            "capabilities": publication.effective_capabilities.to_dict(),
-            "publication_generation": publication.generation,
-            "publication_revision": publication.revision,
-            "state_reliable": publication.state.state_reliable,
-            "view_verified": publication.verified,
-            "view_stale": publication.stale,
-        }
-        if publication.refresh_error is not None:
-            diagnostics["view_refresh_error"] = publication.refresh_error
-        if not publication.usable:
-            message = publication.unavailable_reason or (
-                "Application state could not be verified. Retry shortly."
-            )
-            return CommandResult.failure_result(
-                command_name=CommandName.QUERY_STATE.value,
-                message=message,
-                state=publication.state,
-                changed_state=ChangedState(state_unknown=True),
-                error_type=ErrorType.PRECONDITION,
-                recoverable=True,
-                error_message=message,
-                diagnostics=diagnostics,
-            )
-        return CommandResult.success_result(
-            command_name=CommandName.QUERY_STATE.value,
-            message=pipeline_stage_readiness_summary(publication.state),
-            state=publication.state,
-            changed_state=ChangedState(),
-            diagnostics=diagnostics,
+        return self._query_published(
+            QueryStateCommand(query="state"), expected_publication_generation
         )
 
     def query_published_data_summary(
@@ -1386,47 +1288,32 @@ class ApplicationService(Observable):
         expected_publication_generation: int | None = None,
     ) -> CommandResult:
         """Return the detached dataset summary without waiting on mutable state."""
-        command = QueryStateCommand(query="data_summary")
+        return self._query_published(
+            QueryStateCommand(query="data_summary"), expected_publication_generation
+        )
+
+    def _query_published(
+        self, command: QueryStateCommand, expected_generation: int | None
+    ) -> CommandResult:
         closed = self._closed_command_result_if_any(command)
         if closed is not None:
             return closed
         publication = self._committed_view_publication()
+        if (
+            command.query == "state"
+            and not publication.usable
+            and self.publication_lifecycle.pending_saliency_terminal() is not None
+        ):
+            self.publication_lifecycle.reconcile_pending_saliency_terminal(
+                blocking=False
+            )
+            publication = self._committed_view_publication()
         rejection = self._expected_publication_rejection(
-            command,
-            expected_publication_generation,
-            publication,
+            command, expected_generation, publication
         )
         if rejection is not None:
             return rejection
-        if not publication.usable:
-            message = publication.unavailable_reason or (
-                "Dataset summary is temporarily unavailable. Retry shortly."
-            )
-            return CommandResult.failure_result(
-                command_name=CommandName.QUERY_STATE.value,
-                message=message,
-                state=publication.state,
-                changed_state=ChangedState(state_unknown=True),
-                error_type=ErrorType.PRECONDITION,
-                recoverable=True,
-                error_message=message,
-                diagnostics={
-                    "query": command.query,
-                    "publication_generation": publication.generation,
-                    "publication_revision": publication.revision,
-                    "view_verified": publication.verified,
-                    "view_stale": publication.stale,
-                },
-            )
-        return CommandResult.success_result(
-            command_name=CommandName.QUERY_STATE.value,
-            message="Dataset summary ready.",
-            state=publication.state,
-            changed_state=ChangedState(),
-            diagnostics=self.state_snapshot.data_summary_from_published_state(
-                publication.state,
-            ),
-        )
+        return self.query_state_commands.published_result(command, publication)
 
     def execute(
         self,
@@ -1503,7 +1390,7 @@ class ApplicationService(Observable):
             self.owned_work.claim_start(
                 operation_id,
                 kind=kind,
-                command_identity=self._owned_work_command_identity(command),
+                command_identity=self._command_identity(command),
             )
         except OwnedOperationClaimError as exc:
             return self._owned_operation_claim_rejected_result(command, exc)
@@ -1584,17 +1471,19 @@ class ApplicationService(Observable):
         if isinstance(command, StopTrainingCommand):
             return self._execute_stop_training_control(command)
         if isinstance(command, QueryStateCommand):
-            result, completion_release = self._execute_at_command_boundary(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-            )
-            try:
-                self._publish_committed_view()
-                return result
-            finally:
-                if completion_release is not None:
-                    completion_release()
+            query = str(command.query or "state").lower()
+            if query in {"state", "data_summary"}:
+                result = self._query_published(
+                    QueryStateCommand(query=query), expected_publication_generation
+                )
+            else:
+                result = self._execute_query_without_wait(
+                    command,
+                    expected_publication_generation=expected_publication_generation,
+                )
+            self._publish_committed_view()
+            return result
+
         visualization_notifications = (
             self.visualization.batch_notifications()
             if isinstance(command, SaliencyCommand)
@@ -1648,7 +1537,7 @@ class ApplicationService(Observable):
         return self.owned_work.begin(
             kind,
             cancellable=cancellable,
-            command_identity=self._owned_work_command_identity(command),
+            command_identity=self._command_identity(command),
         )
 
     def cancel_owned_operation(self, operation_id: str) -> bool:
@@ -1823,7 +1712,7 @@ class ApplicationService(Observable):
         command: Command | Any,
         snapshot: OwnedOperationSnapshot,
     ) -> CommandResult:
-        name = self._owned_work_command_identity(command)
+        name = self._command_identity(command)
         publication = self._committed_view_publication()
         return CommandResult.failure_result(
             command_name=name,
@@ -1855,7 +1744,7 @@ class ApplicationService(Observable):
             diagnostics.update(owned_operation_diagnostics(error.snapshot))
         message = "The scheduled operation could not be admitted."
         return CommandResult.failure_result(
-            command_name=self._owned_work_command_identity(command),
+            command_name=self._command_identity(command),
             message=message,
             state=publication.state,
             changed_state=ChangedState(),
@@ -1866,7 +1755,7 @@ class ApplicationService(Observable):
         )
 
     @staticmethod
-    def _owned_work_command_identity(command: Command | Any) -> str:
+    def _command_identity(command: Command | Any) -> str:
         try:
             return command_name(command).value
         except Exception:
@@ -2003,22 +1892,6 @@ class ApplicationService(Observable):
         closed = self._closed_command_result_if_any(command)
         if closed is not None:
             return closed, None
-        if isinstance(command, QueryStateCommand):
-            query = str(command.query or "state").lower()
-            if query == "state":
-                result = self.query_published_state(
-                    expected_publication_generation=expected_publication_generation
-                )
-            elif query == "data_summary":
-                result = self.query_published_data_summary(
-                    expected_publication_generation=expected_publication_generation
-                )
-            else:
-                result = self._execute_query_without_wait(
-                    command,
-                    expected_publication_generation=expected_publication_generation,
-                )
-            return result, None
         if self._uses_prepared_preprocess(command):
             return (
                 self._execute_preprocess_two_phase(
@@ -3018,10 +2891,7 @@ class ApplicationService(Observable):
             )
         if publication.usable and publication.generation == expected_generation:
             return None
-        try:
-            name = command_name(command).value
-        except Exception:
-            name = _UNRECOGNIZED_COMMAND_NAME
+        name = self._command_identity(command)
         message = (
             "Workflow state changed while this confirmed action was pending. "
             "Review the action again before continuing."
@@ -3103,10 +2973,7 @@ class ApplicationService(Observable):
 
     def _shutdown_fence_rejection(self, command: Command | Any) -> CommandResult:
         """Return a structured rejection for commands denied at admission time."""
-        try:
-            name = command_name(command).value
-        except Exception:
-            name = _UNRECOGNIZED_COMMAND_NAME
+        name = self._command_identity(command)
         try:
             state = self.get_state()
         except Exception as exc:

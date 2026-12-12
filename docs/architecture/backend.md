@@ -1,6 +1,6 @@
 # Backend architecture
 
-最後更新：`2026-12-06`
+最後更新：`2026-12-12`
 
 這份文件說明目前 source 的 backend 邊界與責任，不是功能清單、歷史改造紀錄或本次施工的
 驗收紀錄。可對外宣稱的產品能力以 [current.md](../current.md) 為準；正在施工的範圍、
@@ -38,8 +38,8 @@ surface 不在 current architecture 內。Headless JSON command CLI 與專屬 au
 | --- | --- |
 | Command admission and result envelope | `backend/application/service.py:ApplicationService` serializes product commands, maps failures to `CommandResult`, owns confirmation/admission boundaries and exposes read APIs. Its command handlers compose focused services instead of duplicating their mutations. |
 | State, capabilities and publication | `StateSnapshotService` builds serializable state from domain ports; `ApplicationViewCoordinator` commits coherent revisions; `ApplicationPublicationLifecycle` and `ApplicationViewEventPublisher` publish them. `get_state()` takes the command lock and strictly rebuilds state; `get_capabilities()` reads the effective policy from a publication; `get_view_publication()` returns committed truth and may only recover an unusable publication when a safe try-lock permits it. |
-| Query-only access | `ApplicationService` owns the non-blocking published `state` and `data_summary` fast paths. `QueryStateCommandService` handles the other typed queries (lists, label targets, diagnostics, suggestions and history) after the command spine obtains its try-lock; a busy mutable-object query returns a recoverable retry result, never an independent UI cache. |
-| Import and data interpretation | `DataInterpretationCommandService` owns scan, review, preview, validation, recipe and apply orchestration; `DataInterpretationApplyService` performs reviewed metadata/label application. `DataInterpretationSessionState` carries the staged review session, while the command spine retains admission and result policy. |
+| Query-only access | `ApplicationService` checks generation and lifecycle. `QueryStateCommandService` projects `state` and `data_summary` from that committed revision. Only `state` attempts non-blocking recovery of a pending Saliency result. Queries of mutable objects use the command try-lock and return a recoverable failure when busy. |
+| Import and data interpretation | `DataInterpretationCommandService` coordinates scan, review, preview, validation, recipe and apply. `InterpretationReviewIdentity` checks the published revision's generation, scan and candidate against the actual review. `DataInterpretationSessionState` holds the staged session. `DataInterpretationApplyService` applies reviewed metadata and labels. |
 | Preprocess, epoch and montage | `PreprocessCommandService` owns preprocessing commands and pipeline invalidation. `BidsMontagePreparationCoordinator` prepares BIDS montage promotion and only commits through the application publication boundary. |
 | Split and training | `TrainingCommandService` owns saved-split start/discard orchestration: it asks dataset generation for an unpublished audited candidate, admits its resources, commits it and starts training. Failed starts restore the earlier dataset/trainer publication. `ApplicationService` retains command admission and synchronous terminal publication, not a second training-start path. |
 | Evaluation, visualization and saliency | `AnalysisCommandService` owns those analysis commands. Detached render publishers/work controllers publish only against an admitted, current training/publication boundary. |

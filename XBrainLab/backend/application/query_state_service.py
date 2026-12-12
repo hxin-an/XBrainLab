@@ -8,11 +8,13 @@ from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
 
 from .commands import Command, QueryStateCommand
 from .errors import PreconditionError
-from .results import HandlerResult
+from .pipeline_stage import pipeline_stage_readiness_summary
+from .results import ChangedState, CommandResult, ErrorType, HandlerResult
 from .state import ApplicationStateSnapshot
 
 if TYPE_CHECKING:
     from .state_service import StateSnapshotService
+    from .view_publication import ApplicationViewPublication
 
 
 class QueryStateCommandService:
@@ -26,6 +28,64 @@ class QueryStateCommandService:
     ) -> None:
         self.dataset = dataset
         self.state_builder = state_builder
+
+    def published_result(
+        self, command: QueryStateCommand, publication: ApplicationViewPublication
+    ) -> CommandResult:
+        """Project an admitted revision without reading mutable study data."""
+        state = publication.state
+        # The public serializer spends a shared node budget in insertion order.
+        # Keep the state and capabilities ahead of publication metadata.
+        if command.query == "state":
+            diagnostics: dict[str, Any] = {
+                "state": state.to_dict(),
+                "capabilities": publication.effective_capabilities.to_dict(),
+                "publication_generation": publication.generation,
+                "publication_revision": publication.revision,
+                "state_reliable": state.state_reliable,
+                "view_verified": publication.verified,
+                "view_stale": publication.stale,
+            }
+            if publication.refresh_error is not None:
+                diagnostics["view_refresh_error"] = publication.refresh_error
+            unavailable = "Application state could not be verified. Retry shortly."
+        elif command.query == "data_summary":
+            diagnostics = {
+                "query": command.query,
+                "publication_generation": publication.generation,
+                "publication_revision": publication.revision,
+                "view_verified": publication.verified,
+                "view_stale": publication.stale,
+            }
+            unavailable = "Dataset summary is temporarily unavailable. Retry shortly."
+        else:
+            raise ValueError(f"Unknown published query: {command.query}")
+
+        if not publication.usable:
+            message = publication.unavailable_reason or unavailable
+            return CommandResult.failure_result(
+                command_name=command.name.value,
+                message=message,
+                state=state,
+                changed_state=ChangedState(state_unknown=True),
+                error_type=ErrorType.PRECONDITION,
+                recoverable=True,
+                error_message=message,
+                diagnostics=diagnostics,
+            )
+
+        if command.query == "data_summary":
+            message = "Dataset summary ready."
+            diagnostics = self.state_builder.data_summary_from_published_state(state)
+        else:
+            message = pipeline_stage_readiness_summary(state)
+        return CommandResult.success_result(
+            command_name=command.name.value,
+            message=message,
+            state=state,
+            changed_state=ChangedState(),
+            diagnostics=diagnostics,
+        )
 
     def handle_query_state(
         self,

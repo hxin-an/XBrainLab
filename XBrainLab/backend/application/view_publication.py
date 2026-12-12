@@ -20,6 +20,7 @@ from .capabilities import (
     build_capability_policy,
     fail_closed_capability_policy,
 )
+from .errors import PreconditionError
 from .state import ApplicationStateSnapshot, PreparedCommandBoundary
 
 APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT = "view_publication_changed"
@@ -104,6 +105,57 @@ class InterpretationReviewIdentity:
             if not normalized:
                 raise ValueError(f"Interpretation review {field_name} cannot be empty.")
             object.__setattr__(self, field_name, normalized)
+
+    def require_publication(self, publication: object) -> None:
+        """Fence both the read and delivery of the same pending review."""
+        diagnostics: dict[str, Any] = {"stale_interpretation_review": True}
+        if isinstance(publication, ApplicationViewPublication):
+            current = publication.state.interpretation
+            if (
+                publication.usable
+                and publication.generation == self.publication_generation
+                and current.latest_scan_id == self.scan_id
+                and current.latest_candidate_id == self.candidate_id
+            ):
+                return
+            diagnostics.update(
+                publication_usable=publication.usable,
+                expected_publication_generation=self.publication_generation,
+                current_publication_generation=publication.generation,
+                expected_scan_id=self.scan_id,
+                current_scan_id=current.latest_scan_id,
+                expected_candidate_id=self.candidate_id,
+                current_candidate_id=current.latest_candidate_id,
+            )
+        raise PreconditionError(
+            "The Data Import review changed before it could be opened. "
+            "Open the current review and try again.",
+            diagnostics=diagnostics,
+        )
+
+    def require_payload(self, review: object) -> None:
+        """Reject an older payload even if the visible publication is current."""
+        diagnostics: dict[str, Any] = {"stale_interpretation_review": True}
+        if isinstance(review, dict):
+            scan = review.get("scan_result")
+            candidate = review.get("candidate")
+            scan_id = scan.get("scan_id") if isinstance(scan, dict) else None
+            candidate_id = (
+                candidate.get("candidate_id") if isinstance(candidate, dict) else None
+            )
+            if scan_id == self.scan_id and candidate_id == self.candidate_id:
+                return
+            diagnostics.update(
+                review_payload_mismatch=True,
+                expected_scan_id=self.scan_id,
+                current_scan_id=scan_id,
+                expected_candidate_id=self.candidate_id,
+                current_candidate_id=candidate_id,
+            )
+        raise PreconditionError(
+            "The Data Import review identity could not be verified.",
+            diagnostics=diagnostics,
+        )
 
 
 @dataclass(frozen=True)
