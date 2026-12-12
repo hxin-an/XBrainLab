@@ -25,6 +25,7 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import TrainRecordKey
+from XBrainLab.backend.training.trainer import Trainer
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -116,6 +117,40 @@ class TestStudyGeneratePlan:
         ready_study.generate_plan(force_update=True)
         assert ready_study.trainer is not None
         assert ready_study.training_manager.has_trainer()
+
+    @pytest.mark.parametrize("force_update", [True, False])
+    def test_generate_plan_replaces_trainer_with_ordered_folds(
+        self, tmp_path, force_update
+    ):
+        study = Study()
+        datasets = [_make_tiny_dataset() for _ in range(3)]
+        study.data_manager.datasets = list(datasets)
+        previous = Trainer([])
+        study.training_manager.trainer = previous
+        holder = ModelHolder(EEGNet, {})
+        option = _make_option(tmp_path, epoch=2)
+        study.training_manager.apply_configuration(
+            training_option=option, model_holder=holder
+        )
+
+        if not force_update:
+            with pytest.raises(ValueError, match="clean_trainer"):
+                study.generate_plan()
+            assert study.trainer is previous
+            assert previous.get_training_plan_holders() == []
+            study.clean_trainer()
+
+        study.generate_plan(force_update=force_update)
+
+        trainer = study.trainer
+        assert trainer is not None and trainer is not previous
+        plans = trainer.get_training_plan_holders()
+        assert [plan.dataset for plan in plans] == datasets
+        for plan in plans:
+            assert plan.model_holder is not holder
+            assert plan.model_holder.target_model is EEGNet
+            assert plan.option.epoch == option.epoch
+            assert plan.saliency_params == {}
 
     def test_generate_plan_no_datasets_raises(self, tmp_path):
         study = Study()

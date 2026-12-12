@@ -1,17 +1,13 @@
 from typing import Any, cast
-from unittest.mock import patch
 
 import mne
 import pytest
-import torch
 
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.config import DataSplittingConfig
 from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.trainer import Trainer
 
 
@@ -27,53 +23,49 @@ def loaded_epoch_data_list():
     return [Raw("test", mne_data)]
 
 
-def _test_study_set_loaded_data_list_raise(study, loaded_data_list, force_update):
-    if force_update:
-        study.set_loaded_data_list(loaded_data_list, force_update)
-    else:
-        with pytest.raises(ValueError):
-            study.set_loaded_data_list(loaded_data_list, force_update)
-        study.clean_raw_data()
-        study.set_loaded_data_list(loaded_data_list, force_update)
-
-
 @pytest.mark.parametrize("force_update", [True, False])
-def test_study_set_loaded_data_list(loaded_data_list, force_update):
-    study = Study()
-    study.set_loaded_data_list(loaded_data_list, force_update)
-    _test_study_set_loaded_data_list_raise(study, loaded_data_list, force_update)
-
-
-def _test_study_set_preprocessed_data_list_raise(study, loaded_data_list, force_update):
-    if force_update or not study.datasets:
-        study.set_preprocessed_data_list(loaded_data_list, force_update)
-    else:
-        with pytest.raises(ValueError):
-            study.set_preprocessed_data_list(loaded_data_list, force_update)
-        study.clean_datasets()
-        study.set_preprocessed_data_list(loaded_data_list, force_update)
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-@pytest.mark.parametrize(
-    "loaded_data_list_target, loaded_data_list_is_raw",
-    [("loaded_data_list", True), ("loaded_epoch_data_list", False)],
-)
-@pytest.mark.parametrize("test_hook", [_test_study_set_loaded_data_list_raise])
-def test_study_set_preprocessed_data_list(
-    loaded_data_list_target, loaded_data_list_is_raw, force_update, test_hook, request
+def test_study_set_loaded_data_list(
+    loaded_data_list, loaded_epoch_data_list, force_update
 ):
-    loaded_data_list = request.getfixturevalue(loaded_data_list_target)
     study = Study()
     study.set_loaded_data_list(loaded_data_list, force_update)
-    _test_study_set_preprocessed_data_list_raise(study, loaded_data_list, force_update)
-    if loaded_data_list_is_raw:
+    assert study.loaded_data_list == loaded_data_list
+    assert study.epoch_data is None
+
+    if not force_update:
+        with pytest.raises(ValueError, match="clean_raw_data"):
+            study.set_loaded_data_list(loaded_epoch_data_list)
+        assert study.loaded_data_list == loaded_data_list
         assert study.epoch_data is None
-    else:
-        assert study.epoch_data is not None
+        study.clean_raw_data()
+
+    study.set_loaded_data_list(loaded_epoch_data_list, force_update)
+    assert study.loaded_data_list == loaded_epoch_data_list
+    assert study.preprocessed_data_list == loaded_epoch_data_list
+    assert study.epoch_data is not None
+
+
+@pytest.mark.parametrize("force_update", [True, False])
+@pytest.mark.parametrize("initial_raw", [True, False])
+def test_study_set_preprocessed_data_list(
+    loaded_data_list, loaded_epoch_data_list, initial_raw, force_update
+):
+    original, processed = (
+        (loaded_data_list, loaded_epoch_data_list)
+        if initial_raw
+        else (loaded_epoch_data_list, loaded_data_list)
+    )
+    study = Study()
+    study.set_loaded_data_list(original, force_update)
+    study.set_preprocessed_data_list(processed, force_update)
+    assert study.loaded_data_list == original
+    assert study.preprocessed_data_list == processed
+    assert (study.epoch_data is not None) is initial_raw
+
     study.reset_preprocess()
+    assert study.preprocessed_data_list == original
+    assert (study.epoch_data is None) is initial_raw
     assert study.preprocessed_data_list[0].get_filepath() == "test"
-    test_hook(study, loaded_data_list, force_update)
 
 
 def test_study_get_datasets_generator(loaded_epoch_data_list):
@@ -125,65 +117,12 @@ class FakeTrainer:
     def is_running(self):
         return self.running
 
-    def clean(self, force_update):
-        pass
-
 
 @pytest.fixture
 def trainer_study():
     study = Study()
     cast(Any, study).training_manager.trainer = FakeTrainer()
     return study
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-def test_study_generate_plan(trainer_study, force_update):
-    with (
-        patch(
-            "XBrainLab.backend.training.training_plan.TrainingPlanHolder.__init__",
-            return_value=None,
-        ) as holder_mock,
-        patch(
-            "XBrainLab.backend.training.trainer.Trainer.__init__", return_value=None
-        ) as trainer_mock,
-    ):
-        cast(Any, trainer_study).data_manager.datasets = [1, 2, 3]
-        option = TrainingOption(
-            "test",
-            torch.optim.Adam,
-            {},
-            True,
-            None,
-            1,
-            1,
-            0.001,
-            0,
-            TrainingEvaluation.VAL_ACC,
-            1,
-        )
-        holder = ModelHolder(int, {})
-        trainer_study.training_manager.apply_configuration(
-            training_option=option, model_holder=holder
-        )
-        if force_update:
-            trainer_study.generate_plan(force_update=force_update)
-        else:
-            with pytest.raises(ValueError):
-                trainer_study.generate_plan(force_update=force_update)
-            trainer_study.clean_trainer()
-            trainer_study.generate_plan(force_update=force_update)
-
-        called_args_list = holder_mock.call_args_list
-        assert len(called_args_list) == 3
-        for i in range(3):
-            called_args = called_args_list[i][0]
-            assert called_args[0] is not holder
-            assert called_args[0].target_model is holder.target_model
-            assert called_args[1] == (i + 1)
-            assert called_args[2].epoch == option.epoch
-            assert called_args[3] is None  # saliency_params
-
-        trainer_mock.assert_called_once()
 
 
 def test_study_training(trainer_study):

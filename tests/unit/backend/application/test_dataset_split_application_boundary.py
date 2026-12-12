@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitContextRequest,
 )
@@ -25,14 +23,3 @@ def test_application_service_publishes_detached_missing_epoch_context(request) -
     assert result.generation == publication.generation
     assert result.context.epoch_available is False
     assert not hasattr(result.context, "epoch_data")
-
-
-def test_shutdown_fence_cancels_active_dataset_split_previews(request) -> None:
-    service = ApplicationService(Study())
-    request.addfinalizer(service.close)
-    cancel_all = Mock()
-    service.dataset_split_preview.cancel_all = cancel_all
-
-    service.request_shutdown_fence()
-
-    cancel_all.assert_called_once_with()

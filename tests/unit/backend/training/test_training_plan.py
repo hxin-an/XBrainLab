@@ -1243,13 +1243,15 @@ def test_training_plan_holder_train_one_repeat_status(base_holder):
         train_record = base_holder.train_record_list[0]
         base_holder.train_one_repeat(train_record)
 
+    assert epoch_counter == train_record.get_epoch() == base_holder.option.epoch
+
 
 @pytest.mark.timeout(10)
 def test_training_plan_holder_train_one_repeat_empty_training_data(base_holder):
     train_record = base_holder.train_record_list[0]
     with (
         patch.object(base_holder, "get_loader", return_value=(None, None, None)),
-        pytest.raises(ValueError),
+        pytest.raises(ValueError, match="No Training Data"),
     ):
         base_holder.train_one_repeat(train_record)
 

@@ -440,6 +440,14 @@ def test_manual_all_finished_cancel_then_retry_publishes_one_atomic_batch() -> N
     assert manager.saliency_params == _BASELINE_PARAMS
 
 
+class _ThreadStartFailure:
+    def __init__(self, *args, **kwargs) -> None:
+        del args, kwargs
+
+    def start(self) -> None:
+        raise RuntimeError("thread start failed")
+
+
 @pytest.mark.parametrize(
     ("scenario", "disposition", "reason"),
     [
@@ -514,7 +522,7 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
     trainer = cast(_Trainer, manager.trainer)
     target = _target(run)
     params = dict(_BASELINE_PARAMS)
-    patches = []
+    fault: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
 
     if scenario == "trainer_unavailable":
         manager.trainer = None
@@ -529,20 +537,16 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             run=TrainingRunIdentity(trainer_id=run.trainer_id, run_id=run.run_id + 1),
         )
     elif scenario == "training_state_unavailable":
-        patches.append(
-            patch.object(
-                trainer,
-                "get_state_snapshot_token",
-                side_effect=RuntimeError("private token failure"),
-            )
+        fault = patch.object(
+            trainer,
+            "get_state_snapshot_token",
+            side_effect=RuntimeError("private token failure"),
         )
     elif scenario == "training_state_unstable":
-        patches.append(
-            patch.object(
-                trainer,
-                "get_state_snapshot_token",
-                return_value=TrainingStateToken(generation=7, stable=False),
-            )
+        fault = patch.object(
+            trainer,
+            "get_state_snapshot_token",
+            return_value=TrainingStateToken(generation=7, stable=False),
         )
     elif scenario == "finished_run_count_changed":
         target = PostTrainingSaliencyTarget(
@@ -556,31 +560,25 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             finished_runs_after=0,
         )
     elif scenario == "plan_preparation_failed":
-        patches.append(
-            patch.object(
-                trainer.holder,
-                "prepare_saliency_update_plan",
-                side_effect=RuntimeError("private plan failure"),
-            )
+        fault = patch.object(
+            trainer.holder,
+            "prepare_saliency_update_plan",
+            side_effect=RuntimeError("private plan failure"),
         )
     elif scenario == "training_generation_changed":
-        patches.append(
-            patch.object(
-                trainer.holder,
-                "prepare_saliency_update_plan",
-                return_value=SimpleNamespace(
-                    holder=trainer.holder,
-                    tracker_generation=8,
-                ),
-            )
+        fault = patch.object(
+            trainer.holder,
+            "prepare_saliency_update_plan",
+            return_value=SimpleNamespace(
+                holder=trainer.holder,
+                tracker_generation=8,
+            ),
         )
     elif scenario == "previous_job_not_cancelled":
-        patches.append(
-            patch.object(
-                manager,
-                "_cancel_post_training_saliency",
-                side_effect=SaliencyCancellationTimeoutError,
-            )
+        fault = patch.object(
+            manager,
+            "_cancel_post_training_saliency",
+            side_effect=SaliencyCancellationTimeoutError,
         )
     elif scenario == "trainer_replaced":
         replacement = _Trainer(trainer.holder, run)
@@ -595,34 +593,17 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
             manager.trainer = cast(Any, replacement)
             return True
 
-        patches.append(
-            patch.object(
-                manager,
-                "_cancel_post_training_saliency",
-                side_effect=replace_trainer,
-            )
+        fault = patch.object(
+            manager,
+            "_cancel_post_training_saliency",
+            side_effect=replace_trainer,
         )
     elif scenario == "thread_start_failed":
-
-        class _ThreadStartFailure:
-            def __init__(self, *args, **kwargs) -> None:
-                del args, kwargs
-
-            def start(self) -> None:
-                raise RuntimeError("thread start failed")
-
-        patches.append(
-            patch(
-                "XBrainLab.backend.training.manager.Thread",
-                _ThreadStartFailure,
-            )
-        )
+        fault = patch("XBrainLab.backend.training.manager.Thread", _ThreadStartFailure)
     else:  # pragma: no cover - parametrization is exhaustive
         raise AssertionError(f"Unhandled scenario: {scenario}")
 
-    with post_training_saliency_target(target), contextlib.ExitStack() as stack:
-        for active_patch in patches:
-            stack.enter_context(active_patch)
+    with post_training_saliency_target(target), fault:
         schedule = manager.set_saliency_params(params)
 
     assert isinstance(schedule, PostTrainingSaliencyScheduleOutcome)
@@ -646,13 +627,6 @@ def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release() 
     target = _target(run)
     terminal_events: list[PostTrainingSaliencyStatus] = []
     lock_states: list[bool] = []
-
-    class _ThreadStartFailure:
-        def __init__(self, *args, **kwargs) -> None:
-            del args, kwargs
-
-        def start(self) -> None:
-            raise RuntimeError("thread start failed")
 
     def observe_terminal(status: PostTrainingSaliencyStatus) -> None:
         acquired = manager._saliency_job_lock.acquire(blocking=False)

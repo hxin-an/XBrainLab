@@ -1072,13 +1072,15 @@ class TestCleanTrainer:
 
     def test_force_update_false_with_trainer_raises(self):
         tm = TrainingManager()
-        tm.trainer = MagicMock()
+        trainer = Trainer([])
+        tm.trainer = trainer
         with (
             patch.object(tm, "_cancel_post_training_saliency") as cancel,
             pytest.raises(ValueError, match="already been done"),
         ):
             tm.clean_trainer(force_update=False)
 
+        assert tm.trainer is trainer
         cancel.assert_not_called()
 
     def test_force_update_false_no_trainer_ok(self):

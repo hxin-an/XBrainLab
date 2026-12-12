@@ -19,6 +19,7 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
 )
 from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import (
     Epochs,
@@ -27,6 +28,7 @@ from XBrainLab.backend.dataset.epochs import (
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
+from XBrainLab.backend.study import Study
 
 
 class _EpochData:
@@ -437,42 +439,49 @@ def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train(
         )
 
 
+@pytest.mark.parametrize("shutdown", [False, True], ids=["cancel", "shutdown"])
 def test_real_preview_cancel_stops_generation(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, shutdown: bool
 ) -> None:
-    epoch_data = _real_epoch_data()
+    study = Study()
+    study.data_manager.epoch_data = _real_epoch_data()
+    service = ApplicationService(study)
+    request.addfinalizer(service.close)
+    preview = DatasetSplitPreviewRequest(
+        request_id="real-preview-cancel",
+        publication_generation=service.get_view_publication().generation,
+        specification=_specification(),
+    )
     started = threading.Event()
     release = threading.Event()
-    publisher = DatasetSplitPreviewPublisher(
-        dataset=_DatasetState(epoch_data),
-        generator_factory=lambda config: _BlockingDatasetGenerator(
-            epoch_data,
-            config,
-            started=started,
-            release=release,
-        ),
-        get_publication=lambda: _view(),
-    )
+    generators: list[DatasetGenerator] = []
+    generate = DatasetGenerator.generate
+
+    def pause_generation(generator: DatasetGenerator) -> list[Dataset]:
+        generators.append(generator)
+        started.set()
+        if not release.wait(timeout=2.0):
+            raise TimeoutError("Timed out waiting to continue the preview")
+        return generate(generator)
+
+    monkeypatch.setattr(DatasetGenerator, "generate", pause_generation)
     errors: list[BaseException] = []
 
     def publish() -> None:
         try:
-            publisher.publish_preview(
-                DatasetSplitPreviewRequest(
-                    request_id="real-preview-cancel",
-                    publication_generation=4,
-                    specification=_specification(),
-                )
-            )
+            service.get_dataset_split_preview(preview)
         except BaseException as error:
             errors.append(error)
 
     worker = threading.Thread(target=publish)
     worker.start()
-    assert started.wait(timeout=1.0)
-
     try:
-        assert publisher.cancel_preview("real-preview-cancel") is True
+        assert started.wait(timeout=1.0), errors
+        if shutdown:
+            service.request_shutdown_fence()
+        else:
+            assert service.cancel_dataset_split_preview(preview.request_id)
+        assert generators[0].interrupted
     finally:
         release.set()
         worker.join(timeout=1.0)
