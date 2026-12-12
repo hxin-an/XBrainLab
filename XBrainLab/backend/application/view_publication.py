@@ -279,27 +279,16 @@ class ApplicationViewStore:
         capabilities = build_capability_policy(safe_state)
         with self._lock:
             current = self._publication
-            if (
+            unchanged = (
                 current.state == safe_state
                 and current.training_boundary == training_boundary
                 and current.training_history == training_history
                 and current.data_summary_rows == data_summary_rows
-                and current.verified
-                and not current.stale
-                and current.refresh_error is None
-            ):
+            )
+            if unchanged and current.usable and current.refresh_error is None:
                 return deepcopy(current)
             self._publication = ApplicationViewPublication(
-                generation=(
-                    current.generation
-                    if (
-                        current.state == safe_state
-                        and current.training_boundary == training_boundary
-                        and current.training_history == training_history
-                        and current.data_summary_rows == data_summary_rows
-                    )
-                    else current.generation + 1
-                ),
+                generation=current.generation if unchanged else current.generation + 1,
                 state=safe_state,
                 capabilities=capabilities,
                 revision=current.revision + 1,
@@ -360,18 +349,18 @@ class ApplicationViewStore:
                 )
             if current == expected:
                 return deepcopy(current)
-            if current.usable and current != expected:
+            if current.usable:
                 raise RuntimeError(
                     "A different verified application publication is already current"
                 )
             self._publication = ApplicationViewPublication(
                 generation=expected.generation,
-                state=deepcopy(expected.state),
+                state=expected.state,
                 capabilities=build_capability_policy(expected.state),
                 revision=current.revision + 1,
-                training_boundary=deepcopy(expected.training_boundary),
-                training_history=deepcopy(expected.training_history),
-                data_summary_rows=deepcopy(expected.data_summary_rows),
+                training_boundary=expected.training_boundary,
+                training_history=expected.training_history,
+                data_summary_rows=expected.data_summary_rows,
                 verified=True,
                 stale=False,
                 refresh_error=None,

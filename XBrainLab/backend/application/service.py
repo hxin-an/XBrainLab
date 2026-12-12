@@ -1811,10 +1811,6 @@ class ApplicationService(Observable):
         publication: ApplicationViewPublication,
     ) -> bool:
         """Notify consumers with one immutable committed publication."""
-        if not isinstance(publication, ApplicationViewPublication):
-            raise TypeError(
-                "Application publication events require ApplicationViewPublication."
-            )
         return self._view_event_publisher.publish(publication)
 
     def acknowledge_view_publication_delivery(

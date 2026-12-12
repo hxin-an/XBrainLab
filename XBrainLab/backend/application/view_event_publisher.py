@@ -88,7 +88,9 @@ class ApplicationViewEventPublisher:
             try:
                 while True:
                     with self._state_lock:
-                        target = deepcopy(self._pending)
+                        # Enqueue owns a private copy. Only the callback needs
+                        # another copy so it cannot alter a retry.
+                        target = self._pending
                         if target is None:
                             return True
                         if target.revision <= self._delivered_revision:

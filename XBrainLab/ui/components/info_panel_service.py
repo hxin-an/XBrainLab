@@ -44,21 +44,17 @@ class InfoPanelService(QObject):
 
     def notify_all(self):
         """Replay the latest publication, failing closed when none exists."""
-        publication = self._latest_publication
-        if publication is not None:
-            loaded, preprocessed = self._rows_from_publication(publication)
-        else:
-            loaded, preprocessed = [], []
-
-        for panel in list(self._listeners):
-            self._safe_update_panel(panel, loaded, preprocessed)
+        self._render_latest()
 
     def render_publication(self, publication: ApplicationViewPublication) -> bool:
         """Render one committed revision into every aggregate summary panel."""
         if not isinstance(publication, ApplicationViewPublication):
             return False
         self._latest_publication = publication
-        loaded, preprocessed = self._rows_from_publication(publication)
+        return self._render_latest()
+
+    def _render_latest(self) -> bool:
+        loaded, preprocessed = self._latest_rows()
         rendered = True
         for panel in list(self._listeners):
             rendered = self._safe_update_panel(panel, loaded, preprocessed) and rendered
@@ -108,22 +104,11 @@ class InfoPanelService(QObject):
             panel: The info panel to update.
 
         """
-        publication = self._latest_publication
-        if publication is not None:
-            loaded, preprocessed = self._rows_from_publication(publication)
-        else:
-            loaded, preprocessed = [], []
+        self._safe_update_panel(panel, *self._latest_rows())
 
-        self._safe_update_panel(panel, loaded, preprocessed)
-
-    def _rows_from_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> tuple[list[Any], list[Any]]:
+    def _latest_rows(self) -> tuple[list[Any], list[Any]]:
         """Return the exact detached rows committed with one view revision."""
-        if not publication.usable:
+        publication = self._latest_publication
+        if publication is None or not publication.usable:
             return [], []
-        rows = publication.data_summary_rows
-        if rows is None:
-            return [], []
-        return list(rows), []
+        return list(publication.data_summary_rows or ()), []

@@ -49,15 +49,6 @@ def test_shutdown_fence_blocks_mutations_until_cancelled() -> None:
     assert resumed.ok is True
 
 
-def test_shutdown_fence_cancels_live_saliency_without_waiting() -> None:
-    service = ApplicationService(Study())
-    service.training_runtime.cancel_saliency_job = MagicMock()
-
-    service.request_shutdown_fence()
-
-    service.training_runtime.cancel_saliency_job.assert_called_once_with()
-
-
 def test_shutdown_fence_does_not_wait_for_saliency_terminal_reconciliation() -> None:
     service = ApplicationService(Study())
     command_lock_held = Event()

@@ -272,6 +272,7 @@ class StateSnapshotService:
             operations=self._preprocess_history(preprocessed, read_errors),
             diagnostics=preprocess_diagnostics,
         )
+        event_ids = self._epoch_event_ids(epoch_data)
         epoch = EpochStateSnapshot(
             available=epoch_data is not None,
             exists=epoch_data is not None,
@@ -279,8 +280,12 @@ class StateSnapshotService:
             n_channels=self._epoch_n_channels(epoch_data),
             n_times=self._epoch_n_times(epoch_data, read_errors),
             sfreq=self._epoch_sfreq(epoch_data, read_errors),
-            event_names=self._epoch_event_names(epoch_data),
-            event_ids=self._epoch_event_ids(epoch_data),
+            event_names=(
+                sorted(event_ids)
+                if event_ids
+                else self._fallback_epoch_event_names(epoch_data)
+            ),
+            event_ids=event_ids,
             channel_names=self._epoch_channel_names(epoch_data),
         )
         dataset = replace(
@@ -971,12 +976,9 @@ class StateSnapshotService:
             return None
 
     @staticmethod
-    def _epoch_event_names(epoch_data: Any) -> list[str]:
+    def _fallback_epoch_event_names(epoch_data: Any) -> list[str]:
         if epoch_data is None:
             return []
-        event_ids = StateSnapshotService._epoch_event_ids(epoch_data)
-        if event_ids:
-            return sorted(event_ids)
         try:
             _, event_ids = epoch_data.get_event_list()
             if isinstance(event_ids, dict):

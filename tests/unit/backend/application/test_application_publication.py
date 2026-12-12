@@ -1071,11 +1071,13 @@ def test_training_history_query_rejects_when_training_token_outgrows_publication
 def test_view_publication_health_and_policy_are_atomic_under_concurrent_reads() -> None:
     initial = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(initial, TrainingReadBoundary.no_trainer())
+    before = store.read()
+    updates = 80
     start = Event()
 
     def publish_updates() -> None:
         start.wait(timeout=1.0)
-        for index in range(80):
+        for index in range(updates):
             state = replace(initial, pipeline_stage=f"stage-{index}")
             store.publish(state, TrainingReadBoundary.no_trainer())
             store.mark_stale(f"refresh-{index}")
@@ -1099,6 +1101,12 @@ def test_view_publication_health_and_policy_are_atomic_under_concurrent_reads() 
         start.set()
         for future in futures:
             future.result(timeout=5.0)
+
+    final = store.read()
+    assert final.generation == before.generation + updates
+    assert final.revision == before.revision + 2 * updates
+    assert final.stale and not final.usable
+    assert final.refresh_error == f"refresh-{updates - 1}"
 
 
 def test_view_store_restores_only_the_same_verified_generation() -> None:
