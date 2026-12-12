@@ -1035,3 +1035,70 @@ def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
         "1": "1",
         "2": "2",
     }
+
+
+@pytest.mark.parametrize(
+    "classes",
+    [
+        [[100, 0, 1], [250, 0, 2], [400, 0, 1]],
+        [[1, 2, 1]],
+        [[1], [2], [1]],
+    ],
+    ids=["events", "row", "column"],
+)
+def test_mat_label_preview_matches_loaded_events(tmp_path, classes):
+    from scipy.io import savemat
+
+    from XBrainLab.backend.load_data.label_loader import load_label_file
+
+    path = tmp_path / "labels.mat"
+    savemat(
+        path, {"classlabel": classes, "sample": [10, 20, 30], "event": [71, 72, 71]}
+    )
+    choice = {"label_field": "classlabel", "anchor": "sample"}
+    loaded = load_label_file(str(path), **choice)
+    assert loaded.tolist() == [[10, 0, 1], [20, 0, 2], [30, 0, 1]]
+
+    [plan], _, _ = review_label_carriers([str(path)], {path.name: choice})
+    assert plan["label_row_count"] == 3
+    assert plan["label_value_counts"] == {"1": 2, "2": 1}
+    assert derive_class_views([plan])[0] == {"1": "1", "2": "2"}
+    assert plan["time_label_preview"] == [
+        {"time": str(sample), "label": str(label)} for sample, _, label in loaded
+    ]
+
+    choice.update(anchor="event", placement_method="event_code")
+    [plan], _, _ = review_label_carriers([str(path)], {path.name: choice})
+    assert plan["event_code_label_counts"] == {"71": {"1": 2}, "72": {"2": 1}}
+
+
+def test_mat_preview_preserves_flattened_anchors_and_higher_dimensions(tmp_path):
+    import numpy as np
+    from scipy.io import savemat
+
+    from XBrainLab.backend.load_data.label_loader import load_label_file
+
+    path = tmp_path / "labels.mat"
+    savemat(
+        path,
+        {"y": np.arange(1, 7).reshape(2, 1, 3), "sample": [[1, 2, 3], [4, 5, 6]]},
+    )
+    choice = {"label_field": "y", "anchor": "sample"}
+    loaded = load_label_file(str(path), **choice)
+    [plan], _, _ = review_label_carriers([str(path)], {path.name: choice})
+    assert plan["selected_anchor_stats"]["row_count"] == plan["label_row_count"] == 6
+    assert plan["event_code_label_counts"] == {
+        str(sample): {str(label): 1} for sample, _, label in loaded
+    }
+
+
+def test_mat_preview_still_unwraps_singleton_cells(tmp_path):
+    import numpy as np
+    from scipy.io import savemat
+
+    path = tmp_path / "labels.mat"
+    cell = np.empty((1, 1), dtype=object)
+    cell[0, 0] = [1, 2, 1]
+    savemat(path, {"classlabel": cell})
+    [plan], _, _ = review_label_carriers([str(path)], {})
+    assert plan["label_value_counts"] == {"1": 2, "2": 1}

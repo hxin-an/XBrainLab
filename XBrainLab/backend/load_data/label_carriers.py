@@ -24,6 +24,7 @@ from XBrainLab.backend.load_data.event_loader import (
     timestamp_rows_from_sample_index,
 )
 from XBrainLab.backend.load_data.label_loader import (
+    mat_label_values,
     resolve_label_column,
     timestamp_duration_value,
 )
@@ -1180,7 +1181,7 @@ def _mat_label_pairs(
 ) -> Iterable[tuple[str, str]]:
     # Keep missing values in place until the two columns are paired.
     for raw_anchor, raw_label in zip(
-        _mat_values(mat, anchor), _mat_values(mat, label), strict=False
+        _mat_values(mat, anchor), _mat_values(mat, label, as_labels=True), strict=False
     ):
         anchor_text = _clean_label_value(raw_anchor)
         label_text = _clean_label_value(raw_label)
@@ -1394,7 +1395,7 @@ def _tabular_label_stats(path: Path, label_field: str) -> dict[str, Any]:
 
 def _mat_label_stats(mat: dict[str, Any], label_field: str) -> dict[str, Any]:
     counts: Counter[str] = Counter()
-    for item in _mat_values(mat, label_field):
+    for item in _mat_values(mat, label_field, as_labels=True):
         label = _clean_label_value(item)
         if label:
             counts[label] += 1
@@ -1498,13 +1499,27 @@ def _clean_label_value(value: Any) -> str:
 def _read_mat_preview(path: Path) -> dict[str, Any]:
     """Read one carrier inside its review guard. Never reuse it for apply."""
     try:
-        payload = loadmat(str(path), squeeze_me=True, struct_as_record=False)
+        # Squeezing can turn a higher-dimensional array into a false event table.
+        payload = loadmat(str(path), struct_as_record=False)
     except Exception:
         return {}
-    return {key: value for key, value in payload.items() if not key.startswith("__")}
+    variables = {}
+    for key in payload:
+        if key.startswith("__"):
+            continue
+        value = payload[key]
+        # Keep singleton cell previews without squeezing numeric dimensions.
+        while (
+            isinstance(value, np.ndarray) and value.dtype == object and value.size == 1
+        ):
+            value = value.item()
+        variables[key] = value
+    return variables
 
 
-def _mat_values(mat: dict[str, Any], field: str) -> Iterable[Any]:
+def _mat_values(
+    mat: dict[str, Any], field: str, *, as_labels: bool = False
+) -> Iterable[Any]:
     requested = str(field).strip()
     if not requested:
         return
@@ -1518,7 +1533,8 @@ def _mat_values(mat: dict[str, Any], field: str) -> Iterable[Any]:
     array = np.asarray(value)
     if array.dtype.names is not None or array.dtype == object:
         return
-    for item in array.reshape(-1):
+    values = mat_label_values(array) if as_labels else array.reshape(-1)
+    for item in values:
         yield item.item() if hasattr(item, "item") else item
 
 

@@ -240,28 +240,16 @@ def _resolve_mat_variable(
     raise ValueError(f"MAT variable not found: {requested}")
 
 
+def mat_label_values(array: np.ndarray) -> np.ndarray:
+    """Select MNE event IDs while preserving row vectors and raw preview values."""
+    if array.ndim == 2 and array.shape[0] > 1 and array.shape[1] == 3:
+        return array[:, -1]
+    return array.reshape(-1)
+
+
 def _mat_label_array(data: Any) -> np.ndarray:
     """Convert a MAT label variable to the legacy 1D label array."""
-    label_list = np.array(data).astype(np.int32)
-
-    # Handle (n, 1) and (1, n)
-    if len(label_list.shape) == 2:
-        if label_list.shape[0] == 1:
-            return label_list[0]
-        if label_list.shape[1] == 1:
-            return label_list[:, 0]
-        # Handle (n, 3) - MNE event format
-        if label_list.shape[1] == 3:
-            # Return the last column (event id)
-            return label_list[:, -1]
-        # Fallback for non-standard 2D shapes: Flatten to 1D to attempt
-        # heuristic matching. This accommodates loose formats where dimensions
-        # might be ambiguous.
-        return label_list.flatten()
-
-    if len(label_list.shape) == 1:
-        return label_list
-    return label_list.flatten()
+    return mat_label_values(np.array(data).astype(np.int32))
 
 
 def _mat_sample_anchor_events(
@@ -272,7 +260,7 @@ def _mat_sample_anchor_events(
     duration_field: str | None = None,
 ) -> np.ndarray | list[dict[str, int]]:
     """Build MNE event rows from reviewed MAT label and sample-anchor variables."""
-    labels = _mat_label_array(label_data).astype(np.int32).flatten()
+    labels = _mat_label_array(label_data)
     anchors = np.array(anchor_data).squeeze().flatten()
     if anchors.size != labels.size:
         raise ValueError(
