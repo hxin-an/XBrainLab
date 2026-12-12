@@ -44,12 +44,13 @@ def _run_import_probe(code: str) -> str:
     }
     result = subprocess.run(  # noqa: S603 - subprocess isolates import side effects.
         [sys.executable, "-c", textwrap.dedent(code)],
-        check=True,
+        check=False,
         capture_output=True,
         env=env,
         text=True,
         timeout=60,
     )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     return result.stdout
 
 

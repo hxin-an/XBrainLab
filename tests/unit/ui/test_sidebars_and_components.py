@@ -810,9 +810,6 @@ class TestTrainingSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
         with patch(
             "XBrainLab.ui.panels.training.sidebar.get_command_capability",
             return_value=None,
@@ -823,43 +820,16 @@ class TestTrainingSidebar:
         assert "Load raw data before training" in sidebar.btn_start.toolTip()
         assert "state is unavailable" not in sidebar.btn_start.toolTip()
 
-    def test_split_data_without_command_service_fails_closed(
-        self,
-        sidebar,
-    ):
-        generator = split_config_payload()
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            MockDlg.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            MockDlg.return_value.get_result.return_value = generator
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-
     def test_split_data_dialog_rejection_returns_cancelled(self, sidebar):
         suggestions = {
             "training_mode": "individual",
             "split_strategy": "subject",
         }
         with (
-            patch.object(sidebar, "_data_splitting_blocked", return_value=False),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=SimpleNamespace(enabled=True, reasons=[]),
+            patch.object(
+                sidebar,
+                "_application_publication",
+                return_value=_published_split_capability(),
             ),
             patch.object(
                 sidebar,
@@ -993,6 +963,9 @@ class TestTrainingSidebar:
                 "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
                 return_value=scheduled,
             ) as dispatch,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as sync,
             patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
             patch.object(sidebar, "_show_message_box") as message,
             patch.object(sidebar, "_show_status") as success,
@@ -1023,6 +996,7 @@ class TestTrainingSidebar:
                     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
                 )
                 message.assert_not_called()
+        sync.assert_not_called()
         success.assert_not_called()
 
     def test_split_data_service_success_dispatches_typed_command(
@@ -1079,9 +1053,6 @@ class TestTrainingSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
         with (
             patch(
                 "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
@@ -1097,123 +1068,16 @@ class TestTrainingSidebar:
             "Create EEG epochs before building the training dataset.",
         )
 
-    def test_split_data_refuses_real_study_preflight_fallback(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.split_data()
-
-        mock_dialog.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_split_data_saves_spec_without_backend_replacement_boundary(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import (
-            SaveDatasetSplitCommand,
-        )
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        study.data_manager.datasets = [MagicMock()]
-        sidebar.panel.main_window.study = study
-        generator = split_config_payload()
-        preview_receipt = MagicMock(name="preview_receipt")
-        async_commands = []
-
-        def fake_async(_panel, command, *, on_result, **_kwargs):
-            async_commands.append(command)
-            on_result(_command_result())
-            return True
-
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=_published_split_capability(),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=SimpleNamespace(
-                    enabled=True,
-                    reasons=["This wording may change without changing policy."],
-                    requires_confirmation=False,
-                    decision_boundary=None,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                side_effect=fake_async,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            mock_dialog.return_value.get_preview_receipt.return_value = preview_receipt
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.ACCEPTED
-        mock_warning.assert_not_called()
-        mock_execute.assert_not_called()
-        assert len(async_commands) == 1
-        command = async_commands[0]
-        assert isinstance(command, SaveDatasetSplitCommand)
-        assert command.split_config == generator
-        assert command.preview_receipt is preview_receipt
-
     def test_split_data_save_skips_replacement_prompt_and_preserves_backend_state(
         self,
         sidebar,
     ):
         from XBrainLab.backend.application import CommandCapability, CommandName
-        from XBrainLab.backend.study import Study
 
         old_datasets = [MagicMock(name="existing_dataset")]
         old_generator = MagicMock(name="existing_generator")
         old_trainer = MagicMock(name="existing_trainer")
-        study = Study()
-        sidebar.panel.main_window.study = study
+        study = sidebar.panel.main_window.study
         study.data_manager.datasets = cast(Any, old_datasets)
         study.data_manager.dataset_generator = old_generator
         study.training_manager.trainer = old_trainer
@@ -1271,26 +1135,26 @@ class TestTrainingSidebar:
         from XBrainLab.backend.application import (
             SaveDatasetSplitCommand,
         )
-        from XBrainLab.backend.study import Study
 
-        study = Study()
+        study = sidebar.panel.main_window.study
         raw = MagicMock()
         raw.is_raw.return_value = True
         study.data_manager.loaded_data_list = [raw]
         study.data_manager.preprocessed_data_list = [raw]
         study.data_manager.epoch_data = _usable_training_epoch_data()
         study.data_manager.datasets = [MagicMock()]
-        sidebar.panel.main_window.study = study
         generator = split_config_payload()
         preview_receipt = MagicMock(name="preview_receipt")
-        async_commands = []
 
         def fake_async(_panel, command, *, on_result, **_kwargs):
-            async_commands.append(command)
             on_result(_command_result())
             return True
 
         with (
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
+                side_effect=AssertionError("Use the published split capability"),
+            ) as requery,
             patch.object(
                 sidebar,
                 "_application_publication",
@@ -1321,13 +1185,14 @@ class TestTrainingSidebar:
             mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             mock_dialog.return_value.get_result.return_value = generator
             mock_dialog.return_value.get_preview_receipt.return_value = preview_receipt
-            sidebar.split_data()
+            outcome = sidebar.split_data()
 
+        assert outcome.status is InteractionStatus.ACCEPTED
         mock_warning.assert_not_called()
+        requery.assert_not_called()
         mock_question.assert_not_called()
         mock_execute_sync.assert_not_called()
         mock_execute_async.assert_called_once()
-        assert isinstance(async_commands[0], SaveDatasetSplitCommand)
         command = mock_execute_async.call_args.args[1]
         assert isinstance(command, SaveDatasetSplitCommand)
         assert command.split_config == generator
@@ -1341,16 +1206,14 @@ class TestTrainingSidebar:
         from XBrainLab.backend.application.dataset_split_preview import (
             DatasetSplitContext,
         )
-        from XBrainLab.backend.study import Study
 
-        study = Study()
+        study = sidebar.panel.main_window.study
         raw = MagicMock()
         raw.is_raw.return_value = True
         study.data_manager.loaded_data_list = [raw]
         study.data_manager.preprocessed_data_list = [raw]
         study.data_manager.epoch_data = _usable_training_epoch_data()
         study.data_manager.dataset_generator = MagicMock(name="service_generator")
-        sidebar.panel.main_window.study = study
         generator = split_config_payload()
 
         def fake_async(_panel, command, *, on_result, **_kwargs):
@@ -1414,9 +1277,7 @@ class TestTrainingSidebar:
         sidebar,
     ):
         from XBrainLab.backend.application import CommandCapability, CommandName
-        from XBrainLab.backend.study import Study
 
-        sidebar.panel.main_window.study = Study()
         generation = 51
         publication = SimpleNamespace(
             generation=generation,
@@ -1453,98 +1314,46 @@ class TestTrainingSidebar:
             publication_generation=generation,
         )
 
-    def test_split_data_refuses_missing_generate_capability(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
+    @pytest.mark.parametrize(
+        "available", [False, True], ids=["no-publication", "missing-key"]
+    )
+    def test_split_data_refuses_missing_generate_capability(self, sidebar, available):
+        from XBrainLab.backend.application.capabilities import CapabilityPolicy
 
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        sidebar.panel.main_window.study = study
-        generator = split_config_payload()
-
+        publication = (
+            SimpleNamespace(generation=19, effective_capabilities=CapabilityPolicy({}))
+            if available
+            else None
+        )
         with (
             patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                side_effect=AssertionError(
-                    "real Study dataset generation must not fall back to sync",
-                ),
-            ) as execute_sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
+                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
+                return_value=publication,
             ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
+            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as sync,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
+            ) as dispatch,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch("XBrainLab.ui.panels.training.sidebar.show_error") as critical,
+            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as info,
         ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            sidebar.split_data()
+            outcome = sidebar.split_data()
 
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        assert "Create EEG epochs" in mock_warning.call_args.args[2]
-        execute_sync.assert_not_called()
-
-    def test_split_data_refuses_sync_fallback_when_replacement_dispatch_fails(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        study.data_manager.datasets = [MagicMock(name="existing_dataset")]
-        sidebar.panel.main_window.study = study
-        generator = split_config_payload()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                side_effect=AssertionError(
-                    "real Study replacement must not fall back to sync execution",
-                ),
-            ) as execute_sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            sidebar.split_data()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        assert "Create EEG epochs" in mock_warning.call_args.args[2]
-        execute_sync.assert_not_called()
+        assert outcome.status is InteractionStatus.BLOCKED
+        warning.assert_called_once_with(
+            sidebar,
+            "Data Splitting Blocked",
+            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+        )
+        dialog.assert_not_called()
+        sync.assert_not_called()
+        dispatch.assert_not_called()
+        critical.assert_not_called()
+        info.assert_not_called()
 
     def test_select_model_dialog_rejection_returns_cancelled_and_passes_suggestion(
         self,
