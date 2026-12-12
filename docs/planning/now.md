@@ -31,13 +31,18 @@ Python Session → ApplicationService → 領域服務 → Study 與發布。沿
 | 1 | 0 | scripts/validation/data_import_capture_contract.py:50 第一頁曾接受跳頁及雙按鈕。兩個走讀器現在拒絕，移除重複比對，241 項通過。清除無使用者的開發型別依賴，Poetry 核對鎖檔通過 | 通過 review_tools |
 | 2 | 0 | tests/unit/backend/application/test_application_publication.py:1105 並行讀取曾無法發現寫入完全缺失，現驗最後版本及 stale。另以真 Trainer 驗替換、折順序、拒絕，驗 callback 次數，對帳 10,509 個案例與選跑紀錄 | 通過 review_core |
 | 3 | 0 | XBrainLab/backend/application/montage_capability.py:53 重讀座標可被替換成 NaN。改以同一批數值逐列驗證、檢查秩及保存，另以共用 epochs 的多折測試確認資源估算維持分折計算遮罩 | 通過 review_core |
-| 4 | 0 | tests/unit/backend/load_data/test_label_carriers.py:1049 三欄事件表原顯示 9 值而載入 3 筆，改共用末欄選擇；實際 288 筆核對至 epochs 和 recipe。tests/unit/ui/dialogs/dataset/import_wizard/test_events.py:487 全排除會恢復舊類，現驗新增、換來源、舊表合併。後端 575 項、精靈與相鄰整合 453 項通過。review_domains、review_mat_final 及 review_match 分別覆核 | 通過 review_match |
+| 4 | 0 | tests/unit/backend/load_data/test_label_carriers.py:1049 三欄事件表原顯示 9 值而載入 3 筆，改共用末欄選擇；實際 288 筆核對至 epochs 和 recipe。tests/unit/ui/dialogs/dataset/import_wizard/test_events.py:487 全排除會恢復舊類，現驗新增、換來源、舊表合併。後端 575 項、精靈與相鄰整合 453 項通過。review_domains、review_mat_final 及 review_match 分別覆核 | 通過 integrated_review |
 | 5 | 0 | tests/unit/backend/dataset/test_epochs.py:124 後一錄製事件碼衝突曾改寫前一錄製。雙來源真實 MNE 驗證失敗不殘留、成功聚合及回寫，兩處切分共用種子範圍，560 項綠燈並複驗成功回寫 | 通過 review_core |
 | 6 | 0 | XBrainLab/ui/core/figure_canvas.py:48 計時器建立中斷後可清除半建構畫布並保留舊圖，644 項通過。共用索引及跨折順序規則，2,928 組新舊結果及錯誤一致，16 組封存雜湊一致 | 通過 review_domains |
 | 7 | 0 | XBrainLab/llm/rag/retriever.py:176 模擬替換檔案曾令雙索引分別收到 161 和 1 筆。現在只讀一次，逐項核對兩路 161 筆一致。離線 13 項、相關測試 372 項通過，快取查詢由 1,251 次降為 52 次 | 通過 review_domains |
 | 全局 | 0 | tests/unit/ui/test_visualization.py:1341 真實 VTK 幾何取代複製實作，無 renderer 與重建均驗。原 134 份千行檔和 83 個高複雜函式逐項對帳，現 133 份和 71 個。複核新增匯入反例，確認舊版只有分類表時排除結果亦能送達 | 通過 integrated_review |
 
-覆核版本 def97ca4877d8a8e6ab286ba5754f0196b0638b5
+覆核版本 046a6bfeaf35a421f3315e5dd40b114c31fda919
+
+原生 Windows 回看 `58418b8d` 時，切回內部標籤雖保留草稿，既有兩表卻重疊。
+以 tests/unit/ui/dialogs/dataset/import_wizard/test_events.py 的位置與捲動反例驗證修正。
+原生重現同一頁需 661 像素，切換後僅 495。Qt 完成插入後套用原本的捲動規則，
+來源往返的高度與可捲動範圍均恢復。精靈測試 148 項通過。第 4 包和全局均再次獨立覆核。
 
 工作包對照下方七包。數量未知記 `?`。每次恢復先選仍能做的項目更新此表。
 清零時填「相對檔名:行號 反例與結論」和「通過 覆核者代號」。最後由非作者重算範圍，
