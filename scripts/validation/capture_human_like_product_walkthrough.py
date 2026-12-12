@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -67,8 +66,10 @@ from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
     publication_io_path,
+    qt_control_bounds,
     qt_reference_image,
     replace_capture_directory,
+    write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.capture import (
@@ -1848,6 +1849,28 @@ def _assert_button_text_rendered(
     )
 
 
+def _painted_text_span(region: Image.Image) -> int:
+    """Measure the width of glyphs at least 18 levels from the modal background."""
+    histogram = region.histogram()
+    background = max(range(256), key=histogram.__getitem__)
+    mask = region.point(
+        [255 if abs(value - background) >= 18 else 0 for value in range(256)]
+    )
+    bounds = mask.getbbox()
+    return bounds[2] - bounds[0] if bounds else 0
+
+
+def _clipped_control_bounds(
+    top_left: QPoint,
+    control: QWidget,
+    image: Image.Image,
+    scale_x: float,
+    scale_y: float,
+) -> tuple[int, int, int, int]:
+    left, top, right, bottom = qt_control_bounds(top_left, control, scale_x, scale_y)
+    return max(left, 0), max(top, 0), min(right, image.width), min(bottom, image.height)
+
+
 def _assert_text_controls_rendered(
     root: QWidget,
     screenshot: Path,
@@ -1916,14 +1939,8 @@ def _assert_text_controls_rendered(
                 )
             scale_x = grayscale.width / max(root.width(), 1)
             scale_y = grayscale.height / max(root.height(), 1)
-            control_bounds = (
-                max(round(top_left.x() * scale_x), 0),
-                max(round(top_left.y() * scale_y), 0),
-                min(round((top_left.x() + control.width()) * scale_x), grayscale.width),
-                min(
-                    round((top_left.y() + control.height()) * scale_y),
-                    grayscale.height,
-                ),
+            control_bounds = _clipped_control_bounds(
+                top_left, control, grayscale, scale_x, scale_y
             )
             _assert_region_has_no_unpainted_block(
                 screenshot,
@@ -1942,22 +1959,7 @@ def _assert_text_controls_rendered(
                     raise RuntimeError(
                         f"{surface_name} control is outside {screenshot.name}: {name}."
                     )
-                region = grayscale.crop(bounds)
-                histogram = region.histogram()
-                background = max(range(256), key=histogram.__getitem__)
-                painted_columns = [
-                    x
-                    for x in range(region.width)
-                    if any(
-                        abs(cast(int, region.getpixel((x, y))) - background) >= 18
-                        for y in range(region.height)
-                    )
-                ]
-                painted_span = (
-                    painted_columns[-1] - painted_columns[0] + 1
-                    if painted_columns
-                    else 0
-                )
+                painted_span = _painted_text_span(grayscale.crop(bounds))
                 expected_pixel_width = expected_width * scale_x
                 minimum_span = max(int(expected_pixel_width * 0.55), 3)
                 if painted_span < minimum_span:
@@ -1985,56 +1987,38 @@ def _label_text_line_probes(
     metrics = label.fontMetrics()
     horizontal_alignment = label.alignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
     vertical_alignment = label.alignment() & Qt.AlignmentFlag.AlignVertical_Mask
-    if not label.wordWrap():
+    line_sizes: list[tuple[int, int]] = []
+    if label.wordWrap():
+        layout = QTextLayout(text, label.font())
+        options = QTextOption()
+        options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(options)
+        layout.beginLayout()
+        try:
+            while (line := layout.createLine()).isValid():
+                line.setLineWidth(float(content_rect.width()))
+                line_sizes.append(
+                    (
+                        max(ceil(line.naturalTextWidth()), 1),
+                        max(ceil(line.height()), metrics.height()),
+                    )
+                )
+        finally:
+            layout.endLayout()
+        if not line_sizes:
+            raise RuntimeError(f"{surface_name} label has no text layout lines.")
+    else:
         text_width = max(metrics.horizontalAdvance(text), 1)
-        line_height = max(metrics.height(), 1)
-        name = label.objectName() or f"QLabel({text!r})"
         if text_width > content_rect.width():
+            name = label.objectName() or f"QLabel({text!r})"
             raise RuntimeError(
                 f"{surface_name} label text is horizontally clipped: {name} "
                 f"needs {text_width}px, has {content_rect.width()}px."
             )
-        if line_height > content_rect.height():
-            raise RuntimeError(
-                f"{surface_name} label text is vertically clipped: {name} "
-                f"needs {line_height}px, has {content_rect.height()}px."
-            )
-        if horizontal_alignment == Qt.AlignmentFlag.AlignRight:
-            local_x = content_rect.x() + content_rect.width() - text_width
-        elif horizontal_alignment == Qt.AlignmentFlag.AlignHCenter:
-            local_x = content_rect.x() + (content_rect.width() - text_width) // 2
-        else:
-            local_x = content_rect.x()
-        if vertical_alignment == Qt.AlignmentFlag.AlignBottom:
-            local_y = content_rect.y() + content_rect.height() - line_height
-        elif vertical_alignment == Qt.AlignmentFlag.AlignTop:
-            local_y = content_rect.y()
-        else:
-            local_y = content_rect.y() + (content_rect.height() - line_height) // 2
-        probe = QRect(local_x - 3, local_y - 3, text_width + 6, line_height + 6)
-        return [(probe.intersected(content_rect), text_width)]
+        line_sizes.append((text_width, max(metrics.height(), 1)))
 
-    layout = QTextLayout(text, label.font())
-    options = QTextOption()
-    options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-    layout.setTextOption(options)
-    layout.beginLayout()
-    lines = []
-    try:
-        while True:
-            line = layout.createLine()
-            if not line.isValid():
-                break
-            line.setLineWidth(float(content_rect.width()))
-            lines.append(line)
-    finally:
-        layout.endLayout()
-    if not lines:
-        raise RuntimeError(f"{surface_name} label has no text layout lines.")
-
-    line_heights = [max(ceil(line.height()), metrics.height()) for line in lines]
-    required_height = sum(line_heights)
-    if label.wordWrap() and required_height > content_rect.height():
+    required_height = sum(height for _, height in line_sizes)
+    if required_height > content_rect.height():
         name = label.objectName() or f"QLabel({text!r})"
         raise RuntimeError(
             f"{surface_name} label text is vertically clipped: {name} "
@@ -2049,9 +2033,7 @@ def _label_text_line_probes(
         local_y = content_rect.y() + (content_rect.height() - required_height) // 2
 
     probes: list[tuple[QRect, int]] = []
-    for line, line_height in zip(lines, line_heights, strict=True):
-        natural_width = line.naturalTextWidth()
-        text_width = max(ceil(natural_width), 1)
+    for text_width, line_height in line_sizes:
         if horizontal_alignment == Qt.AlignmentFlag.AlignRight:
             local_x = content_rect.x() + content_rect.width() - text_width
         elif horizontal_alignment == Qt.AlignmentFlag.AlignHCenter:
@@ -2124,18 +2106,7 @@ def _assert_combo_text_rendered(
                 grayscale.height,
             ),
         )
-        region = grayscale.crop(bounds)
-        histogram = region.histogram()
-        background = max(range(256), key=histogram.__getitem__)
-        columns = [
-            x
-            for x in range(region.width)
-            if any(
-                abs(cast(int, region.getpixel((x, y))) - background) >= 18
-                for y in range(region.height)
-            )
-        ]
-        painted_span = columns[-1] - columns[0] + 1 if columns else 0
+        painted_span = _painted_text_span(grayscale.crop(bounds))
         if painted_span < max(int(expected_width * scale_x * 0.55), 3):
             raise RuntimeError(
                 f"{surface_name} was not fully rendered in {screenshot.name}."
@@ -2460,17 +2431,8 @@ def _assert_widget_regions_painted(
             if not control.isVisible():
                 continue
             top_left = control.mapTo(root, QPoint(0, 0))
-            bounds = (
-                max(round(top_left.x() * scale_x), 0),
-                max(round(top_left.y() * scale_y), 0),
-                min(
-                    round((top_left.x() + control.width()) * scale_x),
-                    grayscale.width,
-                ),
-                min(
-                    round((top_left.y() + control.height()) * scale_y),
-                    grayscale.height,
-                ),
+            bounds = _clipped_control_bounds(
+                top_left, control, grayscale, scale_x, scale_y
             )
             _assert_region_has_no_unpainted_block(
                 screenshot,
@@ -3222,7 +3184,7 @@ def _phase_tables(phase: dict[str, Any]) -> dict[str, Any]:
         "data_interpretation_review_and_import",
         "data_interpretation_reload_recipe",
     }:
-        expected = ("metadata", "file_pairing", "events")
+        expected: tuple[str, ...] = ("metadata", "file_pairing", "events")
     elif name in {
         "main_window_initial_state",
         "data_interpretation_apply",
@@ -3633,10 +3595,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
 
 def write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:
     """Write JSON and Markdown artifacts."""
-    (output_dir / JSON_ARTIFACT).write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
     (output_dir / MD_ARTIFACT).write_text(render_markdown(payload), encoding="utf-8")
 
 

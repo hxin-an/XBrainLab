@@ -31,6 +31,7 @@ from scripts.validation.capture_artifacts import (
     inspect_screenshot_artifact,
     qt_physical_dimension,
     replace_capture_directory,
+    write_capture_manifest,
 )
 from scripts.validation.chatpanel_capture_contract import (
     DPI_CONTENT_REGIONS,
@@ -50,10 +51,13 @@ NARROW_CROP_SCREENSHOTS = (
     "responsive-320-idle.png",
     "narrow-message-content-boundaries.png",
 )
-SELECTED_SCREENSHOTS = (
-    *FULL_WINDOW_DOCK_SCREENSHOTS,
-    *NARROW_CROP_SCREENSHOTS,
-    *DPI_CONTENT_SCREENSHOTS,
+_SCREEN_GROUPS = {
+    "full_window_dock": FULL_WINDOW_DOCK_SCREENSHOTS,
+    "narrow_crops": NARROW_CROP_SCREENSHOTS,
+    "dpi_content": DPI_CONTENT_SCREENSHOTS,
+}
+SELECTED_SCREENSHOTS = tuple(
+    filename for names in _SCREEN_GROUPS.values() for filename in names
 )
 CLAIMS = (
     "The configured Linux Qt subprocess observed each required 100/125/150 percent scale.",
@@ -319,7 +323,6 @@ def validate_cross_scale_records(
                     _mapping(item)
                     for item in content
                     if _mapping(item).get("source_file") == filename
-                    or _mapping(item).get("file") == filename
                 ),
                 {},
             )
@@ -439,15 +442,10 @@ def run_dpi_gate(
                         "observed_screen_device_pixel_ratio"
                     ),
                     "source_fingerprint": capture_payload.get("source_fingerprint", ""),
-                    "full_window_dock": _surface_evidence(
-                        capture_payload, FULL_WINDOW_DOCK_SCREENSHOTS
-                    ),
-                    "narrow_crops": _surface_evidence(
-                        capture_payload, NARROW_CROP_SCREENSHOTS
-                    ),
-                    "dpi_content": _surface_evidence(
-                        capture_payload, DPI_CONTENT_SCREENSHOTS
-                    ),
+                    **{
+                        role: _surface_evidence(capture_payload, names)
+                        for role, names in _SCREEN_GROUPS.items()
+                    },
                     "selected_screenshots": retained,
                     "subprocess_returncode": completed.returncode,
                 }
@@ -462,6 +460,8 @@ def run_dpi_gate(
             f"cross-scale: {failure}"
             for failure in validate_cross_scale_records(records)
         )
+        if sys.platform != "linux":
+            failures.append("ChatPanel DPI evidence requires Linux Qt offscreen.")
         if selected_scales != REQUIRED_QT_SCALE_FACTORS:
             failures.append(
                 "required DPI scales must be exactly 100, 125, and 150 percent"
@@ -513,16 +513,38 @@ def run_dpi_gate(
         if not manifest_ok and manifest_reason not in payload["failures"]:
             payload["status"] = "failed"
             payload["failures"].append(manifest_reason)
-        (publication_dir / MANIFEST_NAME).write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        write_capture_manifest(publication_dir / MANIFEST_NAME, payload)
         (publication_dir / "README.md").write_text(
             _render_readme(payload),
             encoding="utf-8",
         )
         replace_capture_directory(publication_dir, output_dir)
     return payload
+
+
+def _retained_surface_failure(
+    record: Mapping[str, Any], scale: float, screenshots: Mapping[str, Any]
+) -> str:
+    for role, names in _SCREEN_GROUPS.items():
+        entries = list(map(_mapping, _sequence(record.get(role))))
+        if [entry.get("source_file") for entry in entries] != list(names):
+            return f"DPI {role} evidence inventory is incomplete."
+        for name, entry in zip(names, entries, strict=True):
+            image = _mapping(screenshots.get(f"scale-{dpi_scale_label(scale)}-{name}"))
+            if image.get("dimensions") != entry.get("pixel_size"):
+                return f"DPI {name} dimensions do not match the retained image."
+            if image.get("sha256") != entry.get("image_sha256"):
+                return f"DPI {name} fingerprint does not match the retained image."
+            if role == "dpi_content":
+                failures = _validate_dpi_content_record(
+                    filename=name,
+                    width=DPI_CONTENT_WIDTHS[names.index(name)],
+                    record=entry,
+                    observed_dpr=float(record["observed_screen_device_pixel_ratio"]),
+                )
+                if failures:
+                    return failures[0]
+    return ""
 
 
 def validate_dpi_manifest(
@@ -533,7 +555,7 @@ def validate_dpi_manifest(
     current_source_identity: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Reject incomplete, stale, or tampered DPI evidence."""
-    if payload.get("status") != "passed" or payload.get("failures") != []:
+    if not capture_passed(payload):
         return False, "DPI capture did not pass."
     if (
         payload.get("schema_version") != 2
@@ -554,7 +576,11 @@ def validate_dpi_manifest(
     environment = _mapping(payload.get("capture_environment"))
     scope = _mapping(payload.get("capture_scope"))
     if (
-        environment.get("qt_platform") != "offscreen"
+        environment.get("platform") != "linux"
+        or environment.get("qt_platform") != "offscreen"
+        or environment.get("scale_variable") != "QT_SCALE_FACTOR"
+        or environment.get("selected_scales") != list(REQUIRED_QT_SCALE_FACTORS)
+        or scope.get("required_scales") != list(REQUIRED_QT_SCALE_FACTORS)
         or environment.get("required_scales") != list(REQUIRED_QT_SCALE_FACTORS)
         or environment.get("full_window_dock_surfaces")
         != list(FULL_WINDOW_DOCK_SCREENSHOTS)
@@ -564,7 +590,10 @@ def validate_dpi_manifest(
         or scope.get("selected_scales") != list(REQUIRED_QT_SCALE_FACTORS)
     ):
         return False, "DPI environment, scale, or viewport contract is incomplete."
-    if payload.get("claims") != list(CLAIMS):
+    if (
+        payload.get("claims") != list(CLAIMS)
+        or payload.get("claim_boundary") != CLAIM_BOUNDARY
+    ):
         return False, "DPI claims are missing or unsupported."
     if payload.get("limitations") != list(LIMITATIONS):
         return False, "DPI limitations are missing or unsupported."
@@ -590,39 +619,14 @@ def validate_dpi_manifest(
                 False,
                 f"DPI capture status or scale observation failed at {scale:g}.",
             )
-        for role, names in (
-            ("full_window_dock", FULL_WINDOW_DOCK_SCREENSHOTS),
-            ("narrow_crops", NARROW_CROP_SCREENSHOTS),
-            ("dpi_content", DPI_CONTENT_SCREENSHOTS),
+        if (
+            record.get("source_fingerprint")
+            != payload["source_identity"]["source_digest"]
         ):
-            entries = list(map(_mapping, _sequence(record.get(role))))
-            if [entry.get("source_file") for entry in entries] != list(names):
-                return False, f"DPI {role} evidence inventory is incomplete."
-            for name, entry in zip(names, entries, strict=True):
-                image = _mapping(
-                    screenshots.get(f"scale-{dpi_scale_label(scale)}-{name}")
-                )
-                if image.get("dimensions") != entry.get("pixel_size"):
-                    return (
-                        False,
-                        f"DPI {name} dimensions do not match the retained image.",
-                    )
-                if role == "dpi_content":
-                    if image.get("sha256") != entry.get("image_sha256"):
-                        return (
-                            False,
-                            f"DPI {name} fingerprint does not match the retained image.",
-                        )
-                    failures = _validate_dpi_content_record(
-                        filename=name,
-                        width=DPI_CONTENT_WIDTHS[names.index(name)],
-                        record=entry,
-                        observed_dpr=float(
-                            record["observed_screen_device_pixel_ratio"]
-                        ),
-                    )
-                    if failures:
-                        return False, failures[0]
+            return False, f"DPI capture at {scale:g} used a different source."
+        reason = _retained_surface_failure(record, scale, screenshots)
+        if reason:
+            return False, reason
     if failures := validate_cross_scale_records(list(map(_mapping, records))):
         return False, failures[0]
 

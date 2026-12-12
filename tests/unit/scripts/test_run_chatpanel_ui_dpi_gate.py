@@ -253,22 +253,21 @@ def test_scale_payload_requires_message_error_and_confirmation_at_every_width() 
 
 
 def test_cross_scale_gate_rejects_identical_capture_fingerprints() -> None:
-    records = []
-    for scale in REQUIRED_QT_SCALE_FACTORS:
-        payload = _payload(configured=f"{scale:g}", observed=scale)
-        content = [
-            copy.deepcopy(screen)
-            for screen in payload["screens"]
-            if screen["file"] in DPI_CONTENT_SCREENSHOTS
-        ]
-        records.append({"scale": scale, "dpi_content": content})
-    for record in records:
-        for screen in record["dpi_content"]:
-            screen["image_sha256"] = f"{screen['logical_size'][0]:064x}"
+    records = [
+        {
+            "scale": scale,
+            "dpi_content": [
+                {"source_file": name, "image_sha256": f"{index:064x}"}
+                for index, name in enumerate(DPI_CONTENT_SCREENSHOTS)
+            ],
+        }
+        for scale in REQUIRED_QT_SCALE_FACTORS
+    ]
 
     failures = validate_cross_scale_records(records)
 
-    assert any("fingerprint" in failure for failure in failures)
+    assert len(failures) == len(DPI_CONTENT_SCREENSHOTS)
+    assert all("fingerprint did not change" in failure for failure in failures)
 
 
 @pytest.mark.parametrize(
@@ -287,25 +286,26 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
 ) -> None:
     def fake_capture(*, scale: float, output_dir: Path):
         payload = _payload(configured=f"{scale:g}", observed=scale)
+        payload["source_fingerprint"] = source_identity["source_digest"]
         output_dir.mkdir(parents=True)
         for index, filename in enumerate(SELECTED_SCREENSHOTS):
             screen = next(
-                (item for item in payload["screens"] if item.get("file") == filename),
-                None,
+                item
+                for item in (
+                    *payload["screens"],
+                    payload["first_paint_320_contract"]["real_dock"],
+                )
+                if item["file"] == filename
             )
-            size = (
-                tuple(screen["pixel_size"])
-                if screen is not None
-                else (round(1024 * scale), round(760 * scale))
-            )
+            size = tuple(screen["pixel_size"])
             color = (35 + round(scale * 20), 70 + index, 105)
             path = output_dir / filename
             Image.new("RGB", size, color).save(path)
-            if screen is not None:
-                screen["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            screen["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         return subprocess.CompletedProcess([], 0, "", ""), payload
 
     monkeypatch.setattr(dpi_gate, "_run_scale_capture", fake_capture)
+    monkeypatch.setattr(dpi_gate.sys, "platform", "linux")
     source_identity = _source_identity()
     monkeypatch.setattr(
         dpi_gate,
@@ -358,6 +358,7 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
 
     for field, replacement, reason_text in (
         ("status", "failed", "status"),
+        ("source_fingerprint", "0" * 64, "source"),
         ("configured_qt_scale_factor", "nan", "scale"),
         ("dpi_content", [{}] * len(DPI_CONTENT_SCREENSHOTS), "inventory"),
     ):
@@ -368,8 +369,20 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
         )
         assert not ok and reason_text in reason.lower()
 
+    for role, index in (
+        ("full_window_dock", 0),
+        ("full_window_dock", 1),
+        ("narrow_crops", 0),
+        ("dpi_content", 0),
+    ):
+        tampered = copy.deepcopy(result)
+        tampered["records"][0][role][index]["image_sha256"] = "0" * 64
+        ok, reason = validate_dpi_manifest(
+            tampered, output_dir=output_dir, current_source_identity=source_identity
+        )
+        assert not ok and "fingerprint" in reason.lower(), (role, index)
+
     for field, replacement, reason_text in (
-        ("image_sha256", "0" * 64, "fingerprint"),
         ("pixel_size", [1, 1], "dimensions"),
         ("message_kinds", [], "message"),
     ):
@@ -379,6 +392,21 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
             tampered, output_dir=output_dir, current_source_identity=source_identity
         )
         assert not ok and reason_text in reason.lower()
+
+    for key, field, value in (
+        ("capture_environment", "platform", "win32"),
+        ("capture_environment", "selected_scales", [1.0]),
+        ("capture_scope", "required_scales", []),
+        ("capture_environment", "scale_variable", "OTHER"),
+        (None, "claim_boundary", "approved by humans"),
+    ):
+        tampered = copy.deepcopy(result)
+        target = tampered if key is None else tampered[key]
+        target[field] = value
+        ok, _ = validate_dpi_manifest(
+            tampered, output_dir=output_dir, current_source_identity=source_identity
+        )
+        assert not ok, field
 
     first = output_dir / next(iter(result["screenshots"]))
     first.write_bytes(b"tampered")

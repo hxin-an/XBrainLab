@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import json
 import logging
 import math
 import os
@@ -16,6 +15,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import Counter
 from contextlib import nullcontext, suppress
 from io import BytesIO
 from pathlib import Path
@@ -52,6 +52,7 @@ from scripts.validation.capture_artifacts import (
     image_is_nearly_black,
     qt_reference_image,
     validate_source_identity,
+    write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
@@ -2044,7 +2045,7 @@ def _capture_matplotlib_window(
         print("Matplotlib canvas is not owned by a visible Qt layout.", file=sys.stderr)
         return 3
 
-    scroll_positions = ()
+    scroll_positions: tuple[tuple[QScrollBar, int], ...] = ()
     if isinstance(owner, QScrollArea):
         viewport = owner.viewport()
         horizontal = owner.horizontalScrollBar()
@@ -2301,6 +2302,18 @@ def _remove_previous_visualization_screenshots(output_dir: Path) -> None:
         path.unlink()
 
 
+def _empty_region_evidence(reason: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "reason": reason,
+        "unique_color_count": 0,
+        "dominant_color_fraction": 1.0,
+        "chromatic_fraction": 0.0,
+        "near_black_fraction": 1.0,
+        "sentinel_fraction": 0.0,
+    }
+
+
 def _screenshot_region_evidence(
     source_image: Path | Image.Image,
     logical_rect: dict[str, Any],
@@ -2310,30 +2323,14 @@ def _screenshot_region_evidence(
     allow_sparse_foreground: bool = False,
 ) -> dict[str, Any]:
     """Measure whether a widget's screenshot region contains visible content."""
-    from collections import Counter
-
     if isinstance(source_image, Path) and not source_image.is_file():
-        return {
-            "ok": False,
-            "reason": "screenshot file is missing",
-            "unique_color_count": 0,
-            "dominant_color_fraction": 1.0,
-            "chromatic_fraction": 0.0,
-            "near_black_fraction": 1.0,
-            "sentinel_fraction": 0.0,
-        }
+        return _empty_region_evidence("screenshot file is missing")
     logical_width = int(window_size.get("width") or 0)
     logical_height = int(window_size.get("height") or 0)
     if logical_width <= 0 or logical_height <= 0 or logical_rect.get("ok") is False:
-        return {
-            "ok": False,
-            "reason": logical_rect.get("reason") or "region geometry is invalid",
-            "unique_color_count": 0,
-            "dominant_color_fraction": 1.0,
-            "chromatic_fraction": 0.0,
-            "near_black_fraction": 1.0,
-            "sentinel_fraction": 0.0,
-        }
+        return _empty_region_evidence(
+            logical_rect.get("reason") or "region geometry is invalid"
+        )
 
     with (
         Image.open(source_image)
@@ -2354,42 +2351,22 @@ def _screenshot_region_evidence(
             round((int(logical_rect["y"]) + int(logical_rect["height"])) * scale_y),
         )
         if right <= left or bottom <= top:
-            return {
-                "ok": False,
-                "reason": "region falls outside the captured window",
-                "unique_color_count": 0,
-                "dominant_color_fraction": 1.0,
-                "chromatic_fraction": 0.0,
-                "near_black_fraction": 1.0,
-                "sentinel_fraction": 0.0,
-            }
+            return _empty_region_evidence("region falls outside the captured window")
         crop = image.crop((left, top, right, bottom))
-        pixels = list(iter_unpack("BBB", crop.tobytes()))
-
-    colors = Counter(pixels)
-    pixel_count = len(pixels)
+        colors = _rgb_counts(crop)
+        pixel_count = crop.width * crop.height
     unique_color_count = len(colors)
     dominant_color_fraction = max(colors.values(), default=pixel_count) / pixel_count
     chromatic_fraction = (
         sum(
-            1
-            for red, green, blue in pixels
+            count
+            for (red, green, blue), count in colors.items()
             if max(red, green, blue) - min(red, green, blue) >= 12
         )
         / pixel_count
     )
-    near_black_fraction = (
-        sum(1 for red, green, blue in pixels if max(red, green, blue) <= 8)
-        / pixel_count
-    )
-    sentinel_fraction = (
-        sum(
-            1
-            for red, green, blue in pixels
-            if red >= 250 and green <= 5 and blue >= 250
-        )
-        / pixel_count
-    )
+    near_black_fraction = _near_black_fraction(colors)
+    sentinel_fraction = _sentinel_fraction(colors)
     minimum_unique_colors = 2 if allow_sparse_foreground else 16
     visually_empty = (
         unique_color_count < minimum_unique_colors
@@ -2452,25 +2429,22 @@ def _main_window_shell_repaint_evidence(image: Image.Image) -> tuple[bool, list[
             or metrics["luminance_range"] < 12.0
         ):
             failed.append(name)
-    if _sentinel_fraction(image) > 0.001:
+    if _sentinel_fraction(_rgb_counts(image)) > 0.001:
         failed.append("unpainted capture pixels")
     return not failed, failed
 
 
-def _shell_region_metrics(image: Any) -> dict[str, float]:
+def _shell_region_metrics(image: Image.Image) -> dict[str, float]:
     """Measure whether a dark-theme shell region contains painted controls/text."""
-    from collections import Counter
-
-    pixels = list(image.get_flattened_data())
-    if not pixels:
+    colors = _rgb_counts(image)
+    if not colors:
         return {
             "near_black_fraction": 1.0,
             "entropy_bits": 0.0,
             "contrast_fraction": 0.0,
             "luminance_range": 0.0,
         }
-    colors = Counter(pixels)
-    pixel_count = len(pixels)
+    pixel_count = colors.total()
     dominant_color, _ = colors.most_common(1)[0]
     entropy_bits = -sum(
         (count / pixel_count) * math.log2(count / pixel_count)
@@ -2478,8 +2452,8 @@ def _shell_region_metrics(image: Any) -> dict[str, float]:
     )
     contrast_fraction = (
         sum(
-            1
-            for pixel in pixels
+            count
+            for pixel, count in colors.items()
             if max(
                 abs(channel - base)
                 for channel, base in zip(pixel, dominant_color, strict=True)
@@ -2489,32 +2463,32 @@ def _shell_region_metrics(image: Any) -> dict[str, float]:
         / pixel_count
     )
     luminances = [
-        0.2126 * red + 0.7152 * green + 0.0722 * blue for red, green, blue in pixels
+        0.2126 * red + 0.7152 * green + 0.0722 * blue for red, green, blue in colors
     ]
     return {
-        "near_black_fraction": _near_black_fraction(image),
+        "near_black_fraction": _near_black_fraction(colors),
         "entropy_bits": entropy_bits,
         "contrast_fraction": contrast_fraction,
         "luminance_range": max(luminances) - min(luminances),
     }
 
 
-def _near_black_fraction(image: Any) -> float:
-    pixels = list(image.get_flattened_data())
-    if not pixels:
-        return 1.0
-    count = sum(1 for red, green, blue in pixels if max(red, green, blue) <= 8)
-    return count / len(pixels)
+def _rgb_counts(image: Image.Image) -> Counter[tuple[int, int, int]]:
+    """Count RGB triples without retaining a Python tuple for every pixel."""
+    return Counter(iter_unpack("BBB", image.tobytes()))
 
 
-def _sentinel_fraction(image: Any) -> float:
-    pixels = list(image.get_flattened_data())
-    if not pixels:
-        return 1.0
+def _near_black_fraction(colors: Counter[tuple[int, int, int]]) -> float:
+    return sum(count for rgb, count in colors.items() if max(rgb) <= 8) / colors.total()
+
+
+def _sentinel_fraction(colors: Counter[tuple[int, int, int]]) -> float:
     count = sum(
-        1 for red, green, blue in pixels if red >= 250 and green <= 5 and blue >= 250
+        pixels
+        for (red, green, blue), pixels in colors.items()
+        if red >= 250 and green <= 5 and blue >= 250
     )
-    return count / len(pixels)
+    return count / colors.total()
 
 
 def _artifact_path(path: Path) -> str:
@@ -2822,10 +2796,7 @@ def _section(payload: dict[str, Any], key: str) -> dict[str, Any]:
 
 def _write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:
     payload = stable_artifact_payload(payload)
-    (output_dir / JSON_ARTIFACT).write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
     (output_dir / MD_ARTIFACT).write_text(render_markdown(payload), encoding="utf-8")
 
 

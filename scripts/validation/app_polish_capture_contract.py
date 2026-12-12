@@ -464,6 +464,8 @@ def validate_source_bound_screenshot(
                 False,
                 f"{artifact_name} screenshot metadata/hash mismatch: {filename} ({field}).",
             )
+    if not observed["readable"] or observed["format"] != "PNG":
+        return False, f"{artifact_name} screenshot must be a readable PNG: {filename}."
     dimensions = metadata.get("dimensions")
     if not (
         isinstance(dimensions, list)

@@ -1327,53 +1327,59 @@ def test_validate_visualization_payload_requires_each_render_tab(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("field", "invalid_value", "expected_reason"),
+    ("tab", "field", "invalid_value", "expected_reason"),
     [
-        ("render_settled", False, "capture timeout"),
-        ("axes_count", 0, "rendered axes"),
-        ("image_count", 0, "rendered image"),
+        ("Saliency Map", "render_settled", False, "capture timeout"),
+        ("Saliency Map", "axes_count", 0, "rendered axes"),
+        ("Saliency Map", "image_count", 0, "rendered image"),
+        ("Saliency Map", "screenshot_sha256", "0" * 64, "SHA-256"),
+        (
+            "Spectrogram",
+            "screenshot_region",
+            {
+                "ok": False,
+                "reason": "plot region is visually empty",
+                "unique_color_count": 1,
+                "dominant_color_fraction": 1.0,
+            },
+            "visually empty",
+        ),
+        (
+            "Spectrogram",
+            "explanation_context",
+            "Grouped by true class label · Mean across evaluated epochs",
+            "scientific context",
+        ),
+        (
+            "Spectrogram",
+            "artist_layout",
+            {
+                "ok": False,
+                "reason": "axes 0 extends beyond the canvas",
+                "clipped_axes": [0],
+            },
+            "extends beyond the canvas",
+        ),
+        (
+            "Topographic Map",
+            "artist_layout",
+            {"ok": True, "right_margin_pixels": 1.0},
+            "colorbar",
+        ),
     ],
 )
-def test_validate_visualization_payload_rejects_unfinished_or_empty_render(
-    tmp_path, field, invalid_value, expected_reason
+def test_validate_visualization_payload_rejects_invalid_tab_evidence(
+    tmp_path, tab, field, invalid_value, expected_reason
 ):
     payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0][field] = invalid_value
+    render = next(item for item in payload["renders"] if item["tab"] == tab)
+    render[field] = invalid_value
 
     ok, reason = validate_visualization_render_payload(payload)
 
     assert ok is False
-    assert "Saliency Map" in reason
+    assert tab in reason
     assert expected_reason in reason
-
-
-def test_validate_visualization_payload_rejects_blank_render_region(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["screenshot_region"] = {
-        "ok": False,
-        "reason": "plot region is visually empty",
-        "unique_color_count": 1,
-        "dominant_color_fraction": 1.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "visually empty" in reason
-
-
-def test_validate_visualization_payload_rejects_stale_explanation_context(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["explanation_context"] = (
-        "Grouped by true class label · Mean across evaluated epochs"
-    )
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "scientific context" in reason
 
 
 @pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
@@ -1432,35 +1438,6 @@ def test_validate_visualization_payload_rejects_duplicate_tab_capture(tmp_path):
 
     assert ok is False
     assert "identical screenshot" in reason
-
-
-def test_validate_visualization_payload_rejects_clipped_matplotlib_artist(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["artist_layout"] = {
-        "ok": False,
-        "reason": "axes 0 extends beyond the canvas",
-        "clipped_axes": [0],
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "extends beyond the canvas" in reason
-
-
-def test_validate_visualization_payload_rejects_tight_topomap_colorbar(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["artist_layout"] = {
-        "ok": True,
-        "right_margin_pixels": 1.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
-    assert "colorbar" in reason
 
 
 def test_validate_visualization_payload_requires_3d_blocked_reason(tmp_path):
@@ -1951,17 +1928,6 @@ def test_saved_render_rejects_corrupt_image_even_when_digest_matches(tmp_path):
     assert "could not read the PNG" in reason
 
 
-def test_validate_visualization_payload_rejects_screenshot_digest_mismatch(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0]["screenshot_sha256"] = "0" * 64
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Saliency Map" in reason
-    assert "SHA-256" in reason
-
-
 def test_validate_screenshot_rejects_partially_black_main_window_shell(tmp_path):
     path = tmp_path / "partially-black.png"
     image = Image.new("RGB", (800, 800), (30, 30, 30))
@@ -2006,6 +1972,24 @@ def test_validate_screenshot_accepts_painted_dark_theme_shell(tmp_path):
 
     assert ok is True
     assert reason == ""
+
+
+def test_screenshot_region_fractions_count_pixels_not_distinct_colors():
+    image = Image.new("RGB", (10, 10), "white")
+    image.paste((0, 0, 0), (0, 0, 2, 10))
+    image.paste((255, 0, 255), (2, 0, 5, 10))
+    image.paste((15, 45, 92), (5, 0, 9, 10))
+    evidence = _screenshot_region_evidence(
+        image,
+        {"ok": True, "x": 0, "y": 0, "width": 10, "height": 10},
+        window_size={"width": 10, "height": 10},
+        require_chromatic_content=True,
+    )
+    assert evidence["near_black_fraction"] == 0.2
+    assert evidence["sentinel_fraction"] == 0.3
+    assert evidence["dominant_color_fraction"] == 0.4
+    assert evidence["chromatic_fraction"] == 0.7
+    assert evidence["unique_color_count"] == 4
 
 
 def test_screenshot_region_evidence_rejects_flat_canvas(tmp_path):

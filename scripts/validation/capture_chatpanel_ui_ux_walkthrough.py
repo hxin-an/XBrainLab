@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import inspect
-import json
 import os
 import sys
 import time
@@ -61,8 +60,11 @@ from PyQt6.QtWidgets import (
 import XBrainLab
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    inspect_screenshot_artifact,
     qt_physical_dimension,
+    qt_reference_image,
     validate_source_identity,
+    write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.chatpanel_capture_contract import (
@@ -202,8 +204,10 @@ class _FirstPaintProbe(QObject):
         self.paint_event_count = 0
         self.evidence: dict[str, Any] | None = None
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() is QEvent.Type.Paint:
+    def eventFilter(  # noqa: N802
+        self, watched: QObject | None, event: QEvent | None
+    ) -> bool:
+        if event is not None and event.type() is QEvent.Type.Paint:
             self.paint_event_count += 1
             if self.evidence is None:
                 self.evidence = self._collect()
@@ -274,7 +278,7 @@ class _AssistantSettingsCaptureLifecycle(QObject):
     def __init__(self) -> None:
         super().__init__()
         self.idle = True
-        self.active_target = None
+        self.active_target: ModelDownloadTarget | None = None
         self.inspection_requests: list[ModelStatusInspectionRequest] = []
 
     def request_model_inspection(
@@ -1069,12 +1073,11 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
             }
         )
 
-    runtime_actions = [
+    visible_actions = [
         " ".join(str(button.property("assistantFullLabel") or button.text()).split())
         for button in (panel.retry_runtime_btn, panel.setup_btn)
         if button.isVisibleTo(panel.runtime_state_widget)
     ]
-    visible_actions = runtime_actions
     panel_geometry = _panel_relative_geometry(panel)
     placeholder = human_evidence.assistant_composer_placeholder_evidence(panel)
     text_overflow = human_evidence._assistant_text_overflow(panel)
@@ -1185,8 +1188,7 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
             or confirmation["title"] == spec.expected_confirmation_title
         ),
         "expected_confirmation_values_present": all(
-            value in confirmation["values"]
-            for value in spec.expected_confirmation_values
+            value in confirmation_values for value in spec.expected_confirmation_values
         ),
         "expected_confirmation_actions_present": (
             not spec.expected_confirmation_actions
@@ -1357,10 +1359,7 @@ def _capture_immediate_widget_frame(
 ) -> dict[str, Any]:
     """Save a widget-grab frame without a settle/retry loop."""
     pixmap = widget.grab()
-    if pixmap.isNull() or not pixmap.save(str(output_path)):
-        raise RuntimeError(f"Could not save immediate frame {output_path}.")
-    with Image.open(output_path) as rendered:
-        normalized = rendered.convert("RGB")
+    with qt_reference_image(pixmap) as normalized:
         normalized.save(output_path, format="PNG")
         pixel_size = list(normalized.size)
     required_regions = _scaled_child_regions(
@@ -2561,21 +2560,25 @@ def _screenshot_failures(
     directory: Path, record: dict[str, Any], label: str, *, settings: bool = False
 ) -> list[str]:
     screenshot = directory / str(record.get("file") or "")
-    if not screenshot.is_file():
+    observed = inspect_screenshot_artifact(screenshot)
+    if not observed["exists"]:
         return [
             f"{label}: screenshot is missing"
             if settings
             else f"{label}: screenshot file is missing"
         ]
-    if (
-        record.get("image_sha256")
-        != hashlib.sha256(screenshot.read_bytes()).hexdigest()
-    ):
+    if record.get("image_sha256") != observed["sha256"]:
         return [
             f"{label}: screenshot hash is stale"
             if settings
             else f"{label}: screenshot hash does not match the file"
         ]
+    if (
+        not observed["readable"]
+        or observed["format"] != "PNG"
+        or observed["dimensions"] != record.get("pixel_size")
+    ):
+        return [f"{label}: expected a readable PNG matching the recorded dimensions"]
     return []
 
 
@@ -2989,10 +2992,7 @@ def render_readme(payload: dict[str, Any]) -> str:
 
 
 def _write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:
-    (output_dir / JSON_ARTIFACT).write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
     (output_dir / README_ARTIFACT).write_text(
         render_readme(payload),
         encoding="utf-8",

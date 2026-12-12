@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import stat
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -112,7 +113,7 @@ def compare_ui_images(
     diff = ImageChops.difference(reference_rgb, candidate_rgb)
     mean_diff = sum(ImageStat.Stat(diff).mean) / 3
     diff_mask = diff.convert("L").point(
-        lambda value: 255 if value > PIXEL_DIFF_THRESHOLD else 0
+        [255 if value > PIXEL_DIFF_THRESHOLD else 0 for value in range(256)]
     )
     histogram = diff_mask.histogram()
     total_pixels = sum(histogram)
@@ -129,12 +130,71 @@ def compare_ui_images(
     }
 
 
+CLAIM_BOUNDARY = "Automated default-scale Qt comparison; not Windows human acceptance."
+
+
+def _capture_path_error(output: Path, reference: Path) -> str:
+    """Do not overwrite an approved reference or compare a frame to itself."""
+    try:
+        if output.resolve() in {REFERENCE_UI_DIR.resolve(), reference.resolve()}:
+            return "UI baseline output must be separate from the references."
+        for filename in EXPECTED_UI_ARTIFACTS:
+            frame = output / filename
+            for target in (frame, _first_frame_path(frame)):
+                try:
+                    info = target.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return f"UI baseline output must be an independent file: {target}"
+            approved = reference / filename
+            if frame.exists() and approved.exists() and frame.samefile(approved):
+                return f"UI baseline output aliases its reference: {filename}"
+    except (OSError, RuntimeError) as exc:
+        return f"Cannot verify independent UI capture paths: {exc}"
+    return ""
+
+
+def _first_frame_path(frame: Path) -> Path:
+    return frame.with_name(f".{frame.stem}-frame-1.png")
+
+
+def _is_default_environment(value: object) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    ratio = value.get("device_pixel_ratio")
+    return (
+        type(ratio) in (int, float)
+        and ratio == 1.0
+        and all(
+            isinstance(value.get(key), str) and value[key].strip()
+            for key in ("platform_system", "qt_platform", "qt_style")
+        )
+    )
+
+
+def _frame_comparisons(
+    output_dir: Path, reference_dir: Path
+) -> dict[str, dict[str, float | str]]:
+    comparisons: dict[str, dict[str, float | str]] = {}
+    for filename in EXPECTED_UI_ARTIFACTS:
+        status, metrics = compare_ui_images(
+            reference_dir / filename,
+            output_dir / filename,
+        )
+        comparisons[filename] = {"status": status, **metrics}
+    return comparisons
+
+
 def validate_ui_artifacts(
     artifacts_dir: Path,
     *,
     reference_dir: Path = REFERENCE_UI_DIR,
+    expected_comparisons: Mapping[str, object] | None = None,
 ) -> tuple[str, str]:
     """Fail closed on missing, unusable, or visually drifted baseline frames."""
+    if reason := _capture_path_error(artifacts_dir, reference_dir):
+        return "fail", reason
     missing = [
         name for name in EXPECTED_UI_ARTIFACTS if not (artifacts_dir / name).is_file()
     ]
@@ -153,12 +213,9 @@ def validate_ui_artifacts(
 
     mismatches: list[str] = []
     matched_metrics: list[tuple[float, float]] = []
-    for filename in EXPECTED_UI_ARTIFACTS:
-        status, metrics = compare_ui_images(
-            reference_dir / filename,
-            artifacts_dir / filename,
-        )
-        if status != "pass":
+    comparisons = _frame_comparisons(artifacts_dir, reference_dir)
+    for filename, metrics in comparisons.items():
+        if metrics["status"] != "pass":
             if metrics.get("reason") == "size mismatch":
                 mismatches.append(
                     f"{filename} (size {metrics['candidate_size']} vs ref "
@@ -175,6 +232,8 @@ def validate_ui_artifacts(
         )
     if mismatches:
         return "fail", f"UI baseline drift: {', '.join(mismatches[:3])}"
+    if expected_comparisons is not None and comparisons != expected_comparisons:
+        return "fail", "UI baseline comparison measurements disagree with the images."
     max_mean = max((mean for mean, _ratio in matched_metrics), default=0.0)
     max_changed = max((ratio for _mean, ratio in matched_metrics), default=0.0)
     return (
@@ -204,13 +263,7 @@ def build_ui_baseline_evidence(
     shutdown: Mapping[str, object],
 ) -> dict[str, object]:
     """Build exact-source evidence only after candidate/reference comparison passes."""
-    comparisons: dict[str, dict[str, float | str]] = {}
-    for filename in EXPECTED_UI_ARTIFACTS:
-        status, metrics = compare_ui_images(
-            reference_dir / filename,
-            output_dir / filename,
-        )
-        comparisons[filename] = {"status": status, **metrics}
+    comparisons = _frame_comparisons(output_dir, reference_dir)
     return {
         "schema_version": SCHEMA_VERSION,
         "artifact_type": ARTIFACT_TYPE,
@@ -230,9 +283,7 @@ def build_ui_baseline_evidence(
         "comparisons": comparisons,
         "passed": all(item.get("status") == "pass" for item in comparisons.values())
         and _shutdown_evidence_is_clean(shutdown),
-        "claim_boundary": (
-            "Automated default-scale Qt comparison; not Windows human acceptance."
-        ),
+        "claim_boundary": CLAIM_BOUNDARY,
     }
 
 
@@ -260,6 +311,13 @@ def validate_ui_baseline_evidence(
     )
     if not ok:
         return ok, reason
+    if payload.get("claim_boundary") != CLAIM_BOUNDARY or not _is_default_environment(
+        payload.get("capture_environment")
+    ):
+        return (
+            False,
+            "Missing or invalid default-scale UI capture environment or claim.",
+        )
     if not _shutdown_evidence_is_clean(payload.get("shutdown")):
         return False, "UI baseline did not publish a clean terminal shutdown."
     if payload.get("expected_artifacts") != list(EXPECTED_UI_ARTIFACTS):
@@ -270,23 +328,19 @@ def validate_ui_baseline_evidence(
             EXPECTED_UI_ARTIFACTS
         ):
             return False, f"UI baseline {key} inventory is incomplete."
-        for filename in EXPECTED_UI_ARTIFACTS:
-            recorded = records.get(filename)
-            observed = inspect_screenshot_artifact(root / filename)
-            if isinstance(recorded, Mapping):
-                observed["path"] = filename
-            if recorded != observed:
+        for filename, observed in _artifact_manifest(root).items():
+            if records[filename] != observed:
                 return False, f"UI baseline {key} changed: {filename}."
-    status, summary = validate_ui_artifacts(output_dir, reference_dir=reference_dir)
+            if not observed["readable"] or observed["format"] != "PNG":
+                return False, f"UI baseline {key} requires a readable PNG: {filename}."
+    comparisons = payload.get("comparisons")
+    if not isinstance(comparisons, Mapping):
+        return False, "UI baseline comparison receipt is incomplete."
+    status, summary = validate_ui_artifacts(
+        output_dir, reference_dir=reference_dir, expected_comparisons=comparisons
+    )
     if status != "pass":
         return False, summary
-    comparisons = payload.get("comparisons")
-    if not isinstance(comparisons, Mapping) or any(
-        not isinstance(comparisons.get(filename), Mapping)
-        or comparisons[filename].get("status") != "pass"
-        for filename in EXPECTED_UI_ARTIFACTS
-    ):
-        return False, "UI baseline comparison receipt is incomplete."
     if payload.get("passed") is not True:
         return False, "UI baseline evidence is not marked passed."
     return True, summary
@@ -453,7 +507,7 @@ def capture_window(
         app.processEvents()
 
         step_output = output_path.parent / filename
-        first_frame = step_output.with_name(f".{step_output.stem}-frame-1.png")
+        first_frame = _first_frame_path(step_output)
         result["code"] = _capture_window_frame(window, first_frame)
         if result["code"] != 0:
             first_frame.unlink(missing_ok=True)
@@ -596,6 +650,9 @@ def main(argv: list[str] | None = None) -> int:
         print(reason, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
 
+    if reason := _capture_path_error(output_dir, reference_dir):
+        print(reason, file=sys.stderr)
+        return 1
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / MANIFEST_NAME).unlink(missing_ok=True)
     source_at_start = collect_source_identity(ROOT, refresh=True)
@@ -614,12 +671,16 @@ def main(argv: list[str] | None = None) -> int:
             print(summary, file=sys.stderr)
             return 7
         screen = app.primaryScreen()
+        style = app.style()
+        if style is None:
+            print("Qt did not provide an application style.", file=sys.stderr)
+            return 7
         evidence = build_ui_baseline_evidence(
             output_dir=output_dir,
             reference_dir=reference_dir,
             source_identity=source_at_end,
             qt_platform=QApplication.platformName(),
-            qt_style=app.style().objectName(),
+            qt_style=style.objectName(),
             device_pixel_ratio=(
                 screen.devicePixelRatio() if screen is not None else 0.0
             ),

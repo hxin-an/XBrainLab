@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from PIL import Image
 
+from scripts.validation import capture_ui_baseline as baseline
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
 )
@@ -128,7 +129,7 @@ def test_consecutive_frame_gate_rejects_partial_repaint(tmp_path):
     assert _validate_consecutive_frames(first, second) == 5
 
 
-def test_baseline_evidence_binds_candidate_references_and_source(tmp_path):
+def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monkeypatch):
     candidate_dir = tmp_path / "candidate"
     reference_dir = tmp_path / "references"
     candidate_dir.mkdir()
@@ -167,6 +168,43 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path):
 
     assert ok, reason
     assert payload["passed"] is True
+
+    for update in (
+        {"claim_boundary": "Approved by humans"},
+        {"capture_environment": None},
+        {
+            "capture_environment": {
+                **payload["capture_environment"],
+                "device_pixel_ratio": 1.5,
+            }
+        },
+    ):
+        ok, _ = validate_ui_baseline_evidence(
+            {**payload, **update},
+            output_dir=candidate_dir,
+            reference_dir=reference_dir,
+            current_source_identity=source_identity,
+        )
+        assert not ok
+
+    ok, _ = validate_ui_baseline_evidence(
+        payload,
+        output_dir=reference_dir,
+        reference_dir=reference_dir,
+        current_source_identity=source_identity,
+    )
+    assert not ok
+
+    for metric in ("mean_diff", "changed_ratio"):
+        with monkeypatch.context() as patch:
+            patch.setitem(payload["comparisons"][EXPECTED_UI_ARTIFACTS[0]], metric, 0.5)
+            ok, reason = validate_ui_baseline_evidence(
+                payload,
+                output_dir=candidate_dir,
+                reference_dir=reference_dir,
+                current_source_identity=source_identity,
+            )
+            assert not ok and "comparison" in reason, metric
 
     Image.new("RGB", (24, 16), (200, 20, 20)).save(
         reference_dir / EXPECTED_UI_ARTIFACTS[0]
@@ -327,3 +365,35 @@ def test_compare_ui_images_detects_visual_drift(tmp_path: Path):
     assert status == "fail"
     assert isinstance(metrics["mean_diff"], float)
     assert metrics["mean_diff"] > 0
+
+
+@pytest.mark.parametrize("overlap", ["same", "hardlink", "temporary", "approved"])
+def test_capture_refuses_reference_alias_before_any_write(
+    tmp_path, monkeypatch, overlap
+):
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    output = reference if overlap == "same" else tmp_path / "output"
+    output.mkdir(exist_ok=True)
+    approved = output if overlap == "approved" else reference
+    monkeypatch.setattr(baseline, "REFERENCE_UI_DIR", approved)
+    name = EXPECTED_UI_ARTIFACTS[0]
+    frame = reference / name
+    frame.write_bytes(b"approved")
+    if overlap == "hardlink":
+        (output / name).hardlink_to(frame)
+    if overlap == "temporary":
+        (output / f".{frame.stem}-frame-1.png").hardlink_to(frame)
+    manifest = output / baseline.MANIFEST_NAME
+    manifest.write_bytes(b"previous")
+
+    def reject_capture(*args, **kwargs):
+        pytest.fail("Capture started before checking for overlapping inputs")
+
+    monkeypatch.setattr(baseline, "collect_source_identity", reject_capture)
+    assert (
+        baseline.main(["--output-dir", str(output), "--reference-dir", str(reference)])
+        != 0
+    )
+    assert manifest.read_bytes() == b"previous"
+    assert frame.read_bytes() == b"approved"

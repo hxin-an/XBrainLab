@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 from pathlib import Path
 
@@ -461,6 +462,14 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
                 bad_value,
                 failures,
             )
+
+    # A matching digest alone cannot establish the PNG dimensions or encoding.
+    screenshot = tmp_path / screen["file"]
+    for image_format, size in (("PNG", (1, 2)), ("BMP", tuple(screen["pixel_size"]))):
+        Image.new("RGB", size).save(screenshot, format=image_format)
+        screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
+        failures = validate_payload(report, current_source_identity=source_identity)
+        assert any("PNG" in reason for reason in failures), (image_format, failures)
 
     (tmp_path / screen["file"]).write_bytes(b"tampered screenshot")
     failures = validate_payload(report, current_source_identity=source_identity)
