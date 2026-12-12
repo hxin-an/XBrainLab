@@ -10,7 +10,10 @@ from typing import Any, cast
 import numpy as np
 
 from XBrainLab.backend.evaluation.metrics import per_class_metrics
-from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.saliency.methods import (
+    SALIENCY_METHOD_STORE_NAMES,
+    has_saliency_data,
+)
 
 from ...saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
@@ -72,13 +75,6 @@ def _readonly_array_view(canonical: np.ndarray) -> np.ndarray:
         dtype=canonical.dtype,
         buffer=canonical.base,
     )
-
-
-def _has_items(value: Any) -> bool:
-    try:
-        return len(value) > 0
-    except TypeError:
-        return False
 
 
 def _decode_eval_artifact(
@@ -355,7 +351,7 @@ class EvalRecord:
             self.saliency_method_parameters = {
                 method: {}
                 for method, store in self._saliency_stores().items()
-                if _has_items(store)
+                if has_saliency_data(store)
             }
         if (
             not _from_artifact
@@ -394,7 +390,7 @@ class EvalRecord:
     def has_saliency_data(self) -> bool:
         """Return whether any attribution method contains class results."""
         return any(
-            _has_items(store)
+            has_saliency_data(store)
             for store in (
                 self.gradient,
                 self.gradient_input,

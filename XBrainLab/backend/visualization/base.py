@@ -10,6 +10,7 @@ from matplotlib import pyplot as plt
 from matplotlib.figure import Figure
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
+from XBrainLab.backend.saliency.methods import has_saliency_data
 
 
 @dataclass(frozen=True)
@@ -246,7 +247,7 @@ class Visualizer:
         missing_labels: list[str] = []
         for identity in identities:
             saliency = saliency_store[identity.saliency_key]
-            if not self._has_saliency_data(saliency):
+            if not has_saliency_data(saliency):
                 if self.render_data.selected_subject_id is None:
                     missing_labels.append(identity.display_name)
                 continue
@@ -269,10 +270,3 @@ class Visualizer:
                 f"not {saliency_name}."
             )
         return self.render_data.saliency_by_class
-
-    @staticmethod
-    def _has_saliency_data(saliency) -> bool:
-        try:
-            return len(saliency) > 0
-        except TypeError:
-            return False

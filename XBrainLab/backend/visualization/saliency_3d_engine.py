@@ -11,10 +11,11 @@ import numpy as np
 import pyvista as pv
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
+from XBrainLab.backend.saliency.methods import has_saliency_data
 from XBrainLab.backend.utils.logger import logger
 
 from .base import SaliencyClassIdentity, resolve_saliency_class_identities
-from .saliency_semantics import saliency_color_scale
+from .saliency_semantics import mean_saliency_over_trials, saliency_color_scale
 
 
 @dataclass(frozen=True)
@@ -258,17 +259,13 @@ class Saliency3DEngine:
             class_items=render_data.class_map,
         )
         saliency_raw = np.asarray(saliency_store[label_key])
-        if not self._has_saliency_data(saliency_raw):
+        if not has_saliency_data(saliency_raw):
             raise KeyError(
                 "No saliency samples are available for EEG event "
                 f"{selected_event_name!r}. Select another trained class or "
                 "regenerate saliency after training.",
             )
-        if absolute:
-            saliency_raw = np.abs(saliency_raw)
-        # Preserve the previous float64 accumulator without first duplicating
-        # the complete epoch tensor as float64.
-        saliency = saliency_raw.mean(axis=0, dtype=np.float64)
+        saliency = mean_saliency_over_trials(saliency_raw, absolute=absolute)
 
         ch_pos = render_data.get_montage_position()
         electrode = render_data.get_channel_names()
@@ -447,7 +444,7 @@ class Saliency3DEngine:
             )
         if matches:
             resolved_key = matches[0].saliency_key
-            if Saliency3DEngine._has_saliency_data(saliency_store[resolved_key]):
+            if has_saliency_data(saliency_store[resolved_key]):
                 return resolved_key
             raise KeyError(
                 f"No saliency for selected class {selected_event_name!r}. "
@@ -483,13 +480,6 @@ class Saliency3DEngine:
             return list(range(len(saliency_store)))
         except TypeError:
             return []
-
-    @staticmethod
-    def _has_saliency_data(value) -> bool:
-        try:
-            return len(value) > 0
-        except TypeError:
-            return False
 
     def update_scalars(self, sample_index, neighbor=3):
         """Update scalar values on the saliency cap for a given time point.
