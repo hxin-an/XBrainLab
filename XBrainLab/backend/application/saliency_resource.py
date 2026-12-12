@@ -34,6 +34,7 @@ from .resource_guard import (
     ResourcePreflightResult,
     model_activation_factor,
     read_optional_resource_input,
+    training_gpu_index,
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
@@ -187,7 +188,11 @@ def estimate_saliency_resources(
         )
     includes_cpu_work = any(bool(option.use_cpu) for option in execution_options)
     gpu_indices = sorted(
-        {_gpu_index(option) or 0 for option in execution_options if not option.use_cpu}
+        {
+            training_gpu_index(option) or 0
+            for option in execution_options
+            if not option.use_cpu
+        }
     )
     uses_cpu = not gpu_indices
     model_estimate = _estimate_model_memory(
@@ -686,14 +691,6 @@ def _mask_count(
             f"{label} split for dataset {dataset_index + 1}."
         )
     return count
-
-
-def _gpu_index(option: Any) -> int | None:
-    value = getattr(option, "gpu_idx", None)
-    try:
-        return None if value is None else int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _optional_non_negative_int(value: Any) -> int | None:

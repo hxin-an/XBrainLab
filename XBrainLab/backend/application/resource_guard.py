@@ -1002,7 +1002,7 @@ class ResourceChecker:
         }
         # Preserve cancellation after the RAM query without repeating estimation.
         owned_work_checkpoint("Training preview model parameters ready")
-        gpu_idx = _gpu_index(training_option)
+        gpu_idx = training_gpu_index(training_option)
         vram = ResourceChecker.get_gpu_vram_status(gpu_idx)
         if vram.get("available_bytes") is None:
             reason = str(vram.get("reason") or "gpu_memory_unavailable")
@@ -1085,7 +1085,7 @@ def check_training_resource_preflight(
             vram_result.required_memory_bytes or 0
         ),
         "available_vram_bytes": vram_result.available_memory_bytes,
-        "gpu_index": _gpu_index(training_option),
+        "gpu_index": training_gpu_index(training_option),
         "uses_cpu": _uses_cpu(training_option),
     }
     return ResourcePreflightResult.from_checks(diagnostics, dataset_result, vram_result)
@@ -1677,7 +1677,7 @@ def _gpu_memory_unavailable_message(reason: str, gpu_idx: int | None) -> str:
 
 
 def _gpu_index_from_device(device: str) -> int | None:
-    """Return the selected CUDA index, with bare ``cuda`` mapped to device zero."""
+    """Return an explicit CUDA index, leaving device discovery to the checker."""
     prefix, separator, raw_index = str(device or "").partition(":")
     if prefix != "cuda" or not separator:
         return None
@@ -1692,12 +1692,10 @@ def _torch_module() -> Any:
 
 
 def _uses_cpu(option: Any) -> bool:
-    if option is None:
-        return True
     return bool(getattr(option, "use_cpu", True))
 
 
-def _gpu_index(option: Any) -> int | None:
+def training_gpu_index(option: Any) -> int | None:
     value = getattr(option, "gpu_idx", None)
     try:
         return None if value is None else int(value)

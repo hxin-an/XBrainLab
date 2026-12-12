@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import cached_property
 from threading import Lock, RLock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -191,6 +191,7 @@ _UNRECOGNIZED_COMMAND_NAME = "unsupported_command"
 _TRAINING_RESTART_SAFETY_WAIT_SECONDS = 2.0
 _SYNCHRONOUS_BACKGROUND_WAIT_SECONDS = 300.0
 _CONTEXT_READ_LOCK_WAIT_SECONDS = 0.1
+_Preparation = TypeVar("_Preparation")
 
 
 class ApplicationService(Observable):
@@ -1511,7 +1512,7 @@ class ApplicationService(Observable):
                 owned_work_checkpoint("Waiting for product command admission")
                 result = self._execute_command(
                     command,
-                    expected_publication_generation=(expected_publication_generation),
+                    expected_publication_generation=expected_publication_generation,
                     reviewed_preprocess_boundary=reviewed_preprocess_boundary,
                 )
             except OwnedOperationCancelledError:
@@ -2022,7 +2023,7 @@ class ApplicationService(Observable):
             return (
                 self._execute_preprocess_two_phase(
                     cast(PreprocessCommand | CreateEpochCommand, command),
-                    expected_publication_generation=(expected_publication_generation),
+                    expected_publication_generation=expected_publication_generation,
                     reviewed_preprocess_boundary=reviewed_preprocess_boundary,
                 ),
                 None,
@@ -2039,7 +2040,7 @@ class ApplicationService(Observable):
             return (
                 self._execute_interpretation_discovery_two_phase(
                     command,
-                    expected_publication_generation=(expected_publication_generation),
+                    expected_publication_generation=expected_publication_generation,
                 ),
                 None,
             )
@@ -2047,7 +2048,7 @@ class ApplicationService(Observable):
             return (
                 self._execute_apply_interpretation_two_phase(
                     command,
-                    expected_publication_generation=(expected_publication_generation),
+                    expected_publication_generation=expected_publication_generation,
                     reviewed_revision=reviewed_interpretation_revision,
                 ),
                 None,
@@ -2059,11 +2060,19 @@ class ApplicationService(Observable):
             return (
                 self._execute_evaluation_summary_two_phase(
                     command,
-                    expected_publication_generation=(expected_publication_generation),
+                    expected_publication_generation=expected_publication_generation,
                 ),
                 None,
             )
 
+        return self._execute_with_training_lifecycle(
+            command, expected_publication_generation
+        )
+
+    def _execute_with_training_lifecycle(
+        self, command: Command, expected_publication_generation: int | None
+    ) -> tuple[CommandResult, Callable[[], None] | None]:
+        """Serialize training startup and deliver completion outside the lock."""
         train_command = command if isinstance(command, TrainCommand) else None
         synchronous_train = train_command is not None and not train_command.interactive
         lifecycle_boundary = (
@@ -2322,6 +2331,116 @@ class ApplicationService(Observable):
             },
         )
 
+    def _begin_preparation(
+        self,
+        command: Command,
+        expected_generation: int | None,
+        begin: Callable[[PreparedCommandBoundary], _Preparation],
+        *,
+        reviewed_revision: int | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
+    ) -> _Preparation | CommandResult:
+        """Capture the verified inputs under the lock before any detached EEG work."""
+        rejection = self._prepared_command_shutdown_rejection(command)
+        if rejection is not None:
+            return rejection
+        publication = self._committed_view_publication()
+        if expected_generation is not None:
+            rejection = self._expected_publication_rejection(
+                command, expected_generation, publication
+            )
+            if rejection is not None:
+                if isinstance(command, ApplyInterpretationCommand):
+                    allowed = self._is_reviewed_montage_transition(
+                        publication, expected_generation, reviewed_revision
+                    )
+                elif isinstance(command, (PreprocessCommand, CreateEpochCommand)):
+                    allowed = self._reviewed_channel_selection_boundary_matches(
+                        command,
+                        expected_generation=expected_generation,
+                        reviewed_boundary=reviewed_preprocess_boundary,
+                        publication=publication,
+                    )
+                else:
+                    allowed = False
+                if not allowed:
+                    return rejection
+
+        name = command_name(command)
+        try:
+            before = self.get_state()
+        except Exception as exc:
+            return self._state_read_failure_result(name.value, exc)
+        if not publication.usable or publication.state != before:
+            return self._stale_preparation_start(command, publication)
+        try:
+            self._ensure_command_allowed(command, before)
+            return begin(
+                PreparedCommandBoundary(
+                    publication_generation=publication.generation,
+                    publication_revision=publication.revision,
+                    state=before,
+                )
+            )
+        except Exception as exc:
+            return self._handler_failure_result(name, before, publication, exc)
+
+    def _stale_preparation_start(
+        self, command: Command, publication: ApplicationViewPublication
+    ) -> CommandResult:
+        name = command_name(command)
+        if isinstance(command, ApplyInterpretationCommand):
+            message = (
+                "Application state changed before Data Import could start. "
+                "Review the current interpretation and retry."
+            )
+            return CommandResult.failure_result(
+                command_name=name.value,
+                message=message,
+                state=publication.state,
+                changed_state=ChangedState(),
+                error_type=ErrorType.PRECONDITION,
+                recoverable=True,
+                error_message=message,
+                diagnostics={
+                    "stale_prepared_interpretation_apply": True,
+                    "state_preserved": True,
+                },
+            )
+        if isinstance(command, (PreprocessCommand, CreateEpochCommand)):
+            diagnostic = "stale_prepared_preprocess"
+            message = (
+                "Application state changed before EEG preprocessing could "
+                "start. Review the current data and retry."
+            )
+        else:
+            diagnostic = "stale_prepared_interpretation_discovery"
+            message = (
+                "Application state changed before Data Import discovery "
+                "could start. Review the current workflow and retry."
+            )
+        return self._stale_prepared_result(
+            name=name,
+            diagnostic=diagnostic,
+            publication=publication,
+            expected_generation=publication.generation,
+            expected_revision=publication.revision,
+            message=message,
+        )
+
+    def _prepared_commit_state(
+        self, command: Command
+    ) -> tuple[ApplicationStateSnapshot, ApplicationViewPublication] | CommandResult:
+        """Read current state before checking the operation-specific commit boundary."""
+        rejection = self._prepared_command_shutdown_rejection(command)
+        if rejection is not None:
+            return rejection
+        try:
+            state = self.get_state()
+        except Exception as exc:
+            return self._state_read_failure_result(command_name(command).value, exc)
+        return state, self._committed_view_publication()
+
     def _execute_interpretation_discovery_two_phase(
         self,
         command: (
@@ -2337,50 +2456,15 @@ class ApplicationService(Observable):
         name = command_name(command)
         with self._command_lock:
             owned_work_checkpoint("Preparing selected EEG data")
-            rejection = self._prepared_command_shutdown_rejection(command)
-            if rejection is not None:
-                return rejection
-            publication = self._committed_view_publication()
-            rejection = self._expected_publication_rejection(
+            plan = self._begin_preparation(
                 command,
                 expected_publication_generation,
-                publication,
+                lambda boundary: self.interpretation.begin_interpretation_discovery(
+                    command, application_boundary=boundary
+                ),
             )
-            if rejection is not None:
-                return rejection
-            try:
-                before = self.get_state()
-            except Exception as exc:
-                return self._state_read_failure_result(name.value, exc)
-            if not publication.usable or publication.state != before:
-                return self._stale_prepared_result(
-                    name=name,
-                    diagnostic="stale_prepared_interpretation_discovery",
-                    publication=publication,
-                    expected_generation=publication.generation,
-                    expected_revision=publication.revision,
-                    message=(
-                        "Application state changed before Data Import discovery "
-                        "could start. Review the current workflow and retry."
-                    ),
-                )
-            try:
-                self._ensure_command_allowed(command, before)
-                plan = self.interpretation.begin_interpretation_discovery(
-                    command,
-                    application_boundary=PreparedCommandBoundary(
-                        publication_generation=publication.generation,
-                        publication_revision=publication.revision,
-                        state=before,
-                    ),
-                )
-            except Exception as exc:
-                return self._handler_failure_result(
-                    name,
-                    before,
-                    publication,
-                    exc,
-                )
+            if isinstance(plan, CommandResult):
+                return plan
 
         try:
             prepared = self.interpretation.prepare_interpretation_discovery(plan)
@@ -2396,14 +2480,10 @@ class ApplicationService(Observable):
 
         with self._command_lock:
             owned_work_checkpoint("Checking selected EEG data")
-            rejection = self._prepared_command_shutdown_rejection(command)
-            if rejection is not None:
-                return rejection
-            try:
-                current_state = self.get_state()
-            except Exception as exc:
-                return self._state_read_failure_result(name.value, exc)
-            current_publication = self._committed_view_publication()
+            current = self._prepared_commit_state(command)
+            if isinstance(current, CommandResult):
+                return current
+            current_state, current_publication = current
             if not self._interpretation_discovery_boundary_matches(
                 plan,
                 current_state=current_state,
@@ -2610,61 +2690,16 @@ class ApplicationService(Observable):
         name = CommandName.APPLY_INTERPRETATION
         with self._command_lock:
             owned_work_checkpoint("Preparing reviewed EEG import")
-            rejection = self._prepared_command_shutdown_rejection(command)
-            if rejection is not None:
-                return rejection
-            publication = self._committed_view_publication()
-            if expected_publication_generation is not None:
-                rejection = self._expected_publication_rejection(
-                    command,
-                    expected_publication_generation,
-                    publication,
-                )
-                if rejection is not None and not self._is_reviewed_montage_transition(
-                    publication,
-                    expected_publication_generation,
-                    reviewed_revision,
-                ):
-                    return rejection
-            try:
-                before = self.get_state()
-            except Exception as exc:
-                return self._state_read_failure_result(name.value, exc)
-            if not publication.usable or publication.state != before:
-                message = (
-                    "Application state changed before Data Import could start. "
-                    "Review the current interpretation and retry."
-                )
-                return CommandResult.failure_result(
-                    command_name=name.value,
-                    message=message,
-                    state=publication.state,
-                    changed_state=ChangedState(),
-                    error_type=ErrorType.PRECONDITION,
-                    recoverable=True,
-                    error_message=message,
-                    diagnostics={
-                        "stale_prepared_interpretation_apply": True,
-                        "state_preserved": True,
-                    },
-                )
-            try:
-                self._ensure_command_allowed(command, before)
-                plan = self.interpretation.begin_apply_interpretation(
-                    command,
-                    application_boundary=PreparedCommandBoundary(
-                        publication_generation=publication.generation,
-                        publication_revision=publication.revision,
-                        state=before,
-                    ),
-                )
-            except Exception as exc:
-                return self._handler_failure_result(
-                    name,
-                    before,
-                    publication,
-                    exc,
-                )
+            plan = self._begin_preparation(
+                command,
+                expected_publication_generation,
+                lambda boundary: self.interpretation.begin_apply_interpretation(
+                    command, application_boundary=boundary
+                ),
+                reviewed_revision=reviewed_revision,
+            )
+            if isinstance(plan, CommandResult):
+                return plan
 
         try:
             prepared = self.interpretation.prepare_apply_interpretation(plan)
@@ -2679,14 +2714,10 @@ class ApplicationService(Observable):
 
         with self._command_lock:
             owned_work_checkpoint("Admitting prepared interpretation apply")
-            rejection = self._prepared_command_shutdown_rejection(command)
-            if rejection is not None:
-                return rejection
-            try:
-                current_state = self.get_state()
-            except Exception as exc:
-                return self._state_read_failure_result(name.value, exc)
-            current_publication = self._committed_view_publication()
+            current = self._prepared_commit_state(command)
+            if isinstance(current, CommandResult):
+                return current
+            current_state, current_publication = current
             boundary = plan.application
             if (
                 not current_publication.usable
@@ -2766,58 +2797,16 @@ class ApplicationService(Observable):
         name = command_name(command)
         with self._command_lock:
             owned_work_checkpoint("Admitting EEG preprocessing")
-            rejection = self._prepared_command_shutdown_rejection(command)
-            if rejection is not None:
-                return rejection
-            publication = self._committed_view_publication()
-            if expected_publication_generation is not None:
-                rejection = self._expected_publication_rejection(
-                    command,
-                    expected_publication_generation,
-                    publication,
-                )
-                if rejection is not None and not (
-                    self._reviewed_channel_selection_boundary_matches(
-                        command,
-                        expected_generation=expected_publication_generation,
-                        reviewed_boundary=reviewed_preprocess_boundary,
-                        publication=publication,
-                    )
-                ):
-                    return rejection
-            try:
-                before = self.get_state()
-            except Exception as exc:
-                return self._state_read_failure_result(name.value, exc)
-            if not publication.usable or publication.state != before:
-                return self._stale_prepared_result(
-                    name=name,
-                    diagnostic="stale_prepared_preprocess",
-                    publication=publication,
-                    expected_generation=publication.generation,
-                    expected_revision=publication.revision,
-                    message=(
-                        "Application state changed before EEG preprocessing could "
-                        "start. Review the current data and retry."
-                    ),
-                )
-            try:
-                self._ensure_command_allowed(command, before)
-                plan = self.preprocess_commands.begin_prepared_command(
-                    command,
-                    application_boundary=PreparedCommandBoundary(
-                        publication_generation=publication.generation,
-                        publication_revision=publication.revision,
-                        state=before,
-                    ),
-                )
-            except Exception as exc:
-                return self._handler_failure_result(
-                    name,
-                    before,
-                    publication,
-                    exc,
-                )
+            plan = self._begin_preparation(
+                command,
+                expected_publication_generation,
+                lambda boundary: self.preprocess_commands.begin_prepared_command(
+                    command, application_boundary=boundary
+                ),
+                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
+            )
+            if isinstance(plan, CommandResult):
+                return plan
 
         try:
             prepared = self.preprocess_commands.prepare_command(plan)
@@ -2833,14 +2822,10 @@ class ApplicationService(Observable):
 
         with self._command_lock:
             owned_work_checkpoint("Admitting prepared EEG preprocessing")
-            rejection = self._prepared_command_shutdown_rejection(command)
-            if rejection is not None:
-                return rejection
-            try:
-                current_state = self.get_state()
-            except Exception as exc:
-                return self._state_read_failure_result(name.value, exc)
-            current_publication = self._committed_view_publication()
+            current = self._prepared_commit_state(command)
+            if isinstance(current, CommandResult):
+                return current
+            current_state, current_publication = current
             if not self._preprocess_application_boundary_matches(
                 plan,
                 current_state=current_state,

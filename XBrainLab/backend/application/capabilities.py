@@ -169,24 +169,13 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         else ["Preview an interpretation candidate before validation."],
         decision_boundary="semantic_validation",
     )
-    apply_reasons: list[str] = []
-    if not interpretation.has_validation_decision:
-        apply_reasons.append("Validate an interpretation before applying it.")
-    if interpretation.validation_decision == "blocked":
-        apply_reasons.append("Interpretation is blocked.")
-        apply_reasons.extend(interpretation.blocked_reasons)
-    apply_reasons.extend(_raw_edit_blockers(state))
-    if (
-        interpretation.has_applied_interpretation
-        and not interpretation.has_pending_candidate
-    ):
-        apply_reasons.append("Interpretation has already been applied.")
+    raw_edit_reasons = _raw_edit_blockers(state)
     apply_needs_confirmation = (
         interpretation.pending_confirmation or active_dataset.has_raw_data
     )
     add(
         CommandName.APPLY_INTERPRETATION,
-        apply_reasons,
+        _interpretation_apply_blockers(state, raw_edit_reasons),
         can_auto_execute=not apply_needs_confirmation,
         requires_confirmation=apply_needs_confirmation,
         decision_boundary="semantic_apply"
@@ -210,100 +199,44 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         decision_boundary="recipe_reload_preview",
     )
 
-    raw_edit_reasons = _raw_edit_blockers(state)
-    add(
-        CommandName.UPDATE_METADATA,
-        _requires_raw(state, "Load raw data before updating metadata.")
-        + raw_edit_reasons,
-    )
-    add(
-        CommandName.APPLY_SMART_PARSE,
-        _requires_raw(state, "Load raw data before applying smart parse.")
-        + raw_edit_reasons,
-    )
-    add(
-        CommandName.REMOVE_FILES,
-        _requires_raw(state, "Load raw data before removing files.") + raw_edit_reasons,
-    )
+    for edit, message in (
+        (CommandName.UPDATE_METADATA, "Load raw data before updating metadata."),
+        (CommandName.APPLY_SMART_PARSE, "Load raw data before applying smart parse."),
+        (CommandName.REMOVE_FILES, "Load raw data before removing files."),
+    ):
+        add(edit, _requires_raw(state, message) + raw_edit_reasons)
 
-    preprocess_reasons = []
-    if not active_dataset.has_raw_data:
-        preprocess_reasons.append("Load raw data before preprocessing.")
+    preprocess_reasons = _requires_raw(state, "Load raw data before preprocessing.")
+    epoch_reasons = _requires_raw(state, "Load raw data before creating EEG epochs.")
     if active_dataset.has_epoch_data or active_dataset.has_datasets:
         preprocess_reasons.append(
             "Reset the session before changing preprocessing after EEG epochs "
             "are created or dataset generation."
         )
-    add(CommandName.PREPROCESS, preprocess_reasons)
-
-    epoch_reasons = []
-    if not active_dataset.has_raw_data:
-        epoch_reasons.append("Load raw data before creating EEG epochs.")
-    if active_dataset.has_epoch_data or active_dataset.has_datasets:
         epoch_reasons.append(
             "Reset the session before recreating EEG epochs for the active dataset."
         )
-    epoch_reasons.extend(_epoch_context_blockers(state))
-    add(CommandName.CREATE_EPOCH, epoch_reasons)
+    add(CommandName.PREPROCESS, preprocess_reasons)
+    add(CommandName.CREATE_EPOCH, epoch_reasons + _epoch_context_blockers(state))
 
-    dataset_reasons = []
-    if not _has_usable_epoch_payload(state):
-        dataset_reasons.append(
-            "Create EEG epochs before building the training dataset."
-        )
-    dataset_reasons.extend(_supervised_label_blockers(state))
-    if active_training.is_running:
-        dataset_reasons.append("Stop training before changing data splitting.")
-    add(CommandName.CONFIGURE_DATASET_SPLIT, dataset_reasons)
-
-    clear_dataset_reasons = []
-    if active_training.is_running:
-        clear_dataset_reasons.append(
-            "Stop training before clearing generated datasets.",
-        )
-    if (
-        not active_dataset.has_datasets
-        and not active_dataset.has_saved_split
-        and not state.dataset.generator_exists
-        and not active_training.has_trainer
-    ):
-        clear_dataset_reasons.append(
-            "No generated datasets or training plans to clear.",
-        )
-    clear_dataset_confirmation = not clear_dataset_reasons
+    label_blockers = _supervised_label_blockers(state)
+    add(CommandName.CONFIGURE_DATASET_SPLIT, _split_blockers(state, label_blockers))
+    clear_dataset_reasons = _clear_dataset_blockers(state)
     destructive(
         CommandName.CLEAR_DATASETS,
         clear_dataset_reasons,
-        clear_dataset_confirmation,
+        not clear_dataset_reasons,
         "destructive_dataset_cleanup",
     )
-
-    configure_reasons = []
-    if active_training.is_running:
-        configure_reasons.append(
-            "Stop training before changing training configuration."
-        )
-    add(CommandName.CONFIGURE_TRAINING, configure_reasons)
-
-    train_reasons = []
-    if active_training.is_running:
-        train_reasons.append("Training is already running.")
-    if not active_dataset.has_raw_data:
-        train_reasons.append("Load raw data before training.")
-    if not active_dataset.has_saved_split:
-        train_reasons.append(
-            "Save a valid data splitting specification before training."
-        )
-    train_reasons.extend(_supervised_label_blockers(state))
-    if not active_training.has_model:
-        train_reasons.append("Select a model before training.")
-    if not active_training.has_training_option:
-        train_reasons.append("Configure training options before training.")
-    train_reasons.extend(_dataset_split_blockers(state))
-    train_reasons.extend(_model_epoch_blockers(state))
+    add(
+        CommandName.CONFIGURE_TRAINING,
+        ["Stop training before changing training configuration."]
+        if active_training.is_running
+        else [],
+    )
     add(
         CommandName.TRAIN,
-        train_reasons,
+        _training_blockers(state, label_blockers),
         long_running=True,
         can_auto_execute=False,
         requires_confirmation=True,
@@ -349,52 +282,18 @@ def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy
         "destructive_training_history_cleanup",
     )
 
-    evaluate_reasons = []
-    if state.evaluation.total_plans == 0:
-        evaluate_reasons.append("Create a training plan before evaluating results.")
-    elif state.evaluation.finished_runs == 0:
-        evaluate_reasons.append(
-            "Complete at least one training run before evaluating results."
-        )
-    add(CommandName.EVALUATE, evaluate_reasons, stop_after_success=True)
-
-    visualize_reasons = []
-    if (
-        not active_dataset.has_epoch_data
-        and state.evaluation.finished_runs == 0
-        and not state.visualization.saliency_available
-    ):
-        visualize_reasons.append(
-            "Create EEG epochs, complete training, or configure saliency before "
-            "opening visualization views."
-        )
-    add(CommandName.VISUALIZE, visualize_reasons)
-
-    saliency_reasons = []
-    if not (
-        active_dataset.has_epoch_data
-        or active_dataset.has_datasets
-        or active_training.has_trainer
-        or (active_training.has_model and active_training.has_training_option)
-    ):
-        saliency_reasons.append(
-            "Create EEG epochs, build the training dataset, or select a model "
-            "and training settings before querying saliency readiness."
-        )
-    if active_training.is_running:
-        saliency_reasons.append(SALIENCY_TRAINING_ACTIVE_REASON)
-    add(CommandName.SALIENCY, saliency_reasons)
-
-    montage_reasons = []
-    if not active_dataset.has_raw_data:
-        montage_reasons.append("Load EEG data before configuring electrode layout.")
-    add(CommandName.APPLY_MONTAGE, montage_reasons)
-
+    add(CommandName.EVALUATE, _evaluation_blockers(state), stop_after_success=True)
+    add(CommandName.VISUALIZE, _visualization_blockers(state))
+    add(CommandName.SALIENCY, _saliency_blockers(state))
+    add(
+        CommandName.APPLY_MONTAGE,
+        _requires_raw(state, "Load EEG data before configuring electrode layout."),
+    )
     add(CommandName.QUERY_STATE, [])
 
-    reset_preprocess_reasons = []
-    if not active_dataset.has_raw_data:
-        reset_preprocess_reasons.append("Load raw data before resetting preprocessing.")
+    reset_preprocess_reasons = _requires_raw(
+        state, "Load raw data before resetting preprocessing."
+    )
     if active_training.is_running:
         reset_preprocess_reasons.append(
             "Stop training before resetting preprocessing.",
@@ -469,6 +368,122 @@ def _unreliable_state_reason(read_errors: list[str]) -> str:
     if read_errors:
         reason = f"{reason} ({read_errors[0]})"
     return reason
+
+
+def _interpretation_apply_blockers(
+    state: ApplicationStateSnapshot, raw_edit_reasons: list[str]
+) -> list[str]:
+    interpretation = state.interpretation
+    reasons: list[str] = []
+    if not interpretation.has_validation_decision:
+        reasons.append("Validate an interpretation before applying it.")
+    if interpretation.validation_decision == "blocked":
+        reasons.append("Interpretation is blocked.")
+        reasons.extend(interpretation.blocked_reasons)
+    reasons.extend(raw_edit_reasons)
+    if (
+        interpretation.has_applied_interpretation
+        and not interpretation.has_pending_candidate
+    ):
+        reasons.append("Interpretation has already been applied.")
+    return reasons
+
+
+def _split_blockers(
+    state: ApplicationStateSnapshot, label_blockers: list[str]
+) -> list[str]:
+    reasons = []
+    if not _has_usable_epoch_payload(state):
+        reasons.append("Create EEG epochs before building the training dataset.")
+    reasons.extend(label_blockers)
+    if state.active_training.is_running:
+        reasons.append("Stop training before changing data splitting.")
+    return reasons
+
+
+def _clear_dataset_blockers(state: ApplicationStateSnapshot) -> list[str]:
+    active_dataset = state.active_dataset
+    active_training = state.active_training
+    reasons = []
+    if active_training.is_running:
+        reasons.append(
+            "Stop training before clearing generated datasets.",
+        )
+    if (
+        not active_dataset.has_datasets
+        and not active_dataset.has_saved_split
+        and not state.dataset.generator_exists
+        and not active_training.has_trainer
+    ):
+        reasons.append(
+            "No generated datasets or training plans to clear.",
+        )
+    return reasons
+
+
+def _training_blockers(
+    state: ApplicationStateSnapshot, label_blockers: list[str]
+) -> list[str]:
+    active_dataset = state.active_dataset
+    active_training = state.active_training
+    reasons = []
+    if active_training.is_running:
+        reasons.append("Training is already running.")
+    if not active_dataset.has_raw_data:
+        reasons.append("Load raw data before training.")
+    if not active_dataset.has_saved_split:
+        reasons.append("Save a valid data splitting specification before training.")
+    reasons.extend(label_blockers)
+    if not active_training.has_model:
+        reasons.append("Select a model before training.")
+    if not active_training.has_training_option:
+        reasons.append("Configure training options before training.")
+    reasons.extend(_dataset_split_blockers(state))
+    reasons.extend(_model_epoch_blockers(state))
+    return reasons
+
+
+def _evaluation_blockers(state: ApplicationStateSnapshot) -> list[str]:
+    reasons = []
+    if state.evaluation.total_plans == 0:
+        reasons.append("Create a training plan before evaluating results.")
+    elif state.evaluation.finished_runs == 0:
+        reasons.append("Complete at least one training run before evaluating results.")
+    return reasons
+
+
+def _visualization_blockers(state: ApplicationStateSnapshot) -> list[str]:
+    reasons = []
+    if (
+        not state.active_dataset.has_epoch_data
+        and state.evaluation.finished_runs == 0
+        and not state.visualization.saliency_available
+    ):
+        reasons.append(
+            "Create EEG epochs, complete training, or configure saliency before "
+            "opening visualization views."
+        )
+    return reasons
+
+
+def _saliency_blockers(state: ApplicationStateSnapshot) -> list[str]:
+    reasons = []
+    if not (
+        state.active_dataset.has_epoch_data
+        or state.active_dataset.has_datasets
+        or state.active_training.has_trainer
+        or (
+            state.active_training.has_model
+            and state.active_training.has_training_option
+        )
+    ):
+        reasons.append(
+            "Create EEG epochs, build the training dataset, or select a model "
+            "and training settings before querying saliency readiness."
+        )
+    if state.active_training.is_running:
+        reasons.append(SALIENCY_TRAINING_ACTIVE_REASON)
+    return reasons
 
 
 def _requires_raw(

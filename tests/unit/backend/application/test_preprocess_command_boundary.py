@@ -78,8 +78,17 @@ def test_invalid_frequency_preserves_signal_and_history(command):
 
 
 @pytest.mark.parametrize("frequency", (50.0, 60.0))
-def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
+@pytest.mark.parametrize(
+    "operation, error_code",
+    [
+        (PreprocessOperation.NOTCH, "notch_frequency_at_or_above_nyquist"),
+        (PreprocessOperation.BANDPASS, "bandpass_high_frequency_at_or_above_nyquist"),
+    ],
+)
+def test_filter_at_or_above_lowest_source_nyquist_preserves_pipeline(
     frequency: float,
+    operation: PreprocessOperation,
+    error_code: str,
 ) -> None:
     study = Study()
     raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
@@ -92,12 +101,12 @@ def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
     service.preprocess.commit_prepared = commit_prepared
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NOTCH,
-            notch_freq=frequency,
-        )
+    command = (
+        PreprocessCommand(operation=operation, notch_freq=frequency)
+        if operation is PreprocessOperation.NOTCH
+        else PreprocessCommand(operation=operation, low_freq=1.0, high_freq=frequency)
     )
+    result = service.execute(command)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -110,7 +119,7 @@ def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     assert result.state.raw == before.state.raw
     assert result.state.preprocessed == before.state.preprocessed
     assert result.state.epoch == before.state.epoch
-    assert result.diagnostics["code"] == "notch_frequency_at_or_above_nyquist"
+    assert result.diagnostics["code"] == error_code
     assert result.diagnostics["requested_frequency"] == frequency
     assert result.diagnostics["sampling_rate"] == 100.0
     assert result.diagnostics["nyquist"] == 50.0
@@ -121,7 +130,23 @@ def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     assert raw.get_preprocess_history() == []
 
 
-def test_notch_below_lowest_source_nyquist_uses_existing_prepare_and_commit() -> None:
+@pytest.mark.parametrize(
+    "command, history",
+    [
+        (
+            PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=40.0),
+            "notch 40 hz",
+        ),
+        (
+            PreprocessCommand(
+                operation=PreprocessOperation.BANDPASS, low_freq=1.0, high_freq=40.0
+            ),
+            "filtering 1.0 ~ 40.0 hz",
+        ),
+    ],
+    ids=["notch", "bandpass"],
+)
+def test_filter_below_nyquist_prepares_and_commits_once(command, history):
     study = Study()
     raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
     study.set_loaded_data_list([raw], force_update=True)
@@ -131,79 +156,34 @@ def test_notch_below_lowest_source_nyquist_uses_existing_prepare_and_commit() ->
     commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
     service.preprocess.commit_prepared = commit_prepared
 
-    result = service.execute(
-        PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=40.0)
-    )
+    result = service.execute(command)
 
     assert result.ok
     assert prepare_filter.call_count == 1
     assert commit_prepared.call_count == 1
     assert (
-        "notch 40 hz"
-        in study.preprocessed_data_list[0].get_preprocess_history()[-1].lower()
+        history in study.preprocessed_data_list[0].get_preprocess_history()[-1].lower()
     )
 
 
-@pytest.mark.parametrize("frequency", (50.0, 60.0))
-def test_bandpass_at_or_above_lowest_source_nyquist_preserves_pipeline(
-    frequency: float,
-) -> None:
-    """Reject cutoffs before detached filtering can mutate the pipeline."""
-    study = Study()
-    raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
-    study.set_loaded_data_list([raw], force_update=True)
-    service = ApplicationService(study)
-    before = service.get_view_publication()
-    original_data = study.preprocessed_data_list
-    prepare_filter = MagicMock(wraps=service.preprocess.prepare_filter)
-    service.preprocess.prepare_filter = prepare_filter
-    commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
-    service.preprocess.commit_prepared = commit_prepared
-
-    result = service.execute(
+@pytest.mark.parametrize(
+    "command",
+    [
+        PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=60.0),
         PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=1.0,
-            high_freq=frequency,
-        )
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert f"{frequency:g} Hz" in result.message
-    assert "100 Hz" in result.message
-    assert "Nyquist limit 50 Hz" in result.message
-    assert "reset preprocessing" in result.message.lower()
-    assert result.changed_state == ChangedState(error_changed=True)
-    assert result.state.pipeline_stage == before.state.pipeline_stage
-    assert result.state.raw == before.state.raw
-    assert result.state.preprocessed == before.state.preprocessed
-    assert result.state.epoch == before.state.epoch
-    assert result.diagnostics["code"] == "bandpass_high_frequency_at_or_above_nyquist"
-    assert result.diagnostics["requested_frequency"] == frequency
-    assert result.diagnostics["sampling_rate"] == 100.0
-    assert result.diagnostics["nyquist"] == 50.0
-    assert result.diagnostics["state_preserved"] is True
-    assert prepare_filter.call_count == 0
-    assert commit_prepared.call_count == 0
-    assert study.preprocessed_data_list is original_data
-    assert raw.get_preprocess_history() == []
-
-
-def test_bandpass_uses_lowest_reliable_sampling_rate_across_recordings() -> None:
+            operation=PreprocessOperation.BANDPASS, low_freq=1.0, high_freq=60.0
+        ),
+    ],
+    ids=["notch", "bandpass"],
+)
+def test_filter_uses_lowest_reliable_sampling_rate_across_recordings(command):
     study = Study()
     high_rate = _minimal_raw(Path("high-rate.fif"), sfreq=200.0)
     low_rate = _minimal_raw(Path("low-rate.fif"), sfreq=100.0)
     study.set_loaded_data_list([high_rate, low_rate], force_update=True)
     service = ApplicationService(study)
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=1.0,
-            high_freq=60.0,
-        )
-    )
+    result = service.execute(command)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -239,49 +219,6 @@ def test_bandpass_uses_the_resampled_rate_for_its_nyquist_limit() -> None:
     assert result.diagnostics["nyquist"] == 50.0
     assert study.preprocessed_data_list is resampled_data
     assert study.preprocessed_data_list[0].get_preprocess_history() == resampled_history
-
-
-def test_bandpass_below_lowest_source_nyquist_uses_existing_prepare_and_commit() -> (
-    None
-):
-    study = Study()
-    raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
-    study.set_loaded_data_list([raw], force_update=True)
-    service = ApplicationService(study)
-
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=1.0,
-            high_freq=40.0,
-        )
-    )
-
-    assert result.ok
-    assert (
-        "filtering 1.0 ~ 40.0 hz"
-        in study.preprocessed_data_list[0].get_preprocess_history()[-1].lower()
-    )
-
-
-def test_notch_uses_lowest_reliable_sampling_rate_across_recordings() -> None:
-    study = Study()
-    high_rate = _minimal_raw(Path("high-rate.fif"), sfreq=200.0)
-    low_rate = _minimal_raw(Path("low-rate.fif"), sfreq=100.0)
-    study.set_loaded_data_list([high_rate, low_rate], force_update=True)
-    service = ApplicationService(study)
-
-    result = service.execute(
-        PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=60.0)
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["requested_frequency"] == 60.0
-    assert result.diagnostics["sampling_rate"] == 100.0
-    assert result.diagnostics["nyquist"] == 50.0
-    assert high_rate.get_preprocess_history() == []
-    assert low_rate.get_preprocess_history() == []
 
 
 def test_notch_skips_unreadable_sampling_rate_and_uses_existing_prepare_path() -> None:
