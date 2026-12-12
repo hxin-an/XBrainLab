@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.event_semantics import internal_event_code_from_row
+from XBrainLab.backend.event_semantics import (
+    event_code_sort_key,
+    internal_event_code_from_row,
+    sorted_event_codes,
+)
 
 from . import internal_events as _internal_events
 from .bids import review_strict_bids_event_runs
@@ -775,18 +779,15 @@ def _internal_event_selection(
     if not internal_event_preview:
         return {}
     explicit = payload if isinstance(payload, dict) else {}
-    has_explicit_selected = "label_event_codes" in explicit
-    has_explicit_not_label = "not_label_event_codes" in explicit
-    has_explicit_class_map = "class_map" in explicit
+    candidates = internal_event_preview.get(
+        "candidate_label_events"
+    ) or internal_event_preview.get("candidate_events")
     selected = _string_list(explicit.get("label_event_codes"))
     not_label = _string_list(explicit.get("not_label_event_codes"))
     class_map = string_mapping(explicit.get("class_map"))
-    if not selected and not has_explicit_selected:
-        selected = _internal_event_codes(
-            internal_event_preview.get("candidate_label_events")
-            or internal_event_preview.get("candidate_events")
-        )
-    if not not_label and not has_explicit_not_label:
+    if "label_event_codes" not in explicit:
+        selected = _internal_event_codes(candidates)
+    if "not_label_event_codes" not in explicit:
         not_label = _internal_not_label_event_codes(
             internal_event_preview.get("not_used_events")
             or internal_event_preview.get("non_label_events")
@@ -805,12 +806,9 @@ def _internal_event_selection(
             if code_text not in not_label:
                 not_label.append(code_text)
             selected = [item for item in selected if item != code_text]
-    if not class_map and not has_explicit_class_map:
-        class_map = _class_map_from_internal_event_rows(
-            internal_event_preview.get("candidate_label_events")
-            or internal_event_preview.get("candidate_events")
-        )
-    selected = _sorted_event_codes(selected)
+    if "class_map" not in explicit:
+        class_map = _class_map_from_internal_event_rows(candidates)
+    selected = sorted_event_codes(selected)
     not_label = [item for item in not_label if item not in selected]
     event_counts = _internal_event_counts(internal_event_preview)
     result: dict[str, Any] = {
@@ -819,9 +817,9 @@ def _internal_event_selection(
         "not_label_event_codes": not_label,
     }
     if class_map:
-        result["class_map"] = {
-            key: class_map[key] for key in _sorted_event_codes(class_map)
-        }
+        # Sorting must never rewrite a saved key or merge conflicting classes.
+        keys = sorted(class_map, key=lambda key: event_code_sort_key(key.strip()))
+        result["class_map"] = {key: class_map[key] for key in keys}
     return result
 
 
@@ -853,6 +851,8 @@ def _internal_event_selection_is_complete(
     ):
         return False
     class_map = string_mapping(explicit_selection.get("class_map"))
+    if any(key != key.strip() for key in class_map):
+        return False
     if not all(str(class_map.get(code) or "").strip() for code in selected):
         return False
     if not isinstance(explicit_roles, dict):
@@ -901,14 +901,8 @@ def _internal_event_counts(internal_event_preview: dict[str, Any]) -> dict[str, 
 def _internal_event_codes(rows: Any) -> list[str]:
     if not isinstance(rows, list):
         return []
-    codes: list[str] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        code = internal_event_code_from_row(row)
-        if code and code not in codes:
-            codes.append(code)
-    return codes
+    codes = (internal_event_code_from_row(row) for row in rows if isinstance(row, dict))
+    return list(dict.fromkeys(code for code in codes if code))
 
 
 def _internal_not_label_event_codes(rows: Any) -> list[str]:
@@ -931,7 +925,7 @@ def _not_label_event_sort_key(row: dict[str, Any]) -> tuple[int, tuple[int, int 
         rank = 2
     else:
         rank = 3
-    return (rank, _event_code_sort_key(internal_event_code_from_row(row)))
+    return (rank, event_code_sort_key(internal_event_code_from_row(row)))
 
 
 def _class_map_from_internal_event_rows(rows: Any) -> dict[str, str]:
@@ -946,18 +940,6 @@ def _class_map_from_internal_event_rows(rows: Any) -> dict[str, str]:
         if code and label:
             result[code] = label
     return result
-
-
-def _sorted_event_codes(values: Any) -> list[str]:
-    raw_values = values.keys() if isinstance(values, dict) else values
-    return sorted(
-        {str(item).strip() for item in raw_values if str(item).strip()},
-        key=_event_code_sort_key,
-    )
-
-
-def _event_code_sort_key(value: str) -> tuple[int, int | str]:
-    return (0, int(value)) if str(value).isdigit() else (1, str(value).casefold())
 
 
 def _path_key(path: str) -> str:

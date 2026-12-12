@@ -39,6 +39,7 @@ from XBrainLab.backend.application.epoch_context import (
     validated_epoch_context_availability,
     validated_epoch_window_mode,
 )
+from XBrainLab.backend.event_semantics import event_code_sort_key
 from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.components.presentation import fit_table_to_all_rows
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -1014,9 +1015,7 @@ class EpochingDialog(BaseDialog):
     @staticmethod
     def _event_item_sort_key(item: dict) -> tuple[int, int | str]:
         text = str(item.get("name") or "").strip()
-        if text.isdigit():
-            return (0, int(text))
-        return (1, text.casefold())
+        return event_code_sort_key(text)
 
     @staticmethod
     def _dialog_style() -> str:

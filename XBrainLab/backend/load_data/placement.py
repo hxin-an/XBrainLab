@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.event_semantics import event_code_sort_key
+
 from .pairing import reviewed_target_paths
 from .path_identity import bind_file_choices, path_basename, resolved_path_identity
 
@@ -494,11 +496,11 @@ def _event_code_review(
     }
     matched_codes = sorted(
         [code for code in value_counts if code in event_counts],
-        key=_code_sort_key,
+        key=event_code_sort_key,
     )
     missing_codes = sorted(
         [code for code in value_counts if code not in event_counts],
-        key=_code_sort_key,
+        key=event_code_sort_key,
     )
     code_mappings = _event_code_mapping_rows(
         value_counts=value_counts,
@@ -598,7 +600,7 @@ def _event_code_mapping_rows(
     event_counts: dict[str, int | None],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for code in sorted(value_counts, key=_code_sort_key):
+    for code in sorted(value_counts, key=event_code_sort_key):
         label_counts = {
             str(label): int(count)
             for label, count in _dict(label_counts_by_code.get(code)).items()
@@ -652,7 +654,7 @@ def _unlabeled_eeg_event_rows(
                 "event_count": _event_count(row),
             }
         )
-    return sorted(rows, key=lambda item: _code_sort_key(str(item["event_code"])))
+    return sorted(rows, key=lambda item: event_code_sort_key(str(item["event_code"])))
 
 
 def _base_review(method: str, carrier: dict[str, Any]) -> dict[str, Any]:
@@ -971,7 +973,3 @@ def _positive_int(value: Any) -> int | None:
 
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
-
-
-def _code_sort_key(code: str) -> tuple[int, int | str]:
-    return (0, int(code)) if code.isdigit() else (1, code.casefold())

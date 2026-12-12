@@ -134,7 +134,7 @@ def test_internal_event_preview_closes_reader_when_metadata_read_fails(
     [
         (
             True,
-            ["12", "Stimulus/S  11"],
+            ["12", "Stimulus/S  11", "²"],
         ),
         (False, ["99"]),
     ],
@@ -158,9 +158,9 @@ def test_internal_event_preview_reads_saved_fif_annotation_or_stim_events(
     if with_annotations:
         raw.set_annotations(
             mne.Annotations(
-                onset=[0.1, 0.5],
-                duration=[0.0, 0.0],
-                description=["Stimulus/S  11", "0012"],
+                onset=[0.1, 0.5, 0.7],
+                duration=[0.0, 0.0, 0.0],
+                description=["Stimulus/S  11", "0012", "²"],
             )
         )
     raw.save(source, overwrite=True, verbose="ERROR")

@@ -16,7 +16,10 @@ from XBrainLab.backend.dataset.recording import (
     Raw,
     normalize_source_content_identity,
 )
-from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
+from XBrainLab.backend.event_semantics import (
+    mark_gdf_rejected_trials,
+    sorted_event_codes,
+)
 from XBrainLab.backend.exceptions import (
     AtomicLabelApplyError,
     AtomicLabelStateUnknownError,
@@ -638,14 +641,7 @@ class DataInterpretationApplyService:
                 for code in mapping
             ] or candidate.class_map.keys()
 
-        def sort_key(value: str) -> tuple[int, int | str]:
-            text = str(value).strip()
-            return (0, int(text)) if text.isdigit() else (1, text.casefold())
-
-        return sorted(
-            {str(item).strip() for item in values if str(item).strip()},
-            key=sort_key,
-        )
+        return sorted_event_codes(values)
 
     @staticmethod
     def _load_reviewed_label_map(

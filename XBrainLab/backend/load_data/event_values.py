@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from numbers import Real
 from typing import Any
 
+from XBrainLab.backend.event_semantics import event_code_sort_key
+
 EVENT_VALUE_ROLES = frozenset(
     {
         "stimulus",
@@ -209,7 +211,7 @@ def build_event_catalog(
         key=lambda row: (
             str(row.get("target_file") or ""),
             str(row.get("carrier") or ""),
-            _value_sort_key(str(row.get("raw_value") or "")),
+            event_code_sort_key(str(row.get("raw_value") or "")),
         ),
     )
 
@@ -394,12 +396,8 @@ def _sorted_values(values: Iterable[Any]) -> list[str]:
             for value in values
             if (normalized := _normalized_raw_value(value))
         },
-        key=_value_sort_key,
+        key=event_code_sort_key,
     )
-
-
-def _value_sort_key(value: str) -> tuple[int, int | str]:
-    return (0, int(value)) if value.isdigit() else (1, value.casefold())
 
 
 def _normalized_raw_value(value: Any) -> str:

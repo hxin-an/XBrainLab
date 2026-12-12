@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.event_semantics import gdf_event_semantic
+from XBrainLab.backend.event_semantics import (
+    decimal_event_code,
+    event_code_sort_key,
+    gdf_event_semantic,
+)
 
 from .metadata import FileMetadataResolution
 from .path_identity import (
@@ -339,8 +343,9 @@ def _normalize_event_list(source: list[Any]) -> list[dict[str, Any]]:
 
 def _event_code_from_description(description: str, *, fallback: str = "") -> str:
     text = str(description or "").strip()
-    if text.isdigit():
-        return str(int(text))
+    number = decimal_event_code(text)
+    if number is not None:
+        return str(number)
     fallback_text = str(fallback or "").strip()
     if text:
         return text
@@ -474,7 +479,7 @@ def _repeated_event_group_pattern(
             groups.setdefault(nonzero_count, []).append(code)
 
     candidates = [
-        (count, sorted(codes, key=_event_code_sort_value))
+        (count, sorted(codes, key=event_code_sort_key))
         for count, codes in groups.items()
         if _PATTERN_MIN_LABEL_CODES <= len(codes) <= _PATTERN_MAX_LABEL_CODES
     ]
@@ -746,12 +751,7 @@ def _file_identity(path: str) -> str:
 
 def _event_sort_key(item: dict[str, Any]) -> tuple[int, int | str]:
     code = str(item.get("code") or item.get("event_code") or "").strip()
-    return _event_code_sort_value(code)
-
-
-def _event_code_sort_value(code: str) -> tuple[int, int | str]:
-    code = str(code).strip()
-    return (0, int(code)) if code.isdigit() else (1, code.casefold())
+    return event_code_sort_key(code)
 
 
 def _scan_warning(file_path: str, exc: Exception) -> str:

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+from XBrainLab.backend.event_semantics import sorted_event_codes
 from XBrainLab.backend.load_data.applied import (
     AppliedInterpretation,
     InterpretationDecision,
@@ -963,14 +964,14 @@ class DataInterpretationSessionState:
         internal_event_selection = dict(
             getattr(source, "internal_event_selection", {}) or {}
         )
-        internal_event_codes = DataInterpretationSessionState._sorted_event_names(
+        internal_event_codes = sorted_event_codes(
             {
                 str(name)
                 for name in internal_event_selection.get("label_event_codes", [])
                 if str(name).strip()
             }
         )
-        selected_event_names = DataInterpretationSessionState._sorted_event_names(
+        selected_event_names = sorted_event_codes(
             {
                 str(name)
                 for item in label_imports
@@ -1040,7 +1041,7 @@ class DataInterpretationSessionState:
         label_source = DataInterpretationSessionState._epoch_label_source(source)
         default_epoch_events = selected_event_names
         if has_value_contract:
-            default_epoch_events = DataInterpretationSessionState._sorted_event_names(
+            default_epoch_events = sorted_event_codes(
                 {
                     str(target.get("event") or "")
                     for target in class_targets
@@ -1048,7 +1049,7 @@ class DataInterpretationSessionState:
                 }
             )
         elif applied is not None and run_class_maps and has_label_imports:
-            default_epoch_events = DataInterpretationSessionState._sorted_event_names(
+            default_epoch_events = sorted_event_codes(
                 {
                     str(name)
                     for mapping in run_class_maps.values()
@@ -1279,7 +1280,7 @@ class DataInterpretationSessionState:
     @staticmethod
     def _class_names_from_map(class_map: dict[str, str]) -> list[str]:
         result: list[str] = []
-        for key in DataInterpretationSessionState._sorted_event_names(set(class_map)):
+        for key in sorted_event_codes(set(class_map)):
             value = str(class_map.get(key) or "").strip()
             if value and value not in result:
                 result.append(value)
@@ -1742,13 +1743,3 @@ class DataInterpretationSessionState:
                     merged[key] = value
             result[index] = merged
         return result
-
-    @staticmethod
-    def _sorted_event_names(values: set[str]) -> list[str]:
-        def sort_key(value: str) -> tuple[int, int | str]:
-            text = str(value).strip()
-            return (0, int(text)) if text.isdigit() else (1, text.casefold())
-
-        return sorted(
-            {str(item).strip() for item in values if str(item).strip()}, key=sort_key
-        )

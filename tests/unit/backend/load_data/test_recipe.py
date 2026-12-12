@@ -2,7 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.load_data import recipe as recipe_module
+from XBrainLab.backend.load_data.candidate import build_interpretation_candidate
 from XBrainLab.backend.load_data.metadata import (
     FileMetadataResolution,
     MetadataFieldResolution,
@@ -18,6 +20,31 @@ from XBrainLab.backend.load_data.recipe import (
     import_recipe_from_dict,
     load_import_recipe,
 )
+from XBrainLab.backend.load_data.scan import ScanResult
+
+
+@pytest.mark.parametrize("names", [{" 12 ": "A"}, {"12": "A", " 12 ": "B"}])
+def test_replayed_class_keys_are_not_silently_merged(monkeypatch, names):
+    stub_internal_event_counts(monkeypatch, {"12": 4})
+    recipe = ImportRecipe(
+        recipe_id="saved",
+        interpretation_id="original",
+        source_path="/data",
+        source_kind="folder",
+        label_carrier="embedded_events",
+        internal_event_selection={
+            "label_event_codes": ["12"],
+            "not_label_event_codes": [],
+            "class_map": names,
+        },
+    )
+    candidate = build_interpretation_candidate(
+        candidate_id="new",
+        scan=ScanResult("scan", "/data", eeg_files=["/data/test.gdf"]),
+        choices=choices_from_import_recipe(recipe),
+    )
+    assert candidate.internal_event_selection["class_map"] == names
+    assert candidate.confirmation_items
 
 
 def test_import_recipe_from_dict_rehydrates_metadata_and_mappings():
