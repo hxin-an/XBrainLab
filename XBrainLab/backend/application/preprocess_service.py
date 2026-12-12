@@ -115,6 +115,8 @@ class PreprocessCommandService:
         """Transform captured EEG holders without touching the active Study."""
         if not isinstance(plan, PreprocessMutationPlan):
             raise TypeError("plan must be PreprocessMutationPlan")
+        prepared_data: PreparedChannelSelection | PreparedPreprocessData
+        handler_result: HandlerResult
         if isinstance(plan.command, PreprocessCommand):
             operation = PreprocessOperation(plan.command.operation)
             if operation in {

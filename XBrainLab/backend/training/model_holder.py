@@ -37,12 +37,11 @@ class ModelHolder:
         self.target_model = target_model
         self._model_params_map = deepcopy(model_params_map)
         self.pretrained_weight_path = pretrained_weight_path
-        self.model_id = model_id or getattr(target_model, "__name__", str(target_model))
-        self.display_name = display_name or getattr(
-            target_model,
-            "__name__",
-            str(target_model),
-        )
+        default_name = ""
+        if not model_id or not display_name:
+            default_name = getattr(target_model, "__name__", None) or str(target_model)
+        self.model_id = model_id or default_name
+        self.display_name = display_name or default_name
         self.provider = str(provider)
         self.source_revision = str(source_revision)
 

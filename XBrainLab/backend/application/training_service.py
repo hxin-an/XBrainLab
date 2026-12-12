@@ -194,7 +194,7 @@ class TrainingCommandService:
             training_option=option,
         )
         if option is not None and self._recommendation is not None:
-            refinements = ()
+            refinements: tuple[TrainingResourceRefinement, ...] = ()
             if (
                 self._resource_refinement_provider is not None
                 and training_submission_resource_preview_receipt(command) is not None

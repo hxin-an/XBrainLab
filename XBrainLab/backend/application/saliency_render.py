@@ -1325,12 +1325,13 @@ class SaliencyRenderPublisher:
                 raise self._position_precondition_error(request.view)
             positions = list(geometry.positions)
         if not positions and request.view in _POSITION_DEPENDENT_VIEWS:
-            positions = self._automatic_montage_projection(
+            projected = self._automatic_montage_projection(
                 channel_names,
                 view=request.view,
             )
-            if not positions:
+            if not projected:
                 raise self._position_precondition_error(request.view)
+            positions = projected
         model_args = self._required_call(epoch_data, "get_model_args")
         sfreq = model_args.get("sfreq") if isinstance(model_args, dict) else None
         if sfreq is None:

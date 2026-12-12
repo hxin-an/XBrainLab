@@ -856,7 +856,7 @@ class StateSnapshotService:
             plans = self.training_runtime.training_plan_holders()
         except Exception as exc:
             read_errors.append(f"evaluation.plans: {exc}")
-            plans = []
+            plans = ()
         total_runs = 0
         finished_runs = 0
         metrics_available = False

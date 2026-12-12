@@ -51,8 +51,14 @@ class _ReplacingDirectoryIdentity:
             )
 
 
-def _read_manifest(path: Path) -> dict[str, object]:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _read_manifest(
+    path: Path, section: str
+) -> tuple[dict[str, object], dict[str, object]]:
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(manifest, dict)
+    contents = manifest[section]
+    assert isinstance(contents, dict)
+    return manifest, contents
 
 
 def test_failed_manifest_publication_preserves_previous_artifact(tmp_path, monkeypatch):
@@ -331,12 +337,12 @@ def test_checkpoint_round_trip_when_atomic_temporary_crosses_windows_max_path(
         target = target.relative_to(tmp_path)
     assert len(str(target.absolute())) < 260
     assert len(str(artifact_store_module._temporary_path(target).absolute())) > 260
-    state = {"weight": torch.tensor([1.0, 2.0])}
+    state = {"weight": torch.Tensor([1.0, 2.0])}
 
     save_model_state_dict(state, target)
     loaded = load_model_state_dict(target)
 
-    assert torch.equal(loaded["weight"], state["weight"])
+    assert loaded["weight"].equal(state["weight"])
     assert {entry.name for entry in directory.iterdir()} == {target.name}
 
     # A longer published leaf also exercises the native read path, not just
@@ -344,7 +350,7 @@ def test_checkpoint_round_trip_when_atomic_temporary_crosses_windows_max_path(
     long_target = target.with_name("model-" + "x" * 48)
     assert len(str(long_target.absolute())) > 260
     save_model_state_dict(state, long_target)
-    assert torch.equal(load_model_state_dict(long_target)["weight"], state["weight"])
+    assert load_model_state_dict(long_target)["weight"].equal(state["weight"])
 
     # Failed serialization must clean up the long private temporary and keep
     # the previously published checkpoint unchanged.
@@ -354,8 +360,8 @@ def test_checkpoint_round_trip_when_atomic_temporary_crosses_windows_max_path(
         ),
         pytest.raises(OSError, match="write failed"),
     ):
-        save_model_state_dict({"weight": torch.tensor([3.0])}, target)
-    assert torch.equal(load_model_state_dict(target)["weight"], state["weight"])
+        save_model_state_dict({"weight": torch.Tensor([3.0])}, target)
+    assert load_model_state_dict(target)["weight"].equal(state["weight"])
     assert {entry.name for entry in directory.iterdir()} == {
         target.name,
         long_target.name,
@@ -379,9 +385,35 @@ def test_artifact_write_revalidates_before_opening_replaced_directory(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_artifact_writer_rejects_numpy_allow_pickle_control_key(
-    tmp_path: Path,
+@pytest.mark.parametrize("supports_option", [True, False])
+def test_numeric_archive_contains_only_reviewed_arrays(
+    tmp_path: Path, monkeypatch, supports_option: bool
 ) -> None:
+    save = np.savez_compressed
+
+    def modern(file, *, allow_pickle, **arrays):
+        assert allow_pickle is False
+        save(file, **arrays)
+
+    def old(file, **arrays):
+        # NumPy 2.0 and 2.1 interpret every keyword as an array name.
+        assert set(arrays) == {"values"}
+        save(file, **arrays)
+
+    monkeypatch.setattr(np, "savez_compressed", modern if supports_option else old)
+    write_json_npz_artifact(
+        tmp_path / "record",
+        artifact_type="test.artifact",
+        payload={},
+        arrays={"values": np.array([2.0])},
+    )
+    with np.load(tmp_path / "record.npz", allow_pickle=False) as restored:
+        assert restored.files == ["values"]
+        np.testing.assert_array_equal(restored["values"], [2.0])
+
+
+@pytest.mark.parametrize("key", ["allow_pickle", "file"])
+def test_artifact_writer_rejects_numpy_control_key(tmp_path: Path, key: str) -> None:
     manifest = tmp_path / "record"
 
     with pytest.raises(ArtifactStoreError, match="Invalid artifact array name"):
@@ -390,7 +422,7 @@ def test_artifact_writer_rejects_numpy_allow_pickle_control_key(
             artifact_type="test.artifact",
             payload={},
             arrays={
-                "allow_pickle": np.array([1.0]),
+                key: np.array([1.0]),
                 "values": np.array([2.0]),
             },
         )
@@ -546,6 +578,7 @@ def test_model_checkpoint_hardlink_is_rejected(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow artifact contract")
 def test_model_checkpoint_non_regular_file_is_rejected(tmp_path: Path) -> None:
     checkpoint = tmp_path / "model"
+    assert hasattr(os, "mkfifo")
     os.mkfifo(checkpoint)
 
     with pytest.raises(FilesystemIdentityError, match="regular artifact file"):
@@ -559,11 +592,9 @@ def test_eval_record_uses_versioned_json_and_non_pickle_npz(tmp_path: Path) -> N
 
     record.export(str(tmp_path))
 
-    manifest = _read_manifest(tmp_path / "eval")
+    manifest, arrays = _read_manifest(tmp_path / "eval", "arrays")
     assert manifest["artifact_store_schema_version"] == 1
     assert manifest["artifact_type"] == "xbrainlab.evaluation_record"
-    arrays = manifest["arrays"]
-    assert isinstance(arrays, dict)
     assert arrays["file"] == "eval.npz"
     with np.load(tmp_path / "eval.npz", allow_pickle=False) as archive:
         assert set(archive.files) == {"label", "output"}
@@ -594,9 +625,7 @@ def test_eval_record_rejects_object_array_npz_without_pickle(
         label=np.array([object()], dtype=object),
         output=np.array([[1.0]], dtype=np.float32),
     )
-    manifest = _read_manifest(tmp_path / "eval")
-    arrays = manifest["arrays"]
-    assert isinstance(arrays, dict)
+    manifest, arrays = _read_manifest(tmp_path / "eval", "arrays")
     arrays["sha256"] = hashlib.sha256(arrays_path.read_bytes()).hexdigest()
     (tmp_path / "eval").write_text(
         json.dumps(manifest),
@@ -658,10 +687,10 @@ def test_training_record_round_trip_uses_safe_store_and_state_dicts(
 
     record.export_checkpoint()
 
-    manifest = _read_manifest(tmp_path / "record")
+    manifest, payload = _read_manifest(tmp_path / "record", "payload")
     assert manifest["artifact_store_schema_version"] == 1
     assert manifest["artifact_type"] == "xbrainlab.training_record"
-    assert manifest["payload"]["model_identity"] == model_identity
+    assert payload["model_identity"] == model_identity
     with np.load(tmp_path / "record.npz", allow_pickle=False) as archive:
         assert archive.files
         assert all(not archive[name].dtype.hasobject for name in archive.files)
@@ -704,16 +733,9 @@ def _class_weighting_payload(
     class_names = [class_map[index] for index in class_order]
     counts = [5] * len(class_order)
     fingerprint = class_map_fingerprint(class_map)
-    if mode == "off":
-        requested = {
-            "mode": "off",
-            "custom_class_weights": {},
-            "class_map_fingerprint": fingerprint,
-        }
-        weights = [1.0] * len(class_order)
-    elif mode == "balanced":
-        requested = {
-            "mode": "balanced",
+    if mode in {"off", "balanced"}:
+        requested: dict[str, object] = {
+            "mode": mode,
             "custom_class_weights": {},
             "class_map_fingerprint": fingerprint,
         }
@@ -757,8 +779,7 @@ def test_training_record_v3_weighting_round_trip_is_lossless(
     record._artifact_io_path = str(tmp_path)
     record.export_checkpoint()
 
-    manifest = _read_manifest(tmp_path / "record")
-    payload = manifest["payload"]
+    _manifest, payload = _read_manifest(tmp_path / "record", "payload")
     assert payload["record_schema_version"] == 3
     assert payload["class_weighting"] == {
         "requested": requested,
@@ -794,6 +815,7 @@ def test_training_record_v3_weighting_round_trip_is_lossless(
     if mode == "off":
         assert loaded.criterion.weight is None
     else:
+        assert loaded.criterion.weight is not None
         assert loaded.criterion.weight.tolist() == pytest.approx(resolved["weights"])
 
 
@@ -854,9 +876,12 @@ def test_disabled_early_stopping_rejects_invalid_settings_and_active_state(
     record.update_train({RecordKey.LOSS: 0.75})
     record.step()
     record.export_checkpoint()
+    assert record.target_path is not None
     manifest_path = Path(record.target_path) / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["early_stopping"][field] = value
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    early_stopping = payload["early_stopping"]
+    assert isinstance(early_stopping, dict)
+    early_stopping[field] = value
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     with patch.object(TrainRecord, "init_dir"):
@@ -886,9 +911,9 @@ def test_training_record_v2_migrates_early_stopping_to_disabled(
     record._artifact_io_path = str(tmp_path)
     record.export_checkpoint()
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["record_schema_version"] = 2
-    del manifest["payload"]["early_stopping"]
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["record_schema_version"] = 2
+    del payload["early_stopping"]
     manifest_path.write_text(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",
@@ -945,8 +970,10 @@ def test_training_record_v2_rejects_weighting_mutations_without_partial_load(
     record._artifact_io_path = str(tmp_path)
     record.export_checkpoint()
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    mutate(manifest["payload"]["class_weighting"])
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    class_weighting = payload["class_weighting"]
+    assert isinstance(class_weighting, dict)
+    mutate(class_weighting)
     manifest_path.write_text(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",
@@ -992,9 +1019,9 @@ def test_training_record_v1_migrates_to_explicit_off_weighting(
     record._artifact_io_path = str(tmp_path)
     record.export_checkpoint()
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["record_schema_version"] = 1
-    del manifest["payload"]["class_weighting"]
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["record_schema_version"] = 1
+    del payload["class_weighting"]
     manifest_path.write_text(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",
@@ -1049,8 +1076,8 @@ def test_training_record_rejects_v2_weighting_downgraded_only_by_schema_number(
     record.export_checkpoint()
 
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["record_schema_version"] = 1
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["record_schema_version"] = 1
     manifest_path.write_text(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",
@@ -1180,8 +1207,8 @@ def test_training_record_rejects_malformed_provider_identity(
     record._artifact_io_path = str(tmp_path)
     record.export_checkpoint()
     manifest_path = tmp_path / "record"
-    manifest = _read_manifest(manifest_path)
-    manifest["payload"]["model_identity"] = {"provider": "braindecode"}
+    manifest, payload = _read_manifest(manifest_path, "payload")
+    payload["model_identity"] = {"provider": "braindecode"}
     manifest_path.write_text(
         json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",

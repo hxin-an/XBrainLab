@@ -12,11 +12,9 @@ def readonly_array(value: Any, *, field_name: str = "Render array") -> np.ndarra
     array = np.asarray(value)
     if array.dtype.hasobject:
         raise TypeError(f"{field_name} must not contain Python objects")
-    backing = array.base
-    if not (
-        type(backing) is bytes
-        and array.flags.c_contiguous
-        and array.nbytes == len(backing)
-    ):
+    base = array.base
+    if type(base) is bytes and array.flags.c_contiguous and array.nbytes == len(base):
+        backing = base
+    else:
         backing = array.tobytes(order="C")
     return np.ndarray(array.shape, dtype=array.dtype, buffer=backing)

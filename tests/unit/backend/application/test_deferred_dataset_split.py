@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import numpy as np
 import pytest
@@ -58,6 +59,7 @@ from XBrainLab.backend.training.state import (
     TrainingRunIdentity,
 )
 from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _raw() -> MagicMock:
@@ -123,9 +125,9 @@ def _receipt(
     return publication.receipt
 
 
-def _service_with_epoch(
-    epoch: Epochs | None = None,
-) -> tuple[ApplicationService, Epochs]:
+def _study_with_epoch(
+    output_dir: Path, epoch: Epochs | None = None
+) -> tuple[Study, Epochs]:
     study = Study()
     raw = _raw()
     epoch = epoch or split_epochs(stride=64)
@@ -134,7 +136,7 @@ def _service_with_epoch(
     study.data_manager.epoch_data = epoch
     study.training_manager.apply_configuration(
         training_option=TrainingOption(
-            output_dir="./test-output",
+            output_dir=str(output_dir),
             optim=torch.optim.Adam,
             optim_params={},
             use_cpu=True,
@@ -147,13 +149,14 @@ def _service_with_epoch(
             repeat_num=1,
         )
     )
-    return ApplicationService(study), epoch
+    return study, epoch
 
 
 @pytest.fixture
-def service_factory(request):
+def service_factory(request, tmp_path):
     def create(epoch=None):
-        service, epoch = _service_with_epoch(epoch)
+        study, epoch = _study_with_epoch(tmp_path, epoch)
+        service = ApplicationService(study)
         request.addfinalizer(service.close)
         return service, epoch
 
@@ -225,9 +228,12 @@ def _cross_validation_specification(
 
 
 def _configure_training(service: ApplicationService) -> None:
+    option = service.study.training_manager.training_option
+    assert option is not None
     result = service.execute(
         ConfigureTrainingCommand(
             model_name="EEGNet",
+            output_dir=option.output_dir,
             epoch=1,
             batch_size=4,
             learning_rate=0.001,
@@ -1092,14 +1098,9 @@ def test_changed_split_spec_invalidates_materialized_masks_without_regeneration(
 
 
 def test_train_blocks_existing_datasets_without_saved_split_specification(
-    request,
+    request, tmp_path: Path
 ) -> None:
-    study = Study()
-    raw = _raw()
-    epoch = split_epochs(stride=64)
-    study.data_manager.loaded_data_list = [raw]
-    study.data_manager.preprocessed_data_list = [raw]
-    study.data_manager.epoch_data = epoch
+    study, epoch = _study_with_epoch(tmp_path)
     study.data_manager.datasets = [materialized_dataset(epoch)]
     service = ApplicationService(study)
     request.addfinalizer(service.close)
@@ -1326,17 +1327,22 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
     full_serializer.assert_not_called()
 
 
+def _add_completed_history(trainer: Trainer) -> TrainingPlanHolder:
+    history = create_autospec(TrainingPlanHolder, instance=True)
+    history.get_name.return_value = "completed sentinel"
+    history.get_plans.return_value = []
+    trainer.add_training_plan_holders([history])
+    return history
+
+
 def _install_existing_training_state(
     service: ApplicationService,
     epoch: Epochs,
-) -> tuple[Dataset, Trainer, Any]:
+) -> tuple[Dataset, Trainer, TrainingPlanHolder]:
     old_dataset = materialized_dataset(epoch)
     old_trainer = Trainer([])
     old_trainer.run(interact=False)
-    completed_history = MagicMock(name="completed_training_history")
-    completed_history.get_name.return_value = "completed sentinel"
-    completed_history.get_plans.return_value = []
-    old_trainer.training_plan_holders = [completed_history]
+    completed_history = _add_completed_history(old_trainer)
     service.study.data_manager.datasets = [old_dataset]
     service.study.data_manager.dataset_generator = MagicMock(name="old_generator")
     service.study.training_manager.trainer = old_trainer
@@ -1617,8 +1623,7 @@ def test_training_restart_failure_restores_verified_split_history(
     verified_generator = service.study.data_manager.dataset_generator
     previous_trainer = service.study.training_manager.trainer
     assert previous_trainer is not None
-    history = MagicMock(name="verified_training_history")
-    previous_trainer.training_plan_holders = [history]
+    history = _add_completed_history(previous_trainer)
     failed_replacement_trainer = MagicMock(name="failed_restart_trainer")
 
     def fail_restart_after_replacement(**_kwargs) -> None:

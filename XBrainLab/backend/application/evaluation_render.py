@@ -836,7 +836,7 @@ def build_prepared_evaluation_model_summary(
         try:
             owned_work_checkpoint("Building detailed model summary")
             model = cast("nn.Module", model_instance)
-            tensor = next(model.parameters(), None)
+            tensor: torch.Tensor | None = next(model.parameters(), None)
             if tensor is None:
                 tensor = next(model.buffers(), None)
             # With only input_size, torchinfo moves the live model to CUDA when

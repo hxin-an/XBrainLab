@@ -1488,6 +1488,8 @@ def available_ram_bytes() -> int | None:
     except Exception:
         logger.debug("psutil available-RAM query failed", exc_info=True)
 
+    if not hasattr(os, "sysconf"):
+        return None
     try:
         page_size = os.sysconf("SC_PAGE_SIZE")
         available_pages = os.sysconf("SC_AVPHYS_PAGES")

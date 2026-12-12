@@ -115,8 +115,8 @@ def _build_atomic_trial_groups(
     # Unverified source coordinates cannot safely imply relationships. Keeping
     # each such epoch independent avoids fabricating overlap groups; the
     # trial-wise split audit blocks this provenance state.
-    for index in np.flatnonzero(group_ids < 0):
-        group_ids[index] = next_group_id
+    for unverified in np.flatnonzero(group_ids < 0):
+        group_ids[unverified] = next_group_id
         next_group_id += 1
     return group_ids
 

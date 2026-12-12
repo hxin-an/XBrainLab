@@ -597,7 +597,8 @@ def test_train_resource_warning_is_returned_before_training_starts(monkeypatch):
     service.training.start_training = MagicMock(return_value=1)
     monkeypatch.setattr(
         "XBrainLab.backend.application.resource_guard.available_ram_bytes",
-        lambda: 200_000_000,
+        # The tiny split with a parameter-free Identity model needs 2,040 B.
+        lambda: 3_000,
     )
 
     warning = service.execute(TrainCommand(confirmed=True))

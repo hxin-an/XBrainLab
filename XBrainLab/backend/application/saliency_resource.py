@@ -398,7 +398,7 @@ def check_saliency_resource_preflight(
         results.append(vram_result)
         vram_results.append(vram_result)
 
-    vram_result = max(
+    worst_vram = max(
         vram_results,
         key=lambda result: (RISK_SAFE, RISK_UNKNOWN, RISK_WARNING, RISK_BLOCKING).index(
             result.risk_level
@@ -410,10 +410,8 @@ def check_saliency_resource_preflight(
         **estimate,
         "ram_risk_level": ram_result.risk_level,
         "ram": ram_result.to_diagnostics(),
-        "vram_risk_level": (
-            RISK_SAFE if vram_result is None else vram_result.risk_level
-        ),
-        "vram": None if vram_result is None else vram_result.to_diagnostics(),
+        "vram_risk_level": RISK_SAFE if worst_vram is None else worst_vram.risk_level,
+        "vram": None if worst_vram is None else worst_vram.to_diagnostics(),
         "vram_checks": [result.to_diagnostics() for result in vram_results],
         "suggestions": list(SALIENCY_MEMORY_SUGGESTIONS),
     }

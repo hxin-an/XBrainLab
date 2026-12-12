@@ -507,6 +507,7 @@ def _braindecode_model_spec(
     signal_context: Mapping[str, Any] | None = None,
 ) -> ModelSpec:
     """Bind pinned metadata to the selected upstream or local recovery provider."""
+    aliases: tuple[str, ...]
     if provider_status is None:
         provider = LEGACY_BRAINCDECODE_PROVIDER
         model_id = f"legacy.braindecode.{entry.class_name.casefold()}"
@@ -741,7 +742,7 @@ def _matches_labram_channel_order(
 
 def _local_model_spec(class_name: str, model_class: type) -> ModelSpec:
     parameters: list[ModelParameter] = []
-    for name, parameter in inspect.signature(model_class.__init__).parameters.items():
+    for name, parameter in inspect.signature(model_class).parameters.items():
         if name in _REQUIRED_LOCAL_ARGUMENTS:
             continue
         default = (

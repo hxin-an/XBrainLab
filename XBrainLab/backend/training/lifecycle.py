@@ -115,7 +115,7 @@ class SaliencyDeliveryRetry:
     def schedule(self) -> None:
         """Try a timer, then a sleeping worker if the timer cannot be started."""
         for use_timer in (True, False):
-            worker = None
+            worker: Thread | None = None
             try:
                 with self._lock:
                     if not self._pending():

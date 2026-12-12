@@ -48,7 +48,7 @@ def _use_test_raw_factory(
 
 
 def _valid_model_holder() -> ModelHolder:
-    return ModelHolder(int, {})
+    return ModelHolder(torch.nn.Identity, {})
 
 
 def _valid_training_option(*, batch_size: int = 4) -> TrainingOption:

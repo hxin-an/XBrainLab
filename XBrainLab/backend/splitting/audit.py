@@ -469,8 +469,8 @@ def _trial_protocol_epoch_indices(
     if protocols is None:
         if protocol.strip().lower() not in {"trial", "trial-wise", "trialwise"}:
             return set(), None
-        pairs = (("train", "validation"), ("train", "test"), ("validation", "test"))
-        return _indices_for_partition_pairs(dataset, pairs), protocol
+        all_pairs = (("train", "validation"), ("train", "test"), ("validation", "test"))
+        return _indices_for_partition_pairs(dataset, all_pairs), protocol
 
     trial_pairs: list[tuple[str, str]] = []
     trial_protocol: str | None = None
