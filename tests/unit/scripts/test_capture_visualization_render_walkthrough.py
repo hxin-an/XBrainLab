@@ -1243,6 +1243,16 @@ def test_validate_visualization_payload_requires_exact_source_identity(tmp_path)
     assert "source identity" in reason.lower()
 
 
+def test_visualization_rejects_forged_summary_with_matching_source_snapshots(tmp_path):
+    payload = _payload_with_screenshots(tmp_path)
+    payload["source_capture"]["commit_sha"] = "0" * 40
+
+    ok, reason = validate_visualization_render_payload(payload)
+
+    assert not ok
+    assert "source capture summary is inconsistent" in reason
+
+
 def test_validate_visualization_payload_rejects_source_change_during_capture(tmp_path):
     payload = _payload_with_screenshots(tmp_path)
     changed = dict(payload["source_identity_at_completion"])
@@ -1258,41 +1268,25 @@ def test_validate_visualization_payload_rejects_source_change_during_capture(tmp
     assert "changed" in reason.lower() or "stale" in reason.lower()
 
 
-def test_validate_visualization_payload_requires_tab_transform_state(tmp_path):
+@pytest.mark.parametrize(
+    ("tab", "damage", "messages"),
+    [
+        (1, {"visible": True}, ("Spectrogram", "Absolute")),
+        (2, {"visible": False}, ("Topographic Map", "restored")),
+        (1, {"grid_position": [0, 7, 1, 1]}, ("empty Absolute control slot",)),
+    ],
+)
+def test_validate_visualization_payload_requires_tab_transform_state(
+    tmp_path, tab, damage, messages
+):
     payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["transform_controls"]["absolute"]["visible"] = True
+    payload["renders"][tab]["transform_controls"]["absolute"].update(damage)
 
     ok, reason = validate_visualization_render_payload(payload)
 
     assert ok is False
-    assert "Spectrogram" in reason
-    assert "Absolute" in reason
-
-
-def test_validate_visualization_payload_requires_absolute_restoration(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["transform_controls"]["absolute"]["visible"] = False
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
-    assert "restored" in reason
-
-
-def test_validate_visualization_payload_rejects_hidden_absolute_layout_hole(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["transform_controls"]["absolute"]["grid_position"] = [
-        0,
-        7,
-        1,
-        1,
-    ]
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "empty Absolute control slot" in reason
+    for message in messages:
+        assert message in reason
 
 
 def test_validate_visualization_payload_requires_normalize_before_absolute(tmp_path):

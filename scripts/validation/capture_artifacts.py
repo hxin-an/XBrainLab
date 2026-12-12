@@ -20,7 +20,9 @@ from PIL import Image
 from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 
 if TYPE_CHECKING:
+    from PyQt6.QtCore import QPoint
     from PyQt6.QtGui import QImage, QPixmap
+    from PyQt6.QtWidgets import QWidget
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_IDENTITY_VERSION = 3
@@ -60,6 +62,40 @@ SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS = (
     "excluded_local_paths",
     "included_file_policy",
 )
+
+
+def qt_physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
+    """Match Qt's positive rounding for backing-store dimensions."""
+    return max(int(logical_size * device_pixel_ratio + 0.5), 1)
+
+
+def dpi_scale_label(scale: float) -> str:
+    """Return the percentage used in retained DPI artifact names."""
+    return f"{round(scale * 100):03d}"
+
+
+def qt_control_text(control: QWidget) -> str:
+    """Normalize a rendered label or selected dropdown value for capture."""
+    from PyQt6.QtWidgets import QComboBox
+
+    text_getter = getattr(control, "text", None)
+    if callable(text_getter):
+        return " ".join(str(text_getter()).split())
+    if isinstance(control, QComboBox):
+        return " ".join(control.currentText().split())
+    return ""
+
+
+def qt_control_bounds(
+    top_left: QPoint, control: QWidget, scale_x: float, scale_y: float
+) -> tuple[int, int, int, int]:
+    """Round both edges in screenshot space to preserve fractional DPI placement."""
+    return (
+        round(top_left.x() * scale_x),
+        round(top_left.y() * scale_y),
+        round((top_left.x() + control.width()) * scale_x),
+        round((top_left.y() + control.height()) * scale_y),
+    )
 
 
 def qt_reference_image(image: QImage | QPixmap, *, mode: str = "RGB") -> Image.Image:

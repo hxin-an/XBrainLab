@@ -157,30 +157,24 @@ def stress_contract_failures(
         failures.append("product_saliency_warmup_cycles")
     if result.get("product_saliency_measurement_cycles", cycles) != cycles:
         failures.append("product_saliency_measurement_cycles")
-    if result.get("product_saliency_operations_primed") != 1:
-        failures.append("product_saliency_operations_primed")
-    # Every measured tab activation owns a fresh exact render operation,
-    # including the 3D data preparation that may end in a truthful
-    # native-runtime block. The unmeasured first Map is completed in priming.
-    expected_operations_after_prime = expected_2d_renders + expected_3d_updates
-    if (
-        result.get("product_saliency_operations_served")
-        != expected_operations_after_prime
-    ):
-        failures.append("product_saliency_operations_served")
-    if result.get("active_render_owner") != "publication_preparation":
-        failures.append("active_render_owner")
-    if result.get("product_2d_renders_installed") != expected_2d_renders:
-        failures.append("product_2d_renders_installed")
-    if result.get("product_2d_loading_cleared") != expected_2d_renders:
-        failures.append("product_2d_loading_cleared")
-    if result.get("product_2d_replaced_resources_released") != expected_2d_renders:
-        failures.append("product_2d_replaced_resources_released")
+    # Each measured tab activation owns a fresh render operation, including
+    # 3D preparation that may report a native-runtime block after priming.
+    expected_metrics = {
+        "product_saliency_operations_primed": 1,
+        "product_saliency_operations_served": expected_2d_renders + expected_3d_updates,
+        "active_render_owner": "publication_preparation",
+        "product_2d_renders_installed": expected_2d_renders,
+        "product_2d_loading_cleared": expected_2d_renders,
+        "product_2d_replaced_resources_released": expected_2d_renders,
+    }
     for view_name in PRODUCT_2D_VIEW_NAMES:
         metric = f"product_{view_name}_renders_installed"
-        expected = product_cycles if view_name in expected_view_names else 0
-        if result.get(metric) != expected:
-            failures.append(metric)
+        expected_metrics[metric] = (
+            product_cycles if view_name in expected_view_names else 0
+        )
+    failures.extend(
+        key for key, expected in expected_metrics.items() if result.get(key) != expected
+    )
     if safe_headless_macos:
         if result.get("product_topomap_status") != "BLOCKED":
             failures.append("product_topomap_status")
@@ -188,6 +182,16 @@ def stress_contract_failures(
             failures.append("product_topomap_block_reason")
     elif result.get("product_topomap_status") != "PASS":
         failures.append("product_topomap_status")
+    failures.extend(_active_worker_failures(result))
+    if result.get("product_3d_tab_updates") != expected_3d_updates:
+        failures.append("product_3d_tab_updates")
+    failures.extend(_interactor_failures(result, product_cycles))
+    return failures
+
+
+def _active_worker_failures(result: dict[str, object]) -> list[str]:
+    """Check the deliberately pending worker separately from completed renders."""
+    failures: list[str] = []
     if result.get("active_3d_worker_status") == "PASS":
         for worker_kind in ("engine", "probe"):
             close_metric = f"active_3d_{worker_kind}_close_safe"
@@ -218,50 +222,43 @@ def stress_contract_failures(
                 failures.append(metric)
     else:
         failures.append("active_3d_worker_status")
-    if result.get("product_3d_tab_updates") != expected_3d_updates:
-        failures.append("product_3d_tab_updates")
-    if result.get("product_3d_status") == "PASS":
-        if result.get("product_3d_renders_installed") != product_cycles:
-            failures.append("product_3d_renders_installed")
-        if result.get("product_3d_replaced_interactors_closed") != max(
-            product_cycles - 1,
-            0,
-        ):
-            failures.append("product_3d_replaced_interactors_closed")
-        if result.get("three_d_interactor_closed") is not True:
-            failures.append("three_d_interactor_closed")
-        if result.get("three_d_interactor_wrapper_released") is not True:
-            failures.append("three_d_interactor_wrapper_released")
-        if result.get("three_d_interactor_close_verified") is not True:
-            failures.append("three_d_interactor_close_verified")
-        if result.get("three_d_interactor_close_attempts") != product_cycles:
-            failures.append("three_d_interactor_close_attempts")
-        if result.get("three_d_interactor_close_successes") != product_cycles:
-            failures.append("three_d_interactor_close_successes")
-        if result.get("three_d_finalizer_count") != 1:
-            failures.append("three_d_finalizer_count")
-    elif result.get("product_3d_status") in {"SKIP", "BLOCKED"}:
-        if not str(result.get("product_3d_block_reason", "")).strip():
-            failures.append("product_3d_block_reason")
-        if result.get("product_3d_renders_installed") != 0:
-            failures.append("product_3d_renders_installed")
-        if result.get("product_3d_replaced_interactors_closed") != 0:
-            failures.append("product_3d_replaced_interactors_closed")
-        if result.get("three_d_interactor_close_attempts") != 0:
-            failures.append("three_d_interactor_close_attempts")
-        if result.get("three_d_interactor_close_successes") != 0:
-            failures.append("three_d_interactor_close_successes")
-        if result.get("three_d_finalizer_count") != 1:
-            failures.append("three_d_finalizer_count")
-        for metric in (
-            "three_d_interactor_closed",
-            "three_d_interactor_wrapper_released",
-            "three_d_interactor_close_verified",
-        ):
-            if result.get(metric) is not None:
-                failures.append(metric)
-    else:
-        failures.append("product_3d_status")
+    return failures
+
+
+def _interactor_failures(result: dict[str, object], cycles: int) -> list[str]:
+    """Blocked frames own no interactor, but the view still finalizes once."""
+    status = result.get("product_3d_status")
+    if status not in {"PASS", "SKIP", "BLOCKED"}:
+        return ["product_3d_status"]
+    failures: list[str] = []
+    rendered = status == "PASS"
+    if not rendered and not str(result.get("product_3d_block_reason", "")).strip():
+        failures.append("product_3d_block_reason")
+
+    installed = cycles if rendered else 0
+    if result.get("product_3d_renders_installed") != installed:
+        failures.append("product_3d_renders_installed")
+    if result.get("product_3d_replaced_interactors_closed") != max(installed - 1, 0):
+        failures.append("product_3d_replaced_interactors_closed")
+
+    # Preserve the published diagnostic order for each outcome.
+    close_flags = (
+        "three_d_interactor_closed",
+        "three_d_interactor_wrapper_released",
+        "three_d_interactor_close_verified",
+    )
+    if rendered:
+        failures.extend(key for key in close_flags if result.get(key) is not True)
+    for key in (
+        "three_d_interactor_close_attempts",
+        "three_d_interactor_close_successes",
+    ):
+        if result.get(key) != installed:
+            failures.append(key)
+    if result.get("three_d_finalizer_count") != 1:
+        failures.append("three_d_finalizer_count")
+    if not rendered:
+        failures.extend(key for key in close_flags if result.get(key) is not None)
     return failures
 
 

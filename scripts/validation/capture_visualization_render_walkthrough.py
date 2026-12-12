@@ -1290,6 +1290,25 @@ def _matplotlib_layout_evidence(fig: Any, canvas: Any) -> dict[str, Any]:
     }
 
 
+def _relative_geometry(
+    widget: Any, window: Any, rect: QRect
+) -> tuple[dict[str, Any], bool]:
+    top_left = widget.mapTo(window, rect.topLeft())
+    geometry: dict[str, Any] = {
+        "x": int(top_left.x()),
+        "y": int(top_left.y()),
+        "width": int(rect.width()),
+        "height": int(rect.height()),
+    }
+    in_bounds = (
+        geometry["x"] >= 0
+        and geometry["y"] >= 0
+        and geometry["x"] + geometry["width"] <= int(window.width())
+        and geometry["y"] + geometry["height"] <= int(window.height())
+    )
+    return geometry, in_bounds
+
+
 def _widget_geometry(widget: Any, window: Any) -> dict[str, Any]:
     if widget is None:
         return {
@@ -1311,19 +1330,7 @@ def _widget_geometry(widget: Any, window: Any) -> dict[str, Any]:
         ):
             viewport_origin = widget.mapFrom(viewport, viewport.rect().topLeft())
             rect = rect.intersected(QRect(viewport_origin, viewport.size()))
-    top_left = widget.mapTo(window, rect.topLeft())
-    geometry: dict[str, Any] = {
-        "x": int(top_left.x()),
-        "y": int(top_left.y()),
-        "width": int(rect.width()),
-        "height": int(rect.height()),
-    }
-    in_bounds = (
-        geometry["x"] >= 0
-        and geometry["y"] >= 0
-        and geometry["x"] + geometry["width"] <= int(window.width())
-        and geometry["y"] + geometry["height"] <= int(window.height())
-    )
+    geometry, in_bounds = _relative_geometry(widget, window, rect)
     large_enough = geometry["width"] >= 160 and geometry["height"] >= 160
     geometry.update(
         {
@@ -1341,12 +1348,8 @@ def _visible_label_geometry(
     window: Any,
     expected_text: str,
 ) -> dict[str, Any]:
-    labels = [
-        label
-        for label in widget.findChildren(QLabel)
-        if not label.isHidden() and expected_text in label.text()
-    ]
-    if not labels:
+    label = _visible_label(widget, expected_text)
+    if label is None:
         return {
             "ok": False,
             "reason": "expected label is missing",
@@ -1355,21 +1358,8 @@ def _visible_label_geometry(
             "width": 0,
             "height": 0,
         }
-    label = labels[0]
     rect = label.rect()
-    top_left = label.mapTo(window, rect.topLeft())
-    geometry: dict[str, Any] = {
-        "x": int(top_left.x()),
-        "y": int(top_left.y()),
-        "width": int(rect.width()),
-        "height": int(rect.height()),
-    }
-    in_bounds = (
-        geometry["x"] >= 0
-        and geometry["y"] >= 0
-        and geometry["x"] + geometry["width"] <= int(window.width())
-        and geometry["y"] + geometry["height"] <= int(window.height())
-    )
+    geometry, in_bounds = _relative_geometry(label, window, rect)
     geometry.update(
         {
             "ok": bool(label.isVisible() and in_bounds and label.height() >= 20),
@@ -1381,13 +1371,16 @@ def _visible_label_geometry(
     return geometry
 
 
+def _visible_label(widget: Any, expected_text: str) -> QLabel | None:
+    for label in widget.findChildren(QLabel):
+        if not label.isHidden() and expected_text in label.text():
+            return label
+    return None
+
+
 def _visible_label_text(widget: Any, expected_text: str) -> str:
-    labels = [
-        label.text()
-        for label in widget.findChildren(QLabel)
-        if not label.isHidden() and expected_text in label.text()
-    ]
-    return labels[0] if labels else ""
+    label = _visible_label(widget, expected_text)
+    return label.text() if label is not None else ""
 
 
 def _control_layout_evidence(panel: Any) -> dict[str, Any]:
@@ -1548,29 +1541,13 @@ def _control_label_pair_gaps(
 
 
 def _blocked_message_evidence(widget: Any, expected_reason: str) -> dict[str, Any]:
-    labels = [
-        label
-        for label in widget.findChildren(QLabel)
-        if not label.isHidden() and expected_reason in label.text()
-    ]
-    if not labels:
+    label = _visible_label(widget, expected_reason)
+    if label is None:
         return {"ok": False, "reason": "expected label not visible"}
-    label = labels[0]
     rect = label.rect()
-    top_left = label.mapTo(widget, rect.topLeft())
-    label_rect = {
-        "x": int(top_left.x()),
-        "y": int(top_left.y()),
-        "width": int(rect.width()),
-        "height": int(rect.height()),
-    }
+    label_rect, in_bounds = _relative_geometry(label, widget, rect)
     size_hint = label.sizeHint()
-    clipped_by_bounds = (
-        label_rect["x"] < 0
-        or label_rect["y"] < 0
-        or label_rect["x"] + label_rect["width"] > widget.width()
-        or label_rect["y"] + label_rect["height"] > widget.height()
-    )
+    clipped_by_bounds = not in_bounds
     clipped_by_hint = size_hint.height() > label.height() + 2
     return {
         "ok": not clipped_by_bounds and not clipped_by_hint,
@@ -1719,38 +1696,23 @@ def _validate_exact_source_capture(payload: dict[str, Any]) -> tuple[bool, str]:
         return False, "Visualization source identity does not match completion."
     if start.get("source_digest") != completion.get("source_digest"):
         return False, "Visualization source changed during capture."
-    start_ok, start_reason = validate_source_identity(
-        start,
-        expected_repo_root=ROOT,
-        refresh=False,
-        current_identity=completion,
-        artifact_name="Visualization walkthrough",
-    )
-    if not start_ok:
-        return False, start_reason
-    completion_ok, completion_reason = validate_source_identity(
-        completion,
-        expected_repo_root=ROOT,
-        refresh=False,
-        current_identity=completion,
-        artifact_name="Visualization walkthrough completion",
-    )
-    if not completion_ok:
-        return False, completion_reason
+    for identity, name in (
+        (start, "Visualization walkthrough"),
+        (completion, "Visualization walkthrough completion"),
+    ):
+        ok, reason = validate_source_identity(
+            identity,
+            expected_repo_root=ROOT,
+            refresh=False,
+            current_identity=completion,
+            artifact_name=name,
+        )
+        if not ok:
+            return False, reason
     source_capture = payload.get("source_capture")
     if not isinstance(source_capture, dict):
         return False, "Visualization source capture summary is missing."
-    expected_summary = {
-        "branch": completion.get("branch"),
-        "commit_sha": completion.get("commit_sha"),
-        "head_tree_sha": completion.get("head_tree_sha"),
-        "dirty": bool(completion.get("dirty")),
-        "dirty_digest": completion.get("dirty_digest"),
-        "source_content_digest": completion.get("source_content_digest"),
-        "source_digest_at_start": start.get("source_digest"),
-        "source_digest_at_completion": completion.get("source_digest"),
-    }
-    if source_capture != expected_summary:
+    if source_capture != _source_capture_summary(start, completion):
         return False, "Visualization source capture summary is inconsistent."
     return True, ""
 
@@ -2825,14 +2787,20 @@ def _seal_source_identity(payload: dict[str, Any]) -> None:
     start_identity = start if isinstance(start, dict) else {}
     payload["source_identity_at_completion"] = completion
     payload["source_identity"] = completion
-    payload["source_capture"] = {
+    payload["source_capture"] = _source_capture_summary(start_identity, completion)
+
+
+def _source_capture_summary(
+    start: dict[str, Any], completion: dict[str, Any]
+) -> dict[str, Any]:
+    return {
         "branch": completion.get("branch"),
         "commit_sha": completion.get("commit_sha"),
         "head_tree_sha": completion.get("head_tree_sha"),
         "dirty": bool(completion.get("dirty")),
         "dirty_digest": completion.get("dirty_digest"),
         "source_content_digest": completion.get("source_content_digest"),
-        "source_digest_at_start": start_identity.get("source_digest"),
+        "source_digest_at_start": start.get("source_digest"),
         "source_digest_at_completion": completion.get("source_digest"),
     }
 

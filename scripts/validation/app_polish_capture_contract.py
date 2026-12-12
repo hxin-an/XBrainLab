@@ -24,13 +24,49 @@ FILTERING_SURFACES = (
     "preprocess-filtering-default.png",
     "preprocess-filtering-notch-only.png",
 )
+INTERNAL_EPOCH_SCREENSHOT = "preprocess-epoching-internal-events-dialog.png"
+BIDS_EPOCH_SCREENSHOT = "preprocess-epoching-bids-interval-duration-dialog.png"
+EPOCH_REQUIRED_CONTROLS = {
+    INTERNAL_EPOCH_SCREENSHOT: (
+        "Create EEG Epochs",
+        "Confirm",
+        "Imported event setup",
+        "labels inside EEG files",
+        "Events inside EEG files",
+        "Events",
+        "Time Window",
+        "Baseline Correction",
+        "Cancel",
+    ),
+    BIDS_EPOCH_SCREENSHOT: (
+        "Create EEG Epochs",
+        "Confirm",
+        "BIDS events from import",
+        "trial_type",
+        "Window mode",
+        "Fixed to largest duration",
+        "Use one fixed window.",
+        "Events",
+        "Time Window",
+        "Baseline Correction",
+        "Cancel",
+    ),
+}
+EPOCH_SCENARIOS = {
+    INTERNAL_EPOCH_SCREENSHOT: "internal_events",
+    BIDS_EPOCH_SCREENSHOT: "bids_interval_duration",
+}
+EPOCH_BASELINE_STATE = {
+    INTERNAL_EPOCH_SCREENSHOT: "On",
+    BIDS_EPOCH_SCREENSHOT: "Off",
+}
 APP_POLISH_SURFACES = (
     "model-selection-dialog.png",
     "training-setting-dialog.png",
     "preprocess-rereference-dialog.png",
     *FILTERING_SURFACES,
-    "preprocess-epoching-internal-events-dialog.png",
-    "preprocess-epoching-bids-interval-duration-dialog.png",
+    INTERNAL_EPOCH_SCREENSHOT,
+    BIDS_EPOCH_SCREENSHOT,
     "data-splitting-dialog.png",
     "data-splitting-dialog-narrow.png",
     "data-splitting-preview-dialog.png",
@@ -282,9 +318,27 @@ def validate_capture_provenance(
         return False, f"{artifact_name} timestamp is implausibly in the future."
     if max_age is not None and current - generated_at > max_age:
         return False, f"{artifact_name} evidence timestamp is stale."
+    return validate_capture_source_binding(
+        payload,
+        repo_root=ROOT,
+        artifact_name=artifact_name,
+        refresh_source_identity=refresh_source_identity,
+        current_source_identity=current_source_identity,
+    )
+
+
+def validate_capture_source_binding(
+    payload: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    artifact_name: str,
+    refresh_source_identity: bool,
+    current_source_identity: Mapping[str, Any] | None,
+) -> tuple[bool, str]:
+    """Check the recorded checkout and capture interval independently of age policy."""
     ok, reason = validate_source_identity(
         payload.get("source_identity"),
-        expected_repo_root=ROOT,
+        expected_repo_root=repo_root,
         refresh=refresh_source_identity,
         current_identity=current_source_identity,
         artifact_name=artifact_name,
@@ -293,7 +347,7 @@ def validate_capture_provenance(
         return ok, reason
     return validate_source_bound_capture_session(
         payload.get("capture_session"),
-        generated_at=timestamp,
+        generated_at=payload.get("generated_at_utc"),
         source_identity=payload.get("source_identity"),
         artifact_name=artifact_name,
     )
@@ -496,16 +550,10 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
         if reason:
             return False, reason
 
-    epoch_scenarios = {
-        "preprocess-epoching-internal-events-dialog.png": "internal_events",
-        "preprocess-epoching-bids-interval-duration-dialog.png": (
-            "bids_interval_duration"
-        ),
-    }
-    if filename in epoch_scenarios:
+    if filename in EPOCH_SCENARIOS:
         if contract.get("kind") != "epoching_dialog":
             return False, f"Epoch surface contract kind is invalid: {filename}."
-        if contract.get("scenario") != epoch_scenarios[filename]:
+        if contract.get("scenario") != EPOCH_SCENARIOS[filename]:
             return False, f"Epoch scenario identity is invalid: {filename}."
         if contract.get("primary_action") != "Confirm":
             return False, f"Epoch primary action is missing: {filename}."
@@ -517,53 +565,23 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
             return False, f"Epoch window mode is invalid: {filename}."
         if contract.get("primary_action_enabled") is not True:
             return False, f"Epoch primary action is disabled: {filename}."
-        required_controls = {
-            "preprocess-epoching-internal-events-dialog.png": (
-                "Create EEG Epochs",
-                "Confirm",
-                "Imported event setup",
-                "labels inside EEG files",
-                "Events inside EEG files",
-                "Events",
-                "Time Window",
-                "Baseline Correction",
-                "Cancel",
-            ),
-            "preprocess-epoching-bids-interval-duration-dialog.png": (
-                "Create EEG Epochs",
-                "Confirm",
-                "BIDS events from import",
-                "trial_type",
-                "Window mode",
-                "Fixed to largest duration",
-                "Use one fixed window.",
-                "Events",
-                "Time Window",
-                "Baseline Correction",
-                "Cancel",
-            ),
-        }[filename]
         missing_controls = [
             item
-            for item in required_controls
+            for item in EPOCH_REQUIRED_CONTROLS[filename]
             if not any(item in observed for observed in verified_controls)
         ]
         if missing_controls:
             return False, f"Epoch visible-control contract is incomplete: {filename}."
-        expected_baseline_state = {
-            "preprocess-epoching-internal-events-dialog.png": "On",
-            "preprocess-epoching-bids-interval-duration-dialog.png": "Off",
-        }[filename]
-        if contract.get("baseline_toggle_state") != expected_baseline_state:
+        if contract.get("baseline_toggle_state") != EPOCH_BASELINE_STATE[filename]:
             return False, f"Epoch baseline toggle state is invalid: {filename}."
-        if filename == "preprocess-epoching-internal-events-dialog.png" and (
+        if filename == INTERNAL_EPOCH_SCREENSHOT and (
             contract.get("source") != "labels inside EEG files"
             or contract.get("placement_method") != "internal_events"
             or contract.get("placement_label") != "Events inside EEG files"
             or contract.get("window_mode") != "event_locked"
         ):
             return False, "Internal-event Epoch contract is inconsistent."
-        if filename.endswith("bids-interval-duration-dialog.png") and (
+        if filename == BIDS_EPOCH_SCREENSHOT and (
             contract.get("source") != "BIDS events"
             or contract.get("placement_method") != "interval"
             or contract.get("placement_label") != "Label interval"
@@ -596,30 +614,20 @@ def _validate_surface_contract(filename: str, value: object) -> tuple[bool, str]
         }
         if not required_chrome <= set(region_names):
             return False, f"Training History chrome evidence is incomplete: {filename}."
+        rows = (1, 2, 3) if expected_running else (1, 2)
+        columns = ["Group", "Run", "Model", "Status"]
+        if horizontal_scroll == 0:
+            columns.append("Test Acc")
         required_cell_names = {
             f"Training History cell row {row}: {column}"
-            for row in ((1, 2, 3) if expected_running else (1, 2))
-            for column in ("Group", "Run", "Model", "Status")
+            for row in rows
+            for column in columns
         }
-        if horizontal_scroll == 0:
-            required_cell_names.update(
-                {
-                    f"Training History cell row {row}: Test Acc"
-                    for row in ((1, 2, 3) if expected_running else (1, 2))
-                }
-            )
         if expected_running and horizontal_scroll == 0:
             required_cell_names.update(
-                {
-                    f"Training History cell row {row}: {column}"
-                    for row in (1, 2)
-                    for column in (
-                        "Training epochs",
-                        "Train Loss",
-                        "Train Acc",
-                        "Val Loss",
-                    )
-                }
+                f"Training History cell row {row}: {column}"
+                for row in (1, 2)
+                for column in ("Training epochs", "Train Loss", "Train Acc", "Val Loss")
             )
         if not required_cell_names <= set(region_names):
             return False, f"Training History cell evidence is incomplete: {filename}."

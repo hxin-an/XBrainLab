@@ -28,6 +28,7 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    dpi_scale_label,
     write_capture_manifest,
 )
 
@@ -41,10 +42,6 @@ DPI_APP_POLISH_SURFACES = tuple(
     surface for surface in APP_POLISH_SURFACES if not surface.startswith("assistant-")
 )
 SCALE_TOLERANCE = 0.03
-
-
-def _scale_label(scale: float) -> str:
-    return f"{round(scale * 100):03d}"
 
 
 def build_dpi_gate_manifest(
@@ -119,7 +116,7 @@ def validate_dpi_gate_manifest(
                 False,
                 f"Windows DPI surface matrix is incomplete at scale {requested:g}.",
             )
-        expected_path = f"scale-{_scale_label(requested)}/{APP_POLISH_MANIFEST}"
+        expected_path = f"scale-{dpi_scale_label(requested)}/{APP_POLISH_MANIFEST}"
         if value.get("evidence_path") != expected_path:
             return (
                 False,
@@ -145,7 +142,7 @@ def _capture_scale(
     source_identity: Mapping[str, Any],
     timeout_seconds: float,
 ) -> dict[str, object]:
-    scale_dir = output_dir / f"scale-{_scale_label(scale)}"
+    scale_dir = output_dir / f"scale-{dpi_scale_label(scale)}"
     environment = os.environ.copy()
     environment["QT_QPA_PLATFORM"] = "windows"
     environment["QT_SCALE_FACTOR"] = f"{scale:g}"
@@ -195,7 +192,7 @@ def _capture_scale(
         ),
         "platform_system": str(environment_record.get("platform_system") or ""),
         "qt_platform": str(environment_record.get("qt_platform") or ""),
-        "evidence_path": (f"scale-{_scale_label(scale)}/{APP_POLISH_MANIFEST}"),
+        "evidence_path": (f"scale-{dpi_scale_label(scale)}/{APP_POLISH_MANIFEST}"),
         "evidence_valid": valid,
         "selected_surfaces": scope.get("selected_surfaces")
         if isinstance(scope, Mapping)

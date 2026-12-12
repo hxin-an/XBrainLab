@@ -45,7 +45,12 @@ from PyQt6.QtWidgets import (
 
 from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
+    BIDS_EPOCH_SCREENSHOT,
+    EPOCH_BASELINE_STATE,
+    EPOCH_REQUIRED_CONTROLS,
+    EPOCH_SCENARIOS,
     FILTERING_SURFACES,
+    INTERNAL_EPOCH_SCREENSHOT,
     MANIFEST_NAME,
     build_app_polish_evidence,
     data_split_state_error,
@@ -56,6 +61,8 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     is_nearly_black,
+    qt_control_bounds,
+    qt_control_text,
     qt_reference_image,
     write_capture_manifest,
 )
@@ -118,8 +125,6 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "app-polish"
 OUTPUT_DIR = DEFAULT_OUTPUT_DIR
-INTERNAL_EPOCH_SCREENSHOT = "preprocess-epoching-internal-events-dialog.png"
-BIDS_EPOCH_SCREENSHOT = "preprocess-epoching-bids-interval-duration-dialog.png"
 _T = TypeVar("_T")
 
 
@@ -564,7 +569,7 @@ def _assistant_loading_standard() -> ChatPanel:
     return panel
 
 
-def _assistant_failed_standard() -> ChatPanel:
+def _assistant_failure_panel() -> ChatPanel:
     panel = ChatPanel()
     panel.resize(QSize(420, 650))
     panel.show()
@@ -572,6 +577,12 @@ def _assistant_failed_standard() -> ChatPanel:
     if app is not None:
         app.processEvents()
     panel.set_runtime_state("failed", "The selected local model could not start.")
+    return panel
+
+
+def _assistant_failed_standard() -> ChatPanel:
+    panel = _assistant_failure_panel()
+    app = QApplication.instance()
     panel.show_runtime_notice(
         "**Assistant unavailable**: The selected local model could not start. "
         "Open Assistant Settings to review the installed model and runtime."
@@ -582,13 +593,8 @@ def _assistant_failed_standard() -> ChatPanel:
 
 
 def _assistant_recovery_standard() -> ChatPanel:
-    panel = ChatPanel()
-    panel.resize(QSize(420, 650))
-    panel.show()
+    panel = _assistant_failure_panel()
     app = QApplication.instance()
-    if app is not None:
-        app.processEvents()
-    panel.set_runtime_state("failed", "The selected local model could not start.")
     if app is not None:
         app.processEvents()
     panel.set_runtime_state("loading")
@@ -980,12 +986,7 @@ def _assert_surface_pixels(
         if not control.isVisibleTo(widget):
             raise RuntimeError(f"{surface_name} is hidden in {screenshot.name}.")
         top_left = control.mapTo(widget, QPoint(0, 0))
-        bounds = (
-            round(top_left.x() * scale_x),
-            round(top_left.y() * scale_y),
-            round((top_left.x() + control.width()) * scale_x),
-            round((top_left.y() + control.height()) * scale_y),
-        )
+        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
         assert_region_has_no_unpainted_block(
             screenshot,
             bounds,
@@ -1113,7 +1114,7 @@ def _required_reference_controls(widget: QWidget) -> dict[str, QWidget]:
         *widget.findChildren(QComboBox),
     ]
     for index, control in enumerate(text_controls):
-        text = _control_text(control)
+        text = qt_control_text(control)
         if not text or not control.isVisibleTo(widget):
             continue
         if not _control_is_fully_visible_in_capture(widget, control):
@@ -1143,15 +1144,6 @@ def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> b
     return True
 
 
-def _control_text(control: QWidget) -> str:
-    text_getter = getattr(control, "text", None)
-    if callable(text_getter):
-        return " ".join(str(text_getter()).split())
-    if isinstance(control, QComboBox):
-        return " ".join(control.currentText().split())
-    return ""
-
-
 def _semantic_control_text(control: QWidget) -> str:
     if isinstance(control, QAbstractButton):
         accessible_name = " ".join(control.accessibleName().split())
@@ -1160,7 +1152,7 @@ def _semantic_control_text(control: QWidget) -> str:
         full_label = control.property("assistantFullLabel")
         if isinstance(full_label, str) and full_label.strip():
             return " ".join(full_label.split())
-    return _control_text(control)
+    return qt_control_text(control)
 
 
 def _crop_logical_reference(
@@ -1365,6 +1357,11 @@ def _render_item_reference(
     return qt_reference_image(image)
 
 
+def _extends_past_bottom_right(child: QWidget, parent: QWidget) -> bool:
+    corner = child.mapTo(parent, child.rect().bottomRight())
+    return corner.x() >= parent.width() or corner.y() >= parent.height()
+
+
 def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
     if isinstance(widget, FilteringDialog):
         notch_only = filename == FILTERING_SURFACES[1]
@@ -1423,16 +1420,13 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
         if widget.minimumSizeHint().width() > widget.width():
             raise RuntimeError(f"{filename} minimum width exceeds its captured width.")
         content_scroll = widget.content_scroll
-        if content_scroll is None:
-            raise RuntimeError(f"{filename} has no split-settings viewport.")
-        viewport = content_scroll.viewport()
+        viewport = content_scroll.viewport() if content_scroll is not None else None
         if viewport is None:
             raise RuntimeError(f"{filename} has no split-settings viewport.")
         button = widget.btn_confirm
         if button is None or not button.isVisible():
             raise RuntimeError(f"{filename} does not show its Confirm button.")
-        bottom_right = button.mapTo(widget, button.rect().bottomRight())
-        if bottom_right.x() >= widget.width() or bottom_right.y() >= widget.height():
+        if _extends_past_bottom_right(button, widget):
             raise RuntimeError(f"{filename} clips its Confirm button.")
         for control in (
             widget.options_group,
@@ -1479,155 +1473,123 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
             raise RuntimeError(f"{filename} leaves an empty metrics viewport.")
 
     if isinstance(widget, ChatPanel):
-        phase = widget._runtime_phase.value
-        setup_required = phase in {"idle", "failed"}
-        if setup_required and widget.send_btn.text() == "Stop":
-            raise RuntimeError(f"{filename} shows setup-required state with Stop.")
-        if widget.is_processing and phase != "ready":
-            raise RuntimeError(f"{filename} shows processing while runtime is {phase}.")
-        if setup_required:
-            if not widget.setup_btn.isVisible() or not widget.setup_btn.isEnabled():
-                raise RuntimeError(
-                    f"{filename} does not expose Open Assistant Settings."
-                )
-            if (
-                widget.input_widget.isHidden()
-                or widget.input_field.isEnabled()
-                or widget.send_btn.isEnabled()
-            ):
-                raise RuntimeError(
-                    f"{filename} does not keep the setup-required composer disabled."
-                )
-            failed = phase == "failed"
-            if widget.retry_runtime_btn.isVisible() is not failed:
-                raise RuntimeError(
-                    f"{filename} exposes the runtime retry action in the wrong phase."
-                )
-            if widget.retry_runtime_btn.isEnabled() is not failed:
-                raise RuntimeError(
-                    f"{filename} enables the runtime retry action in the wrong phase."
-                )
-        elif widget.setup_btn.isVisible():
-            raise RuntimeError(
-                f"{filename} exposes Open Assistant Settings outside recovery."
-            )
-        if phase == "loading" and (
-            widget.runtime_state_widget.isHidden()
-            or widget.workflow_run_status_label.isVisible()
-            or widget.runtime_progress.isHidden()
-        ):
-            raise RuntimeError(
-                f"{filename} does not use one inline loading runtime state."
-            )
-        if phase == "ready" and widget.runtime_state_widget.isVisible():
-            raise RuntimeError(
-                f"{filename} leaves stale runtime copy visible when ready."
-            )
-        if phase != "loading" and widget.runtime_progress.isVisible():
-            raise RuntimeError(
-                f"{filename} leaves startup progress visible while runtime is {phase}."
-            )
-        if widget.is_processing and widget.send_btn.text() != "Stop":
-            raise RuntimeError(f"{filename} processing state does not expose Stop.")
-        if not widget.is_processing and widget.send_btn.text() == "Stop":
-            raise RuntimeError(f"{filename} exposes Stop while not processing.")
-        for control_name in (
-            "input_field",
-            "send_btn",
-        ):
-            control = getattr(widget, control_name)
-            bottom_right = control.mapTo(
-                widget.control_panel,
-                control.rect().bottomRight(),
-            )
-            if (
-                not control.isVisibleTo(widget)
-                or bottom_right.x() >= widget.control_panel.width()
-                or bottom_right.y() >= widget.control_panel.height()
-            ):
-                raise RuntimeError(
-                    f"{filename} clips the assistant control {control_name}."
-                )
+        _assert_assistant_runtime_state(filename, widget)
+        _assert_assistant_layout(filename, widget)
 
-        expected_widths = {
-            "assistant-setup-required-narrow.png": 320,
-            "assistant-active-turn-narrow.png": 420,
-            "assistant-loading.png": 420,
-            "assistant-failed.png": 420,
-            "assistant-recovery-loading.png": 420,
-        }
-        expected_width = expected_widths.get(filename)
-        if expected_width is not None and widget.width() != expected_width:
-            raise RuntimeError(
-                f"{filename} is {widget.width()}px, expected {expected_width}px."
-            )
-        expected_runtime_titles = {
-            "assistant-setup-required-narrow.png": "Assistant setup required",
-            "assistant-loading.png": "Loading local assistant",
-            "assistant-failed.png": "Assistant unavailable",
-            "assistant-recovery-loading.png": "Retrying local assistant",
-        }
-        expected_title = expected_runtime_titles.get(filename)
+
+def _assert_assistant_runtime_state(filename: str, widget: ChatPanel) -> None:
+    phase = widget._runtime_phase.value
+    setup_required = phase in {"idle", "failed"}
+    if setup_required and widget.send_btn.text() == "Stop":
+        raise RuntimeError(f"{filename} shows setup-required state with Stop.")
+    if widget.is_processing and phase != "ready":
+        raise RuntimeError(f"{filename} shows processing while runtime is {phase}.")
+    if setup_required:
+        if not widget.setup_btn.isVisible() or not widget.setup_btn.isEnabled():
+            raise RuntimeError(f"{filename} does not expose Open Assistant Settings.")
         if (
-            expected_title is not None
-            and widget.runtime_state_title.text() != expected_title
+            widget.input_widget.isHidden()
+            or widget.input_field.isEnabled()
+            or widget.send_btn.isEnabled()
         ):
             raise RuntimeError(
-                f"{filename} shows stale runtime copy instead of {expected_title}."
+                f"{filename} does not keep the setup-required composer disabled."
+            )
+        failed = phase == "failed"
+        if widget.retry_runtime_btn.isVisible() is not failed:
+            raise RuntimeError(
+                f"{filename} exposes the runtime retry action in the wrong phase."
+            )
+        if widget.retry_runtime_btn.isEnabled() is not failed:
+            raise RuntimeError(
+                f"{filename} enables the runtime retry action in the wrong phase."
+            )
+    elif widget.setup_btn.isVisible():
+        raise RuntimeError(
+            f"{filename} exposes Open Assistant Settings outside recovery."
+        )
+    if phase == "loading" and (
+        widget.runtime_state_widget.isHidden()
+        or widget.workflow_run_status_label.isVisible()
+        or widget.runtime_progress.isHidden()
+    ):
+        raise RuntimeError(f"{filename} does not use one inline loading runtime state.")
+    if phase == "ready" and widget.runtime_state_widget.isVisible():
+        raise RuntimeError(f"{filename} leaves stale runtime copy visible when ready.")
+    if phase != "loading" and widget.runtime_progress.isVisible():
+        raise RuntimeError(
+            f"{filename} leaves startup progress visible while runtime is {phase}."
+        )
+    if widget.is_processing and widget.send_btn.text() != "Stop":
+        raise RuntimeError(f"{filename} processing state does not expose Stop.")
+    if not widget.is_processing and widget.send_btn.text() == "Stop":
+        raise RuntimeError(f"{filename} exposes Stop while not processing.")
+
+
+def _assert_assistant_layout(filename: str, widget: ChatPanel) -> None:
+    for control_name in (
+        "input_field",
+        "send_btn",
+    ):
+        control = getattr(widget, control_name)
+        if not control.isVisibleTo(widget) or _extends_past_bottom_right(
+            control, widget.control_panel
+        ):
+            raise RuntimeError(
+                f"{filename} clips the assistant control {control_name}."
             )
 
-        runtime_state = widget.runtime_state_widget
-        if runtime_state.isVisible():
-            state_bottom_right = runtime_state.mapTo(
-                widget.transcript_view.content_widget,
-                runtime_state.rect().bottomRight(),
-            )
-            if (
-                state_bottom_right.x() >= widget.transcript_view.content_widget.width()
-                or state_bottom_right.y()
-                >= widget.transcript_view.content_widget.height()
-            ):
-                raise RuntimeError(f"{filename} clips its inline runtime state.")
-        if widget.setup_btn.isVisible():
-            button_right = widget.setup_btn.mapTo(
-                runtime_state,
-                widget.setup_btn.rect().bottomRight(),
-            )
-            required_width = (
-                widget.setup_btn.fontMetrics().horizontalAdvance(
-                    widget.setup_btn.text()
-                )
-                + 24
-            )
-            if (
-                button_right.x() >= runtime_state.width()
-                or button_right.y() >= runtime_state.height()
-                or required_width > widget.setup_btn.contentsRect().width()
-            ):
-                raise RuntimeError(
-                    f"{filename} clips Open Assistant Settings at its target width."
-                )
-        if widget.retry_runtime_btn.isVisible():
-            retry_right = widget.retry_runtime_btn.mapTo(
-                runtime_state,
-                widget.retry_runtime_btn.rect().bottomRight(),
-            )
-            if (
-                retry_right.x() >= runtime_state.width()
-                or retry_right.y() >= runtime_state.height()
-            ):
-                raise RuntimeError(f"{filename} clips Retry local assistant.")
+    expected_width, expected_title = {
+        "assistant-setup-required-narrow.png": (320, "Assistant setup required"),
+        "assistant-active-turn-narrow.png": (420, None),
+        "assistant-loading.png": (420, "Loading local assistant"),
+        "assistant-failed.png": (420, "Assistant unavailable"),
+        "assistant-recovery-loading.png": (420, "Retrying local assistant"),
+    }.get(filename, (None, None))
+    if expected_width is not None and widget.width() != expected_width:
+        raise RuntimeError(
+            f"{filename} is {widget.width()}px, expected {expected_width}px."
+        )
+    if (
+        expected_title is not None
+        and widget.runtime_state_title.text() != expected_title
+    ):
+        raise RuntimeError(
+            f"{filename} shows stale runtime copy instead of {expected_title}."
+        )
 
-        viewport = widget.transcript_view.viewport()
-        if viewport is None:
-            raise RuntimeError(f"{filename} has no conversation viewport.")
-        for bubble in widget.findChildren(MessageBubble):
-            if not bubble.isVisible():
-                continue
-            left = bubble.mapTo(viewport, bubble.rect().topLeft()).x()
-            right = bubble.mapTo(viewport, bubble.rect().bottomRight()).x()
-            if left < 0 or right >= viewport.width():
-                raise RuntimeError(f"{filename} clips a conversation bubble.")
+    runtime_state = widget.runtime_state_widget
+    if runtime_state.isVisible() and _extends_past_bottom_right(
+        runtime_state, widget.transcript_view.content_widget
+    ):
+        raise RuntimeError(f"{filename} clips its inline runtime state.")
+    if widget.setup_btn.isVisible():
+        required_width = (
+            widget.setup_btn.fontMetrics().horizontalAdvance(widget.setup_btn.text())
+            + 24
+        )
+        if (
+            _extends_past_bottom_right(widget.setup_btn, runtime_state)
+            or required_width > widget.setup_btn.contentsRect().width()
+        ):
+            raise RuntimeError(
+                f"{filename} clips Open Assistant Settings at its target width."
+            )
+    if widget.retry_runtime_btn.isVisible() and _extends_past_bottom_right(
+        widget.retry_runtime_btn, runtime_state
+    ):
+        raise RuntimeError(f"{filename} clips Retry local assistant.")
+
+    viewport = widget.transcript_view.viewport()
+    if viewport is None:
+        raise RuntimeError(f"{filename} has no conversation viewport.")
+    for bubble in widget.findChildren(MessageBubble):
+        if not bubble.isVisible():
+            continue
+        left = bubble.mapTo(viewport, bubble.rect().topLeft()).x()
+        right = bubble.mapTo(viewport, bubble.rect().bottomRight()).x()
+        if left < 0 or right >= viewport.width():
+            raise RuntimeError(f"{filename} clips a conversation bubble.")
 
 
 def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
@@ -1729,43 +1691,14 @@ def _assert_epoching_dialog_contract(
     filename: str,
     dialog: EpochingDialog,
 ) -> None:
-    expected_text = {
-        INTERNAL_EPOCH_SCREENSHOT: (
-            "Create EEG Epochs",
-            "Confirm",
-            "Imported event setup",
-            "labels inside EEG files",
-            "Events inside EEG files",
-            "Events",
-            "Time Window",
-            "Baseline Correction",
-            "Cancel",
-        ),
-        BIDS_EPOCH_SCREENSHOT: (
-            "Create EEG Epochs",
-            "Confirm",
-            "BIDS events from import",
-            "trial_type",
-            "Window mode",
-            "Fixed to largest duration",
-            "Use one fixed window.",
-            "Events",
-            "Time Window",
-            "Baseline Correction",
-            "Cancel",
-        ),
-    }
-    required = expected_text.get(filename)
+    required = EPOCH_REQUIRED_CONTROLS.get(filename)
     if required is None:
         raise RuntimeError(f"{filename} has no Epoch capture contract.")
     visible_text = "\n".join(_visible_control_text(dialog))
     missing = [text for text in required if text not in visible_text]
     if missing:
         raise RuntimeError(f"{filename} is missing visible Epoch controls: {missing}.")
-    expected_baseline_state = {
-        INTERNAL_EPOCH_SCREENSHOT: "On",
-        BIDS_EPOCH_SCREENSHOT: "Off",
-    }[filename]
+    expected_baseline_state = EPOCH_BASELINE_STATE[filename]
     if dialog.baseline_check is None or dialog.baseline_check.isChecked() != (
         expected_baseline_state == "On"
     ):
@@ -1932,11 +1865,7 @@ def _surface_contract(
         contract.update(
             {
                 "kind": "epoching_dialog",
-                "scenario": (
-                    "bids_interval_duration"
-                    if filename == BIDS_EPOCH_SCREENSHOT
-                    else "internal_events"
-                ),
+                "scenario": EPOCH_SCENARIOS.get(filename, "internal_events"),
                 "source": context.get("source"),
                 "placement_method": context.get("placement_method"),
                 "placement_label": context.get("placement_label"),

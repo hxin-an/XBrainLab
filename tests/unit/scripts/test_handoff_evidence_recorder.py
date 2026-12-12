@@ -288,13 +288,8 @@ def test_manifest_source_identity_uses_lightweight_per_gate_guard(
     assert record["source_after"] == source_identity
 
 
-def test_deferred_records_are_persisted_once_in_registry_order(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, sha, branch = make_handoff_checkout(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    source_identity = collect_source_identity(repo, refresh=True)
+@pytest.fixture
+def ordered_gates(monkeypatch: pytest.MonkeyPatch) -> tuple[GateSpec, GateSpec]:
     first = GateSpec(
         check_id="first-gate",
         section="1",
@@ -308,7 +303,18 @@ def test_deferred_records_are_persisted_once_in_registry_order(
         timeout_seconds=30,
     )
     _install_test_gates(monkeypatch, first, second)
+    return first, second
 
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["registry-order", "reversed"])
+def test_deferred_records_are_persisted_once_in_registry_order(
+    tmp_path: Path,
+    ordered_gates: tuple[GateSpec, GateSpec],
+    reverse: bool,
+) -> None:
+    repo, sha, branch = make_handoff_checkout(tmp_path)
+    evidence_root = repo / "build" / "handoff-evidence" / sha
+    source_identity = collect_source_identity(repo, refresh=True)
     records = [
         record_handoff_command(
             repo_root=repo,
@@ -322,10 +328,23 @@ def test_deferred_records_are_persisted_once_in_registry_order(
             manifest_source_identity=source_identity,
             defer_dossier_update=True,
         )
-        for spec in (first, second)
+        for spec in (reversed(ordered_gates) if reverse else ordered_gates)
     ]
 
     assert not (evidence_root / "handoff-evidence.json").exists()
+    if reverse:
+        with pytest.raises(HandoffEvidenceError, match="registry order"):
+            persist_handoff_records(
+                repo_root=repo,
+                evidence_root=evidence_root,
+                records=records,
+                expected_branch=branch,
+                require_upstream=False,
+                manifest_source_identity=source_identity,
+            )
+        assert not (evidence_root / "handoff-evidence.json").exists()
+        return
+
     persist_handoff_records(
         repo_root=repo,
         evidence_root=evidence_root,
@@ -346,53 +365,6 @@ def test_deferred_records_are_persisted_once_in_registry_order(
         expected_branch=branch,
         require_upstream=False,
     ) == (True, "")
-
-
-def test_deferred_record_persistence_rejects_out_of_order_records(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, sha, branch = make_handoff_checkout(tmp_path)
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    source_identity = collect_source_identity(repo, refresh=True)
-    first = GateSpec(
-        check_id="first-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('first')"),
-        timeout_seconds=30,
-    )
-    second = GateSpec(
-        check_id="second-gate",
-        section="2",
-        argv=(sys.executable, "-c", "print('second')"),
-        timeout_seconds=30,
-    )
-    _install_test_gates(monkeypatch, first, second)
-    records = [
-        record_handoff_command(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            section=spec.section,
-            check_id=spec.check_id,
-            command=spec.argv,
-            timeout_seconds=spec.timeout_seconds,
-            expected_branch=branch,
-            require_upstream=False,
-            manifest_source_identity=source_identity,
-            defer_dossier_update=True,
-        )
-        for spec in (second, first)
-    ]
-
-    with pytest.raises(HandoffEvidenceError, match="registry order"):
-        persist_handoff_records(
-            repo_root=repo,
-            evidence_root=evidence_root,
-            records=records,
-            expected_branch=branch,
-            require_upstream=False,
-            manifest_source_identity=source_identity,
-        )
 
 
 def test_manifest_source_identity_guard_detects_gate_mutation(
@@ -436,24 +408,11 @@ def test_manifest_source_identity_guard_detects_gate_mutation(
 
 def test_rerunning_an_earlier_gate_invalidates_later_dossier_records(
     tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
+    ordered_gates: tuple[GateSpec, GateSpec],
 ) -> None:
     repo, sha, branch = make_handoff_checkout(tmp_path)
     evidence_root = repo / "build" / "handoff-evidence" / sha
-    first = GateSpec(
-        check_id="first-gate",
-        section="1",
-        argv=(sys.executable, "-c", "print('first')"),
-        timeout_seconds=30,
-    )
-    second = GateSpec(
-        check_id="second-gate",
-        section="2",
-        argv=(sys.executable, "-c", "print('second')"),
-        timeout_seconds=30,
-    )
-    _install_test_gates(monkeypatch, first, second)
-
+    first, second = ordered_gates
     for spec in (first, second, first):
         record_handoff_command(
             repo_root=repo,

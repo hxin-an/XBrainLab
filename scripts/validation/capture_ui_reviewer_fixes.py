@@ -46,6 +46,8 @@ from PyQt6.QtWidgets import (
 from scripts.validation.capture_artifacts import (
     collect_screenshot_artifacts,
     collect_source_identity,
+    qt_control_bounds,
+    qt_control_text,
     qt_reference_image,
 )
 from scripts.validation.capture_config import isolated_capture_config
@@ -983,7 +985,7 @@ def _rect_payload(rect: QRect) -> list[int]:
 
 
 def _control_text_is_clipped(widget: QWidget) -> bool:
-    text = _control_text(widget)
+    text = qt_control_text(widget)
     if not text:
         return False
     contents = widget.contentsRect()
@@ -1414,12 +1416,7 @@ def _observe_visible_plot_pixels(
         image = source.convert("RGB")
         scale_x = image.width / max(preview.width(), 1)
         scale_y = image.height / max(preview.height(), 1)
-        bounds = (
-            round(top_left.x() * scale_x),
-            round(top_left.y() * scale_y),
-            round((top_left.x() + viewport.width()) * scale_x),
-            round((top_left.y() + viewport.height()) * scale_y),
-        )
+        bounds = qt_control_bounds(top_left, viewport, scale_x, scale_y)
         region = image.crop(bounds)
     if region.width <= 0 or region.height <= 0:
         raise RuntimeError(f"Loaded preview has a blank plot region: {plot_name}.")
@@ -1491,7 +1488,7 @@ def _assert_reviewer_surface_pixels(
             # A scrollable table header can be wider than its clipped viewport;
             # the owning table region below already verifies the painted result.
             continue
-        text = _control_text(control)
+        text = qt_control_text(control)
         has_readable_text = bool(
             text and any(character.isalnum() for character in text)
         )
@@ -1511,12 +1508,7 @@ def _assert_reviewer_surface_pixels(
             raise RuntimeError(
                 f"{surface_name} is clipped outside the captured widget."
             )
-        bounds = (
-            round(top_left.x() * scale_x),
-            round(top_left.y() * scale_y),
-            round((top_left.x() + control.width()) * scale_x),
-            round((top_left.y() + control.height()) * scale_y),
-        )
+        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
         assert_region_has_no_unpainted_block(
             screenshot,
             bounds,
@@ -1532,15 +1524,6 @@ def _assert_reviewer_surface_pixels(
             minimum_edge_recall=0.70 if is_text else 0.42,
             maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
         )
-
-
-def _control_text(control: QWidget) -> str:
-    text_getter = getattr(control, "text", None)
-    if callable(text_getter):
-        return " ".join(str(text_getter()).split())
-    if isinstance(control, QComboBox):
-        return " ".join(control.currentText().split())
-    return ""
 
 
 if __name__ == "__main__":

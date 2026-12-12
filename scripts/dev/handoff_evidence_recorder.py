@@ -63,6 +63,7 @@ _SANITIZED_INHERITED_ENVIRONMENT = (
     "XBRAINLAB_MODEL_CACHE_DIR",
     "XBRAINLAB_RAG_CACHE_DIR",
 )
+_LOG_TAIL_LENGTH = 4_000
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 
 
@@ -145,16 +146,9 @@ def record_handoff_command(
     logs_dir = output_root / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    source_before = (
-        collect_source_identity(root, refresh=True)
-        if manifest_source_identity is None
-        else _validated_manifest_source_identity(
-            manifest_source_identity,
-            root=root,
-            checkout=checkout,
-        )
+    source_before = _recording_source_identity(
+        manifest_source_identity, root=root, checkout=checkout
     )
-    _require_clean_source(source_before)
     required_environment = _resolved_required_environment(
         spec,
         model_cache_dir=model_cache_dir,
@@ -285,8 +279,8 @@ def record_handoff_command(
             "artifacts": artifact_records,
             "stdout_log": _file_record(stdout_path, root=output_root),
             "stderr_log": _file_record(stderr_path, root=output_root),
-            "stdout_tail": stdout[-4_000:],
-            "stderr_tail": stderr[-4_000:],
+            "stdout_tail": stdout[-_LOG_TAIL_LENGTH:],
+            "stderr_tail": stderr[-_LOG_TAIL_LENGTH:],
         }
         if spec.stdout_artifact_path:
             record["stdout_artifact"] = _file_record(
@@ -332,16 +326,9 @@ def persist_handoff_records(
         commit_sha=str(checkout["commit_sha"]),
         allow_external=allow_external_evidence_root,
     )
-    source_identity = (
-        collect_source_identity(root, refresh=True)
-        if manifest_source_identity is None
-        else _validated_manifest_source_identity(
-            manifest_source_identity,
-            root=root,
-            checkout=checkout,
-        )
+    source_identity = _recording_source_identity(
+        manifest_source_identity, root=root, checkout=checkout
     )
-    _require_clean_source(source_identity)
     check_ids = tuple(
         _validated_id(str(record.get("check_id", "")), field="check id")
         for record in pending
@@ -524,8 +511,7 @@ def _validate_check_record(
         )
     except HandoffEvidenceError as error:
         return False, str(error)
-    redactions = _sensitive_environment_redactions(spec, required_environment)
-    sensitive_redactions = redactions
+    sensitive_redactions = _sensitive_environment_redactions(spec, required_environment)
     if raw_record.get("environment") != _recorded_environment(
         spec,
         required_environment,
@@ -561,33 +547,23 @@ def _validate_check_record(
     if source_before != current_source or source_after != current_source:
         return False, f"Handoff check source is stale: {check_id}."
 
-    stdout_ok, stdout_reason, stdout_content = _validate_file_record(
-        output_root,
-        raw_record.get("stdout_log"),
-        expected_relative_path=(f"logs/section-{spec.section}-{check_id}.stdout.log"),
-    )
-    if not stdout_ok:
-        return False, f"{check_id} {stdout_reason}"
-    stderr_ok, stderr_reason, stderr_content = _validate_file_record(
-        output_root,
-        raw_record.get("stderr_log"),
-        expected_relative_path=(f"logs/section-{spec.section}-{check_id}.stderr.log"),
-    )
-    if not stderr_ok:
-        return False, f"{check_id} {stderr_reason}"
-    stdout = stdout_content.decode("utf-8", errors="replace")
-    stderr = stderr_content.decode("utf-8", errors="replace")
-    if _contains_sensitive_path(
-        stdout, sensitive_redactions
-    ) or _contains_sensitive_path(
-        stderr,
-        sensitive_redactions,
+    logs: dict[str, str] = {}
+    for stream in ("stdout", "stderr"):
+        valid, reason, content = _validate_file_record(
+            output_root,
+            raw_record.get(f"{stream}_log"),
+            expected_relative_path=f"logs/section-{spec.section}-{check_id}.{stream}.log",
+        )
+        if not valid:
+            return False, f"{check_id} {reason}"
+        logs[stream] = content.decode("utf-8", errors="replace")
+    if any(
+        _contains_sensitive_path(log, sensitive_redactions) for log in logs.values()
     ):
         return False, f"Handoff check log contains a sensitive cache path: {check_id}."
-    if raw_record.get("stdout_tail") != stdout[-4_000:]:
-        return False, f"Handoff check stdout tail was edited: {check_id}."
-    if raw_record.get("stderr_tail") != stderr[-4_000:]:
-        return False, f"Handoff check stderr tail was edited: {check_id}."
+    for stream, log in logs.items():
+        if raw_record.get(f"{stream}_tail") != log[-_LOG_TAIL_LENGTH:]:
+            return False, f"Handoff check {stream} tail was edited: {check_id}."
 
     timed_out = raw_record.get("timed_out")
     return_code = raw_record.get("return_code")
@@ -607,7 +583,7 @@ def _validate_check_record(
     pytest_outcomes = _pytest_outcomes_from_evidence(
         spec,
         pytest_attestation,
-        output=f"{stdout}\n{stderr}",
+        output=f"{logs['stdout']}\n{logs['stderr']}",
     )
     if raw_record.get("pytest_outcomes") != pytest_outcomes:
         return False, f"Handoff check pytest summary was edited: {check_id}."
@@ -703,15 +679,21 @@ def read_checkout_identity(
     }
 
 
-def _validated_manifest_source_identity(
-    identity: Mapping[str, Any],
+def _recording_source_identity(
+    identity: Mapping[str, Any] | None,
     *,
     root: Path,
     checkout: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Validate the manifest's full-source barrier for one lightweight gate run."""
-    candidate = dict(identity)
+    """Require clean source for immediate and deferred gate records."""
+    candidate = (
+        collect_source_identity(root, refresh=True)
+        if identity is None
+        else dict(identity)
+    )
     _require_clean_source(candidate)
+    if identity is None:
+        return candidate
     expected = {
         "repo_root": str(root),
         "branch": checkout.get("branch"),

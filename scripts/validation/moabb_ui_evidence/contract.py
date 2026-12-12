@@ -60,6 +60,14 @@ def dataset_revision(dataset: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _capture_status(
+    rows: Sequence[Mapping[str, Any]], *, eligible: bool, has_failures: bool
+) -> str:
+    if has_failures and not any(_has_promoted_stage(item) for item in rows):
+        return "failed"
+    return "completed" if eligible else "partial"
+
+
 def build_capture_manifest(
     *,
     run_id: str,
@@ -96,9 +104,9 @@ def build_capture_manifest(
         source_identity_stable=source_stable,
         application_source_clean=application_source.get("dirty") is False,
     )
-    status = "completed" if qualification["eligible"] else "partial"
-    if failures and not any(_has_promoted_stage(item) for item in dataset_rows):
-        status = "failed"
+    status = _capture_status(
+        dataset_rows, eligible=qualification["eligible"], has_failures=bool(failures)
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "artifact_type": ARTIFACT_TYPE,
@@ -213,14 +221,12 @@ def validate_capture_manifest(
         if _contains_unverified_placeholder(rows):
             return False, "UNVERIFIED placeholders can never qualify the user site."
         return False, "MOABB Qt site qualification is inconsistent with evidence."
-    expected_status = "completed" if expected_qualification["eligible"] else "partial"
     failures = payload.get("failures")
-    if (
-        isinstance(failures, list)
-        and failures
-        and not any(_has_promoted_stage(item) for item in rows)
-    ):
-        expected_status = "failed"
+    expected_status = _capture_status(
+        rows,
+        eligible=expected_qualification["eligible"],
+        has_failures=isinstance(failures, list) and bool(failures),
+    )
     if payload.get("status") != expected_status:
         return False, "MOABB Qt aggregate status is inconsistent with evidence."
     return True, ""

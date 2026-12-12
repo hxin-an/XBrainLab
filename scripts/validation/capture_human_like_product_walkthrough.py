@@ -61,7 +61,7 @@ from PyQt6.QtWidgets import (
 
 from scripts.validation.app_polish_capture_contract import (
     build_source_bound_capture_session,
-    validate_source_bound_capture_session,
+    validate_capture_source_binding,
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
@@ -69,12 +69,11 @@ from scripts.validation.capture_artifacts import (
     publication_io_path,
     qt_reference_image,
     replace_capture_directory,
-    validate_source_identity,
 )
 from scripts.validation.capture_config import isolated_capture_config
-from scripts.validation.human_like_walkthrough import capture as assistant_capture
 from scripts.validation.human_like_walkthrough.capture import (
     AssistantCaptureDependencies,
+    run_assistant_walkthrough,
 )
 from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_PHASE_SCREENSHOTS,
@@ -122,6 +121,7 @@ from scripts.validation.human_like_walkthrough.validation import (
     assistant_contract_findings,
     build_assistant_contract_reviews,
     build_chat_geometry_review,
+    geometry_int,
     validate_assistant_artifact_contract,
 )
 from scripts.validation.run_native_platform_product_smoke import (
@@ -1141,7 +1141,7 @@ def _run_walkthrough_steps(
     )
     resource_notes.append(resource_snapshot("after_analysis"))
 
-    chat_payload = run_chatpanel_walkthrough(
+    chat_payload = run_assistant_walkthrough(
         app,
         window,
         service,
@@ -1150,7 +1150,17 @@ def _run_walkthrough_steps(
         output_dir,
         user_transcript,
         tool_transcript,
-        capture=capture,
+        dependencies=AssistantCaptureDependencies(
+            capture,
+            visible_text_snapshot,
+            button_state_snapshot,
+            compact_state,
+            command_summary,
+            set_window_geometry,
+            settle_widget_for_capture,
+            WINDOW_SIZE,
+            NARROW_WINDOW_SIZE,
+        ),
     )
     resource_notes.append(resource_snapshot("after_assistant"))
 
@@ -1229,43 +1239,6 @@ def _run_walkthrough_steps(
         "final_state": final_state,
         "resource_notes": resource_notes,
     }
-
-
-def run_chatpanel_walkthrough(
-    app: QApplication,
-    window: MainWindow,
-    service: Any,
-    screenshots: dict[str, str],
-    phases: list[dict[str, Any]],
-    output_dir: Path,
-    user_transcript: list[dict[str, str]],
-    tool_transcript: list[dict[str, Any]],
-    *,
-    capture: Callable[[QWidget, Path, str], str],
-) -> dict[str, Any]:
-    """Delegate assistant capture while this entry orchestrates the product flow."""
-    dependencies = AssistantCaptureDependencies(
-        capture,
-        visible_text_snapshot,
-        button_state_snapshot,
-        compact_state,
-        command_summary,
-        set_window_geometry,
-        settle_widget_for_capture,
-        WINDOW_SIZE,
-        NARROW_WINDOW_SIZE,
-    )
-    return assistant_capture.run_assistant_walkthrough(
-        app,
-        window,
-        service,
-        screenshots,
-        phases,
-        output_dir,
-        user_transcript,
-        tool_transcript,
-        dependencies=dependencies,
-    )
 
 
 def active_dialog_step(dialog: DataInterpretationPreviewDialog) -> str:
@@ -3265,14 +3238,6 @@ def _phase_tables(phase: dict[str, Any]) -> dict[str, Any]:
     return dict.fromkeys(expected) | observed
 
 
-def geometry_int(state: dict[str, Any], key: str) -> int:
-    """Read an integer geometry field from an artifact row."""
-    try:
-        return int(state.get(key, 0))
-    except (TypeError, ValueError):
-        return 0
-
-
 def forbidden_visible_text(texts: list[str]) -> list[str]:
     """Return visible text entries that expose raw internal syntax."""
     offenders: list[str] = []
@@ -3519,23 +3484,15 @@ def _validate_artifact_run_manifest(
     run = run_value if isinstance(run_value, Mapping) else {}
     if run.get("schema_version") != 2 or run.get("generator") != GENERATOR:
         return False, "artifact run generator/schema binding is missing"
-    source_ok, source_reason = validate_source_identity(
-        run.get("source_identity"),
-        expected_repo_root=ROOT,
-        refresh=True,
-        current_identity=None,
+    source_ok, source_reason = validate_capture_source_binding(
+        run,
+        repo_root=ROOT,
+        refresh_source_identity=True,
+        current_source_identity=None,
         artifact_name="Human-like walkthrough",
     )
     if not source_ok:
         return source_ok, source_reason
-    session_ok, session_reason = validate_source_bound_capture_session(
-        run.get("capture_session"),
-        generated_at=run.get("generated_at_utc"),
-        source_identity=run.get("source_identity"),
-        artifact_name="Human-like walkthrough",
-    )
-    if not session_ok:
-        return session_ok, session_reason
 
     environment_value = run.get("capture_environment")
     environment = environment_value if isinstance(environment_value, Mapping) else {}

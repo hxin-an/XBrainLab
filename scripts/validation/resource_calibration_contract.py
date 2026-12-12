@@ -278,24 +278,15 @@ def _parse_timestamp(value: Any) -> datetime | None:
 
 
 def _git_value(repo_root: Path, *args: str) -> str:
-    git = shutil.which("git")
-    if git is None:
-        return ""
-    try:
-        completed = subprocess.run(  # noqa: S603 - resolved executable, no shell.
-            [git, *args],
-            cwd=repo_root,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return completed.stdout.strip() if completed.returncode == 0 else ""
+    return (_git_output(repo_root, *args) or "").strip()
 
 
 def _git_lines(repo_root: Path, *args: str) -> list[str] | None:
+    output = _git_output(repo_root, *args)
+    return output.rstrip("\r\n").splitlines() if output is not None else None
+
+
+def _git_output(repo_root: Path, *args: str) -> str | None:
     git = shutil.which("git")
     if git is None:
         return None
@@ -310,9 +301,7 @@ def _git_lines(repo_root: Path, *args: str) -> list[str] | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if completed.returncode != 0:
-        return None
-    return completed.stdout.rstrip("\r\n").splitlines()
+    return completed.stdout if completed.returncode == 0 else None
 
 
 def _status_path(line: str) -> str:

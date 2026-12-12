@@ -213,27 +213,27 @@ def render_markdown(result: dict[str, Any]) -> str:
             f"`{result['disallowed_cache_candidate_count']}`"
         )
     lines.append(f"- message: {result['message']}")
-    if "prompt_smoke" in result:
-        smoke = result["prompt_smoke"]
+    for key, label in (
+        ("prompt_smoke", "prompt"),
+        ("structured_output_smoke", "structured-output"),
+    ):
+        smoke = result.get(key)
         if isinstance(smoke, dict):
-            lines.append(f"- prompt smoke: `{smoke.get('status')}`")
-            if smoke.get("message"):
-                lines.append(f"  - {smoke['message']}")
-    if "structured_output_smoke" in result:
-        smoke = result["structured_output_smoke"]
-        if isinstance(smoke, dict):
-            lines.append(f"- structured-output smoke: `{smoke.get('status')}`")
+            lines.append(f"- {label} smoke: `{smoke.get('status')}`")
             if smoke.get("message"):
                 lines.append(f"  - {smoke['message']}")
     return "\n".join(lines)
 
 
-def run_prompt_smoke(
+def _local_smoke_response(
     config: LLMConfig,
     *,
-    prompt: str = "Reply with READY.",
-) -> dict[str, Any]:
-    """Run a minimal local prompt-response smoke when the runtime is ready."""
+    system: str,
+    prompt: str,
+    profile: GenerationProfile,
+    token_limit: int,
+) -> str | dict[str, Any]:
+    """Return generated text or a terminal skip/failure report."""
     selection = config.assistant_runtime_selection()
     if selection.backend_mode != "local":
         return {
@@ -249,7 +249,7 @@ def run_prompt_smoke(
             "response": "",
         }
 
-    config.max_new_tokens = min(int(config.max_new_tokens), 32)
+    config.max_new_tokens = min(int(config.max_new_tokens), token_limit)
     config.do_sample = False
     engine: LLMEngine | None = None
     try:
@@ -258,13 +258,10 @@ def run_prompt_smoke(
         chunks = list(
             engine.generate_stream(
                 [
-                    {
-                        "role": "system",
-                        "content": "You are a local XBrainLab health checker.",
-                    },
+                    {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
                 ],
-                profile=GenerationProfile.INFORMATIONAL_TEXT,
+                profile=profile,
             )
         )
     except Exception as exc:
@@ -274,7 +271,24 @@ def run_prompt_smoke(
             with suppress(Exception):
                 engine.close()
 
-    response = "".join(chunks).strip()
+    return "".join(chunks).strip()
+
+
+def run_prompt_smoke(
+    config: LLMConfig,
+    *,
+    prompt: str = "Reply with READY.",
+) -> dict[str, Any]:
+    """Run a minimal local prompt-response smoke when the runtime is ready."""
+    response = _local_smoke_response(
+        config,
+        system="You are a local XBrainLab health checker.",
+        prompt=prompt,
+        profile=GenerationProfile.INFORMATIONAL_TEXT,
+        token_limit=32,
+    )
+    if isinstance(response, dict):
+        return response
     return {
         "status": "passed" if response else "failed",
         "message": "Prompt-response smoke completed."
@@ -286,57 +300,22 @@ def run_prompt_smoke(
 
 def run_structured_output_smoke(config: LLMConfig) -> dict[str, Any]:
     """Check one approved target action through the strict product envelope."""
-    selection = config.assistant_runtime_selection()
-    if selection.backend_mode != "local":
-        return {
-            "status": "skipped",
-            "message": f"Current backend is {selection.backend_mode}, not local.",
-            "response": "",
-        }
-
-    if not config.local_backend_ready(selection.model_id):
-        return {
-            "status": "skipped",
-            "message": config.local_backend_status_message(selection.model_id),
-            "response": "",
-        }
-
-    config.max_new_tokens = min(int(config.max_new_tokens), 256)
-    config.do_sample = False
-    engine: LLMEngine | None = None
-    try:
-        engine = LLMEngine(config)
-        engine.load_model()
-        chunks = list(
-            engine.generate_stream(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You emit exactly one compact JSON object for XBrainLab "
-                            "proposals. The only available action is switch_panel. "
-                            "Do not use markdown, prose, aliases, or extra fields."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            "U1: Open the Dataset panel. Return exactly "
-                            + json.dumps(_STRUCTURED_SMOKE_PROPOSAL)
-                        ),
-                    },
-                ],
-                profile=GenerationProfile.STRUCTURED_DECISION,
-            )
-        )
-    except Exception as exc:
-        return {"status": "failed", "message": str(exc), "response": ""}
-    finally:
-        if engine is not None:
-            with suppress(Exception):
-                engine.close()
-
-    response = "".join(chunks).strip()
+    response = _local_smoke_response(
+        config,
+        system=(
+            "You emit exactly one compact JSON object for XBrainLab "
+            "proposals. The only available action is switch_panel. "
+            "Do not use markdown, prose, aliases, or extra fields."
+        ),
+        prompt=(
+            "U1: Open the Dataset panel. Return exactly "
+            + json.dumps(_STRUCTURED_SMOKE_PROPOSAL)
+        ),
+        profile=GenerationProfile.STRUCTURED_DECISION,
+        token_limit=256,
+    )
+    if isinstance(response, dict):
+        return response
     envelope = CommandParser.parse_product(response)
     if envelope.status is not ToolEnvelopeStatus.VALID:
         return {

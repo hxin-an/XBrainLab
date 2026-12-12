@@ -2116,6 +2116,16 @@ def _duration_summary(values: list[float]) -> dict[str, int | float | None]:
     }
 
 
+def _frozen_tool_case(row: dict[str, Any]) -> TargetEvalCase:
+    return TargetEvalCase(
+        row["id"],
+        row["input"],
+        row["workflow_stage"],
+        row["tool_name"],
+        row["parameters"],
+    )
+
+
 def load_single_turn_cases(
     path: Path = DEFAULT_SINGLE_TURN_CASES,
 ) -> tuple[TargetEvalCase | PrecisionCase, ...]:
@@ -2139,15 +2149,7 @@ def load_single_turn_cases(
                 )
             )
         else:
-            cases.append(
-                TargetEvalCase(
-                    row["id"],
-                    row["input"],
-                    row["workflow_stage"],
-                    row["tool_name"],
-                    row["parameters"],
-                )
-            )
+            cases.append(_frozen_tool_case(row))
     return tuple(cases)
 
 
@@ -2188,15 +2190,7 @@ def load_eval_profile(
                 )
             )
         else:
-            cases.append(
-                TargetEvalCase(
-                    row["id"],
-                    row["input"],
-                    row["workflow_stage"],
-                    row["tool_name"],
-                    row["parameters"],
-                )
-            )
+            cases.append(_frozen_tool_case(row))
     return tuple(cases)
 
 

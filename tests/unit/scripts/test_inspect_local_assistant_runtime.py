@@ -17,6 +17,7 @@ from scripts.validation.inspect_local_assistant_runtime import (
     run_structured_output_smoke,
 )
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.generation import GenerationProfile
 from XBrainLab.llm.core.model_catalog import local_model_spec
 
 
@@ -185,25 +186,14 @@ def test_runtime_markdown_does_not_expose_cache_path(tmp_path: Path) -> None:
     assert "cache identity" in rendered
 
 
-def test_prompt_smoke_skips_when_local_runtime_unavailable(tmp_path: Path):
+@pytest.mark.parametrize("run_smoke", [run_prompt_smoke, run_structured_output_smoke])
+def test_smoke_skips_when_local_runtime_unavailable(tmp_path: Path, run_smoke):
     config = LLMConfig()
     config.inference_mode = "local"
     config.active_mode = "local"
     config.cache_dir = str(tmp_path / "models")
 
-    result = run_prompt_smoke(config)
-
-    assert result["status"] == "skipped"
-    assert "Local runtime unavailable" in result["message"]
-
-
-def test_structured_smoke_skips_when_local_runtime_unavailable(tmp_path: Path):
-    config = LLMConfig()
-    config.inference_mode = "local"
-    config.active_mode = "local"
-    config.cache_dir = str(tmp_path / "models")
-
-    result = run_structured_output_smoke(config)
+    result = run_smoke(config)
 
     assert result["status"] == "skipped"
     assert "Local runtime unavailable" in result["message"]
@@ -221,9 +211,14 @@ def test_prompt_smoke_always_closes_loaded_engine():
     ):
         engine_type.return_value.generate_stream.return_value = iter(["READY"])
 
-        result = run_prompt_smoke(config)
+        result = run_prompt_smoke(config, prompt="Ready?")
 
     assert result["status"] == "passed"
+    assert result["response"] == "READY"
+    assert config.max_new_tokens == 32
+    call = engine_type.return_value.generate_stream.call_args
+    assert call.args[0][-1]["content"] == "Ready?"
+    assert call.kwargs["profile"] is GenerationProfile.INFORMATIONAL_TEXT
     engine_type.return_value.close.assert_called_once_with()
 
 
@@ -266,7 +261,9 @@ def test_structured_smoke_accepts_only_the_product_proposal():
 
     assert result["status"] == "passed"
     assert config.max_new_tokens == 256
-    messages = engine_type.return_value.generate_stream.call_args.args[0]
+    call = engine_type.return_value.generate_stream.call_args
+    assert call.kwargs["profile"] is GenerationProfile.STRUCTURED_DECISION
+    messages = call.args[0]
     assert _proposal() in messages[-1]["content"]
     engine_type.return_value.close.assert_called_once_with()
 

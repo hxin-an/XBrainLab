@@ -155,6 +155,30 @@ def _failed(
     return result
 
 
+def _check_observations(
+    result: dict[str, Any],
+    observations: dict[str, Any],
+    expected: dict[str, Any],
+    success_message: str,
+) -> dict[str, Any]:
+    result["observations"] = observations
+    mismatches = [
+        f"{name}: expected {expected_value!r}, got {observations.get(name)!r}"
+        for name, expected_value in expected.items()
+        if observations.get(name) != expected_value
+    ]
+    if mismatches:
+        return _failed(
+            result,
+            "evidence_assertion",
+            "; ".join(mismatches),
+        )
+    result["status"] = "passed"
+    result["failed_stage"] = ""
+    result["message"] = success_message
+    return result
+
+
 def _release_service(
     service: ApplicationService | None, result: dict[str, Any]
 ) -> None:
@@ -431,7 +455,6 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
                     )
                 ),
             }
-            result["observations"] = observations
             expected = {
                 "bids_detected": True,
                 "eeg_file_count": 3,
@@ -457,27 +480,16 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
                 "epoch_window_seconds": [-0.2, 0.5],
                 "boundary_events_excluded": 2,
             }
-            mismatches = [
-                f"{name}: expected {expected_value!r}, got {observations.get(name)!r}"
-                for name, expected_value in expected.items()
-                if observations.get(name) != expected_value
-            ]
-            if mismatches:
-                return _failed(
-                    result,
-                    "evidence_assertion",
-                    "; ".join(mismatches),
-                )
-            result["status"] = "passed"
-            result["failed_stage"] = ""
-            result["message"] = (
+            return _check_observations(
+                result,
+                observations,
+                expected,
                 "Three BIDS runs, three run-specific event carriers, and "
                 "2,245 reviewed class events imported with exact source "
                 "sample/label agreement. A -0.2 to 0.5 second epoch window "
                 "created 2,243 epochs after reporting and excluding two "
-                "recording-boundary events."
+                "recording-boundary events.",
             )
-            return result
     except Exception as exc:
         return _failed(
             result,
@@ -619,7 +631,6 @@ def _run_raw_edf_case(
                 "sampling_frequency_hz": float(raw.info["sfreq"]),
                 "supervised_ready": bool(handoff.get("supervised_ready", False)),
             }
-            result["observations"] = observations
             expected = {
                 "raw_file_count": 1,
                 "channel_count": expected_channels,
@@ -627,24 +638,13 @@ def _run_raw_edf_case(
                 "sampling_frequency_hz": expected_sfreq,
                 "supervised_ready": False,
             }
-            mismatches = [
-                f"{name}: expected {expected_value!r}, got {observations.get(name)!r}"
-                for name, expected_value in expected.items()
-                if observations.get(name) != expected_value
-            ]
-            if mismatches:
-                return _failed(
-                    result,
-                    "evidence_assertion",
-                    "; ".join(mismatches),
-                )
-            result["status"] = "passed"
-            result["failed_stage"] = ""
-            result["message"] = (
+            return _check_observations(
+                result,
+                observations,
+                expected,
                 "The selected EDF recording imported as raw EEG; its companion "
-                "annotation/report file remained an explicit unsupported sidecar."
+                "annotation/report file remained an explicit unsupported sidecar.",
             )
-            return result
     except Exception as exc:
         return _failed(
             result,

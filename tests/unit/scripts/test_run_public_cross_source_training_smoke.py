@@ -417,6 +417,24 @@ def test_cli_help_does_not_require_writable_mne_home(tmp_path):
     assert "--strict" in completed.stdout
 
 
+@pytest.fixture
+def passing_boundary_smoke(monkeypatch):
+    monkeypatch.setattr(
+        smoke_script,
+        "run_fixture_boundary_smoke",
+        lambda fixture: SmokeResult(
+            name=fixture["name"],
+            filename=fixture["filename"],
+            source_family=fixture["source_family"],
+            status="passed",
+            dataset_count=0,
+            message="ok",
+            protocol="import-preprocess-only",
+        ),
+    )
+
+
+@pytest.mark.usefixtures("passing_boundary_smoke")
 def test_strict_smoke_denominator_is_fixed_when_fixture_configuration_shrinks(
     monkeypatch,
 ):
@@ -442,19 +460,6 @@ def test_strict_smoke_denominator_is_fixed_when_fixture_configuration_shrinks(
             artifacts_reloaded=True,
         ),
     )
-    monkeypatch.setattr(
-        smoke_script,
-        "run_fixture_boundary_smoke",
-        lambda fixture: SmokeResult(
-            name=fixture["name"],
-            filename=fixture["filename"],
-            source_family=fixture["source_family"],
-            status="passed",
-            dataset_count=0,
-            message="ok",
-            protocol="import-preprocess-only",
-        ),
-    )
 
     summary = build_snapshot()["summary"]
 
@@ -463,6 +468,7 @@ def test_strict_smoke_denominator_is_fixed_when_fixture_configuration_shrinks(
     assert summary["all_required_passed"] is False
 
 
+@pytest.mark.usefixtures("passing_boundary_smoke")
 def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
     monkeypatch,
 ):
@@ -495,19 +501,6 @@ def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
         "run_fixture_smoke",
         fake_run_fixture_smoke,
     )
-    monkeypatch.setattr(
-        smoke_script,
-        "run_fixture_boundary_smoke",
-        lambda fixture: SmokeResult(
-            name=fixture["name"],
-            filename=fixture["filename"],
-            source_family=fixture["source_family"],
-            status="passed",
-            dataset_count=0,
-            message="ok",
-            protocol="import-preprocess-only",
-        ),
-    )
 
     summary = build_snapshot()["summary"]
 
@@ -518,6 +511,7 @@ def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
     assert summary["all_required_passed"] is False
 
 
+@pytest.mark.usefixtures("passing_boundary_smoke")
 def test_strict_snapshot_rejects_duplicate_result_ids(monkeypatch):
     duplicate_result_id = str(PUBLIC_TRAINING_FIXTURES[0]["name"])
 
@@ -532,19 +526,6 @@ def test_strict_snapshot_rejects_duplicate_result_ids(monkeypatch):
             dataset_count=1,
             message="ok",
             artifacts_reloaded=True,
-        ),
-    )
-    monkeypatch.setattr(
-        smoke_script,
-        "run_fixture_boundary_smoke",
-        lambda fixture: SmokeResult(
-            name=fixture["name"],
-            filename=fixture["filename"],
-            source_family=fixture["source_family"],
-            status="passed",
-            dataset_count=0,
-            message="ok",
-            protocol="import-preprocess-only",
         ),
     )
 
