@@ -690,6 +690,23 @@ class TestSaliencyTopographicMapWidget:
 # ============ Saliency3DPlotWidget ============
 
 
+class _HeadPlotter:
+    def add_mesh(self, *_args, **_kwargs):
+        return object()
+
+    def add_scalar_bar(self, *_args, **_kwargs):
+        pass
+
+    def update_scalar_bar_range(self, *_args, **_kwargs):
+        pass
+
+    def add_slider_widget(self, **_kwargs):
+        raise AssertionError("The 3D slider belongs to Qt")
+
+    def show_bounds(self, *_args, **_kwargs):
+        raise AssertionError("3D saliency should not display debug bounds")
+
+
 def _head_scene(plotter):
     from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_head import (
         Saliency3D,
@@ -1324,39 +1341,27 @@ class TestSaliency3DPlotWidget:
     def test_3d_head_plot_keeps_full_pixel_stable_xyz_widget_across_repeated_builds(
         self,
     ):
-        class RepresentationStub:
-            def __init__(self):
-                self.anchor = ""
-                self.size = ()
-                self.padding = ()
-                self.renderer: object | None = None
-                self.build_count = 0
+        from vtkmodules.vtkInteractionWidgets import vtkCameraOrientationRepresentation
+        from vtkmodules.vtkRenderingCore import vtkRenderer
 
-            def AnchorToUpperRight(self):
-                self.anchor = "upper-right"
-
-            def SetSize(self, *size):
-                self.size = size
-
-            def SetPadding(self, *padding):
-                self.padding = padding
+        class OrientationRepresentation(vtkCameraOrientationRepresentation):
+            # A native render window belongs to the platform walkthrough.
+            build_count = 0
 
             def BuildRepresentation(self):
                 self.build_count += 1
 
-        class CameraOrientationWidgetStub:
-            expected_interactor = None
-
-            def __init__(self):
-                self.representation = RepresentationStub()
+        class OrientationWidget:
+            def __init__(self, plotter, animate):
+                self.representation = OrientationRepresentation()
+                self.representation.AnchorToLowerLeft()
+                self.default_renderer = vtkRenderer()
+                self.representation.SetRenderer(self.default_renderer)
+                self.interactor = plotter.iren.interactor
+                self.parent_renderer = plotter.renderer
+                self.animate = animate
                 self.process_events = True
                 self.keypress_activation = True
-                self.interactor = None
-                self.parent_renderer = None
-                self.default_renderer = None
-                self.current_renderer = None
-                self.animate = None
-                self.enabled = False
                 self.square_resize_count = 0
 
             def GetRepresentation(self):
@@ -1368,54 +1373,20 @@ class TestSaliency3DPlotWidget:
             def KeyPressActivationOff(self):
                 self.keypress_activation = False
 
-            def SetInteractor(self, interactor):
-                self.interactor = interactor
-
-            def SetParentRenderer(self, renderer):
-                self.parent_renderer = renderer
-
-            def SetDefaultRenderer(self, renderer):
-                self.default_renderer = renderer
-
-            def SetCurrentRenderer(self, renderer):
-                self.current_renderer = renderer
-
-            def SetAnimate(self, animate):
-                self.animate = animate
-
-            def On(self):
-                self.enabled = True
-                self.interactor = self.expected_interactor
-                self.default_renderer = object()
-                self.representation.renderer = self.default_renderer
-
-            def GetInteractor(self):
-                return self.interactor
-
-            def GetDefaultRenderer(self):
-                return self.default_renderer
-
             def SquareResize(self):
                 self.square_resize_count += 1
 
-        class PlotterStub:
+        class PlotterStub(_HeadPlotter):
             def __init__(self):
-                self.slider_ranges = []
-                self.camera = MagicMock()
-                self.interactor = object()  # Qt wrapper: must never reach VTK.
+                self.interactor = object()  # Qt wrapper must never reach VTK.
                 self.iren = SimpleNamespace(interactor=object())
-                self.renderer = object()
+                self.renderer = vtkRenderer()
                 self.camera_widgets = []
-                self.camera_widget_calls = []
                 self.clear_camera_widget_calls = 0
                 self.render_calls = 0
 
-            def add_camera_orientation_widget(self, **kwargs):
-                widget = CameraOrientationWidgetStub()
-                widget.SetParentRenderer(self.renderer)
-                widget.SetAnimate(kwargs["animate"])
-                widget.On()
-                self.camera_widget_calls.append(kwargs)
+            def add_camera_orientation_widget(self, *, animate):
+                widget = OrientationWidget(self, animate)
                 self.camera_widgets.append(widget)
                 return widget
 
@@ -1425,55 +1396,27 @@ class TestSaliency3DPlotWidget:
             def render(self):
                 self.render_calls += 1
 
-            def add_slider_widget(self, **kwargs):
-                self.slider_ranges.append(kwargs["rng"])
-
-            def add_checkbox_button_widget(self, *_args, **_kwargs):
-                pass
-
-            def add_text(self, *_args, **_kwargs):
-                pass
-
-            def add_mesh(self, *_args, **_kwargs):
-                return object()
-
-            def add_scalar_bar(self, *_args, **_kwargs):
-                pass
-
-            def update_scalar_bar_range(self, *_args, **_kwargs):
-                pass
-
-            def show_bounds(self, *_args, **_kwargs):
-                pass
-
         saliency = _head_scene(PlotterStub())
-        CameraOrientationWidgetStub.expected_interactor = (
-            saliency.plotter.iren.interactor
-        )
-
         saliency.get_3d_head_plot()
         saliency.get_3d_head_plot()
 
-        assert saliency.plotter.slider_ranges == []
-        assert saliency.plotter.camera_widget_calls == [
-            {"animate": False},
-            {"animate": False},
-        ]
         assert len(saliency.plotter.camera_widgets) == 2
         for widget in saliency.plotter.camera_widgets:
             representation = widget.representation
-            assert representation.anchor == "upper-right"
-            assert representation.size == (112, 112)
-            assert representation.padding == (16, 16)
+            assert (
+                representation.GetAnchorPosition()
+                == representation.AnchorType.UpperRight
+            )
+            assert representation.GetSize() == (112, 112)
+            assert representation.GetPadding() == (16, 16)
             assert not widget.process_events
             assert not widget.keypress_activation
-            assert widget.GetInteractor() is saliency.plotter.iren.interactor
+            assert widget.interactor is saliency.plotter.iren.interactor
             assert widget.parent_renderer is saliency.plotter.renderer
-            assert widget.GetDefaultRenderer() is not saliency.plotter.renderer
-            assert representation.renderer is widget.GetDefaultRenderer()
+            assert widget.default_renderer is not saliency.plotter.renderer
+            assert representation.GetRenderer() is widget.default_renderer
             assert representation.build_count == 1
             assert not widget.animate
-            assert widget.enabled
             assert widget.square_resize_count == 1
         assert saliency.plotter.clear_camera_widget_calls == 2
         assert saliency.plotter.render_calls == 4
@@ -1514,7 +1457,7 @@ class TestSaliency3DPlotWidget:
             def zoom(self, amount):
                 self.calls.append(("camera.zoom", amount))
 
-        class PlotterStub:
+        class PlotterStub(_HeadPlotter):
             def __init__(self):
                 self.calls: list[tuple[str, str | float | None]] = []
                 self.camera = CameraStub(self.calls)
@@ -1535,30 +1478,12 @@ class TestSaliency3DPlotWidget:
             def clear_camera_widgets(self):
                 pass
 
-            def add_slider_widget(self, **_kwargs):
-                pass
-
-            def add_checkbox_button_widget(self, *_args, **_kwargs):
-                pass
-
-            def add_text(self, *_args, **_kwargs):
-                pass
-
             def add_mesh(self, *_args, **_kwargs):
                 self.calls.append(("add_mesh", None))
                 return object()
 
-            def add_scalar_bar(self, *_args, **_kwargs):
-                pass
-
-            def update_scalar_bar_range(self, *_args, **_kwargs):
-                pass
-
             def reset_camera(self):
                 self.calls.append(("reset_camera", None))
-
-            def show_bounds(self, *_args, **_kwargs):
-                raise AssertionError("3D saliency should not display debug bounds")
 
         saliency = _head_scene(PlotterStub())
 
