@@ -12,7 +12,7 @@ import math
 import os
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
@@ -289,8 +289,10 @@ def inspect_eeglab_set_header(path: str | Path) -> EeglabSetHeaderInspection:
             file_reader = _FileReader(handle)
             header = file_reader.read(MAT_FILE_HEADER_BYTES)
             if header.startswith(b"MATLAB 7.3 MAT-file"):
-                return _unknown(
-                    set_path,
+                return EeglabSetHeaderInspection(
+                    path=str(set_path),
+                    bound_known=False,
+                    storage_mode="unknown",
                     reason_code="mat_v73_not_bounded",
                     reason=(
                         "MATLAB 7.3 EEGLAB signal storage is not bounded by the "
@@ -384,8 +386,10 @@ def inspect_eeglab_set_header(path: str | Path) -> EeglabSetHeaderInspection:
             )
             if inspection is not None:
                 return inspection
-            return _unknown(
-                set_path,
+            return EeglabSetHeaderInspection(
+                path=str(set_path),
+                bound_known=False,
+                storage_mode="unknown",
                 reason_code="eeglab_data_header_missing",
                 reason="EEGLAB data storage metadata was not found in the MAT header.",
                 compressed_header=compressed_header,
@@ -393,14 +397,18 @@ def inspect_eeglab_set_header(path: str | Path) -> EeglabSetHeaderInspection:
                 decoded_header_bytes=decoded_header_bytes,
             )
     except _MatHeaderError as exc:
-        return _unknown(
-            set_path,
+        return EeglabSetHeaderInspection(
+            path=str(set_path),
+            bound_known=False,
+            storage_mode="unknown",
             reason_code=exc.reason_code,
             reason=str(exc),
         )
     except (OSError, OverflowError, ValueError, struct.error, zlib.error) as exc:
-        return _unknown(
-            set_path,
+        return EeglabSetHeaderInspection(
+            path=str(set_path),
+            bound_known=False,
+            storage_mode="unknown",
             reason_code="eeglab_header_unavailable",
             reason=(
                 "EEGLAB MAT header could not be inspected safely: "
@@ -606,8 +614,10 @@ def _inspection_if_complete(
     if accumulator.source_shape is not None:
         shape = accumulator.source_shape
         if not shape or any(dimension <= 0 for dimension in shape):
-            return _unknown(
-                set_path,
+            return EeglabSetHeaderInspection(
+                path=str(set_path),
+                bound_known=False,
+                storage_mode="unknown",
                 reason_code="eeglab_embedded_shape_invalid",
                 reason="Embedded EEGLAB signal shape is missing or invalid.",
                 compressed_header=compressed_header,
@@ -643,103 +653,19 @@ def _inspection_if_complete(
     if reference and (accumulator.external_shape_complete or final):
         external_path, path_reason = _resolve_external_reference(set_path, reference)
         external_shape = accumulator.external_shape
-        if external_path is None:
-            return _unknown(
-                set_path,
-                reason_code="eeglab_external_reference_unsafe",
-                reason=path_reason,
-                storage_mode="external",
-                source_shape=external_shape,
-                source_dtype=EEGLAB_EXTERNAL_DTYPE,
-                data_reference=reference,
-                channels=accumulator.channels,
-                time_samples=accumulator.time_samples,
-                trials=accumulator.trials,
-                sampling_rate_hz=accumulator.sampling_rate_hz,
-                compressed_header=compressed_header,
-                header_bytes_read=header_bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
-            )
-        try:
-            external_bytes = int(external_path.stat().st_size)
-        except OSError:
-            external_bytes = -1
-        if external_bytes < 0:
-            return _unknown(
-                set_path,
-                reason_code="eeglab_external_data_unavailable",
-                reason="The external EEGLAB data file could not be inspected.",
-                storage_mode="external",
-                source_shape=external_shape,
-                source_dtype=EEGLAB_EXTERNAL_DTYPE,
-                data_reference=reference,
-                external_data_file=str(external_path),
-                channels=accumulator.channels,
-                time_samples=accumulator.time_samples,
-                trials=accumulator.trials,
-                sampling_rate_hz=accumulator.sampling_rate_hz,
-                compressed_header=compressed_header,
-                header_bytes_read=header_bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
-            )
-        expected_bytes = (
-            _element_count(external_shape) * EEGLAB_EXTERNAL_DTYPE_BYTES
-            if external_shape is not None
-            else None
-        )
-        if expected_bytes is not None and external_bytes != expected_bytes:
-            return _unknown(
-                set_path,
-                reason_code="eeglab_external_shape_size_mismatch",
-                reason=(
-                    "The referenced EEGLAB data file size does not match the "
-                    "nbchan/pnts/trials header shape."
-                ),
-                storage_mode="external",
-                source_shape=external_shape,
-                source_dtype=EEGLAB_EXTERNAL_DTYPE,
-                data_reference=reference,
-                external_data_file=str(external_path),
-                external_data_file_bytes=external_bytes,
-                channels=accumulator.channels,
-                time_samples=accumulator.time_samples,
-                trials=accumulator.trials,
-                sampling_rate_hz=accumulator.sampling_rate_hz,
-                compressed_header=compressed_header,
-                header_bytes_read=header_bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
-            )
-        if expected_bytes is None and external_bytes % EEGLAB_EXTERNAL_DTYPE_BYTES:
-            return _unknown(
-                set_path,
-                reason_code="eeglab_external_size_invalid",
-                reason=(
-                    "The referenced EEGLAB data file size is not aligned to "
-                    "float32 samples."
-                ),
-                storage_mode="external",
-                source_dtype=EEGLAB_EXTERNAL_DTYPE,
-                data_reference=reference,
-                external_data_file=str(external_path),
-                external_data_file_bytes=external_bytes,
-                compressed_header=compressed_header,
-                header_bytes_read=header_bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
-            )
-        return EeglabSetHeaderInspection(
+        # Keep the same shape, sampling and read-budget evidence on failure.
+        inspection = EeglabSetHeaderInspection(
             path=str(set_path),
-            bound_known=True,
+            bound_known=False,
             storage_mode="external",
-            reason_code="eeglab_external_header_bounded",
-            reason=(
-                "External EEGLAB signal reference, dtype, and shape/size were "
-                "bounded from MAT metadata and the referenced data file."
-            ),
+            reason_code="eeglab_external_reference_unsafe",
+            reason=path_reason,
             source_shape=external_shape,
             source_dtype=EEGLAB_EXTERNAL_DTYPE,
             data_reference=reference,
-            external_data_file=str(external_path),
-            external_data_file_bytes=external_bytes,
+            external_data_file=str(external_path)
+            if external_path is not None
+            else None,
             channels=accumulator.channels,
             time_samples=accumulator.time_samples,
             trials=accumulator.trials,
@@ -747,6 +673,55 @@ def _inspection_if_complete(
             compressed_header=compressed_header,
             header_bytes_read=header_bytes_read,
             decoded_header_bytes=decoded_header_bytes,
+        )
+        if external_path is None:
+            return inspection
+        try:
+            external_bytes = int(external_path.stat().st_size)
+        except OSError:
+            external_bytes = -1
+        if external_bytes < 0:
+            return replace(
+                inspection,
+                reason_code="eeglab_external_data_unavailable",
+                reason="The external EEGLAB data file could not be inspected.",
+            )
+        inspection = replace(inspection, external_data_file_bytes=external_bytes)
+        if external_shape is not None:
+            expected_bytes = (
+                _element_count(external_shape) * EEGLAB_EXTERNAL_DTYPE_BYTES
+            )
+            if external_bytes != expected_bytes:
+                return replace(
+                    inspection,
+                    reason_code="eeglab_external_shape_size_mismatch",
+                    reason=(
+                        "The referenced EEGLAB data file size does not match the "
+                        "nbchan/pnts/trials header shape."
+                    ),
+                )
+        elif external_bytes % EEGLAB_EXTERNAL_DTYPE_BYTES:
+            # Partial dimensions cannot be used for a misaligned payload.
+            return replace(
+                inspection,
+                channels=None,
+                time_samples=None,
+                trials=None,
+                sampling_rate_hz=None,
+                reason_code="eeglab_external_size_invalid",
+                reason=(
+                    "The referenced EEGLAB data file size is not aligned to "
+                    "float32 samples."
+                ),
+            )
+        return replace(
+            inspection,
+            bound_known=True,
+            reason_code="eeglab_external_header_bounded",
+            reason=(
+                "External EEGLAB signal reference, dtype, and shape/size were "
+                "bounded from MAT metadata and the referenced data file."
+            ),
         )
     return None
 
@@ -938,45 +913,3 @@ def _skip_to(reader: _FileReader | _ZlibReader, end: int) -> None:
 
 def _padding(nbytes: int) -> int:
     return (-nbytes) % 8
-
-
-def _unknown(
-    path: Path,
-    *,
-    reason_code: str,
-    reason: str,
-    storage_mode: str = "unknown",
-    source_shape: tuple[int, ...] | None = None,
-    source_dtype: str | None = None,
-    data_reference: str | None = None,
-    external_data_file: str | None = None,
-    external_data_file_bytes: int | None = None,
-    channels: int | None = None,
-    time_samples: int | None = None,
-    trials: int | None = None,
-    sampling_rate_hz: float | None = None,
-    mat_format: str = "mat_v5",
-    compressed_header: bool = False,
-    header_bytes_read: int = 0,
-    decoded_header_bytes: int = 0,
-) -> EeglabSetHeaderInspection:
-    return EeglabSetHeaderInspection(
-        path=str(path),
-        bound_known=False,
-        storage_mode=storage_mode,
-        reason_code=reason_code,
-        reason=reason,
-        source_shape=source_shape,
-        source_dtype=source_dtype,
-        data_reference=data_reference,
-        external_data_file=external_data_file,
-        external_data_file_bytes=external_data_file_bytes,
-        channels=channels,
-        time_samples=time_samples,
-        trials=trials,
-        sampling_rate_hz=sampling_rate_hz,
-        mat_format=mat_format,
-        compressed_header=compressed_header,
-        header_bytes_read=header_bytes_read,
-        decoded_header_bytes=decoded_header_bytes,
-    )

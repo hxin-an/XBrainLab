@@ -164,6 +164,105 @@ def format_capabilities(
     return capabilities
 
 
+_EDF_GUIDANCE = (
+    "EDF / BDF annotations can describe events or intervals; review "
+    "annotation roles, time units, and class map before supervised "
+    "training."
+)
+
+_FORMAT_DETAILS: dict[str, tuple[str, str, str, str]] = {
+    ".gdf": (
+        "GDF",
+        "eeg",
+        "needs_review",
+        "GDF event tables often mix trial starts, cues, artifacts, and class "
+        "events; confirm trial anchor, class map, and external label "
+        "alignment before supervised training.",
+    ),
+    ".edf": ("EDF", "eeg", "needs_review", _EDF_GUIDANCE),
+    ".bdf": ("BDF", "eeg", "needs_review", _EDF_GUIDANCE),
+    ".cnt": (
+        "Neuroscan CNT",
+        "eeg",
+        "needs_review",
+        "Neuroscan CNT reader available; review events, channel metadata, and "
+        "class mapping. ANT Neuro CNT is not supported by this reader.",
+    ),
+    ".set": (
+        "EEGLAB",
+        "eeg",
+        "needs_review",
+        "EEGLAB events, urevents, and boundary markers require review; "
+        "boundary must not be treated as a class label.",
+    ),
+    ".vhdr": (
+        "BrainVision",
+        "eeg",
+        "needs_review",
+        "BrainVision marker sidecars can include stimulus, response, sync, "
+        "and new segment markers; review event roles before apply.",
+    ),
+    ".vmrk": (
+        "BrainVision markers",
+        "sidecar",
+        "context",
+        "BrainVision marker sidecar detected; use the associated .vhdr source "
+        "and review marker roles.",
+    ),
+    ".fif": (
+        "MNE FIF",
+        "eeg",
+        "supported",
+        "FIF can be loaded as an EEG recording; review metadata and events "
+        "before supervised training.",
+    ),
+    ".mat": (
+        "MAT labels",
+        "external_labels",
+        "needs_review",
+        "MAT labels require variable selection, anchor alignment, and class "
+        "map confirmation.",
+    ),
+    ".csv": (
+        "CSV / TSV labels",
+        "external_labels",
+        "needs_review",
+        "CSV / TSV labels require label column, anchor, time model, and "
+        "granularity confirmation.",
+    ),
+    ".txt": (
+        "TXT labels",
+        "external_labels",
+        "needs_review",
+        "Text label sequences require trial-order or anchor alignment confirmation.",
+    ),
+    ".xdf": (
+        "XDF / LSL",
+        "device_export",
+        "blocked",
+        "XDF / LSL stream selection is not available in this import wizard "
+        "yet. Convert streams to a supported EEG format, preserving marker "
+        "timing and meaning, then review the converted data and labels.",
+    ),
+    ".pkl": (
+        "Pickle sidecar",
+        "sidecar",
+        "blocked",
+        "Pickle label or metadata files are not loaded by this import wizard. "
+        "Convert the labels to MAT, CSV, TSV, or TXT with one label column "
+        "and one placement column.",
+    ),
+    ".log": (
+        "Proprietary log",
+        "sidecar",
+        "limited",
+        "Proprietary log sidecars are not interpreted by this wizard. Convert "
+        "relevant labels or events to MAT, CSV, TSV, or TXT.",
+    ),
+}
+_SUFFIX_ALIASES = {".tsv": ".csv", ".pickle": ".pkl"}
+
+
 def format_capability(
     path: Path,
     *,
@@ -217,127 +316,11 @@ def format_capability(
             "BIDS metadata table detected; use it for dataset context, not as "
             "a label/event carrier.",
         )
-    if suffix == ".gdf":
-        return _capability(
-            path,
-            "GDF",
-            "eeg",
-            "needs_review",
-            "GDF event tables often mix trial starts, cues, artifacts, and "
-            "class events; confirm trial anchor, class map, and external label "
-            "alignment before supervised training.",
-        )
-    if suffix in {".edf", ".bdf"}:
-        return _capability(
-            path,
-            "EDF" if suffix == ".edf" else "BDF",
-            "eeg",
-            "needs_review",
-            "EDF / BDF annotations can describe events or intervals; review "
-            "annotation roles, time units, and class map before supervised "
-            "training.",
-        )
-    if suffix == ".cnt":
-        return _capability(
-            path,
-            "Neuroscan CNT",
-            "eeg",
-            "needs_review",
-            "Neuroscan CNT reader available; review events, channel metadata, "
-            "and class mapping. ANT Neuro CNT is not supported by this reader.",
-        )
-    if suffix == ".set":
-        return _capability(
-            path,
-            "EEGLAB",
-            "eeg",
-            "needs_review",
-            "EEGLAB events, urevents, and boundary markers require review; "
-            "boundary must not be treated as a class label.",
-        )
-    if suffix == ".vhdr":
-        return _capability(
-            path,
-            "BrainVision",
-            "eeg",
-            "needs_review",
-            "BrainVision marker sidecars can include stimulus, response, sync, "
-            "and new segment markers; review event roles before apply.",
-        )
-    if suffix == ".vmrk":
-        return _capability(
-            path,
-            "BrainVision markers",
-            "sidecar",
-            "context",
-            "BrainVision marker sidecar detected; use the associated .vhdr "
-            "source and review marker roles.",
-        )
-    if str(path).lower().endswith((".fif", ".fif.gz")):
-        return _capability(
-            path,
-            "MNE FIF",
-            "eeg",
-            "supported",
-            "FIF can be loaded as an EEG recording; review metadata and events "
-            "before supervised training.",
-        )
-    if suffix == ".mat":
-        return _capability(
-            path,
-            "MAT labels",
-            "external_labels",
-            "needs_review",
-            "MAT labels require variable selection, anchor alignment, and class "
-            "map confirmation.",
-        )
-    if suffix in {".csv", ".tsv"}:
-        return _capability(
-            path,
-            "CSV / TSV labels",
-            "external_labels",
-            "needs_review",
-            "CSV / TSV labels require label column, anchor, time model, and "
-            "granularity confirmation.",
-        )
-    if suffix == ".txt":
-        return _capability(
-            path,
-            "TXT labels",
-            "external_labels",
-            "needs_review",
-            "Text label sequences require trial-order or anchor alignment "
-            "confirmation.",
-        )
-    if suffix == ".xdf":
-        return _capability(
-            path,
-            "XDF / LSL",
-            "device_export",
-            "blocked",
-            "XDF / LSL stream selection is not available in this import wizard "
-            "yet. Convert streams to a supported EEG format, preserving marker "
-            "timing and meaning, then review the converted data and labels.",
-        )
-    if suffix in {".pkl", ".pickle"}:
-        return _capability(
-            path,
-            "Pickle sidecar",
-            "sidecar",
-            "blocked",
-            "Pickle label or metadata files are not loaded by this import "
-            "wizard. Convert the labels to MAT, CSV, TSV, or TXT with one "
-            "label column and one placement column.",
-        )
-    if suffix == ".log":
-        return _capability(
-            path,
-            "Proprietary log",
-            "sidecar",
-            "limited",
-            "Proprietary log sidecars are not interpreted by this wizard. "
-            "Convert relevant labels or events to MAT, CSV, TSV, or TXT.",
-        )
+    if path.name.lower().endswith((".fif", ".fif.gz")):
+        suffix = ".fif"
+    details = _FORMAT_DETAILS.get(_SUFFIX_ALIASES.get(suffix, suffix))
+    if details is not None:
+        return _capability(path, *details)
     if suffix and suffix not in {".json", ".md"}:
         return _capability(
             path,

@@ -35,6 +35,7 @@ from .metadata import (
 )
 from .pairing import resolve_label_file_pairing
 from .path_identity import (
+    ScanPathMatch,
     bind_file_choices,
     describe_unresolved_matches,
     file_choice_keys,
@@ -106,7 +107,7 @@ class InterpretationResourceScope:
 
     selected_eeg_files: list[str] = dc_field(default_factory=list)
     materializable_eeg_files: list[str] = dc_field(default_factory=list)
-    eeg_dependency_files: list[str] = dc_field(default_factory=list)
+    eeg_matches: list[ScanPathMatch] = dc_field(default_factory=list)
     eeg_dependencies_by_file: dict[str, list[str]] = dc_field(default_factory=dict)
     label_carriers: list[str] = dc_field(default_factory=list)
     bids_events_json_files: list[str] = dc_field(default_factory=list)
@@ -116,6 +117,14 @@ class InterpretationResourceScope:
         default_factory=dict
     )
     bids: dict[str, Any] = dc_field(default_factory=dict)
+
+    @property
+    def eeg_dependency_files(self) -> list[str]:
+        return [
+            dependency
+            for dependencies in self.eeg_dependencies_by_file.values()
+            for dependency in dependencies
+        ]
 
     @property
     def paths(self) -> list[str]:
@@ -174,11 +183,6 @@ def resolve_interpretation_resource_scope(
         dict.fromkeys(match.resolved for match in matches if match.accepted)
     )
     eeg_dependencies_by_file = _eeg_dependencies_by_file(materializable_files)
-    eeg_dependency_files = [
-        dependency
-        for dependencies in eeg_dependencies_by_file.values()
-        for dependency in dependencies
-    ]
     active_label_carriers = (
         _exclude_paths(
             scan.label_carriers, _string_list(choices.get("excluded_label_carriers"))
@@ -204,7 +208,7 @@ def resolve_interpretation_resource_scope(
     return InterpretationResourceScope(
         selected_eeg_files=selected_files,
         materializable_eeg_files=materializable_files,
-        eeg_dependency_files=eeg_dependency_files,
+        eeg_matches=matches,
         eeg_dependencies_by_file=eeg_dependencies_by_file,
         label_carriers=active_label_carriers,
         bids_events_json_files=list(
@@ -286,9 +290,8 @@ def build_interpretation_candidate(
     carrier_remap = string_mapping(choices.get("label_carrier_remap"))
     required_carriers = _string_list(choices.get("required_label_carriers"))
     known_eeg_files = list(selection) or scan.eeg_files
-    eeg_matches = resolve_required_paths(
-        known_eeg_files, scan.eeg_files, remapped=selection
-    )
+    # Reuse the admitted matches, including failed remaps before deduplication.
+    eeg_matches = resource_scope.eeg_matches
     missing_selected_files = describe_unresolved_matches(eeg_matches)
     unavailable = {
         path
@@ -326,25 +329,11 @@ def build_interpretation_candidate(
     )
     active_label_carriers = list(resource_scope.label_carriers)
     bids = dict(resource_scope.bids)
-    if bids.get("is_bids"):
-        selected_keys = {normalized_path_identity(path) for path in selected_files}
-        for row in bids.get("layout", []):
-            if normalized_path_identity(str(row.get("file") or "")) in selected_keys:
-                blocked_reasons.extend(row.get("channels_issues", []))
-                if label_mode == "external":
-                    blocked_reasons.extend(row.get("events_issues", []))
-    if (
-        scan.source_kind == "bids"
-        and scan.bids.get("is_bids")
-        and selected_files
-        and label_mode == "external"
-        and not _bids_selected_scope_has_events(bids)
-    ):
-        blocked_reasons.append(
-            "BIDS events.tsv was not found for the selected EEG file(s). "
-            "Choose a BIDS run with events.tsv, or return to Import Data for non-BIDS "
-            "labels."
+    blocked_reasons.extend(
+        _bids_selection_issues(
+            scan, bids, selected_files, external_labels=label_mode == "external"
         )
+    )
     label_carrier_choices, missing = _reviewable_carrier_choices(
         choices.get("label_carrier_choices") if label_mode != "skip" else None,
         remap=carrier_remap,
@@ -521,9 +510,7 @@ def build_interpretation_candidate(
     if not missing_selected_files and pairing and not pairing.complete:
         blocked_reasons.append(pairing.blocking_reason())
 
-    identity_eeg_files = [
-        path for path in resource_scope.materializable_eeg_files if Path(path).is_file()
-    ]
+    identity_eeg_files = [path for path in materializable_files if Path(path).is_file()]
     content_identity = build_review_content_identity(
         label_carrier_plan=label_carrier_plan,
         selected_eeg_files=identity_eeg_files,
@@ -677,6 +664,37 @@ def _filter_bids_label_carriers_for_selected_scope(
         for carrier in label_carriers
         if carrier not in all_bids_events or carrier in selected_bids_events
     ]
+
+
+def _bids_selection_issues(
+    scan: ScanResult,
+    bids: dict[str, Any],
+    selected_files: list[str],
+    *,
+    external_labels: bool,
+) -> list[str]:
+    """Only selected recordings may block the review of channels and events."""
+    issues: list[str] = []
+    if bids.get("is_bids"):
+        selected_keys = {normalized_path_identity(path) for path in selected_files}
+        for row in bids.get("layout", []):
+            if normalized_path_identity(str(row.get("file") or "")) in selected_keys:
+                issues.extend(row.get("channels_issues", []))
+                if external_labels:
+                    issues.extend(row.get("events_issues", []))
+    if (
+        scan.source_kind == "bids"
+        and scan.bids.get("is_bids")
+        and selected_files
+        and external_labels
+        and not _bids_selected_scope_has_events(bids)
+    ):
+        issues.append(
+            "BIDS events.tsv was not found for the selected EEG file(s). "
+            "Choose a BIDS run with events.tsv, or return to Import Data for non-BIDS "
+            "labels."
+        )
+    return issues
 
 
 def _bids_selected_scope_has_events(bids: dict[str, Any]) -> bool:
