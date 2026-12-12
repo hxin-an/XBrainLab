@@ -13,7 +13,16 @@ from weakref import ref
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    Q_ARG,
+    QMetaObject,
+    QObject,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt6.QtWidgets import (
     QMainWindow,
 )
@@ -31,6 +40,7 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.training.state import (
+    TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -158,9 +168,8 @@ class _ReadyTestRuntime(QObject):
     restart_started = pyqtSignal()
     restart_progress = pyqtSignal(str)
     restart_finished = pyqtSignal(bool, str)
-    _turn_requested = pyqtSignal(object)
 
-    def __init__(self, controller: Any):
+    def __init__(self, controller: QObject):
         super().__init__()
         self.controller = controller
         self.initialized = True
@@ -173,9 +182,6 @@ class _ReadyTestRuntime(QObject):
         )
         self._started = False
         self._next_turn_id = 1
-        self._turn_requested.connect(
-            controller.handle_user_turn, Qt.ConnectionType.QueuedConnection
-        )
         terminal_signal = getattr(controller, "turn_finished", None)
         if terminal_signal is not None:
             terminal_signal.connect(self.turn_finished)
@@ -201,11 +207,12 @@ class _ReadyTestRuntime(QObject):
             turn_id=self._next_turn_id,
         )
         self._next_turn_id += 1
-        self._turn_requested.emit(
-            AssistantTurnRequest(
-                correlation=correlation,
-                text=text,
-            )
+        request = AssistantTurnRequest(correlation=correlation, text=text)
+        QMetaObject.invokeMethod(
+            self.controller,
+            "handle_user_turn",
+            Qt.ConnectionType.QueuedConnection,
+            Q_ARG(object, request),
         )
         return RuntimeCommandAdmissionResult(
             command_name="submit",
@@ -566,7 +573,7 @@ class TestAgentManagerMethods:
         panel = ChatPanel()
         qtbot.addWidget(panel)
         agent_mgr.chat_panel = panel
-        statuses = []
+        statuses: list[str] = []
         agent_mgr.status_message_received.connect(statuses.append)
         with patch.object(
             agent_mgr.application_service,
@@ -884,15 +891,8 @@ class TestAgentManagerMethods:
         self,
         agent_mgr,
     ):
-        incomplete_controller = MagicMock()
-        incomplete_controller.response_presentation_ready.connect = MagicMock()
-        incomplete_controller.status_update.connect = MagicMock()
-        incomplete_controller.activity_changed.connect = MagicMock()
-        incomplete_controller.confirmation_requested.connect = MagicMock()
-        incomplete_controller.panel_navigation_requested.connect = MagicMock()
+        incomplete_controller = MagicMock(spec=_FakeAgentController)
         incomplete_controller.workflow_ui_handoff_requested = None
-        incomplete_controller.application_command_completed.connect = MagicMock()
-        incomplete_controller.application_command_started.connect = MagicMock()
         with (
             patch(
                 "XBrainLab.ui.components.agent_manager.LLMController",
@@ -3020,37 +3020,40 @@ class TestAgentManagerMethods:
         agent_mgr._assistant_runtime.activate_persisted.assert_called_once_with()
         assert agent_mgr._runtime_unavailable_notice is None
 
-    def test_init_ui_uses_fixed_right_product_dock_titlebar(self, qtbot):
-        from PyQt6.QtWidgets import QDockWidget, QLabel
+    def test_init_ui_uses_fixed_right_product_dock_titlebar(self, qtbot, monkeypatch):
+        from PyQt6.QtWidgets import QDockWidget, QLabel, QPushButton
 
-        from XBrainLab.ui.chat.assistant_dock import AssistantDockTitleBar
+        from XBrainLab.ui.chat.assistant_dock import (
+            AssistantDockTitleBar,
+            AssistantDockView,
+        )
         from XBrainLab.ui.components.agent_manager import AgentManager
 
-        main_window = cast(Any, QMainWindow())
-        main_window.ai_btn = MagicMock()
+        main_window = QMainWindow()
+        monkeypatch.setattr(
+            main_window, "ai_btn", QPushButton(main_window), raising=False
+        )
         qtbot.addWidget(main_window)
-        study = MagicMock()
-        manager = cast(Any, AgentManager(main_window, study))
-        manager.retry_local_assistant = MagicMock()
+        manager = AgentManager(main_window, MagicMock())
+        retry = MagicMock()
+        monkeypatch.setattr(manager, "retry_local_assistant", retry)
 
         manager.init_ui()
-        assert manager.chat_dock is not None
-
-        assert isinstance(manager.chat_dock.titleBarWidget(), AssistantDockTitleBar)
-        features = manager.chat_dock.features()
+        dock_view = manager.chat_dock
+        assert isinstance(dock_view, AssistantDockView)
+        assert manager.chat_panel is dock_view.chat_panel
+        features = dock_view.features()
         assert features & QDockWidget.DockWidgetFeature.DockWidgetClosable
         assert not features & QDockWidget.DockWidgetFeature.DockWidgetMovable
         assert not features & QDockWidget.DockWidgetFeature.DockWidgetFloatable
-        assert manager.chat_dock.allowedAreas() == Qt.DockWidgetArea.RightDockWidgetArea
-        assert manager.chat_panel.minimumWidth() >= 320
-        title = manager.chat_dock.findChild(QLabel, "AssistantDockTitle")
+        assert dock_view.allowedAreas() == Qt.DockWidgetArea.RightDockWidgetArea
+        assert dock_view.chat_panel.minimumWidth() >= 320
+        title = dock_view.findChild(QLabel, "AssistantDockTitle")
         assert title is not None
         assert title.minimumWidth() >= title.fontMetrics().horizontalAdvance(
             "XBrainLab Assistant"
         )
         assert title.text() == "XBrainLab Assistant"
-        dock_view = manager.chat_dock
-        assert isinstance(dock_view, QDockWidget)
         title_bar = dock_view.titleBarWidget()
         assert isinstance(title_bar, AssistantDockTitleBar)
         # The title is the only text widget; status stays on its tooltip/property.
@@ -3059,8 +3062,11 @@ class TestAgentManagerMethods:
         assert title.toolTip() == "Local · Ready"
         assert title.accessibleDescription() == "Assistant status: Local · Ready"
         assert title_bar.property("assistantState") == "ready"
-        manager.chat_panel.retry_local_assistant_requested.emit()
-        manager.retry_local_assistant.assert_called_once_with()
+        dock_view.chat_panel.retry_local_assistant_requested.emit()
+        retry.assert_called_once_with()
+        assert dock_view.new_conversation_button is not None
+        assert dock_view.settings_button is not None
+        assert dock_view.close_button is not None
         for control in (
             dock_view.new_conversation_button,
             dock_view.settings_button,
@@ -3084,9 +3090,9 @@ class TestAgentManagerMethods:
         assert dock_view.settings_button.toolTip() == "Assistant settings"
         assert dock_view.settings_button.accessibleName() == "Assistant settings"
         assert dock_view.settings_button.isCheckable() is False
-        manager.chat_dock.show()
+        dock_view.show()
         dock_view.close_button.click()
-        assert manager.chat_dock.isHidden()
+        assert dock_view.isHidden()
 
     def test_fixed_right_dock_ignores_titlebar_double_click_and_reopens(self, qtbot):
         from XBrainLab.ui.components.agent_manager import AgentManager
@@ -3308,6 +3314,7 @@ class _FakeAgentController(QObject):
         )
         self.processing_finished.emit()
 
+    @pyqtSlot(object)
     def handle_user_turn(self, request: AssistantTurnRequest):
         self._active_correlation = request.correlation
         try:
@@ -3448,7 +3455,7 @@ class TestAgentManagerProductChatFlow:
         trainer = Trainer([])
         service.study.training_manager.trainer = trainer
         trainer.run(interact=False)
-        terminal_events = []
+        terminal_events: list[TrainingLifecycleEvent] = []
         service.training.subscribe(
             "training_terminal_published",
             terminal_events.append,
@@ -3546,6 +3553,8 @@ class TestAgentManagerProductChatFlow:
 
         manager.chat_panel.input_field.setText("hello")
         manager.chat_panel._on_send()
+        assert manager._assistant_turn_state.lease is not None
+        assert fake.received_inputs == []
         qtbot.waitUntil(lambda: manager._assistant_turn_state.lease is None)
 
         messages = manager.chat_controller.messages

@@ -77,12 +77,12 @@ class AgentConfirmationRisk:
     impact_text: str | None = None
 
     def __post_init__(self) -> None:
-        for value, label in (
+        for flag, label in (
             (self.destructive, "destructive"),
             (self.high_impact, "high-impact"),
             (self.long_running, "long-running"),
         ):
-            if not isinstance(value, bool):
+            if not isinstance(flag, bool):
                 raise TypeError(f"Confirmation {label} risk must be a boolean.")
         for value, label in (
             (self.decision_boundary, "decision boundary"),

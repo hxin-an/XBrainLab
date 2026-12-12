@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from copy import deepcopy
-from threading import Event, Thread
+from functools import partial
+from threading import Event, Thread, current_thread
 from time import monotonic
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from transformers import StoppingCriteria, StoppingCriteriaList
+from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import ResourceChecker
@@ -519,14 +520,15 @@ class TestGenerateStream:
 
         def generate(*, stopping_criteria, streamer, **_kwargs):
             assert isinstance(stopping_criteria, StoppingCriteriaList)
-            token_ids = torch.zeros((1, 1), dtype=torch.long)
-            assert not stopping_criteria(token_ids, None).item()
+            token_ids = torch.LongTensor([[0]])
+            scores = torch.FloatTensor([[0.0]])
+            assert not stopping_criteria(token_ids, scores).item()
             calls.append(stopping_criteria)
             if len(calls) == 1:
                 started.set()
                 deadline = monotonic() + 3
                 while not emergency_release.wait(0.001):
-                    if stopping_criteria(token_ids, None).item():
+                    if stopping_criteria(token_ids, scores).item():
                         cancelled.set()
                         break
                     if monotonic() >= deadline:
@@ -621,109 +623,49 @@ class TestGenerateStream:
                 )
             )
 
-    def test_generate_stream_success(self):
+    @pytest.mark.parametrize("fail_first", [False, True])
+    def test_real_stream_joins_generation_and_recovers_from_errors(self, fail_first):
         from XBrainLab.llm.core.backends.local import LocalBackend
 
-        cfg = _make_config()
-        backend = LocalBackend(cfg)
+        backend = LocalBackend(_make_config())
+        tokenizer = MagicMock()
+        tokenizer.apply_chat_template.return_value = "prompt text"
+        tokenizer.return_value.to.return_value = {}
+        model = MagicMock(device="cpu")
+        backend.tokenizer = tokenizer
+        backend.model = model
         backend.is_loaded = True
+        threads: list[Thread] = []
 
-        mock_tokenizer = MagicMock()
-        mock_tokenizer.apply_chat_template.return_value = "prompt text"
-        mock_tokenizer.return_value = MagicMock(to=MagicMock(return_value={}))
+        def generate(*, streamer, **_kwargs):
+            threads.append(current_thread())
+            if fail_first and len(threads) == 1:
+                raise RuntimeError("boom")
+            streamer.on_finalized_text("Hello")
+            streamer.on_finalized_text(" world", stream_end=True)
 
-        mock_model = MagicMock()
-        mock_model.device = "cpu"
-
-        backend.tokenizer = mock_tokenizer
-        backend.model = mock_model
-
-        mock_streamer = MagicMock()
-        mock_streamer.__iter__ = MagicMock(return_value=iter(["Hello", " world"]))
-
-        with (
-            patch.dict(
-                "sys.modules",
-                {
-                    "transformers": MagicMock(
-                        StoppingCriteria=StoppingCriteria,
-                        StoppingCriteriaList=StoppingCriteriaList,
-                        TextIteratorStreamer=MagicMock(return_value=mock_streamer),
-                    ),
-                },
-            ),
-            patch(
-                "XBrainLab.llm.core.backends.local.Thread",
-            ) as mock_thread_cls,
-        ):
-            result = list(
+        def stream():
+            return list(
                 backend.generate_stream(
-                    [{"role": "user", "content": "hi"}],
-                    options=CONFIGURED_TEST_OPTIONS,
-                )
-            )
-            mock_thread_cls.return_value.start.assert_called_once()
-            assert result == ["Hello", " world"]
-
-    def test_generate_stream_surfaces_generation_thread_error(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        cfg = _make_config()
-        backend = LocalBackend(cfg)
-        backend.is_loaded = True
-
-        mock_tokenizer = MagicMock()
-        mock_tokenizer.apply_chat_template.return_value = "prompt text"
-        mock_tokenizer.return_value = MagicMock(to=MagicMock(return_value={}))
-
-        mock_model = MagicMock()
-        mock_model.device = "cpu"
-        mock_model.generate.side_effect = RuntimeError("boom")
-
-        backend.tokenizer = mock_tokenizer
-        backend.model = mock_model
-
-        mock_streamer = MagicMock()
-        mock_streamer.__iter__ = MagicMock(return_value=iter([]))
-
-        class ImmediateThread:
-            def __init__(self, target, **_kwargs):
-                self.target = target
-
-            def start(self):
-                self.target()
-
-            def join(self, timeout=0):
-                return None
-
-            def is_alive(self):
-                return False
-
-        with (
-            patch.dict(
-                "sys.modules",
-                {
-                    "transformers": MagicMock(
-                        StoppingCriteria=StoppingCriteria,
-                        StoppingCriteriaList=StoppingCriteriaList,
-                        TextIteratorStreamer=MagicMock(return_value=mock_streamer),
-                    ),
-                },
-            ),
-            patch(
-                "XBrainLab.llm.core.backends.local.Thread",
-                ImmediateThread,
-            ),
-            pytest.raises(RuntimeError, match="Local generation failed: boom"),
-        ):
-            list(
-                backend.generate_stream(
-                    [{"role": "user", "content": "hi"}],
-                    options=CONFIGURED_TEST_OPTIONS,
+                    [{"role": "user", "content": "hi"}], options=CONFIGURED_TEST_OPTIONS
                 )
             )
 
-        mock_streamer.end.assert_called_once()
+        model.generate.side_effect = generate
+        # Bound a missing streamer.end() so a lost error cannot hang the suite.
+        with patch(
+            "transformers.TextIteratorStreamer",
+            partial(TextIteratorStreamer, timeout=2),
+        ):
+            if fail_first:
+                with pytest.raises(RuntimeError, match="Local generation failed: boom"):
+                    stream()
+            assert stream() == ["Hello", " world"]
+        assert len(threads) == (2 if fail_first else 1)
+        assert all(
+            thread is not current_thread() and not thread.is_alive()
+            for thread in threads
+        )
 
     def test_cancel_generation_waits_for_model_thread_exit(self):
         from XBrainLab.llm.core.backends.local import LocalBackend

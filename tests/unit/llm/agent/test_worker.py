@@ -13,6 +13,7 @@ from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.chat_contract import LOCAL_MODEL_INPUT_TOO_LONG_MESSAGE
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
+    AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchAcknowledgement,
@@ -68,13 +69,13 @@ class _OwnedProcessEngine:
         self.error = error
         self.load_calls = 0
         self.close_calls = 0
-        self.active_backend = None
+        self.active_backend: _OwnedProcessEngine | None = None
 
     def load_model(self) -> None:
         self.load_calls += 1
         if self.error is not None:
             raise self.error
-        self.active_backend = object()
+        self.active_backend = self
 
     def close(self, *, wait_timeout: float = 5.0) -> bool:
         del wait_timeout
@@ -105,16 +106,22 @@ def _launch_spec(
     fallback_reason: str | None = None,
 ) -> AssistantRuntimeLaunchSpec:
     requested_model = model_id or LLMConfig.default_local_model_id()
-    config = LLMConfig(
+
+    class TestConfig(LLMConfig):
+        def has_local_model_cache(self, model_name: str | None = None) -> bool:
+            return model_name == requested_model
+
+        def missing_local_runtime_packages(self) -> list[str]:
+            return []
+
+        def local_backend_cpu_fallback_reason(self) -> str | None:
+            return fallback_reason
+
+    config = TestConfig(
         model_name=requested_model,
         device="cuda" if fallback_reason else "cpu",
         load_in_4bit=bool(fallback_reason),
     )
-    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
-        candidate == requested_model
-    )
-    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
-    config.local_backend_cpu_fallback_reason = lambda: fallback_reason  # type: ignore[method-assign]
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
     assert resolution.launch_spec is not None
     return resolution.launch_spec
@@ -261,7 +268,7 @@ class TestInitializeAgent:
     def test_loads_model(self, owned_worker, qtbot):
         spec = _launch_spec()
         engine = _OwnedProcessEngine(spec.build_config())
-        snapshots = []
+        snapshots: list[AssistantRuntimeSnapshot] = []
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
         with patch(
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner", return_value=engine
@@ -326,7 +333,7 @@ class TestInitializeAgent:
     def test_initialize_agent_logs_cpu_fallback_note(self, owned_worker, qtbot):
         spec = _launch_spec(fallback_reason="CUDA is unavailable")
         engine = _OwnedProcessEngine(spec.build_config())
-        logs = []
+        logs: list[str] = []
         owned_worker.log.connect(logs.append)
         with patch(
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner", return_value=engine
@@ -390,7 +397,7 @@ class TestInitializeAgent:
             ),
         )
         working_engine = _OwnedProcessEngine(spec.build_config())
-        snapshots = []
+        snapshots: list[AssistantRuntimeSnapshot] = []
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
         with patch(
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
@@ -425,53 +432,22 @@ class TestGenerateFromMessages:
         worker.generate_from_messages(_request())
         worker.initialize_agent.assert_called_once_with(spec)
 
-    def test_starts_thread(self, worker):
-        engine = MagicMock()
-        engine.config = MagicMock()
-        engine.config.timeout = 30
-        engine.config.inference_mode = "local"
-        worker.engine = engine
-        fresh = LLMConfig()
-        fresh.timeout = 30
-
-        with (
-            patch("XBrainLab.llm.agent.worker.GenerationThread") as MockGT,
-            patch("XBrainLab.llm.agent.worker.QTimer") as MockTimer,
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=fresh,
-            ),
-        ):
-            gt = MockGT.return_value
-            timer = MockTimer.return_value
-            request = _request("test")
-            worker.generate_from_messages(request)
-            gt.start.assert_called_once()
-            MockGT.assert_called_once_with(engine, request)
-            timer.start.assert_called_once_with(30000)
-            assert [
-                call.args[0]
-                for call in worker.generation_dispatch_acknowledged.emit.call_args_list
-            ] == [
-                AssistantGenerationDispatchAcknowledgement(
-                    generation_id=request.generation_id,
-                    phase=AssistantGenerationDispatchPhase.ACCEPTED,
-                ),
-                AssistantGenerationDispatchAcknowledgement(
-                    generation_id=request.generation_id,
-                    phase=AssistantGenerationDispatchPhase.STARTED,
-                ),
-            ]
-
-    def test_logs_message_size_without_prompt_content(self, qtbot):
+    def test_dispatch_and_stream_keep_request_id_without_logging_prompt(self, qtbot):
         from XBrainLab.backend.utils.logger import logger
         from XBrainLab.llm.agent.worker import AgentWorker
 
         worker = AgentWorker()
-        worker.engine = _StreamingEngine(("done",))  # type: ignore[assignment]
-        completed: list[int] = []
+        engine = _StreamingEngine(("first", "second"))
+        worker.engine = engine  # type: ignore[assignment]
+        acks: list[AssistantGenerationDispatchAcknowledgement] = []
+        chunks: list[tuple[int, str]] = []
+        completed: list[tuple[int, object]] = []
+        worker.generation_dispatch_acknowledged.connect(acks.append)
+        worker.generation_chunk_received.connect(
+            lambda generation_id, text: chunks.append((generation_id, text))
+        )
         worker.generation_finished.connect(
-            lambda generation_id, _tool_calls: completed.append(generation_id)
+            lambda generation_id, tools: completed.append((generation_id, tools))
         )
         private_prompt = "SECRET_EEG_SUBJECT_42_" + "x" * 100
         capture = _MessageCaptureHandler()
@@ -479,10 +455,9 @@ class TestGenerateFromMessages:
 
         try:
             with patch.object(LLMConfig, "load_from_file", return_value=None):
-                worker.generate_from_messages(
-                    _request(private_prompt, generation_id=19)
-                )
-                qtbot.waitUntil(lambda: completed == [19], timeout=2_000)
+                request = _request(private_prompt, generation_id=19)
+                worker.generate_from_messages(request)
+                qtbot.waitUntil(lambda: bool(completed), timeout=2_000)
                 qtbot.waitUntil(
                     lambda: worker.generation_thread is None,
                     timeout=2_000,
@@ -490,12 +465,23 @@ class TestGenerateFromMessages:
         finally:
             logger.removeHandler(capture)
 
+        assert engine.requests == [
+            (request.to_model_messages(), request.generation_profile)
+        ]
+        assert acks == [
+            AssistantGenerationDispatchAcknowledgement(generation_id=19, phase=phase)
+            for phase in (
+                AssistantGenerationDispatchPhase.ACCEPTED,
+                AssistantGenerationDispatchPhase.STARTED,
+            )
+        ]
+        assert chunks == [(19, "first"), (19, "second")]
+        assert completed == [(19, [])]
+        assert worker.timeout_timer is not None and not worker.timeout_timer.isActive()
         log_text = "\n".join(capture.messages)
         assert f"message_chars={len(private_prompt)}" in log_text
         assert private_prompt not in log_text
         assert "SECRET_EEG_SUBJECT_42" not in log_text
-        if worker.timeout_timer is not None:
-            worker.timeout_timer.stop()
 
     def test_request_normalization_failure_is_correlated_and_releases_ids(
         self,
@@ -600,35 +586,6 @@ class TestGenerateFromMessages:
         assert worker._active_generation_id is None
         assert worker._generation_thread_id is None
         assert worker.generation_thread is None
-
-    def test_correlated_request_id_is_forwarded_by_worker_signals(self, worker):
-        engine = MagicMock()
-        engine.config = MagicMock(timeout=30, inference_mode="local")
-        worker.engine = engine
-        fresh = LLMConfig()
-        fresh.timeout = 30
-        request = _request("correlated", generation_id=23)
-
-        with (
-            patch("XBrainLab.llm.agent.worker.GenerationThread") as thread_class,
-            patch("XBrainLab.llm.agent.worker.QTimer"),
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=fresh,
-            ),
-        ):
-            generation_thread = thread_class.return_value
-            worker.generate_from_messages(request)
-            chunk_callback = generation_thread.chunk_received.connect.call_args.args[0]
-            finished_callback = (
-                generation_thread.finished_generation.connect.call_args.args[0]
-            )
-
-            chunk_callback("result")
-            finished_callback()
-
-        worker.generation_chunk_received.emit.assert_called_once_with(23, "result")
-        worker.generation_finished.emit.assert_called_once_with(23, [])
 
     def test_rejects_untyped_generation_payload(self, worker):
         worker.engine = MagicMock()
@@ -990,7 +947,7 @@ class TestReinitializeAgent:
         replacement = _OwnedProcessEngine(request.build_config())
         owned_worker.engine = engine
         owned_worker._runtime_launch_spec = initial_spec
-        snapshots = []
+        snapshots: list[AssistantRuntimeSnapshot] = []
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
 
         with (
@@ -1050,8 +1007,8 @@ class TestReinitializeAgent:
         )
         owned_worker.engine = engine
         owned_worker._runtime_launch_spec = old_spec
-        snapshots = []
-        errors = []
+        snapshots: list[AssistantRuntimeSnapshot] = []
+        errors: list[str] = []
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
         owned_worker.error.connect(errors.append)
 

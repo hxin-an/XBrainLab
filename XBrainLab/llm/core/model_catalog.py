@@ -295,20 +295,12 @@ _PARTIAL_SUFFIXES = (".incomplete", ".lock", ".partial", ".tmp")
 _MAX_SMALL_MANIFEST_BYTES = 8 * 1024 * 1024
 
 
-def _path_is_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
 def _artifact_size(path: Path, *, cache_root: Path) -> int | None:
     """Return a file's size only when its resolved target stays in the cache."""
     try:
         resolved_root = cache_root.resolve(strict=True)
         resolved_path = path.resolve(strict=True)
-        if not _path_is_within(resolved_path, resolved_root):
+        if not resolved_path.is_relative_to(resolved_root):
             return None
         if not resolved_path.is_file():
             return None
@@ -333,7 +325,7 @@ def _tree_has_unsafe_links(root: Path, *, cache_root: Path) -> bool:
             for name in (*directories, *files):
                 candidate = Path(current_root) / name
                 target = candidate.resolve(strict=True)
-                if not _path_is_within(target, resolved_cache):
+                if not target.is_relative_to(resolved_cache):
                     return True
                 # Hub locks truncate and incomplete blobs append. A hardlink
                 # would modify the other name even though resolution stays here.
@@ -385,11 +377,7 @@ def _safe_relative_artifact(root: Path, raw_name: object) -> Path | None:
     if not name or os.path.isabs(name):
         return None
     candidate = root / name
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return None
-    if ".." in Path(name).parts:
+    if not candidate.is_relative_to(root) or ".." in Path(name).parts:
         return None
     return candidate
 
@@ -449,7 +437,7 @@ def _model_artifacts_complete(
         return False
     if (
         not root.is_dir()
-        or not _path_is_within(resolved_root, resolved_cache)
+        or not resolved_root.is_relative_to(resolved_cache)
         or _contains_partial_markers(root)
         or _tree_has_unsafe_links(root, cache_root=cache_root)
     ):
@@ -517,7 +505,7 @@ def _download_policy_error(repo_id: str, cache_dir: str) -> str | None:
         root / ".locks" / hf_model_cache_name(repo_id),
     )
     try:
-        if any(not _path_is_within(path.resolve(), root) for path in candidates):
+        if any(not path.resolve().is_relative_to(root) for path in candidates):
             return "Model cache contains a download path outside its cache boundary."
         for artifact_root in (
             model_root,
@@ -1017,8 +1005,8 @@ def validate_downloaded_model_cache(
     resolved_expected = expected_snapshot.resolve(strict=False)
 
     if (
-        not _path_is_within(resolved_expected, resolved_cache)
-        or not _path_is_within(resolved_returned, resolved_cache)
+        not resolved_expected.is_relative_to(resolved_cache)
+        or not resolved_returned.is_relative_to(resolved_cache)
         or resolved_returned != resolved_expected
     ):
         return _result(

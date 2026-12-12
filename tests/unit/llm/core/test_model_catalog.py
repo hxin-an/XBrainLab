@@ -457,8 +457,9 @@ def test_internal_hf_blob_symlinks_are_supported(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("small_weight_limit")
-def test_sharded_weights_require_every_indexed_artifact(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "models"
+def test_sharded_weights(tmp_path: Path) -> None:
+    # Keep room for the pinned revision and shard names on Windows.
+    cache_dir = tmp_path
     snapshot = (
         cache_dir
         / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"

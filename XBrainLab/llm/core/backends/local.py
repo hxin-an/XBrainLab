@@ -472,7 +472,7 @@ class LocalBackend:
             ):
                 continue
             payload = json.loads(message["content"])
-            selected = []
+            selected: list[dict[str, object]] = []
             packed_index = len(packed_messages) - 1
             for item in payload["items"]:
                 if (
