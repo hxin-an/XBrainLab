@@ -159,6 +159,27 @@ def derive_class_views(
     return global_map, run_maps
 
 
+def external_label_decisions(
+    class_map: Mapping[str, str], *, counts: Mapping[str, int] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Reconstruct reviewed external classes for live import and recipe replay."""
+    decisions: dict[str, dict[str, Any]] = {}
+    for code, name in class_map.items():
+        decisions[code] = {
+            "role": "stimulus",
+            "keep_event": True,
+            "use_as_class": True,
+            "class_name": name,
+            "suggested_name": name,
+            "decision": "resolved",
+            "decision_source": "external_label_mapping",
+            "provenance": "label_import",
+        }
+        if counts is not None and name in counts:
+            decisions[code]["count"] = counts[name]
+    return decisions
+
+
 def build_event_catalog(
     carrier_plans: Iterable[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:

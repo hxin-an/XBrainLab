@@ -130,14 +130,7 @@ def _bids_events_json_candidates_in_directories(
 def bids_events_json_resource_paths(label_carriers: Iterable[str]) -> list[str]:
     """Return every existing events JSON candidate that preview may read."""
     catalog = bids_events_json_resources_by_carrier(label_carriers)
-    result: list[str] = []
-    seen: set[str] = set()
-    for paths in catalog.values():
-        for path in paths:
-            if path not in seen:
-                seen.add(path)
-                result.append(path)
-    return result
+    return list(dict.fromkeys(path for paths in catalog.values() for path in paths))
 
 
 def bids_events_json_resources_by_carrier(

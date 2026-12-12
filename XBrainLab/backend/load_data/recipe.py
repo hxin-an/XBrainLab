@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
+from .event_values import external_label_decisions
 from .metadata import (
     RECORDING_ENTITIES,
     FileMetadataResolution,
@@ -498,22 +499,9 @@ def _merge_label_import_audit_choices(
                 else:
                     carrier_choices.pop("target_event_codes", None)
             if class_map:
-                audit_decisions = {
-                    raw_value: {
-                        "role": "stimulus",
-                        "keep_event": True,
-                        "use_as_class": True,
-                        "class_name": class_name,
-                        "suggested_name": class_name,
-                        "decision": "resolved",
-                        "decision_source": "external_label_mapping",
-                        "provenance": "label_import",
-                    }
-                    for raw_value, class_name in class_map.items()
-                }
                 reviewed_decisions = carrier_choices.get("value_decisions")
                 carrier_choices["value_decisions"] = {
-                    **audit_decisions,
+                    **external_label_decisions(class_map),
                     **(
                         reviewed_decisions
                         if isinstance(reviewed_decisions, dict)

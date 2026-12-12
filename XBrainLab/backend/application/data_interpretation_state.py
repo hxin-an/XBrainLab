@@ -21,6 +21,7 @@ from XBrainLab.backend.load_data.event_values import (
     build_event_catalog,
     class_targets_from_event_catalog,
     derive_class_views,
+    external_label_decisions,
     unresolved_values_for_plan,
 )
 from XBrainLab.backend.load_data.formats import label_carrier_format
@@ -1386,19 +1387,6 @@ class DataInterpretationSessionState:
         class_counts_by_target = DataInterpretationSessionState._class_counts_by_target(
             target_files
         )
-        value_decisions = {
-            raw_value: {
-                "role": "stimulus",
-                "keep_event": True,
-                "use_as_class": True,
-                "class_name": class_name,
-                "suggested_name": class_name,
-                "decision": "resolved",
-                "decision_source": "external_label_mapping",
-                "provenance": "label_import",
-            }
-            for raw_value, class_name in class_map.items()
-        }
         normalized_mode = str(mode or "").strip().lower()
         target_event_codes = sorted(
             str(value).strip()
@@ -1421,18 +1409,9 @@ class DataInterpretationSessionState:
                 targets=targets,
                 class_counts_by_target=class_counts_by_target,
             )
-            carrier_value_decisions = {
-                raw_value: {
-                    **decision,
-                    **(
-                        {"count": carrier_class_counts[class_name]}
-                        if class_name in carrier_class_counts
-                        else {}
-                    ),
-                }
-                for raw_value, decision in value_decisions.items()
-                for class_name in [str(decision.get("class_name") or "")]
-            }
+            carrier_value_decisions = external_label_decisions(
+                class_map, counts=carrier_class_counts
+            )
             label_row_count = (
                 sum(carrier_class_counts.values()) if carrier_class_counts else None
             )
