@@ -908,7 +908,6 @@ class VisualizationPanel(BasePanel):
             self.subject_combo.addItem("All subjects", None)
             self.subject_combo.setEnabled(False)
         for view in self._saliency_views():
-            self._cancel_native_render_binding(view)
             view.set_saliency_coverage(None)
         self._invalidate_view_render_publications()
 
@@ -918,8 +917,6 @@ class VisualizationPanel(BasePanel):
         self.on_update()
 
     def _on_subject_changed(self, _index: int = 0) -> None:
-        for view in self._saliency_views():
-            self._cancel_native_render_binding(view)
         self._invalidate_view_render_publications()
         self.on_update()
 
@@ -3194,7 +3191,12 @@ class VisualizationPanel(BasePanel):
     def _invalidate_view_render_publications(self) -> None:
         self._saliency_render_cache.clear()
         for view in self._saliency_views():
-            view.invalidate_render_publication()
+            # An invalidated worker cannot emit its own terminal notification.
+            if (
+                view not in self._native_render_bindings
+                or not self._cancel_native_render_binding(view)
+            ):
+                view.invalidate_render_publication()
 
     def _clear_application_view_publication(
         self, message: str = _SALIENCY_PUBLICATION_UNAVAILABLE_MESSAGE
