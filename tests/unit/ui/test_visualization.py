@@ -1116,29 +1116,39 @@ class TestSaliency3DPlotWidget:
                 channel_positions=((-0.04, 0, 0.08), (0.04, 0, 0.08), (0, 0.04, 0.08)),
             ),
         )
+
+        def assert_visible_scene():
+            # Qt can deliver the new layout child's show event after worker cleanup.
+            assert widget.native_render_work_idle()
+            assert widget.scene_ready
+            assert widget.plotter_widget is not None
+            assert widget.plotter_widget.isVisible()
+            assert widget.time_slider.isVisible() and widget.time_slider.isEnabled()
+
         widget.update_plot(publication, False)
-        qtbot.waitUntil(widget.native_render_work_idle, timeout=3000)
         if not probe_ok:
+            qtbot.waitUntil(
+                lambda: widget.native_render_work_idle()
+                and any(
+                    "BadWindow" in label.text() and label.isVisible()
+                    for label in widget.findChildren(QLabel)
+                ),
+                timeout=3000,
+            )
             assert not interactors
             assert not widget.scene_ready
-            assert any(
-                "BadWindow" in label.text() and label.isVisible()
-                for label in widget.findChildren(QLabel)
-            )
             return
 
+        qtbot.waitUntil(assert_visible_scene, timeout=3000)
         [interactor] = interactors
-        assert widget.scene_ready and widget.plotter_widget is interactor
-        assert interactor.isVisible()
-        assert widget.time_slider.isVisible() and widget.time_slider.isEnabled()
+        assert widget.plotter_widget is interactor
         [signed] = rendered
         np.testing.assert_allclose(signed, [-2.0] * 3)
 
         widget.update_plot(publication, True)
-        qtbot.waitUntil(widget.native_render_work_idle, timeout=3000)
+        qtbot.waitUntil(assert_visible_scene, timeout=3000)
         assert interactors == [interactor]
-        assert widget.scene_ready and widget.plotter_widget is interactor
-        assert interactor.isVisible()
+        assert widget.plotter_widget is interactor
         _, absolute = rendered
         np.testing.assert_allclose(absolute, [2.0] * 3)
 
