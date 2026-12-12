@@ -37,6 +37,9 @@ from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappin
 from XBrainLab.backend.load_data.label_import import (
     LabelImportService,
 )
+from XBrainLab.backend.load_data.label_resource_reader import (
+    AdmittedLabelResourceReader,
+)
 from XBrainLab.backend.load_data.pairing import resolve_label_file_pairing
 from XBrainLab.backend.load_data.path_identity import (
     bind_file_choices,
@@ -47,7 +50,6 @@ from XBrainLab.backend.utils.logger import logger
 from .commands import LabelImportPlan
 from .epoch_context import EPOCH_HINT_KEY
 from .errors import ApplicationError
-from .label_resource_admission import AdmittedLabelResourceSession
 from .results import ErrorType
 
 
@@ -206,7 +208,7 @@ class DataInterpretationApplyService:
     def apply_label_carriers(
         self,
         candidate: InterpretationCandidate,
-        label_resources: AdmittedLabelResourceSession | None = None,
+        label_resources: AdmittedLabelResourceReader | None = None,
         *,
         recheck_content_identity: bool = True,
     ) -> dict[str, Any]:
@@ -458,7 +460,7 @@ class DataInterpretationApplyService:
         label_plans: list[dict[str, Any]],
         file_mapping: dict[str, str],
         candidate: InterpretationCandidate,
-        label_resources: AdmittedLabelResourceSession,
+        label_resources: AdmittedLabelResourceReader,
     ) -> tuple[dict[str, Any], int]:
         label_map = self._load_event_code_label_map(
             label_plans,
@@ -497,7 +499,7 @@ class DataInterpretationApplyService:
     def _load_event_code_label_map(
         self,
         label_plans: list[dict[str, Any]],
-        label_resources: AdmittedLabelResourceSession,
+        label_resources: AdmittedLabelResourceReader,
     ) -> dict[str, list[dict[str, str]]]:
         label_map: dict[str, list[dict[str, str]]] = {}
         for carrier in label_plans:
@@ -649,7 +651,7 @@ class DataInterpretationApplyService:
     def _load_reviewed_label_map(
         label_plans: list[dict[str, Any]],
         mode: str,
-        label_resources: AdmittedLabelResourceSession,
+        label_resources: AdmittedLabelResourceReader,
     ) -> dict[str, Any]:
         label_map: dict[str, Any] = {}
         for carrier in label_plans:

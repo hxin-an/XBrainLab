@@ -11,6 +11,7 @@ import hashlib
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -39,6 +40,10 @@ from XBrainLab.backend.load_data.content_identity import (
     identity_paths,
 )
 from XBrainLab.backend.load_data.file_observation import observation_key
+from XBrainLab.backend.load_data.label_resource_reader import (
+    AdmittedLabelResourceReader,
+    LabelResourceSpec,
+)
 from XBrainLab.backend.load_data.path_identity import (
     CanonicalPathIdentityScope,
     lexical_path_identity,
@@ -67,7 +72,9 @@ from XBrainLab.backend.load_data.scan import (
     discover_source_preflight_scope,
     scan_source_path,
 )
-from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
+from XBrainLab.backend.utils.filesystem_identity import (
+    filesystem_change_time_ns,
+)
 
 from .commands import (
     ApplyInterpretationCommand,
@@ -103,11 +110,7 @@ from .errors import (
     ConfirmationRequiredError,
     PreconditionError,
 )
-from .label_resource_admission import (
-    AdmittedLabelResourceSession,
-    LabelResourceSpec,
-    session_from_resource_preflight,
-)
+from .label_resource_admission import admit_label_resources
 from .owned_work import owned_work_checkpoint, owned_work_commit_boundary
 from .pipeline_transaction import PipelineStateTransaction
 from .resource_guard import (
@@ -692,90 +695,107 @@ class DataInterpretationCommandService:
             preflight,
         )
         self._ensure_apply_session_is_current(plan)
-        prepared_dataset = self.dataset.prepare_replacement_import(
-            candidate.selected_eeg_files
-        )
-        expected_count = len(candidate.selected_eeg_files)
-        if prepared_dataset.errors or prepared_dataset.success_count != expected_count:
-            errors = list(prepared_dataset.errors)
-            raise ApplicationError(
-                message=(
-                    "Failed to apply interpretation without changing the active "
-                    f"dataset: loaded {prepared_dataset.success_count}/"
-                    f"{expected_count} file(s)"
-                    + (f"; errors: {errors}" if errors else ".")
+        with ExitStack() as parents:
+            try:
+                source_files, ensure_current = capture_source_file_boundaries(
+                    candidate.content_identity, parents
+                )
+            except PreconditionError:
+                # Preserve actionable missing or resized input diagnostics.
+                self._reviewed_content_identity(candidate)
+                raise
+            prepared_dataset = self.dataset.prepare_replacement_import(
+                candidate.selected_eeg_files
+            )
+            expected_count = len(candidate.selected_eeg_files)
+            if (
+                prepared_dataset.errors
+                or prepared_dataset.success_count != expected_count
+            ):
+                errors = list(prepared_dataset.errors)
+                raise ApplicationError(
+                    message=(
+                        "Failed to apply interpretation without changing the active "
+                        f"dataset: loaded {prepared_dataset.success_count}/"
+                        f"{expected_count} file(s)"
+                        + (f"; errors: {errors}" if errors else ".")
+                    ),
+                    error_type=ErrorType.RUNTIME,
+                    recoverable=True,
+                    diagnostics={
+                        "errors": errors,
+                        "success_count": prepared_dataset.success_count,
+                        "expected_count": expected_count,
+                        "state_preserved": True,
+                    },
+                )
+
+            detached_apply = DataInterpretationApplyService(
+                prepared_dataset.loaded_data,
+                data_filepath=self._data_filepath,
+                record_label_import=detached_state.record_label_import_for_recipe,
+            )
+            loaded_files = [
+                self._data_filepath(data) for data in prepared_dataset.loaded_data
+            ]
+            owned_work_checkpoint("Binding reviewed source identity")
+            source_identity_apply = detached_apply.bind_source_content_identity(
+                candidate
+            )
+            owned_work_checkpoint("Applying reviewed channel metadata")
+            channels_apply = detached_apply.apply_bids_channels(candidate)
+            owned_work_checkpoint("Recording interpreted dataset state")
+            interpretation_id = detached_state.next_id("interpretation")
+            applied = self._build_applied_interpretation(
+                interpretation_id=interpretation_id,
+                candidate=candidate,
+                decision=decision,
+                loaded_files=loaded_files,
+            )
+            detached_state.record_applied(applied)
+            owned_work_checkpoint("Applying reviewed recording metadata")
+            metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
+                candidate
+            )
+            owned_work_checkpoint("Applying reviewed label carriers")
+            label_apply = detached_apply.apply_label_carriers(
+                candidate,
+                label_resources,
+                recheck_content_identity=False,
+            )
+            if self._label_apply_blocks_interpretation(candidate, label_apply):
+                # Normal two-phase Apply performs one final full identity pass after
+                # detached preparation.  A changed label payload can fail semantic
+                # materialization before that pass, so classify that failure against
+                # the reviewed bytes now rather than misreporting changed content as
+                # invalid user choices.  This branch is terminal and therefore still
+                # performs exactly one full identity check for the attempt.
+                self._reviewed_content_identity(candidate)
+            owned_work_checkpoint("Recording reviewed epoch hints")
+            internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
+            self._ensure_label_apply_succeeded(candidate, label_apply)
+            owned_work_checkpoint("Interpretation apply prepared")
+            prepared = PreparedInterpretationApply(
+                plan=plan,
+                dataset=prepared_dataset,
+                candidate=candidate,
+                decision=decision,
+                staged_state=StagedInterpretationSessionState(
+                    detached_state.stage_session_state()
                 ),
-                error_type=ErrorType.RUNTIME,
-                recoverable=True,
-                diagnostics={
-                    "errors": errors,
-                    "success_count": prepared_dataset.success_count,
-                    "expected_count": expected_count,
-                    "state_preserved": True,
-                },
+                resource_preflight=preflight,
+                resource_preflight_receipt_reused=receipt_reused,
+                source_files=source_files,
+                source_identity_apply=tuple(deepcopy(source_identity_apply)),
+                channels_apply=tuple(deepcopy(channels_apply)),
+                metadata_apply=tuple(deepcopy(metadata_apply)),
+                label_apply=deepcopy(label_apply),
+                internal_epoch_hints=tuple(deepcopy(internal_epoch_hints)),
             )
 
-        detached_apply = DataInterpretationApplyService(
-            prepared_dataset.loaded_data,
-            data_filepath=self._data_filepath,
-            record_label_import=detached_state.record_label_import_for_recipe,
-        )
-        loaded_files = [
-            self._data_filepath(data) for data in prepared_dataset.loaded_data
-        ]
-        owned_work_checkpoint("Binding reviewed source identity")
-        source_identity_apply = detached_apply.bind_source_content_identity(candidate)
-        owned_work_checkpoint("Applying reviewed channel metadata")
-        channels_apply = detached_apply.apply_bids_channels(candidate)
-        owned_work_checkpoint("Recording interpreted dataset state")
-        interpretation_id = detached_state.next_id("interpretation")
-        applied = self._build_applied_interpretation(
-            interpretation_id=interpretation_id,
-            candidate=candidate,
-            decision=decision,
-            loaded_files=loaded_files,
-        )
-        detached_state.record_applied(applied)
-        owned_work_checkpoint("Applying reviewed recording metadata")
-        metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
-            candidate
-        )
-        owned_work_checkpoint("Applying reviewed label carriers")
-        label_apply = detached_apply.apply_label_carriers(
-            candidate,
-            label_resources,
-            recheck_content_identity=False,
-        )
-        if self._label_apply_blocks_interpretation(candidate, label_apply):
-            # Normal two-phase Apply performs one final full identity pass after
-            # detached preparation.  A changed label payload can fail semantic
-            # materialization before that pass, so classify that failure against
-            # the reviewed bytes now rather than misreporting changed content as
-            # invalid user choices.  This branch is terminal and therefore still
-            # performs exactly one full identity check for the attempt.
-            self._reviewed_content_identity(candidate)
-        owned_work_checkpoint("Recording reviewed epoch hints")
-        internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
-        self._ensure_label_apply_succeeded(candidate, label_apply)
-        owned_work_checkpoint("Interpretation apply prepared")
-        return PreparedInterpretationApply(
-            plan=plan,
-            dataset=prepared_dataset,
-            candidate=candidate,
-            decision=decision,
-            staged_state=StagedInterpretationSessionState(
-                detached_state.stage_session_state()
-            ),
-            resource_preflight=preflight,
-            resource_preflight_receipt_reused=receipt_reused,
-            label_resources=label_resources,
-            source_files=(),
-            source_identity_apply=tuple(deepcopy(source_identity_apply)),
-            channels_apply=tuple(deepcopy(channels_apply)),
-            metadata_apply=tuple(deepcopy(metadata_apply)),
-            label_apply=deepcopy(label_apply),
-            internal_epoch_hints=tuple(deepcopy(internal_epoch_hints)),
-        )
+            verified = self.verify_prepared_apply_content(prepared)
+            ensure_current()
+            return verified
 
     def verify_prepared_apply_content(
         self,
@@ -785,12 +805,10 @@ class DataInterpretationCommandService:
         if not isinstance(prepared, PreparedInterpretationApply):
             raise TypeError("prepared must be a PreparedInterpretationApply")
         owned_work_checkpoint("Verifying prepared import content")
-        observed_identity = self._reviewed_content_identity(
-            prepared.candidate,
-        )
+        observed_identity = self._reviewed_content_identity(prepared.candidate)
+        assert_source_content_boundaries_match(observed_identity, prepared.source_files)
         return replace(
-            prepared,
-            source_files=capture_source_file_boundaries(observed_identity),
+            prepared, verified_scope_sha256=observed_identity["scope_sha256"]
         )
 
     def commit_prepared_apply_interpretation(
@@ -814,6 +832,7 @@ class DataInterpretationCommandService:
             candidate != prepared.candidate
             or decision != prepared.decision
             or current_scope_sha256 != plan.content_scope_sha256
+            or current_scope_sha256 != prepared.verified_scope_sha256
             or not self.state.session_identity_is_current(plan.interpretation_identity)
             or PipelineStateIdentity.from_snapshot(current_pipeline)
             != plan.pipeline_identity
@@ -960,7 +979,7 @@ class DataInterpretationCommandService:
     def _admitted_reviewed_label_resources(
         candidate: InterpretationCandidate,
         preflight: ResourcePreflightResult,
-    ) -> AdmittedLabelResourceSession | None:
+    ) -> AdmittedLabelResourceReader | None:
         specs: list[LabelResourceSpec] = []
         for plan in candidate.label_carrier_plan:
             path = str(plan.get("path") or "").strip()
@@ -993,7 +1012,7 @@ class DataInterpretationCommandService:
             )
         if not specs:
             return None
-        return session_from_resource_preflight(specs, preflight)
+        return admit_label_resources(specs, preflight)
 
     def _resolve_apply_resource_preflight(
         self,

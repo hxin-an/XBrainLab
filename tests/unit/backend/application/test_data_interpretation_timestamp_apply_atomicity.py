@@ -13,10 +13,7 @@ from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
     TimestampLabelStateUnknownError,
 )
-from XBrainLab.backend.application.label_resource_admission import (
-    LabelResourceSpec,
-    session_from_resource_preflight,
-)
+from XBrainLab.backend.application.label_resource_admission import admit_label_resources
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data.candidate import (
@@ -28,6 +25,7 @@ from XBrainLab.backend.load_data.label_import import (
     AtomicLabelStateUnknownError,
     LabelImportService,
 )
+from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 
 
 class _UnsupportedTimestampTarget:
@@ -207,7 +205,7 @@ def test_public_timestamp_apply_preserves_nonrecoverable_state_unknown_error(
     )
     target = _raw(str(eeg_path))
     service = _service([target])
-    resources = session_from_resource_preflight(
+    resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(label_path),

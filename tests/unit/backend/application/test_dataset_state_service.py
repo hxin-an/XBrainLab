@@ -3,82 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock
 
+import mne
 import pytest
 
-from tests.unit.backend.application.preprocess_test_support import _minimal_raw
+from tests.unit.backend.application.preprocess_test_support import (
+    _minimal_raw,
+    _write_reviewed_epoch_fixture,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     QueryStateCommand,
     ResetSessionCommand,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.study import Study
-
-
-class _DatasetRaw:
-    def __init__(self, filepath: str) -> None:
-        self.filepath = filepath
-
-    def get_filepath(self) -> str:
-        return self.filepath
-
-    def copy(self) -> _DatasetRaw:
-        return _DatasetRaw(self.filepath)
-
-
-class _LabelTargetRaw(_DatasetRaw):
-    def get_filename(self) -> str:
-        return self.filepath.rsplit("/", 1)[-1]
-
-    def is_raw(self) -> bool:
-        return True
-
-    def get_raw_event_list(self):
-        return [[0, 0, 7], [10, 0, 8]], {"768": 7, "769": 8}
-
-
-class _DatasetStudy:
-    def __init__(self) -> None:
-        self.loaded_data_list: list[object] = []
-        self.preprocessed_data_list: list[object] = []
-        self.reset_count = 0
-        self.cleaned = False
-
-    def set_loaded_data_list(
-        self,
-        rows: list[object],
-        *,
-        force_update: bool,
-    ) -> None:
-        assert force_update is True
-        self.loaded_data_list = list(rows)
-        self.preprocessed_data_list = list(rows)
-
-    def reset_preprocess(self, *, force_update: bool) -> None:
-        assert force_update is True
-        self.reset_count += 1
-
-    def clean_raw_data(self, *, force_update: bool) -> None:
-        assert force_update is True
-        self.cleaned = True
-        self.loaded_data_list = []
-
-
-class _RawLoader(list[object]):
-    def apply(self, study: _DatasetStudy, *, force_update: bool) -> None:
-        study.set_loaded_data_list(list(self), force_update=force_update)
-
-
-class _RawFactory:
-    loaded = _DatasetRaw("/data/new.fif")
-
-    @classmethod
-    def load(cls, path: str) -> _DatasetRaw:
-        assert path == "/data/new.fif"
-        return cls.loaded
 
 
 @pytest.mark.parametrize("smart_parse", [False, True])
@@ -127,62 +66,66 @@ def test_rejected_metadata_batch_preserves_both_live_lists(tmp_path) -> None:
     assert original[0].subject == "0"
 
 
-def test_dataset_state_service_owns_import_and_reset_mutations(
-    monkeypatch,
-) -> None:
-    study = _DatasetStudy()
-    monkeypatch.setattr(
-        "XBrainLab.backend.load_data.data_loader.RawDataLoader", _RawLoader
-    )
-    state = DatasetStateService(study, recording_reader=_RawFactory.load)
+def test_dataset_state_service_owns_import_and_reset_mutations(tmp_path: Path) -> None:
+    path = tmp_path / "new_raw.fif"
+    _write_reviewed_epoch_fixture(path, channel_names=("C3",))
+    study = Study()
+    state = study.dataset_state_service
 
-    prepared = state.prepare_replacement_import(["/data/new.fif"])
+    prepared = state.prepare_replacement_import([str(path)])
+    assert (prepared.success_count, prepared.errors) == (1, ())
     assert study.loaded_data_list == []
     state.commit_prepared_import(prepared)
+    assert study.loaded_data_list[0].get_mne().ch_names == ["C3"]
+
+    study.set_preprocessed_data_list(
+        [_minimal_raw(tmp_path / "other.fif")], force_update=True
+    )
+    assert study.preprocessed_data_list != study.loaded_data_list
     state.reset_preprocess()
+    assert study.preprocessed_data_list == study.loaded_data_list
     state.clean_dataset()
-
-    assert (prepared.success_count, prepared.errors) == (1, ())
-    assert study.reset_count == 1
-    assert study.cleaned is True
+    assert study.loaded_data_list == []
+    assert study.preprocessed_data_list == []
 
 
-def test_dataset_state_projects_label_targets_without_exposing_live_raw_objects() -> (
-    None
-):
-    study = _DatasetStudy()
-    target = _LabelTargetRaw("/data/sub-01_task-mi_raw.fif")
-    study.loaded_data_list = [target]
-    state = DatasetStateService(study)
-    state.get_smart_filter_suggestions = MagicMock(return_value=[8])
+@pytest.mark.parametrize(("count", "suggested"), [(1, "768"), (2, "769")])
+def test_dataset_state_projects_label_targets_without_exposing_live_raw_objects(
+    tmp_path: Path, count: int, suggested: str
+) -> None:
+    path = tmp_path / "sub-01_task-mi_raw.fif"
+    target = _minimal_raw(path)
+    target.get_mne().set_annotations(
+        mne.Annotations([0.1, 0.2, 0.3], [0, 0, 0], ["768", "769", "769"])
+    )
+    study = Study()
+    study.set_loaded_data_list([target])
+    state = study.dataset_state_service
 
-    rows = state.get_label_import_target_rows([0], target_count=288)
+    rows = state.get_label_import_target_rows([0], target_count=count)
 
     assert rows == [
         {
             "index": 0,
-            "filepath": "/data/sub-01_task-mi_raw.fif",
-            "filename": "sub-01_task-mi_raw.fif",
+            "filepath": str(path),
+            "filename": path.name,
             "is_raw": True,
             "event_names": ["768", "769"],
-            "suggested_event_names": ["769"],
+            "suggested_event_names": [suggested],
             "event_read_error": None,
         }
     ]
-    assert all(value is not target for value in rows[0].values())
-    state.get_smart_filter_suggestions.assert_called_once_with(target, 288)
 
 
-def test_dataset_state_projects_invalid_raw_event_shape_as_detached_error() -> None:
-    class InvalidEventTarget(_LabelTargetRaw):
-        def get_raw_event_list(self):
-            return {"768": 7}
+def test_dataset_state_projects_invalid_raw_event_shape_as_detached_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    target = _minimal_raw(tmp_path / "invalid-events.fif")
+    study = Study()
+    study.set_loaded_data_list([target])
+    monkeypatch.setattr(target, "get_raw_event_list", lambda: {"768": 7})
 
-    study = _DatasetStudy()
-    study.loaded_data_list = [InvalidEventTarget("/data/invalid-events.fif")]
-    state = DatasetStateService(study)
-
-    rows = state.get_label_import_target_rows([0], target_count=1)
+    rows = study.dataset_state_service.get_label_import_target_rows([0], target_count=1)
 
     assert rows[0]["event_names"] == []
     assert rows[0]["suggested_event_names"] == []

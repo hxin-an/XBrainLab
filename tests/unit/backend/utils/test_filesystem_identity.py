@@ -4,6 +4,7 @@ import ctypes
 import gc
 import inspect
 import os
+from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -104,6 +105,36 @@ def test_non_windows_directory_identity_revalidates_normally(tmp_path: Path) -> 
         identity.assert_matches(tmp_path)
 
     assert identity.closed is True
+
+
+def test_windows_batch_pins_distinct_case_paths_and_releases_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = PureWindowsPath(r"\\wsl.localhost\Ubuntu\data")
+    directories = [str(root / name) for name in ("Active", "active", "missing")]
+    opened: dict[str, _FakeHandle] = {}
+
+    def open_directory(path: PureWindowsPath, *, prevent_replacement: bool):
+        assert prevent_replacement
+        assert str(path) not in opened
+        if path.name == "missing":
+            assert all(not handle.closed for handle in opened.values())
+            raise FileNotFoundError(str(path))
+        handle = _FakeHandle()
+        opened[str(path)] = handle
+        return handle
+
+    monkeypatch.setattr(filesystem_identity, "_is_windows", lambda: True)
+    monkeypatch.setattr(filesystem_identity, "Path", PureWindowsPath)
+    monkeypatch.setattr(filesystem_identity, "_canonical_directory", str)
+    monkeypatch.setattr(
+        filesystem_identity, "_open_windows_directory_handle", open_directory
+    )
+    with pytest.raises(FileNotFoundError), ExitStack() as stack:
+        filesystem_identity.guard_source_directories(directories, stack)
+
+    assert set(opened) == {root.anchor, str(root), *directories[:2]}
+    assert all(handle.closed for handle in opened.values())
 
 
 def test_simulated_windows_ancestor_replacement_fails_closed(
@@ -230,3 +261,41 @@ def test_directory_handle_identity_requires_a_supported_provider_and_file_id(
     else:
         identity = filesystem_identity._windows_handle_identity(path, handle)
         assert (identity.device, identity.file_id) == (41, inode)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory notifications")
+def test_directory_monitor_allows_neighbours_but_detects_restored_ancestor(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "recordings"
+    leaf = root / "sub-01"
+    leaf.mkdir(parents=True)
+    with ExitStack() as stack:
+        moved = filesystem_identity.guard_source_directories([str(leaf)], stack)
+        (leaf / "notes.txt").touch()
+        assert not moved()
+        root.rename(tmp_path / "parked").rename(root)
+        assert moved()
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+def test_traversable_shared_parent_does_not_require_a_directory_listing(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+    leaf = shared / "public"
+    leaf.mkdir(parents=True)
+    shared.chmod(0o111)
+    try:
+        with ExitStack() as stack:
+            moved = filesystem_identity.guard_source_directories([str(leaf)], stack)
+            neighbour = tmp_path / "notes.txt"
+            neighbour.touch()
+            neighbour.rename(tmp_path / "unrelated.txt").unlink()
+            assert not moved()
+            shared.rename(tmp_path / "shifted").rename(shared)
+            assert moved()
+    finally:
+        shared.chmod(0o700)

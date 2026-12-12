@@ -2703,7 +2703,6 @@ class ApplicationService(Observable):
 
         try:
             prepared = self.interpretation.prepare_apply_interpretation(plan)
-            prepared = self.interpretation.verify_prepared_apply_content(prepared)
         except Exception as exc:
             return self._prepared_command_failed(
                 command,

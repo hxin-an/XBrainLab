@@ -12,11 +12,15 @@ import re
 import stat
 import sys
 import unicodedata
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, suppress
 from ctypes import wintypes
 from dataclasses import dataclass
-from pathlib import Path
+from io import BufferedReader
+from pathlib import Path, PurePath
 from typing import Any, BinaryIO, Protocol, cast
+
+from .posix_directory_events import observe_directory_moves
 
 _SLUG_MAX_LENGTH = 48
 _HASH_HEX_LENGTH = 12
@@ -174,13 +178,13 @@ class StableDirectoryIdentity:
                     "descriptor."
                 )
             try:
-                observed = os.fstat(directory_fd)
+                directory_stat = os.fstat(directory_fd)
             except OSError as exc:
                 raise FilesystemIdentityError(
                     "Directory descriptor changed before filesystem use."
                 ) from exc
             expected = self.entries[-1]
-            if (int(observed.st_dev), int(observed.st_ino)) != (
+            if (int(directory_stat.st_dev), int(directory_stat.st_ino)) != (
                 expected.device,
                 expected.file_id,
             ):
@@ -221,7 +225,7 @@ class StableDirectoryIdentity:
     def open_existing_binary(
         self,
         path: str | os.PathLike[str],
-    ) -> BinaryIO:
+    ) -> BufferedReader:
         """Open one regular, single-link artifact without following reparse entries."""
         candidate, name = self._artifact_entry(path)
         if self._windows:
@@ -237,7 +241,7 @@ class StableDirectoryIdentity:
         try:
             _require_regular_single_link(descriptor, candidate)
             self.assert_matches(candidate.parent)
-            return os.fdopen(descriptor, "rb")
+            return open(descriptor, "rb")
         except Exception:
             with suppress(OSError):
                 os.close(descriptor)
@@ -610,31 +614,37 @@ class _FileBasicInformation(ctypes.Structure):
 
 
 def filesystem_change_time_ns(
-    path: Path, status: os.stat_result, *, descriptor: int | None = None
+    path: Path,
+    status: os.stat_result,
+    *,
+    descriptor: int | None = None,
+    require_native_change_time: bool = False,
 ) -> int:
-    """Return a change fingerprint for the inspected entry, including WSL shares."""
+    """Read Win32 ChangeTime for WSL shares and guarded content admission."""
     if not _is_windows():
         return status.st_ctime_ns
     if not path.drive:
         path = path.absolute()
-    if not _is_wsl_share_drive(path.drive):
+    if not require_native_change_time and not _is_wsl_share_drive(path.drive):
         return status.st_ctime_ns
 
-    # The WSL redirector synthesizes the Win32 creation time from Linux times.
-    # The first read alone can change Windows Python's st_ctime (creation time).
+    # Windows st_ctime may be creation time, unchanged by in-place rewrites.
+    # WSL also synthesizes creation time, so even a read can change it.
     if descriptor is not None:
         msvcrt = cast(_MsvcrtApi, importlib.import_module("msvcrt"))
-        return _wsl_handle_change_time(path, status, msvcrt.get_osfhandle(descriptor))
+        return _windows_handle_change_time(
+            path, status, msvcrt.get_osfhandle(descriptor)
+        )
     handle = _open_windows_directory_handle(
         path, prevent_replacement=False, open_reparse_point=True
     )
     try:
-        return _wsl_handle_change_time(path, status, handle.value)
+        return _windows_handle_change_time(path, status, handle.value)
     finally:
         handle.close()
 
 
-def _wsl_handle_change_time(
+def _windows_handle_change_time(
     path: Path, status: os.stat_result, native_handle: int
 ) -> int:
     kernel32 = _load_windows_dll("kernel32")
@@ -665,7 +675,7 @@ def _wsl_handle_change_time(
 
 
 def _windows_handle_identity(
-    path: Path,
+    path: PurePath,
     handle: _WindowsDirectoryHandle,
 ) -> FilesystemEntryIdentity:
     file_attribute_directory = 0x0010
@@ -686,7 +696,7 @@ def _windows_file_index(information: _ByHandleFileInformation) -> tuple[int, int
 
 
 def _windows_file_id(
-    kernel32: Any, path: Path, handle: int, information: _ByHandleFileInformation
+    kernel32: Any, path: PurePath, handle: int, information: _ByHandleFileInformation
 ) -> tuple[int, int]:
     get_information_ex = kernel32.GetFileInformationByHandleEx
     get_information_ex.argtypes = (
@@ -717,6 +727,50 @@ def _windows_file_id(
         )
         device = int(file_id_information.volume_serial_number)
     return device, file_id
+
+
+def _source_directory_chain(directories: Iterable[str]) -> Iterator[Path]:
+    seen: set[str] = set()
+    for directory in directories:
+        for component in _directory_chain(_canonical_directory(directory)):
+            # WindowsPath folds case even on case-sensitive WSL shares.
+            key = str(component)
+            if key not in seen:
+                seen.add(key)
+                yield component
+
+
+def guard_source_directories(
+    directories: Iterable[str], stack: ExitStack, *, links: Iterable[Path] = ()
+) -> Callable[[], bool]:
+    """Prevent Windows renames or report POSIX moves before releasing the stack."""
+    components = _source_directory_chain(directories)
+    if _is_windows():
+        for component in components:
+            handle = _open_windows_directory_handle(component, prevent_replacement=True)
+            stack.callback(handle.close)
+        # lstat on Windows exposes creation time. Pin the link itself so a
+        # temporary rename cannot be hidden by putting the same link back.
+        for link in links:
+            handle = _open_windows_directory_handle(
+                link, prevent_replacement=True, open_reparse_point=True
+            )
+            stack.callback(handle.close)
+        return lambda: False
+
+    fallback: list[Path] = []
+    changed = observe_directory_moves(components, stack, fallback)
+    # Check metadata conservatively if permissions or quotas prevent observation.
+    snapshots = [(path, entry_version(path)) for path in fallback]
+    return lambda: changed() or any(
+        entry_version(path) != before for path, before in snapshots
+    )
+
+
+def entry_version(path: Path) -> tuple[int, int, int]:
+    """Track the directory entry itself, without dereferencing a symlink."""
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
 def _retain_windows_identity_chain(

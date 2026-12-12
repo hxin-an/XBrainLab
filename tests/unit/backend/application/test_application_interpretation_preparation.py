@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -23,9 +23,13 @@ from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
     _write_reviewed_epoch_fixture,
 )
+from tests.unit.backend.application.test_resource_guard import (
+    _write_brainvision_fixture,
+)
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
+    ApplicationViewPublication,
     ApplyInterpretationCommand,
     ChangedState,
     CommandResult,
@@ -410,7 +414,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     study = service.study
     old_raw = study.data_manager.loaded_data_list[0]
     candidate_id = command.candidate_id
-    publications = []
+    publications: list[ApplicationViewPublication] = []
     service.subscribe(
         APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         publications.append,
@@ -1290,12 +1294,269 @@ def test_validate_cancel_after_commit_admission_is_rejected_and_success_publishe
     )
 
 
+@pytest.mark.parametrize(
+    "truncate_after",
+    ["_resolve_apply_resource_preflight", "prepare_replacement_import"],
+)
+def test_apply_preserves_review_diagnostics_for_a_truncated_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, truncate_after: str
+) -> None:
+    eeg = tmp_path / "subject01_run1.fif"
+    eeg.write_bytes(b"reviewed EEG")
+    service = ApplicationService(Study())
+    _use_test_raw_factory(service)
+    candidate_id = _review_replacement(service, eeg)
+    owner = (
+        service.dataset
+        if truncate_after == "prepare_replacement_import"
+        else service.interpretation
+    )
+    prepare = getattr(owner, truncate_after)
+
+    def prepare_then_truncate(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        eeg.write_bytes(b"short")
+        return prepared
+
+    monkeypatch.setattr(owner, truncate_after, prepare_then_truncate)
+    rejected = service.execute(
+        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
+    )
+    assert rejected.failed
+    assert rejected.diagnostics["reason"] == "reviewed_content_size_changed"
+    assert rejected.diagnostics["next_action"] == "preview_and_review_again"
+    assert not rejected.state.interpretation.has_applied_interpretation
+
+
+def test_missing_parent_during_apply_preserves_review_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "reviewed"
+    folder.mkdir()
+    eeg = folder / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
+    service = ApplicationService(Study())
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
+    admit = service.interpretation._admitted_reviewed_label_resources
+
+    def move_after_admission(*args):
+        result = admit(*args)
+        folder.rename(tmp_path / "moved")
+        return result
+
+    monkeypatch.setattr(
+        service.interpretation,
+        "_admitted_reviewed_label_resources",
+        move_after_admission,
+    )
+    result = service.execute(command)
+    assert result.failed and result.recoverable
+    assert result.diagnostics["next_action"] == "preview_and_review_again"
+    assert not result.state.interpretation.has_applied_interpretation
+
+
+def test_apply_cannot_commit_without_final_content_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eeg = tmp_path / "subject01_run1.fif"
+    eeg.write_bytes(b"reviewed EEG")
+    service = ApplicationService(Study())
+    _use_test_raw_factory(service)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            service.interpretation, "verify_prepared_apply_content", lambda data: data
+        )
+        rejected = service.execute(command)
+    assert rejected.failed
+    assert rejected.error_type is ErrorType.PRECONDITION
+    assert not rejected.state.interpretation.has_applied_interpretation
+    assert service.execute(command).ok
+
+
+def _set_reproducible_mtime(path: Path) -> None:
+    # WSL mounts of Windows drives may round utime to whole seconds.
+    timestamp = int(path.stat().st_mtime)
+    os.utime(path, (timestamp, timestamp))
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Win32 directory sharing contract")
+@pytest.mark.parametrize(
+    ("entry", "source"),
+    [
+        ("prepare_replacement_import", "fif"),
+        ("_read_recording", "fif"),
+        ("_read_recording", "brainvision_marker"),
+    ],
+)
+def test_apply_keeps_source_parent_in_place_only_while_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, source: str
+) -> None:
+    folder = tmp_path / "active"
+    folder.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    if source == "brainvision_marker":
+        eeg, _, marker = _write_brainvision_fixture(tmp_path)
+        header = eeg.read_text(encoding="utf-8")
+        eeg.write_text(
+            header.replace(marker.name, f"active/{marker.name}"), encoding="utf-8"
+        )
+        marker = marker.rename(folder / marker.name)
+        contents = marker.read_bytes() + b"Mk1=Comment,0.0,101,1,0\n"
+        marker.write_bytes(contents)
+        (other / marker.name).write_bytes(contents.replace(b"0.0,", b"7.0,"))
+    else:
+        eeg = folder / "subject01_run1_raw.fif"
+        _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
+        _write_reviewed_epoch_fixture(other / eeg.name, channel_names=("C4",))
+    held = tmp_path / "held"
+    study = Study()
+    service = ApplicationService(study)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
+    read = getattr(service.dataset, entry)
+
+    def attempt_swap(path):
+        (folder / "unrelated.txt").touch()
+        try:
+            folder.rename(held)
+        except PermissionError:
+            return read(path)
+        other.rename(folder)
+        try:
+            return read(path)
+        finally:
+            folder.rename(other)
+            held.rename(folder)
+
+    monkeypatch.setattr(service.dataset, entry, attempt_swap)
+    result = service.execute(command)
+    assert result.ok
+    assert (folder / "unrelated.txt").exists()
+    recording = study.data_manager.loaded_data_list[0].get_mne()
+    if source == "brainvision_marker":
+        assert recording.annotations is not None
+        assert list(recording.annotations.description) == ["Comment/0.0"]
+    else:
+        assert recording.ch_names == ["C3"]
+    folder.rename(held)
+    held.rename(folder)
+
+
+def test_apply_rejects_fif_restored_after_loading_different_channels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eeg = tmp_path / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg, channel_names=("C4",))
+    unreviewed = eeg.read_bytes()
+    _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
+    reviewed = eeg.read_bytes()
+    assert len(unreviewed) == len(reviewed)
+    _set_reproducible_mtime(eeg)
+    previous = _minimal_raw(tmp_path / "previous.fif")
+    study = Study()
+    study.set_loaded_data_list([previous], force_update=True)
+    service = ApplicationService(study)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
+    read = service.dataset._read_recording
+    loaded_channels = []
+
+    def read_then_restore(path):
+        original = eeg.stat()
+        eeg.write_bytes(unreviewed)
+        try:
+            raw = read(path)
+            loaded_channels.extend(raw.get_mne().ch_names)
+            return raw
+        finally:
+            eeg.write_bytes(reviewed)
+            os.utime(eeg, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(service.dataset, "_read_recording", read_then_restore)
+        rejected = service.execute(command)
+
+    assert loaded_channels == ["C4"]
+    assert eeg.read_bytes() == reviewed
+    assert rejected.failed
+    assert rejected.diagnostics["code"] == "interpretation_apply_resource_changed"
+    assert study.data_manager.loaded_data_list == [previous]
+    assert service.execute(command).ok
+    assert study.data_manager.loaded_data_list[0].get_mne().ch_names == ["C3"]
+
+
+@pytest.mark.parametrize("change", ["replace", "rewrite", "remove"])
+def test_apply_rejects_source_changed_after_its_final_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from XBrainLab.backend.load_data import content_identity
+
+    eeg = tmp_path / "subject01_run1.fif"
+    reviewed = b"reviewed EEG a"
+    eeg.write_bytes(reviewed)
+    _set_reproducible_mtime(eeg)
+    previous = _minimal_raw(tmp_path / "previous.fif")
+    study = Study()
+    study.set_loaded_data_list([previous], force_update=True)
+    service = ApplicationService(study)
+    _use_test_raw_factory(service)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
+    original_hash = content_identity._stable_stream_sha256
+    hashed = []
+
+    def hash_then_change(path):
+        result = original_hash(path)
+        if path == eeg:
+            hashed.append(path)
+            if change == "remove":
+                eeg.unlink()
+            else:
+                original = eeg.stat()
+                replacement = eeg if change == "rewrite" else eeg.with_suffix(".tmp")
+                replacement.write_bytes(b"reviewed EEG b")
+                os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+                if change == "replace":
+                    replacement.replace(eeg)
+                else:
+                    assert eeg.stat().st_ino == original.st_ino
+                assert eeg.stat().st_size == original.st_size
+                assert eeg.stat().st_mtime_ns == original.st_mtime_ns
+        return result
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(content_identity, "_stable_stream_sha256", hash_then_change)
+        rejected = service.execute(command)
+
+    assert hashed == [eeg]
+    assert rejected.failed
+    assert rejected.error_type is ErrorType.PRECONDITION
+    assert rejected.diagnostics["state_preserved"] is True
+    assert not rejected.state.interpretation.has_applied_interpretation
+    assert study.data_manager.loaded_data_list == [previous]
+
+    eeg.write_bytes(reviewed)
+    assert service.execute(command).ok
+    assert study.data_manager.loaded_data_list[0].get_filepath() == str(eeg)
+
+
 def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from XBrainLab.backend.application.data_interpretation_apply_preparation import (
         SourceFileBoundary,
+        capture_source_file_boundaries,
     )
 
     source_dir = tmp_path / "reviewed"
@@ -1305,6 +1566,7 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     rewritten_bytes = b"reviewed EEG identity b"
     assert len(reviewed_bytes) == len(rewritten_bytes)
     eeg_path.write_bytes(reviewed_bytes)
+    _set_reproducible_mtime(eeg_path)
     old_path = tmp_path / "previous.fif"
     old_path.write_bytes(b"previous EEG identity")
     old_raw = _minimal_raw(old_path)
@@ -1313,34 +1575,14 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     service = ApplicationService(study)
     _use_test_raw_factory(service)
 
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "skip_labels": True,
-            },
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, eeg_path)
     candidate = service.interpretation.state.resolve_candidate(candidate_id)
-    identity_row = next(
-        item
-        for item in candidate.content_identity["files"]
-        if item["role"] == "selected_eeg"
-    )
     initial_stat = eeg_path.stat()
-    untrusted_stat_boundary = SourceFileBoundary(
-        path=str(eeg_path.resolve()),
-        role=str(identity_row["role"]),
-        sha256=str(identity_row["sha256"]),
-        device=int(initial_stat.st_dev),
-        inode=int(initial_stat.st_ino),
-        file_bytes=int(initial_stat.st_size),
-        modified_ns=int(initial_stat.st_mtime_ns),
-        changed_ns=int(initial_stat.st_ctime_ns),
-    )
+    # Replay one stale file identity so only the final digest can catch the edit.
+    with ExitStack() as parents:
+        (untrusted_stat_boundary,), _ = capture_source_file_boundaries(
+            candidate.content_identity, parents
+        )
     monkeypatch.setattr(
         SourceFileBoundary,
         "capture",
@@ -1348,20 +1590,17 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     )
 
     interpretation = service.interpretation
-    original_prepare = interpretation.prepare_apply_interpretation
+    verify = interpretation.verify_prepared_apply_content
     preparation_ready = Event()
     release_preparation = Event()
 
-    def _block_after_prepare(plan):
-        prepared = original_prepare(plan)
+    def _block_before_hash(prepared):
         preparation_ready.set()
         assert release_preparation.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return prepared
+        return verify(prepared)
 
     monkeypatch.setattr(
-        interpretation,
-        "prepare_apply_interpretation",
-        _block_after_prepare,
+        interpretation, "verify_prepared_apply_content", _block_before_hash
     )
     command = ApplyInterpretationCommand(
         candidate_id=candidate_id,
@@ -1397,11 +1636,7 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     assert study.data_manager.loaded_data_list == [old_raw]
     assert rejected.state.interpretation.has_applied_interpretation is False
 
-    monkeypatch.setattr(
-        interpretation,
-        "prepare_apply_interpretation",
-        original_prepare,
-    )
+    monkeypatch.setattr(interpretation, "verify_prepared_apply_content", verify)
     eeg_path.write_bytes(reviewed_bytes)
     retry = service.execute(
         command,
@@ -1411,3 +1646,163 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     assert retry.ok
     assert retry.state.interpretation.has_applied_interpretation is True
     assert study.data_manager.loaded_data_list[0].get_filepath() == str(eeg_path)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.parametrize("during", ["verification", "hash"])
+def test_apply_never_verifies_a_different_fif_than_it_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during: str
+) -> None:
+    from XBrainLab.backend.load_data import content_identity
+
+    root = tmp_path.resolve()
+    active, other, reviewed = root / "active", root / "other", root / "reviewed"
+    active.mkdir()
+    other.mkdir()
+    eeg = active / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
+    _write_reviewed_epoch_fixture(other / eeg.name, channel_names=("C4",))
+    assert eeg.stat().st_size == (other / eeg.name).stat().st_size
+    study = Study()
+    previous = _minimal_raw(root / "previous.fif")
+    study.set_loaded_data_list([previous], force_update=True)
+    service = ApplicationService(study)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
+    admit = service.interpretation._admitted_reviewed_label_resources
+
+    def swap_before_load(*args):
+        resources = admit(*args)
+        active.rename(reviewed)
+        other.rename(active)
+        return resources
+
+    owner: object
+    if during == "hash":
+        owner, name = content_identity, "_stable_stream_sha256"
+    else:
+        owner, name = service.interpretation, "verify_prepared_apply_content"
+    verify = getattr(owner, name)
+    attempts: list[str] = []
+
+    def verify_original(value):
+        attempts.append(during)
+        try:
+            active.rename(other)
+        except PermissionError:
+            return verify(value)
+        reviewed.rename(active)
+        try:
+            return verify(value)
+        finally:
+            active.rename(reviewed)
+            other.rename(active)
+
+    monkeypatch.setattr(
+        service.interpretation, "_admitted_reviewed_label_resources", swap_before_load
+    )
+    monkeypatch.setattr(owner, name, verify_original)
+    rejected = service.execute(command)
+    assert attempts == [during]
+    assert rejected.failed and rejected.error_type is ErrorType.PRECONDITION
+    assert study.data_manager.loaded_data_list == [previous]
+    assert not rejected.state.interpretation.has_applied_interpretation
+    active.rename(other)
+    reviewed.rename(active)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.parametrize(
+    "alias", ["directory", "chain", "marker", "case", "stable", "revisit"]
+)
+def test_brainvision_apply_uses_only_reviewed_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    root = tmp_path.resolve()
+    header, _, marker = _write_brainvision_fixture(root)
+    active = root / "active"
+    reviewed = root / ("Active" if alias == "case" else "reviewed")
+    other = root / "other"
+    reviewed.mkdir()
+    other.mkdir()
+    header.write_text(
+        header.read_text(encoding="utf-8").replace(
+            marker.name, f"active/{marker.name}"
+        ),
+        encoding="utf-8",
+    )
+    marker = marker.rename(reviewed / marker.name)
+    contents = marker.read_bytes() + b"Mk1=Comment,0.0,101,1,0\n"
+    marker.write_bytes(contents)
+    (other / marker.name).write_bytes(contents.replace(b"0.0,", b"7.0,"))
+    if alias == "case" and active.exists():
+        pytest.skip("Case-insensitive filesystem")
+    if os.name == "nt" and alias != "case":
+        probe = root / "link_probe"
+        try:
+            probe.symlink_to(marker)
+        except OSError as exc:
+            if exc.winerror == 1314:
+                pytest.skip("Windows symlink privilege unavailable")
+            raise
+        probe.unlink()
+    link, target = active, other
+    if alias == "marker":
+        active.mkdir()
+        link, target = active / marker.name, other / marker.name
+        link.symlink_to(marker)
+    elif alias in {"chain", "stable"}:
+        link = root / "current"
+        link.symlink_to(reviewed, target_is_directory=True)
+        active.symlink_to(link.name, target_is_directory=True)
+    elif alias != "case":
+        active.symlink_to(reviewed, target_is_directory=True)
+        if alias == "revisit":
+            marker.rename(reviewed / "markers.vmrk")
+            marker.symlink_to(Path("..") / "active" / "markers.vmrk")
+
+    study = Study()
+    service = ApplicationService(study)
+    command = ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, header), confirmed=True
+    )
+    read = service.dataset._read_recording
+
+    def load(path):
+        if alias in {"stable", "revisit"}:
+            return read(path)
+        if alias == "case":
+            other.rename(active)
+            try:
+                return read(path)
+            finally:
+                active.rename(other)
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                link.rename(root / "parked")
+            return read(path)
+        parked = link.rename(root / "parked")
+        link.symlink_to(target, target_is_directory=target.is_dir())
+        try:
+            return read(path)
+        finally:
+            link.unlink()
+            parked.rename(link)
+
+    monkeypatch.setattr(service.dataset, "_read_recording", load)
+    result = service.execute(command)
+    if alias in {"stable", "revisit"} or (os.name == "nt" and alias != "case"):
+        assert result.ok
+        recording = study.data_manager.loaded_data_list[0].get_mne()
+        assert recording.annotations is not None
+        assert list(recording.annotations.description) == ["Comment/0.0"]
+    else:
+        assert result.failed
+        assert result.diagnostics["code"] == (
+            "interpretation_apply_resource_unavailable"
+            if alias == "case"
+            else "interpretation_apply_resource_changed"
+        )
+        assert not result.state.interpretation.has_applied_interpretation
+        assert not study.data_manager.loaded_data_list

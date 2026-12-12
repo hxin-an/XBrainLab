@@ -1,17 +1,18 @@
 """Bounded BrainVision dependency parsing shared by admission and RAM estimation."""
 
+from collections import deque
 from pathlib import Path, PureWindowsPath
 
 from XBrainLab.backend.application.errors import PreconditionError
+from XBrainLab.backend.utils.filesystem_identity import entry_version
 
 from .bids_dataset_index import current_bids_dataset_index_for_path
 
 BRAINVISION_HEADER_MAX_BYTES = 1_048_576
 
 
-def brainvision_parser_dependencies(vhdr_file: str) -> list[str]:
-    """Resolve BrainVision data/marker references from one bounded text header."""
-    path = Path(vhdr_file).expanduser()
+def _header_references(path: Path) -> dict[str, str]:
+    """Read only the bounded text header, never the signal or marker payload."""
     try:
         with path.open("rb") as handle:
             payload = handle.read(BRAINVISION_HEADER_MAX_BYTES + 1)
@@ -33,8 +34,13 @@ def brainvision_parser_dependencies(vhdr_file: str) -> list[str]:
                 "max_bytes": BRAINVISION_HEADER_MAX_BYTES,
             },
         )
-    text = _decode_brainvision_header(payload)
-    references = _brainvision_common_info_references(text)
+    return _brainvision_common_info_references(_decode_brainvision_header(payload))
+
+
+def brainvision_parser_dependencies(vhdr_file: str) -> list[str]:
+    """Resolve BrainVision data/marker references from one bounded text header."""
+    path = Path(vhdr_file).expanduser()
+    references = _header_references(path)
     dependencies: list[str] = []
     for key, expected_suffix in (("datafile", ".eeg"), ("markerfile", ".vmrk")):
         reference = references.get(key)
@@ -47,6 +53,55 @@ def brainvision_parser_dependencies(vhdr_file: str) -> list[str]:
         )
         dependencies.append(str(dependency))
     return dependencies
+
+
+def brainvision_dependency_links(
+    header: Path, reviewed: list[str]
+) -> dict[Path, tuple[int, int, int]]:
+    """Bind MNE's literal header paths to the reviewed files, including aliases."""
+    root = header.parent
+    links: dict[Path, tuple[int, int, int]] = {}
+    targets = set()
+    for reference in _header_references(header).values():
+        # MNE joins the literal DataFile and MarkerFile values to the header folder.
+        relative = Path(reference)
+        if relative.anchor or ".." in relative.parts:
+            raise _brainvision_dependency_error(header, reference, "Unsafe path.")
+        # Stamp links before resolving their targets. A later alias change must
+        # invalidate the load even if the original reviewed file is unchanged.
+        for link, version in _dependency_links(root, relative).items():
+            links.setdefault(link, version)
+        targets.add(str((root / relative).resolve(strict=True)))
+    if targets != set(reviewed):
+        raise _brainvision_dependency_error(
+            header, header.name, "Parser dependencies changed after review."
+        )
+    return links
+
+
+def _dependency_links(root: Path, relative: Path) -> dict[Path, tuple[int, int, int]]:
+    """Follow each hop, since resolve() returns only the final file."""
+    pending = deque(relative.parts)
+    hops = 0
+    current = root
+    links: dict[Path, tuple[int, int, int]] = {}
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        current /= part
+        if current.is_symlink():
+            # The same link can occur twice with different remaining filenames.
+            # Bound traversal even if a link changes while we follow it.
+            hops += 1
+            if hops > 64:
+                raise ValueError("Too many BrainVision dependency links.")
+            links.setdefault(current, entry_version(current))
+            target = current.readlink()
+            current = current.parent
+            pending.extendleft(reversed(target.parts))
+    return links
 
 
 def _decode_brainvision_header(payload: bytes) -> str:

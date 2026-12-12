@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from io import UnsupportedOperation
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,31 @@ class _BoundedBinaryReader:
         return line
 
 
+def _optional_text(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text or None
+
+
+@dataclass(frozen=True, slots=True)
+class LabelResourceSpec:
+    """One external label path and its parser-affecting configuration."""
+
+    path: str
+    label_field: str | None = None
+    anchor: str | None = None
+    duration_field: str | None = None
+    sequence_only: bool = False
+
+    def normalized(self) -> LabelResourceSpec:
+        return LabelResourceSpec(
+            path=resolved_path_value(self.path),
+            label_field=_optional_text(self.label_field),
+            anchor=_optional_text(self.anchor),
+            duration_field=_optional_text(self.duration_field),
+            sequence_only=bool(self.sequence_only),
+        )
+
+
 class AdmittedLabelResourceReader:
     """Materialize only specs in one exact admitted label-resource scope."""
 
@@ -105,61 +131,38 @@ class AdmittedLabelResourceReader:
         self,
         resource_reader: AdmittedResourceReader,
         *,
-        admitted_specs: dict[str, dict[str, Any]],
+        admitted_specs: dict[str, LabelResourceSpec],
     ) -> None:
         self._resource_reader = resource_reader
         self._admitted_specs = dict(admitted_specs)
 
-    def load(
-        self,
-        path: str,
-        *,
-        label_field: str | None = None,
-        anchor: str | None = None,
-        duration_field: str | None = None,
-        sequence_only: bool = False,
-    ) -> Any:
-        """Load one exact admitted path/config through the bounded stream."""
-        key = _path_key(path)
-        admitted = self._admitted_specs.get(key)
-        admitted_path = (
-            str(admitted.get("path") or "")
-            if isinstance(admitted, dict)
-            else _path_value(path)
-        )
-        requested = {
-            "path": admitted_path,
-            "label_field": _optional_text(label_field),
-            "anchor": _optional_text(anchor),
-            "duration_field": _optional_text(duration_field),
-            "sequence_only": bool(sequence_only),
-        }
-        if admitted != requested:
+    def load(self, path: str) -> Any:
+        """Use only the parser settings bound to this exact path at admission."""
+        key = resolved_path_identity(path)
+        spec = self._admitted_specs.get(key)
+        if spec is None:
             raise PreconditionError(
-                "Label parser configuration was not admitted by resource preflight.",
-                diagnostics={
-                    "code": "label_resource_configuration_not_admitted",
-                    "path": admitted_path,
-                },
+                f"Label resource was not admitted for this command: {path}.",
+                diagnostics={"code": "label_resource_not_admitted", "path": key},
             )
         try:
             return label_loader.load_label_file(
-                admitted_path,
-                label_field=label_field,
-                anchor=anchor,
-                duration_field=duration_field,
-                sequence_only=sequence_only,
+                spec.path,
+                label_field=spec.label_field,
+                anchor=spec.anchor,
+                duration_field=spec.duration_field,
+                sequence_only=spec.sequence_only,
                 resource_reader=self,
             )
         except (PreconditionError, FileCorruptedError):
             raise
         except (EOFError, OSError, TypeError, ValueError) as exc:
-            raise FileCorruptedError(admitted_path, str(exc)) from exc
+            raise FileCorruptedError(spec.path, str(exc)) from exc
 
     @contextmanager
     def open_binary(self, path: str, *, purpose: str) -> Iterator[_BoundedBinaryReader]:
         """Open a stable file descriptor capped at its admitted byte length."""
-        path_value = _path_value(path)
+        path_value = resolved_path_value(path)
         key = self._resource_reader.canonical_key(path_value)
         identity = self._resource_reader.admitted_files.get(key)
         if identity is None:
@@ -188,9 +191,6 @@ class AdmittedLabelResourceReader:
                         "parse_started": False,
                     },
                 ) from exc
-
-    def diagnostics(self) -> dict[str, Any]:
-        return self._resource_reader.diagnostics()
 
 
 def _assert_open_identity(
@@ -221,16 +221,3 @@ def _assert_open_identity(
                 "changed_fields": changed,
             },
         )
-
-
-def _path_key(path: str | Path) -> str:
-    return resolved_path_identity(path)
-
-
-def _path_value(path: str | Path) -> str:
-    return resolved_path_value(path)
-
-
-def _optional_text(value: Any) -> str | None:
-    text = str(value or "").strip()
-    return text or None

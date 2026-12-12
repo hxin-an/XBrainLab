@@ -8,10 +8,7 @@ import pytest
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
-from XBrainLab.backend.application.label_resource_admission import (
-    LabelResourceSpec,
-    session_from_resource_preflight,
-)
+from XBrainLab.backend.application.label_resource_admission import admit_label_resources
 from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data.candidate import (
@@ -20,6 +17,7 @@ from XBrainLab.backend.load_data.candidate import (
 from XBrainLab.backend.load_data.label_carriers import (
     review_label_carriers,
 )
+from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
 from XBrainLab.backend.load_data.metadata import metadata_for_file
 
 
@@ -111,7 +109,7 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
         record_label_import=lambda **_kwargs: None,
     )
 
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(labels),
@@ -201,7 +199,7 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(events),
@@ -278,7 +276,7 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(events),
