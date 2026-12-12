@@ -22,34 +22,34 @@ if __name__ == "__main__" and not __package__:
 
 from scripts.validation.app_polish_capture_contract import (
     build_source_bound_capture_session,
-    validate_source_bound_capture_session,
+    validate_capture_source_binding,
     validate_source_bound_screenshot,
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    dpi_scale_label,
     inspect_screenshot_artifact,
+    qt_physical_dimension,
     replace_capture_directory,
-    validate_source_identity,
+)
+from scripts.validation.chatpanel_capture_contract import (
+    DPI_CONTENT_REGIONS,
+    DPI_CONTENT_SCREENSHOTS,
+    DPI_CONTENT_WIDTHS,
+    FIRST_PAINT_SCREEN_FILES,
+    FULL_WINDOW_CHECKS,
+    FULL_WINDOW_DOCK_SCREENSHOTS,
+    capture_passed,
 )
 
 CAPTURE_SCRIPT = ROOT / "scripts/validation/capture_chatpanel_ui_ux_walkthrough.py"
 GENERATOR = "scripts/validation/run_chatpanel_ui_dpi_gate.py"
 MANIFEST_NAME = "dpi-gate.json"
 REQUIRED_QT_SCALE_FACTORS = (1.0, 1.25, 1.5)
-FULL_WINDOW_DOCK_SCREENSHOTS = (
-    "first-paint-320-real-dock.png",
-    "main-window-dock-420-response-visible.png",
-)
 NARROW_CROP_SCREENSHOTS = (
     "responsive-320-idle.png",
     "narrow-message-content-boundaries.png",
 )
-DPI_CONTENT_SCREENSHOTS = (
-    "dpi-320-message-error-confirmation.png",
-    "dpi-420-message-error-confirmation.png",
-    "dpi-760-message-error-confirmation.png",
-)
-DPI_CONTENT_WIDTHS = (320, 420, 760)
 SELECTED_SCREENSHOTS = (
     *FULL_WINDOW_DOCK_SCREENSHOTS,
     *NARROW_CROP_SCREENSHOTS,
@@ -70,10 +70,6 @@ CLAIM_BOUNDARY = " ".join(LIMITATIONS)
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "chatpanel-dpi"
 
 
-def _scale_label(scale: float) -> str:
-    return f"{round(scale * 100):03d}"
-
-
 def _mapping(value: object) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
@@ -92,10 +88,6 @@ def _positive_dimensions(value: object) -> bool:
     )
 
 
-def _physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
-    return max(int(logical_size * device_pixel_ratio + 0.5), 1)
-
-
 def _is_sha256(value: object) -> bool:
     return (
         isinstance(value, str)
@@ -112,7 +104,7 @@ def _matches_scale(value: object, expected: float, tolerance: float) -> bool:
 
 
 def _surface_record(payload: Mapping[str, Any], filename: str) -> Mapping[str, Any]:
-    if filename == "first-paint-320-real-dock.png":
+    if filename == FIRST_PAINT_SCREEN_FILES[1]:
         first_paint = _mapping(payload.get("first_paint_320_contract"))
         record = _mapping(first_paint.get("real_dock"))
         return record if record.get("file") == filename else {}
@@ -154,7 +146,7 @@ def _validate_full_window_record(filename: str, record: Mapping[str, Any]) -> li
         return [f"full-window dock evidence is missing: {filename}"]
     if not _positive_dimensions(record.get("pixel_size")):
         failures.append(f"full-window dock pixel size is missing: {filename}")
-    if filename == "first-paint-320-real-dock.png":
+    if filename == FIRST_PAINT_SCREEN_FILES[1]:
         if (
             record.get("surface") != "real_dock"
             or record.get("real_main_window") is not True
@@ -167,15 +159,9 @@ def _validate_full_window_record(filename: str, record: Mapping[str, Any]) -> li
         return failures
 
     checks = _mapping(record.get("checks"))
-    required_checks = (
-        "real_main_window_visible",
-        "real_qdockwidget_visible",
-        "dock_is_not_floating",
-        "render_content_ready",
-    )
     if not _positive_dimensions(record.get("logical_size")):
         failures.append(f"full-window dock logical size is missing: {filename}")
-    if any(checks.get(name) is not True for name in required_checks):
+    if any(checks.get(name) is not True for name in FULL_WINDOW_CHECKS):
         failures.append(f"full-window dock contract failed: {filename}")
     if list(record.get("failures") or []):
         failures.append(f"full-window dock record has failures: {filename}")
@@ -220,7 +206,7 @@ def _validate_dpi_content_record(
         failures.append(f"{filename}: logical width is not {width}px")
         return failures
     expected_pixel_size = [
-        _physical_dimension(int(value), observed_dpr) for value in logical_size
+        qt_physical_dimension(int(value), observed_dpr) for value in logical_size
     ]
     if list(record.get("pixel_size") or []) != expected_pixel_size:
         failures.append(
@@ -254,12 +240,7 @@ def _validate_dpi_content_record(
     ):
         failures.append(f"{width}px DPI evidence confirmation card is missing")
     regions = _mapping(_mapping(record.get("render_content")).get("regions"))
-    expected_regions = {
-        "message_content",
-        "warning_or_error",
-        "confirmation_card",
-    }
-    if set(regions) != expected_regions or any(
+    if set(regions) != DPI_CONTENT_REGIONS or any(
         _mapping(region).get("passed") is not True for region in regions.values()
     ):
         failures.append(
@@ -273,9 +254,13 @@ def validate_scale_payload(
     *,
     expected_scale: float,
 ) -> list[str]:
-    """Validate one independently created Qt scale-factor capture."""
+    """Check subprocess success and selected DPI surfaces.
+
+    The subprocess validates the complete walkthrough before publishing its
+    status. Only the selected surfaces are retained for cross-scale checks.
+    """
     failures: list[str] = []
-    if payload.get("status") != "passed":
+    if not capture_passed(payload):
         failures.append("focused ChatPanel capture failed")
     if not _matches_scale(
         payload.get("configured_qt_scale_factor"), expected_scale, 0.01
@@ -418,7 +403,7 @@ def run_dpi_gate(
         publication_dir = root / "publication"
         publication_dir.mkdir()
         for scale in selected_scales:
-            scale_dir = root / f"scale-{_scale_label(scale)}"
+            scale_dir = root / f"scale-{dpi_scale_label(scale)}"
             completed, capture_payload = _run_scale_capture(
                 scale=scale,
                 output_dir=scale_dir,
@@ -431,7 +416,7 @@ def run_dpi_gate(
             retained: list[str] = []
             for filename in SELECTED_SCREENSHOTS:
                 source = scale_dir / filename
-                destination_name = f"scale-{_scale_label(scale)}-{filename}"
+                destination_name = f"scale-{dpi_scale_label(scale)}-{filename}"
                 if not source.is_file():
                     failures.append(f"missing selected screenshot: {filename}")
                     continue
@@ -552,23 +537,15 @@ def validate_dpi_manifest(
         or payload.get("generator") != GENERATOR
     ):
         return False, "DPI manifest generator/schema binding is missing."
-    source_ok, source_reason = validate_source_identity(
-        payload.get("source_identity"),
-        expected_repo_root=ROOT,
-        refresh=refresh_source_identity,
-        current_identity=current_source_identity,
+    source_ok, source_reason = validate_capture_source_binding(
+        payload,
+        repo_root=ROOT,
+        refresh_source_identity=refresh_source_identity,
+        current_source_identity=current_source_identity,
         artifact_name="ChatPanel DPI gate",
     )
     if not source_ok:
         return source_ok, source_reason
-    session_ok, session_reason = validate_source_bound_capture_session(
-        payload.get("capture_session"),
-        generated_at=payload.get("generated_at_utc"),
-        source_identity=payload.get("source_identity"),
-        artifact_name="ChatPanel DPI gate",
-    )
-    if not session_ok:
-        return session_ok, session_reason
 
     environment = _mapping(payload.get("capture_environment"))
     scope = _mapping(payload.get("capture_scope"))
@@ -618,7 +595,9 @@ def validate_dpi_manifest(
             if [entry.get("source_file") for entry in entries] != list(names):
                 return False, f"DPI {role} evidence inventory is incomplete."
             for name, entry in zip(names, entries, strict=True):
-                image = _mapping(screenshots.get(f"scale-{_scale_label(scale)}-{name}"))
+                image = _mapping(
+                    screenshots.get(f"scale-{dpi_scale_label(scale)}-{name}")
+                )
                 if image.get("dimensions") != entry.get("pixel_size"):
                     return (
                         False,
@@ -644,7 +623,7 @@ def validate_dpi_manifest(
         return False, failures[0]
 
     expected_filenames = {
-        f"scale-{_scale_label(scale)}-{filename}"
+        f"scale-{dpi_scale_label(scale)}-{filename}"
         for scale in REQUIRED_QT_SCALE_FACTORS
         for filename in SELECTED_SCREENSHOTS
     }

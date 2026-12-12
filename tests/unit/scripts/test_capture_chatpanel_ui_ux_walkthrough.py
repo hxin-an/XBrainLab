@@ -20,6 +20,7 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     image_content_evidence,
     validate_payload,
 )
+from scripts.validation.chatpanel_capture_contract import render_content_passed
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.ui.chat.panel import ChatPanel
 
@@ -228,6 +229,10 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     stored = json.loads((tmp_path / "walkthrough.json").read_text(encoding="utf-8"))
     assert stored["source_fingerprint"] == payload["source_fingerprint"]
     assert stored["capture_source"] == payload["capture_source"]
+    assert (
+        validate_payload(stored, current_source_identity=payload["source_identity"])
+        == []
+    )
     _assert_mutations_fail(stored, tmp_path, payload["source_identity"])
     readme = (tmp_path / README_ARTIFACT).read_text(encoding="utf-8")
     assert "[walkthrough.json](walkthrough.json)" in readme
@@ -238,13 +243,89 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
 
 def _assert_mutations_fail(report, tmp_path, source_identity):
     screen = report["screens"][0]
+    dock = report["screens"][-1]
     first_paint = report["first_paint_320_contract"]["standalone"]
+    dock_paint = report["first_paint_320_contract"]["real_dock"]
+    entry = dock_paint["assistant_entry"]
     teardown = report["teardown"]
     metric = report["metric_tab_transition"]
     settings = report["assistant_settings"]["screens"][0]
 
+    navigation = report["main_window_dock_walkthrough"]["response_and_navigation"]
+    response = navigation["response_render_content"]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delitem(dock_paint, "assistant_entry")
+        failures = validate_payload(report, current_source_identity=source_identity)
+        assert any("real dock first-paint" in reason for reason in failures)
+
+    # Forge self-consistent edges while preserving the recorded pass flags.
+    for stage, width in (
+        ("panel_relative_geometry", -10),
+        ("captured_frame_geometry", 0),
+    ):
+        send = dock_paint[stage]["send"]
+        left, top, _, height = send["bounds"]
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(send, "bounds", [left, top, width, height])
+            patch.setitem(send["edges"], "right", left + width)
+            failures = validate_payload(report, current_source_identity=source_identity)
+            assert any("real dock first-paint" in reason for reason in failures)
+
     # Change one observation at a time while leaving the saved pass flags intact.
     for owner, key, bad_value, expected in (
+        (entry, "right", 100000, "assistant_entry_inside_visible_central_area"),
+        (entry, "width", 0, "assistant_entry_text_fits"),
+        (entry, "left", -1, "assistant_entry_inside_visible_central_area"),
+        (entry, "required_text_width", 10000, "assistant_entry_text_fits"),
+        (entry, "dock_left", 0, "assistant_entry_inside_visible_central_area"),
+        (entry, "required_text_width", False, "assistant_entry_text_fits"),
+        (
+            entry,
+            "right",
+            entry["right"] - 1,
+            "assistant_entry_inside_visible_central_area",
+        ),
+        (dock_paint, "assistant_usable_width", 1234, "real dock first-paint"),
+        (dock_paint, "assistant_height", -1, "real dock first-paint"),
+        (dock_paint, "paint_event_index", True, "real dock first-paint"),
+        (dock_paint, "surface", "standalone", "real dock first-paint"),
+        (
+            dock_paint,
+            "paint_events_observed_before_capture",
+            0,
+            "real dock first-paint",
+        ),
+        (
+            dock_paint,
+            "captured_frame_geometry_observation",
+            "before_widget_grab",
+            "real dock first-paint",
+        ),
+        (
+            report["runtime_import_provenance"]["modules"][0],
+            "under_root",
+            False,
+            "different source root",
+        ),
+        (first_paint, "text_overflow", ["lost line"], "standalone first-paint"),
+        (screen, "text_overflow", ["lost line"], "visible_text_fits"),
+        (screen, "outside_buttons", ["Stop"], "visible_buttons_inside_panel"),
+        (screen["composer_placeholder"], "fits", False, "composer_placeholder_fits"),
+        (navigation, "before_panel_materialized", False, "navigation was not observed"),
+        (report, "status", "failed", "focused ChatPanel capture failed"),
+        (report, "status", "pending", "focused ChatPanel capture failed"),
+        (report, "failures", ["damaged"], "focused ChatPanel capture failed"),
+        (response["regions"]["assistant_transcript"], "passed", False, "live response"),
+        (screen, "horizontal_scroll_max", 32, "no_horizontal_scroll"),
+        (dock["dock"], "horizontal_scrollbar_max", 32, "no_horizontal_scroll"),
+        (
+            screen["render_content"]["full_frame"],
+            "pixel_count",
+            0,
+            "rendered UI content",
+        ),
+        (response["full_frame"], "color_count", 8, "live response"),
         (
             screen["checks"],
             "no_horizontal_scroll",
@@ -276,6 +357,36 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             False,
             "standalone first-paint",
         ),
+        (
+            first_paint["panel_relative_geometry"]["composer"],
+            "inside_panel_on_all_sides",
+            False,
+            "standalone first-paint",
+        ),
+        (
+            first_paint["captured_frame_geometry"]["composer"],
+            "inside_panel_on_all_sides",
+            False,
+            "standalone first-paint",
+        ),
+        (
+            first_paint["captured_frame_geometry"]["send"]["sides"],
+            "left",
+            False,
+            "standalone first-paint",
+        ),
+        (
+            first_paint["panel_relative_geometry"]["composer"],
+            "visible",
+            False,
+            "standalone first-paint",
+        ),
+        (
+            screen["panel_relative_geometry"]["send"],
+            "visible",
+            False,
+            "send_button_visible",
+        ),
         (teardown["runtime_cleanup_finished"], "observed", False, "teardown"),
         (teardown, "manager_close_final_result", False, "teardown"),
         (teardown, "checks", {"dedicated_qthread_was_running": True}, "teardown"),
@@ -287,7 +398,60 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
         (metric["pre_first_epoch"], "empty_state_text", "", "MetricTab"),
         (metric["first_data"], "empty_state_visible", True, "MetricTab"),
         (metric["first_data"], "epochs", [True], "MetricTab"),
+        (settings, "checks", {}, "Assistant Settings"),
+        (settings, "checks", {"render_content_ready": True}, "Assistant Settings"),
+        (settings, "failures", ["buttons_text_only"], "Assistant Settings"),
+        (settings["render_content"], "passed", False, "Assistant Settings"),
+        (
+            settings["render_content"]["regions"]["footer"],
+            "passed",
+            False,
+            "Assistant Settings",
+        ),
+        (screen, "checks", {}, "desktop_conversation_states"),
+        (
+            screen,
+            "checks",
+            {"render_content_ready": True},
+            "desktop_conversation_states",
+        ),
+        (screen, "failures", ["no_horizontal_scroll"], "desktop_conversation_states"),
+        (
+            screen["render_content"]["full_frame"],
+            "passed",
+            False,
+            "desktop_conversation_states",
+        ),
+        (screen["send_icon_contrast"], "passed", False, "desktop_conversation_states"),
+        (dock, "checks", {"real_main_window_visible": True}, dock["name"]),
+        (dock["render_content"], "regions", {}, dock["name"]),
+        (first_paint, "checks", {"composer_disabled": True}, "standalone first-paint"),
+        (
+            first_paint["captured_frame_checks"],
+            "send_inside_panel",
+            False,
+            "standalone first-paint",
+        ),
+        (
+            metric["first_data"]["render_content"]["regions"]["metric_canvas"],
+            "passed",
+            False,
+            "MetricTab",
+        ),
         (settings["checks"], "buttons_text_only", False, "Assistant Settings"),
+        (settings, "image_sha256", "0" * 64, "screenshot hash is stale"),
+        (
+            first_paint,
+            "image_sha256",
+            "0" * 64,
+            "standalone first-paint: screenshot hash",
+        ),
+        (
+            metric["first_data"],
+            "image_sha256",
+            "0" * 64,
+            "metric first-data: screenshot hash",
+        ),
     ):
         with pytest.MonkeyPatch.context() as patch:
             patch.setitem(owner, key, bad_value)
@@ -301,6 +465,18 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
     (tmp_path / screen["file"]).write_bytes(b"tampered screenshot")
     failures = validate_payload(report, current_source_identity=source_identity)
     assert any("screenshot hash does not match" in reason for reason in failures)
+
+
+def test_painted_content_survives_replay_just_below_dominant_color_limit(tmp_path):
+    image = Image.new("RGB", (321, 547), "white")
+    for i in range(878):
+        image.putpixel((i % image.width, i // image.width), (i % 128, 0, 0))
+    image.save(tmp_path / "boundary.png")
+    content = image_content_evidence(tmp_path / "boundary.png")
+    assert content["passed"] is True
+    assert render_content_passed(
+        {"file": "desktop-conversation-states.png", "render_content": content}
+    )
 
 
 def test_image_content_gate_rejects_blank_canvas_and_required_regions(tmp_path) -> None:

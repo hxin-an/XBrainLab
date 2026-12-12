@@ -184,6 +184,11 @@ def test_dpi_gate_covers_required_full_window_and_narrow_evidence() -> None:
 
 def test_scale_payload_requires_matching_configured_and_observed_scale() -> None:
     assert validate_scale_payload(_payload(), expected_scale=1.25) == []
+    payload = _payload()
+    payload["failures"] = ["damaged"]
+    assert "focused ChatPanel capture failed" in validate_scale_payload(
+        payload, expected_scale=1.25
+    )
 
     failures = validate_scale_payload(
         _payload(configured="1.0", observed=1.0),

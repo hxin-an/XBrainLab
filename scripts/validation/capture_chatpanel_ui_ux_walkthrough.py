@@ -61,9 +61,28 @@ from PyQt6.QtWidgets import (
 import XBrainLab
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    qt_physical_dimension,
     validate_source_identity,
 )
 from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.chatpanel_capture_contract import (
+    ASSISTANT_SETTINGS_SCREEN_FILES,
+    DPI_CONTENT_WIDTHS,
+    EXPECTED_SCREEN_FILES,
+    FIRST_PAINT_SCREEN_FILES,
+    METRIC_TAB_SCREEN_FILES,
+    RESPONSE_SCREEN,
+    capture_passed,
+    first_paint_contract_failures,
+    first_paint_dock_checks,
+    frame_geometry_checks,
+    machine_checks_passed,
+    painted_region,
+    panel_layout_checks,
+    render_content_passed,
+    screen_observation_failures,
+    widget_geometry,
+)
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
@@ -130,59 +149,6 @@ CLAIM_BOUNDARY = (
     "full-product completion."
 )
 
-EXPECTED_SCREEN_FILES = (
-    "desktop-conversation-states.png",
-    "narrow-conversation-states.png",
-    "narrow-message-content-boundaries.png",
-    "desktop-runtime-loading.png",
-    "narrow-runtime-unavailable.png",
-    "narrow-history-restored-audit.png",
-    "narrow-cancellable-progress.png",
-    "narrow-stopping-progress.png",
-    "narrow-command-progress.png",
-    "narrow-error-action.png",
-    "dpi-320-message-error-confirmation.png",
-    "dpi-420-message-error-confirmation.png",
-    "dpi-760-message-error-confirmation.png",
-    "ordinary-confirmation-320.png",
-    "ordinary-confirmation-420.png",
-    "ordinary-confirmation-760.png",
-    "responsive-320-idle.png",
-    "responsive-320-multiline-composer.png",
-    "responsive-320-long-clarification-action-520.png",
-    "responsive-320-long-clarification-action-650.png",
-    "responsive-320-processing-stop.png",
-    "responsive-320-runtime-unavailable.png",
-    "responsive-760-idle.png",
-    "responsive-760-long-clarification-action.png",
-    "responsive-760-processing-stop.png",
-    "responsive-760-runtime-unavailable.png",
-    "responsive-1280-idle.png",
-    "responsive-1280-long-clarification-action.png",
-    "responsive-1280-processing-stop.png",
-    "responsive-1280-runtime-unavailable.png",
-    "main-window-dock-420-response-visible.png",
-    "main-window-dock-420-navigation.png",
-    "main-window-dock-420-stopping.png",
-    "main-window-dock-420-command-running.png",
-)
-FIRST_PAINT_SCREEN_FILES = (
-    "first-paint-320-standalone.png",
-    "first-paint-320-real-dock.png",
-)
-METRIC_TAB_SCREEN_FILES = (
-    "training-metric-pre-first-epoch.png",
-    "training-metric-first-data.png",
-)
-ASSISTANT_SETTINGS_SCREEN_FILES = (
-    "assistant-settings-not-installed.png",
-    "assistant-settings-installing.png",
-    "assistant-settings-failed.png",
-    "assistant-settings-ready.png",
-    "assistant-settings-runtime-loading.png",
-    "assistant-settings-advanced.png",
-    "assistant-settings-disabled.png",
-)
 ASSISTANT_SETTINGS_PREFERRED_WIDTH = 520
 ASSISTANT_SETTINGS_SCREEN_MARGIN = 24
 
@@ -699,7 +665,34 @@ def _prepare_responsive_processing(panel: ChatPanel) -> None:
     )
 
 
-def _wide_responsive_scenarios(width: int) -> tuple[ScenarioSpec, ...]:
+def _responsive_scenarios(width: int) -> tuple[ScenarioSpec, ...]:
+    narrow_cases = (
+        (
+            ScenarioSpec(
+                "responsive_320_multiline_composer",
+                320,
+                650,
+                _prepare_responsive_multiline_composer,
+                expected_send_enabled=True,
+                expected_composer_text=_MULTILINE_COMPOSER_TEXT,
+                minimum_composer_height=68,
+                review_state="multiline_composer",
+            ),
+            ScenarioSpec(
+                "responsive_320_long_clarification_action_520",
+                320,
+                520,
+                _prepare_responsive_long_clarification,
+                required_kinds=("user", "clarification"),
+                review_state="long_clarification_action",
+            ),
+        )
+        if width == 320
+        else ()
+    )
+    clarification_name = f"responsive_{width}_long_clarification_action"
+    if width == 320:
+        clarification_name += "_650"
     return (
         ScenarioSpec(
             f"responsive_{width}_idle",
@@ -708,8 +701,9 @@ def _wide_responsive_scenarios(width: int) -> tuple[ScenarioSpec, ...]:
             _prepare_responsive_idle,
             review_state="idle",
         ),
+        *narrow_cases,
         ScenarioSpec(
-            f"responsive_{width}_long_clarification_action",
+            clarification_name,
             width,
             650,
             _prepare_responsive_long_clarification,
@@ -862,7 +856,7 @@ SCENARIOS = (
             expected_confirmation_actions=("Cancel", "Confirm"),
             review_state="dpi_evidence",
         )
-        for width in (320, 420, 760)
+        for width in DPI_CONTENT_WIDTHS
     ),
     *(
         ScenarioSpec(
@@ -878,67 +872,9 @@ SCENARIOS = (
         )
         for width in (320, 420, 760)
     ),
-    ScenarioSpec(
-        "responsive_320_idle",
-        320,
-        650,
-        _prepare_responsive_idle,
-        review_state="idle",
-    ),
-    ScenarioSpec(
-        "responsive_320_multiline_composer",
-        320,
-        650,
-        _prepare_responsive_multiline_composer,
-        expected_send_enabled=True,
-        expected_composer_text=_MULTILINE_COMPOSER_TEXT,
-        minimum_composer_height=68,
-        review_state="multiline_composer",
-    ),
-    ScenarioSpec(
-        "responsive_320_long_clarification_action_520",
-        320,
-        520,
-        _prepare_responsive_long_clarification,
-        required_kinds=("user", "clarification"),
-        review_state="long_clarification_action",
-    ),
-    ScenarioSpec(
-        "responsive_320_long_clarification_action_650",
-        320,
-        650,
-        _prepare_responsive_long_clarification,
-        required_kinds=("user", "clarification"),
-        review_state="long_clarification_action",
-    ),
-    ScenarioSpec(
-        "responsive_320_processing_stop",
-        320,
-        650,
-        _prepare_responsive_processing,
-        required_kinds=("user",),
-        expected_send_text="Stop",
-        expected_send_enabled=True,
-        expected_input_enabled=False,
-        activity_visible=True,
-        expected_activity_title="Working on your request",
-        expected_cancelability=ChatTurnCancelability.CANCELLABLE,
-        review_state="processing_stop",
-    ),
-    ScenarioSpec(
-        "responsive_320_runtime_unavailable",
-        320,
-        650,
-        _prepare_runtime_unavailable,
-        expected_send_enabled=False,
-        expected_input_enabled=False,
-        expected_action_labels=("Retry local assistant", "Settings"),
-        runtime_state_visible=True,
-        expected_runtime_title="Assistant unavailable",
-        review_state="runtime_unavailable",
-    ),
-    *_wide_responsive_scenarios(760),
-    *_wide_responsive_scenarios(1280),
+    *_responsive_scenarios(320),
+    *_responsive_scenarios(760),
+    *_responsive_scenarios(1280),
 )
 
 
@@ -1043,29 +979,11 @@ def _widget_panel_geometry(
     if widget is None:
         return None
     origin = widget.mapTo(panel, QPoint(0, 0))
-    left = origin.x()
-    top = origin.y()
-    right = left + widget.width()
-    bottom = top + widget.height()
-    sides = {
-        "left": left >= 0,
-        "top": top >= 0,
-        "right": right <= panel.width(),
-        "bottom": bottom <= panel.height(),
-    }
-    return {
-        "visible": widget.isVisibleTo(panel),
-        "bounds": [left, top, widget.width(), widget.height()],
-        "edges": {
-            "left": left,
-            "top": top,
-            "right": right,
-            "bottom": bottom,
-        },
-        "panel_size": [panel.width(), panel.height()],
-        "sides": sides,
-        "inside_panel_on_all_sides": all(sides.values()),
-    }
+    return widget_geometry(
+        [origin.x(), origin.y(), widget.width(), widget.height()],
+        [panel.width(), panel.height()],
+        visible=widget.isVisibleTo(panel),
+    )
 
 
 def _panel_relative_geometry(panel: ChatPanel) -> dict[str, Any]:
@@ -1075,10 +993,6 @@ def _panel_relative_geometry(panel: ChatPanel) -> dict[str, Any]:
         "composer": _widget_panel_geometry(panel, panel.input_field),
         "send": _widget_panel_geometry(panel, panel.send_btn),
     }
-
-
-def _geometry_inside(record: dict[str, Any] | None) -> bool:
-    return bool(record and record.get("inside_panel_on_all_sides"))
 
 
 def _panel_surface_geometry_checks(
@@ -1091,9 +1005,7 @@ def _panel_surface_geometry_checks(
         "no_horizontal_scroll": bool(
             horizontal is not None and horizontal.maximum() == 0
         ),
-        "runtime_surface_inside_panel": _geometry_inside(geometry["runtime_surface"]),
-        "composer_inside_panel": _geometry_inside(geometry["composer"]),
-        "send_inside_panel": _geometry_inside(geometry["send"]),
+        **frame_geometry_checks(geometry),
     }
 
 
@@ -1136,12 +1048,10 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         for bubble in bubbles
         if bubble.kind_label is not None and bubble.kind_label.isVisible()
     }
-    clipped: list[str] = []
     bubble_bounds: list[dict[str, Any]] = []
     for index, bubble in enumerate(bubbles):
         frame = bubble.bubble_frame
         if frame is None:
-            clipped.append(f"message_bubble_{index}")
             continue
         origin = frame.mapTo(viewport, QPoint(0, 0))
         inside = origin.x() >= -2 and origin.x() + frame.width() <= viewport.width() + 2
@@ -1154,8 +1064,6 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
                 "inside_viewport_horizontally": inside,
             }
         )
-        if not inside:
-            clipped.append(f"message_bubble_{index}")
 
     runtime_actions = [
         " ".join(str(button.property("assistantFullLabel") or button.text()).split())
@@ -1211,27 +1119,11 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         if (scrollbar := code_block.horizontalScrollBar()) is not None
     ]
     checks = {
-        "no_horizontal_scroll": horizontal.maximum() == 0,
         "prose_has_no_horizontal_scroll": not any(prose_scroll_maxima),
-        "message_bubbles_inside_viewport": not clipped,
-        "message_bubble_widths_are_bounded": all(
-            record["width"] <= int(viewport.width() * 0.84) + 2
-            for record in bubble_bounds
-        ),
         "code_block_scrolls_inside_message": (
             spec.review_state != "message_content_boundaries"
             or any(value > 0 for value in code_scroll_maxima)
         ),
-        "visible_buttons_inside_panel": not outside_buttons,
-        "visible_button_text_fits": all(button["text_fits"] for button in buttons),
-        "visible_text_fits": not text_overflow,
-        "composer_placeholder_fits": placeholder["fits"],
-        "composer_visible": panel.input_field.isVisibleTo(panel),
-        "send_button_visible": panel.send_btn.isVisibleTo(panel),
-        "composer_inside_panel_on_all_sides": _geometry_inside(
-            panel_geometry["composer"]
-        ),
-        "send_inside_panel_on_all_sides": _geometry_inside(panel_geometry["send"]),
         "expected_message_kinds_present": message_kinds == list(spec.required_kinds),
         "expected_actions_present": visible_actions
         == list(spec.expected_action_labels),
@@ -1298,8 +1190,7 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         ),
         "legacy_muted_status_hidden": panel.workflow_run_status_label.isHidden(),
     }
-    failures = [name for name, passed in checks.items() if not passed]
-    return {
+    evidence = {
         "name": spec.name,
         "file": spec.filename,
         "logical_size": [panel.width(), panel.height()],
@@ -1329,8 +1220,9 @@ def _screen_evidence(panel: ChatPanel, spec: ScenarioSpec) -> dict[str, Any]:
         "outside_buttons": outside_buttons,
         "panel_relative_geometry": panel_geometry,
         "checks": checks,
-        "failures": failures,
     }
+    checks.update(panel_layout_checks(evidence))
+    return evidence
 
 
 def _capture_widget(
@@ -1376,11 +1268,6 @@ def _capture_widget(
     )
 
 
-def _physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
-    """Match Qt's positive rounding for backing-store dimensions."""
-    return max(int(logical_size * device_pixel_ratio + 0.5), 1)
-
-
 def _region_content_evidence(
     image: Image.Image,
     box: tuple[int, int, int, int],
@@ -1411,11 +1298,8 @@ def _region_content_evidence(
     extrema = cast(tuple[tuple[int, int], ...], crop.getextrema())
     channel_range = max(high - low for low, high in extrema)
     dominant_ratio = dominant / max(pixel_count, 1)
-    passed = bool(
-        pixel_count >= 64
-        and color_count >= minimum_color_count
-        and channel_range >= 16
-        and dominant_ratio < 0.995
+    passed = painted_region(
+        pixel_count, color_count, minimum_color_count, channel_range, dominant_ratio
     )
     return {
         "passed": passed,
@@ -1423,7 +1307,7 @@ def _region_content_evidence(
         "pixel_count": pixel_count,
         "color_count": color_count,
         "minimum_color_count": minimum_color_count,
-        "dominant_color_ratio": round(dominant_ratio, 6),
+        "dominant_color_ratio": dominant_ratio,
         "channel_range": channel_range,
     }
 
@@ -1709,8 +1593,8 @@ def _metric_tab_checks(transition: dict[str, Any]) -> dict[str, bool]:
         ),
         "first_data_series_observed": type(after["plotted_series"]) is int
         and after["plotted_series"] == 2,
-        "pre_first_epoch_rendered": before["render_content"]["passed"] is True,
-        "first_data_rendered": after["render_content"]["passed"] is True,
+        "pre_first_epoch_rendered": render_content_passed(before),
+        "first_data_rendered": render_content_passed(after),
     }
 
 
@@ -1759,22 +1643,6 @@ def _main_window_screen_record(
         "assistant_uses_product_standard_width": (
             panel.width() == window.ASSISTANT_DOCK_STANDARD_WIDTH
         ),
-        "assistant_panel_fills_dock_width": bool(
-            dock_evidence.get("panel_fills_dock_width")
-        ),
-        "panel_inside_dock": bool(dock_evidence.get("panel_inside_bounds")),
-        "no_horizontal_scroll": (
-            int(dock_evidence.get("horizontal_scrollbar_max", -1)) == 0
-        ),
-        "visible_text_fits": not dock_evidence.get("overflowing_widgets"),
-        "composer_placeholder_fits": placeholder["fits"],
-        "composer_inside_panel_on_all_sides": _geometry_inside(
-            panel_geometry["composer"]
-        ),
-        "send_inside_panel_on_all_sides": _geometry_inside(panel_geometry["send"]),
-        "visible_data_summary_empty_copy_fits": (
-            summary_text_fit["fits"] if summary_text_fit["visible"] else True
-        ),
     }
     evidence: dict[str, Any] = {
         "name": name,
@@ -1788,7 +1656,6 @@ def _main_window_screen_record(
         ],
         "state_labels": {},
         "checks": checks,
-        "failures": [key for key, passed in checks.items() if not passed],
         "dock": dock_evidence,
         "composer_placeholder": placeholder,
         "panel_relative_geometry": panel_geometry,
@@ -1817,6 +1684,7 @@ def _main_window_screen_record(
         ),
     )
     evidence.update(capture)
+    checks.update(panel_layout_checks(evidence))
     checks["render_content_ready"] = capture["render_content"]["passed"]
     evidence["failures"] = [key for key, passed in checks.items() if not passed]
     return evidence
@@ -2098,24 +1966,7 @@ def _capture_main_window_dock_walkthrough(
         }
     )
     first_paint_checks = cast(dict[str, bool], first_paint["checks"])
-    first_paint_checks.update(
-        {
-            "real_main_window": first_paint["real_main_window"],
-            "real_qdockwidget": first_paint["real_qdockwidget"],
-            "dock_visible": first_paint["dock_visible"],
-            "dock_not_floating": not first_paint["dock_floating"],
-            "panel_owned_by_dock": first_paint["panel_is_dock_widget"],
-            "assistant_entry_text_fits": (
-                first_paint["assistant_entry"]["width"]
-                >= first_paint["assistant_entry"]["required_text_width"]
-            ),
-            "assistant_entry_inside_visible_central_area": (
-                first_paint["assistant_entry"]["left"] >= 0
-                and first_paint["assistant_entry"]["right"]
-                <= first_paint["assistant_entry"]["dock_left"]
-            ),
-        }
-    )
+    first_paint_checks.update(first_paint_dock_checks(first_paint))
     first_paint["passed"] = all(first_paint_checks.values())
     panel.set_runtime_state("ready")
     # Return to the normal product shell. MainWindow owns the 420px standard
@@ -2180,7 +2031,7 @@ def _capture_main_window_dock_walkthrough(
         dock,
         panel,
         name="main_window_dock_420_response_visible",
-        filename="main-window-dock-420-response-visible.png",
+        filename=RESPONSE_SCREEN,
     )
     before_index = window.stack.currentIndex()
     before_widget = window.stack.currentWidget()
@@ -2381,78 +2232,13 @@ def _capture_main_window_dock_walkthrough(
     return walkthrough, screens, first_paint, teardown
 
 
-def _machine_checks_passed(value: object) -> bool:
-    return bool(
-        isinstance(value, dict)
-        and value
-        and all(passed is True for passed in value.values())
-    )
-
-
-def _first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
-    contract = payload.get("first_paint_320_contract")
-    if not isinstance(contract, dict):
-        return ["320px first-paint contract is missing"]
-    failures: list[str] = []
-    if contract.get("target_width") != 320 or contract.get("passed") is not True:
-        failures.append("320px first-paint contract did not pass")
-    for surface, expected_file in zip(
-        ("standalone", "real_dock"),
-        FIRST_PAINT_SCREEN_FILES,
-        strict=True,
-    ):
-        evidence = contract.get(surface)
-        label = f"{surface.replace('_', ' ')} first-paint"
-        if not isinstance(evidence, dict):
-            failures.append(f"{label} evidence is missing")
-            continue
-        required = bool(
-            evidence.get("file") == expected_file
-            and evidence.get("observed_during_first_paint_event") is True
-            and evidence.get("paint_event_index") == 1
-            and evidence.get("settle_layout_called_before_observation") is False
-            and int(evidence.get("assistant_usable_width") or 0) >= 320
-            and evidence.get("runtime_phase") == "idle"
-            and evidence.get("manual_mode_selector_present") is False
-            and evidence.get("composer_enabled") is False
-            and evidence.get("send_enabled") is False
-            and evidence.get("passed") is True
-            and _machine_checks_passed(evidence.get("checks"))
-            and isinstance(evidence.get("render_content"), dict)
-            and evidence["render_content"].get("passed") is True
-        )
-        if surface == "real_dock":
-            required = bool(
-                required
-                and evidence.get("real_main_window") is True
-                and evidence.get("real_qdockwidget") is True
-                and evidence.get("dock_visible") is True
-                and evidence.get("dock_floating") is False
-                and evidence.get("panel_is_dock_widget") is True
-            )
-        if not required:
-            checks = evidence.get("checks")
-            failed_checks = (
-                [name for name, passed in checks.items() if passed is not True]
-                if isinstance(checks, dict)
-                else ["checks_missing"]
-            )
-            failures.append(
-                f"{label} contract failed "
-                f"(width={evidence.get('assistant_usable_width')}, "
-                f"paint_events={evidence.get('paint_events_observed_before_capture')}, "
-                f"failed_checks={failed_checks})"
-            )
-    return failures
-
-
 def _recorded_checks_pass(
     record: dict[str, Any], recompute: Callable[[dict[str, Any]], dict[str, bool]]
 ) -> bool:
     if record.get("passed") is not True:
         return False
     recorded = record.get("checks")
-    if not isinstance(recorded, dict) or not _machine_checks_passed(recorded):
+    if not isinstance(recorded, dict) or not machine_checks_passed(recorded):
         return False
     try:
         expected = recompute(record)
@@ -2767,6 +2553,28 @@ def _capture_assistant_settings(
     return result
 
 
+def _screenshot_failures(
+    directory: Path, record: dict[str, Any], label: str, *, settings: bool = False
+) -> list[str]:
+    screenshot = directory / str(record.get("file") or "")
+    if not screenshot.is_file():
+        return [
+            f"{label}: screenshot is missing"
+            if settings
+            else f"{label}: screenshot file is missing"
+        ]
+    if (
+        record.get("image_sha256")
+        != hashlib.sha256(screenshot.read_bytes()).hexdigest()
+    ):
+        return [
+            f"{label}: screenshot hash is stale"
+            if settings
+            else f"{label}: screenshot hash does not match the file"
+        ]
+    return []
+
+
 def _assistant_settings_contract_failures(payload: dict[str, Any]) -> list[str]:
     settings = payload.get("assistant_settings")
     if not isinstance(settings, dict):
@@ -2774,7 +2582,8 @@ def _assistant_settings_contract_failures(payload: dict[str, Any]) -> list[str]:
     screens = settings.get("screens")
     if (
         not isinstance(screens, list)
-        or tuple(screen.get("file") for screen in screens if isinstance(screen, dict))
+        or not all(isinstance(screen, dict) for screen in screens)
+        or tuple(screen.get("file") for screen in screens)
         != ASSISTANT_SETTINGS_SCREEN_FILES
     ):
         return ["Assistant Settings screenshot set is incomplete or out of order"]
@@ -2782,152 +2591,71 @@ def _assistant_settings_contract_failures(payload: dict[str, Any]) -> list[str]:
     artifact_directory = Path(str(payload.get("artifact_directory") or ""))
     for record in screens:
         name = str(record.get("state") or record.get("file") or "settings")
-        checks = record.get("checks")
-        if not isinstance(checks, dict):
-            failures.append(f"Assistant Settings {name}: checks are missing")
-            continue
+        label = f"Assistant Settings {name}"
+        failures.extend(screen_observation_failures(record, label, settings=True))
         failures.extend(
-            f"Assistant Settings {name}: {check}"
-            for check, passed in checks.items()
-            if passed is not True
+            _screenshot_failures(artifact_directory, record, label, settings=True)
         )
-        screenshot_path = artifact_directory / str(record.get("file") or "")
-        if not screenshot_path.is_file():
-            failures.append(f"Assistant Settings {name}: screenshot is missing")
-            continue
-        observed_hash = hashlib.sha256(screenshot_path.read_bytes()).hexdigest()
-        if record.get("image_sha256") != observed_hash:
-            failures.append(f"Assistant Settings {name}: screenshot hash is stale")
     if settings.get("passed") is not True:
         failures.append("Assistant Settings presentation contract failed")
     return failures
 
 
-def validate_payload(
-    payload: dict[str, Any], *, current_source_identity: Mapping[str, Any] | None = None
+def _display_scale_failures(
+    screen: dict[str, Any], name: str, observed_dpr: float
 ) -> list[str]:
-    """Return every evidence contract failure."""
     failures: list[str] = []
-    failures.extend(_first_paint_contract_failures(payload))
-    teardown = payload.get("teardown")
+    pixel_size = screen.get("pixel_size")
+    logical_size = screen.get("logical_size")
+    ratio = screen.get("render_pixel_ratio")
+    capture_ratio = screen.get("capture_device_pixel_ratio")
+    capture_method = screen.get("capture_method")
     if (
-        not isinstance(teardown, dict)
-        or not _recorded_checks_pass(teardown, _teardown_checks)
-        or teardown.get("manager_close_requested") is not True
-        or teardown.get("gui_thread_blocking_wait_used") is not False
-        or teardown.get("observation_method")
-        != "qt_signals_event_loop_heartbeat_and_close_latency"
+        not isinstance(pixel_size, list)
+        or not isinstance(logical_size, list)
+        or not isinstance(ratio, (float, int))
+        or pixel_size
+        != [qt_physical_dimension(int(value), float(ratio)) for value in logical_size]
     ):
-        failures.append("teardown contract did not reach terminal Qt cleanup")
-    transition = payload.get("metric_tab_transition")
+        failures.append(f"{name}: rendered pixel size does not match render ratio")
     if (
-        not isinstance(transition, dict)
-        or not _recorded_checks_pass(transition, _metric_tab_checks)
-        or transition.get("transition_observed") is not True
-        or transition["pre_first_epoch"].get("file") != METRIC_TAB_SCREEN_FILES[0]
-        or transition["first_data"].get("file") != METRIC_TAB_SCREEN_FILES[1]
+        not isinstance(capture_ratio, (float, int))
+        or abs(float(capture_ratio) - float(ratio or 0.0)) > 0.001
     ):
-        failures.append("MetricTab empty-state to first-data contract failed")
-    failures.extend(_assistant_settings_contract_failures(payload))
-    screens = payload.get("screens")
-    if not isinstance(screens, list):
-        return ["screens payload is missing"]
-    artifact_directory = Path(str(payload.get("artifact_directory") or ""))
-    if not artifact_directory.is_dir():
-        failures.append("artifact directory is missing")
-    if tuple(screen.get("file") for screen in screens) != EXPECTED_SCREEN_FILES:
-        failures.append("required screenshot set is incomplete or out of order")
-    try:
-        observed_dpr = float(payload.get("observed_screen_device_pixel_ratio", 0.0))
-    except (TypeError, ValueError):
-        observed_dpr = 0.0
-    observed_labels: dict[str, str] = {}
-    for screen in screens:
-        name = str(screen.get("name") or screen.get("file") or "unknown")
-        checks = screen.get("checks")
-        if not isinstance(checks, dict):
-            failures.append(f"{name}: machine checks are missing")
-            continue
-        failures.extend(
-            f"{name}: {check}" for check, passed in checks.items() if passed is not True
-        )
-        labels = screen.get("state_labels")
-        if isinstance(labels, dict):
-            observed_labels.update(
-                {str(kind): str(label) for kind, label in labels.items()}
-            )
-        pixel_size = screen.get("pixel_size")
-        logical_size = screen.get("logical_size")
-        ratio = screen.get("render_pixel_ratio")
-        capture_ratio = screen.get("capture_device_pixel_ratio")
-        capture_method = screen.get("capture_method")
-        if (
-            not isinstance(pixel_size, list)
-            or not isinstance(logical_size, list)
-            or not isinstance(ratio, (float, int))
-            or pixel_size
-            != [_physical_dimension(int(value), float(ratio)) for value in logical_size]
-        ):
-            failures.append(f"{name}: rendered pixel size does not match render ratio")
-        if (
-            not isinstance(capture_ratio, (float, int))
-            or abs(float(capture_ratio) - float(ratio or 0.0)) > 0.001
-        ):
-            failures.append(f"{name}: capture DPR metadata is inconsistent")
-        if screen.get("native_display_scaling_observed") is not False:
-            failures.append(f"{name}: native display scaling claim must remain false")
-        if capture_method != "widget_grab":
-            failures.append(f"{name}: real widget capture did not use widget.grab()")
-        if abs(float(capture_ratio or 0.0) - observed_dpr) > 0.02:
-            failures.append(f"{name}: capture DPR does not match observed Qt DPR")
-        if screen.get("render_scale_evidence") != (
-            "observed_widget_device_pixel_ratio"
-        ):
-            failures.append(f"{name}: observed-DPR capture is mislabeled")
-        render_content = screen.get("render_content")
-        if not isinstance(render_content, dict) or not render_content.get("passed"):
-            failures.append(f"{name}: rendered UI content is blank or incomplete")
-        screenshot_path = artifact_directory / str(screen.get("file") or "")
-        if not screenshot_path.is_file():
-            failures.append(f"{name}: screenshot file is missing")
-        else:
-            observed_hash = hashlib.sha256(screenshot_path.read_bytes()).hexdigest()
-            if screen.get("image_sha256") != observed_hash:
-                failures.append(f"{name}: screenshot hash does not match the file")
-    first_paint = payload.get("first_paint_320_contract")
-    for label, section, key in (
-        ("standalone first-paint", first_paint, "standalone"),
-        ("real dock first-paint", first_paint, "real_dock"),
-        ("metric pre-first-epoch", transition, "pre_first_epoch"),
-        ("metric first-data", transition, "first_data"),
-    ):
-        record = section.get(key) if isinstance(section, dict) else None
-        if not isinstance(record, dict):
-            failures.append(f"{label}: screenshot record is missing")
-            continue
-        screenshot_path = artifact_directory / str(record.get("file") or "")
-        if not screenshot_path.is_file():
-            failures.append(f"{label}: screenshot file is missing")
-            continue
-        observed_hash = hashlib.sha256(screenshot_path.read_bytes()).hexdigest()
-        if record.get("image_sha256") != observed_hash:
-            failures.append(f"{label}: screenshot hash does not match the file")
-    for kind, expected_label in EXPECTED_STATE_LABELS.items():
-        if observed_labels.get(kind) != expected_label:
-            failures.append(f"state label {kind!r} is missing or changed")
-    labels = [observed_labels.get(kind, "") for kind in EXPECTED_STATE_LABELS]
-    if len(set(labels)) != len(labels):
-        failures.append("semantic state labels are not distinct")
+        failures.append(f"{name}: capture DPR metadata is inconsistent")
+    if screen.get("native_display_scaling_observed") is not False:
+        failures.append(f"{name}: native display scaling claim must remain false")
+    if capture_method != "widget_grab":
+        failures.append(f"{name}: real widget capture did not use widget.grab()")
+    if abs(float(capture_ratio or 0.0) - observed_dpr) > 0.02:
+        failures.append(f"{name}: capture DPR does not match observed Qt DPR")
+    if screen.get("render_scale_evidence") != ("observed_widget_device_pixel_ratio"):
+        failures.append(f"{name}: observed-DPR capture is mislabeled")
+    return failures
 
+
+def _dock_failures(payload: dict[str, Any], screens: list[dict[str, Any]]) -> list[str]:
+    failures: list[str] = []
     dock = payload.get("main_window_dock_walkthrough")
-    if not isinstance(dock, dict):
+    if (
+        not isinstance(dock, dict)
+        or dock.get("real_main_window") is not True
+        or dock.get("real_qdockwidget") is not True
+    ):
         failures.append("real MainWindow/QDockWidget walkthrough is missing")
     else:
         if dock.get("assistant_usable_width") != (
             MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH
         ):
             failures.append("real assistant dock does not use the standard width")
-        if not dock.get("response_and_navigation", {}).get("navigation_opened"):
+        response_navigation = dock.get("response_and_navigation")
+        if not isinstance(response_navigation, dict):
+            response_navigation = {}
+        if (
+            response_navigation.get("navigation_opened") is not True
+            or response_navigation.get("before_panel_materialized") is not True
+            or response_navigation.get("after_panel_materialized") is not True
+        ):
             failures.append("real panel navigation was not observed")
         states = dock.get("states", {})
         expected_buttons = {
@@ -2946,17 +2674,35 @@ def validate_payload(
             failures.append("real Stop click did not emit the cancellation request")
         if not states.get("stopping", {}).get("late_activity_latched"):
             failures.append("late stopped-turn activity escaped the Stopping latch")
-        response_navigation = dock.get("response_and_navigation", {})
         if response_navigation.get("history_source") != "live_correlated_response":
             failures.append("real response did not originate from a live turn")
         if response_navigation.get("restored_copy_only") is not True:
             failures.append("restored transcript retained response-action payload")
-        if not response_navigation.get("response_render_content", {}).get("passed"):
+        response = next(
+            (
+                screen.get("render_content")
+                for screen in screens
+                if screen.get("file") == RESPONSE_SCREEN
+            ),
+            None,
+        )
+        if (
+            not isinstance(response, dict)
+            or response.get("passed") is not True
+            or response_navigation.get("response_render_content") != response
+        ):
             failures.append("live response was not visibly painted")
         if response_navigation.get("before_panel_index") != 1:
             failures.append("navigation did not start from Preprocess")
         if response_navigation.get("after_panel_index") != 0:
             failures.append("navigation did not finish on Dataset")
+    return failures
+
+
+def _source_failures(
+    payload: dict[str, Any], current_source_identity: Mapping[str, Any] | None
+) -> list[str]:
+    failures: list[str] = []
     identity = payload.get("source_identity")
     valid, reason = validate_source_identity(
         identity,
@@ -2990,10 +2736,97 @@ def validate_payload(
     elif (
         provenance.get("root_matches_capture") is not True
         or provenance.get("all_sources_under_root") is not True
+        or provenance != runtime_import_provenance()
     ):
         failures.append("runtime modules were imported from a different source root")
     if payload.get("native_display_scaling_observed") is not False:
         failures.append("artifact must not claim native display scaling")
+    return failures
+
+
+def validate_payload(
+    payload: dict[str, Any], *, current_source_identity: Mapping[str, Any] | None = None
+) -> list[str]:
+    """Replay the finalized report and verify the observations behind it."""
+    failures = _validate_observations(
+        payload, current_source_identity=current_source_identity
+    )
+    if not capture_passed(payload):
+        failures.append("focused ChatPanel capture failed")
+    return failures
+
+
+def _validate_observations(
+    payload: dict[str, Any], *, current_source_identity: Mapping[str, Any] | None
+) -> list[str]:
+    failures: list[str] = []
+    failures.extend(first_paint_contract_failures(payload))
+    teardown = payload.get("teardown")
+    if (
+        not isinstance(teardown, dict)
+        or not _recorded_checks_pass(teardown, _teardown_checks)
+        or teardown.get("manager_close_requested") is not True
+        or teardown.get("gui_thread_blocking_wait_used") is not False
+        or teardown.get("observation_method")
+        != "qt_signals_event_loop_heartbeat_and_close_latency"
+    ):
+        failures.append("teardown contract did not reach terminal Qt cleanup")
+    transition = payload.get("metric_tab_transition")
+    if (
+        not isinstance(transition, dict)
+        or not _recorded_checks_pass(transition, _metric_tab_checks)
+        or transition.get("transition_observed") is not True
+        or transition["pre_first_epoch"].get("file") != METRIC_TAB_SCREEN_FILES[0]
+        or transition["first_data"].get("file") != METRIC_TAB_SCREEN_FILES[1]
+    ):
+        failures.append("MetricTab empty-state to first-data contract failed")
+    failures.extend(_assistant_settings_contract_failures(payload))
+    screens = payload.get("screens")
+    if not isinstance(screens, list) or not all(
+        isinstance(screen, dict) for screen in screens
+    ):
+        return ["screens payload is missing"]
+    artifact_directory = Path(str(payload.get("artifact_directory") or ""))
+    if not artifact_directory.is_dir():
+        failures.append("artifact directory is missing")
+    if tuple(screen.get("file") for screen in screens) != EXPECTED_SCREEN_FILES:
+        failures.append("required screenshot set is incomplete or out of order")
+    try:
+        observed_dpr = float(payload.get("observed_screen_device_pixel_ratio", 0.0))
+    except (TypeError, ValueError):
+        observed_dpr = 0.0
+    observed_labels: dict[str, str] = {}
+    for screen in screens:
+        name = str(screen.get("name") or screen.get("file") or "unknown")
+        failures.extend(screen_observation_failures(screen, name))
+        labels = screen.get("state_labels")
+        if isinstance(labels, dict):
+            observed_labels.update(
+                {str(kind): str(label) for kind, label in labels.items()}
+            )
+        failures.extend(_display_scale_failures(screen, name, observed_dpr))
+        failures.extend(_screenshot_failures(artifact_directory, screen, name))
+    first_paint = payload.get("first_paint_320_contract")
+    for label, section, key in (
+        ("standalone first-paint", first_paint, "standalone"),
+        ("real dock first-paint", first_paint, "real_dock"),
+        ("metric pre-first-epoch", transition, "pre_first_epoch"),
+        ("metric first-data", transition, "first_data"),
+    ):
+        record = section.get(key) if isinstance(section, dict) else None
+        if not isinstance(record, dict):
+            failures.append(f"{label}: screenshot record is missing")
+            continue
+        failures.extend(_screenshot_failures(artifact_directory, record, label))
+    for kind, expected_label in EXPECTED_STATE_LABELS.items():
+        if observed_labels.get(kind) != expected_label:
+            failures.append(f"state label {kind!r} is missing or changed")
+    labels = [observed_labels.get(kind, "") for kind in EXPECTED_STATE_LABELS]
+    if len(set(labels)) != len(labels):
+        failures.append("semantic state labels are not distinct")
+
+    failures.extend(_dock_failures(payload, screens))
+    failures.extend(_source_failures(payload, current_source_identity))
     return failures
 
 
@@ -3121,7 +2954,9 @@ def capture_walkthrough(
         "assistant_settings": assistant_settings,
         "screens": screens,
     }
-    failures = validate_payload(payload, current_source_identity=identity_at_completion)
+    failures = _validate_observations(
+        payload, current_source_identity=identity_at_completion
+    )
     payload["status"] = "passed" if not failures else "failed"
     payload["failures"] = failures
     _write_artifacts(output_dir, payload)
