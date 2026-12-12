@@ -79,6 +79,30 @@ def test_removing_file_refreshes_montage_for_the_remaining_recording(monkeypatch
     assert result.diagnostics["montage_preparation"]["state"] == "pending"
 
 
+def test_manual_montage_publishes_only_validated_coordinates() -> None:
+    from XBrainLab.backend.application.bids_montage_coordinator import (
+        BidsMontagePreparationCoordinator,
+    )
+
+    class ChangingCoordinate(float):
+        reads = 0
+
+        def __float__(self):
+            self.reads += 1
+            return -1.0 if self.reads == 1 else float("nan")
+
+    x = ChangingCoordinate(-1.0)
+    channels = ("C3", "Cz", "C4")
+    layout = BidsMontagePreparationCoordinator().build_manual_override(
+        name="manual",
+        selected_channel_names=channels,
+        channel_names=channels,
+        positions=[(x, 0, 0), (0, 1, 0), (1, 0, 0)],
+    )
+    assert layout.positions_m == ((-1, 0, 0), (0, 1, 0), (1, 0, 0))
+    assert x.reads == 1
+
+
 def test_clear_datasets_preserves_epoch_scoped_manual_montage() -> None:
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = _positive_epoch_data()

@@ -19,7 +19,7 @@ from .bids_montage_preparation import (
     prepare_bids_montage,
 )
 from .commands import ApplyMontageCommand, CommandName
-from .montage_capability import montage_layout_issues
+from .montage_capability import review_montage_layout
 from .montage_preparation_lifecycle import (
     EffectiveMontage,
     ManualMontageOverride,
@@ -402,7 +402,6 @@ class BidsMontagePreparationCoordinator:
         electrode_names: Iterable[str] | None = None,
     ) -> ManualMontageOverride:
         """Build one validated manual layout before it becomes authoritative."""
-        raw_positions = tuple(positions)
         normalized_channel_names = tuple(str(value) for value in channel_names)
         normalized_electrode_names = tuple(
             str(value)
@@ -417,20 +416,17 @@ class BidsMontagePreparationCoordinator:
             raise ValueError(
                 "Electrode layout names cannot have surrounding whitespace."
             )
-        issues = montage_layout_issues(
+        rows, issues = review_montage_layout(
             tuple(selected_channel_names),
             normalized_channel_names,
             normalized_electrode_names,
-            raw_positions,
+            positions,
         )
         if issues:
             raise ValueError(
                 "Electrode layout must cover every selected channel with unique "
                 f"topographic geometry. {issues[0][1]}"
             )
-        rows = tuple(
-            (float(row[0]), float(row[1]), float(row[2])) for row in raw_positions
-        )
         return ManualMontageOverride(
             name=name or "Manual montage",
             channel_names=normalized_channel_names,
