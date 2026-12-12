@@ -76,7 +76,8 @@ def _mac_directory_moves(
     directories: Iterable[Path], stack: ExitStack, fallback: list[Path]
 ) -> Callable[[], bool]:
     select = importlib.import_module("select")
-    queue = stack.enter_context(select.kqueue())
+    queue = select.kqueue()
+    stack.callback(queue.close)
     flags = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
     # Leave descriptors for the actual recordings, including on low-limit hosts.
     resource = importlib.import_module("resource")

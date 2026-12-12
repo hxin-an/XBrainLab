@@ -658,7 +658,12 @@ def main(argv: list[str] | None = None) -> int:
     source_at_start = collect_source_identity(ROOT, refresh=True)
     with isolated_capture_config():
         app = QApplication([sys.argv[0]])
-        app.setStyle("Fusion")
+        # Installing the window stylesheet wraps the style in an unnamed proxy.
+        style = app.setStyle("Fusion")
+        if style is None or not style.objectName():
+            print("Qt could not select the baseline style.", file=sys.stderr)
+            return 7
+        style_name = style.objectName()
         code, shutdown = capture_window(app, output_dir / OUTPUT_PATH.name)
         if code != 0:
             return code
@@ -671,16 +676,12 @@ def main(argv: list[str] | None = None) -> int:
             print(summary, file=sys.stderr)
             return 7
         screen = app.primaryScreen()
-        style = app.style()
-        if style is None:
-            print("Qt did not provide an application style.", file=sys.stderr)
-            return 7
         evidence = build_ui_baseline_evidence(
             output_dir=output_dir,
             reference_dir=reference_dir,
             source_identity=source_at_end,
             qt_platform=QApplication.platformName(),
-            qt_style=style.objectName(),
+            qt_style=style_name,
             device_pixel_ratio=(
                 screen.devicePixelRatio() if screen is not None else 0.0
             ),
