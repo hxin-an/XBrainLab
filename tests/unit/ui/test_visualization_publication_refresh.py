@@ -224,19 +224,45 @@ def test_visualization_renders_from_explicit_application_ports(
     )
 
 
-def test_visualization_renders_once_for_one_new_application_revision(qtbot) -> None:
+@pytest.mark.parametrize(
+    "redeliver", [False, True], ids=["single", "duplicate-and-stale"]
+)
+def test_visualization_renders_once_for_one_new_application_revision(
+    qtbot, redeliver
+) -> None:
     port = _VisualizationApplicationPort()
     panel = _panel(qtbot, port)
     _prime_panel(panel, qtbot)
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
+    qtbot.waitUntil(
+        lambda: panel._last_application_revision == 4
+        and application_command_registry().active_count(panel) == 0
+    )
+    port.commands.clear()
     port.publication = _publication(generation=5, revision=5)
 
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    if redeliver:
+        port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+        port.notify(
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            _publication(generation=3, revision=3),
+        )
 
-    assert renders == []
-    qtbot.waitUntil(lambda: renders == [5])
-    assert renders == [5]
+    # A mocked update_panel never acknowledges the revision, so it measures
+    # timer retries instead of the one completed render.
+    assert panel._last_application_revision == 4
+    qtbot.waitUntil(
+        lambda: panel._last_application_revision == 5
+        and application_command_registry().active_count(panel) == 0
+    )
+    assert panel._application_render_ledger.pending_publication is None
+    assert not panel._application_refresh_timer.isActive()
+    assert (
+        panel.last_application_query.diagnostics["visualization_publication_generation"]
+        == 5
+    )
+    assert sum(isinstance(command, VisualizeCommand) for command in port.commands) == 1
+    assert sum(isinstance(command, SaliencyCommand) for command in port.commands) == 1
 
 
 def test_visualization_discards_a_summary_crossed_by_terminal_publication(
@@ -550,26 +576,6 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
     task = requested.call_args.args[0]
     assert task.request.run == selected
     assert task.request.publication_generation == 5
-
-
-def test_visualization_ignores_duplicate_and_stale_application_revisions(qtbot) -> None:
-    port = _VisualizationApplicationPort()
-    panel = _panel(qtbot, port)
-    _prime_panel(panel, qtbot)
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(generation=5, revision=5)
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    port.notify(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        _publication(generation=3, revision=3),
-    )
-
-    assert renders == []
-    qtbot.waitUntil(lambda: renders == [5])
-    assert renders == [5]
 
 
 def test_visualization_ignores_irrelevant_application_revision(qtbot) -> None:
