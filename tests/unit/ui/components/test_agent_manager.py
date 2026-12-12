@@ -999,83 +999,64 @@ class TestAgentManagerMethods:
         assert controller.get_typed_history() == records_before
         assert ui_events == []
 
-    def test_typed_response_presentation_renders_message_without_actions(
-        self,
-        agent_mgr,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-        correlation = _admit_ui_turn(agent_mgr)
-        presentation = AssistantResponsePresentation(
-            text="Choose a next step.",
-            correlation=correlation,
-            kind=AssistantResponseKind.CLARIFICATION,
-        )
-
-        agent_mgr._handle_response_presentation(presentation)
-
-        agent_mgr.chat_controller.add_agent_message.assert_called_once_with(
-            presentation.text,
-            presentation_kind=ChatMessagePresentationKind.CLARIFICATION,
-        )
-
     @pytest.mark.parametrize(
-        "text",
+        ("text", "kind", "expected_kind"),
         [
-            "Request: review the imported EEG metadata.",
-            '{"status": "ready", "summary": "Dataset is ready."}',
-            '```json\n{"status": "ready"}\n```',
+            (
+                "Choose a next step.",
+                AssistantResponseKind.CLARIFICATION,
+                ChatMessagePresentationKind.CLARIFICATION,
+            ),
+            (
+                "Review the workflow before continuing.",
+                AssistantResponseKind.BLOCKED,
+                ChatMessagePresentationKind.ATTENTION,
+            ),
+            (
+                "Short failure.",
+                AssistantResponseKind.ERROR,
+                ChatMessagePresentationKind.ERROR,
+            ),
+            (
+                "Completely different copy.",
+                AssistantResponseKind.ERROR,
+                ChatMessagePresentationKind.ERROR,
+            ),
+            *[
+                (
+                    text,
+                    AssistantResponseKind.MESSAGE,
+                    ChatMessagePresentationKind.ASSISTANT,
+                )
+                for text in (
+                    "Request: review the imported EEG metadata.",
+                    '{"status": "ready", "summary": "Dataset is ready."}',
+                    '```json\n{"status": "ready"}\n```',
+                )
+            ],
         ],
     )
-    def test_typed_response_text_is_rendered_verbatim_without_raw_filtering(
-        self,
-        agent_mgr,
-        text,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-        correlation = _admit_ui_turn(agent_mgr)
+    def test_response_persists_verbatim_with_its_typed_kind(
+        self, agent_mgr, text, kind, expected_kind
+    ) -> None:
+        agent_mgr.chat_controller = ChatController()
         presentation = AssistantResponsePresentation(
-            text=text,
-            correlation=correlation,
+            text=text, correlation=_admit_ui_turn(agent_mgr), kind=kind
         )
-
         agent_mgr._handle_response_presentation(presentation)
-
-        agent_mgr.chat_controller.add_agent_message.assert_called_once_with(
-            text,
-            presentation_kind=ChatMessagePresentationKind.ASSISTANT,
-        )
+        (record,) = agent_mgr.chat_controller.get_typed_history()
+        assert record.content == text
+        assert record.presentation_kind is expected_kind
 
     def test_invalid_typed_response_payload_is_not_rendered_or_reclassified(
-        self,
-        agent_mgr,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-
+        self, agent_mgr
+    ) -> None:
+        agent_mgr.chat_controller = ChatController()
+        _admit_ui_turn(agent_mgr)
         agent_mgr._handle_response_presentation(
             {"text": "Request: do not infer this payload"}
         )
-
-        agent_mgr.chat_controller.add_agent_message.assert_not_called()
-
-    def test_blocked_response_is_not_classified_as_error(
-        self,
-        agent_mgr,
-    ) -> None:
-        correlation = _admit_ui_turn(agent_mgr)
-        presentation = AssistantResponsePresentation(
-            text="Review the workflow before continuing.",
-            correlation=correlation,
-            kind=AssistantResponseKind.BLOCKED,
-        )
-
-        agent_mgr._handle_response_presentation(presentation)
-
-        assert (
-            agent_mgr.chat_controller.add_agent_message.call_args.kwargs[
-                "presentation_kind"
-            ]
-            is ChatMessagePresentationKind.ATTENTION
-        )
+        assert agent_mgr.chat_controller.get_typed_history() == ()
 
     @pytest.mark.parametrize(
         "message",
@@ -1109,24 +1090,6 @@ class TestAgentManagerMethods:
                 "presentation_kind"
             ]
             is ChatMessagePresentationKind.ATTENTION
-        )
-
-    @pytest.mark.parametrize("text", ["Short failure.", "Completely different copy."])
-    def test_error_response_kind_is_message_invariant(self, agent_mgr, text) -> None:
-        correlation = _admit_ui_turn(agent_mgr)
-        agent_mgr._handle_response_presentation(
-            AssistantResponsePresentation(
-                text=text,
-                correlation=correlation,
-                kind=AssistantResponseKind.ERROR,
-            )
-        )
-
-        assert (
-            agent_mgr.chat_controller.add_agent_message.call_args.kwargs[
-                "presentation_kind"
-            ]
-            is ChatMessagePresentationKind.ERROR
         )
 
     def test_error_response_does_not_invent_retry_action(

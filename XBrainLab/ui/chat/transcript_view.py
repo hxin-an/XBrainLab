@@ -218,11 +218,9 @@ class ChatTranscriptView(QScrollArea):
                 self._remove_history_bubble(message_id)
             self._history_rebuild_index = end
             self.content_widget.updateGeometry()
-            if end < len(remove_ids):
-                self._history_rebuild_timer.start(0)
-                return
-            self._history_rebuild_phase = "upsert"
-            self._history_rebuild_index = 0
+            if end >= len(remove_ids):
+                self._history_rebuild_phase = "upsert"
+                self._history_rebuild_index = 0
             self._history_rebuild_timer.start(0)
             return
 
@@ -231,35 +229,12 @@ class ChatTranscriptView(QScrollArea):
             start = min(self._history_rebuild_index, len(snapshot))
             end = min(start + HISTORY_REBUILD_CHUNK_SIZE, len(snapshot))
             for message in snapshot[start:end]:
-                bubble = self._message_bubbles_by_id.get(message.message_id)
-                if bubble is None:
-                    self._insert_message_record_widget(
-                        message,
-                        settle_layout=False,
-                        history_order=self._history_rebuild_order,
-                        update_reader_state=False,
-                    )
-                    continue
-                if self._history_rebuild_requires_reorder:
-                    self.content_layout.removeWidget(bubble)
-                    self.content_layout.insertWidget(
-                        self._message_layout_insert_index(
-                            message.message_id,
-                            self._history_rebuild_order,
-                        ),
-                        bubble,
-                    )
-                if bubble.get_text() != message.content:
-                    bubble.set_text(message.content)
-                if bubble.presentation_kind is not message.presentation_kind:
-                    bubble.set_presentation_kind(message.presentation_kind)
+                self._upsert_history_bubble(message)
             self._history_rebuild_index = end
             self.content_widget.updateGeometry()
-            if end < len(snapshot):
-                self._history_rebuild_timer.start(0)
-                return
-            self._history_rebuild_phase = "delta"
-            self._history_rebuild_delta_index = 0
+            if end >= len(snapshot):
+                self._history_rebuild_phase = "delta"
+                self._history_rebuild_delta_index = 0
             self._history_rebuild_timer.start(0)
             return
 
@@ -280,36 +255,58 @@ class ChatTranscriptView(QScrollArea):
                         update_reader_state=False,
                     )
             self._history_rebuild_delta_index = end
-            if end < len(self._history_rebuild_deltas):
-                self._history_rebuild_timer.start(0)
-                return
-            self._history_rebuild_phase = "reflow"
-            self._history_rebuild_index = 0
-            self._place_transient_surfaces_after_messages()
-            self._history_rebuild_reflow_bubbles = tuple(self.message_bubbles())
-            self._fit_surfaces()
+            if end >= len(self._history_rebuild_deltas):
+                self._history_rebuild_phase = "reflow"
+                self._history_rebuild_index = 0
+                self._place_transient_surfaces_after_messages()
+                self._history_rebuild_reflow_bubbles = tuple(self.message_bubbles())
+                self._fit_surfaces()
             self._history_rebuild_timer.start(0)
             return
 
         if self._history_rebuild_phase == "reflow":
-            bubbles = self._history_rebuild_reflow_bubbles
-            viewport = self.viewport()
-            if viewport is None or viewport.width() <= 0:
-                self._finish_history_rebuild()
-                return
-            start = min(self._history_rebuild_index, len(bubbles))
-            end = min(start + HISTORY_REBUILD_CHUNK_SIZE, len(bubbles))
-            for bubble in bubbles[start:end]:
-                bubble.adjust_width(viewport.width())
-            self._history_rebuild_index = end
-            if end < len(bubbles):
-                self._history_rebuild_timer.start(0)
-                return
-            if self._history_rebuild_delta_index < len(self._history_rebuild_deltas):
-                self._history_rebuild_phase = "delta"
-                self._history_rebuild_timer.start(0)
-                return
+            self._reflow_history_chunk()
+
+    def _reflow_history_chunk(self) -> None:
+        """Finish only after the reader's layout has caught up with late messages."""
+        bubbles = self._history_rebuild_reflow_bubbles
+        viewport = self.viewport()
+        if viewport is None or viewport.width() <= 0:
             self._finish_history_rebuild()
+            return
+        start = min(self._history_rebuild_index, len(bubbles))
+        end = min(start + HISTORY_REBUILD_CHUNK_SIZE, len(bubbles))
+        for bubble in bubbles[start:end]:
+            bubble.adjust_width(viewport.width())
+        self._history_rebuild_index = end
+        if end < len(bubbles):
+            self._history_rebuild_timer.start(0)
+            return
+        self._finish_history_rebuild()
+
+    def _upsert_history_bubble(self, message: ChatMessageRecord) -> None:
+        bubble = self._message_bubbles_by_id.get(message.message_id)
+        if bubble is None:
+            self._insert_message_record_widget(
+                message,
+                settle_layout=False,
+                history_order=self._history_rebuild_order,
+                update_reader_state=False,
+            )
+            return
+        if self._history_rebuild_requires_reorder:
+            self.content_layout.removeWidget(bubble)
+            self.content_layout.insertWidget(
+                self._message_layout_insert_index(
+                    message.message_id,
+                    self._history_rebuild_order,
+                ),
+                bubble,
+            )
+        if bubble.get_text() != message.content:
+            bubble.set_text(message.content)
+        if bubble.presentation_kind is not message.presentation_kind:
+            bubble.set_presentation_kind(message.presentation_kind)
 
     def _remove_history_bubble(self, message_id: str) -> None:
         """Remove one durable bubble without rebuilding the surrounding UI."""
@@ -325,6 +322,11 @@ class ChatTranscriptView(QScrollArea):
 
     def _finish_history_rebuild(self) -> None:
         """Publish the final action/scroll state after bounded reconciliation."""
+        # A hidden viewport can skip layout, but late records still need bubbles.
+        if self._history_rebuild_delta_index < len(self._history_rebuild_deltas):
+            self._history_rebuild_phase = "delta"
+            self._history_rebuild_timer.start(0)
+            return
         self._history_rebuild_active = False
         self._history_rebuild_phase = "idle"
         self._history_rebuild_index = 0
@@ -728,14 +730,6 @@ class ChatTranscriptView(QScrollArea):
         if scroll_bar.maximum() > 0 and scroll_bar.value() >= scroll_bar.maximum() - 2:
             self._pending_scroll_to_bottom = False
             self._follow_transcript_updates = True
-
-    def latest_message_bubble(self) -> MessageBubble | None:
-        for index in range(self.content_layout.count() - 1, -1, -1):
-            item = self.content_layout.itemAt(index)
-            widget = item.widget() if item is not None else None
-            if isinstance(widget, MessageBubble) and widget.isVisible():
-                return widget
-        return None
 
     def message_bubbles(self) -> list[MessageBubble]:
         """Return transcript bubbles in their visible layout order."""

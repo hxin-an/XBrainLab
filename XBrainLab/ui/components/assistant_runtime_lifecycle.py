@@ -1096,19 +1096,33 @@ class AssistantRuntimeLifecycle(QObject):
                 message=self._BUSY_MESSAGE,
             )
 
+        return self._dispatch_turn(
+            AssistantTurnRequest(
+                correlation=self._next_turn_correlation(generation), text=normalized
+            )
+        )
+
+    def _next_turn_correlation(
+        self, generation: int | None
+    ) -> AssistantTurnCorrelation:
         if generation is None:
             generation = next(self._standalone_ui_generations)
-        correlation = AssistantTurnCorrelation(
+        return AssistantTurnCorrelation(
             generation=generation,
             turn_id=next(self._turn_ids),
         )
-        request = AssistantTurnRequest(
-            correlation=correlation,
-            text=normalized,
+
+    def _dispatch_turn(
+        self, request: AssistantTurnRequest | AssistantDebugToolRequest
+    ) -> RuntimeCommandAdmissionResult:
+        """Reserve one turn until its correlated delivery fails or it terminates."""
+        command = (
+            "debug" if isinstance(request, AssistantDebugToolRequest) else "submit"
         )
+        correlation = request.correlation
         self._active_turn = correlation
         self._arm_turn_delivery_watchdog(correlation)
-        admission = self._dispatch_if_open("submit", request)
+        admission = self._dispatch_if_open(command, request)
         if not admission.accepted:
             self._clear_active_turn(correlation)
             return admission
@@ -1253,12 +1267,7 @@ class AssistantRuntimeLifecycle(QObject):
                 status=RuntimeCommandAdmissionStatus.BUSY,
                 message=self._BUSY_MESSAGE,
             )
-        if generation is None:
-            generation = next(self._standalone_ui_generations)
-        correlation = AssistantTurnCorrelation(
-            generation=generation,
-            turn_id=next(self._turn_ids),
-        )
+        correlation = self._next_turn_correlation(generation)
         try:
             request = AssistantDebugToolRequest.from_params(
                 correlation=correlation,
@@ -1273,19 +1282,7 @@ class AssistantRuntimeLifecycle(QObject):
                 status=RuntimeCommandAdmissionStatus.REJECTED,
                 message=redact_public_text(exc),
             )
-        self._active_turn = correlation
-        self._arm_turn_delivery_watchdog(correlation)
-        admission = self._dispatch_if_open("debug", request)
-        if not admission.accepted:
-            self._clear_active_turn(correlation)
-            return admission
-        return RuntimeCommandAdmissionResult(
-            command_name=admission.command_name,
-            status=admission.status,
-            message=admission.message,
-            turn_id=request.turn_id,
-            generation=request.generation,
-        )
+        return self._dispatch_turn(request)
 
     def _dispatch_if_open(
         self,

@@ -7,10 +7,12 @@ from typing import Any, cast
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from tests.unit.ui.components.assistant_resolutions import (
+    cancelled_confirmation,
+    cancelled_handoff,
+)
 from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationRequest,
     AgentConfirmationResolution,
-    AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
@@ -29,7 +31,6 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
 )
@@ -58,29 +59,6 @@ def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
         outcome=AssistantRuntimeSelectionOutcome.EXACT,
         selection_detail=f"Selected {model_id}.",
         settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
-
-
-def _confirmation() -> AgentConfirmationResolution:
-    request = AgentConfirmationRequest.for_action(
-        command_name="reset_preprocess",
-        params={},
-        action_label="Clear dataset",
-        description="Clear the current dataset.",
-        destructive=True,
-        publication_generation=1,
-    )
-    return AgentConfirmationResolution.for_request(
-        request,
-        status=AgentConfirmationResolutionStatus.CANCELLED,
-    )
-
-
-def _handoff() -> WorkflowUiHandoffResolution:
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    return WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.CANCELLED,
     )
 
 
@@ -258,9 +236,9 @@ def test_lifecycle_never_accepts_none_delivery(command_name: str) -> None:
     elif command_name == "reset":
         result = lifecycle.reset_conversation()
     elif command_name == "confirm":
-        result = lifecycle.confirm(_confirmation())
+        result = lifecycle.confirm(cancelled_confirmation())
     elif command_name == "resolve_ui_handoff":
-        result = lifecycle.resolve_ui_handoff(_handoff())
+        result = lifecycle.resolve_ui_handoff(cancelled_handoff())
     else:
         result = lifecycle.debug("inspect_state", {})
 
@@ -528,7 +506,7 @@ def test_async_close_disarms_delivery_watchdog_until_shutdown_terminal() -> None
 def test_rejected_confirmation_delivery_preserves_pending_interaction() -> None:
     dispatcher = _DeliveryDispatcher()
     lifecycle, controller = _ready_lifecycle(dispatcher)
-    resolution = _confirmation()
+    resolution = cancelled_confirmation()
     controller.pending_confirmation_id = resolution.request_id
     dispatcher.outcomes["confirm"] = False
 
@@ -564,7 +542,7 @@ def test_rejected_terminal_handoff_delivery_finalizes_one_correlated_turn() -> N
     assert admitted.turn_id is not None
     controller.active_turn = admitted.correlation
     dispatcher.outcomes["resolve_ui_handoff"] = False
-    resolution = _handoff()
+    resolution = cancelled_handoff()
 
     result = lifecycle.resolve_ui_handoff(resolution)
 

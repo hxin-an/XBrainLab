@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from tests.qt_lifecycle import EmptyRagLifecycle
+from tests.qt_lifecycle import EmptyRagLifecycle, latest_visible_bubble
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -957,7 +957,7 @@ def test_generation_failure_is_visible_releases_turn_and_allows_next_submission(
         ]
         assert visible.strip() and "deterministic failure" not in visible
         qtbot.waitUntil(
-            lambda: (bubble := harness.panel.transcript_view.latest_message_bubble())
+            lambda: (bubble := latest_visible_bubble(harness.panel.transcript_view))
             is not None
             and bubble.get_text() == visible,
             timeout=WATCHDOG_MS,
@@ -1424,12 +1424,12 @@ def test_worker_traceback_is_sanitized_before_visible_bubble(
         assert "secret-token-123" not in visible_message
         qtbot.waitUntil(
             lambda: (
-                (bubble := harness.panel.transcript_view.latest_message_bubble())
+                (bubble := latest_visible_bubble(harness.panel.transcript_view))
                 is not None
                 and bubble.get_text() == visible_message
             ),
             timeout=WATCHDOG_MS,
         )
-        bubble = harness.panel.transcript_view.latest_message_bubble()
+        bubble = latest_visible_bubble(harness.panel.transcript_view)
         assert bubble is not None
         assert bubble.get_text() == visible_message

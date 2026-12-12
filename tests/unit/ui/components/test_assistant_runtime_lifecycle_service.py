@@ -893,17 +893,7 @@ def test_submit_admission_is_owned_by_the_ready_runtime_phase() -> None:
     assert loading.status is RuntimeCommandAdmissionStatus.REJECTED
     assert dispatcher.submissions == []
 
-    activation_id = lifecycle.expected_activation_id
-    assert activation_id is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=LLMConfig.default_local_model_id(),
-            activation_id=activation_id,
-        )
-    )
+    _publish_ready(lifecycle)
     ready = lifecycle.submit("when ready")
     assert ready.status is RuntimeCommandAdmissionStatus.ACCEPTED
     assert dispatcher.submissions == ["when ready"]
@@ -915,7 +905,8 @@ def test_submit_admission_is_owned_by_the_ready_runtime_phase() -> None:
     assert dispatcher.submissions == ["when ready"]
 
 
-def test_rapid_double_submit_reserves_one_turn_until_processing_finishes() -> None:
+@pytest.fixture
+def ready_runtime():
     controller = _Controller()
     dispatcher = _Dispatcher()
     lifecycle = AssistantRuntimeLifecycle(
@@ -926,6 +917,14 @@ def test_rapid_double_submit_reserves_one_turn_until_processing_finishes() -> No
     )
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
+    yield lifecycle, controller, dispatcher
+    lifecycle.close()
+
+
+def test_rapid_double_submit_reserves_one_turn_until_processing_finishes(
+    ready_runtime,
+) -> None:
+    lifecycle, controller, dispatcher = ready_runtime
 
     first = lifecycle.submit("first request")
     second = lifecycle.submit("second request")
@@ -943,17 +942,8 @@ def test_rapid_double_submit_reserves_one_turn_until_processing_finishes() -> No
     assert dispatcher.submissions == ["first request", "third request"]
 
 
-def test_stale_terminal_cannot_release_a_newer_turn() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
+def test_stale_terminal_cannot_release_a_newer_turn(ready_runtime) -> None:
+    lifecycle, controller, _ = ready_runtime
 
     first = lifecycle.submit("first")
     assert first.turn_id is not None
@@ -972,17 +962,10 @@ def test_stale_terminal_cannot_release_a_newer_turn() -> None:
     assert lifecycle.turn_in_flight is False
 
 
-def test_reset_is_rejected_until_active_turn_reaches_its_terminal_signal() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
+def test_reset_is_rejected_until_active_turn_reaches_its_terminal_signal(
+    ready_runtime,
+) -> None:
+    lifecycle, controller, dispatcher = ready_runtime
     turn = lifecycle.submit("active")
     assert turn.turn_id is not None
 
@@ -1020,19 +1003,16 @@ def test_model_switch_is_rejected_while_a_turn_is_active() -> None:
     assert dispatcher.models == []
 
 
-def test_blank_submit_is_rejected_without_reserving_a_turn() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
-
-    admission = lifecycle.submit("   ")
+@pytest.mark.parametrize(
+    "text",
+    ["   ", "x" * (MAX_CHAT_MESSAGE_CONTENT_LENGTH + 1)],
+    ids=["blank", "oversized"],
+)
+def test_invalid_submit_is_rejected_before_turn_reservation_or_dispatch(
+    ready_runtime, text
+) -> None:
+    lifecycle, _, dispatcher = ready_runtime
+    admission = lifecycle.submit(text)
 
     assert admission.status is RuntimeCommandAdmissionStatus.REJECTED
     assert admission.turn_id is None
@@ -1040,37 +1020,10 @@ def test_blank_submit_is_rejected_without_reserving_a_turn() -> None:
     assert dispatcher.turn_requests == []
 
 
-def test_oversized_submit_is_rejected_before_turn_reservation_or_dispatch() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
-
-    admission = lifecycle.submit("x" * (MAX_CHAT_MESSAGE_CONTENT_LENGTH + 1))
-
-    assert admission.status is RuntimeCommandAdmissionStatus.REJECTED
-    assert admission.turn_id is None
-    assert lifecycle.turn_in_flight is False
-    assert dispatcher.turn_requests == []
-
-
-def test_cancel_keeps_turn_reserved_until_terminal_processing_finished() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
+def test_cancel_keeps_turn_reserved_until_terminal_processing_finished(
+    ready_runtime,
+) -> None:
+    lifecycle, controller, dispatcher = ready_runtime
 
     turn = lifecycle.submit("cancel me")
     assert turn.accepted
@@ -1087,17 +1040,10 @@ def test_cancel_keeps_turn_reserved_until_terminal_processing_finished() -> None
     assert lifecycle.submit("after cancel").accepted
 
 
-def test_stop_reaches_active_turn_after_runtime_phase_becomes_failed() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
+def test_stop_reaches_active_turn_after_runtime_phase_becomes_failed(
+    ready_runtime,
+) -> None:
+    lifecycle, controller, dispatcher = ready_runtime
     turn = lifecycle.submit("active request")
     assert turn.accepted
     assert turn.turn_id is not None
@@ -1175,17 +1121,10 @@ def test_interaction_resolution_rejection_is_typed_after_runtime_close() -> None
     assert "closed" in result.message.lower()
 
 
-def test_error_signal_waits_for_terminal_finish_before_releasing_turn() -> None:
-    controller = _Controller()
-    dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
-    assert lifecycle.start() is True
-    _publish_ready(lifecycle)
+def test_error_signal_waits_for_terminal_finish_before_releasing_turn(
+    ready_runtime,
+) -> None:
+    lifecycle, controller, _ = ready_runtime
 
     turn = lifecycle.submit("failing request")
     assert turn.accepted

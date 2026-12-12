@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from XBrainLab.ui.chat.message_bubble import MessageBubble
+    from XBrainLab.ui.chat.transcript_view import ChatTranscriptView
+
+
+def latest_visible_bubble(view: ChatTranscriptView) -> MessageBubble | None:
+    """Observe the last visible bubble without relying on layout internals."""
+    return next((b for b in reversed(view.message_bubbles()) if b.isVisible()), None)
 
 
 def close_controller_and_wait(
