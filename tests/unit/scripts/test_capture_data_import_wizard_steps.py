@@ -30,14 +30,43 @@ def test_default_data_import_evidence_uses_dev_artifact_namespace() -> None:
     assert "HISTORICAL_CHECKPOINT_OUTPUT_DIR" not in vars(capture_script)
 
 
-def test_compact_wizard_step_contract_matches_current_visible_labels() -> None:
-    assert capture_script.WIZARD_COMPACT_STEP_TEXT == (
-        "1. EEG",
-        "2. Labels",
-        "3. Details",
-        "4. Match",
-        "5. Review",
+def test_compact_wizard_controls_preserve_step_names_and_next_action(qtbot, qapp):
+    spec = next(
+        spec
+        for spec in capture_script._canonical_capture_specs()
+        if spec.filename == "01-choose-eeg-data-760px.png"
     )
+    dialog = spec.dialog_factory()
+    qtbot.addWidget(dialog)
+    capture_script._prepare_capture(dialog, spec, qapp)
+    # The same width can display either form depending on the native font.
+    compact_steps = (
+        ("1. EEG", "Choose EEG Data"),
+        ("2. Labels", "Load Labels"),
+        ("3. Details", "Review Metadata"),
+        ("4. Match", "Match Labels"),
+        ("5. Review", "Review and Import"),
+    )
+    for label, (text, title) in zip(dialog.step_labels, compact_steps, strict=True):
+        label.setText(text)
+        label.setToolTip(title)
+    controls = capture_script._canonical_text_controls(dialog, spec)
+    assert dialog.next_button in controls
+    assert dialog.next_button.text() == "Next: Load Labels"
+
+    dialog.apply_button.show()
+    with pytest.raises(RuntimeError, match="Primary action"):
+        capture_script._canonical_text_controls(dialog, spec)
+    dialog.apply_button.hide()
+
+    label = dialog.step_labels[2]
+    label.setToolTip("")
+    with pytest.raises(RuntimeError, match="lose their full names"):
+        capture_script._canonical_text_controls(dialog, spec)
+    label.setToolTip("Review Metadata")
+    dialog.next_button.setText("Next: Match Labels")
+    with pytest.raises(RuntimeError, match="Primary action"):
+        capture_script._canonical_text_controls(dialog, spec)
 
 
 def test_nested_placement_capture_keeps_full_logical_artifact_name(
@@ -459,17 +488,22 @@ def test_capture_step_navigation_resets_hidden_horizontal_scroll(qtbot, tmp_path
 def test_capture_pixel_guard_rejects_styled_but_unpainted_step_navigation(
     qtbot,
     tmp_path,
+    qapp,
 ):
-    dialog = capture_script._review_import_dialog()
+    spec = next(
+        spec
+        for spec in capture_script._canonical_capture_specs()
+        if spec.filename == "01-choose-eeg-data.png"
+    )
+    dialog = spec.dialog_factory()
     qtbot.addWidget(dialog)
-    dialog.resize(capture_script.WINDOW_SIZE)
-    dialog.show()
-    qtbot.wait(1)
+    capture_script._prepare_capture(dialog, spec, qapp)
     screenshot = tmp_path / "missing-step-labels.png"
-    image = Image.new(
-        "RGB",
-        (dialog.width(), dialog.height()),
-        "#1e1e1e",
+    image = capture_script.qt_reference_image(dialog.grab())
+    controls = capture_script._canonical_text_controls(dialog, spec)
+    image.save(screenshot)
+    capture_script._assert_text_controls_rendered(
+        dialog, screenshot, controls, surface_name="Wizard"
     )
     draw = ImageDraw.Draw(image)
     for label in dialog.step_labels:
@@ -487,7 +521,9 @@ def test_capture_pixel_guard_rejects_styled_but_unpainted_step_navigation(
     image.save(screenshot)
 
     with pytest.raises(RuntimeError, match=r"reference render|not fully rendered"):
-        capture_script._assert_key_text_rendered(dialog, screenshot)
+        capture_script._assert_text_controls_rendered(
+            dialog, screenshot, controls, surface_name="Wizard"
+        )
 
 
 def test_required_region_guard_rejects_large_same_theme_content_erasure(

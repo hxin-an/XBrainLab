@@ -274,6 +274,7 @@ def test_narrow_evaluation_scroll_endpoint_survives_queued_control_reflow(qtbot)
     for _ in range(10):
         QApplication.processEvents()
     canvas = panel.matrix_widget.canvas
+    assert canvas is not None
     scroll = panel.matrix_widget.findChild(QScrollArea)
     bars = (scroll.horizontalScrollBar(), scroll.verticalScrollBar())
     assert all(bar.maximum() > 0 for bar in bars)
@@ -401,6 +402,7 @@ def test_evaluation_scroll_readability_rejects_unreachable_or_clipped_content(
 ):
     panel = _show_evaluation_readability_panel(qtbot, 20)
     canvas = panel.matrix_widget.canvas
+    assert canvas is not None
     scroll = panel.matrix_widget.findChild(QScrollArea)
     assert scroll.horizontalScrollBar().maximum() > 0
     if fault == "covered":
@@ -918,8 +920,10 @@ def test_walkthrough_capture_records_actual_navigation_and_scripted_confirmation
     monkeypatch.setattr(controller, "turn_finished", relay.received)
     captured = {}
 
-    def record_phase(name, notes):
-        captured[name] = notes["assistant_interaction"]
+    def record_phase(name: str, notes: walkthrough_capture.PhaseNotes):
+        phase_notes = notes() if callable(notes) else notes
+        captured[name] = phase_notes["assistant_interaction"]
+        return {"phase": name, "notes": phase_notes}
 
     # Isolate artifact IO, not the real card, desktop, or terminal routing.
     try:
@@ -1586,6 +1590,24 @@ def test_step_navigation_pixel_guard_rejects_unpainted_label(qtbot, tmp_path) ->
     text_painted = tmp_path / "text-painted.png"
     assert widget.grab().save(str(text_painted))
     _assert_step_navigation_rendered(widget, text_painted)
+
+    next_button.setText("Next: Match Labels")
+    assert widget.grab().save(str(text_painted))
+    with pytest.raises(RuntimeError, match="stale primary action"):
+        _assert_step_navigation_rendered(widget, text_painted)
+
+    next_button.hide()
+    apply_button.show()
+    assert widget.grab().save(str(text_painted))
+    with pytest.raises(RuntimeError, match="stale primary action"):
+        _assert_step_navigation_rendered(widget, text_painted)
+
+    title.setText("Review and Import")
+    title.resize(240, 24)
+    for action in ("Import EEG Data", "Confirm and Import", "Apply Remap"):
+        apply_button.setText(action)
+        assert widget.grab().save(str(text_painted))
+        _assert_step_navigation_rendered(widget, text_painted)
 
 
 @pytest.mark.parametrize("missing", ["step", "title", "cancel", "primary"])
@@ -3471,7 +3493,7 @@ def test_cuda_runtime_does_not_hide_unattributed_or_unbounded_threads(
 
 
 def test_walkthrough_resource_finalization_samples_after_qt_cleanup(qapp) -> None:
-    payload = {
+    payload: dict[str, Any] = {
         "shutdown_snapshot": {
             "application_closed": True,
             "pre_close_application_idle": True,

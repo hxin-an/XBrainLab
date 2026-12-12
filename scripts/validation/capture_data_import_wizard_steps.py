@@ -54,9 +54,13 @@ from scripts.validation.capture_data_import_match_label_placement_modes import (
     build_dialog as build_placement_mode_dialog,
 )
 from scripts.validation.data_import_capture_contract import (
+    DATA_IMPORT_STEP_TITLES,
     MANIFEST_NAME,
+    WIZARD_COMPACT_STEP_TEXT,
+    WIZARD_STEP_TEXT,
     build_data_import_capture_manifest,
     load_data_import_capture_manifest,
+    next_step_action,
     validate_data_import_capture_manifest,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
@@ -83,20 +87,6 @@ DEFAULT_OUTPUT_DIR = Path(
 )
 WINDOW_SIZE = QSize(1220, 1320)
 REVIEW_COMPACT_SIZE = (1220, 560)
-WIZARD_STEP_TEXT = (
-    "1. Choose EEG Data",
-    "2. Load Labels",
-    "3. Review Metadata",
-    "4. Match Labels",
-    "5. Review and Import",
-)
-WIZARD_COMPACT_STEP_TEXT = (
-    "1. EEG",
-    "2. Labels",
-    "3. Details",
-    "4. Match",
-    "5. Review",
-)
 PLACEMENT_MODE_SCREENSHOTS = {
     "eeg_event": "match-label-placement-modes/eeg-event-order-full.png",
     "time_field": "match-label-placement-modes/label-time-full.png",
@@ -117,14 +107,24 @@ GENERATOR_LIMITATIONS = (
 class CanonicalCaptureSpec:
     filename: str
     dialog_factory: Callable[[], QWidget]
-    title: str
-    primary_action: str
-    step_title: str | None = None
+    step_title: str | None
     expanded_advanced_details: bool = False
     expected_size: tuple[int, int] = (1220, 1320)
     label_carrier_count: int = 0
     bids_events: bool = False
     placement_mode: str | None = None
+
+    @property
+    def title(self) -> str:
+        return (
+            self.step_title if self.step_title is not None else "XBrainLab label table"
+        )
+
+    @property
+    def primary_action(self) -> str:
+        if self.step_title is None:
+            return "Close"
+        return next_step_action(self.step_title) or "Confirm and Import"
 
     @property
     def has_wizard_chrome(self) -> bool:
@@ -531,8 +531,6 @@ def _canonical_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
             filename="01-choose-eeg-data-760px.png",
             dialog_factory=_main_dialog,
             step_title="Choose EEG Data",
-            title="Choose EEG Data",
-            primary_action="Next: Load Labels",
             expected_size=(760, 900),
             label_carrier_count=3,
         ),
@@ -540,16 +538,12 @@ def _canonical_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
             filename="01-choose-eeg-data.png",
             dialog_factory=_main_dialog,
             step_title="Choose EEG Data",
-            title="Choose EEG Data",
-            primary_action="Next: Load Labels",
             label_carrier_count=3,
         ),
         CanonicalCaptureSpec(
             filename="02-load-labels-many-1040px.png",
             dialog_factory=_many_labels_dialog,
             step_title="Load Labels",
-            title="Load Labels",
-            primary_action="Next: Review Metadata",
             expected_size=(1040, 1100),
             label_carrier_count=12,
         ),
@@ -557,24 +551,18 @@ def _canonical_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
             filename="02-load-labels-many.png",
             dialog_factory=_many_labels_dialog,
             step_title="Load Labels",
-            title="Load Labels",
-            primary_action="Next: Review Metadata",
             label_carrier_count=12,
         ),
         CanonicalCaptureSpec(
             filename="03-review-metadata.png",
             dialog_factory=_main_dialog,
             step_title="Review Metadata",
-            title="Review Metadata",
-            primary_action="Next: Match Labels",
             label_carrier_count=3,
         ),
         CanonicalCaptureSpec(
             filename="04-match-labels-bids-events.png",
             dialog_factory=_bids_events_dialog,
             step_title="Match Labels",
-            title="Match Labels",
-            primary_action="Next: Review and Import",
             label_carrier_count=1,
             bids_events=True,
         ),
@@ -582,31 +570,24 @@ def _canonical_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
             filename="04-match-labels-conversion-fallback.png",
             dialog_factory=_conversion_fallback_dialog,
             step_title="Match Labels",
-            title="Match Labels",
-            primary_action="Next: Review and Import",
             label_carrier_count=1,
         ),
         CanonicalCaptureSpec(
             filename="04-match-labels-conversion-table-format-dialog.png",
             dialog_factory=_converted_label_table_dialog,
-            title="XBrainLab label table",
-            primary_action="Close",
+            step_title=None,
             expected_size=(900, 720),
         ),
         CanonicalCaptureSpec(
             filename="04-match-labels-final-loaded-label-files.png",
             dialog_factory=_loaded_label_files_dialog,
             step_title="Match Labels",
-            title="Match Labels",
-            primary_action="Next: Review and Import",
             label_carrier_count=1,
         ),
         CanonicalCaptureSpec(
             filename="04-match-labels-internal-advanced-760px.png",
             dialog_factory=_internal_events_dialog,
             step_title="Match Labels",
-            title="Match Labels",
-            primary_action="Next: Review and Import",
             expanded_advanced_details=True,
             expected_size=(760, 900),
         ),
@@ -614,8 +595,6 @@ def _canonical_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
             filename="05-review-and-import.png",
             dialog_factory=_review_import_dialog,
             step_title="Review and Import",
-            title="Review and Import",
-            primary_action="Confirm and Import",
             expected_size=REVIEW_COMPACT_SIZE,
             label_carrier_count=3,
         ),
@@ -628,8 +607,6 @@ def _placement_mode_capture_specs() -> tuple[CanonicalCaptureSpec, ...]:
             filename=filename,
             dialog_factory=partial(build_placement_mode_dialog, mode),
             step_title="Match Labels",
-            title="Match Labels",
-            primary_action="Next: Review and Import",
             label_carrier_count=1,
             placement_mode=mode,
         )
@@ -642,11 +619,9 @@ def _prepare_capture(
     spec: CanonicalCaptureSpec,
     app: QApplication,
 ) -> None:
-    if spec.has_wizard_chrome:
+    if spec.step_title is not None:
         if not isinstance(widget, DataInterpretationPreviewDialog):
             raise RuntimeError(f"Wizard capture has an invalid dialog: {spec.filename}")
-        if spec.step_title is None:
-            raise RuntimeError(f"Wizard capture has no step title: {spec.filename}")
         _show_step(widget, spec.step_title, spec, app)
         if spec.expanded_advanced_details:
             widget.match_advanced_toggle.click()
@@ -738,8 +713,7 @@ def _assert_complete_capture_frame(
     logical_name: str,
 ) -> None:
     _assert_step_navigation_visible(widget, screenshot)
-    _assert_key_text_rendered(widget, screenshot)
-    if spec.step_title == "Review and Import":
+    if spec.step_title == DATA_IMPORT_STEP_TITLES[-1]:
         _assert_review_surface_rendered(widget, screenshot)
     _assert_canonical_capture_artifact(
         widget,
@@ -830,26 +804,6 @@ def _assert_step_navigation_visible(widget: QWidget, output_path: Path) -> None:
                 f"({top_left.x()}, {top_left.y()})-"
                 f"({bottom_right.x()}, {bottom_right.y()})"
             )
-
-
-def _assert_key_text_rendered(widget: QWidget, screenshot: Path) -> None:
-    """Reject captures where visible wizard navigation or footer text was not painted."""
-    step_labels = getattr(widget, "step_labels", [])
-    controls: list[QWidget] = [
-        label
-        for label in step_labels
-        if isinstance(label, QLabel) and label.isVisible()
-    ]
-    for name in ("cancel_button", "next_button", "apply_button"):
-        control = getattr(widget, name, None)
-        if control is not None and isinstance(control, QWidget) and control.isVisible():
-            controls.append(control)
-    _assert_text_controls_rendered(
-        widget,
-        screenshot,
-        controls,
-        surface_name="Wizard key text",
-    )
 
 
 def _assert_review_surface_rendered(widget: QWidget, screenshot: Path) -> None:
@@ -1002,6 +956,8 @@ def _canonical_text_controls(
     spec: CanonicalCaptureSpec,
 ) -> list[QWidget]:
     title_label = _visible_label_with_text(widget, spec.title)
+    if title_label.objectName() != "DataImportPanelTitle":
+        raise RuntimeError(f"Missing active page title for {spec.filename}.")
     controls: list[QWidget] = [title_label]
     if not spec.has_wizard_chrome:
         close_button = getattr(widget, "close_button", None)
@@ -1025,11 +981,8 @@ def _canonical_text_controls(
     ) != len(step_labels):
         raise RuntimeError(f"Wizard step text contract changed for {spec.filename}.")
     if actual_steps == WIZARD_COMPACT_STEP_TEXT and any(
-        label.toolTip() != full_text.removeprefix(f"{index}. ")
-        for index, (label, full_text) in enumerate(
-            zip(step_labels, WIZARD_STEP_TEXT, strict=True),
-            start=1,
-        )
+        label.toolTip() != title
+        for label, title in zip(step_labels, DATA_IMPORT_STEP_TITLES, strict=True)
     ):
         raise RuntimeError(
             f"Compact wizard steps lose their full names in {spec.filename}."
@@ -1048,15 +1001,20 @@ def _canonical_text_controls(
         raise RuntimeError(f"Cancel action contract changed for {spec.filename}.")
     controls.append(cancel_button)
 
-    primary_name = (
-        "apply_button" if spec.step_title == "Review and Import" else "next_button"
-    )
-    primary_button = getattr(widget, primary_name, None)
+    primary_button = getattr(widget, "next_button", None)
+    other_button = getattr(widget, "apply_button", None)
+    if spec.step_title == DATA_IMPORT_STEP_TITLES[-1]:
+        primary_button, other_button = other_button, primary_button
     if (
         primary_button is None
         or not isinstance(primary_button, QPushButton)
         or primary_button.text() != spec.primary_action
         or not primary_button.isVisibleTo(widget)
+        or (
+            other_button is not None
+            and isinstance(other_button, QWidget)
+            and other_button.isVisibleTo(widget)
+        )
     ):
         raise RuntimeError(f"Primary action contract changed for {spec.filename}.")
     controls.append(primary_button)

@@ -72,6 +72,12 @@ from scripts.validation.capture_artifacts import (
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.data_import_capture_contract import (
+    DATA_IMPORT_STEP_TITLES,
+    WIZARD_COMPACT_STEP_TEXT,
+    WIZARD_STEP_TEXT,
+    next_step_action,
+)
 from scripts.validation.human_like_walkthrough.capture import (
     AssistantCaptureDependencies,
     run_assistant_walkthrough,
@@ -196,14 +202,18 @@ SCREENSHOT_NAMES: dict[str, str] = {
     "error_recovery": "19-error-recovery.png",
 }
 
-PHASE_SCREENSHOTS = {
-    "app_startup": "main_initial",
-    "main_window_initial_state": "dataset_page",
+DATA_IMPORT_PHASE_SCREENSHOTS = {
     "data_source_selection": "source_selection",
     "data_interpretation_scan_result": "wizard_preview",
     "data_interpretation_preview": "wizard_metadata",
     "data_interpretation_confirm_metadata_labels": "wizard_confirm",
     "data_interpretation_review_and_import": "wizard_review",
+}
+
+PHASE_SCREENSHOTS = {
+    "app_startup": "main_initial",
+    "main_window_initial_state": "dataset_page",
+    **DATA_IMPORT_PHASE_SCREENSHOTS,
     "data_interpretation_apply": "applied",
     "data_interpretation_reload_recipe": "recipe_reloaded",
     "data_interpretation_reapply_recipe": "recipe_reapplied",
@@ -262,20 +272,6 @@ VISIBLE_TRACE_TOKEN_PATTERN = re.compile(
     r"label_carrier|class_map|recipe):[A-Za-z0-9_.<>/-]+",
 )
 
-DATA_IMPORT_STEP_TITLES = (
-    "Choose EEG Data",
-    "Load Labels",
-    "Review Metadata",
-    "Match Labels",
-    "Review and Import",
-)
-DATA_IMPORT_COMPACT_STEP_TITLES = (
-    "EEG",
-    "Labels",
-    "Details",
-    "Match",
-    "Review",
-)
 MAIN_NAVIGATION_TITLES = (
     "Dataset",
     "Preprocess",
@@ -1701,11 +1697,12 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
         raise RuntimeError(
             "Wizard step navigation contract requires all five Import Review labels."
         )
-    for index, (label, full_title, compact_title) in enumerate(
+    for index, (label, full_title, full_text, compact_text) in enumerate(
         zip(
             step_labels,
             DATA_IMPORT_STEP_TITLES,
-            DATA_IMPORT_COMPACT_STEP_TITLES,
+            WIZARD_STEP_TEXT,
+            WIZARD_COMPACT_STEP_TEXT,
             strict=True,
         ),
         start=1,
@@ -1714,13 +1711,12 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
             raise RuntimeError(
                 f"Wizard step navigation is missing visible step {index}: {full_title}."
             )
-        expected_labels = {f"{index}. {full_title}", f"{index}. {compact_title}"}
         actual_label = " ".join(label.text().split())
-        if actual_label not in expected_labels:
+        if actual_label not in {full_text, compact_text}:
             raise RuntimeError(
                 f"Wizard step navigation has stale label {index}: {label.text()!r}."
             )
-        if actual_label == f"{index}. {compact_title}" and compact_title != full_title:
+        if actual_label == compact_text and compact_text != full_text:
             if label.toolTip() != full_title:
                 raise RuntimeError(
                     f"Wizard compact step {index} does not preserve {full_title!r}."
@@ -1729,12 +1725,12 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
     cancel = getattr(widget, "cancel_button", None)
     next_button = getattr(widget, "next_button", None)
     apply_button = getattr(widget, "apply_button", None)
-    if not isinstance(cancel, QAbstractButton):
-        raise RuntimeError(
-            "Import Review capture is missing the visible Cancel action."
-        )
-    cancel_button = cast(QAbstractButton, cancel)
-    if not cancel_button.isVisibleTo(widget) or cancel_button.text() != "Cancel":
+    if (
+        cancel is None
+        or not isinstance(cancel, QAbstractButton)
+        or not cancel.isVisibleTo(widget)
+        or cancel.text() != "Cancel"
+    ):
         raise RuntimeError(
             "Import Review capture is missing the visible Cancel action."
         )
@@ -1749,20 +1745,6 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
             "Import Review capture must show exactly one visible primary action."
         )
     primary = primary_actions[0]
-    allowed_primary = primary.text().startswith("Next: ") or primary.text() in {
-        "Import EEG Data",
-        "Confirm and Import",
-        "Apply Remap",
-    }
-    expected_primary_name = (
-        "DataImportNextButton"
-        if primary.text().startswith("Next: ")
-        else "DataImportConfirmButton"
-    )
-    if not allowed_primary or primary.objectName() != expected_primary_name:
-        raise RuntimeError(
-            "Import Review capture has an invalid or stale primary action."
-        )
     titles = [
         label
         for label in widget.findChildren(QLabel, "DataImportPanelTitle")
@@ -1770,10 +1752,25 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
     ]
     if len(titles) != 1 or titles[0].text() not in DATA_IMPORT_STEP_TITLES:
         raise RuntimeError("Import Review capture is missing its active page title.")
+    next_action = next_step_action(titles[0].text())
+    if next_action is None:
+        allowed_primary = primary.text() in {
+            "Import EEG Data",
+            "Confirm and Import",
+            "Apply Remap",
+        }
+        expected_primary_name = "DataImportConfirmButton"
+    else:
+        allowed_primary = primary.text() == next_action
+        expected_primary_name = "DataImportNextButton"
+    if not allowed_primary or primary.objectName() != expected_primary_name:
+        raise RuntimeError(
+            "Import Review capture has an invalid or stale primary action."
+        )
     _assert_text_controls_rendered(
         widget,
         screenshot,
-        [*step_labels, titles[0], cancel_button, primary],
+        [*step_labels, titles[0], cancel, primary],
         surface_name="Import Review controls",
     )
 
@@ -2951,17 +2948,12 @@ def _data_import_visual_evidence_failures(
     phases: list[dict[str, Any]],
     screenshot_hashes: dict[str, str] | None = None,
 ) -> list[str]:
-    expected_steps = {
-        "data_source_selection": "Choose EEG Data",
-        "data_interpretation_scan_result": "Load Labels",
-        "data_interpretation_preview": "Review Metadata",
-        "data_interpretation_confirm_metadata_labels": "Match Labels",
-        "data_interpretation_review_and_import": "Review and Import",
-    }
     by_name = {str(phase.get("phase")): phase for phase in phases}
     failures: list[str] = []
     digests: list[str] = []
-    for phase_name, expected_step in expected_steps.items():
+    for phase_name, expected_step in zip(
+        DATA_IMPORT_PHASE_SCREENSHOTS, DATA_IMPORT_STEP_TITLES, strict=True
+    ):
         phase = by_name.get(phase_name)
         if phase is None:
             continue
