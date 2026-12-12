@@ -697,7 +697,8 @@ def _observe_training_setting_geometry(
                 set_button = input_widget.findChild(QAbstractButton)
                 input_widget = input_widget.findChild(QLineEdit)
             if (
-                not isinstance(label, QLabel)
+                label is None
+                or not isinstance(label, QLabel)
                 or label.objectName() != "TrainingSettingLabel"
                 or input_widget is None
             ):
@@ -715,7 +716,7 @@ def _observe_training_setting_geometry(
             )
             horizontal_gap = input_rect.left() - label_rect.right() - 1
             set_button_evidence: dict[str, Any] = {}
-            if isinstance(set_button, QAbstractButton):
+            if set_button is not None and isinstance(set_button, QAbstractButton):
                 set_rect = _widget_rect_in(dialog, set_button)
                 set_button_rects.append(set_rect)
                 set_overlap = input_rect.intersects(set_rect)
@@ -746,7 +747,7 @@ def _observe_training_setting_geometry(
                 {
                     "section": section,
                     "row": row_index,
-                    "label": " ".join(cast(QLabel, label).text().split()),
+                    "label": " ".join(label.text().split()),
                     "label_geometry": _rect_payload(label_rect),
                     "input_type": type(input_widget).__name__,
                     "input_geometry": _rect_payload(input_rect),

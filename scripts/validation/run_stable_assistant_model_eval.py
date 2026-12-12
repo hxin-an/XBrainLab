@@ -17,7 +17,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from typing import Any
+from types import MethodType
+from typing import Any, Concatenate, Never, ParamSpec, TypeVar
 
 if __package__:
     from scripts.validation.active_checkout import assert_active_checkout_import
@@ -27,6 +28,7 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 assert_active_checkout_import(ROOT)
 
+from XBrainLab.backend.application import Command
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.pipeline_stage import PipelineStage
 from XBrainLab.backend.application.state import (
@@ -62,7 +64,6 @@ from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptCoordinator,
     ToolAttemptDecision,
 )
-from XBrainLab.llm.agent.turn import AssistantTurnCorrelation
 from XBrainLab.llm.agent.turn_orchestrator import (
     AssistantToolAttemptSession,
     AssistantTurnOrchestrator,
@@ -682,6 +683,11 @@ class _EvaluatorApplicationRuntime:
     def get_view_publication(self) -> ApplicationViewPublication:
         return self.publication
 
+    def execute(self, command: Command) -> Never:
+        raise RuntimeError(
+            "Evaluator publications cannot execute application commands."
+        )
+
 
 class _PublicationBackedEvaluatorStudy(Study):
     """Type marker that makes stage projection consume the explicit publication."""
@@ -714,13 +720,12 @@ class _EvaluatorMetrics:
         return None
 
 
-class _EvaluatorControllerHarness:
-    """Minimal evaluator adapter that invokes the controller's existing policy.
+_PolicyArgs = ParamSpec("_PolicyArgs")
+_PolicyResult = TypeVar("_PolicyResult")
 
-    It owns no policy: every admission, proposal selection, and continuation
-    transition below is an unbound ``LLMController`` method.  The harness only
-    supplies deterministic evaluator fixtures in place of Qt/RAG execution.
-    """
+
+class _EvaluatorControllerHarness:
+    """Replay the controller's proposal policy without live Qt or RAG execution."""
 
     def __init__(
         self,
@@ -728,12 +733,11 @@ class _EvaluatorControllerHarness:
         registry: Mapping[str, BaseTool],
         publication: ApplicationViewPublication,
     ) -> None:
-        self.registry = registry
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._turn_orchestrator.active_publication = PromptToolPublication.empty()
         self._tool_attempt_session = AssistantToolAttemptSession()
         self._strict_envelope_recovery_policy = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY
-        self._pending_interactions = PendingInteractionCoordinator()
+        self.pending_interactions = PendingInteractionCoordinator()
         self._conversation = ConversationHistory()
         self.presentations: list[str] = []
         self.metrics = _EvaluatorMetrics()
@@ -744,13 +748,10 @@ class _EvaluatorControllerHarness:
         self.processing_finished = _EvaluatorSignal()
         self.is_processing = True
         self._observed_decision: ToolAttemptDecision | None = None
-        self._observed_request_update: dict[str, Any] | None = None
         self._observed_terminal: dict[str, Any] | None = None
         self.current_response = ""
-        self._user_turn_sequence = 0
         self._recovery_generation_requested = False
         self._recovery_context: str | None = None
-        self._publication = publication
         runtime = _EvaluatorApplicationRuntime(publication)
         self.assembler = ContextAssembler(
             registry,
@@ -761,14 +762,6 @@ class _EvaluatorControllerHarness:
             registry,
             publication=publication,
         )
-
-    @property
-    def pending_interactions(self) -> PendingInteractionCoordinator:
-        return self._pending_interactions
-
-    @property
-    def history(self) -> list[dict[str, str]]:
-        return self._conversation.messages
 
     def _append_history(self, role: str, content: str) -> None:
         self._conversation.append(role, content)
@@ -781,18 +774,27 @@ class _EvaluatorControllerHarness:
         """The evaluator intentionally has no activity presentation surface."""
 
     def _observe_decision(self, kind: str, **details: Any) -> None:
-        """Retain the controller's actual draft validation before tool admission."""
-        if kind == "request_update":
-            self._observed_request_update = dict(details)
+        """Replay records the actual admission result instead of forwarding telemetry."""
 
     def _emit_processing_finished(self, _outcome: str = "completed") -> None:
         pass
 
-    def _require_active_turn_correlation(self) -> AssistantTurnCorrelation:
-        return AssistantTurnCorrelation(generation=1, turn_id=self._user_turn_sequence)
+    def _replay(
+        self,
+        policy: Callable[Concatenate[LLMController, _PolicyArgs], _PolicyResult],
+        /,
+        *args: _PolicyArgs.args,
+        **kwargs: _PolicyArgs.kwargs,
+    ) -> _PolicyResult:
+        """Bind only the selected product method to the isolated replay fixtures.
+
+        Inheriting the controller would expose live execution methods and its
+        constructor starts a worker. Nested calls must resolve on this harness.
+        """
+        return MethodType(policy, self)(*args, **kwargs)
 
     def _finalize_turn(self, response_text: str) -> None:
-        LLMController._finalize_turn(self, response_text)  # type: ignore[arg-type]
+        self._replay(LLMController._finalize_turn, response_text)
         self._record_terminal("respond")
 
     def _arbitrate_generation_terminal(self, generation_id: int, _phase: Any) -> bool:
@@ -809,7 +811,7 @@ class _EvaluatorControllerHarness:
                 "Controller format retry did not record a recovery attempt."
             )
         request = self.assembler.get_generation_request(
-            self.history,
+            self._conversation.messages,
             format_recovery=True,
         )
         self._recovery_generation_requested = True
@@ -822,13 +824,13 @@ class _EvaluatorControllerHarness:
         self,
         envelope: ToolEnvelopeParseResult,
     ) -> bool:
-        return LLMController._handle_tool_envelope_failure(  # type: ignore[arg-type]
-            self,
+        return self._replay(
+            LLMController._handle_tool_envelope_failure,
             envelope,
         )
 
     def _process_tool_call(self, command: ToolCommand, response_text: str) -> None:
-        LLMController._process_tool_call(self, command, response_text)  # type: ignore[arg-type]
+        self._replay(LLMController._process_tool_call, command, response_text)
 
     def replay_controller_generation(
         self,
@@ -836,7 +838,6 @@ class _EvaluatorControllerHarness:
     ) -> tuple[StrictEnvelopeRecoveryAction | None, str | None]:
         """Drive one evaluator output through the product controller path."""
         self._observed_decision = None
-        self._observed_request_update = None
         self._observed_terminal = None
         self._recovery_generation_requested = False
         self._recovery_context = None
@@ -845,7 +846,7 @@ class _EvaluatorControllerHarness:
         # user-authored clarification reply; model completion is processing.
         self.is_processing = True
         generation_id = self._turn_orchestrator.begin_generation()
-        LLMController._on_generation_finished(self, generation_id, [])  # type: ignore[arg-type]
+        self._replay(LLMController._on_generation_finished, generation_id, [])
         if self._recovery_generation_requested:
             return StrictEnvelopeRecoveryAction.RETRY_FORMAT, self._recovery_context
         if not self.is_processing and self._observed_terminal is None:
@@ -881,9 +882,8 @@ class _EvaluatorControllerHarness:
         user_text: str,
         publication: PromptToolPublication,
     ) -> None:
-        self._user_turn_sequence += 1
         self._append_history("user", user_text)
-        LLMController._reset_user_turn_state(self)  # type: ignore[arg-type]
+        self._replay(LLMController._reset_user_turn_state)
         self._turn_orchestrator.active_publication = publication
 
     def _evaluate_tool_proposal(
@@ -891,8 +891,8 @@ class _EvaluatorControllerHarness:
         command: tuple[str, dict[str, Any]],
         response_text: str,
     ) -> ToolAttemptDecision:
-        decision = LLMController._evaluate_tool_proposal(  # type: ignore[arg-type]
-            self,
+        decision = self._replay(
+            LLMController._evaluate_tool_proposal,
             command,
             response_text,
         )
@@ -904,8 +904,8 @@ class _EvaluatorControllerHarness:
 
     def _present_tool_attempt_boundary(self, decision: ToolAttemptDecision) -> bool:
         self._observed_decision = decision
-        return LLMController._present_tool_attempt_boundary(  # type: ignore[arg-type]
-            self,
+        return self._replay(
+            LLMController._present_tool_attempt_boundary,
             decision,
         )
 
@@ -946,32 +946,21 @@ class _EvaluatorControllerHarness:
         recovery_action: str,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Project the most recent controller replay without another policy path."""
-        action = (
-            self._observed_decision.action.value
-            if self._observed_decision is not None
-            else None
-        )
+        decision = self._observed_decision
+        result = decision.result if decision is not None else None
         admission = {
             "path": (
                 "proposal"
-                if self._observed_decision is not None
+                if decision is not None
                 else "recovery"
                 if recovery_action in {"choose_one", "exhausted", "retry_format"}
                 else "no_tool"
             ),
-            "attempt_action": action,
-            "result_error_type": (
-                self._observed_decision.result.error_type
-                if self._observed_decision is not None
-                and self._observed_decision.result is not None
-                else None
-            ),
-            "result_policy": (
-                self._observed_decision.result.diagnostics.get("policy")
-                if self._observed_decision is not None
-                and self._observed_decision.result is not None
-                else None
-            ),
+            "attempt_action": decision.action.value if decision is not None else None,
+            "result_error_type": result.error_type if result is not None else None,
+            "result_policy": result.diagnostics.get("policy")
+            if result is not None
+            else None,
         }
         terminal = self._observed_terminal or {
             "kind": "unobserved",

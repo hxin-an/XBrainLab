@@ -96,7 +96,11 @@ def _is_sha256(value: object) -> bool:
     )
 
 
-def _matches_scale(value: object, expected: float, tolerance: float) -> bool:
+def _matches_scale(
+    value: str | float | None, expected: float, tolerance: float
+) -> bool:
+    if value is None:
+        return False
     try:
         return math.isclose(float(value), expected, rel_tol=0, abs_tol=tolerance)
     except (TypeError, ValueError, OverflowError):
@@ -267,7 +271,7 @@ def validate_scale_payload(
     ):
         failures.append(f"configured QT scale factor does not match {expected_scale:g}")
     observed = payload.get("observed_screen_device_pixel_ratio")
-    if not _matches_scale(observed, expected_scale, 0.02):
+    if observed is None or not _matches_scale(observed, expected_scale, 0.02):
         return [
             *failures,
             f"observed Qt device pixel ratio does not match {expected_scale:g}",

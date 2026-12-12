@@ -346,14 +346,14 @@ def _validate_stage_product_facts(
     if stage_name == "evaluation":
         if "evaluate" not in commands:
             return False, "evaluation command trace is incomplete."
-        expected_labels = stage.get("expected_class_labels")
-        observed_labels = stage.get("observed_class_labels")
+        expected_labels = _string_list(stage.get("expected_class_labels"))
+        observed_labels = _string_list(stage.get("observed_class_labels"))
         if (
             stage.get("split") != "test"
             or not _positive_int(stage.get("sample_count"))
             or not _positive_int(stage.get("class_count"))
-            or not _string_list(expected_labels)
-            or not _string_list(observed_labels)
+            or not expected_labels
+            or not observed_labels
             or not isinstance(stage.get("route_semantics_match"), bool)
         ):
             return False, "evaluation held-out render facts are incomplete."

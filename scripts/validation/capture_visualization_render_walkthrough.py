@@ -19,6 +19,7 @@ import traceback
 from contextlib import nullcontext, suppress
 from io import BytesIO
 from pathlib import Path
+from struct import iter_unpack
 from typing import Any, cast
 
 from PIL import Image
@@ -635,24 +636,21 @@ def _wait_for_saliency_render(
         app.processEvents()
         workers = getattr(widget, "_render_workers", None)
         label = getattr(widget, "error_label", None)
-        label_text = label.text() if isinstance(label, QLabel) else ""
-        loading_message_visible = bool(
-            isinstance(label, QLabel)
-            and not label.isHidden()
-            and label_text in _SALIENCY_LOADING_MESSAGES
-        )
+        loading_message_visible = terminal_message_visible = False
+        if label is not None and isinstance(label, QLabel):
+            label_text = label.text()
+            loading_message_visible = (
+                not label.isHidden() and label_text in _SALIENCY_LOADING_MESSAGES
+            )
+            terminal_message_visible = bool(
+                label.isVisible() and label_text and not loading_message_visible
+            )
         generation_ready = (
             minimum_generation is None
             or int(getattr(widget, "_plot_generation", 0) or 0) >= minimum_generation
         )
         canvas = getattr(widget, "canvas", None)
         canvas_visible = bool(canvas is not None and canvas.isVisible())
-        terminal_message_visible = bool(
-            isinstance(label, QLabel)
-            and label.isVisible()
-            and label_text
-            and not loading_message_visible
-        )
         result_visible = (
             not require_visible_result or canvas_visible or terminal_message_visible
         )
@@ -1325,6 +1323,7 @@ def _widget_geometry(widget: Any, window: Any) -> dict[str, Any]:
         container = viewport.parentWidget() if viewport is not None else None
         if (
             viewport is not None
+            and container is not None
             and isinstance(container, QScrollArea)
             and container.widget() is widget
         ):
@@ -2033,7 +2032,11 @@ def _capture_matplotlib_window(
     parent = canvas.parentWidget()
     layout = parent.layout() if parent is not None else None
     scroll_area = parent.parentWidget() if parent is not None else None
-    if isinstance(scroll_area, QScrollArea) and scroll_area.widget() is canvas:
+    if (
+        scroll_area is not None
+        and isinstance(scroll_area, QScrollArea)
+        and scroll_area.widget() is canvas
+    ):
         owner = scroll_area
     elif layout is not None and layout.indexOf(canvas) >= 0:
         owner = layout
@@ -2361,10 +2364,7 @@ def _screenshot_region_evidence(
                 "sentinel_fraction": 0.0,
             }
         crop = image.crop((left, top, right, bottom))
-        pixels = cast(
-            list[tuple[int, int, int]],
-            list(crop.get_flattened_data()),
-        )
+        pixels = list(iter_unpack("BBB", crop.tobytes()))
 
     colors = Counter(pixels)
     pixel_count = len(pixels)

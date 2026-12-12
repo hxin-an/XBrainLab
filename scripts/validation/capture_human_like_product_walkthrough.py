@@ -2736,8 +2736,7 @@ def build_pass_fail_summary(
     phase_screenshots = [phase.get("screenshot") for phase in phases]
     if len(phase_screenshots) != len(set(phase_screenshots)):
         failed.append("distinct walkthrough phases reused a screenshot")
-    for phase in phases:
-        name = phase.get("phase")
+    for phase, name in zip(phases, phase_names, strict=True):
         key = PHASE_SCREENSHOTS.get(name)
         if key and (
             key not in screenshots or phase.get("screenshot") != screenshots[key]
