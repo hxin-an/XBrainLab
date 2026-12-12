@@ -7,22 +7,19 @@ import numpy as np
 import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitSpecification,
-)
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.audit import audit_dataset_splits
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
-    audit_dataset_splits,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 
 def _recording_epochs(
@@ -190,7 +187,6 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
 ) -> None:
     """A real generator must cooperate with cancellation at a bounded scope edge."""
     epoch_data = _multi_subject_kfold_epochs()
-    initial_sequence = Dataset.SEQ
     generator = DatasetGenerator(
         epoch_data,
         DataSplittingConfig(
@@ -200,23 +196,22 @@ def test_generator_interrupts_between_individual_subject_scopes_and_restores_sta
             [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.NUMBER)],
         ),
     )
-    original_handle = generator.handle
+    original_validate = generator._validate_partition
     completed_scopes = 0
 
     def interrupt_after_first_scope(*args, **kwargs) -> None:
         nonlocal completed_scopes
-        original_handle(*args, **kwargs)
+        original_validate(*args, **kwargs)
         completed_scopes += 1
         generator.set_interrupt()
 
-    monkeypatch.setattr(generator, "handle", interrupt_after_first_scope)
+    monkeypatch.setattr(generator, "_validate_partition", interrupt_after_first_scope)
 
     with pytest.raises(KeyboardInterrupt):
         generator.generate()
 
     assert completed_scopes == 1
     assert generator.datasets == []
-    assert initial_sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])
@@ -403,7 +398,7 @@ def test_generator_split_masks_and_materialization_digest_are_deterministic():
         [DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
         [DataSplitter(SplitByType.TRIAL, "0.2", SplitUnit.RATIO)],
     )
-    from XBrainLab.backend.dataset.split_audit import materialization_digest
+    from XBrainLab.backend.splitting.audit import materialization_digest
 
     first = DatasetGenerator(epoch_data, config).generate()
     second = DatasetGenerator(epoch_data, config).generate()

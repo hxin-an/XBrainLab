@@ -8,51 +8,54 @@ from contextlib import suppress
 from math import isfinite
 from typing import Any
 
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.dataset.state import (
+    DatasetChannelSelectionPort,
+    PreparedChannelSelection,
+)
 from XBrainLab.backend.preprocessor.normalize import (
     NORMALIZATION_RUNTIME_KEY,
     NORMALIZATION_SCOPE,
 )
-from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
-from XBrainLab.backend.services.dataset_state_service import (
-    DatasetChannelSelectionPort,
-    PreparedChannelSelection,
-)
-from XBrainLab.backend.services.preprocess_state_service import (
+from XBrainLab.backend.preprocessor.state import (
     PreparedPreprocessData,
     PreprocessProductPort,
 )
+from XBrainLab.backend.preprocessor.time_epoch import summarize_epoch_boundaries
 
 from .commands import (
     Command,
+    CommandName,
     CreateEpochCommand,
     PreprocessCommand,
     PreprocessOperation,
 )
 from .epoch_context import (
+    EPOCH_DIALOG_CONTEXT_UNAVAILABLE_MESSAGE,
     EPOCH_HINT_KEY,
+    EpochDialogContext,
     build_epoch_confirmation_requirement,
     build_epoching_context,
     require_epoch_context_available,
     validated_epoch_handoff,
 )
 from .errors import (
-    ApplicationError,
     ConfirmationRequiredError,
     PreconditionError,
-    map_exception,
 )
 from .pipeline_transaction import PipelineStateIdentity, PipelineStateTransaction
 from .preprocess_preparation import (
-    ApplicationPreprocessBoundary,
     PreparedPreprocessCommand,
     PreprocessMutationPlan,
 )
 from .resource_guard import RISK_UNKNOWN, ResourceChecker
-from .state import ApplicationStateSnapshot, InterpretationStateSnapshot
-
-HandlerResult = str | tuple[str, dict[str, Any]]
+from .results import HandlerResult, unpack_handler_result
+from .state import (
+    ApplicationStateSnapshot,
+    InterpretationStateSnapshot,
+    PreparedCommandBoundary,
+)
+from .view_publication import ApplicationViewPublication
 
 EPOCH_BOUNDARY_AUTO_EXCLUDE_MAX_RATIO = 0.01
 
@@ -75,17 +78,15 @@ class PreprocessCommandService:
         self,
         command: PreprocessCommand | CreateEpochCommand,
         *,
-        application_boundary: ApplicationPreprocessBoundary,
+        application_boundary: PreparedCommandBoundary,
     ) -> PreprocessMutationPlan:
         """Capture identities for a transform that will run outside the lock."""
         if self._pipeline_transaction is None:
             raise RuntimeError(
                 "Prepared preprocessing requires a pipeline transaction."
             )
-        if not isinstance(application_boundary, ApplicationPreprocessBoundary):
-            raise TypeError(
-                "application_boundary must be ApplicationPreprocessBoundary"
-            )
+        if not isinstance(application_boundary, PreparedCommandBoundary):
+            raise TypeError("application_boundary must be PreparedCommandBoundary")
         if isinstance(command, PreprocessCommand):
             operation = PreprocessOperation(command.operation)
             if operation is PreprocessOperation.SET_MONTAGE:
@@ -114,6 +115,8 @@ class PreprocessCommandService:
         """Transform captured EEG holders without touching the active Study."""
         if not isinstance(plan, PreprocessMutationPlan):
             raise TypeError("plan must be PreprocessMutationPlan")
+        prepared_data: PreparedChannelSelection | PreparedPreprocessData
+        handler_result: HandlerResult
         if isinstance(plan.command, PreprocessCommand):
             operation = PreprocessOperation(plan.command.operation)
             if operation in {
@@ -146,11 +149,8 @@ class PreprocessCommandService:
         # A compound command or deferred normalization can add several history rows.
         for source, recording in zip(inputs, outputs, strict=True):
             if isinstance(recording, Raw) and isinstance(source, Raw):
-                recording.preprocess_commands += (plan.command,)
-                recording.command_history_length += len(
-                    recording.get_preprocess_history()
-                ) - len(source.get_preprocess_history())
-        message, diagnostics = self._normalize_handler_result(handler_result)
+                recording.record_preprocess_command(source, plan.command)
+        message, diagnostics = unpack_handler_result(handler_result)
         return PreparedPreprocessCommand.create(
             plan=plan,
             prepared_data=prepared_data,
@@ -206,60 +206,16 @@ class PreprocessCommandService:
             else:
                 self.preprocess.commit_prepared(prepared.prepared_data)
 
-        try:
-            trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(
-                plan.training,
-                publish=publish,
-            )
-        except BaseException as exc:
-            if isinstance(exc, Exception) and self._is_stale_pipeline_boundary_error(
-                exc
-            ):
-                raise
-            if not isinstance(exc, Exception):
-                with suppress(BaseException):
-                    self._pipeline_transaction.restore_training_startup_snapshot(
-                        plan.training_startup_snapshot,
-                    )
-                with suppress(BaseException):
-                    self._pipeline_transaction.restore(plan.pipeline_snapshot)
-                raise
-            rollback_errors: list[str] = []
-            try:
-                self._pipeline_transaction.restore_training_startup_snapshot(
-                    plan.training_startup_snapshot,
-                )
-            except Exception as rollback_exc:
-                rollback_errors.append(map_exception(rollback_exc).message)
-            try:
-                self._pipeline_transaction.restore(plan.pipeline_snapshot)
-            except Exception as rollback_exc:
-                rollback_errors.append(map_exception(rollback_exc).message)
-            if rollback_errors:
-                mapped = map_exception(exc)
-                raise ApplicationError(
-                    message=mapped.message,
-                    error_type=mapped.error_type,
-                    recoverable=mapped.recoverable,
-                    diagnostics={
-                        **mapped.diagnostics,
-                        "state_preserved": False,
-                        "rollback_failed": True,
-                        "rollback_errors": rollback_errors,
-                    },
-                ) from exc
-            raise
-        message, diagnostics = self._normalize_handler_result(prepared.handler_result())
-        return message, {**diagnostics, "trainer_cleared": trainer_retired}
-
-    @staticmethod
-    def _is_stale_pipeline_boundary_error(exc: Exception) -> bool:
-        if isinstance(exc, StaleTrainingPipelineMutationError):
-            return True
-        return bool(
-            isinstance(exc, PreconditionError)
-            and exc.diagnostics.get("code") == "training_pipeline_boundary_changed"
+        trainer_retired = self._pipeline_transaction.commit_pipeline_replacement(
+            plan.training,
+            publish=publish,
+            training_snapshot=plan.training_startup_snapshot,
+            pipeline_snapshot=plan.pipeline_snapshot,
         )
+        return prepared.message, {
+            **prepared.diagnostics,
+            "trainer_cleared": trainer_retired,
+        }
 
     def handle_preprocess(self, command: Command) -> HandlerResult:
         if not isinstance(command, PreprocessCommand):
@@ -557,6 +513,44 @@ class PreprocessCommandService:
         )
         return prepared, (message, diagnostics)
 
+    def epoch_dialog_context(
+        self, publication: ApplicationViewPublication, *, changing: bool
+    ) -> EpochDialogContext:
+        """Build a dialog only from the admitted publication and its EEG recordings."""
+        capability = publication.effective_capabilities.get(CommandName.CREATE_EPOCH)
+        if changing or not publication.usable:
+            return EpochDialogContext.unavailable(
+                reason=(
+                    publication.public_unavailable_reason
+                    or EPOCH_DIALOG_CONTEXT_UNAVAILABLE_MESSAGE
+                ),
+                capability=capability,
+                publication_generation=publication.generation,
+            )
+        state = publication.state
+        if (
+            not isinstance(state, ApplicationStateSnapshot)
+            or state.state_reliable is not True
+            or state.read_errors
+            or not isinstance(state.interpretation, InterpretationStateSnapshot)
+        ):
+            return EpochDialogContext.unavailable(
+                capability=capability,
+                publication_generation=publication.generation,
+            )
+        handoff, setup = self.build_epoch_setup(
+            state,
+            source_data=self.preprocess.get_preprocessed_data_list(),
+        )
+        return EpochDialogContext(
+            capability=capability,
+            epoch_handoff=handoff,
+            epoch_setup=setup,
+            publication_generation=publication.generation,
+            usable=True,
+            unavailable_reason=None,
+        )
+
     def build_epoch_setup(
         self,
         state: ApplicationStateSnapshot,
@@ -571,14 +565,6 @@ class PreprocessCommandService:
         )
         require_epoch_context_available(epoch_context)
         return handoff, epoch_context
-
-    @staticmethod
-    def _normalize_handler_result(
-        value: HandlerResult,
-    ) -> tuple[str, dict[str, Any]]:
-        if isinstance(value, tuple):
-            return str(value[0]), dict(value[1])
-        return str(value), {}
 
     def _event_ids_for_epoch_command(
         self,

@@ -10,6 +10,8 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
+from XBrainLab.llm.core import model_catalog
+from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.downloader import (
     ModelDownloadOutcome,
     ModelDownloadStatus,
@@ -23,7 +25,9 @@ from XBrainLab.llm.core.model_download_lifecycle import (
     ModelStatusInspectionRequest,
     ModelStatusInspectionResult,
     _ModelCacheCleanupWorker,
+    inspect_model_status,
 )
+from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchResolver
 
 PRIMARY_MODEL_ID = "ibm-granite/granite-4.0-micro"
 PRIMARY_MODEL_REVISION = (
@@ -50,6 +54,56 @@ def _write_complete_model_cache(cache_dir: Path) -> Path:
     (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     (snapshot / "model.safetensors").write_bytes(b"x" * VALID_TEST_WEIGHT_BYTES)
     return model_root
+
+
+@pytest.mark.parametrize("operation", ["launch", "settings", "settings_disk_error"])
+def test_runtime_readiness_inspects_each_dependency_once(
+    operation, tmp_path, small_weight_limit, monkeypatch
+):
+    _write_complete_model_cache(tmp_path)
+    config = LLMConfig(
+        model_name=PRIMARY_MODEL_ID, cache_dir=str(tmp_path), device="cuda"
+    )
+    original_cache_check = model_catalog._model_artifacts_complete
+    probes = []
+
+    def installed(*args, **kwargs):
+        probes.append("cache")
+        return original_cache_check(*args, **kwargs)
+
+    def packages(_self):
+        probes.append("packages")
+        return []
+
+    def fallback(_self):
+        probes.append("device")
+        return "GPU initialization failed"
+
+    monkeypatch.setattr(model_catalog, "_model_artifacts_complete", installed)
+    monkeypatch.setattr(LLMConfig, "missing_local_runtime_packages", packages)
+    monkeypatch.setattr(LLMConfig, "local_backend_cpu_fallback_reason", fallback)
+    if operation == "launch":
+        spec = AssistantRuntimeLaunchResolver().resolve(config).launch_spec
+        assert spec is not None and spec.execution_device == "cpu"
+        assert spec.device_fallback_reason == "GPU initialization failed"
+        message = spec.selection_detail
+    else:
+        if operation == "settings_disk_error":
+
+            def unavailable_usage(*_args):
+                raise model_catalog.CacheInspectionError("disk unavailable")
+
+            monkeypatch.setattr(model_catalog, "cache_usage_bytes", unavailable_usage)
+        request = ModelStatusInspectionRequest(
+            1, PRIMARY_MODEL_ID, str(tmp_path), "cuda", False
+        )
+        result = inspect_model_status(request)
+        assert result.installed and result.runtime_ready
+        if operation == "settings_disk_error":
+            assert not result.preflight_ok
+        message = result.runtime_message
+    assert "startup will fall back to CPU" in message
+    assert sorted(probes) == ["cache", "device", "packages"]
 
 
 class _FakeDownloader(QObject):

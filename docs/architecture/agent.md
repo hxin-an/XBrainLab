@@ -1,6 +1,6 @@
 # Agent 目前架構
 
-最後更新：`2026-09-28`
+最後更新：`2026-12-07`
 
 ## 範圍
 
@@ -67,7 +67,7 @@ Study / managers / domain state
 | `XBrainLab/llm/agent/tool_execution_coordinator.py` | 執行單一已驗證 tool、套用 capability gate、正規化 command result、記錄 metrics 與發出 command lifecycle signal。 |
 | `XBrainLab/llm/agent/worker.py` | 背景 thread 中的 LLM 初始化、生成、timeout、model switch；只用 immutable runtime snapshot 對 UI 發布狀態。 |
 | `XBrainLab/llm/core/` | local-only backend selection、local backend、runtime config、local model catalog。 |
-| `XBrainLab/llm/tools/` | tool definitions、registry、real tools。 |
+| `XBrainLab/llm/tools/` | 定義 18 個工具的名稱、參數及確認條件。前處理與訓練使用同一種工具描述；真正的資料變更經 ApplicationService 執行。GUI handoff 組成具型別的 UI 請求。 |
 | `XBrainLab/llm/rag/` | RAG retriever 與 prompt context 補充。 |
 
 ## 目前分層
@@ -136,7 +136,7 @@ Qt processing／closing admission。這些內部責任移交不新增工具或�
 
 它負責：
 
-- 建立 `ToolRegistry` 並註冊 real tools。
+- 從 `tool_catalog()` 取得以工具名稱索引的 18 個定義。
 - 組prompt：strict policy、stage-published action schemas、必要 application state／
   最新 user 原文，另附放得下的 RAG；不投影先前 user／Assistant 對話。
 - 讓 `AgentWorker` 在 background thread 生成回覆。
@@ -303,7 +303,7 @@ V3要求至少兩個不同詞命中，且max(query-IDF覆蓋, document-IDF覆蓋
 有大小上限的untrusted data，不能授予capability或confirmation權限，
 也不能替使用者提供缺少的參數。
 
-`scripts/dev/verify_rag.py` 以固定的 36 正例／12 邊界工程探針驗證真離線檢索，沿用產品
+`scripts/validation/verify_rag.py` 以固定的 36 正例／12 邊界工程探針驗證真離線檢索，沿用產品
 assembler 的七個 stage tool publications，不以預期工具單獨過濾候選。Top-3 門檻為 33/36，
 每工具至少一題；另檢查 context bounds、未授權工具、索引身分與重用。原48題的輸入保持不變；
 說明性問題的retrieval oracle檢查範例資格與邊界，不再強迫空結果。模型是否正確不操作須另驗。
@@ -313,7 +313,7 @@ assembler 的七個 stage tool publications，不以預期工具單獨過濾候�
 dense候選未觀測須明示，不能以最後三例倒推整個候選池。固定fixture／corpus hash與index
 schema一併識別目前配置；v5保留v4全部query／原有標註，只補新語料的同主題示範ID。
 v4只從v3原24題移除4個跨輪案例；舊fixture不覆寫，主題相關不代表當輪應採同一決策。
-v1／v2／v3原fixture及失敗報告不改寫。
+v1、v2 的原始案例可從固定版本查閱，既有失敗報告保留歷史判讀。[v1 案例](https://github.com/hxin-an/XBrainLab/blob/f20ed706129a3cbd956d88c559e446aa82add399/tests/unit/llm/rag/retrieval_admission_cases.json) · [v2 案例](https://github.com/hxin-an/XBrainLab/blob/f20ed706129a3cbd956d88c559e446aa82add399/tests/unit/llm/rag/retrieval_admission_cases_v2.json)
 `--ranking hybrid|dense`使用同一產品retriever比較排序；`--baseline-report`
 可比對同一探針／設定的舊報告，並核對逐題資料與摘要一致。這些探針已用於開發修訂，
 不是 holdout／正式 Validation 或 Test；檢索命中也不等於模型判斷或工具執行成功。
@@ -458,100 +458,16 @@ capture檢查全部prose區塊，而非只檢查第一段。Suggestion外觀與�
 
 ### 5. Tools
 
-`XBrainLab/llm/tools/definitions/` 定義工具名稱、參數 schema、描述和是否需要 confirmation。
+`llm/action_contracts.py` 將 18 個工具名稱對應到 Command 或 UI 請求，並定義 taxonomy 與 GUI 要求使用者決定的欄位。`llm/tools/__init__.py:tool_catalog()` 建立同一組工具的描述、參數及確認條件；啟動時檢查兩邊的名稱完全一致。產品與 evaluator 共用這份定義。工具及參數完整清單見 [Agent target intent ledger](../target/agent.md#target-intent-ledger)。
 
-`llm/tools/__init__.py:get_all_tools()`從現有definitions建立工具並驗證完整membership；
-實際command執行由`application_surface.py`接到ApplicationService，UI工具產生typed request。
-沒有另一個`tools/real/`實作目錄。
+| 操作 | 執行與完成條件 |
+| --- | --- |
+| 五個直接前處理，以及啟動／停止訓練、重設前處理、清除訓練歷史 | `ToolAttemptCoordinator` 根據當輪 publication 驗證工具、參數、capability 與必要確認。`execute_application_tool_command` 將操作交給同一個 Study 的 `ApplicationService`。由實際 CommandResult 建立具型別的結果。 |
+| 七個設定視窗 | 模型送出空參數，`ToolExecutionCoordinator` 依 `AgentActionContract` 建立 `UiRequest`。GUI 回報對應要求的完成、取消、阻擋、不可用或失敗，才結束這次操作。例如取消 Electrode Layout 會保留原配置。 |
+| `switch_panel` | 主視窗完成建立指定頁面及子檢視後回報；中途的導覽通知只表示進度。 |
+| `compute_saliency` | Assistant 取得確認後透過 Visualization 使用目前的 run 與方法。資源不足時沿用 GUI 的資源確認；取得同一操作的 terminal 結果後完成。 |
 
-`XBrainLab/llm/action_contracts.py`是目前model-facing contract的唯一source；product、debug、evaluator與
-prompt 共用同一份工具定義，registry必須精確等於下列18個工具。模擬工具與其獨立 workflow state
-已移除；evaluator沿用既有controller harness的執行阻擋，不呼叫工具：
-
-```text
-import_eeg_data / select_channels / set_montage / create_epochs
-configure_dataset_split / select_model / configure_training
-apply_bandpass_filter / apply_notch_filter / resample_data / set_reference / normalize_data
-start_training / stop_training / reset_preprocessing / clear_training_history
-switch_panel / compute_saliency
-```
-
-其中七個setup工具是零參數typed GUI completion；五個preprocess工具直接走ApplicationService；
-四個lifecycle工具沿用backend capability/confirmation；`switch_panel`是唯一navigation；
-`compute_saliency`在trained stage先走Assistant confirmation，再以零參數UI action沿用目前
-Visualization panel選定的run、method、resource confirmation與operation publication。Retired
-dataset protocol、recipe、query、standard-preprocess與analysis wrapper不在runtime registry，模型提出
-未發布名稱會在adapter前fail closed。完整membership與參數契約由
-[Agent target intent ledger](../target/agent.md#target-intent-ledger)擁有。
-
-目前real tools有兩條路徑：
-
-```text
-Mapped workflow tool
-  |
-  v
-execute_application_tool_command(...)
-  |
-  v
-ApplicationService.execute(...)
-  |
-  v
-ToolCommandResult.from_command_result(...)
-
-GUI completion / navigation tool
-  |
-  v
-typed UiRequest + correlated UI host
-  |
-  v
-existing dialog / panel owner
-  |
-  v
-ApplicationService / MainWindow terminal
-```
-
-這表示 assistant 目前不是自己複製一套 backend，而是透過 ApplicationService 進入既有
-`Study` 狀態。2026-05-12 physical removal slice 後，product runtime real tools 和
-compatibility implementations 都不能使用 `BackendFacade`；mapped workflow tools 以 command
-result / command query 為準。
-
-`XBrainLab/llm/tools/application_surface.py`是agent tool與ApplicationService command的對映層；
-`ContextAssembler`依backend stage發布static target schemas，`ToolAttemptCoordinator`與
-`ToolExecutionCoordinator`在execution前重讀同generation publication、schema、capability與
-confirmation。
-
-`ToolCommandResult` 與純結果遮罩／轉換位於 `llm/tools/result_contract.py`；
-`application_surface.py` 保留能力適配、應用層結果正規化、command 對映與執行，結果 DTO 不反向依賴它。
-正式 tools 只回傳 `ToolCommandResult` 或 typed `UiRequest`；舊 `ToolResult`、結果別名及 raw
-`CommandResult` 正規化 fallback 已移除。Command adapter 必須先完成 typed 轉換，其他回傳型別
-在執行邊界 fail closed；public projection／compact feedback 仍負責完整公開欄位的遮罩與界限。
-這是目前 agent-facing typed result adapter：
-
-- ApplicationService blocked command 會回傳 structured failed result，包含 `command_name`、
-  `blocked_reason`、capability 和 state snapshot。
-- 五個direct preprocess與四個lifecycle tool把`CommandResult`直接轉成`ToolCommandResult`；
-  adapter不保存第二份workflow state或confirmation policy。
-- 七個GUI completion tool共用一個thin handoff adapter；trusted action contract固定route與decision
-  fields，模型參數永遠是`{}`。只有dialog的completed/cancelled/blocked/unavailable/failed outcome
-  能結束turn。
-  舊 interpretation／standalone import／train／evaluate／visualize Agent routes 與其 suggestions、
-  interpretation identity 傳遞已刪除；通用 backend／GUI 的同名能力不受影響。Model 與 training
-  options 各走其正式 dialog，不再提供沒有工具 producer 的 combined／empty settings 分支。
-  Lazy panel materialization 的 `NAVIGATED` 與 command-pending progress 保留，但不作成功 terminal。
-- `switch_panel`等待MainWindow/subview materialization callback，不把UiRequest emission當成功。
-- `compute_saliency`不讓模型填run/method/settings；它等待相同operation的completed/cancelled/failed
-  terminal，不把command schedule receipt當成功。
-- Data Interpretation、analysis與query services仍供產品GUI/backend使用，但沒有Assistant wrapper。
-- 缺少direct tool必要參數時，模型以`respond_to_user`請使用者重新提供完整要求，不保存值；
-  adapter不套default、不走legacy fallback。
-- `CommandResult` 轉成 typed result 後，history 的 `Tool Output` 只保留 redacted compact feedback：
-  `ok`、`tool_name`、`command_name`、`message`、`error_type`、`recoverable`、`blocked_reason`，
-  加上有值時的 capability 白名單、`state_summary` 與 diagnostics 白名單；不保存完整
-  `raw_result`／state。這是內部 trace，不是下一輪模型的 tool observation；`ContextAssembler`
-  依明確 `internal` role排除host feedback，以新publication建構當輪state，不排除同前綴的真人要求。
-- `set_montage`保留既有 public tool identifier，但 handoff 走 Dataset panel 的 `Electrode Layout`
-  entry；Cancel不產生 montage mutation。Evaluation與Visualization 由`switch_panel`導向既有panel；
-  Compute Saliency只觸發既有panel action，不重建readiness或render owner。
+`llm/tools/result_contract.py` 定義 `ToolCommandResult` 和 `UiRequest`。Command 被阻擋時，結果攜帶 command 名稱、原因、capability 及狀態。`Tool Output` 只將核准的精簡欄位、已遮罩的狀態摘要和診斷寫進內部紀錄。下一輪由最新的 backend publication 建立輸入。
 
 ## Workflow State Gate
 

@@ -1,0 +1,225 @@
+"""Qt/native failure probes invoked by the bounded subprocess test."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from scripts.validation import run_ui_native_render_stress as stress
+
+
+class _BeforeGui(RuntimeError):
+    pass
+
+
+@pytest.mark.parametrize("worker_kind", ["engine", "probe"])
+@pytest.mark.parametrize("heartbeat_running", [True, False])
+def test_active_worker_deletion_observes_real_delayed_or_stopped_heartbeat(
+    qapp, monkeypatch, worker_kind, heartbeat_running
+):
+    from PyQt6 import sip
+    from PyQt6.QtCore import QTimer
+
+    heartbeat = QTimer()
+    observed_ticks = []
+    deleted_views = []
+    owners = []
+    original_delete = stress.Saliency3DPlotWidget.deleteLater
+
+    def delete_with_controlled_heartbeat(view):
+        deleted_views.append(view)
+        owners.append(view._worker_pool_owner)
+        # Reset a real Qt timer immediately before deletion so the next tick
+        # falls outside the old fixed 12 ms observation window.
+        heartbeat.stop()
+        if heartbeat_running:
+            heartbeat.start(250)
+        original_delete(view)
+
+    def record_tick():
+        if deleted_views:
+            owner = owners[-1]
+            observed_ticks.append(
+                (
+                    sip.isdeleted(deleted_views[-1]),
+                    not sip.isdeleted(owner) and owner.active_worker_count == 1,
+                )
+            )
+
+    heartbeat.timeout.connect(record_tick)
+    monkeypatch.setattr(stress, "QTimer", lambda: heartbeat)
+    monkeypatch.setattr(
+        stress.Saliency3DPlotWidget, "deleteLater", delete_with_controlled_heartbeat
+    )
+
+    safe, late_callbacks, _ticks = stress._exercise_one_active_3d_worker_deletion(
+        app=qapp, worker_kind=worker_kind
+    )
+
+    # Neither outcome may abandon the real running worker or its cleanup owner.
+    assert len(deleted_views) == len(owners) == 1
+    assert sip.isdeleted(deleted_views[0])
+    assert sip.isdeleted(owners[0])
+    assert not heartbeat.isActive()
+    assert late_callbacks == 0
+    assert safe is heartbeat_running
+    if heartbeat_running:
+        assert (True, True) in observed_ticks
+    else:
+        assert observed_ticks == []
+
+
+def test_stress_failure_returns_nonzero(monkeypatch, tmp_path):
+    source = tmp_path / "recording.gdf"
+    source.touch()
+    monkeypatch.setattr(sys, "argv", [stress.__file__, "--fixture", str(source)])
+    monkeypatch.setattr(
+        stress, "run_stress", MagicMock(side_effect=RuntimeError("worker failed"))
+    )
+    assert stress.main() == 1
+
+
+def test_active_render_close_releases_blocked_workers_on_failure(monkeypatch):
+    render = MagicMock()
+    pool = MagicMock()
+    panel = MagicMock()
+    panel.tab_3d.plotter_widget = None
+    panel.native_render_work_idle.return_value = False
+    monkeypatch.setattr(stress, "_capture_2d_resource_refs", lambda _: [])
+    monkeypatch.setattr(stress, "_activate_saliency_tab", lambda *_: None)
+    monkeypatch.setattr(
+        stress,
+        "_pump_until",
+        MagicMock(side_effect=[None, RuntimeError("lost window")]),
+    )
+
+    with pytest.raises(RuntimeError, match="lost window"):
+        stress._exercise_active_render_close(
+            app=MagicMock(),
+            window=MagicMock(),
+            visualization_panel=panel,
+            runtime=render,
+            application_service=MagicMock(),
+            thread_pool=pool,
+            interactive_3d_status="SKIP",
+        )
+
+    assert render.block_next_render.call_args.kwargs["release"].is_set()
+    assert pool.start.call_args.args[0]._release.is_set()
+
+
+@pytest.mark.parametrize(
+    ("module_name", "arguments", "result"),
+    [
+        (
+            "run_preprocess_async_filter_stress",
+            ["--fixture"],
+            {"ok": True},
+        ),
+        (
+            "run_ui_native_render_stress",
+            ["--fixture"],
+            {"interactive_3d_probe": {"status": "SKIP"}},
+        ),
+    ],
+)
+@pytest.mark.parametrize("fail", [False, True])
+def test_native_stress_main_isolates_and_restores_host_preferences(
+    monkeypatch, tmp_path, module_name, arguments, result, fail
+):
+    from PyQt6.QtCore import QByteArray
+
+    from XBrainLab.ui.qt_settings import application_settings
+
+    module = importlib.import_module(f"scripts.validation.{module_name}")
+    host = tmp_path / "host config"
+    host.mkdir()
+    host_settings = host / "settings.json"
+    host_settings.write_bytes(b'{"host": true}\n')
+    fixture = tmp_path / "fixture.gdf"
+    fixture.write_bytes(b"fixture")
+    monkeypatch.setenv("XBRAINLAB_CONFIG_DIR", str(host))
+    observed = []
+
+    def fake_stress(*_args, **_kwargs):
+        isolated = Path(os.environ["XBRAINLAB_CONFIG_DIR"])
+        assert isolated != host
+        assert isolated.is_dir()
+        settings = application_settings()
+        settings.setValue("stress-probe", QByteArray(b"isolated"))
+        settings.sync()
+        observed.append(isolated)
+        if fail:
+            raise _BeforeGui
+        return result
+
+    monkeypatch.setattr(module, "run_stress", fake_stress)
+    argv = [module_name, *arguments, str(fixture), "--cycles", "1"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    if fail and module_name == "run_preprocess_async_filter_stress":
+        with pytest.raises(_BeforeGui):
+            module.main()
+    else:
+        assert module.main() == (1 if fail else 0)
+    assert os.environ["XBRAINLAB_CONFIG_DIR"] == str(host)
+    assert host_settings.read_bytes() == b'{"host": true}\n'
+    assert observed and all(not path.exists() for path in observed)
+
+
+def test_async_stress_failed_import_releases_real_application_service(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.validation import run_preprocess_async_filter_stress as runner
+    from XBrainLab.backend.application import ApplicationService
+
+    service = ApplicationService()
+    monkeypatch.setattr(runner, "get_application_service", lambda _study: service)
+    try:
+        with pytest.raises(RuntimeError):
+            runner.run_stress((tmp_path / "missing.gdf",), cycles=1)
+        assert service.is_closed
+    finally:
+        service.close()
+
+
+def test_native_stress_failed_load_restores_exception_hook(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.validation import run_preprocess_native_lifecycle_stress as runner
+
+    original_hook = sys.excepthook
+    monkeypatch.setattr(runner, "load_gdf_file", lambda _path: None)
+    try:
+        with pytest.raises(RuntimeError, match="Could not load real GDF"):
+            runner.run_stress(tmp_path / "missing.gdf", cycles=1)
+        assert sys.excepthook is original_hook
+    finally:
+        sys.excepthook = original_hook
+
+
+@pytest.mark.parametrize("emit_update", [True, False])
+def test_native_stress_observes_debounced_update_or_fails_closed(
+    qapp, monkeypatch: pytest.MonkeyPatch, emit_update: bool
+) -> None:
+    from scripts.validation import run_preprocess_native_lifecycle_stress as runner
+
+    def delayed_update(widget):
+        if emit_update:
+            widget.plot_timer.start(150)
+        else:
+            widget.plot_timer.stop()
+
+    monkeypatch.setattr(runner.PreviewWidget, "_on_plot_param_changed", delayed_update)
+    if emit_update:
+        result = runner.run_stress(runner.DEFAULT_FIXTURE, cycles=1)
+        assert result["plot_update_callbacks"] >= 1
+        assert result["destroy_recreate_cycles"] == 1
+    else:
+        with pytest.raises(TimeoutError, match="plot update"):
+            runner.run_stress(runner.DEFAULT_FIXTURE, cycles=1)

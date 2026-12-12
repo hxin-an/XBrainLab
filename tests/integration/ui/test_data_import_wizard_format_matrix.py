@@ -6,8 +6,8 @@ import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog, QLabel, QTreeWidget
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.report_data_interpretation_format_matrix import (
     FORMAT_CASES,
     FormatCase,
     _write_case_fixture,
@@ -169,7 +169,7 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
     if not PUBLIC_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     choices = {

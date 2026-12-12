@@ -10,12 +10,18 @@ import ntpath
 import os
 import re
 import stat
+import sys
 import unicodedata
-from contextlib import suppress
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, suppress
 from ctypes import wintypes
 from dataclasses import dataclass
-from pathlib import Path
+from io import BufferedReader
+from pathlib import Path, PurePath
 from typing import Any, BinaryIO, Protocol, cast
+
+from .posix_directory_events import observe_directory_moves
 
 _SLUG_MAX_LENGTH = 48
 _HASH_HEX_LENGTH = 12
@@ -53,6 +59,8 @@ class _WindowsLastErrorGetter(Protocol):
 
 
 class _MsvcrtApi(Protocol):
+    def get_osfhandle(self, fd: int) -> int: ...
+
     def open_osfhandle(self, handle: int, flags: int) -> int: ...
 
 
@@ -171,13 +179,13 @@ class StableDirectoryIdentity:
                     "descriptor."
                 )
             try:
-                observed = os.fstat(directory_fd)
+                directory_stat = os.fstat(directory_fd)
             except OSError as exc:
                 raise FilesystemIdentityError(
                     "Directory descriptor changed before filesystem use."
                 ) from exc
             expected = self.entries[-1]
-            if (int(observed.st_dev), int(observed.st_ino)) != (
+            if (int(directory_stat.st_dev), int(directory_stat.st_ino)) != (
                 expected.device,
                 expected.file_id,
             ):
@@ -218,7 +226,7 @@ class StableDirectoryIdentity:
     def open_existing_binary(
         self,
         path: str | os.PathLike[str],
-    ) -> BinaryIO:
+    ) -> BufferedReader:
         """Open one regular, single-link artifact without following reparse entries."""
         candidate, name = self._artifact_entry(path)
         if self._windows:
@@ -234,7 +242,7 @@ class StableDirectoryIdentity:
         try:
             _require_regular_single_link(descriptor, candidate)
             self.assert_matches(candidate.parent)
-            return os.fdopen(descriptor, "rb")
+            return open(descriptor, "rb")
         except Exception:
             with suppress(OSError):
                 os.close(descriptor)
@@ -502,13 +510,16 @@ def _open_windows_directory_handle(
     path: Path,
     *,
     prevent_replacement: bool,
+    open_reparse_point: bool = False,
 ) -> _WindowsDirectoryHandle:
     file_read_attributes = 0x0080
+    file_traverse = 0x0020
     file_share_read = 0x0001
     file_share_write = 0x0002
     file_share_delete = 0x0004
     open_existing = 3
     file_flag_backup_semantics = 0x02000000
+    file_flag_open_reparse_point = 0x00200000
 
     kernel32 = _load_windows_dll("kernel32")
     create_file = kernel32.CreateFileW
@@ -522,16 +533,21 @@ def _open_windows_directory_handle(
         wintypes.HANDLE,
     )
     create_file.restype = wintypes.HANDLE
+    access = file_read_attributes
     share_mode = file_share_read | file_share_write
-    if not prevent_replacement:
+    if prevent_replacement:
+        # Metadata-only handles do not participate in Windows sharing checks.
+        access |= file_traverse
+    else:
         share_mode |= file_share_delete
     handle = create_file(
         _windows_extended_path(path),
-        file_read_attributes,
+        access,
         share_mode,
         None,
         open_existing,
-        file_flag_backup_semantics,
+        file_flag_backup_semantics
+        | (file_flag_open_reparse_point if open_reparse_point else 0),
         None,
     )
     invalid_handle = ctypes.c_void_p(-1).value
@@ -549,48 +565,140 @@ def _close_windows_handle(handle: int) -> None:
         raise _windows_error(_get_windows_last_error())
 
 
-def _windows_handle_identity(
+class _ByHandleFileInformation(ctypes.Structure):
+    _fields_ = (
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    )
+
+
+class _FileId128(ctypes.Structure):
+    _fields_ = (("identifier", ctypes.c_ubyte * 16),)
+
+
+class _FileIdInformation(ctypes.Structure):
+    _fields_ = (
+        ("volume_serial_number", ctypes.c_ulonglong),
+        ("file_id", _FileId128),
+    )
+
+
+def _windows_file_information(kernel32: Any, handle: int) -> _ByHandleFileInformation:
+    get_information = kernel32.GetFileInformationByHandle
+    get_information.argtypes = (
+        wintypes.HANDLE,
+        ctypes.POINTER(_ByHandleFileInformation),
+    )
+    get_information.restype = wintypes.BOOL
+    information = _ByHandleFileInformation()
+    if not get_information(handle, ctypes.byref(information)):
+        raise _windows_error(_get_windows_last_error())
+    return information
+
+
+class _FileBasicInformation(ctypes.Structure):
+    _fields_ = (
+        ("creation", ctypes.c_int64),
+        ("access", ctypes.c_int64),
+        ("modified", ctypes.c_int64),
+        ("changed", ctypes.c_int64),
+        ("attributes", wintypes.DWORD),
+    )
+
+
+def filesystem_change_time_ns(
     path: Path,
+    status: os.stat_result,
+    *,
+    descriptor: int | None = None,
+    require_native_change_time: bool = False,
+) -> int:
+    """Read Win32 ChangeTime for WSL shares and guarded content admission."""
+    if not _is_windows():
+        return status.st_ctime_ns
+    if not path.drive:
+        path = path.absolute()
+    if not require_native_change_time and not _is_wsl_share_drive(path.drive):
+        return status.st_ctime_ns
+
+    # Windows st_ctime may be creation time, unchanged by in-place rewrites.
+    # WSL also synthesizes creation time, so even a read can change it.
+    if descriptor is not None:
+        msvcrt = cast(_MsvcrtApi, importlib.import_module("msvcrt"))
+        return _windows_handle_change_time(
+            path, status, msvcrt.get_osfhandle(descriptor)
+        )
+    handle = _open_windows_directory_handle(
+        path, prevent_replacement=False, open_reparse_point=True
+    )
+    try:
+        return _windows_handle_change_time(path, status, handle.value)
+    finally:
+        handle.close()
+
+
+def _windows_handle_change_time(
+    path: Path, status: os.stat_result, native_handle: int
+) -> int:
+    kernel32 = _load_windows_dll("kernel32")
+    entry = _windows_file_information(kernel32, native_handle)
+    try:
+        # Python 3.11 stat uses the BY_HANDLE volume and file index, even
+        # when the filesystem also exposes a different extended file ID.
+        if sys.version_info < (3, 12):
+            device, inode = _windows_file_index(entry)
+        else:
+            device, inode = _windows_file_id(kernel32, path, native_handle, entry)
+    except FilesystemIdentityError as exc:
+        raise OSError(f"Cannot establish the identity of {path}.") from exc
+    if (
+        not inode
+        or (device, inode) != (status.st_dev, status.st_ino)
+        or entry.dwFileAttributes & _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise OSError(f"Cannot establish the identity of {path}.")
+    info = _FileBasicInformation()
+    query = kernel32.GetFileInformationByHandleEx
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    if not query(native_handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise _windows_error(_get_windows_last_error())
+    # FILETIME ticks count 100-ns intervals from 1601-01-01 UTC.
+    return (int(info.changed) - 116444736000000000) * 100
+
+
+def _windows_handle_identity(
+    path: PurePath,
     handle: _WindowsDirectoryHandle,
 ) -> FilesystemEntryIdentity:
     file_attribute_directory = 0x0010
 
-    class ByHandleFileInformation(ctypes.Structure):
-        _fields_ = (
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        )
-
-    class FileId128(ctypes.Structure):
-        _fields_ = (("identifier", ctypes.c_ubyte * 16),)
-
-    class FileIdInformation(ctypes.Structure):
-        _fields_ = (
-            ("volume_serial_number", ctypes.c_ulonglong),
-            ("file_id", FileId128),
-        )
-
     kernel32 = _load_windows_dll("kernel32")
-    get_information = kernel32.GetFileInformationByHandle
-    get_information.argtypes = (
-        wintypes.HANDLE,
-        ctypes.POINTER(ByHandleFileInformation),
-    )
-    get_information.restype = wintypes.BOOL
-    information = ByHandleFileInformation()
-    if not get_information(handle.value, ctypes.byref(information)):
-        raise _windows_error(_get_windows_last_error())
+    information = _windows_file_information(kernel32, handle.value)
     if not information.dwFileAttributes & file_attribute_directory:
         raise NotADirectoryError(str(path))
+    device, file_id = _windows_file_id(kernel32, path, handle.value, information)
+    return FilesystemEntryIdentity(
+        path=_path_key(str(path)), device=device, file_id=file_id
+    )
 
+
+def _windows_file_index(information: _ByHandleFileInformation) -> tuple[int, int]:
+    index = (int(information.nFileIndexHigh) << 32) | int(information.nFileIndexLow)
+    return int(information.dwVolumeSerialNumber), index
+
+
+def _windows_file_id(
+    kernel32: Any, path: PurePath, handle: int, information: _ByHandleFileInformation
+) -> tuple[int, int]:
     get_information_ex = kernel32.GetFileInformationByHandleEx
     get_information_ex.argtypes = (
         wintypes.HANDLE,
@@ -599,9 +707,9 @@ def _windows_handle_identity(
         wintypes.DWORD,
     )
     get_information_ex.restype = wintypes.BOOL
-    file_id_information = FileIdInformation()
+    file_id_information = _FileIdInformation()
     if not get_information_ex(
-        handle.value,
+        handle,
         18,  # FileIdInfo
         ctypes.byref(file_id_information),
         ctypes.sizeof(file_id_information),
@@ -611,20 +719,88 @@ def _windows_handle_identity(
         # index on this same retained handle, but lacks FileIdInfo.
         if error_code != 50 or not _is_wsl_share_drive(path.drive):
             raise _windows_error(error_code)
-        file_id = (int(information.nFileIndexHigh) << 32) | int(
-            information.nFileIndexLow
-        )
+        device, file_id = _windows_file_index(information)
         if not file_id:
             raise FilesystemIdentityError(f"Directory has no stable file ID: {path}.")
-        device = int(information.dwVolumeSerialNumber)
     else:
         file_id = int.from_bytes(
             bytes(file_id_information.file_id.identifier), "little"
         )
         device = int(file_id_information.volume_serial_number)
-    return FilesystemEntryIdentity(
-        path=_path_key(str(path)), device=device, file_id=file_id
+    return device, file_id
+
+
+def _source_directory_chain(directories: Iterable[str]) -> Iterator[Path]:
+    seen: set[str] = set()
+    for directory in directories:
+        for component in _directory_chain(_canonical_directory(directory)):
+            # WindowsPath folds case even on case-sensitive WSL shares.
+            key = str(component)
+            if key not in seen:
+                seen.add(key)
+                yield component
+
+
+def guard_source_directories(
+    directories: Iterable[str], stack: ExitStack, *, links: Iterable[Path] = ()
+) -> Callable[[], bool]:
+    """Prevent Windows renames or report POSIX moves before releasing the stack."""
+    components = _source_directory_chain(directories)
+    if _is_windows():
+        for component in components:
+            handle = _open_windows_directory_handle(component, prevent_replacement=True)
+            stack.callback(handle.close)
+        # lstat on Windows exposes creation time. Pin the link itself so a
+        # temporary rename cannot be hidden by putting the same link back.
+        for link in links:
+            handle = _open_windows_directory_handle(
+                link, prevent_replacement=True, open_reparse_point=True
+            )
+            stack.callback(handle.close)
+        return lambda: False
+
+    fallback: list[Path] = []
+    changed = observe_directory_moves(components, stack, fallback)
+    # Check metadata conservatively if permissions or quotas prevent observation.
+    snapshots = [(path, entry_version(path)) for path in fallback]
+    return lambda: changed() or any(
+        entry_version(path) != before for path, before in snapshots
     )
+
+
+def dependency_links(root: Path, relative: Path) -> dict[str, tuple[int, int, int]]:
+    """Follow each hop, since resolve() returns only the final file."""
+    pending = deque(relative.parts)
+    hops = 0
+    current = root
+    links: dict[str, tuple[int, int, int]] = {}
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        current /= part
+        info = current.lstat()
+        if stat.S_ISLNK(info.st_mode) or (
+            sys.platform == "win32"
+            and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+        ):
+            # The same link can occur twice with different remaining filenames.
+            # Bound traversal even if a link changes while we follow it.
+            hops += 1
+            if hops > 64:
+                raise ValueError("Too many recording dependency links.")
+            links.setdefault(str(current), (info.st_dev, info.st_ino, info.st_ctime_ns))
+            target = current.readlink()
+            current = current.parent
+            pending.extendleft(reversed(target.parts))
+    return links
+
+
+def entry_version(path: Path) -> tuple[int, int, int]:
+    """Track the directory entry itself, without dereferencing a symlink."""
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
 def _retain_windows_identity_chain(
@@ -691,20 +867,6 @@ def _open_windows_artifact_descriptor(
     file_flag_open_reparse_point = 0x00200000
     file_attribute_directory = 0x0010
 
-    class ByHandleFileInformation(ctypes.Structure):
-        _fields_ = (
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        )
-
     kernel32 = _load_windows_dll("kernel32")
     create_file = kernel32.CreateFileW
     create_file.argtypes = (
@@ -737,15 +899,7 @@ def _open_windows_artifact_descriptor(
 
     owned_handle = _WindowsDirectoryHandle(int(handle))
     try:
-        get_information = kernel32.GetFileInformationByHandle
-        get_information.argtypes = (
-            wintypes.HANDLE,
-            ctypes.POINTER(ByHandleFileInformation),
-        )
-        get_information.restype = wintypes.BOOL
-        information = ByHandleFileInformation()
-        if not get_information(owned_handle.value, ctypes.byref(information)):
-            raise _windows_error(_get_windows_last_error())
+        information = _windows_file_information(kernel32, owned_handle.value)
         if information.dwFileAttributes & (
             file_attribute_directory | _WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
         ):

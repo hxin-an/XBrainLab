@@ -14,7 +14,7 @@ from contextlib import suppress
 from typing import Any, Protocol
 
 from .config import RAGConfig
-from .example_policy import example_decision_name, example_search_text
+from .example_policy import gold_set_metadata, prompt_proposal_from_metadata
 
 try:
     from langchain_core.documents import Document as _Document
@@ -80,23 +80,16 @@ class RAGIndexer:
 
         docs = []
         for item in data:
-            # Content is what we search against (Subject's input)
-            content = item.get("input", "")
-
-            # Keep the example's source separate from its untrusted proposal.
-            metadata = {
-                "id": item.get("id"),
-                "category": item.get("category"),
-                "proposal": json.dumps(item.get("expected_proposal")),
-                "source_text": content,
-            }
-            if "prior_turn" in item:
+            metadata = gold_set_metadata(item)
+            if metadata is None:
                 continue
-            search_text = example_search_text(metadata)
-            if search_text:
+            proposal = prompt_proposal_from_metadata(metadata)
+            if proposal is not None:
                 # Derived from the validated fragment, never a second authority.
-                metadata["decision_name"] = example_decision_name(metadata)
-                docs.append(Document(page_content=search_text, metadata=metadata))
+                metadata["decision_name"] = proposal["tool_name"]
+                docs.append(
+                    Document(page_content=metadata["source_text"], metadata=metadata)
+                )
 
         logger.info("Loaded %s documents from %s", len(docs), json_path)
         return docs

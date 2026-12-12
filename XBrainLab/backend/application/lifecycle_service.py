@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
-from XBrainLab.backend.services.dataset_state_service import DatasetLifecyclePort
+from XBrainLab.backend.dataset.state import DatasetLifecyclePort
 
 from .commands import (
     Command,
@@ -15,9 +14,8 @@ from .commands import (
 )
 from .errors import ApplicationError, map_exception
 from .pipeline_transaction import PipelineStateTransaction
+from .results import HandlerResult
 from .state import ApplicationStateSnapshot
-
-HandlerResult = str | tuple[str, dict[str, Any]]
 
 
 class LifecycleCommandService:

@@ -110,6 +110,25 @@ class OwnedWorkRegistry:
         self._condition = Condition(RLock())
         self._operations: dict[str, _OwnedOperation] = {}
         self._generation = 0
+        self._replacing_study = False
+
+    def _require_admission(self, *, require_idle: bool = False) -> None:
+        if self._replacing_study or (require_idle and self.active_snapshots()):
+            from .errors import PreconditionError  # noqa: PLC0415
+
+            raise PreconditionError("Wait for the active operation to finish.")
+
+    @contextmanager
+    def reserve_idle_study(self) -> Iterator[None]:
+        """Exclude new work from a Study transfer without blocking a scheduler."""
+        with self._condition:
+            self._require_admission(require_idle=True)
+            self._replacing_study = True
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._replacing_study = False
 
     def begin(
         self,
@@ -123,6 +142,7 @@ class OwnedWorkRegistry:
             raise TypeError("Owned work kind must be typed.")
         now = monotonic()
         with self._condition:
+            self._require_admission()
             self._generation += 1
             operation_id = uuid4().hex
             snapshot = OwnedOperationSnapshot(

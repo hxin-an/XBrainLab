@@ -6,6 +6,7 @@ infers an electrode from adjacent table rows.
 
 import re
 
+import numpy as np
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import (
@@ -29,7 +30,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application.montage_capability import montage_layout_issues
 from XBrainLab.backend.utils.mne_helper import (
     get_builtin_montages,
-    get_montage_channel_positions,
     get_montage_positions,
 )
 from XBrainLab.ui.components.modal_presentation import (
@@ -147,7 +147,6 @@ class PickMontageDialog(BaseDialog):
         self.montage_channels = []
         self.montage_list: list = []
         self._montage_positions: dict[str, object] = {}
-        self._safe_mapping_by_montage: dict[str, dict[str, str]] = {}
 
         # Settings for persistence
         self.settings = application_settings("MontagePicker")
@@ -261,9 +260,11 @@ class PickMontageDialog(BaseDialog):
 
         # A non-BIDS source may preselect only an unambiguous best layout.
         # A caller-provided explicit default stays a reviewed external choice.
-        target_montage = self._recommended_non_bids_montage()
-        if self.default_montage and self.default_montage in self.montage_list:
-            target_montage = self.default_montage
+        target_montage = (
+            self.default_montage
+            if self.default_montage in self.montage_list
+            else self._recommended_non_bids_montage()
+        )
         if target_montage:
             self.montage_combo.setCurrentText(target_montage)
         elif self.is_bids_source and self.montage_list:
@@ -478,10 +479,7 @@ class PickMontageDialog(BaseDialog):
             return
 
         if montage_name not in self.montage_list:
-            self.montage_channels = []
-            self._populate_unselected_mapping_rows()
-            self._sync_apply_enabled()
-            self._resize_mapping_table_to_content()
+            self._clear_mapping_rows()
             return
 
         try:
@@ -490,7 +488,7 @@ class PickMontageDialog(BaseDialog):
             self.montage_channels = list(self._montage_positions)
 
             saved_mapping = self._saved_mapping_for_current_schema(montage_name)
-            safe_mapping = self._safe_mapping_for_montage(montage_name)
+            safe_mapping = self._safe_mapping_for_channels(self.montage_channels)
 
             # 1. Create widgets using safe mapping or reviewed settings.
             for row in range(self.table.rowCount()):
@@ -537,13 +535,16 @@ class PickMontageDialog(BaseDialog):
             self._sync_apply_enabled()
 
         except Exception:
+            self._clear_mapping_rows()
             present_unexpected_error(
                 self,
                 UnexpectedErrorContext.MONTAGE_MAPPING_PREPARE,
             )
 
-    def _populate_unselected_mapping_rows(self) -> None:
-        """Render inert blank rows while no non-BIDS layout is selected."""
+    def _clear_mapping_rows(self) -> None:
+        """Discard all coordinates and selections when the layout is unavailable."""
+        self._montage_positions = {}
+        self.montage_channels = []
         if self.table is None:
             return
         for row in range(self.table.rowCount()):
@@ -553,6 +554,9 @@ class PickMontageDialog(BaseDialog):
             combo.setStyleSheet(_mapping_combo_stylesheet(self._row_color(row)))
             combo.addItem("")
             self.table.setCellWidget(row, 1, combo)
+
+        self._sync_apply_enabled()
+        self._resize_mapping_table_to_content()
 
     def _sync_apply_enabled(self) -> None:
         apply_button = self.apply_button
@@ -575,30 +579,31 @@ class PickMontageDialog(BaseDialog):
             )
             apply_button.setEnabled(False)
             return
-        issues = self._mapping_issues()
+        issues = self._mapping_issues(self._selected_mapping())
         self._render_mapping_issues(issues)
         apply_button.setEnabled(can_apply and not issues)
 
-    def _mapping_issues(self) -> tuple[tuple[str | None, str], ...]:
-        """Return the shared completeness policy for the visible mapping rows."""
+    def _selected_mapping(self) -> dict[str, str]:
         if self.table is None:
-            return ((None, "Map every selected channel before applying a layout."),)
-        selected = [str(channel) for channel in self.channel_names]
-        mapped: list[str] = []
-        electrodes: list[str] = []
-        positions: list[object] = []
-        for row, channel in enumerate(selected):
+            return {}
+        mapping = {}
+        for row, channel in enumerate(self.channel_names):
             combo = self.table.cellWidget(row, 1)
-            electrode = combo.currentText() if isinstance(combo, QComboBox) else ""
-            if electrode:
-                mapped.append(channel)
-                electrodes.append(electrode)
-                positions.append(self._montage_positions.get(electrode, ()))
+            if isinstance(combo, QComboBox) and combo.currentText():
+                mapping[channel] = combo.currentText()
+        return mapping
+
+    def _mapping_issues(
+        self, mapping: dict[str, str]
+    ) -> tuple[tuple[str | None, str], ...]:
         return montage_layout_issues(
-            selected,
-            mapped,
-            electrodes,
-            positions,
+            self.channel_names,
+            mapping.keys(),
+            mapping.values(),
+            (
+                self._montage_positions.get(electrode, ())
+                for electrode in mapping.values()
+            ),
             valid_electrodes=self.montage_channels,
         )
 
@@ -747,33 +752,26 @@ class PickMontageDialog(BaseDialog):
             if len(values) == 1
         }
 
-    def _safe_mapping_for_montage(self, montage_name: str) -> dict[str, str]:
+    def _safe_mapping_for_channels(self, montage_names: list[str]) -> dict[str, str]:
         """Map only unique normalized channel identities; never fuzzy-match."""
-        cached = self._safe_mapping_by_montage.get(montage_name)
-        if cached is not None:
-            return cached
-        try:
-            positions = get_montage_positions(montage_name)
-            montage_names = list(positions.get("ch_pos", {}).keys())
-        except Exception:
-            return {}
         dataset_by_name = self._unique_normalized_names(list(self.channel_names))
         montage_by_name = self._unique_normalized_names(montage_names)
-        mapping = {
+        return {
             dataset_name: montage_by_name[normalized]
             for normalized, dataset_name in dataset_by_name.items()
             if normalized in montage_by_name
         }
-        self._safe_mapping_by_montage[montage_name] = mapping
-        return mapping
 
     def _recommended_non_bids_montage(self) -> str | None:
         if self.is_bids_source:
             return None
-        scored = [
-            (len(self._safe_mapping_for_montage(name)), name)
-            for name in self.montage_list
-        ]
+        scored = []
+        for name in self.montage_list:
+            try:
+                channels = list(get_montage_positions(name)["ch_pos"])
+            except Exception:
+                channels = []
+            scored.append((len(self._safe_mapping_for_channels(channels)), name))
         if not scored:
             return None
         best_score = max(score for score, _name in scored)
@@ -828,7 +826,6 @@ class PickMontageDialog(BaseDialog):
         if not self.table or not self.montage_combo:
             return
 
-        selected_map = {}
         montage_name = self.montage_combo.currentText()
 
         if montage_name not in self.montage_list:
@@ -839,18 +836,8 @@ class PickMontageDialog(BaseDialog):
             )
             return
 
-        for row in range(self.table.rowCount()):
-            dataset_item = self.table.item(row, 0)
-            if dataset_item is None:
-                continue
-            dataset_ch = dataset_item.text()
-            combo = self.table.cellWidget(row, 1)
-            if isinstance(combo, QComboBox):
-                selected_montage_ch = combo.currentText()
-                if selected_montage_ch:
-                    selected_map[dataset_ch] = selected_montage_ch
-
-        issues = self._mapping_issues()
+        selected_map = self._selected_mapping()
+        issues = self._mapping_issues(selected_map)
         if issues:
             show_warning(
                 self,
@@ -859,29 +846,21 @@ class PickMontageDialog(BaseDialog):
             )
             return
 
-        # Save settings
+        mapped_channels = list(selected_map)
+        electrodes = list(selected_map.values())
+        positions = np.asarray(
+            [self._montage_positions[electrode] for electrode in electrodes]
+        )
+
         self.settings.setValue("last_montage", montage_name)
         self.settings.setValue(
             f"mapping_v2/{montage_name}",
             {"channel_schema": list(self.channel_names), "mapping": selected_map},
         )
-        # Prepare result
-        mapped_dataset_chs = list(selected_map.keys())
-        mapped_montage_chs = list(selected_map.values())
-
-        try:
-            positions = get_montage_channel_positions(montage_name, mapped_montage_chs)
-
-            self.chs = mapped_dataset_chs
-            self.positions = positions
-            self.electrode_names = mapped_montage_chs
-            super().accept()
-
-        except Exception:
-            present_unexpected_error(
-                self,
-                UnexpectedErrorContext.MONTAGE_MAPPING_APPLY,
-            )
+        self.chs = mapped_channels
+        self.positions = positions
+        self.electrode_names = electrodes
+        super().accept()
 
     def get_result(self):
         """Return the channel mapping and position data.

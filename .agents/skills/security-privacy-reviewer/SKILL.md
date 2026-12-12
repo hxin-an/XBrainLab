@@ -17,7 +17,7 @@ Review trust boundaries around local data and agent actions.
    cancellation/recovery.
 6. Check diagnostics for full paths, subject identifiers, control characters, prompts, tokens, and
    unintended retention.
-7. Add adversarial tests at the real boundary, not only sanitized helpers.
+7. Identify missing adversarial tests at the real boundary.
 
 ## Risk output
 

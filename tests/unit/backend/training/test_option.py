@@ -4,15 +4,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from XBrainLab.backend.training import (
+from XBrainLab.backend.training.option import (
     TrainingEvaluation,
     TrainingOption,
-    parse_device_name,
-    parse_optim_name,
-)
-from XBrainLab.backend.training.option import (
     class_map_fingerprint,
     normalize_custom_class_weights,
+    parse_device_name,
+    parse_optim_name,
     resolve_class_weighting,
 )
 
@@ -252,10 +250,7 @@ def test_option(kwargs, has_error):
         else:
             assert option.get_device() == "cuda:" + str(args["gpu_idx"])
 
-        assert option.get_optimizer_name_repr() == "Adam"
-        assert option.get_optim_desc_str() == parse_optim_name(
-            torch.optim.Adam, args["optim_params"]
-        )
+        assert option.get_optim_name() == "Adam"
 
         model = FakeModel()
         optim_instance = option.get_optim(model)

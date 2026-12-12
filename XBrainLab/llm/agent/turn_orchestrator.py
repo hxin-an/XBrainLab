@@ -10,7 +10,6 @@ from .turn import (
     AssistantGenerationDispatchPhase,
     AssistantGenerationEventPhase,
     AssistantTurnCorrelation,
-    AssistantTurnRequest,
 )
 
 
@@ -27,7 +26,6 @@ class AssistantTurnOrchestrator:
     stopping_generation_id: int | None = None
     rag_sequence: int = 0
     active_rag_turn_id: int | None = None
-    waiting_for_rag: bool = False
     active_publication: PromptToolPublication = field(
         default_factory=PromptToolPublication.empty
     )
@@ -47,15 +45,8 @@ class AssistantTurnOrchestrator:
     def has_active_host_turn(self) -> bool:
         return self.host_turn_id is not None
 
-    def bind_host_turn(self, request: AssistantTurnRequest) -> None:
-        """Bind one typed host turn."""
-        if self.has_active_host_turn:
-            raise RuntimeError("An assistant host turn is already active.")
-        self.host_turn_id = request.turn_id
-        self.host_turn_generation = request.generation
-
     def bind_correlation(self, correlation: AssistantTurnCorrelation) -> None:
-        """Bind a host correlation for diagnostic requests."""
+        """Bind the request to its exact host turn."""
         if self.has_active_host_turn:
             raise RuntimeError("An assistant host turn is already active.")
         self.host_turn_id = correlation.turn_id
@@ -74,25 +65,22 @@ class AssistantTurnOrchestrator:
     def begin_rag_turn(self) -> int:
         self.rag_sequence += 1
         self.active_rag_turn_id = self.rag_sequence
-        self.waiting_for_rag = True
         return self.rag_sequence
 
     def invalidate_rag_turn(self) -> int | None:
         active_turn_id = self.active_rag_turn_id
         self.rag_sequence += 1
         self.active_rag_turn_id = None
-        self.waiting_for_rag = False
         return active_turn_id
 
     def accept_rag_result(self, turn_id: int) -> bool:
         if (
-            self.cancelled
+            self.active_rag_turn_id is None
+            or self.cancelled
             or turn_id != self.active_rag_turn_id
-            or not self.waiting_for_rag
         ):
             return False
         self.active_rag_turn_id = None
-        self.waiting_for_rag = False
         return True
 
     def set_active_publication(self, publication: PromptToolPublication) -> None:

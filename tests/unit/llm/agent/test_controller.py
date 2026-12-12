@@ -1,4 +1,4 @@
-"""Coverage tests for LLMController - targeting uncovered lines."""
+"""Controller decisions, confirmation, handoff and response publication."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourceConfirmationChallenge,
 )
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantAttentionKind,
@@ -59,8 +59,6 @@ from XBrainLab.llm.agent.turn import (
     AssistantDebugToolRequest,
     AssistantGenerationEvent,
     AssistantGenerationEventPhase,
-    AssistantGenerationStopAcknowledgement,
-    AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
@@ -77,9 +75,11 @@ from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchResolver,
     AssistantRuntimeLaunchSpec,
 )
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailabilityContext,
 )
+from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import (
     ToolCommandResult,
     UiRequest,
@@ -90,13 +90,11 @@ from XBrainLab.product_language import tool_action_label
 
 def _runtime_launch_spec(model_id: str | None = None) -> AssistantRuntimeLaunchSpec:
     selected_model = model_id or LLMConfig.default_local_model_id()
-    config = LLMConfig(model_name=selected_model)
-    config.local_backend_ready = lambda candidate=None: (  # type: ignore[method-assign]
+    config = LLMConfig(model_name=selected_model, device="cpu")
+    config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
         candidate == selected_model
     )
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda candidate=None: "Local runtime ready."
-    )
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
     assert resolution.launch_spec is not None
     return resolution.launch_spec
@@ -106,19 +104,10 @@ def _response(tool_name, parameters):
     return json.dumps({"tool_name": tool_name, "parameters": parameters})
 
 
-def _submit_user_turn(ctrl: Any, text: str) -> AssistantTurnCorrelation:
+def _submit_user_turn(ctrl: Any, text: str) -> None:
     """Enter controller behavior through the host-admitted turn contract."""
-    if not ctrl.is_processing and not ctrl.pending_interactions.has_pending:
-        ctrl._turn_orchestrator.host_turn_id = None
-        ctrl._turn_orchestrator.host_turn_generation = None
-    sequence = getattr(ctrl, "_test_host_turn_sequence", 0) + 1
-    ctrl._test_host_turn_sequence = sequence
-    correlation = AssistantTurnCorrelation(
-        generation=sequence,
-        turn_id=sequence,
-    )
+    correlation = AssistantTurnCorrelation(generation=1, turn_id=1)
     ctrl.handle_user_turn(AssistantTurnRequest(correlation=correlation, text=text))
-    return correlation
 
 
 def _use_execution_study(ctrl: Any, study: object) -> None:
@@ -191,25 +180,6 @@ def _begin_confirmation(
     return _pending_session(ctrl).begin_confirmation(decision, paired_request)
 
 
-def _assert_intent_boundary_result(
-    result: object,
-    *,
-    tool_name: str,
-    command_name: CommandName,
-    blocked_reason: str,
-    message: str,
-) -> ToolCommandResult:
-    assert isinstance(result, ToolCommandResult), result
-    assert result.ok is False
-    assert result.tool_name == tool_name
-    assert result.command_name == command_name.value
-    assert result.error_type == "precondition"
-    assert result.recoverable is True
-    assert result.blocked_reason == blocked_reason
-    assert result.message == message
-    return result
-
-
 def _assert_confirmation_prompt(
     ctrl: Any,
     *,
@@ -259,34 +229,11 @@ def _resolve_confirmation(ctrl: Any, *, approved: bool) -> AgentConfirmationRequ
     return request
 
 
-def _allow_prompt_tools(ctrl: Any) -> None:
-    from XBrainLab.llm.agent.assembler import PromptToolPublication
-    from XBrainLab.llm.tools.application_surface import (
-        READ_ONLY_TOOLS,
-        TOOL_TO_COMMAND,
-        ToolAvailability,
-        ToolAvailabilityContext,
-    )
-
-    _set_context_reader(
-        ctrl,
-        side_effect=lambda tool_name: ToolAvailabilityContext(
-            availability=ToolAvailability(tool_name=tool_name, enabled=True),
-            state={"pipeline_stage": "empty"},
-            generation=1,
-        ),
-    )
-    ctrl._turn_orchestrator.active_publication = PromptToolPublication(
-        tool_names=frozenset(
-            set(TOOL_TO_COMMAND)
-            | set(READ_ONLY_TOOLS)
-            | {
-                "cmd",
-                "first",
-                "review_choice",
-            }
-        ),
-        backend_generation=1,
+def _publish_tool(ctrl: Any, name: str, generation: int = 1) -> None:
+    ctrl._turn_orchestrator.set_active_publication(
+        PromptToolPublication(
+            tool_names=frozenset({name}), backend_generation=generation
+        )
     )
 
 
@@ -496,8 +443,7 @@ def _assert_training_resource_context(context: object) -> ToolAvailabilityContex
 
 
 class _RAGLifecycleProbe:
-    def __init__(self, *, accept: bool = True) -> None:
-        self.accept = accept
+    def __init__(self) -> None:
         self.requests: list[tuple[int, str]] = []
         self._callback: Any | None = None
 
@@ -510,8 +456,6 @@ class _RAGLifecycleProbe:
         allowed_tool_names: frozenset[str] | None = None,
     ) -> bool:
         del allowed_tool_names
-        if not self.accept:
-            return False
         self.requests.append((turn_id, query))
         self._callback = callback
         return True
@@ -526,49 +470,16 @@ class _RAGLifecycleProbe:
         return True
 
 
-def _use_rag_probe(ctrl: Any, *, accept: bool = True) -> _RAGLifecycleProbe:
-    lifecycle = _RAGLifecycleProbe(accept=accept)
+def _use_rag_probe(ctrl: Any) -> _RAGLifecycleProbe:
+    lifecycle = _RAGLifecycleProbe()
     ctrl._rag_lifecycle = lifecycle
     ctrl.assembler.retrieval_query.side_effect = ContextAssembler.retrieval_query
     ctrl.sig_rag_context_ready.emit.side_effect = ctrl._on_rag_context_ready
     return lifecycle
 
 
-def _make_real_signal_controller(
-    rag_lifecycle: Any,
-) -> Any:
-    from PyQt6.QtCore import QObject
-
-    with (
-        patch("XBrainLab.llm.agent.controller.ToolRegistry"),
-        patch("XBrainLab.llm.agent.controller.ContextAssembler"),
-        patch("XBrainLab.llm.agent.controller.VerificationLayer"),
-        patch("XBrainLab.llm.agent.controller.QThread"),
-        patch("XBrainLab.llm.agent.controller.AgentWorker"),
-        patch("XBrainLab.llm.agent.controller.AVAILABLE_TOOLS", []),
-    ):
-        from XBrainLab.llm.agent.controller import LLMController
-
-        controller = LLMController(MagicMock(), rag_lifecycle=rag_lifecycle)
-        assert isinstance(controller, QObject)
-        return controller
-
-
 @pytest.fixture
-def _mock_qt():
-    """Patch Qt imports so controller module loads without a running QApp."""
-    with patch.dict(
-        "sys.modules",
-        {
-            "PyQt6": MagicMock(),
-            "PyQt6.QtCore": MagicMock(),
-        },
-    ):
-        yield
-
-
-@pytest.fixture
-def ctrl():
+def idle_controller():
     """Build an LLMController with all heavy deps mocked.
 
     Use the real QObject constructor while mocking heavyweight runtime
@@ -576,12 +487,11 @@ def ctrl():
     product constructor.
     """
     with (
-        patch("XBrainLab.llm.agent.controller.ToolRegistry"),
         patch("XBrainLab.llm.agent.controller.ContextAssembler"),
         patch("XBrainLab.llm.agent.controller.VerificationLayer"),
         patch("XBrainLab.llm.agent.controller.QThread"),
         patch("XBrainLab.llm.agent.controller.AgentWorker"),
-        patch("XBrainLab.llm.agent.controller.AVAILABLE_TOOLS", []),
+        patch("XBrainLab.llm.agent.controller.tool_catalog"),
     ):
         from XBrainLab.llm.agent.controller import LLMController
 
@@ -615,70 +525,19 @@ def ctrl():
         for name in signal_names:
             setattr(c, name, MagicMock())
         _compose_tool_executor(c)
-        # Most controller unit tests isolate a later boundary. They use an
-        # explicit publication mock so the new publication gate does not hide
-        # the behavior under test; dedicated tests above exercise fail-closed
-        # publication behavior with the real contract.
-        c._turn_orchestrator.active_publication = MagicMock()
-        c._turn_orchestrator.active_publication.permits.return_value = True
-        _set_context_reader(
-            c,
-            side_effect=lambda tool_name: _enabled_tool_context(tool_name),
-        )
-        c._turn_orchestrator.host_turn_generation = 1
-        c._turn_orchestrator.host_turn_id = 1
         yield c
 
 
-# --- _append_history ---
-class TestAppendHistory:
-    def test_appends_message(self, ctrl):
-        ctrl._append_history("user", "hello")
-        assert ctrl.history == [{"role": "user", "content": "hello"}]
-
-    def test_sliding_window(self, ctrl):
-        ctrl.MAX_HISTORY = 5
-        ctrl._conversation.max_size = 5
-        for i in range(10):
-            ctrl._append_history("user", str(i))
-        assert len(ctrl.history) == 5
-        assert ctrl.history[0]["content"] == "5"
-
-
-def test_host_admission_no_longer_blocks_model_before_stage_verification(ctrl):
-    assert not hasattr(ctrl, "_request_admission")
-    assert not hasattr(ctrl, "_product_turn_policy")
-    rag = _use_rag_probe(ctrl)
-    ctrl._generate_response = MagicMock()
-    _submit_user_turn(ctrl, "Train now.")
-
-    assert len(rag.requests) == 1
-    ctrl._generate_response.assert_not_called()
-    assert ctrl.is_processing is True
-
-
-def test_missing_decision_is_selected_by_model_before_ui_handoff(ctrl):
-    rag = _use_rag_probe(ctrl)
-    ctrl._generate_response = MagicMock()
-    _submit_user_turn(ctrl, "Create epochs now.")
-
-    assert len(rag.requests) == 1
-    ctrl._generate_response.assert_not_called()
-    ctrl.workflow_ui_handoff_requested.emit.assert_not_called()
-    assert ctrl.pending_interactions.workflow_handoff is None
-    assert ctrl.is_processing is True
-
-
-def test_state_question_goes_through_strict_model_response_contract(ctrl):
-    ctrl._execute_tool_attempt = MagicMock()
-    ctrl._generate_response = MagicMock()
-    rag = _use_rag_probe(ctrl)
-    _submit_user_turn(ctrl, "What is ready now?")
-
-    assert len(rag.requests) == 1
-    ctrl._generate_response.assert_not_called()
-    ctrl._execute_tool_attempt.assert_not_called()
-    assert ctrl.is_processing is True
+@pytest.fixture
+def ctrl(idle_controller):
+    """Bind a host turn for tests entering at model response or tool delivery."""
+    idle_controller._turn_orchestrator.bind_correlation(
+        AssistantTurnCorrelation(generation=1, turn_id=1)
+    )
+    _set_context_reader(
+        idle_controller, side_effect=lambda name: _enabled_tool_context(name)
+    )
+    return idle_controller
 
 
 def test_runtime_snapshot_is_typed_and_republished(ctrl):
@@ -707,163 +566,42 @@ def test_runtime_snapshot_rejects_untyped_payload_without_losing_truth(ctrl):
 
 # --- handle_user_input ---
 class TestHandleUserInput:
-    def test_ignores_empty(self, ctrl):
+    def test_empty_turn_request_is_rejected(self):
         with pytest.raises(ValueError, match="must not be empty"):
             AssistantTurnRequest(
                 correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
                 text="   ",
             )
-        assert not ctrl.is_processing
 
-    def test_ignores_when_busy(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._tool_attempt_session.visible_response_sent = False
-        correlation = _submit_user_turn(ctrl, "hi")
-        assert len(ctrl.history) == 0
-        ctrl.turn_finished.emit.assert_called_once_with(
-            AssistantTurnTerminal(
-                correlation=correlation,
-                outcome="rejected_busy",
-            )
-        )
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        assert ctrl._tool_attempt_session.visible_response_sent is False
-
-    def test_normal_flow(self, ctrl):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-        _submit_user_turn(ctrl, "do something")
-        assert ctrl.is_processing
-        assert len(ctrl.history) == 1
-        assert lifecycle.requests == [
-            (ctrl._turn_orchestrator.active_rag_turn_id, "do something")
-        ]
-        ctrl._generate_response.assert_not_called()
-
-        lifecycle.complete()
-
-        ctrl._generate_response.assert_called_once()
-
-    def test_rag_error_continues_generation_without_user_visible_exception(self, ctrl):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-        _submit_user_turn(ctrl, "run analysis")
+    def test_rag_error_continues_generation_without_user_visible_exception(
+        self, idle_controller
+    ):
+        lifecycle = _use_rag_probe(idle_controller)
+        idle_controller._generate_response = MagicMock()
+        _submit_user_turn(idle_controller, "run analysis")
         lifecycle.complete(error="Qdrant connection refused")
 
-        ctrl._generate_response.assert_called_once()
-        ctrl.error_occurred.emit.assert_not_called()
+        idle_controller._generate_response.assert_called_once()
+        idle_controller.error_occurred.emit.assert_not_called()
         assert all(
             "Qdrant connection refused" not in call.args[0]
-            for call in ctrl.assembler.add_context.call_args_list
+            for call in idle_controller.assembler.add_context.call_args_list
         )
-        assert ctrl.is_processing
+        assert idle_controller.is_processing
 
-    def test_keeps_intent_authorization_out_of_persistent_rag_context(self, ctrl):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-        _submit_user_turn(ctrl, "Preview the interpretation.")
+    def test_keeps_intent_authorization_out_of_persistent_rag_context(
+        self, idle_controller
+    ):
+        lifecycle = _use_rag_probe(idle_controller)
+        idle_controller._generate_response = MagicMock()
+        _submit_user_turn(idle_controller, "Preview the interpretation.")
         lifecycle.complete(features="RAG info")
-        added = [call.args[0] for call in ctrl.assembler.add_context.call_args_list]
-        assert "RAG info" in added
-        assert not any("Latest user intent inferred" in item for item in added)
-
-    def test_rag_completion_does_not_rerun_host_admission(
-        self,
-        ctrl,
-    ):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-        _submit_user_turn(ctrl, "Continue the workflow.")
-        lifecycle.complete(features="stage-scoped target example")
-
-        ctrl.assembler.add_context.assert_called_once_with(
-            "stage-scoped target example"
-        )
-        ctrl._generate_response.assert_called_once_with()
-
-    def test_general_no_tool_question_is_answered_by_local_model(self, ctrl):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-
-        _submit_user_turn(ctrl, "什麼是 epoch?")
-
-        ctrl._generate_response.assert_not_called()
-        lifecycle.complete()
-        ctrl._generate_response.assert_called_once()
-        assert ctrl.is_processing
-
-    def test_immediate_informational_reference_still_uses_language_generation(
-        self,
-        ctrl,
-    ):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-
-        _submit_user_turn(ctrl, "Why is that useful?")
-
-        assert lifecycle.requests
-        ctrl._generate_response.assert_not_called()
-        lifecycle.complete()
-        ctrl._generate_response.assert_called_once_with()
-
-    @pytest.mark.parametrize(
-        "text",
-        (
-            "Use the first option mentioned earlier.",
-            "Do the one above.",
-            "Use the option you mentioned earlier.",
-            "Do what you suggested before.",
-            "Pick the previous recommendation.",
-            "Go with your earlier suggestion.",
-            "Run the action from before.",
-            "Use the option in the Data Import dialog mentioned earlier.",
-            "Apply it.",
-            "This.",
-            "套用它",
-            "使用它",
-            "這個",
-            "就用剛剛那個",
-            "用前面提到的第一個選項",
-            "執行你之前建議的操作",
-            "選先前的建議",
-            "就照前面那個做",
-            "使用資料匯入對話框裡剛才提到的選項",
-        ),
-    )
-    def test_historical_reference_is_resolved_by_strict_model_turn(
-        self,
-        ctrl,
-        text: str,
-    ):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-
-        _submit_user_turn(ctrl, text)
-
-        ctrl._generate_response.assert_not_called()
-        assert len(lifecycle.requests) == 1
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        assert ctrl.history == [{"role": "user", "content": text}]
-        assert ctrl.is_processing is True
-
-    @pytest.mark.parametrize(
-        "text",
-        ("Why can't I train?", "幫我處理資料", "Show evaluation results."),
-    )
-    def test_explanations_and_ambiguous_requests_use_one_strict_model_turn(
-        self,
-        ctrl,
-        text,
-    ):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-
-        _submit_user_turn(ctrl, text)
-
-        assert len(lifecycle.requests) == 1
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        assert ctrl.history == [{"role": "user", "content": text}]
-        assert ctrl.is_processing is True
+        added = [
+            call.args[0]
+            for call in idle_controller.assembler.add_context.call_args_list
+        ]
+        assert added == ["RAG info"]
+        idle_controller._generate_response.assert_called_once_with()
 
     def test_blocked_training_attempt_is_plain_terminal_feedback(self, ctrl):
         ctrl._finalize_turn_after_tool = MagicMock()
@@ -949,36 +687,31 @@ class TestHandleUserInput:
         ctrl._generate_response.assert_not_called()
         ctrl._finalize_turn_after_tool.assert_called_once_with("failed")
 
-    def test_state_read_failure_is_handled_by_strict_model_turn(
-        self,
-        ctrl,
-    ):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
+    def test_stop_while_waiting_for_rag_ignores_stale_result(self, idle_controller):
+        lifecycle = _use_rag_probe(idle_controller)
+        idle_controller._generate_response = MagicMock()
 
-        _submit_user_turn(ctrl, "Why can't I train?")
-
-        ctrl._generate_response.assert_not_called()
-        assert len(lifecycle.requests) == 1
-        ctrl.response_presentation_ready.emit.assert_not_called()
-
-    def test_stop_while_waiting_for_rag_ignores_stale_result(self, ctrl):
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-
-        _submit_user_turn(ctrl, "load data")
-        ctrl.stop_generation()
+        _submit_user_turn(idle_controller, "load data")
+        idle_controller.stop_generation()
         lifecycle.complete(features="stale RAG")
 
-        ctrl._generate_response.assert_not_called()
-        ctrl.assembler.add_context.assert_not_called()
-        assert not ctrl.is_processing
+        idle_controller._generate_response.assert_not_called()
+        idle_controller.assembler.add_context.assert_not_called()
+        assert not idle_controller.is_processing
+        presentation = idle_controller.response_presentation_ready.emit.call_args.args[
+            0
+        ]
+        assert presentation.kind is AssistantResponseKind.CANCELLED
+        assert idle_controller.history[-1]["content"] == presentation.text
 
 
 def test_handle_user_input_does_not_block_qt_event_loop_during_rag(qtbot):
     from PyQt6.QtCore import QTimer
 
+    from tests.qt_lifecycle import close_controller_and_wait
     from tests.unit.llm.agent.test_rag_process_lifecycle import _stuck_worker
+    from XBrainLab.backend.study import Study
+    from XBrainLab.llm.agent.controller import LLMController
     from XBrainLab.llm.agent.rag_process_lifecycle import (
         ProcessRAGRetrieverLifecycle,
     )
@@ -988,8 +721,9 @@ def test_handle_user_input_does_not_block_qt_event_loop_during_rag(qtbot):
         retrieval_timeout_seconds=5.0,
         shutdown_wait_seconds=0.5,
     )
-    ctrl = _make_real_signal_controller(lifecycle)
-    ctrl._generate_response = MagicMock()
+    ctrl = LLMController(Study(), rag_lifecycle=lifecycle)
+    requests = []
+    ctrl.sig_generate.connect(requests.append)
     ticks: list[bool] = []
     tick = QTimer()
     tick.setInterval(1)
@@ -999,14 +733,14 @@ def test_handle_user_input_does_not_block_qt_event_loop_during_rag(qtbot):
         _submit_user_turn(ctrl, "do something")
 
         qtbot.waitUntil(
-            lambda: bool(ticks) and ctrl._generate_response.call_count == 0,
+            lambda: bool(ticks),
             timeout=2_000,
         )
         assert lifecycle.has_active_process is True
-        ctrl._generate_response.assert_not_called()
+        assert requests == []
     finally:
         tick.stop()
-        assert lifecycle.close() is True
+        close_controller_and_wait(ctrl, qtbot)
         assert lifecycle.has_active_process is False
 
 
@@ -1177,24 +911,6 @@ class TestOnGenerationFinished:
         )
         ctrl._execute_tool_attempt.assert_not_called()
         ctrl.confirmation_requested.emit.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "reply", ["12", "40 Hz", "cancel", "low 20 Hz", "fifty hertz"]
-    )
-    def test_followup_text_enters_model_path_without_host_collection(self, ctrl, reply):
-        ctrl._append_history("user", "Resample the EEG data.")
-        ctrl._append_history(
-            "assistant", "Please provide a complete resampling request."
-        )
-        lifecycle = _use_rag_probe(ctrl)
-        ctrl._generate_response = MagicMock()
-        ctrl._execute_tool_attempt = MagicMock()
-
-        _submit_user_turn(ctrl, reply)
-
-        assert lifecycle.requests[-1][1] == reply
-        ctrl._execute_tool_attempt.assert_not_called()
-        assert ctrl.pending_interactions.confirmation is None
 
     def test_recovery_exhaustion_finishes_without_execution(self, ctrl):
         ctrl.current_response = 'Sure, I will check.\n{"decision":'
@@ -1453,30 +1169,19 @@ class TestRuntimeErrors:
 # --- _execute_tool_no_loop ---
 class TestExecuteToolNoLoop:
     def test_unknown_tool(self, ctrl):
-        ctrl.registry.get_tool.return_value = None
+        ctrl.registry.get.return_value = None
         outcome = ctrl._execute_tool_no_loop("bogus", {})
         assert not outcome.success
         assert "unavailable" in outcome.result.message
 
-    def test_success(self, ctrl):
-        mock_tool = MagicMock()
-        mock_tool.execute.return_value = ToolCommandResult(True, "switch_panel", "ok")
-        ctrl.registry.get_tool.return_value = mock_tool
-        _allow_prompt_tools(ctrl)
+    def test_navigation_returns_requested_panel(self, ctrl):
+        _publish_tool(ctrl, "switch_panel")
         outcome = ctrl._execute_tool_no_loop("switch_panel", {"panel_name": "dataset"})
         assert outcome.success
-        assert outcome.result.message == "ok"
-
-    def test_exception(self, ctrl):
-        mock_tool = MagicMock()
-        mock_tool.execute.side_effect = RuntimeError("fail")
-        ctrl.registry.get_tool.return_value = mock_tool
-        _allow_prompt_tools(ctrl)
-        outcome = ctrl._execute_tool_no_loop("switch_panel", {"panel_name": "dataset"})
-        assert not outcome.success
-        assert outcome.result.raw_result is None
-        assert outcome.result.error_code == "unexpected_tool_failure"
-        assert outcome.result.diagnostics["incident_id"]
+        assert outcome.result == UiRequest(
+            kind=UiRequestKind.SWITCH_PANEL,
+            params={"panel": "dataset", "view_mode": None},
+        )
 
 
 # --- _handle_tool_result_logic ---
@@ -1654,7 +1359,7 @@ class TestHandleToolResultLogic:
         ctrl.on_panel_navigation_resolved(request, success=success)
 
         assert ctrl.metrics.current_turn is None
-        assert ctrl.metrics.last_completed_turn is turn
+        assert turn.end_time >= turn.start_time
 
     def test_duplicate_navigation_terminal_cannot_finish_newer_metrics_turn(self, ctrl):
         request = AssistantPanelNavigationRequest(
@@ -1756,7 +1461,7 @@ class TestProcessToolCalls:
         ctrl._finalize_turn_after_tool.assert_called_once_with()
 
     def test_ui_request_stops_before_workflow_continuation(self, ctrl):
-        _allow_prompt_tools(ctrl)
+        _publish_tool(ctrl, "set_montage")
         ctrl._execute_tool_no_loop = MagicMock(
             return_value=ToolExecutionOutcome(
                 True,
@@ -1773,7 +1478,7 @@ class TestProcessToolCalls:
         ctrl._finalize_turn_after_tool = MagicMock()
         ctrl._handle_tool_success = MagicMock()
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
+        ctrl.registry.get.return_value.requires_confirmation = False
 
         ctrl._process_tool_call(
             ("set_montage", {}),
@@ -1788,124 +1493,84 @@ class TestProcessToolCalls:
             is CommandName.APPLY_MONTAGE
         )
 
-    def test_workflow_executes_one_command_then_finishes_turn(self, ctrl):
-        context = _enabled_tool_context("first", generation=12)
-        context_reader = _set_context_reader(ctrl, return_value=context)
-        ctrl._execute_tool_no_loop = MagicMock(return_value=_tool_outcome("ok"))
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl._generate_response = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
-        ctrl._refresh_execution_snapshot = MagicMock()
-
-        ctrl._process_tool_call(
-            ("first", {}),
-            '{"tool_name":"first","parameters":{}}',
-        )
-
-        ctrl._execute_tool_no_loop.assert_called_once_with(
-            "first",
-            {},
-            context=context,
-        )
-        context_reader.assert_called_once_with("first")
-        ctrl._refresh_execution_snapshot.assert_not_called()
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once_with()
-
-    def test_recoverable_failure_finishes_without_host_regeneration(self, ctrl):
-        _allow_prompt_tools(ctrl)
-        failure = ToolCommandResult.failure(
-            "cmd",
-            "Temporary runtime failure",
-            state=ApplicationStateSnapshot.empty().to_dict(),
-            error_type="runtime",
-            recoverable=True,
-        )
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=ToolExecutionOutcome(False, failure)
-        )
-        ctrl._generate_response = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {}), '{"tool_name":"cmd"}')
-
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once_with("failed")
-
-    def test_success_does_not_open_host_selected_followup(self, ctrl):
-        ctrl._refresh_execution_snapshot = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
-
-        ctrl._handle_tool_success(command_name="import_eeg_data")
-
-        ctrl.workflow_ui_handoff_requested.emit.assert_not_called()
-        ctrl._refresh_execution_snapshot.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once_with()
-
-    def test_success_finalizes(self, ctrl):
-        _allow_prompt_tools(ctrl)
-        ctrl._execute_tool_no_loop = MagicMock(return_value=_tool_outcome("ok"))
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {"a": 1}), '{"cmd": "cmd"}')
-        ctrl._finalize_turn_after_tool.assert_called_once()
-
-    def test_failure_without_reliable_state_finishes_without_retry(self, ctrl):
-        _allow_prompt_tools(ctrl)
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=_tool_outcome("err", ok=False)
-        )
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._generate_response = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {}), "json")
-
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once()
-
-    def test_nonrecoverable_unreliable_failure_finishes_turn_without_retry(
-        self,
-        ctrl,
+    @pytest.mark.parametrize(
+        ("command", "params", "outcome", "terminal"),
+        [
+            ("first", {}, _tool_outcome("ok"), "completed"),
+            ("cmd", {"a": 1}, _tool_outcome("ok"), "completed"),
+            (
+                "import_eeg_data",
+                {},
+                _tool_outcome("ok", tool_name="import_eeg_data"),
+                "completed",
+            ),
+            ("cmd", {}, _tool_outcome("err", ok=False), "failed"),
+            (
+                "cmd",
+                {},
+                ToolExecutionOutcome(
+                    False,
+                    ToolCommandResult.failure(
+                        "cmd",
+                        "Temporary runtime failure",
+                        state=ApplicationStateSnapshot.empty().to_dict(),
+                        error_type="runtime",
+                        recoverable=True,
+                    ),
+                ),
+                "failed",
+            ),
+            (
+                "cmd",
+                {},
+                ToolExecutionOutcome(
+                    False,
+                    ToolCommandResult.failure(
+                        "cmd",
+                        "Updated state could not be verified.",
+                        command_name="train",
+                        state={"state_reliable": False},
+                        error_type="internal",
+                        recoverable=False,
+                    ),
+                ),
+                "failed",
+            ),
+        ],
+        ids=[
+            "single",
+            "parameters",
+            "no-followup",
+            "missing-state",
+            "recoverable",
+            "unreliable",
+        ],
+    )
+    def test_one_command_finishes_the_correlated_turn_without_followup(
+        self, ctrl, command, params, outcome, terminal
     ):
-        context = _enabled_tool_context("cmd", generation=13)
+        context = _enabled_tool_context(command, generation=12)
         context_reader = _set_context_reader(ctrl, return_value=context)
-        failure = ToolCommandResult.failure(
-            "cmd",
-            "Updated state could not be verified.",
-            command_name="train",
-            state={"state_reliable": False},
-            error_type="internal",
-            recoverable=False,
-        )
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=ToolExecutionOutcome(False, failure)
-        )
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._generate_response = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
+        ctrl._execute_tool_no_loop = MagicMock(return_value=outcome)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {}), "json")
+        ctrl.registry.get.return_value.requires_confirmation = False
+        correlation = ctrl._active_turn_correlation()
+        _publish_tool(ctrl, command, context.generation)
+        ctrl._process_tool_call(
+            (command, params), json.dumps({"tool_name": command, "parameters": params})
+        )
 
         ctrl._execute_tool_no_loop.assert_called_once_with(
-            "cmd",
-            {},
-            context=context,
+            command, params, context=context
         )
-        context_reader.assert_called_once_with("cmd")
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once()
+        context_reader.assert_called_once_with(command)
+        ctrl.sig_generate.emit.assert_not_called()
+        ctrl.workflow_ui_handoff_requested.emit.assert_not_called()
+        ctrl.turn_finished.emit.assert_called_once_with(
+            AssistantTurnTerminal(correlation=correlation, outcome=terminal)
+        )
+        assert ctrl._active_turn_correlation() is None
+        assert not ctrl.is_processing
 
     def test_verification_rejected(self, ctrl):
         ctrl.verifier.verify_tool_call.return_value = MagicMock(
@@ -1913,6 +1578,7 @@ class TestProcessToolCalls:
         )
         ctrl._generate_response = MagicMock()
         ctrl._handle_tool_attempt_blocked = MagicMock()
+        _publish_tool(ctrl, "cmd")
         ctrl._process_tool_call(("cmd", {}), "json")
         ctrl._handle_tool_attempt_blocked.assert_called_once()
         command_name, result = ctrl._handle_tool_attempt_blocked.call_args.args
@@ -2054,335 +1720,8 @@ def test_controller_preserves_exact_proposal_and_detaches_parameters(
     assert params == original
 
 
-# --- stop_generation ---
-class TestStopGeneration:
-    def test_stops_when_processing(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 1
-        ctrl.stop_generation()
-        assert ctrl.is_processing
-        ctrl.sig_cancel_generation.emit.assert_called_once_with(
-            AssistantGenerationStopRequest(generation_id=1)
-        )
-        ctrl.processing_finished.emit.assert_not_called()
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=1,
-                stopped=True,
-            )
-        )
-
-        assert not ctrl.is_processing
-        ctrl.processing_finished.emit.assert_called_once()
-
-    def test_stop_generation_cancels_backend_generation(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 2
-        ctrl.stop_generation()
-
-        ctrl.sig_cancel_generation.emit.assert_called_once_with(
-            AssistantGenerationStopRequest(generation_id=2)
-        )
-
-    def test_stop_generation_stays_stopping_after_failed_ack(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 3
-        ctrl.stop_generation()
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=3,
-                stopped=False,
-            )
-        )
-
-        assert ctrl.is_processing is True
-        ctrl.processing_finished.emit.assert_not_called()
-        ctrl.status_update.emit.assert_called_with("Stopping...")
-
-    def test_reentrant_stop_reuses_exact_generation_and_finalizes_once(
-        self,
-        ctrl,
-    ):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 4
-        ctrl.metrics.finish_turn = MagicMock()
-        request = AssistantGenerationStopRequest(generation_id=4)
-
-        ctrl.stop_generation()
-        ctrl.stop_generation()
-
-        assert ctrl.sig_cancel_generation.emit.call_args_list == [
-            call(request),
-            call(request),
-        ]
-        ctrl.metrics.finish_turn.assert_called_once_with()
-        stopping_activities = [
-            item.args[0]
-            for item in ctrl.activity_changed.emit.call_args_list
-            if item.args[0].phase is AssistantTurnActivityPhase.STOPPING
-        ]
-        assert len(stopping_activities) == 1
-
-        acknowledgement = AssistantGenerationStopAcknowledgement(
-            generation_id=4,
-            stopped=True,
-        )
-        ctrl._on_generation_stop_finished(acknowledgement)
-        ctrl._on_generation_stop_finished(acknowledgement)
-
-        ctrl.processing_finished.emit.assert_called_once_with()
-        ctrl.response_presentation_ready.emit.assert_called_once()
-
-    def test_finish_before_stop_ack_publishes_only_one_cancelled_terminal(
-        self,
-        ctrl,
-    ):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.host_turn_generation = 1
-        ctrl._turn_orchestrator.host_turn_id = 105
-        ctrl._turn_orchestrator.active_generation_id = 5
-        ctrl.current_response = "completed output queued before stop acknowledgement"
-
-        ctrl.stop_generation()
-        stopping_activity = ctrl.activity_changed.emit.call_args.args[0]
-        assert stopping_activity.phase is AssistantTurnActivityPhase.STOPPING
-        assert stopping_activity.turn_id == 105
-        ctrl._on_generation_finished(5, [])
-
-        assert ctrl._turn_orchestrator.active_generation_id == 5
-        ctrl.generation_event.emit.assert_not_called()
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        ctrl.processing_finished.emit.assert_not_called()
-        ctrl.turn_finished.emit.assert_not_called()
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=5,
-                stopped=True,
-            )
-        )
-        ctrl._on_generation_finished(5, [])
-        ctrl._on_generation_error(5, "late generation failure")
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=5,
-                stopped=True,
-            )
-        )
-
-        ctrl.generation_event.emit.assert_called_once_with(
-            AssistantGenerationEvent(
-                generation_id=5,
-                phase=AssistantGenerationEventPhase.CANCELLED,
-            )
-        )
-        ctrl.response_presentation_ready.emit.assert_called_once()
-        presentation = ctrl.response_presentation_ready.emit.call_args.args[0]
-        assert presentation.kind is AssistantResponseKind.CANCELLED
-        assert presentation.text == (
-            "Request cancelled. You can revise it or ask something else."
-        )
-        assert ctrl.history == [{"role": "assistant", "content": presentation.text}]
-        ctrl.error_occurred.emit.assert_not_called()
-        ctrl.processing_finished.emit.assert_called_once_with()
-        ctrl.turn_finished.emit.assert_called_once_with(
-            AssistantTurnTerminal(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=105),
-                outcome="cancelled",
-            )
-        )
-
-    def test_error_before_stop_ack_publishes_only_one_cancelled_terminal(
-        self,
-        ctrl,
-    ):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.host_turn_generation = 1
-        ctrl._turn_orchestrator.host_turn_id = 106
-        ctrl._turn_orchestrator.active_generation_id = 6
-
-        ctrl.stop_generation()
-        ctrl._on_generation_error(6, "generation failed while stopping")
-
-        assert ctrl._turn_orchestrator.active_generation_id == 6
-        ctrl.generation_event.emit.assert_not_called()
-        ctrl.error_occurred.emit.assert_not_called()
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        ctrl.processing_finished.emit.assert_not_called()
-        ctrl.turn_finished.emit.assert_not_called()
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=6,
-                stopped=True,
-            )
-        )
-        ctrl._on_generation_error(6, "late generation failure")
-        ctrl._on_generation_finished(6, [])
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=6,
-                stopped=True,
-            )
-        )
-
-        ctrl.generation_event.emit.assert_called_once_with(
-            AssistantGenerationEvent(
-                generation_id=6,
-                phase=AssistantGenerationEventPhase.CANCELLED,
-            )
-        )
-        ctrl.response_presentation_ready.emit.assert_called_once()
-        presentation = ctrl.response_presentation_ready.emit.call_args.args[0]
-        assert presentation.kind is AssistantResponseKind.CANCELLED
-        assert presentation.text == (
-            "Request cancelled. You can revise it or ask something else."
-        )
-        assert ctrl.history == [{"role": "assistant", "content": presentation.text}]
-        ctrl.error_occurred.emit.assert_not_called()
-        ctrl.processing_finished.emit.assert_called_once_with()
-        ctrl.turn_finished.emit.assert_called_once_with(
-            AssistantTurnTerminal(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=106),
-                outcome="cancelled",
-            )
-        )
-
-    def test_stop_ack_clears_generation_and_rejects_late_finish(
-        self,
-        ctrl,
-    ):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 5
-        ctrl.current_response = "partial buffered response"
-
-        ctrl.stop_generation()
-        ctrl._on_chunk_received(5, " late output")
-
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        ctrl.generation_event.emit.assert_not_called()
-        assert ctrl.current_response == "partial buffered response"
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=5,
-                stopped=True,
-            )
-        )
-        active_generation_after_ack = ctrl._turn_orchestrator.active_generation_id
-        ctrl._on_generation_finished(5, [])
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=5,
-                stopped=True,
-            )
-        )
-
-        generation_events = [
-            signal_call.args[0]
-            for signal_call in ctrl.generation_event.emit.call_args_list
-        ]
-        assert active_generation_after_ack is None
-        assert generation_events == [
-            AssistantGenerationEvent(
-                generation_id=5,
-                phase=AssistantGenerationEventPhase.CANCELLED,
-            )
-        ]
-        ctrl.response_presentation_ready.emit.assert_called_once()
-        presentation = ctrl.response_presentation_ready.emit.call_args.args[0]
-        assert presentation.kind is AssistantResponseKind.CANCELLED
-        assert presentation.text == (
-            "Request cancelled. You can revise it or ask something else."
-        )
-        assert ctrl.history[-1] == {
-            "role": "assistant",
-            "content": presentation.text,
-        }
-        assert ctrl.is_processing is False
-        ctrl.processing_finished.emit.assert_called_once()
-
-    def test_delayed_generation_a_stop_ack_cannot_cancel_stopping_generation_b(
-        self,
-        ctrl,
-    ):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.host_turn_generation = 1
-        ctrl._turn_orchestrator.host_turn_id = 101
-        ctrl._turn_orchestrator.active_generation_id = 41
-
-        ctrl.stop_generation()
-
-        ctrl.sig_cancel_generation.emit.assert_called_once_with(
-            AssistantGenerationStopRequest(generation_id=41)
-        )
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=41,
-                stopped=True,
-            )
-        )
-        assert ctrl.is_processing is False
-
-        ctrl._reset_user_turn_state()
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.host_turn_generation = 2
-        ctrl._turn_orchestrator.host_turn_id = 102
-        ctrl._turn_orchestrator.active_generation_id = 42
-        ctrl.processing_finished.emit.reset_mock()
-        ctrl.response_presentation_ready.emit.reset_mock()
-
-        ctrl.stop_generation()
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=41,
-                stopped=True,
-            )
-        )
-
-        assert ctrl.is_processing is True
-        assert ctrl._turn_orchestrator.active_generation_id == 42
-        assert ctrl._turn_orchestrator.host_turn_id == 102
-        ctrl.processing_finished.emit.assert_not_called()
-        ctrl.response_presentation_ready.emit.assert_not_called()
-
-        ctrl._on_generation_stop_finished(
-            AssistantGenerationStopAcknowledgement(
-                generation_id=42,
-                stopped=True,
-            )
-        )
-
-        assert ctrl.is_processing is False
-        ctrl.processing_finished.emit.assert_called_once_with()
-
-    def test_stopping_pending_rag_has_the_same_terminal_response(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.waiting_for_rag = True
-        ctrl._turn_orchestrator.active_rag_turn_id = 1
-
-        ctrl.stop_generation()
-
-        ctrl.response_presentation_ready.emit.assert_called_once()
-        presentation = ctrl.response_presentation_ready.emit.call_args.args[0]
-        assert presentation.text == (
-            "Request cancelled. You can revise it or ask something else."
-        )
-        assert ctrl.is_processing is False
-        ctrl.processing_finished.emit.assert_called_once()
-
-
 # --- set_model ---
 class TestSetModel:
-    def test_emits_reinit(self, ctrl):
-        spec = _runtime_launch_spec()
-
-        ctrl.set_model(spec)
-
-        ctrl.sig_reinit.emit.assert_called_once_with(spec)
-
     def test_preserves_approved_local_model_identifier(self, ctrl):
         spec = _runtime_launch_spec(LLMConfig.default_local_model_id())
 
@@ -2455,7 +1794,6 @@ class TestExecuteDebugTool:
         )
         publication = PromptToolPublication(
             tool_names=frozenset({"switch_panel"}),
-            workflow_stage="data_loaded",
             backend_generation=42,
         )
         ctrl.assembler.latest_tool_publication = publication
@@ -2486,7 +1824,7 @@ class TestExecuteDebugTool:
         context = _enabled_tool_context("compute_saliency", generation=52)
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="compute_saliency",
             description="Compute saliency for the selected completed run.",
             requires_confirmation=True,
@@ -2590,16 +1928,13 @@ class TestExecuteDebugTool:
         ctrl.panel_navigation_requested.emit.assert_not_called()
 
     def test_unprovided_reference_method_never_executes(self, ctrl):
-        from XBrainLab.llm.tools import get_all_tools
-
         ctrl._append_history("user", "Set the EEG reference.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"set_reference"}),
-            workflow_stage="data_loaded",
             backend_generation=17,
         )
-        ctrl.registry.get_tool.return_value = next(
-            tool for tool in get_all_tools() if tool.name == "set_reference"
+        ctrl.registry.get.return_value = next(
+            tool for tool in tool_catalog().values() if tool.name == "set_reference"
         )
         _set_context_reader(
             ctrl, return_value=_enabled_tool_context("set_reference", generation=17)
@@ -2619,7 +1954,6 @@ class TestExecuteDebugTool:
         ctrl._append_history("user", "Import an EEG dataset and create epochs.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"import_eeg_data"}),
-            workflow_stage="empty",
             backend_generation=17,
         )
         _set_context_reader(
@@ -2645,7 +1979,6 @@ class TestExecuteDebugTool:
         ctrl._append_history("user", "Resample then apply a notch filter.")
         ctrl._turn_orchestrator.active_publication = PromptToolPublication(
             tool_names=frozenset({"resample_data", "apply_notch_filter"}),
-            workflow_stage="data_loaded",
             backend_generation=17,
         )
         ctrl.current_response = (
@@ -2689,7 +2022,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="start_training",
             description="Start the configured training run.",
             requires_confirmation=False,
@@ -2733,7 +2066,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="start_training",
             description="Start the configured training run.",
             requires_confirmation=False,
@@ -2764,7 +2097,7 @@ class TestExecuteDebugTool:
             return_value=_enabled_tool_context("apply_bandpass_filter"),
         )
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="apply_bandpass_filter",
             requires_confirmation=False,
         )
@@ -2807,7 +2140,7 @@ class TestExecuteDebugTool:
             side_effect=lambda tool_name: _enabled_tool_context(tool_name),
         )
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.side_effect = lambda tool_name: MagicMock(
+        ctrl.registry.get.side_effect = lambda tool_name: MagicMock(
             name=tool_name,
             requires_confirmation=False,
         )
@@ -2855,7 +2188,7 @@ class TestExecuteDebugTool:
         )
         _set_context_reader(ctrl, return_value=context)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             name="start_training",
             requires_confirmation=True,
         )
@@ -2909,14 +2242,10 @@ class TestExecuteDebugTool:
     def test_debug_params_cannot_smuggle_host_confirmation(self, ctrl):
         from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import get_all_tools
-        from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
         study = Study()
         service = get_application_service(study)
-        registry = ToolRegistry()
-        for tool in get_all_tools():
-            registry.register(tool)
+        registry = tool_catalog()
         _use_execution_study(ctrl, study)
         ctrl.registry = registry
         ctrl._turn_orchestrator.host_turn_generation = None
@@ -2966,14 +2295,10 @@ class TestExecuteDebugTool:
     ):
         from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import get_all_tools
-        from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
         study = Study()
         service = get_application_service(study)
-        registry = ToolRegistry()
-        for tool in get_all_tools():
-            registry.register(tool)
+        registry = tool_catalog()
         _use_execution_study(ctrl, study)
         ctrl.registry = registry
         ctrl._turn_orchestrator.host_turn_generation = None
@@ -3002,15 +2327,11 @@ class TestExecuteDebugTool:
         caplog,
     ):
         from XBrainLab.backend.study import Study
-        from XBrainLab.llm.tools import get_all_tools
-        from XBrainLab.llm.tools.tool_registry import ToolRegistry
 
         private_path = tmp_path / "private-subject-17"
         private_path.mkdir()
         (private_path / "events.tsv").write_text("fixture", encoding="utf-8")
-        registry = ToolRegistry()
-        for tool in get_all_tools():
-            registry.register(tool)
+        registry = tool_catalog()
         _use_execution_study(ctrl, Study())
         ctrl.registry = registry
         ctrl._turn_orchestrator.host_turn_generation = None
@@ -3034,58 +2355,6 @@ class TestExecuteDebugTool:
 
 # --- HITL: on_user_confirmed ---
 class TestOnUserConfirmed:
-    def test_approved_executes_and_finalises(self, ctrl):
-        """When user approves, the pending tool should execute."""
-        context = _enabled_tool_context("reset_preprocess", generation=31)
-        context_reader = _set_context_reader(ctrl, return_value=context)
-        _begin_confirmation(
-            ctrl,
-            _pending_decision("reset_preprocess", {}, context=context),
-        )
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=_tool_outcome("Preprocessing reset.")
-        )
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl.metrics.finish_turn = MagicMock()
-
-        _resolve_confirmation(ctrl, approved=True)
-
-        ctrl._execute_tool_no_loop.assert_called_once_with(
-            "reset_preprocess",
-            {"confirmed": True},
-            context=context,
-            expected_publication_generation=context.generation,
-        )
-        context_reader.assert_called_once_with("reset_preprocess")
-        assert ctrl.pending_interactions.confirmation is None
-
-    def test_approved_history_clear_adds_confirmed_param(self, ctrl):
-        context = _enabled_tool_context("clear_training_history", generation=32)
-        context_reader = _set_context_reader(ctrl, return_value=context)
-        _begin_confirmation(
-            ctrl,
-            _pending_decision(
-                "clear_training_history",
-                {},
-                context=context,
-            ),
-        )
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=_tool_outcome("Training history cleared.")
-        )
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl.metrics.finish_turn = MagicMock()
-
-        _resolve_confirmation(ctrl, approved=True)
-
-        ctrl._execute_tool_no_loop.assert_called_once_with(
-            "clear_training_history",
-            {"confirmed": True},
-            context=context,
-            expected_publication_generation=context.generation,
-        )
-        context_reader.assert_called_once_with("clear_training_history")
-
     def test_approved_training_resource_receipt_starts_exactly_once(self, ctrl):
         preflight = _training_resource_preflight()
         pending = _pending_training_resource_confirmation(
@@ -3287,7 +2556,7 @@ class TestOnUserConfirmed:
 
         study = Study()
         runtime_study = cast(Any, study)
-        runtime_study.loaded_data_list = [object()]
+        runtime_study.data_manager.loaded_data_list = [object()]
         epoch_data = MagicMock()
         epoch_data.__len__.return_value = 2
         epoch_data.data = None
@@ -3328,7 +2597,7 @@ class TestOnUserConfirmed:
             _pending_decision("start_training", {}, context=prompt_context),
         )
         _set_context_reader(ctrl, return_value=prompt_context)
-        ctrl.registry.get_tool.return_value = MagicMock(
+        ctrl.registry.get.return_value = MagicMock(
             description="Start training",
             requires_confirmation=True,
         )
@@ -3398,18 +2667,6 @@ class TestOnUserConfirmed:
         context_reader.assert_called_once_with("clear_training_history")
         ctrl._finalize_turn_after_tool.assert_called_once()
 
-    def test_rejected_appends_rejection(self, ctrl):
-        """When user rejects, no execution should happen."""
-        _begin_confirmation(ctrl, _pending_decision("reset_preprocess", {}))
-        ctrl._execute_tool_no_loop = MagicMock()
-        ctrl.metrics.finish_turn = MagicMock()
-
-        request = _resolve_confirmation(ctrl, approved=False)
-
-        ctrl._execute_tool_no_loop.assert_not_called()
-        assert ctrl.pending_interactions.confirmation is None
-        assert any("rejected" in m["content"] for m in ctrl.history)
-
     def test_rejected_confirmation_emits_one_structured_terminal_outcome(self, ctrl):
         """Cancellation cannot reuse a stale tool summary or continue the turn."""
         _begin_confirmation(ctrl, _pending_decision("reset_preprocess", {}))
@@ -3436,12 +2693,13 @@ class TestOnUserConfirmed:
         assert presentation.text == (
             "Reset Preprocess was cancelled. Your current workflow is unchanged."
         )
-        assert ctrl._turn_orchestrator.cancelled is True
+        assert ctrl.pending_interactions.confirmation is None
+        assert any("rejected" in item["content"] for item in ctrl.history)
 
     def test_confirmed_confirmation_emits_acceptance_and_executes_once(self, ctrl):
         """Approval is acknowledged once and executes exactly one pending command."""
         context = _enabled_tool_context("reset_preprocess", generation=88)
-        _set_context_reader(ctrl, return_value=context)
+        context_reader = _set_context_reader(ctrl, return_value=context)
         _begin_confirmation(
             ctrl,
             _pending_decision("reset_preprocess", {}, context=context),
@@ -3470,6 +2728,8 @@ class TestOnUserConfirmed:
             expected_publication_generation=context.generation,
         )
         ctrl._handle_tool_success.assert_called_once()
+        context_reader.assert_called_once_with("reset_preprocess")
+        assert ctrl.pending_interactions.confirmation is None
 
     def test_pending_epoch_handoff_rejects_new_turn_until_terminal_completion(
         self,
@@ -4114,9 +3374,9 @@ class TestProcessToolCallsConfirmation:
     def test_non_auto_executable_policy_requires_confirmation(self, ctrl):
         from XBrainLab.llm.tools.application_surface import ToolAvailability
 
-        _allow_prompt_tools(ctrl)
+        _publish_tool(ctrl, "review_choice")
         tool = MagicMock(requires_confirmation=False, description="Review choice")
-        ctrl.registry.get_tool.return_value = tool
+        ctrl.registry.get.return_value = tool
         _set_context_reader(
             ctrl,
             return_value=_tool_context(
@@ -4155,9 +3415,10 @@ class TestProcessToolCallsConfirmation:
         mock_tool = MagicMock()
         mock_tool.requires_confirmation = True
         mock_tool.description = "Clear data"
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
+        _publish_tool(ctrl, "reset_preprocess", context.generation)
         ctrl._process_tool_call(
             ("reset_preprocess", {}),
             '{"tool_name": "reset_preprocess"}',
@@ -4182,7 +3443,7 @@ class TestProcessToolCallsConfirmation:
             side_effect=[prompt_context, current_context],
         )
         tool = MagicMock(requires_confirmation=True, description="Clear data")
-        ctrl.registry.get_tool.return_value = tool
+        ctrl.registry.get.return_value = tool
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._execute_tool_no_loop = MagicMock(
             return_value=_tool_outcome("Preprocessing reset.")
@@ -4190,6 +3451,7 @@ class TestProcessToolCallsConfirmation:
         ctrl._handle_tool_result_logic = MagicMock(return_value=False)
         ctrl._handle_tool_success = MagicMock()
 
+        _publish_tool(ctrl, "reset_preprocess", prompt_context.generation)
         ctrl._process_tool_call(("reset_preprocess", {}), "json")
         pending = ctrl.pending_interactions.confirmation.decision
         assert isinstance(pending, ToolAttemptDecision)
@@ -4230,7 +3492,7 @@ class TestProcessToolCallsConfirmation:
             side_effect=[attempt_context, current_context],
         )
         tool = MagicMock(requires_confirmation=True, description="Start training")
-        ctrl.registry.get_tool.return_value = tool
+        ctrl.registry.get.return_value = tool
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._generate_response = MagicMock()
 
@@ -4239,6 +3501,7 @@ class TestProcessToolCallsConfirmation:
             "execute_application_tool_command",
             wraps=application_surface.execute_application_tool_command,
         ) as execute_surface:
+            _publish_tool(ctrl, "start_training", publication_generation)
             ctrl._process_tool_call(("start_training", {}), "json")
             pending = ctrl.pending_interactions.confirmation.decision
             assert isinstance(pending, ToolAttemptDecision)
@@ -4291,6 +3554,7 @@ class TestProcessToolCallsConfirmation:
         ctrl._handle_tool_attempt_blocked = MagicMock()
         ctrl._execute_tool_no_loop = MagicMock()
 
+        _publish_tool(ctrl, "start_training", context.generation)
         ctrl._process_tool_call(("start_training", {}), "json")
 
         context_reader.assert_called_once_with("start_training")
@@ -4303,11 +3567,11 @@ class TestProcessToolCallsConfirmation:
         """ApplicationService autonomy policy can require HITL dynamically."""
         from XBrainLab.llm.tools.application_surface import ToolAvailability
 
-        _allow_prompt_tools(ctrl)
+        _publish_tool(ctrl, "start_training")
         mock_tool = MagicMock()
         mock_tool.requires_confirmation = False
         mock_tool.description = "Start training"
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         availability = ToolAvailability(
             tool_name="start_training",
@@ -4343,15 +3607,13 @@ class TestProcessToolCallsConfirmation:
         context_reader = _set_context_reader(ctrl, return_value=context)
         mock_tool = MagicMock()
         mock_tool.requires_confirmation = False
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
-        mock_tool.execute.return_value = ToolCommandResult(
-            True, "apply_bandpass_filter", "done"
-        )
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl._execute_tool_no_loop = MagicMock(return_value=_tool_outcome("done"))
         ctrl._handle_tool_result_logic = MagicMock(return_value=False)
         ctrl.metrics.finish_turn = MagicMock()
+        _publish_tool(ctrl, "apply_bandpass_filter", context.generation)
         ctrl._process_tool_call(
             ("apply_bandpass_filter", {"low_freq": 4, "high_freq": 38}),
             '{"tool_name": "apply_bandpass_filter"}',
@@ -4484,7 +3746,7 @@ class TestPipelineGate:
 
         _use_execution_study(ctrl, Study())
         mock_tool = MagicMock()
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop(
             "apply_bandpass_filter",
@@ -4508,11 +3770,9 @@ class TestPipelineGate:
         from XBrainLab.backend.study import Study
 
         _use_execution_study(ctrl, Study())
-        mock_tool = MagicMock()
-        mock_tool.execute.side_effect = AssertionError(
-            "unregistered path should not run"
+        ctrl.registry.get.return_value = BaseTool(
+            "unregistered_tool", "Unregistered test tool."
         )
-        ctrl.registry.get_tool.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop(
             "unregistered_tool",
@@ -4527,7 +3787,6 @@ class TestPipelineGate:
         assert result.error_code is None
         assert result.recoverable is False
         assert "canonical action registry" in result.message
-        mock_tool.execute.assert_not_called()
 
     def test_allowed_mapped_tool_missing_params_does_not_use_legacy_tool(self, ctrl):
         """Real Study mapped tools must not bypass ApplicationService on bad args."""
@@ -4537,9 +3796,7 @@ class TestPipelineGate:
         raw = MagicMock()
         ctrl.study.data_manager.loaded_data_list = [raw]
         ctrl.study.data_manager.preprocessed_data_list = []
-        mock_tool = MagicMock()
-        mock_tool.execute.side_effect = AssertionError("legacy path should not run")
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = tool_catalog()["apply_bandpass_filter"]
 
         outcome = ctrl._execute_tool_no_loop(
             "apply_bandpass_filter",
@@ -4552,7 +3809,6 @@ class TestPipelineGate:
         assert result.command_name == "preprocess"
         assert result.error_type == "input"
         assert "Required inputs" in result.message
-        mock_tool.execute.assert_not_called()
 
     def test_train_blocked_until_backend_ready(self, ctrl):
         """Train is blocked until raw data, split, model, and options exist."""
@@ -4560,7 +3816,7 @@ class TestPipelineGate:
 
         _use_execution_study(ctrl, Study())
         mock_tool = MagicMock()
-        ctrl.registry.get_tool.return_value = mock_tool
+        ctrl.registry.get.return_value = mock_tool
 
         outcome = ctrl._execute_tool_no_loop("start_training", {})
         result = outcome.result

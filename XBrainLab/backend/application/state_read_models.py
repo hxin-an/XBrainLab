@@ -68,13 +68,3 @@ class TrainingStateReadModel:
             return False
         current_repeat = plan.get_training_repeat()
         return current_repeat == getattr(record, "repeat", None)
-
-
-class EvaluationStateReadModel:
-    """Read evaluation plan state without materializing the evaluation controller."""
-
-    def __init__(self, training_runtime: TrainingProjectionReadPort) -> None:
-        self._training_runtime = training_runtime
-
-    def get_plans(self) -> list[Any]:
-        return list(self._training_runtime.training_plan_holders())

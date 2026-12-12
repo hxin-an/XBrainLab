@@ -22,7 +22,8 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import icon_path, normalize_dialog_button_box
+from XBrainLab.ui.dialogs.common import normalize_dialog_button_box
+from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
 
 _EEG_FILE_FILTER = (

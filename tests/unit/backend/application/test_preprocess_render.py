@@ -13,7 +13,7 @@ from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderRequest,
     PreprocessSignalState,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 
 class _Signal:

@@ -7,12 +7,12 @@ from typing import Literal
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import (
+from scripts.validation.fetch_public_eeg_fixtures import (
     fixture_file_is_valid,
     fixture_groups_for_profile,
     resolve_public_fixture_dir,
 )
-from scripts.dev.report_teacher_dataset_preflight import (
+from scripts.validation.report_teacher_dataset_preflight import (
     build_teacher_preflight_snapshot,
 )
 
@@ -85,7 +85,7 @@ def test_teacher_dataset_preflight_real_application_workflows() -> None:
             )
         pytest.skip(
             "Teacher preflight fixtures are local-only; download them with "
-            "`scripts/dev/fetch_public_eeg_fixtures.py --profile "
+            "`scripts/validation/fetch_public_eeg_fixtures.py --profile "
             "teacher-preflight`. Missing: " + ", ".join(missing)
         )
     snapshot = build_teacher_preflight_snapshot(ROOT)

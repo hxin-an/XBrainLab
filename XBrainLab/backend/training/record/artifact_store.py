@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import shutil
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from inspect import signature
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, Protocol, cast
 
 import numpy as np
 import torch
@@ -49,11 +51,8 @@ class UnsupportedArtifactError(ArtifactStoreError):
 
 
 def _sha256(path: Path, identity: StableDirectoryIdentity) -> str:
-    digest = hashlib.sha256()
     with identity.open_existing_binary(path) as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _temporary_path(target: Path) -> Path:
@@ -200,6 +199,20 @@ def _numeric_array(value: object, *, name: str) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+class _LegacyNpzWriter(Protocol):
+    """NumPy 2.0 and 2.1 treat every keyword as a named array."""
+
+    def __call__(self, file: BinaryIO, /, **arrays: np.ndarray) -> None: ...
+
+
+def _write_numeric_archive(stream: BinaryIO, arrays: dict[str, np.ndarray]) -> None:
+    save = np.savez_compressed
+    if "allow_pickle" in signature(save).parameters:
+        save(stream, allow_pickle=False, **arrays)
+    else:
+        cast(_LegacyNpzWriter, save)(stream, **arrays)
+
+
 def write_json_npz_artifact(
     manifest_path: str | Path,
     *,
@@ -227,7 +240,7 @@ def write_json_npz_artifact(
             or not name
             or "/" in name
             or "\\" in name
-            or name == "allow_pickle"
+            or name in {"allow_pickle", "file"}
         ):
             raise ArtifactStoreError(f"Invalid artifact array name: {name!r}.")
         normalized_arrays[name] = _numeric_array(value, name=name)
@@ -246,7 +259,7 @@ def write_json_npz_artifact(
         try:
             identity.assert_matches(target.parent)
             with identity.create_exclusive_binary(arrays_temp) as stream:
-                np.savez_compressed(stream, **normalized_arrays)  # pyright: ignore[reportArgumentType]
+                _write_numeric_archive(stream, normalized_arrays)
             manifest = {
                 "artifact_store_schema_version": ARTIFACT_STORE_SCHEMA_VERSION,
                 "artifact_type": artifact_type,
@@ -278,8 +291,7 @@ def write_json_npz_artifact(
                 with previous_payload:
                     backup_temp = _temporary_path(arrays_path)
                     with identity.create_exclusive_binary(backup_temp) as backup:
-                        while chunk := previous_payload.read(1024 * 1024):
-                            backup.write(chunk)
+                        shutil.copyfileobj(previous_payload, backup, length=1024 * 1024)
 
             identity.replace_entry(arrays_temp, arrays_path)
             try:

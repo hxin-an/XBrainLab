@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any, Protocol, cast
 from weakref import finalize, ref
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
@@ -30,7 +30,7 @@ from .training_publication_lifecycle import (
 from .training_runtime import TrainingRuntimePort
 from .view_publication import ApplicationViewPublication
 
-_ObserverCleanup = tuple[Callable[..., Any], tuple[Any, ...]]
+_ObserverCleanup = Callable[[], None]
 
 
 class _FinalizerWithAtexit(Protocol):
@@ -82,34 +82,12 @@ class ApplicationPublicationLifecycle:
             publish_training_analysis=self._training_events.publish_training_analysis,
             publish_saliency_changed=self.notify_saliency_publication_changed,
         )
-        self._observer_finalizer: Callable[[], Any] = self._inactive_cleanup
-        self._observers_started = False
-
-    @staticmethod
-    def _inactive_cleanup() -> None:
-        """Represent the lifecycle before external observers are installed."""
+        self._observer_finalizer: Callable[[], Any] | None = None
 
     def start(self) -> None:
         """Subscribe only after the owning ApplicationService is fully composed."""
-        if self._observers_started:
-            return
-        self._observer_finalizer = self._subscribe_lifecycle_observers()
-        self._observers_started = True
-
-    @property
-    def observer_finalizer(self) -> Callable[[], Any]:
-        """Return the active observer cleanup callable."""
-        return self._observer_finalizer
-
-    @observer_finalizer.setter
-    def observer_finalizer(self, cleanup: Callable[[], Any]) -> None:
-        """Allow lifecycle tests to fence observer cleanup deterministically."""
-        self._observer_finalizer = cleanup
-
-    @property
-    def saliency_notification_boundary(self) -> Any:
-        """Expose queue state for shutdown coordination and diagnostics."""
-        return self.coordinator.saliency_notification_boundary
+        if self._observer_finalizer is None:
+            self._observer_finalizer = self._subscribe_lifecycle_observers()
 
     def _subscribe_lifecycle_observers(self) -> Callable[[], Any]:
         """Bind callbacks without letting controller observers retain this owner."""
@@ -127,37 +105,20 @@ class ApplicationPublicationLifecycle:
             return callback
 
         try:
-            for subscribe, unsubscribe, method_name in (
-                (
-                    self._training_events.subscribe_training_started,
-                    self._training_events.unsubscribe_training_started,
-                    "publish_training_live_state",
-                ),
-                (
-                    self._training_events.subscribe_training_updated,
-                    self._training_events.unsubscribe_training_updated,
-                    "publish_training_live_state",
-                ),
-                (
-                    self._training_events.subscribe_training_stopped,
-                    self._training_events.unsubscribe_training_stopped,
-                    "publish_training_terminal_state",
-                ),
-            ):
-                callback = weak_callback(method_name)
-                cleanups.append((unsubscribe, (callback,)))
-                subscribe(callback)
-
-            saliency_callback = weak_callback(
-                "publish_post_training_saliency_terminal_state"
-            )
+            subscribe = self._training_events.subscribe_with_cleanup
+            live = weak_callback("publish_training_live_state")
+            cleanups.append(subscribe("training_started", live))
+            cleanups.append(subscribe("training_updated", live))
             cleanups.append(
-                (
-                    self._training_runtime.unsubscribe_saliency_terminal,
-                    (saliency_callback,),
+                subscribe(
+                    "training_stopped", weak_callback("publish_training_terminal_state")
                 )
             )
-            self._training_runtime.subscribe_saliency_terminal(saliency_callback)
+            cleanups.append(
+                self._training_runtime.subscribe_saliency_terminal(
+                    weak_callback("publish_post_training_saliency_terminal_state")
+                )
+            )
         except BaseException:
             self._unsubscribe_lifecycle_observers(tuple(cleanups))
             raise
@@ -174,24 +135,20 @@ class ApplicationPublicationLifecycle:
         cleanups: tuple[_ObserverCleanup, ...],
     ) -> None:
         """Release subscriptions in reverse registration order."""
-        for cleanup in reversed(cleanups):
-            ApplicationPublicationLifecycle._unsubscribe_lifecycle_observer(cleanup)
-
-    @staticmethod
-    def _unsubscribe_lifecycle_observer(cleanup: _ObserverCleanup) -> None:
-        unsubscribe, args = cleanup
-        try:
-            unsubscribe(*args)
-        except Exception:
-            logger.debug(
-                "Could not remove an application publication observer",
-                exc_info=True,
-            )
+        for unsubscribe in reversed(cleanups):
+            try:
+                unsubscribe()
+            except Exception:
+                logger.debug(
+                    "Could not remove an application publication observer",
+                    exc_info=True,
+                )
 
     def close(self) -> None:
         """Idempotently release observers and retained delivery obligations."""
-        self._observer_finalizer()
-        self._observers_started = False
+        if self._observer_finalizer is not None:
+            self._observer_finalizer()
+            self._observer_finalizer = None
         self.coordinator.discard_pending()
 
     def publish_training_live_state(

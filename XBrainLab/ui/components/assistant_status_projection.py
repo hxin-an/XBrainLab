@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
 
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.backend.application.view_publication import (
@@ -21,19 +20,6 @@ from XBrainLab.ui.product_language import (
 )
 
 
-class AssistantWorkflowSurface(str, Enum):
-    """Existing product surface that owns a projected workflow decision."""
-
-    DATA_IMPORT = "Data Import"
-    PREPROCESSING = "Preprocessing"
-    EPOCH_SETTINGS = "EEG epoch settings"
-    DATASET_SPLIT = "Dataset split"
-    TRAINING_SETTINGS = "Training settings"
-    TRAINING = "Training"
-    EVALUATION = "Evaluation"
-    VISUALIZATION = "Visualization"
-
-
 @dataclass(frozen=True)
 class AssistantStatusProjection:
     """One render-ready workflow status tied to a publication generation."""
@@ -41,36 +27,28 @@ class AssistantStatusProjection:
     publication_generation: int
     usable: bool
     stage: str
-    recommended_command: str | None = None
-    blocked_command: str | None = None
-    recommended_label: str | None = None
-    decision_fields: tuple[str, ...] = ()
-    evidence: tuple[str, ...] = ()
-    blocked_reasons: tuple[str, ...] = ()
-    existing_ui_surface: AssistantWorkflowSurface | None = None
     blocked_reason: str | None = None
     tooltip: str = ""
     footer_hint: str = ""
     publication_revision: int = 1
 
 
-_COMMAND_SURFACES: dict[str, AssistantWorkflowSurface] = {
-    CommandName.SCAN_SOURCE.value: AssistantWorkflowSurface.DATA_IMPORT,
-    CommandName.REVIEW_INTERPRETATION.value: AssistantWorkflowSurface.DATA_IMPORT,
-    CommandName.PREVIEW_INTERPRETATION.value: AssistantWorkflowSurface.DATA_IMPORT,
-    CommandName.VALIDATE_INTERPRETATION.value: AssistantWorkflowSurface.DATA_IMPORT,
-    CommandName.APPLY_INTERPRETATION.value: AssistantWorkflowSurface.DATA_IMPORT,
-    CommandName.RELOAD_INTERPRETATION_RECIPE.value: (
-        AssistantWorkflowSurface.DATA_IMPORT
-    ),
-    CommandName.PREPROCESS.value: AssistantWorkflowSurface.PREPROCESSING,
-    CommandName.CREATE_EPOCH.value: AssistantWorkflowSurface.EPOCH_SETTINGS,
-    CommandName.CONFIGURE_DATASET_SPLIT.value: AssistantWorkflowSurface.DATASET_SPLIT,
-    CommandName.CONFIGURE_TRAINING.value: (AssistantWorkflowSurface.TRAINING_SETTINGS),
-    CommandName.TRAIN.value: AssistantWorkflowSurface.TRAINING,
-    CommandName.EVALUATE.value: AssistantWorkflowSurface.EVALUATION,
-    CommandName.VISUALIZE.value: AssistantWorkflowSurface.VISUALIZATION,
-    CommandName.SALIENCY.value: AssistantWorkflowSurface.VISUALIZATION,
+_IMPORT_SURFACE = "Data Import"
+_COMMAND_SURFACES: dict[str, str] = {
+    CommandName.SCAN_SOURCE.value: _IMPORT_SURFACE,
+    CommandName.REVIEW_INTERPRETATION.value: _IMPORT_SURFACE,
+    CommandName.PREVIEW_INTERPRETATION.value: _IMPORT_SURFACE,
+    CommandName.VALIDATE_INTERPRETATION.value: _IMPORT_SURFACE,
+    CommandName.APPLY_INTERPRETATION.value: _IMPORT_SURFACE,
+    CommandName.RELOAD_INTERPRETATION_RECIPE.value: _IMPORT_SURFACE,
+    CommandName.PREPROCESS.value: "Preprocessing",
+    CommandName.CREATE_EPOCH.value: "EEG epoch settings",
+    CommandName.CONFIGURE_DATASET_SPLIT.value: "Dataset split",
+    CommandName.CONFIGURE_TRAINING.value: "Training settings",
+    CommandName.TRAIN.value: "Training",
+    CommandName.EVALUATE.value: "Evaluation",
+    CommandName.VISUALIZE.value: "Visualization",
+    CommandName.SALIENCY.value: "Visualization",
 }
 
 
@@ -93,7 +71,6 @@ def build_assistant_status_projection(
             publication_revision=publication.revision,
             usable=False,
             stage=stage,
-            blocked_reasons=(reason,),
             blocked_reason=reason,
             tooltip=reason,
             footer_hint="Workflow status unavailable · Try again",
@@ -108,64 +85,32 @@ def build_assistant_status_projection(
         or next(iter(workflow.execution_controls), None)
     )
     surface = _COMMAND_SURFACES.get(action_command or "")
-    blocked_reasons = tuple(workflow.blocked_reasons)
-    blocked_reason = "; ".join(blocked_reasons) or None
+    blocked_reason = "; ".join(workflow.blocked_reasons) or None
     stage = workflow_stage_label(publication.state)
     recommended_label = command_label(recommended) if recommended else None
 
+    lines = [f"Workflow stage: {stage}"]
+    if recommended_label:
+        lines.append(f"Suggested next action: {recommended_label}")
+    elif workflow.blocked_command:
+        lines.append(f"Blocked next action: {command_label(workflow.blocked_command)}")
+    else:
+        lines.append("Suggested next action: none")
+    if surface is not None:
+        lines.append(f"Continue in: {surface}")
+    fields = decision_field_labels(workflow.decision_fields)
+    if fields:
+        lines.append("Required choices: " + ", ".join(fields))
+    if blocked_reason:
+        lines.append(f"Action required: {blocked_reason}")
+    if workflow.evidence:
+        lines.append("Workflow evidence: " + " ".join(workflow.evidence))
     return AssistantStatusProjection(
         publication_generation=publication.generation,
         publication_revision=publication.revision,
         usable=True,
         stage=stage,
-        recommended_command=recommended,
-        blocked_command=workflow.blocked_command,
-        recommended_label=recommended_label,
-        decision_fields=tuple(workflow.decision_fields),
-        evidence=tuple(workflow.evidence),
-        blocked_reasons=blocked_reasons,
-        existing_ui_surface=surface,
         blocked_reason=blocked_reason,
-        tooltip=_status_tooltip(
-            stage=stage,
-            recommended_label=recommended_label,
-            blocked_command=workflow.blocked_command,
-            decision_fields=tuple(workflow.decision_fields),
-            evidence=tuple(workflow.evidence),
-            blocked_reasons=blocked_reasons,
-            surface=surface,
-        ),
-        footer_hint=assistant_footer_hint(
-            stage,
-            blocked_reason,
-        ),
+        tooltip="\n".join(lines),
+        footer_hint=assistant_footer_hint(stage, blocked_reason),
     )
-
-
-def _status_tooltip(
-    *,
-    stage: str,
-    recommended_label: str | None,
-    blocked_command: str | None,
-    decision_fields: tuple[str, ...],
-    evidence: tuple[str, ...],
-    blocked_reasons: tuple[str, ...],
-    surface: AssistantWorkflowSurface | None,
-) -> str:
-    lines = [f"Workflow stage: {stage}"]
-    if recommended_label:
-        lines.append(f"Suggested next action: {recommended_label}")
-    elif blocked_command:
-        lines.append(f"Blocked next action: {command_label(blocked_command)}")
-    else:
-        lines.append("Suggested next action: none")
-    if surface is not None:
-        lines.append(f"Continue in: {surface.value}")
-    fields = decision_field_labels(decision_fields)
-    if fields:
-        lines.append("Required choices: " + ", ".join(fields))
-    if blocked_reasons:
-        lines.append("Action required: " + "; ".join(blocked_reasons))
-    if evidence:
-        lines.append("Workflow evidence: " + " ".join(evidence))
-    return "\n".join(lines)

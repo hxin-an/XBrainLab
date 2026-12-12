@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Any
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingReadBoundary,
     TrainingTerminalOutcome,
@@ -20,12 +20,63 @@ from .capabilities import (
     build_capability_policy,
     fail_closed_capability_policy,
 )
-from .state import ApplicationStateSnapshot
+from .errors import PreconditionError
+from .state import ApplicationStateSnapshot, PreparedCommandBoundary
 
 APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT = "view_publication_changed"
 PUBLIC_VIEW_UNAVAILABLE_CODE = "application_state_unavailable"
 PUBLIC_VIEW_UNAVAILABLE_MESSAGE = "Workflow state is temporarily unavailable."
 _STABLE_CAPTURE_ATTEMPTS = 3
+
+
+def stale_render_diagnostics(
+    requested_generation: int,
+    before_publication: ApplicationViewPublication,
+    after_publication: ApplicationViewPublication,
+    before_boundary: TrainingReadBoundary,
+    after_boundary: TrainingReadBoundary,
+) -> dict[str, int | bool]:
+    """Describe changes observed while reading a training result for display."""
+    return {
+        "training_state_changed": (
+            before_boundary != after_boundary or not after_boundary.stable
+        ),
+        "retryable": True,
+        "publication_generation_before": requested_generation,
+        "publication_generation_after": after_publication.generation,
+        "observed_publication_generation_before": (before_publication.generation),
+        "training_generation_before": before_boundary.token.generation,
+        "training_generation_after": after_boundary.token.generation,
+        "trainer_identity_changed": (
+            before_boundary.trainer_identity != after_boundary.trainer_identity
+        ),
+    }
+
+
+def validate_render_source(
+    *,
+    operation_id: str | None,
+    split_specification_fingerprint: str | None,
+    split_epoch_revision: int | None,
+) -> None:
+    """Check optional operation and split identity shared by both result views."""
+    if operation_id is not None and (
+        not isinstance(operation_id, str) or not operation_id.strip()
+    ):
+        raise TypeError("operation_id must be a non-empty string or None")
+    if split_specification_fingerprint is not None and (
+        not isinstance(split_specification_fingerprint, str)
+        or not split_specification_fingerprint.strip()
+    ):
+        raise TypeError(
+            "split_specification_fingerprint must be a non-empty string or None"
+        )
+    if split_epoch_revision is not None and (
+        isinstance(split_epoch_revision, bool)
+        or not isinstance(split_epoch_revision, int)
+        or split_epoch_revision < 1
+    ):
+        raise TypeError("split_epoch_revision must be a positive integer or None")
 
 
 @dataclass(frozen=True)
@@ -55,6 +106,57 @@ class InterpretationReviewIdentity:
                 raise ValueError(f"Interpretation review {field_name} cannot be empty.")
             object.__setattr__(self, field_name, normalized)
 
+    def require_publication(self, publication: object) -> None:
+        """Fence both the read and delivery of the same pending review."""
+        diagnostics: dict[str, Any] = {"stale_interpretation_review": True}
+        if isinstance(publication, ApplicationViewPublication):
+            current = publication.state.interpretation
+            if (
+                publication.usable
+                and publication.generation == self.publication_generation
+                and current.latest_scan_id == self.scan_id
+                and current.latest_candidate_id == self.candidate_id
+            ):
+                return
+            diagnostics.update(
+                publication_usable=publication.usable,
+                expected_publication_generation=self.publication_generation,
+                current_publication_generation=publication.generation,
+                expected_scan_id=self.scan_id,
+                current_scan_id=current.latest_scan_id,
+                expected_candidate_id=self.candidate_id,
+                current_candidate_id=current.latest_candidate_id,
+            )
+        raise PreconditionError(
+            "The Data Import review changed before it could be opened. "
+            "Open the current review and try again.",
+            diagnostics=diagnostics,
+        )
+
+    def require_payload(self, review: object) -> None:
+        """Reject an older payload even if the visible publication is current."""
+        diagnostics: dict[str, Any] = {"stale_interpretation_review": True}
+        if isinstance(review, dict):
+            scan = review.get("scan_result")
+            candidate = review.get("candidate")
+            scan_id = scan.get("scan_id") if isinstance(scan, dict) else None
+            candidate_id = (
+                candidate.get("candidate_id") if isinstance(candidate, dict) else None
+            )
+            if scan_id == self.scan_id and candidate_id == self.candidate_id:
+                return
+            diagnostics.update(
+                review_payload_mismatch=True,
+                expected_scan_id=self.scan_id,
+                current_scan_id=scan_id,
+                expected_candidate_id=self.candidate_id,
+                current_candidate_id=candidate_id,
+            )
+        raise PreconditionError(
+            "The Data Import review identity could not be verified.",
+            diagnostics=diagnostics,
+        )
+
 
 @dataclass(frozen=True)
 class ApplicationViewPublication:
@@ -77,6 +179,14 @@ class ApplicationViewPublication:
     def usable(self) -> bool:
         """Return whether consumers may act on this publication."""
         return self.verified and not self.stale
+
+    def matches_boundary(self, boundary: PreparedCommandBoundary) -> bool:
+        """Check the captured generation, revision and study state."""
+        return (
+            self.generation == boundary.publication_generation
+            and self.revision == boundary.publication_revision
+            and self.state == boundary.state
+        )
 
     @property
     def diagnostic_error(self) -> str | None:

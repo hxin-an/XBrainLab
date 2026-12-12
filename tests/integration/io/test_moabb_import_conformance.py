@@ -10,12 +10,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from scripts.dev.moabb_user_journeys.import_catalog import load_catalog
-from scripts.dev.moabb_user_journeys.import_conformance import (
+from scripts.validation.moabb_user_journeys.import_catalog import load_catalog
+from scripts.validation.moabb_user_journeys.import_conformance import (
     _waveform_error,
     run_import_case,
 )
-from scripts.dev.run_moabb_import_conformance import _run_one
+from scripts.validation.run_moabb_import_conformance import _run_one
 
 
 def _sha256(path: Path) -> str:

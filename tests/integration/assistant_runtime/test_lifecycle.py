@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.qt_lifecycle import EmptyRagLifecycle, latest_visible_bubble
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -197,54 +198,6 @@ class _ControlledEngine:
         """Release every barrier so teardown cannot strand a native thread."""
         self.load_release.set()
         self.generation_release.set()
-
-
-class _NoopRagRetriever:
-    """Retriever diagnostic surface for the process-free lifecycle test double."""
-
-    def initialize(self) -> None:
-        return None
-
-    def get_similar_examples(
-        self,
-        query: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        del query, allowed_tool_names
-        return ""
-
-    def close(self) -> None:
-        return None
-
-
-class _NoopRagLifecycle:
-    """Keep runtime lifecycle tests deterministic without a RAG child process."""
-
-    def __init__(self) -> None:
-        self.retriever = _NoopRagRetriever()
-
-    def start(self) -> bool:
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback: Any,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        del allowed_tool_names
-        callback(turn_id, query, "", "")
-        return True
-
-    def cancel_retrieval(self, turn_id: int) -> bool:
-        del turn_id
-        return False
-
-    def close(self) -> bool:
-        return True
 
 
 class _WorkerErrorProbe(QObject):
@@ -453,13 +406,13 @@ def _runtime_harness(
     )
     monkeypatch.setattr(
         LLMConfig,
-        "local_backend_ready",
+        "has_local_model_cache",
         lambda self, model_id=None: True,
     )
     monkeypatch.setattr(
         LLMConfig,
-        "local_backend_status_message",
-        lambda self, model_id=None: "Local runtime ready.",
+        "missing_local_runtime_packages",
+        lambda self: [],
     )
     monkeypatch.setattr(
         LLMConfig,
@@ -470,7 +423,7 @@ def _runtime_harness(
     monkeypatch.setattr(
         controller_module,
         "ProcessRAGRetrieverLifecycle",
-        _NoopRagLifecycle,
+        EmptyRagLifecycle,
     )
     if not use_real_workflow_router:
         monkeypatch.setattr(
@@ -617,7 +570,9 @@ def test_real_runtime_bandpass_accepts_numeric_proposal_without_literal_matching
     import mne
     import numpy as np
 
-    from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
+    from scripts.validation.chatpanel_training_fixture import (
+        write_training_ready_raw_fif,
+    )
     from tests.integration.data_interpretation_support import (
         import_recording_through_interpretation,
     )
@@ -959,14 +914,22 @@ def test_real_product_stop_has_one_terminal_response_and_no_late_model_text(
         assert harness.engine.generation_calls == 1
 
 
-def test_worker_error_releases_runtime_turn_and_allows_next_submission(
+@pytest.mark.parametrize("fault", ["empty_output", "worker_error"])
+def test_generation_failure_is_visible_releases_turn_and_allows_next_submission(
     qtbot: Any,
     monkeypatch: Any,
+    fault: str,
 ) -> None:
     retry_request = "Explain EEG epochs after the worker error"
     with _runtime_harness(qtbot, monkeypatch) as harness:
         _release_initial_load(qtbot, harness)
-        harness.engine.generation_failure = RuntimeError("deterministic failure")
+        normal_output = harness.engine.generation_output
+        terminals = []
+        harness.runtime.turn_finished.connect(terminals.append)
+        if fault == "empty_output":
+            harness.engine.generation_output = ""
+        else:
+            harness.engine.generation_failure = RuntimeError("deterministic failure")
 
         _send_request(harness, "request that fails in the worker")
         _wait_for_event(qtbot, harness.engine.generation_started)
@@ -983,6 +946,23 @@ def test_worker_error_releases_runtime_turn_and_allows_next_submission(
         )
         assert harness.engine.generation_calls == 1
 
+        [terminal] = terminals
+        assert terminal.outcome == (
+            "empty_response" if fault == "empty_output" else "generation_error"
+        )
+        [visible] = [
+            row["content"]
+            for row in harness.manager.chat_controller.messages
+            if row["role"] == "assistant"
+        ]
+        assert visible.strip() and "deterministic failure" not in visible
+        qtbot.waitUntil(
+            lambda: (bubble := latest_visible_bubble(harness.panel.transcript_view))
+            is not None
+            and bubble.get_text() == visible,
+            timeout=WATCHDOG_MS,
+        )
+        harness.engine.generation_output = normal_output
         harness.engine.generation_failure = None
         harness.manager.handle_user_input(retry_request)
         qtbot.waitUntil(
@@ -1444,12 +1424,12 @@ def test_worker_traceback_is_sanitized_before_visible_bubble(
         assert "secret-token-123" not in visible_message
         qtbot.waitUntil(
             lambda: (
-                (bubble := harness.panel.transcript_view.latest_message_bubble())
+                (bubble := latest_visible_bubble(harness.panel.transcript_view))
                 is not None
                 and bubble.get_text() == visible_message
             ),
             timeout=WATCHDOG_MS,
         )
-        bubble = harness.panel.transcript_view.latest_message_bubble()
+        bubble = latest_visible_bubble(harness.panel.transcript_view)
         assert bubble is not None
         assert bubble.get_text() == visible_message

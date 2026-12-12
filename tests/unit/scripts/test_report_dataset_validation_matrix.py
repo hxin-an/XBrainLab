@@ -1,28 +1,31 @@
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 
 import pytest
 
-from scripts.dev import report_dataset_validation_matrix as validation_matrix
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation import report_dataset_validation_matrix as validation_matrix
+from scripts.validation.report_data_interpretation_format_matrix import (
     REQUIRED_EXTERNAL_LABEL_CONTRACTS,
     REQUIRED_INTERNAL_EVENT_PROFILES,
     REQUIRED_REVIEWED_LABEL_CASE_IDS,
     REQUIRED_TIER_FORMATS,
 )
-from scripts.dev.report_dataset_validation_matrix import (
+from scripts.validation.report_dataset_validation_matrix import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_EVENT_RICH_TRAINING_FIXTURES,
-    build_dataset_validation_rows,
+    _dataset_requirements,
+    _dataset_rows,
+    _fixture_inventory,
     build_snapshot,
     render_markdown,
-    validate_required_dataset_matrix,
 )
-from scripts.dev.run_public_cross_source_training_smoke import (
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES as RUNNER_EPOCH_ONLY_FIXTURES,
 )
-from scripts.dev.run_public_cross_source_training_smoke import (
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_TRAINING_FIXTURES as RUNNER_TRAINING_FIXTURES,
 )
 
@@ -38,11 +41,8 @@ def test_public_fixture_dir_uses_canonical_data_root_without_moving_tracked_data
 ) -> None:
     monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
 
-    assert validation_matrix._public_fixture_dir(validation_matrix.ROOT) == (
+    assert validation_matrix.resolve_public_fixture_dir(validation_matrix.ROOT) == (
         tmp_path / "datasets/public-fixtures"
-    )
-    assert validation_matrix.TEST_DATA_DIR == (
-        validation_matrix.ROOT / "tests/fixtures/data"
     )
 
 
@@ -192,7 +192,7 @@ def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
         / "sub-01_ses-eeg_task-rest_eeg.vhdr"
     )
 
-    rows = build_dataset_validation_rows(tmp_path)
+    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
     assert rows[0].layer == "checked-in core GDF + MAT"
     assert rows[0].representative_data == "A01T"
@@ -244,7 +244,7 @@ def test_dataset_validation_rows_ignore_empty_public_fixture(tmp_path: Path):
     public_dir.mkdir(parents=True)
     (public_dir / "physionet-eegmmidb-S008R04.edf").write_bytes(b"")
 
-    rows = build_dataset_validation_rows(tmp_path)
+    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
     assert rows[2].layer == "public local-only event-rich fixtures"
     assert rows[2].representative_data == "not downloaded"
@@ -256,7 +256,7 @@ def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
 ):
     _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / "scan41_short.cnt")
 
-    rows = build_dataset_validation_rows(tmp_path)
+    rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
     assert rows[2].representative_data == "not downloaded"
     assert rows[2].training_smoke == "separate strict cross-source runner"
@@ -267,46 +267,65 @@ def test_cnt_fixture_is_reported_as_import_preprocess_boundary_not_training(
     assert "too small for class-balanced training" in rows[3].notes
 
 
-def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
-    tmp_path: Path,
+@pytest.mark.parametrize("entry_kind", ["empty", "directory"])
+def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
+    tmp_path, entry_kind
 ):
+    data = tmp_path / "tests/fixtures/data"
+    _touch(data / "A01T.gdf")
+    _touch(data / "label/A01T.mat")
+    bad = [data / "A01T.gdf", data / "multiformat/A01T-mini-real_raw.fif"]
+    for path in bad:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.unlink()
+        if entry_kind == "empty":
+            path.touch()
+        else:
+            path.mkdir()
+    snapshot = build_snapshot(tmp_path, workflow_snapshot=_workflow_snapshot())
+    assert snapshot["rows"][0]["representative_data"] == "missing"
+    assert snapshot["rows"][1]["representative_data"] == "missing"
+    requirements = {
+        row["key"]: row for row in snapshot["strict_validation"]["requirements"]
+    }
+    assert not requirements["checked_in_gdf_mat"]["ok"]
+    assert not requirements["compact_multiformat"]["ok"]
+
+
+def _write_required_inventory(root: Path) -> None:
+    data = root / "tests/fixtures/data"
     for stem in ("A01T", "A02T", "A03T"):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / f"{stem}.gdf")
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / f"{stem}.mat")
-    for filename in (
-        "A01T-mini-real_raw.fif",
-        "A01T-mini-real_raw.fif.gz",
-        "A01T-mini-real-epo.fif",
-        "A01T-mini-real.edf",
-        "A01T-mini-real.bdf",
-        "A01T-mini-real.vhdr",
-        "A01T-mini-real.eeg",
-        "A01T-mini-real.vmrk",
-        "A01T-mini-real.set",
+        _touch(data / f"{stem}.gdf")
+        _touch(data / "label" / f"{stem}.mat")
+    for extension in (
+        "_raw.fif",
+        "_raw.fif.gz",
+        "-epo.fif",
+        ".edf",
+        ".bdf",
+        ".vhdr",
+        ".eeg",
+        ".vmrk",
+        ".set",
     ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "multiformat" / filename)
+        _touch(data / "multiformat" / f"A01T-mini-real{extension}")
     for filename in (
         "physionet-eegmmidb-S008R04.edf",
         "bbci-competition-iii-O3VR.gdf",
         "sccn-eeglab_data.set",
         "scan41_short.cnt",
+        "mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr",
     ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / filename)
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "mne-bids-tiny-eeg"
-        / "sub-01"
-        / "ses-eeg"
-        / "eeg"
-        / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-    )
+        _touch(data / "public" / filename)
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+
+def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
+    tmp_path: Path,
+):
+    _write_required_inventory(tmp_path)
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(),
     )
 
@@ -338,8 +357,8 @@ def test_required_dataset_matrix_rejects_single_source_only(tmp_path: Path):
         / "physionet-eegmmidb-S008R04.edf"
     )
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -372,8 +391,8 @@ def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
     )
     summary["missing_required_reviewed_label_case_ids"] = []
 
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=workflow_snapshot,
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -382,8 +401,8 @@ def test_required_dataset_matrix_rejects_reviewed_case_denominator_shrink(
 
 
 def test_required_public_fixture_message_uses_bounded_ci_profile(tmp_path: Path):
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -392,43 +411,9 @@ def test_required_public_fixture_message_uses_bounded_ci_profile(tmp_path: Path)
 
 
 def test_inventory_presence_cannot_override_failed_real_workflow(tmp_path: Path):
-    for stem in ("A01T", "A02T", "A03T"):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / f"{stem}.gdf")
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / f"{stem}.mat")
-    for filename in (
-        "A01T-mini-real_raw.fif",
-        "A01T-mini-real_raw.fif.gz",
-        "A01T-mini-real-epo.fif",
-        "A01T-mini-real.edf",
-        "A01T-mini-real.bdf",
-        "A01T-mini-real.vhdr",
-        "A01T-mini-real.eeg",
-        "A01T-mini-real.vmrk",
-        "A01T-mini-real.set",
-    ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "multiformat" / filename)
-    for filename in (
-        "physionet-eegmmidb-S008R04.edf",
-        "bbci-competition-iii-O3VR.gdf",
-        "sccn-eeglab_data.set",
-        "scan41_short.cnt",
-    ):
-        _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / filename)
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "mne-bids-tiny-eeg"
-        / "sub-01"
-        / "ses-eeg"
-        / "eeg"
-        / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-    )
-
-    requirements = validate_required_dataset_matrix(
-        tmp_path,
+    _write_required_inventory(tmp_path)
+    requirements = _dataset_requirements(
+        _fixture_inventory(tmp_path),
         workflow_snapshot=_workflow_snapshot(passed=False),
     )
     by_key = {requirement.key: requirement for requirement in requirements}
@@ -451,3 +436,53 @@ def test_rendered_dataset_matrix_rows_match_the_declared_columns(tmp_path: Path)
 
     assert header.count("|") == 10
     assert first_row.count("|") == header.count("|")
+
+
+@pytest.mark.parametrize(
+    ("dataset_ok", "interpretation_ok", "exit_code"),
+    [
+        (True, True, 0),
+        (False, True, 1),
+        (True, False, 1),
+    ],
+)
+def test_combined_matrix_uses_one_workflow_run_and_checks_both_reports(
+    tmp_path, monkeypatch, dataset_ok, interpretation_ok, exit_code
+):
+    workflows = {"cases": [{"case_id": "fixture"}]}
+    calls = []
+
+    def interpretation():
+        calls.append("formats")
+        return {
+            "strict_validation": {"ok": interpretation_ok},
+            "real_workflows": workflows,
+        }
+
+    def dataset(*, workflow_snapshot):
+        assert workflow_snapshot is workflows
+        calls.append("datasets")
+        return {"strict_validation": {"ok": dataset_ok}}
+
+    target = tmp_path / "format-matrix.json"
+    monkeypatch.setattr(
+        validation_matrix,
+        "build_data_interpretation_validation_snapshot",
+        interpretation,
+    )
+    monkeypatch.setattr(validation_matrix, "build_snapshot", dataset)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "report",
+            "--strict",
+            "--format",
+            "json",
+            "--interpretation-json",
+            str(target),
+        ],
+    )
+    assert validation_matrix.main() == exit_code
+    assert calls == ["formats", "datasets"]
+    assert json.loads(target.read_text(encoding="utf-8"))["real_workflows"] == workflows

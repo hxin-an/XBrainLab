@@ -38,12 +38,14 @@ class TestChannelSelectionDialog:
         return d
 
     def test_accept_none_selected(self, dlg):
+        dlg.show()
         dlg.set_all_checked(False)
         with patch(
             "XBrainLab.ui.dialogs.dataset.channel_selection_dialog.show_warning"
         ) as warning:
             dlg.accept()
 
+        assert dlg.isVisible()
         warning.assert_called_once_with(
             dlg,
             "Warning",
@@ -189,7 +191,7 @@ class TestEpochingDialog:
         with qtbot.waitSignal(dlg.accepted, timeout=1000):
             qtbot.mouseClick(dlg.create_button, Qt.MouseButton.LeftButton)
 
-        params = dlg.get_params()
+        params = dlg.get_result()
         assert params is not None
         baseline, selected_events, _t_min, _t_max = params
         assert baseline is None
@@ -560,7 +562,7 @@ class TestEpochingDialog:
             dialog.accept()
 
         warning.assert_called_once()
-        assert dialog.get_params() is None
+        assert dialog.get_result() is None
 
     def test_rejects_baseline_outside_epoch_window(self, qtbot):
         from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
@@ -590,7 +592,7 @@ class TestEpochingDialog:
             dialog.accept()
 
         warning.assert_called_once()
-        assert dialog.get_params() is None
+        assert dialog.get_result() is None
 
     def test_import_handoff_blockers_override_epoch_defaults(self, qtbot):
         from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog

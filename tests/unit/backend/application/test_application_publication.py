@@ -16,7 +16,6 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
-    _off_class_weighting,
     _raw_mock,
 )
 from XBrainLab.backend.application import (
@@ -35,16 +34,13 @@ from XBrainLab.backend.application.state import (
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewStore
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-    TrainingPlanHolder,
-)
 from XBrainLab.backend.training.record import (
     RecordKey,
     TrainRecord,
     TrainRecordKey,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.record.train import _off_class_weighting
+from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingReadBoundary,
@@ -52,6 +48,8 @@ from XBrainLab.backend.training_state_contract import (
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 from XBrainLab.backend.utils.observer import ObserverDeliveryStatus
 
 
@@ -60,17 +58,18 @@ def test_shutdown_owner_exists_before_lifecycle_observers_can_publish(
 ) -> None:
     study = Study()
     training_events = study.training_state_service
-    original_subscribe = training_events.subscribe_training_started
+    original_subscribe = training_events.subscribe
     observed_callbacks: list[object] = []
 
-    def subscribe_and_publish(callback) -> None:
-        original_subscribe(callback)
-        observed_callbacks.append(callback)
-        callback()
+    def subscribe_and_publish(event_name, callback) -> None:
+        original_subscribe(event_name, callback)
+        if event_name == "training_started":
+            observed_callbacks.append(callback)
+            callback()
 
     monkeypatch.setattr(
         training_events,
-        "subscribe_training_started",
+        "subscribe",
         subscribe_and_publish,
     )
 

@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
-from torch import OutOfMemoryError
+from torch.cuda import OutOfMemoryError
 
 from XBrainLab.backend.utils.cuda_errors import is_cuda_oom_error, release_cuda_cache
 
@@ -12,39 +12,27 @@ def test_is_cuda_oom_error_recognizes_typed_and_message_failures():
     assert not is_cuda_oom_error(RuntimeError("CUDA driver is unavailable"))
 
 
-def test_release_cuda_cache_only_releases_when_available():
+@pytest.mark.parametrize(
+    "mode", ["available", "unavailable", "probe_error", "release_error"]
+)
+def test_release_cuda_cache_only_attempts_release_after_successful_probe(mode):
     calls: list[str] = []
 
-    available = SimpleNamespace(
-        cuda=SimpleNamespace(
-            is_available=lambda: True,
-            empty_cache=lambda: calls.append("released"),
-        )
-    )
-    unavailable = SimpleNamespace(
-        cuda=SimpleNamespace(
-            is_available=lambda: False,
-            empty_cache=lambda: calls.append("unexpected"),
-        )
-    )
+    def available():
+        calls.append("probe")
+        if mode == "probe_error":
+            raise RuntimeError("probe")
+        return mode != "unavailable"
 
-    release_cuda_cache(available)
-    release_cuda_cache(unavailable)
+    def release():
+        calls.append("release")
+        if mode == "release_error":
+            raise RuntimeError("release")
 
-    assert calls == ["released"]
-
-
-@pytest.mark.parametrize(
-    "cuda",
-    (
-        SimpleNamespace(
-            is_available=lambda: (_ for _ in ()).throw(RuntimeError("probe"))
-        ),
-        SimpleNamespace(
-            is_available=lambda: True,
-            empty_cache=lambda: (_ for _ in ()).throw(RuntimeError("release")),
-        ),
-    ),
-)
-def test_release_cuda_cache_swallows_external_cuda_failures(cuda):
+    cuda = SimpleNamespace(is_available=available, empty_cache=release)
     release_cuda_cache(SimpleNamespace(cuda=cuda))
+
+    if mode in {"available", "release_error"}:
+        assert calls == ["probe", "release"]
+    else:
+        assert calls == ["probe"]

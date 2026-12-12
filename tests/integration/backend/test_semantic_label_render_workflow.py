@@ -32,13 +32,13 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.evaluation_render import EvaluationRenderPublisher
 from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
 from XBrainLab.backend.application.saliency_render import SaliencyRenderPublisher
-from XBrainLab.backend.training import Trainer
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.record.train import TrainRecord
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyProducerIdentity,
 )
+from XBrainLab.backend.training.record.eval import EvalRecord
+from XBrainLab.backend.training.record.train import TrainRecord
+from XBrainLab.backend.training.trainer import Trainer
 
 OFNER_CLASS_MAP = {
     "1536": "right elbow flexion",

@@ -11,14 +11,15 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
-from XBrainLab.backend.application.eeglab_set_preflight import (
+from XBrainLab.backend.application.resource_guard import (
+    check_import_resource_preflight,
+)
+from XBrainLab.backend.load_data import import_resource_estimation
+from XBrainLab.backend.load_data.eeglab_set_preflight import (
     MAT_STREAM_CHUNK_BYTES,
     MAT_UNCOMPRESSED_METADATA_ELEMENTS_LIMIT,
+    EeglabSetHeaderInspection,
     inspect_eeglab_set_header,
-)
-from XBrainLab.backend.application.resource_guard import (
-    ResourceChecker,
-    check_import_resource_preflight,
 )
 
 
@@ -45,6 +46,30 @@ class _TrackingBinaryFile:
         return getattr(self._handle, name)
 
 
+def _inspect_and_count_reads(
+    set_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[EeglabSetHeaderInspection, int]:
+    original_open = Path.open
+    tracked: list[_TrackingBinaryFile] = []
+
+    def _tracking_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        handle = original_open(path, *args, **kwargs)
+        if path == set_path:
+            wrapper = _TrackingBinaryFile(handle)
+            tracked.append(wrapper)
+            return wrapper
+        return handle
+
+    monkeypatch.setattr(Path, "open", _tracking_open)
+
+    inspection = inspect_eeglab_set_header(set_path)
+
+    [source] = tracked
+    bytes_read = sum(source.read_sizes)
+    assert bytes_read > 0
+    return inspection, bytes_read
+
+
 def _write_embedded_set(
     path: Path,
     *,
@@ -67,7 +92,7 @@ def _write_embedded_set(
 
 
 def _detail_for(path: Path) -> dict[str, Any]:
-    estimate = ResourceChecker.estimate_dataset_ram([str(path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(path)])
     return next(row for row in estimate["files"] if row["path"] == str(path))
 
 
@@ -85,71 +110,24 @@ def test_mat_v5_embedded_inspector_reads_only_bounded_header_bytes(
     _write_embedded_set(set_path, data=signal, compressed=compressed)
     del signal
 
-    original_open = Path.open
-    tracked: list[_TrackingBinaryFile] = []
-
-    def _tracking_open(path: Path, *args: Any, **kwargs: Any) -> Any:
-        handle = original_open(path, *args, **kwargs)
-        if path == set_path:
-            wrapper = _TrackingBinaryFile(handle)
-            tracked.append(wrapper)
-            return wrapper
-        return handle
-
-    monkeypatch.setattr(Path, "open", _tracking_open)
-
-    inspection = inspect_eeglab_set_header(set_path)
+    inspection, bytes_read = _inspect_and_count_reads(set_path, monkeypatch)
 
     assert inspection.bound_known is True
     assert inspection.storage_mode == "embedded"
     assert inspection.source_shape == (4, 100_000)
     assert inspection.source_dtype == "float32"
-    assert len(tracked) == 1
-    assert sum(tracked[0].read_sizes) <= 128 + 8 + MAT_STREAM_CHUNK_BYTES
-    assert sum(tracked[0].read_sizes) < set_path.stat().st_size // 4
+    if not compressed:
+        # The scalar follows the large data field in this MATLAB struct.
+        assert inspection.sampling_rate_hz == 250.0
+    assert bytes_read <= 128 + 8 + MAT_STREAM_CHUNK_BYTES
+    assert bytes_read < set_path.stat().st_size // 4
 
 
-def test_uncompressed_embedded_data_before_srate_retains_sampling_rate_bounded(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A data-first EEGLAB struct must not hide its later scalar ``srate``."""
-    set_path = tmp_path / "data-before-srate.set"
-    signal = np.random.default_rng(20260904).standard_normal(
-        (4, 100_000),
-        dtype=np.float32,
-    )
-    _write_embedded_set(set_path, data=signal, compressed=False)
-    del signal
-
-    original_open = Path.open
-    tracked: list[_TrackingBinaryFile] = []
-
-    def _tracking_open(path: Path, *args: Any, **kwargs: Any) -> Any:
-        handle = original_open(path, *args, **kwargs)
-        if path == set_path:
-            wrapper = _TrackingBinaryFile(handle)
-            tracked.append(wrapper)
-            return wrapper
-        return handle
-
-    monkeypatch.setattr(Path, "open", _tracking_open)
-
-    inspection = inspect_eeglab_set_header(set_path)
-
-    assert inspection.bound_known is True
-    assert inspection.storage_mode == "embedded"
-    assert inspection.source_shape == (4, 100_000)
-    assert inspection.source_dtype == "float32"
-    assert inspection.sampling_rate_hz == 250.0
-    assert len(tracked) == 1
-    assert sum(tracked[0].read_sizes) <= 128 + 8 + MAT_STREAM_CHUNK_BYTES
-    assert sum(tracked[0].read_sizes) < set_path.stat().st_size // 4
-
-
+@pytest.mark.parametrize("metadata_first", [False, True])
 def test_uncompressed_top_level_data_before_srate_continues_bounded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    metadata_first: bool,
 ) -> None:
     """Top-level MAT elements after ``data`` remain reachable without payload reads."""
     set_path = tmp_path / "top-level-data-before-srate.set"
@@ -157,42 +135,28 @@ def test_uncompressed_top_level_data_before_srate_continues_bounded(
         (4, 100_000),
         dtype=np.float32,
     )
+    # A large unrelated matrix may occur on either side of the EEG samples.
+    extra = np.zeros((4, 100_000), dtype=np.float32)
+    matrices = (
+        {"auxiliary": extra, "data": signal}
+        if metadata_first
+        else {"data": signal, "auxiliary": extra}
+    )
     savemat(
         set_path,
-        {
-            "data": signal,
-            "setname": "ignored metadata",
-            "nbchan": 4.0,
-            "pnts": 100_000.0,
-            "trials": 1.0,
-            "srate": 250.0,
-        },
+        {**matrices, "nbchan": 4.0, "pnts": 100_000.0, "trials": 1.0, "srate": 250.0},
         do_compression=False,
     )
-    del signal
+    del signal, extra, matrices
 
-    original_open = Path.open
-    tracked: list[_TrackingBinaryFile] = []
-
-    def _tracking_open(path: Path, *args: Any, **kwargs: Any) -> Any:
-        handle = original_open(path, *args, **kwargs)
-        if path == set_path:
-            wrapper = _TrackingBinaryFile(handle)
-            tracked.append(wrapper)
-            return wrapper
-        return handle
-
-    monkeypatch.setattr(Path, "open", _tracking_open)
-
-    inspection = inspect_eeglab_set_header(set_path)
+    inspection, bytes_read = _inspect_and_count_reads(set_path, monkeypatch)
 
     assert inspection.bound_known is True
     assert inspection.storage_mode == "embedded"
     assert inspection.source_shape == (4, 100_000)
     assert inspection.source_dtype == "float32"
     assert inspection.sampling_rate_hz == 250.0
-    assert len(tracked) == 1
-    assert sum(tracked[0].read_sizes) < set_path.stat().st_size // 4
+    assert bytes_read <= 128 + 8 + MAT_STREAM_CHUNK_BYTES
 
 
 @pytest.mark.parametrize(
@@ -221,28 +185,14 @@ def test_uncompressed_top_level_metadata_continuation_cap_is_bounded(
     savemat(set_path, payload, do_compression=False)
     del signal
 
-    original_open = Path.open
-    tracked: list[_TrackingBinaryFile] = []
-
-    def _tracking_open(path: Path, *args: Any, **kwargs: Any) -> Any:
-        handle = original_open(path, *args, **kwargs)
-        if path == set_path:
-            wrapper = _TrackingBinaryFile(handle)
-            tracked.append(wrapper)
-            return wrapper
-        return handle
-
-    monkeypatch.setattr(Path, "open", _tracking_open)
-
-    inspection = inspect_eeglab_set_header(set_path)
+    inspection, bytes_read = _inspect_and_count_reads(set_path, monkeypatch)
 
     assert inspection.bound_known is True
     assert inspection.storage_mode == "embedded"
     assert inspection.source_shape == (4, 100_000)
     assert inspection.source_dtype == "float32"
     assert inspection.sampling_rate_hz == expected_sampling_rate_hz
-    assert len(tracked) == 1
-    assert sum(tracked[0].read_sizes) < set_path.stat().st_size // 4
+    assert bytes_read < set_path.stat().st_size // 4
 
 
 def test_external_nested_arbitrary_fdt_reference_uses_exact_sidecar_size(
@@ -283,7 +233,7 @@ def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from XBrainLab.backend.application.bids_dataset_index import (
+    from XBrainLab.backend.load_data.bids_dataset_index import (
         build_bids_dataset_index,
     )
 
@@ -323,7 +273,7 @@ def test_bids_external_fdt_resolution_uses_index_without_directory_walk(
 def test_nested_bids_eeglab_falls_back_when_parent_index_does_not_own_recording(
     tmp_path: Path,
 ) -> None:
-    from XBrainLab.backend.application.bids_dataset_index import (
+    from XBrainLab.backend.load_data.bids_dataset_index import (
         build_bids_dataset_index,
     )
 

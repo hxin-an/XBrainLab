@@ -13,18 +13,18 @@ import numpy as np
 import pytest
 import torch
 
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.model_base import EEGNet, SCCNet
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.model_base.SCCNet import SCCNet
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    TrainingEvaluation,
-    TrainingOption,
-)
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import TrainRecordKey
-from XBrainLab.backend.training_manager import TrainingManager
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -62,9 +62,9 @@ def _make_tiny_dataset(n_trials=12, n_channels=4, n_samples=168, n_classes=2):
     dataset.test_mask[10:] = True
     dataset.remaining_mask[:] = False
 
-    train = set(dataset.get_training_indices())
-    validation = set(dataset.get_val_indices())
-    test = set(dataset.get_test_indices())
+    train = set(np.flatnonzero(dataset.train_mask))
+    validation = set(np.flatnonzero(dataset.val_mask))
+    test = set(np.flatnonzero(dataset.test_mask))
     assert train.isdisjoint(validation)
     assert train.isdisjoint(test)
     assert validation.isdisjoint(test)
@@ -100,69 +100,16 @@ def _make_option(tmp_path, epoch=1, repeat=1):
 # ---------------------------------------------------------------------------
 
 
-class TestStudyTrainingManagerDelegation:
-    """Verify Study correctly delegates to its TrainingManager."""
-
-    def test_study_has_training_manager(self):
-        study = Study()
-        assert isinstance(study.training_manager, TrainingManager)
-
-    def test_property_delegation(self):
-        """Setting study.trainer = X actually writes to training_manager."""
-        study = Study()
-        sentinel = MagicMock()
-        study.trainer = sentinel
-        assert study.training_manager.trainer is sentinel
-        assert study.trainer is sentinel
-
-    def test_model_holder_property(self):
-        study = Study()
-        holder = ModelHolder(torch.nn.Identity, {})
-        study.model_holder = holder
-        published = study.training_manager.model_holder
-
-        assert published is not None
-        assert published is not holder
-        assert published.target_model is holder.target_model
-        assert published.model_params_map == holder.model_params_map
-        assert published.pretrained_weight_path == holder.pretrained_weight_path
-
-    def test_training_option_property(self, tmp_path):
-        study = Study()
-        opt = _make_option(tmp_path)
-        study.training_option = opt
-        published = study.training_manager.training_option
-
-        assert published is not None
-        assert published is not opt
-        assert published.output_dir == opt.output_dir
-        assert published.optim is opt.optim
-        assert published.optim_params == opt.optim_params
-        assert published.use_cpu is opt.use_cpu
-        assert published.gpu_idx == opt.gpu_idx
-        assert published.epoch == opt.epoch
-        assert published.bs == opt.bs
-        assert published.lr == opt.lr
-        assert published.checkpoint_epoch == opt.checkpoint_epoch
-        assert published.evaluation_option is opt.evaluation_option
-        assert published.repeat_num == opt.repeat_num
-
-    def test_saliency_params_property(self):
-        study = Study()
-        params = {"SmoothGrad": {}}
-        study.saliency_params = params
-        assert study.training_manager.saliency_params == params
-
-
 class TestStudyGeneratePlan:
     """Study.generate_plan passes datasets from DataManager to TrainingManager."""
 
     @pytest.fixture
     def ready_study(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
         return study
 
     def test_generate_plan_creates_trainer(self, ready_study):
@@ -172,22 +119,25 @@ class TestStudyGeneratePlan:
 
     def test_generate_plan_no_datasets_raises(self, tmp_path):
         study = Study()
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
         with pytest.raises(ValueError, match="No valid dataset"):
             study.generate_plan()
 
     def test_generate_plan_no_option_raises(self):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(model_holder=ModelHolder(EEGNet, {}))
         with pytest.raises(ValueError, match="training option"):
             study.generate_plan()
 
     def test_generate_plan_no_model_raises(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path)
+        )
         with pytest.raises(ValueError, match="model holder"):
             study.generate_plan()
 
@@ -205,9 +155,11 @@ class TestStudyTrainCycle:
 
     def test_full_cycle_eegnet(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=2))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=2),
+            model_holder=ModelHolder(EEGNet, {}),
+        )
 
         self._run_training(study)
 
@@ -228,9 +180,11 @@ class TestStudyTrainCycle:
 
     def test_full_cycle_sccnet(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=1))
-        study.set_model_holder(ModelHolder(SCCNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=1),
+            model_holder=ModelHolder(SCCNet, {}),
+        )
 
         self._run_training(study)
 
@@ -239,9 +193,11 @@ class TestStudyTrainCycle:
 
     def test_multi_repeat(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=1, repeat=2))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=1, repeat=2),
+            model_holder=ModelHolder(EEGNet, {}),
+        )
 
         self._run_training(study)
 
@@ -250,9 +206,11 @@ class TestStudyTrainCycle:
 
     def test_multi_datasets(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset(), _make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path, epoch=1))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset(), _make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path, epoch=1),
+            model_holder=ModelHolder(EEGNet, {}),
+        )
 
         self._run_training(study)
 
@@ -267,9 +225,10 @@ class TestAppendPlan:
 
     def test_append_doubles_plans(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset(), _make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset(), _make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
 
         study.generate_plan(force_update=True)
         first_round = study.trainer.get_training_plan_holders()
@@ -296,31 +255,31 @@ class TestCleanCascade:
 
     def test_clean_trainer_clears(self):
         study = Study()
-        study.trainer = MagicMock()
+        study.training_manager.trainer = MagicMock()
         study.clean_trainer(force_update=True)
         assert study.trainer is None
 
     def test_clean_trainer_force_false_raises(self):
         study = Study()
-        study.trainer = MagicMock()
+        study.training_manager.trainer = MagicMock()
         with pytest.raises(ValueError, match="already been done"):
             study.clean_trainer(force_update=False)
 
     def test_clean_datasets_cascades_to_trainer(self):
         study = Study()
-        study.trainer = MagicMock()
+        study.training_manager.trainer = MagicMock()
         study.clean_datasets(force_update=True)
         assert study.trainer is None
 
     def test_clean_raw_data_cascades_to_trainer(self):
         study = Study()
-        study.trainer = MagicMock()
+        study.training_manager.trainer = MagicMock()
         study.clean_raw_data(force_update=True)
         assert study.trainer is None
 
     def test_set_loaded_data_cleans_trainer(self):
         study = Study()
-        study.trainer = MagicMock()
+        study.training_manager.trainer = MagicMock()
         study.set_loaded_data_list([], force_update=True)
         assert study.trainer is None
 
@@ -332,7 +291,7 @@ class TestStopTraining:
         study = Study()
         trainer = MagicMock()
         trainer.stop.return_value = True
-        study.trainer = trainer
+        study.training_manager.trainer = trainer
 
         assert study.stop_training() is True
         trainer.stop.assert_called_once_with(wait_timeout=None)
@@ -350,7 +309,7 @@ class TestIsTraining:
 
     def test_delegates_to_trainer(self):
         study = Study()
-        study.trainer = MagicMock()
+        study.training_manager.trainer = MagicMock()
         study.trainer.is_running.return_value = True
         assert study.is_training() is True
 
@@ -360,9 +319,10 @@ class TestSaliencyPropagation:
 
     def test_propagation_through_study(self, tmp_path):
         study = Study()
-        study.datasets = [_make_tiny_dataset()]
-        study.set_training_option(_make_option(tmp_path))
-        study.set_model_holder(ModelHolder(EEGNet, {}))
+        study.data_manager.datasets = [_make_tiny_dataset()]
+        study.training_manager.apply_configuration(
+            training_option=_make_option(tmp_path), model_holder=ModelHolder(EEGNet, {})
+        )
 
         study.generate_plan(force_update=True)
         params = {
@@ -370,7 +330,7 @@ class TestSaliencyPropagation:
             "SmoothGrad_Squared": {"nt_samples": 5},
             "VarGrad": {"nt_samples": 5},
         }
-        study.set_saliency_params(params)
+        study.visualization_state_service.set_saliency_params(params)
 
         # Saliency params are stored by the retained manager owner.
         assert study.training_manager.get_saliency_params() == params

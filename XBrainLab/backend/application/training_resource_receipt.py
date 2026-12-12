@@ -4,20 +4,17 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from threading import RLock
 from typing import Any
 
 from .commands import TrainCommand
 from .resource_guard import (
-    ResourceConfirmationRequiredError,
     ResourcePreflightResult,
-    enforce_resource_preflight,
+    read_optional_resource_input,
 )
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
-    ResourceReceiptAuthority,
-    ResourceReceiptRecord,
+    PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
@@ -34,20 +31,17 @@ _ARRAY_FINGERPRINT_MAX_DIMENSIONS = 16
 _ARRAY_FINGERPRINT_MAX_TEXT_CHARS = 128
 _UNAVAILABLE_ARRAY_ITEM = object()
 
-_TrainingPreflightReceipt = ResourceReceiptRecord[ResourcePreflightResult]
 
-
-class TrainingResourceReceiptAuthority:
+class TrainingResourceReceiptAuthority(PreflightReceiptAuthority):
     """Issue, validate, and consume backend-owned training receipts."""
 
     def __init__(self) -> None:
-        self._authority = ResourceReceiptAuthority[ResourcePreflightResult](
+        super().__init__(
             command_name="start_training",
             ttl_seconds=TRAINING_PREFLIGHT_RECEIPT_TTL_SECONDS,
             max_receipts=TRAINING_PREFLIGHT_RECEIPT_LIMIT,
             clock=lambda: time.monotonic(),
         )
-        self._lock = RLock()
 
     def annotate(
         self,
@@ -83,92 +77,11 @@ class TrainingResourceReceiptAuthority:
         preflight: ResourcePreflightResult,
     ) -> bool:
         """Return receipt reuse, or raise before any training side effect."""
-        with self._lock:
-            if preflight.blocking:
-                self.discard(command.resource_preflight_token)
-                enforce_resource_preflight(preflight, confirmed=False)
-
-            if not preflight.requires_confirmation:
-                self.discard(command.resource_preflight_token)
-                enforce_resource_preflight(preflight, confirmed=False)
-                return False
-
-            receipt = self._matching(command.resource_preflight_token, preflight)
-            if receipt is not None:
-                if not command.resource_preflight_confirmed:
-                    raise self._confirmation_error(receipt)
-                enforce_resource_preflight(preflight, confirmed=True)
-                # A token authorizes one attempt, including an attempt whose trainer
-                # startup later fails. Consume it before the side-effect boundary.
-                consumed = self._authority.consume(
-                    receipt.challenge.challenge_id,
-                    scope_fingerprint=receipt.challenge.scope_fingerprint,
-                    configuration_fingerprint=(
-                        receipt.challenge.configuration_fingerprint
-                    ),
-                    preflight_fingerprint=receipt.challenge.preflight_fingerprint,
-                )
-                if consumed is None:
-                    fresh = self._issue(preflight)
-                    raise self._confirmation_error(fresh)
-                return True
-
-            if command.resource_preflight_token:
-                self.discard(command.resource_preflight_token)
-                receipt = self._issue(preflight)
-            else:
-                receipt = self._pending(preflight) or self._issue(preflight)
-            raise self._confirmation_error(receipt)
-
-    def discard(self, token: str | None) -> None:
-        """Discard a presented token if it is still stored."""
-        self._authority.discard(token)
-
-    def _matching(
-        self,
-        token: str | None,
-        preflight: ResourcePreflightResult,
-    ) -> _TrainingPreflightReceipt | None:
-        diagnostics = preflight.diagnostics
-        return self._authority.peek(
-            token,
-            scope_fingerprint=str(diagnostics.get("scope_fingerprint") or ""),
-            configuration_fingerprint=str(
-                diagnostics.get("configuration_fingerprint") or ""
-            ),
-            preflight_fingerprint=str(diagnostics.get("preflight_fingerprint") or ""),
-        )
-
-    def _pending(
-        self,
-        preflight: ResourcePreflightResult,
-    ) -> _TrainingPreflightReceipt | None:
-        diagnostics = preflight.diagnostics
-        return self._authority.pending(
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    def _issue(
-        self,
-        preflight: ResourcePreflightResult,
-    ) -> _TrainingPreflightReceipt:
-        diagnostics = preflight.diagnostics
-        return self._authority.issue(
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            payload=preflight,
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    @staticmethod
-    def _confirmation_error(
-        receipt: _TrainingPreflightReceipt,
-    ) -> ResourceConfirmationRequiredError:
-        return ResourceConfirmationRequiredError(
-            receipt.payload,
-            challenge=receipt.challenge,
+        return self.authorize_preflight(
+            preflight,
+            token=command.resource_preflight_token,
+            confirmed=command.resource_preflight_confirmed,
+            reuse_pending=not command.resource_preflight_token,
         )
 
 
@@ -199,16 +112,14 @@ def _configuration_fingerprint(
 
 
 def _dataset_descriptor(dataset: Any, *, index: int) -> dict[str, Any]:
-    epoch_data = _safe_call(dataset, "get_epoch_data")
-    data = _safe_call(epoch_data, "get_data")
-    labels = _safe_call(epoch_data, "get_label_list")
+    epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+    data = read_optional_resource_input(epoch_data, "get_data")
+    labels = read_optional_resource_input(epoch_data, "get_label_list")
     return {
         "index": index,
         "type": _type_name(dataset),
         "object_id": id(dataset),
-        "dataset_id": getattr(dataset, "dataset_id", None),
-        "name": _safe_call(dataset, "get_name"),
-        "selected": getattr(dataset, "is_selected", None),
+        "name": read_optional_resource_input(dataset, "get_name"),
         "revision": _resource_fingerprint_revision(dataset),
         "epoch": {
             "type": _type_name(epoch_data),
@@ -459,16 +370,6 @@ def _preflight_fingerprint(preflight: ResourcePreflightResult) -> str:
             "diagnostics": preflight.diagnostics,
         }
     )
-
-
-def _safe_call(target: Any, method_name: str) -> Any:
-    method = getattr(target, method_name, None)
-    if not callable(method):
-        return None
-    try:
-        return method()
-    except Exception:
-        return None
 
 
 def _safe_int(value: Any) -> int | None:

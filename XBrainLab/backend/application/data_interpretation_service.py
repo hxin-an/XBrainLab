@@ -7,22 +7,75 @@ the command/result envelope and capability gate.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.services.dataset_state_service import DatasetInterpretationPort
+from XBrainLab.backend.dataset.state import DatasetInterpretationPort
+from XBrainLab.backend.load_data import bids_dataset_index as bids_index_module
+from XBrainLab.backend.load_data.applied import (
+    AppliedInterpretation,
+    InterpretationDecision,
+)
+from XBrainLab.backend.load_data.bids_dataset_index import BidsDatasetIndex
+from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
+from XBrainLab.backend.load_data.bids_subject_catalog import (
+    inspect_bids_subject_catalog,
+)
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationCandidate,
+    InterpretationResourceScope,
+    build_interpretation_candidate,
+    resolve_interpretation_resource_scope,
+    selected_eeg_paths,
+)
+from XBrainLab.backend.load_data.content_identity import (
+    assert_review_content_unchanged,
+    identity_paths,
+)
+from XBrainLab.backend.load_data.file_observation import observation_key
+from XBrainLab.backend.load_data.label_resource_reader import (
+    AdmittedLabelResourceReader,
+    LabelResourceSpec,
+)
+from XBrainLab.backend.load_data.path_identity import (
+    CanonicalPathIdentityScope,
+    lexical_path_identity,
+    normalized_path_identity,
+    resolved_path_identity,
+)
+from XBrainLab.backend.load_data.placement import placement_blocked_reasons
+from XBrainLab.backend.load_data.recipe import (
+    IMPORT_RECIPE_MAX_BYTES,
+    ImportRecipeTooLargeError,
+    build_import_recipe,
+    choices_from_import_recipe,
+    load_import_recipe,
+)
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.review import (
+    InterpretationPreview,
+    ValidationDecision,
+    build_interpretation_preview,
+    validate_interpretation_candidate,
+)
+from XBrainLab.backend.load_data.scan import (
+    ScanPreflightScope,
+    ScanResult,
+    discover_explicit_file_preflight_scope,
+    discover_source_preflight_scope,
+    scan_source_path,
+)
+from XBrainLab.backend.utils.filesystem_identity import (
+    filesystem_change_time_ns,
+)
 
-from . import bids_dataset_index as bids_index_module
-from .bids_dataset_index import BidsDatasetIndex
-from .bids_subject_catalog import inspect_bids_subject_catalog
 from .commands import (
     ApplyInterpretationCommand,
     Command,
@@ -31,27 +84,11 @@ from .commands import (
     ReviewInterpretationCommand,
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
+    TableEdit,
     ValidateInterpretationCommand,
-)
-from .data_interpretation import (
-    AppliedInterpretation,
-    InterpretationCandidate,
-    InterpretationDecision,
-    InterpretationPreview,
-    ScanResult,
-    ValidationDecision,
-    build_import_recipe,
-    build_interpretation_candidate,
-    build_interpretation_preview,
-    choices_from_import_recipe,
-    load_import_recipe,
-    resolve_interpretation_resource_scope,
-    scan_source_path,
-    validate_interpretation_candidate,
 )
 from .data_interpretation_apply import DataInterpretationApplyService
 from .data_interpretation_apply_preparation import (
-    ApplicationApplyBoundary,
     InterpretationApplyPlan,
     PipelineStateIdentity,
     PreparedInterpretationApply,
@@ -59,53 +96,21 @@ from .data_interpretation_apply_preparation import (
     assert_source_file_boundaries_current,
     capture_source_file_boundaries,
 )
-from .data_interpretation_bids_resources import BidsEventsJsonReader
-from .data_interpretation_candidate import InterpretationResourceScope
-from .data_interpretation_content_identity import (
-    assert_review_content_unchanged,
-    identity_paths,
-)
 from .data_interpretation_discovery_preparation import (
-    ApplicationDiscoveryBoundary,
     InterpretationDiscoveryPlan,
     PreparedInterpretationDiscovery,
 )
-from .data_interpretation_path_identity import (
-    CanonicalPathIdentityScope,
-    lexical_path_identity,
-    normalized_path_identity,
-    resolved_path_identity,
-)
-from .data_interpretation_placement import placement_blocked_reasons
-from .data_interpretation_recipe import (
-    IMPORT_RECIPE_MAX_BYTES,
-    ImportRecipeTooLargeError,
-)
-from .data_interpretation_resource_reader import AdmittedResourceReader
-from .data_interpretation_resource_receipt import (
-    DataInterpretationResourceReceiptAuthority,
-)
-from .data_interpretation_scan import (
-    ScanPreflightScope,
-    discover_explicit_file_preflight_scope,
-    discover_source_preflight_scope,
-)
 from .data_interpretation_state import (
     DataInterpretationSessionState,
+    InterpretationSessionCheckpoint,
     StagedInterpretationSessionState,
-    TableEdit,
 )
 from .errors import (
     ApplicationError,
     ConfirmationRequiredError,
     PreconditionError,
-    map_exception,
 )
-from .label_resource_admission import (
-    AdmittedLabelResourceSession,
-    LabelResourceSpec,
-    session_from_resource_preflight,
-)
+from .label_resource_admission import admit_label_resources
 from .owned_work import owned_work_checkpoint, owned_work_commit_boundary
 from .pipeline_transaction import PipelineStateTransaction
 from .resource_guard import (
@@ -120,15 +125,14 @@ from .resource_guard import (
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
+    PreflightReceiptAuthority,
     ResourceReceiptAuthority,
     ResourceReceiptRecord,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
-from .results import ErrorType
-from .state import InterpretationStateSnapshot
-
-HandlerResult = str | tuple[str, dict[str, Any]]
+from .results import ErrorType, HandlerResult
+from .state import InterpretationStateSnapshot, PreparedCommandBoundary
 
 IMPORT_PREFLIGHT_RECEIPT_TTL_SECONDS = DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS
 IMPORT_PREFLIGHT_RECEIPT_LIMIT = DEFAULT_RESOURCE_RECEIPT_LIMIT
@@ -187,46 +191,6 @@ class _PreviewResourceAdmission:
         return diagnostics
 
 
-@dataclass(frozen=True)
-class _PreparedSourceScan:
-    """One detached scan plus the public result emitted after publication."""
-
-    scan: ScanResult | None
-    result: HandlerResult
-
-
-@dataclass(frozen=True)
-class _PreparedInterpretationReview:
-    """One complete detached review ready for a single state publication."""
-
-    scan: ScanResult
-    candidate: InterpretationCandidate
-    preview: InterpretationPreview
-    decision: ValidationDecision
-    result: HandlerResult
-
-
-@dataclass(frozen=True)
-class _PreparedInterpretationPreview:
-    """One detached candidate/preview and any materialized source replacement."""
-
-    scan: ScanResult
-    replace_scan: bool
-    preserve_discovery_scan: bool
-    candidate: InterpretationCandidate
-    preview: InterpretationPreview
-    result: HandlerResult
-
-
-@dataclass(frozen=True)
-class _PreparedInterpretationValidation:
-    """One detached freshness decision ready for guarded state publication."""
-
-    candidate_id: str
-    decision: ValidationDecision
-    result: HandlerResult
-
-
 class DataInterpretationCommandService:
     """Handle Data Interpretation commands and related recipe state."""
 
@@ -243,11 +207,6 @@ class DataInterpretationCommandService:
         self.state = DataInterpretationSessionState(
             data_filepath=self._data_filepath,
         )
-        self.apply_service = DataInterpretationApplyService(
-            self.dataset,
-            data_filepath=self._data_filepath,
-            record_label_import=self.state.record_label_import_for_recipe,
-        )
         self._import_preflight_receipts = ResourceReceiptAuthority[
             ResourcePreflightResult
         ](
@@ -256,14 +215,17 @@ class DataInterpretationCommandService:
             max_receipts=IMPORT_PREFLIGHT_RECEIPT_LIMIT,
             clock=lambda: time.monotonic(),
         )
-        self._preview_preflight_receipts = DataInterpretationResourceReceiptAuthority(
+        self._preview_preflight_receipts = PreflightReceiptAuthority(
             command_name="preview_interpretation",
+            clock=lambda: time.monotonic(),
         )
-        self._review_preflight_receipts = DataInterpretationResourceReceiptAuthority(
+        self._review_preflight_receipts = PreflightReceiptAuthority(
             command_name="review_interpretation",
+            clock=lambda: time.monotonic(),
         )
-        self._reload_preflight_receipts = DataInterpretationResourceReceiptAuthority(
+        self._reload_preflight_receipts = PreflightReceiptAuthority(
             command_name="reload_interpretation_recipe",
+            clock=lambda: time.monotonic(),
         )
         self._safe_preview_admissions: dict[
             tuple[str, str, tuple[str, ...]],
@@ -280,7 +242,7 @@ class DataInterpretationCommandService:
             | ValidateInterpretationCommand
         ),
         *,
-        application_boundary: ApplicationDiscoveryBoundary,
+        application_boundary: PreparedCommandBoundary,
     ) -> InterpretationDiscoveryPlan:
         """Capture immutable review state before detached filesystem work."""
         owned_work_checkpoint("Preparing selected EEG data")
@@ -305,24 +267,17 @@ class DataInterpretationCommandService:
             raise TypeError("plan must be InterpretationDiscoveryPlan")
         detached = self._detached_discovery_service(plan)
         if isinstance(plan.command, ScanSourceCommand):
-            prepared = detached._prepare_scan_source(plan.command)
-            detached._record_prepared_scan(prepared)
-            handler_result = prepared.result
+            message, diagnostics = detached._prepare_scan_source(plan.command)
         elif isinstance(plan.command, ReviewInterpretationCommand):
-            prepared_review = detached._prepare_review_interpretation(plan.command)
-            detached._record_prepared_review(prepared_review)
-            handler_result = prepared_review.result
+            message, diagnostics = detached._prepare_review_interpretation(plan.command)
         elif isinstance(plan.command, PreviewInterpretationCommand):
-            prepared_preview = detached._prepare_preview_interpretation(plan.command)
-            detached._record_prepared_preview(prepared_preview)
-            handler_result = prepared_preview.result
-        else:
-            prepared_validation = detached._prepare_validate_interpretation(
+            message, diagnostics = detached._prepare_preview_interpretation(
                 plan.command
             )
-            detached._record_prepared_validation(prepared_validation)
-            handler_result = prepared_validation.result
-        message, diagnostics = self._normalize_handler_result(handler_result)
+        else:
+            message, diagnostics = detached._prepare_validate_interpretation(
+                plan.command
+            )
         prepared = PreparedInterpretationDiscovery.create(
             plan=plan,
             staged_state=StagedInterpretationSessionState(
@@ -392,28 +347,11 @@ class DataInterpretationCommandService:
         detached._bids_dataset_indexes = dict(plan.bids_dataset_indexes)
         return detached
 
-    @staticmethod
-    def _normalize_handler_result(
-        value: HandlerResult,
-    ) -> tuple[str, dict[str, Any]]:
-        if isinstance(value, tuple):
-            return str(value[0]), dict(value[1])
-        return str(value), {}
-
-    def handle_scan_source(self, command: Command) -> HandlerResult:
-        """Scan a file, folder, BIDS root, device export, or recipe source."""
-        if not isinstance(command, ScanSourceCommand):
-            raise TypeError("Invalid command for scan_source")
-        prepared = self._prepare_scan_source(command)
-        owned_work_commit_boundary("Publishing source scan")
-        self._record_prepared_scan(prepared)
-        return prepared.result
-
     def _prepare_scan_source(
         self,
         command: ScanSourceCommand,
-    ) -> _PreparedSourceScan:
-        """Discover one source without publishing its interpretation state."""
+    ) -> tuple[str, dict[str, Any]]:
+        """Discover a source in the detached interpretation session."""
         if command.catalog_only:
             source_hint = str(command.source_hint).strip().casefold()
             if source_hint not in {"auto", "bids"}:
@@ -426,15 +364,12 @@ class DataInterpretationCommandService:
                     command.source_path,
                     bids_index=bids_index,
                 )
-                return _PreparedSourceScan(
-                    scan=None,
-                    result=(
-                        f"Found {catalog['subject_count']} BIDS subject(s).",
-                        {
-                            "payload_type": "bids_subject_catalog",
-                            "bids_subject_catalog": catalog,
-                        },
-                    ),
+                return (
+                    f"Found {catalog['subject_count']} BIDS subject(s).",
+                    {
+                        "payload_type": "bids_subject_catalog",
+                        "bids_subject_catalog": catalog,
+                    },
                 )
 
             scope = discover_source_preflight_scope(
@@ -456,12 +391,9 @@ class DataInterpretationCommandService:
                     bids_index=scope.bids_index,
                 )
                 diagnostics["bids_subject_catalog"] = catalog
-            return _PreparedSourceScan(
-                scan=None,
-                result=(
-                    f"Detected {scope.source_kind} EEG source.",
-                    diagnostics,
-                ),
+            return (
+                f"Detected {scope.source_kind} EEG source.",
+                diagnostics,
             )
         scan_id = self.state.next_id("scan")
         scope = discover_source_preflight_scope(
@@ -525,35 +457,20 @@ class DataInterpretationCommandService:
                 ),
                 preview_admission,
             )
-        return _PreparedSourceScan(
-            scan=scan,
-            result=(
-                f"Scanned source and found {len(scan.eeg_files)} EEG file(s).",
-                {
-                    "payload_type": "scan_result",
-                    "scan_result": scan.to_dict(),
-                },
-            ),
+        self.state.record_scan(scan)
+        return (
+            f"Scanned source and found {len(scan.eeg_files)} EEG file(s).",
+            {
+                "payload_type": "scan_result",
+                "scan_result": scan.to_dict(),
+            },
         )
-
-    def _record_prepared_scan(self, prepared: _PreparedSourceScan) -> None:
-        if prepared.scan is not None:
-            self.state.record_scan(prepared.scan)
-
-    def handle_review_interpretation(self, command: Command) -> HandlerResult:
-        """Scan, preview, and validate one Data Interpretation candidate."""
-        if not isinstance(command, ReviewInterpretationCommand):
-            raise TypeError("Invalid command for review_interpretation")
-        prepared = self._prepare_review_interpretation(command)
-        owned_work_commit_boundary("Publishing interpretation review")
-        self._record_prepared_review(prepared)
-        return prepared.result
 
     def _prepare_review_interpretation(
         self,
         command: ReviewInterpretationCommand,
-    ) -> _PreparedInterpretationReview:
-        """Build and validate a review without publishing session records."""
+    ) -> tuple[str, dict[str, Any]]:
+        """Build and validate a review in the detached session."""
         scan, admission = self._scan_after_resource_preflight(
             scan_id=None,
             source_path=command.source_path,
@@ -565,91 +482,51 @@ class DataInterpretationCommandService:
             receipt_authority=self._review_preflight_receipts,
             configuration_scope={"choices": command.choices},
         )
-        candidate_id = self.state.next_id("candidate")
-        preview_id = self.state.next_id("preview")
-        owned_work_checkpoint("Preparing interpretation candidate")
-        candidate = build_interpretation_candidate(
-            candidate_id=candidate_id,
-            scan=scan,
-            choices=command.choices,
-            known_label_carriers=admission.known_label_carriers,
-            bids_events_json_reader=admission.bids_events_json_reader,
-            resource_reader=admission.resource_reader,
-            resource_scope=admission.resource_scope,
-            admitted_content_identities=admission.reusable_content_identities,
-        )
-        self._remember_safe_apply_resource_admission(candidate, admission)
-        preview = build_interpretation_preview(
-            preview_id=preview_id,
-            candidate=candidate,
-            scan=scan,
-            resource_preflight=admission.to_diagnostics(),
-        )
+        candidate, preview = self._build_candidate_preview(scan, command, admission)
         # Candidate construction just bound the exact admitted carrier content.
         # Explicit Validate and Apply commands perform the later freshness checks.
         decision = validate_interpretation_candidate(
             candidate,
             recheck_content_identity=False,
         )
-        return _PreparedInterpretationReview(
-            scan=scan,
-            candidate=candidate,
-            preview=preview,
-            decision=decision,
-            result=(
-                f"Interpretation review: {decision.decision}.",
-                {
-                    "payload_type": "interpretation_review",
-                    "scan_result": scan.to_dict(),
-                    "candidate": candidate.to_public_dict(),
-                    "preview": preview.to_dict(),
-                    "validation_decision": decision.to_dict(),
-                    "resource_preflight": admission.to_diagnostics(),
-                },
-            ),
+        self.state.record_scan(scan)
+        self.state.record_preview(candidate, preview)
+        self.state.record_validation(candidate.candidate_id, decision)
+        return (
+            f"Interpretation review: {decision.decision}.",
+            {
+                "payload_type": "interpretation_review",
+                "scan_result": scan.to_dict(),
+                "candidate": candidate.to_public_dict(),
+                "preview": preview.to_dict(),
+                "validation_decision": decision.to_dict(),
+                "resource_preflight": admission.to_diagnostics(),
+            },
         )
-
-    def _record_prepared_review(
-        self,
-        prepared: _PreparedInterpretationReview,
-    ) -> None:
-        self.state.record_scan(prepared.scan)
-        self.state.record_preview(prepared.candidate, prepared.preview)
-        self.state.record_validation(
-            prepared.candidate.candidate_id,
-            prepared.decision,
-        )
-
-    def handle_preview_interpretation(self, command: Command) -> HandlerResult:
-        """Build a reviewable interpretation candidate and preview."""
-        if not isinstance(command, PreviewInterpretationCommand):
-            raise TypeError("Invalid command for preview_interpretation")
-        prepared = self._prepare_preview_interpretation(command)
-        owned_work_commit_boundary("Publishing interpretation preview")
-        self._record_prepared_preview(prepared)
-        return prepared.result
 
     def _prepare_preview_interpretation(
         self,
         command: PreviewInterpretationCommand,
-    ) -> _PreparedInterpretationPreview:
-        """Build one preview without publishing candidate/session records."""
+    ) -> tuple[str, dict[str, Any]]:
+        """Build one preview in the detached session."""
         scan = self.state.resolve_scan(command.scan_id)
         replace_scan = False
         preserve_discovery_scan = False
-        selected_eeg_files = self._explicit_selected_eeg_files(command.choices)
+        selected_eeg_files = {
+            str(Path(path).expanduser().resolve(strict=False))
+            for path in selected_eeg_paths(command.choices).values()
+        }
         scanned_eeg_files = {
             str(Path(path).expanduser().resolve(strict=False))
-            for path in list(getattr(scan, "eeg_files", []) or [])
+            for path in scan.eeg_files
         }
-        selected_scope_changed = any(
-            str(Path(path).expanduser().resolve(strict=False)) not in scanned_eeg_files
-            for path in selected_eeg_files
-        )
+        selected_scope_changed = not selected_eeg_files.issubset(scanned_eeg_files)
         if not bool(scan.bids.get("metadata_materialized")) or selected_scope_changed:
-            preserve_discovery_scan = self._preview_narrows_discovered_scope(
-                scan,
-                command.choices,
+            # Keep discovery available when the preview selects a subset.
+            preserve_discovery_scan = bool(
+                selected_eeg_files
+                and scanned_eeg_files
+                and selected_eeg_files != scanned_eeg_files
             )
             cached_materialization = self._materialize_cached_bids_scan(
                 scan=scan,
@@ -680,8 +557,30 @@ class DataInterpretationCommandService:
                 configuration_scope={"choices": command.choices},
                 receipt_candidate_id=scan.scan_id,
             )
+        candidate, preview = self._build_candidate_preview(scan, command, admission)
+        if replace_scan and not preserve_discovery_scan:
+            self.state.record_scan(scan)
+        self.state.record_preview(candidate, preview)
+        return (
+            "Interpretation preview ready.",
+            {
+                "payload_type": "interpretation_preview",
+                "candidate": candidate.to_public_dict(),
+                "preview": preview.to_dict(),
+                "resource_preflight": admission.to_diagnostics(),
+            },
+        )
+
+    def _build_candidate_preview(
+        self,
+        scan: ScanResult,
+        command: ReviewInterpretationCommand | PreviewInterpretationCommand,
+        admission: _PreviewResourceAdmission,
+    ) -> tuple[InterpretationCandidate, InterpretationPreview]:
         candidate_id = self.state.next_id("candidate")
         preview_id = self.state.next_id("preview")
+        if isinstance(command, ReviewInterpretationCommand):
+            owned_work_checkpoint("Preparing interpretation candidate")
         candidate = build_interpretation_candidate(
             candidate_id=candidate_id,
             scan=scan,
@@ -699,45 +598,13 @@ class DataInterpretationCommandService:
             scan=scan,
             resource_preflight=admission.to_diagnostics(),
         )
-        return _PreparedInterpretationPreview(
-            scan=scan,
-            replace_scan=replace_scan,
-            preserve_discovery_scan=preserve_discovery_scan,
-            candidate=candidate,
-            preview=preview,
-            result=(
-                "Interpretation preview ready.",
-                {
-                    "payload_type": "interpretation_preview",
-                    "candidate": candidate.to_public_dict(),
-                    "preview": preview.to_dict(),
-                    "resource_preflight": admission.to_diagnostics(),
-                },
-            ),
-        )
-
-    def _record_prepared_preview(
-        self,
-        prepared: _PreparedInterpretationPreview,
-    ) -> None:
-        if prepared.replace_scan and not prepared.preserve_discovery_scan:
-            self.state.record_scan(prepared.scan)
-        self.state.record_preview(prepared.candidate, prepared.preview)
-
-    def handle_validate_interpretation(self, command: Command) -> HandlerResult:
-        """Validate an interpretation candidate against review boundaries."""
-        if not isinstance(command, ValidateInterpretationCommand):
-            raise TypeError("Invalid command for validate_interpretation")
-        prepared = self._prepare_validate_interpretation(command)
-        owned_work_commit_boundary("Publishing interpretation validation")
-        self._record_prepared_validation(prepared)
-        return prepared.result
+        return candidate, preview
 
     def _prepare_validate_interpretation(
         self,
         command: ValidateInterpretationCommand,
-    ) -> _PreparedInterpretationValidation:
-        """Recheck reviewed content without publishing the decision."""
+    ) -> tuple[str, dict[str, Any]]:
+        """Recheck reviewed content in the detached session."""
         candidate = self.state.resolve_candidate(command.candidate_id)
         if bids_index_reason := self._reviewed_bids_index_change_reason(candidate):
             candidate = replace(
@@ -745,35 +612,26 @@ class DataInterpretationCommandService:
                 blocked_reasons=[*candidate.blocked_reasons, bids_index_reason],
             )
         decision = validate_interpretation_candidate(candidate)
-        return _PreparedInterpretationValidation(
-            candidate_id=candidate.candidate_id,
-            decision=decision,
-            result=(
-                f"Interpretation validation: {decision.decision}.",
-                {
-                    "payload_type": "validation_decision",
-                    "validation_decision": decision.to_dict(),
-                },
-            ),
+        self.state.record_validation(candidate.candidate_id, decision)
+        return (
+            f"Interpretation validation: {decision.decision}.",
+            {
+                "payload_type": "validation_decision",
+                "validation_decision": decision.to_dict(),
+            },
         )
-
-    def _record_prepared_validation(
-        self,
-        prepared: _PreparedInterpretationValidation,
-    ) -> None:
-        self.state.record_validation(prepared.candidate_id, prepared.decision)
 
     def begin_apply_interpretation(
         self,
         command: ApplyInterpretationCommand,
         *,
-        application_boundary: ApplicationApplyBoundary,
+        application_boundary: PreparedCommandBoundary,
     ) -> InterpretationApplyPlan:
         """Capture a short immutable admission before detached materialization."""
         if not isinstance(command, ApplyInterpretationCommand):
             raise TypeError("Invalid command for apply_interpretation")
-        if not isinstance(application_boundary, ApplicationApplyBoundary):
-            raise TypeError("application_boundary must be an ApplicationApplyBoundary")
+        if not isinstance(application_boundary, PreparedCommandBoundary):
+            raise TypeError("application_boundary must be a PreparedCommandBoundary")
         if self._pipeline_transaction is None:
             raise RuntimeError(
                 "Interpretation apply preparation requires a pipeline transaction."
@@ -837,92 +695,107 @@ class DataInterpretationCommandService:
             preflight,
         )
         self._ensure_apply_session_is_current(plan)
-        prepared_dataset = self.dataset.prepare_replacement_import(
-            candidate.selected_eeg_files
-        )
-        expected_count = len(candidate.selected_eeg_files)
-        if prepared_dataset.errors or prepared_dataset.success_count != expected_count:
-            errors = list(prepared_dataset.errors)
-            raise ApplicationError(
-                message=(
-                    "Failed to apply interpretation without changing the active "
-                    f"dataset: loaded {prepared_dataset.success_count}/"
-                    f"{expected_count} file(s)"
-                    + (f"; errors: {errors}" if errors else ".")
+        with ExitStack() as parents:
+            try:
+                source_files, ensure_current = capture_source_file_boundaries(
+                    candidate.content_identity, parents
+                )
+            except PreconditionError:
+                # Preserve actionable missing or resized input diagnostics.
+                self._reviewed_content_identity(candidate)
+                raise
+            prepared_dataset = self.dataset.prepare_replacement_import(
+                candidate.selected_eeg_files
+            )
+            expected_count = len(candidate.selected_eeg_files)
+            if (
+                prepared_dataset.errors
+                or prepared_dataset.success_count != expected_count
+            ):
+                errors = list(prepared_dataset.errors)
+                raise ApplicationError(
+                    message=(
+                        "Failed to apply interpretation without changing the active "
+                        f"dataset: loaded {prepared_dataset.success_count}/"
+                        f"{expected_count} file(s)"
+                        + (f"; errors: {errors}" if errors else ".")
+                    ),
+                    error_type=ErrorType.RUNTIME,
+                    recoverable=True,
+                    diagnostics={
+                        "errors": errors,
+                        "success_count": prepared_dataset.success_count,
+                        "expected_count": expected_count,
+                        "state_preserved": True,
+                    },
+                )
+
+            detached_apply = DataInterpretationApplyService(
+                prepared_dataset.loaded_data,
+                data_filepath=self._data_filepath,
+                record_label_import=detached_state.record_label_import_for_recipe,
+            )
+            loaded_files = [
+                self._data_filepath(data) for data in prepared_dataset.loaded_data
+            ]
+            owned_work_checkpoint("Binding reviewed source identity")
+            source_identity_apply = detached_apply.bind_source_content_identity(
+                candidate
+            )
+            owned_work_checkpoint("Applying reviewed channel metadata")
+            channels_apply = detached_apply.apply_bids_channels(candidate)
+            owned_work_checkpoint("Recording interpreted dataset state")
+            interpretation_id = detached_state.next_id("interpretation")
+            applied = self._build_applied_interpretation(
+                interpretation_id=interpretation_id,
+                candidate=candidate,
+                decision=decision,
+                loaded_files=loaded_files,
+            )
+            detached_state.record_applied(applied)
+            owned_work_checkpoint("Applying reviewed recording metadata")
+            metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
+                candidate
+            )
+            owned_work_checkpoint("Applying reviewed label carriers")
+            label_apply = detached_apply.apply_label_carriers(
+                candidate,
+                label_resources,
+                recheck_content_identity=False,
+            )
+            if self._label_apply_blocks_interpretation(candidate, label_apply):
+                # Normal two-phase Apply performs one final full identity pass after
+                # detached preparation.  A changed label payload can fail semantic
+                # materialization before that pass, so classify that failure against
+                # the reviewed bytes now rather than misreporting changed content as
+                # invalid user choices.  This branch is terminal and therefore still
+                # performs exactly one full identity check for the attempt.
+                self._reviewed_content_identity(candidate)
+            owned_work_checkpoint("Recording reviewed epoch hints")
+            internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
+            self._ensure_label_apply_succeeded(candidate, label_apply)
+            owned_work_checkpoint("Interpretation apply prepared")
+            prepared = PreparedInterpretationApply(
+                plan=plan,
+                dataset=prepared_dataset,
+                candidate=candidate,
+                decision=decision,
+                staged_state=StagedInterpretationSessionState(
+                    detached_state.stage_session_state()
                 ),
-                error_type=ErrorType.RUNTIME,
-                recoverable=True,
-                diagnostics={
-                    "errors": errors,
-                    "success_count": prepared_dataset.success_count,
-                    "expected_count": expected_count,
-                    "state_preserved": True,
-                },
+                resource_preflight=preflight,
+                resource_preflight_receipt_reused=receipt_reused,
+                source_files=source_files,
+                source_identity_apply=tuple(deepcopy(source_identity_apply)),
+                channels_apply=tuple(deepcopy(channels_apply)),
+                metadata_apply=tuple(deepcopy(metadata_apply)),
+                label_apply=deepcopy(label_apply),
+                internal_epoch_hints=tuple(deepcopy(internal_epoch_hints)),
             )
 
-        detached_dataset = self.dataset.detached_interpretation_service(
-            prepared_dataset
-        )
-        detached_apply = self.apply_service.detached_copy(
-            detached_dataset,
-            record_label_import=detached_state.record_label_import_for_recipe,
-        )
-        loaded_files = [
-            self._data_filepath(data) for data in prepared_dataset.loaded_data
-        ]
-        owned_work_checkpoint("Binding reviewed source identity")
-        source_identity_apply = detached_apply.bind_source_content_identity(candidate)
-        owned_work_checkpoint("Applying reviewed channel metadata")
-        channels_apply = detached_apply.apply_bids_channels(candidate)
-        owned_work_checkpoint("Recording interpreted dataset state")
-        interpretation_id = detached_state.next_id("interpretation")
-        applied = self._build_applied_interpretation(
-            interpretation_id=interpretation_id,
-            candidate=candidate,
-            decision=decision,
-            loaded_files=loaded_files,
-        )
-        detached_state.record_applied(applied)
-        owned_work_checkpoint("Applying reviewed recording metadata")
-        metadata_apply = detached_apply.apply_candidate_metadata_to_loaded_data(
-            candidate
-        )
-        owned_work_checkpoint("Applying reviewed label carriers")
-        label_apply = detached_apply.apply_label_carriers(
-            candidate,
-            label_resources,
-            recheck_content_identity=False,
-        )
-        if self._label_apply_blocks_interpretation(candidate, label_apply):
-            # Normal two-phase Apply performs one final full identity pass after
-            # detached preparation.  A changed label payload can fail semantic
-            # materialization before that pass, so classify that failure against
-            # the reviewed bytes now rather than misreporting changed content as
-            # invalid user choices.  This branch is terminal and therefore still
-            # performs exactly one full identity check for the attempt.
-            self._reviewed_content_identity(candidate)
-        owned_work_checkpoint("Recording reviewed epoch hints")
-        internal_epoch_hints = detached_apply.record_internal_epoch_hints(candidate)
-        self._ensure_label_apply_succeeded(candidate, label_apply)
-        owned_work_checkpoint("Interpretation apply prepared")
-        return PreparedInterpretationApply(
-            plan=plan,
-            dataset=prepared_dataset,
-            candidate=candidate,
-            decision=decision,
-            staged_state=StagedInterpretationSessionState(
-                detached_state.stage_session_state()
-            ),
-            resource_preflight=preflight,
-            resource_preflight_receipt_reused=receipt_reused,
-            label_resources=label_resources,
-            source_files=(),
-            source_identity_apply=tuple(deepcopy(source_identity_apply)),
-            channels_apply=tuple(deepcopy(channels_apply)),
-            metadata_apply=tuple(deepcopy(metadata_apply)),
-            label_apply=deepcopy(label_apply),
-            internal_epoch_hints=tuple(deepcopy(internal_epoch_hints)),
-        )
+            verified = self.verify_prepared_apply_content(prepared)
+            ensure_current()
+            return verified
 
     def verify_prepared_apply_content(
         self,
@@ -932,12 +805,10 @@ class DataInterpretationCommandService:
         if not isinstance(prepared, PreparedInterpretationApply):
             raise TypeError("prepared must be a PreparedInterpretationApply")
         owned_work_checkpoint("Verifying prepared import content")
-        observed_identity = self._reviewed_content_identity(
-            prepared.candidate,
-        )
+        observed_identity = self._reviewed_content_identity(prepared.candidate)
+        assert_source_content_boundaries_match(observed_identity, prepared.source_files)
         return replace(
-            prepared,
-            source_files=capture_source_file_boundaries(observed_identity),
+            prepared, verified_scope_sha256=observed_identity["scope_sha256"]
         )
 
     def commit_prepared_apply_interpretation(
@@ -961,6 +832,7 @@ class DataInterpretationCommandService:
             candidate != prepared.candidate
             or decision != prepared.decision
             or current_scope_sha256 != plan.content_scope_sha256
+            or current_scope_sha256 != prepared.verified_scope_sha256
             or not self.state.session_identity_is_current(plan.interpretation_identity)
             or PipelineStateIdentity.from_snapshot(current_pipeline)
             != plan.pipeline_identity
@@ -981,78 +853,26 @@ class DataInterpretationCommandService:
         )
         assert_source_file_boundaries_current(prepared.source_files)
         owned_work_commit_boundary("Committing interpreted dataset")
-        rollback_state = StagedInterpretationSessionState(
-            self.state.stage_session_state()
-        )
+        rollback_state: InterpretationSessionCheckpoint | None = None
 
         def publish() -> None:
+            nonlocal rollback_state
             self.dataset.commit_prepared_import(prepared.dataset)
-            self.state.publish_staged_session_state(prepared.take_staged_state())
-
-        try:
-            trainer_retired = transaction.commit_pipeline_replacement(
-                plan.training,
-                publish=publish,
+            rollback_state = self.state.publish_staged_session_state(
+                prepared.take_staged_state()
             )
-        except BaseException as exc:
-            if isinstance(exc, Exception) and self._is_stale_pipeline_boundary_error(
-                exc
-            ):
-                raise
-            if not isinstance(exc, Exception):
 
-                def restore_without_replacing_control_flow(
-                    restore: Callable[[], None],
-                ) -> None:
-                    with contextlib.suppress(BaseException):
-                        restore()
+        def restore_session() -> None:
+            if rollback_state is not None:
+                self.state.publish_staged_session_state(rollback_state)
 
-                restore_without_replacing_control_flow(
-                    lambda: transaction.restore_training_startup_snapshot(
-                        plan.training_startup_snapshot,
-                    )
-                )
-                restore_without_replacing_control_flow(
-                    lambda: self.state.publish_staged_session_state(
-                        rollback_state.take()
-                    )
-                )
-                restore_without_replacing_control_flow(
-                    lambda: transaction.restore(plan.pipeline_snapshot)
-                )
-                raise
-            rollback_errors: list[str] = []
-
-            def restore_or_record(restore: Callable[[], None]) -> None:
-                try:
-                    restore()
-                except Exception as rollback_exc:
-                    rollback_errors.append(map_exception(rollback_exc).message)
-
-            restore_or_record(
-                lambda: transaction.restore_training_startup_snapshot(
-                    plan.training_startup_snapshot,
-                )
-            )
-            restore_or_record(
-                lambda: self.state.publish_staged_session_state(rollback_state.take())
-            )
-            restore_or_record(lambda: transaction.restore(plan.pipeline_snapshot))
-            if rollback_errors:
-                mapped = map_exception(exc)
-                raise ApplicationError(
-                    message=mapped.message,
-                    error_type=mapped.error_type,
-                    recoverable=mapped.recoverable,
-                    diagnostics={
-                        **mapped.diagnostics,
-                        "state_preserved": False,
-                        "rollback_failed": True,
-                        "rollback_errors": rollback_errors,
-                    },
-                ) from exc
-            raise
-
+        trainer_retired = transaction.commit_pipeline_replacement(
+            plan.training,
+            publish=publish,
+            training_snapshot=plan.training_startup_snapshot,
+            pipeline_snapshot=plan.pipeline_snapshot,
+            restore_session=restore_session,
+        )
         applied_payload = self.state.resolve_applied_interpretation().to_dict()
         label_message = ""
         if prepared.label_apply.get("status") == "applied":
@@ -1091,15 +911,6 @@ class DataInterpretationCommandService:
                     ),
                 },
             },
-        )
-
-    @staticmethod
-    def _is_stale_pipeline_boundary_error(exc: Exception) -> bool:
-        if isinstance(exc, StaleTrainingPipelineMutationError):
-            return True
-        return bool(
-            isinstance(exc, PreconditionError)
-            and exc.diagnostics.get("code") == "training_pipeline_boundary_changed"
         )
 
     def _ensure_apply_session_is_current(
@@ -1168,7 +979,7 @@ class DataInterpretationCommandService:
     def _admitted_reviewed_label_resources(
         candidate: InterpretationCandidate,
         preflight: ResourcePreflightResult,
-    ) -> AdmittedLabelResourceSession | None:
+    ) -> AdmittedLabelResourceReader | None:
         specs: list[LabelResourceSpec] = []
         for plan in candidate.label_carrier_plan:
             path = str(plan.get("path") or "").strip()
@@ -1201,7 +1012,7 @@ class DataInterpretationCommandService:
             )
         if not specs:
             return None
-        return session_from_resource_preflight(specs, preflight)
+        return admit_label_resources(specs, preflight)
 
     def _resolve_apply_resource_preflight(
         self,
@@ -1371,7 +1182,7 @@ class DataInterpretationCommandService:
         choices: dict[str, Any],
         confirmed: bool,
         token: str | None,
-        receipt_authority: DataInterpretationResourceReceiptAuthority,
+        receipt_authority: PreflightReceiptAuthority,
         configuration_scope: dict[str, Any],
         receipt_candidate_id: str | None = None,
         additional_paths: list[str] | None = None,
@@ -1427,14 +1238,17 @@ class DataInterpretationCommandService:
                 }
             )
         )
-        receipt_reused = receipt_authority.authorize(
+        receipt_reused = receipt_authority.authorize_preflight(
+            preflight,
             confirmed=confirmed,
             token=token,
-            preflight=preflight,
-            scope_fingerprint=scope_fingerprint,
-            configuration_fingerprint=configuration_fingerprint,
-            preflight_fingerprint=preflight_fingerprint,
+            reuse_pending=not confirmed,
             candidate_id=receipt_candidate_id,
+            fingerprints={
+                "scope_fingerprint": scope_fingerprint,
+                "configuration_fingerprint": configuration_fingerprint,
+                "preflight_fingerprint": preflight_fingerprint,
+            },
         )
         if cached_admission is not None:
             return replace(
@@ -1476,7 +1290,7 @@ class DataInterpretationCommandService:
     @staticmethod
     def _preview_admission_cache_key(
         *,
-        receipt_authority: DataInterpretationResourceReceiptAuthority,
+        receipt_authority: PreflightReceiptAuthority,
         scan: Any,
         resource_paths: list[str],
     ) -> tuple[str, str, tuple[str, ...]]:
@@ -1694,13 +1508,13 @@ class DataInterpretationCommandService:
         choices: dict[str, Any],
         confirmed: bool,
         token: str | None,
-        receipt_authority: DataInterpretationResourceReceiptAuthority,
+        receipt_authority: PreflightReceiptAuthority,
         configuration_scope: dict[str, Any],
         receipt_candidate_id: str | None = None,
         additional_admission_paths: list[str] | None = None,
     ) -> tuple[Any, _PreviewResourceAdmission]:
         """Admit scan payloads and metadata before BIDS tables are parsed."""
-        selected_eeg_files = self._explicit_selected_eeg_files(choices)
+        selected_eeg_files = list(selected_eeg_paths(choices).values())
         if str(source_hint).strip().lower() == "file" and selected_eeg_files:
             scope = discover_explicit_file_preflight_scope(
                 source_path=source_path,
@@ -1774,51 +1588,11 @@ class DataInterpretationCommandService:
         return scan, materialized_admission
 
     @staticmethod
-    def _explicit_selected_eeg_files(choices: dict[str, Any]) -> list[str]:
-        """Return selected EEG paths after applying an optional recipe remap."""
-        raw_selected = choices.get(
-            "eeg_files",
-            choices.get("selected_eeg_files", []),
-        )
-        if not isinstance(raw_selected, (list, tuple)):
-            return []
-        raw_remap = choices.get("eeg_file_remap")
-        remap = raw_remap if isinstance(raw_remap, dict) else {}
-        selected: list[str] = []
-        for value in raw_selected:
-            source = str(value).strip()
-            if not source:
-                continue
-            target = str(remap.get(source, source)).strip()
-            if target and target not in selected:
-                selected.append(target)
-        return selected
-
-    @staticmethod
     def _selected_bids_subjects(choices: dict[str, Any]) -> list[str]:
         raw_subjects = choices.get("selected_bids_subjects", [])
         if not isinstance(raw_subjects, (list, tuple)):
             return []
         return [str(value).strip() for value in raw_subjects if str(value).strip()]
-
-    @classmethod
-    def _preview_narrows_discovered_scope(
-        cls,
-        scan: Any,
-        choices: dict[str, Any],
-    ) -> bool:
-        """Keep the full discovery scope available when a preview selects a subset."""
-        if not cls._explicit_selected_eeg_files(choices):
-            return False
-        discovered_files = {
-            str(Path(path).expanduser().resolve(strict=False))
-            for path in list(getattr(scan, "eeg_files", []) or [])
-        }
-        selected_files = {
-            str(Path(path).expanduser().resolve(strict=False))
-            for path in cls._explicit_selected_eeg_files(choices)
-        }
-        return bool(discovered_files and selected_files != discovered_files)
 
     @staticmethod
     def _candidate_resource_paths(candidate: InterpretationCandidate) -> list[str]:
@@ -1913,6 +1687,7 @@ class DataInterpretationCommandService:
             resolved = str(path.resolve(strict=False))
             try:
                 stat = path.stat()
+                changed_ns = filesystem_change_time_ns(path, stat)
             except OSError as exc:
                 entries.append(
                     {
@@ -1928,7 +1703,7 @@ class DataInterpretationCommandService:
                     "status": "available",
                     "size": stat.st_size,
                     "mtime_ns": stat.st_mtime_ns,
-                    "ctime_ns": stat.st_ctime_ns,
+                    "ctime_ns": changed_ns,
                     "device": stat.st_dev,
                     "inode": stat.st_ino,
                 },
@@ -1942,9 +1717,10 @@ class DataInterpretationCommandService:
         digest = hashlib.sha256()
         total = 0
         try:
-            path_before = path.stat()
+            path_before = observation_key(path, path.stat())
             with path.open("rb") as handle:
-                opened = os.fstat(handle.fileno())
+                fd = handle.fileno()
+                opened = observation_key(path, os.fstat(fd), descriptor=fd)
                 while chunk := handle.read(65_536):
                     total += len(chunk)
                     if total > IMPORT_RECIPE_MAX_BYTES:
@@ -1954,8 +1730,8 @@ class DataInterpretationCommandService:
                             file_bytes_is_lower_bound=True,
                         )
                     digest.update(chunk)
-                finished = os.fstat(handle.fileno())
-            path_after = path.stat()
+                finished = observation_key(path, os.fstat(fd), descriptor=fd)
+            path_after = observation_key(path, path.stat())
         except PreconditionError:
             raise
         except OSError as exc:
@@ -1969,22 +1745,12 @@ class DataInterpretationCommandService:
                     },
                 },
             ) from exc
-        observation_fields = (
-            "st_dev",
-            "st_ino",
-            "st_size",
-            "st_mtime_ns",
-            "st_ctime_ns",
-        )
-        object_fields = observation_fields[:-1]
-        if any(
-            getattr(opened, field) != getattr(finished, field)
-            or getattr(path_before, field) != getattr(path_after, field)
-            for field in observation_fields
-        ) or any(
-            getattr(opened, field) != getattr(path_before, field)
-            or getattr(finished, field) != getattr(path_after, field)
-            for field in object_fields
+        # Keep each channel stable, then bind the opened file to the pathname.
+        # A provider can legitimately expose different ctimes on the two channels.
+        if (
+            opened != finished
+            or path_before != path_after
+            or opened[:-1] != path_before[:-1]
         ):
             raise PreconditionError(
                 f"Import recipe changed while it was being identified: {path}.",
@@ -2198,6 +1964,9 @@ class DataInterpretationCommandService:
             preview_id=preview_id,
             candidate=candidate,
             scan=scan,
+            # Discovery may also contain siblings the recipe never selected.
+            # Offer them as replacements without reporting them as changes.
+            remap_scan=admission.scan_preflight_scope,
             recipe=recipe,
             resource_preflight=admission.to_diagnostics(),
         )

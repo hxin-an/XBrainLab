@@ -269,13 +269,15 @@ def test_process_lifecycle_cancel_terminates_stuck_child_without_callback() -> N
     callbacks: list[tuple[int, str, str, str]] = []
 
     assert lifecycle.start()
-    assert lifecycle.retrieve(6, "query", lambda *args: callbacks.append(args))
-    time.sleep(0.1)
-
-    assert lifecycle.cancel_retrieval(6) is True
-    assert lifecycle.has_active_process is False
-    assert callbacks == []
-    assert lifecycle.close() is True
+    try:
+        assert lifecycle.retrieve(6, "query", lambda *args: callbacks.append(args))
+        assert lifecycle.cancel_retrieval(7) is False
+        assert lifecycle.has_active_process
+        assert lifecycle.cancel_retrieval(6) is True
+        assert not lifecycle.has_active_process
+        assert callbacks == []
+    finally:
+        assert lifecycle.close() is True
 
 
 def test_process_lifecycle_initialization_error_releases_pending_retrieval() -> None:

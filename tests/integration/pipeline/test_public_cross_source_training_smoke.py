@@ -7,16 +7,16 @@ from typing import NotRequired, TypedDict
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
-from scripts.dev.report_data_interpretation_format_matrix import (
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.report_data_interpretation_format_matrix import (
     capture_public_fixture_facts,
 )
-from scripts.dev.run_public_cross_source_training_smoke import (
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_TRAINING_FIXTURES,
     _apply_reviewed_internal_event_import,
 )
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandName,

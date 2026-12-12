@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 import torch
 
+from .model_parity import copy_upstream_weights, resolve_model_class
+
 _LABRAM_EEGSYM_MODELS = (
     ("labram", "Labram", False),
     ("labram", "InterpolatedLaBraM", True),
@@ -71,27 +73,14 @@ def test_local_labram_eegsym_strictly_loads_upstream_state_and_matches_output(
     upstream_class = getattr(
         importlib.import_module(f"braindecode.models.{module_name}"), class_name
     )
-    legacy_class = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )
+    legacy_class = resolve_model_class(module_name, class_name, bundled=True)
     kwargs, inputs = _model_case(class_name, upstream_class)
 
     torch.manual_seed(401)
     upstream = upstream_class(**kwargs).eval()
     legacy = legacy_class(**kwargs).eval()
 
-    upstream_state = upstream.state_dict()
-    legacy_state = legacy.state_dict()
-    assert list(legacy_state) == list(upstream_state)
-    assert {
-        key: (tuple(value.shape), value.dtype) for key, value in legacy_state.items()
-    } == {
-        key: (tuple(value.shape), value.dtype) for key, value in upstream_state.items()
-    }
-    legacy.load_state_dict(upstream_state, strict=True)
+    copy_upstream_weights(upstream, legacy)
 
     with torch.inference_mode():
         expected = upstream(inputs)
@@ -114,12 +103,7 @@ def test_local_labram_eegsym_supports_finite_backward(
         class_name,
     )
     kwargs, inputs = _model_case(class_name, upstream_class)
-    model = getattr(
-        importlib.import_module(
-            f"XBrainLab.backend.model_base.legacy_braindecode.models.{module_name}"
-        ),
-        class_name,
-    )(**kwargs).train()
+    model = resolve_model_class(module_name, class_name, bundled=True)(**kwargs).train()
 
     model(inputs).square().mean().backward()
 

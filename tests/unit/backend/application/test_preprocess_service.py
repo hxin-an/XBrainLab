@@ -14,9 +14,9 @@ from XBrainLab.backend.application.commands import (
 )
 from XBrainLab.backend.application.errors import ConfirmationRequiredError
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def _real_preprocess_application() -> tuple[ApplicationService, Raw, np.ndarray]:

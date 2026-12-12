@@ -19,6 +19,7 @@ from XBrainLab.backend.utils.public_diagnostics import (
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
     DiagnosticDisclosure,
     DiagnosticTextLayout,
+    estimated_int_text_bytes,
     public_diagnostic_text,
     public_diagnostic_value,
     safe_exception_type_name,
@@ -371,7 +372,7 @@ def _bounded_log_value(value: object) -> object:
         )
     if type(value) is bytes:
         return value[:LOG_MAX_ARGUMENT_BYTES].decode("utf-8", errors="replace")
-    if type(value) is int and _estimated_int_text_bytes(value) > LOG_MAX_ARGUMENT_BYTES:
+    if type(value) is int and estimated_int_text_bytes(value) > LOG_MAX_ARGUMENT_BYTES:
         return _TRUNCATED_RECORD_MARKER.strip()
     if value is None or any(
         type(value) is primitive_type for primitive_type in (bool, int, float)
@@ -884,13 +885,6 @@ def _truncate_text_to_bytes(text: str, budget: int, *, encoding: str) -> str:
         return marker[:budget].decode(encoding, errors="ignore")
     prefix = encoded[: budget - len(marker)].decode(encoding, errors="ignore")
     return f"{prefix}{_TRUNCATED_RECORD_MARKER}"
-
-
-def _estimated_int_text_bytes(value: int) -> int:
-    if value == 0:
-        return 1
-    digits = (abs(value).bit_length() * 30_103) // 100_000 + 1
-    return digits + int(value < 0)
 
 
 logger = setup_logger()

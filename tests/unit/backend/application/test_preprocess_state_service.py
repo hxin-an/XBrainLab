@@ -24,10 +24,10 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
     OwnedWorkRegistry,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.dataset.state import DatasetStateService
 from XBrainLab.backend.preprocessor.base import PreprocessBase
-from XBrainLab.backend.services.dataset_state_service import DatasetStateService
-from XBrainLab.backend.services.preprocess_state_service import PreprocessStateService
+from XBrainLab.backend.preprocessor.state import PreprocessStateService
 from XBrainLab.backend.study import Study
 
 
@@ -476,7 +476,7 @@ def test_cancellation_before_commit_preserves_state_and_can_retry(
         ["loaded-1"],
         ["loaded-2"],
     ]
-    assert study.dataset_locked is False
+    assert study.is_locked() is False
     assert notifications == []
 
     should_block.clear()
@@ -493,7 +493,7 @@ def test_cancellation_before_commit_preserves_state_and_can_retry(
         ["loaded-1", "processed"],
         ["loaded-2", "processed"],
     ]
-    assert study.dataset_locked is expected_dataset_locked
+    assert study.is_locked() is expected_dataset_locked
     assert notifications == ["changed"]
 
 

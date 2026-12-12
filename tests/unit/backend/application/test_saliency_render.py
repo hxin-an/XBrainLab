@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.application import saliency_render
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.saliency_render import (
     SaliencyCrossFoldIdentity,
@@ -20,20 +19,20 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
     _normalize_saliency_store,
-    build_saliency_cross_fold_choices,
     normalized_saliency_render_publication,
+    visualization_cross_fold_choices,
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimePort
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.training.evaluator import Evaluator
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency import attribution
+from XBrainLab.backend.saliency.provenance import (
     SaliencyProducerIdentity,
     fingerprint_saliency_epoch_data,
     fingerprint_saliency_split_mask,
 )
+from XBrainLab.backend.training.record.eval import EvalRecord
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.training.training_plan import to_holder
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
 
 
 class _EpochData:
@@ -265,7 +264,6 @@ def _manual_geometry_publisher(
 @pytest.mark.parametrize("normalize", [False, True])
 @pytest.mark.parametrize("scale", [0.0, 2.0])
 def test_single_run_render_preserves_values_and_detaches_source(
-    monkeypatch: pytest.MonkeyPatch,
     normalize: bool,
     scale: float,
 ) -> None:
@@ -274,15 +272,6 @@ def test_single_run_render_preserves_values_and_detaches_source(
         np.full((1, 4, 4), scale / 2, dtype=np.float32),
     )
     publisher, identity = _manual_geometry_publisher((), values=values)
-    copied_bytes: list[int] = []
-    original_copy = saliency_render._copy_array_readonly
-
-    def counted_copy(value: np.ndarray) -> np.ndarray:
-        copied_bytes.append(value.nbytes)
-        return original_copy(value)
-
-    monkeypatch.setattr(saliency_render, "_copy_array_readonly", counted_copy)
-
     render = publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -293,36 +282,40 @@ def test_single_run_render_preserves_values_and_detaches_source(
     )
 
     assert render.data.normalized is normalize
-    assert sum(copied_bytes) == (
-        0 if normalize else sum(value.nbytes for value in values)
-    )
     for index, source in enumerate(values):
         result = render.data.saliency_by_class[index]
         expected = source / scale if normalize and scale else source
         np.testing.assert_array_equal(result, expected)
         assert result.dtype == np.float32
         assert not result.flags.writeable
+        with pytest.raises(ValueError):
+            result.setflags(write=True)
         assert not np.shares_memory(result, source)
         source.fill(999)
         assert not np.any(result == 999)
 
 
-def test_cross_fold_choices_require_matching_verified_runs_and_split() -> None:
-    choices = build_saliency_cross_fold_choices(_fold_holders())
+def _only_saliency_choice(holders):
+    ((_, choice),) = visualization_cross_fold_choices(holders)
+    assert choice is not None
+    return choice
 
-    assert len(choices) == 1
-    choice = choices[0]
+
+def test_cross_fold_choices_require_matching_verified_runs_and_split() -> None:
+    choice = _only_saliency_choice(_fold_holders())
     assert choice.display_name == "All Folds"
     assert choice.run_label == "Run 1"
     assert choice.source_split == "test"
     assert choice.methods == ("Gradient",)
     assert [item.display_name for item in choice.classes] == ["Left", "Right"]
 
-    assert (
-        build_saliency_cross_fold_choices(_fold_holders(second_split="validation"))
-        == ()
-    )
-    assert build_saliency_cross_fold_choices(_fold_holders(second_repeat=1)) == ()
+    for holders in (
+        _fold_holders(second_split="validation"),
+        _fold_holders(second_repeat=1),
+    ):
+        assert not any(
+            choice for _, choice in visualization_cross_fold_choices(holders)
+        )
 
 
 def test_cross_fold_choices_exclude_only_retained_methods_with_differing_parameters() -> (
@@ -338,10 +331,7 @@ def test_cross_fold_choices_exclude_only_retained_methods_with_differing_paramet
             "stdevs": 0.1,
         }
 
-    choices = build_saliency_cross_fold_choices(holders)
-
-    assert len(choices) == 1
-    assert choices[0].methods == ("Gradient",)
+    assert _only_saliency_choice(holders).methods == ("Gradient",)
 
 
 def test_cross_fold_saliency_keeps_appended_training_rounds_separate() -> None:
@@ -358,7 +348,11 @@ def test_cross_fold_saliency_keeps_appended_training_rounds_separate() -> None:
         )
         second.training_round_id = "training-round-2"
 
-    choices = build_saliency_cross_fold_choices((*first_round, *second_round))
+    choices = [
+        choice
+        for _, choice in visualization_cross_fold_choices((*first_round, *second_round))
+        if choice is not None
+    ]
 
     assert [choice.display_name for choice in choices] == [
         "Fold Set 1",
@@ -549,12 +543,12 @@ def test_cross_fold_choices_reject_distinct_subject_cohorts() -> None:
     first.dataset.cross_validation_cohort_id = "subject-1"
     second.dataset.cross_validation_cohort_id = "subject-2"
 
-    assert build_saliency_cross_fold_choices((first, second)) == ()
+    assert list(visualization_cross_fold_choices((first, second))) == []
 
 
 def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> None:
     holders = _fold_holders()
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     boundary = TrainingReadBoundary.no_trainer()
     publication = cast(
         ApplicationViewPublication,
@@ -617,7 +611,7 @@ def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> N
 
 def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     holders = _fold_holders()
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     for holder in holders:
         holder._run.record.validation_calls = 0
     boundary = TrainingReadBoundary.no_trainer()
@@ -652,11 +646,9 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     assert [holder._run.record.validation_calls for holder in holders] == [1, 1]
 
 
-def test_cross_fold_render_does_not_recopy_owned_pooled_arrays(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_cross_fold_render_keeps_immutable_shared_storage() -> None:
     holders = _fold_holders()
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     boundary = TrainingReadBoundary.no_trainer()
     publication = cast(
         ApplicationViewPublication,
@@ -677,20 +669,6 @@ def test_cross_fold_render_does_not_recopy_owned_pooled_arrays(
         get_publication=lambda: publication,
         capture_training_boundary=lambda: boundary,
     )
-    copy_calls = 0
-
-    def _count_copy(value: object) -> np.ndarray:
-        nonlocal copy_calls
-        copy_calls += 1
-        copied = np.array(value, copy=True)
-        copied.setflags(write=False)
-        return copied
-
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.saliency_render._copy_array_readonly",
-        _count_copy,
-    )
-
     render = publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -699,11 +677,14 @@ def test_cross_fold_render_does_not_recopy_owned_pooled_arrays(
         )
     )
 
-    assert copy_calls == 0
-    assert all(
-        values.flags.owndata and not values.flags.writeable
-        for values in render.data.saliency_by_class.values()
-    )
+    for key, values in render.data.saliency_by_class.items():
+        second_read = render.data.saliency_by_class[key]
+        assert np.shares_memory(values, second_read)
+        with pytest.raises(ValueError):
+            values.setflags(write=True)
+        original_shape = values.shape
+        values.shape = (values.size,)
+        assert render.data.saliency_by_class[key].shape == original_shape
 
 
 def test_cross_fold_request_identity_requires_canonical_distinct_folds() -> None:
@@ -744,6 +725,15 @@ def test_normalize_saliency_store_preserves_float32_storage() -> None:
     assert {values.dtype for values in normalized.values()} == {np.dtype(np.float32)}
     np.testing.assert_allclose(normalized[0], [[[-0.5, 0.25]]])
     np.testing.assert_allclose(normalized[1], [[[1.0, -0.25]]])
+
+
+def test_normalizing_strided_signed_integer_extrema_preserves_scale_and_immutable_bytes():
+    source = np.array([[-32768, 7, 16384, 8]], dtype=np.int16)[:, ::2]
+    values = _normalize_saliency_store({0: source})[0]
+    np.testing.assert_array_equal(values, [[-1.0, 0.5]])
+    assert isinstance(values.base, bytes)
+    with pytest.raises(ValueError):
+        values.setflags(write=True)
 
 
 def test_normalized_render_publication_preserves_source_and_global_scale() -> None:
@@ -934,7 +924,7 @@ def test_subject_cross_fold_pools_only_selected_trials_in_fold_order():
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
     publisher = _publisher_for_subject_holders(holders)
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     request = replace(_subject_request(10), run=choice.identity)
     result = publisher.publish(request).data
     assert result.subject_choices == ((10, "Alice"), (20, "Bob"))
@@ -1007,7 +997,7 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
             score = values.square().sum(dim=(1, 2))
             return torch.stack((score, -score), dim=1)
 
-    record = Evaluator.evaluate_with_saliency(
+    record = attribution.evaluate_with_saliency(
         SquaredSignal(),
         loader,
         {"methods": ["Gradient"]},
@@ -1032,7 +1022,7 @@ def test_real_evaluator_saved_subject_trials_reload_in_exact_order(
     def forbid_compute(*_args, **_kwargs):
         raise AssertionError("Subject display must reuse saved saliency")
 
-    monkeypatch.setattr(Evaluator, "evaluate_with_saliency", forbid_compute)
+    monkeypatch.setattr(attribution, "evaluate_with_saliency", forbid_compute)
     alice = publisher.publish(_subject_request(10)).data
     bob = publisher.publish(_subject_request(20)).data
     all_data = publisher.publish(_subject_request()).data
@@ -1056,7 +1046,7 @@ def test_subject_cross_fold_accepts_subject_missing_from_one_admitted_fold():
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
     publisher = _publisher_for_subject_holders(holders)
-    choice = build_saliency_cross_fold_choices(holders)[0]
+    choice = _only_saliency_choice(holders)
     result = publisher.publish(replace(_subject_request(10), run=choice.identity)).data
     assert result.subject_choices == ((10, "Alice"), (20, "Bob"))
     np.testing.assert_array_equal(result.saliency_by_class[0][:, 0, 0], [1.0, 3.0])

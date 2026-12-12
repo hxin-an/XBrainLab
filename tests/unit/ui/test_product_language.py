@@ -44,10 +44,9 @@ def test_eeg_epoch_product_copy_does_not_regress_to_ambiguous_epoch_language() -
     product_sources = (
         root / "XBrainLab/backend/application/capabilities.py",
         root / "XBrainLab/backend/application/dataset_split_preview.py",
-        root / "XBrainLab/backend/application/data_interpretation_choice_schema.py",
-        root / "XBrainLab/backend/application/data_interpretation_label_carriers.py",
-        root / "XBrainLab/backend/application/data_interpretation_placement.py",
-        root / "XBrainLab/backend/application/data_interpretation_review.py",
+        root / "XBrainLab/backend/load_data/label_carriers.py",
+        root / "XBrainLab/backend/load_data/placement.py",
+        root / "XBrainLab/backend/load_data/review.py",
         root / "XBrainLab/backend/application/data_interpretation_state.py",
         root / "XBrainLab/backend/application/pipeline_stage.py",
         root / "XBrainLab/backend/application/preprocess_service.py",
@@ -56,7 +55,7 @@ def test_eeg_epoch_product_copy_does_not_regress_to_ambiguous_epoch_language() -
         root / "XBrainLab/backend/training/record/train.py",
         root / "XBrainLab/llm/agent/controller.py",
         root / "XBrainLab/llm/pipeline_state.py",
-        root / "XBrainLab/llm/tools/definitions/preprocess_def.py",
+        root / "XBrainLab/llm/tools/__init__.py",
         root / "XBrainLab/ui/dialogs/dataset/data_splitting_preview_dialog.py",
         root / "XBrainLab/ui/panels/dataset/panel.py",
     )

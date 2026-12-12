@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import mne
 import numpy as np
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
-    _class_value_decisions,
     _raw_mock,
     _use_test_raw_factory,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
+from tests.unit.backend.recording_fixtures import stub_internal_event_counts
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -29,10 +29,12 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_internal_events,
 )
 from XBrainLab.backend.application.workflow_projection import build_workflow_projection
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
+)
 from XBrainLab.backend.study import Study
 
 
@@ -285,17 +287,8 @@ def test_data_interpretation_preview_exposes_internal_event_evidence(
     source_dir.mkdir()
     eeg_path = source_dir / "A01T.gdf"
     eeg_path.write_bytes(b"not loaded during scan")
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 288, "description": "768"},
-                "769": {"count": 72, "description": "769"},
-                "770": {"count": 72, "description": "770"},
-                "1023": {"count": 15, "description": "1023"},
-            }
-        },
+    stub_internal_event_counts(
+        monkeypatch, {"768": 288, "769": 72, "770": 72, "1023": 15}
     )
     service = ApplicationService(Study())
 
@@ -412,7 +405,7 @@ def test_data_interpretation_label_carrier_choices_flow_into_recipe(tmp_path):
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
                         "role": "class cue labels",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -481,7 +474,7 @@ def test_data_interpretation_state_snapshot_preserves_import_review_truth(tmp_pa
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
                         "role": "class labels",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -585,6 +578,56 @@ def test_data_interpretation_scan_reports_format_capability_boundaries(tmp_path)
     }
 
 
+def _check_timestamp_import(
+    eeg_path, label_path, *, sfreq, placement, samples, onsets, duration
+):
+    service = ApplicationService(Study())
+    raw = _minimal_raw(eeg_path, sfreq=sfreq)
+    _use_test_raw_factory(service, raw)
+    assert service.execute(ScanSourceCommand(source_path=str(eeg_path.parent))).ok
+    preview = service.execute(
+        PreviewInterpretationCommand(
+            choices={
+                "label_carrier_choices": {
+                    str(label_path): {
+                        **placement,
+                        "granularity": "trial",
+                        "value_decisions": class_value_decisions(
+                            {"left": "left hand", "right": "right hand"}
+                        ),
+                    }
+                }
+            }
+        )
+    )
+    assert preview.ok
+    assert service.execute(ValidateInterpretationCommand()).ok
+    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
+
+    assert apply_result.ok is True
+    assert apply_result.diagnostics["label_apply"]["status"] == "applied"
+    events, event_id = raw.get_event_list()
+    np.testing.assert_array_equal(
+        events,
+        np.array([[samples[0], 0, 1], [samples[1], 0, 2]]),
+    )
+    assert event_id == {"left hand": 1, "right hand": 2}
+    mne_raw = raw.get_mne()
+    assert mne_raw is not None
+    annotations = mne_raw.annotations
+    assert annotations is not None
+    np.testing.assert_allclose(annotations.onset, onsets)
+    np.testing.assert_allclose(annotations.duration, [duration, duration])
+    assert list(annotations.description) == ["left hand", "right hand"]
+    assert raw.is_labels_imported() is True
+    assert apply_result.state.interpretation.label_import_count == 1
+    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
+    assert (
+        "label_import:timestamp:1"
+        in apply_result.diagnostics["applied_interpretation"]["recipe_trace"]
+    )
+
+
 def test_apply_interpretation_applies_reviewed_timestamp_label_carrier(tmp_path):
     source_dir = tmp_path / "reviewed_bids_events"
     source_dir.mkdir()
@@ -595,52 +638,18 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carrier(tmp_path)
         "onset\tduration\ttrial_type\n0.5\t0.1\tleft\n1.5\t0.1\tright\n",
         encoding="utf-8",
     )
-    service = ApplicationService(Study())
-    raw = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, raw)
-
-    service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
-                            {"left": "left hand", "right": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
-    )
-    service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert apply_result.ok is True
-    assert apply_result.diagnostics["label_apply"]["status"] == "applied"
-    events, event_id = raw.get_event_list()
-    np.testing.assert_array_equal(
-        events,
-        np.array([[50, 0, 1], [150, 0, 2]]),
-    )
-    assert event_id == {"left hand": 1, "right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, [0.5, 1.5])
-    np.testing.assert_allclose(annotations.duration, [0.1, 0.1])
-    assert list(annotations.description) == ["left hand", "right hand"]
-    assert raw.is_labels_imported() is True
-    assert apply_result.state.interpretation.label_import_count == 1
-    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
-    assert (
-        "label_import:timestamp:1"
-        in apply_result.diagnostics["applied_interpretation"]["recipe_trace"]
+    _check_timestamp_import(
+        eeg_path,
+        events_path,
+        sfreq=100.0,
+        placement={
+            "label_field": "trial_type",
+            "anchor": "onset",
+            "time_model": "seconds",
+        },
+        samples=(50, 150),
+        onsets=(0.5, 1.5),
+        duration=0.1,
     )
 
 
@@ -654,50 +663,23 @@ def test_apply_interpretation_converts_sample_index_csv_labels_to_seconds(tmp_pa
         "sample,duration,label\n128,64,left\n256,64,right\n",
         encoding="utf-8",
     )
-    service = ApplicationService(Study())
-    raw = _minimal_raw(eeg_path, sfreq=128.0)
-    _use_test_raw_factory(service, raw)
-
-    service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(labels_path): {
-                        "label_field": "label",
-                        "anchor": "sample",
-                        "duration_field": "duration",
-                        "placement_method": "time_field",
-                        "time_model": "sample_index",
-                        "sample_index_base": "zero_based",
-                        "sample_index_origin": "recording_relative",
-                        "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
-                            {"left": "left hand", "right": "right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+    _check_timestamp_import(
+        eeg_path,
+        labels_path,
+        sfreq=128.0,
+        placement={
+            "label_field": "label",
+            "anchor": "sample",
+            "duration_field": "duration",
+            "placement_method": "time_field",
+            "time_model": "sample_index",
+            "sample_index_base": "zero_based",
+            "sample_index_origin": "recording_relative",
+        },
+        samples=(128, 256),
+        onsets=(1.0, 2.0),
+        duration=0.5,
     )
-    service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert apply_result.ok is True
-    events, event_id = raw.get_event_list()
-    np.testing.assert_array_equal(
-        events,
-        np.array([[128, 0, 1], [256, 0, 2]]),
-    )
-    assert event_id == {"left hand": 1, "right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, [1.0, 2.0])
-    np.testing.assert_allclose(annotations.duration, [0.5, 0.5])
-    assert list(annotations.description) == ["left hand", "right hand"]
-    assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
 
 
 def test_apply_interpretation_applies_reviewed_csv_tsv_event_order_labels(
@@ -738,7 +720,7 @@ def test_apply_interpretation_applies_reviewed_csv_tsv_event_order_labels(
                             "placement_method": "eeg_event",
                             "time_model": "trial_order",
                             "granularity": "trial",
-                            "value_decisions": _class_value_decisions(
+                            "value_decisions": class_value_decisions(
                                 {"1": "left hand", "2": "right hand"}
                             ),
                         },
@@ -793,16 +775,14 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
-                            {"left": "left hand"}
-                        ),
+                        "value_decisions": class_value_decisions({"left": "left hand"}),
                     },
                     str(events_2): {
                         "label_field": "trial_type",
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"right": "right hand"}
                         ),
                     },
@@ -944,7 +924,7 @@ def test_apply_interpretation_applies_reviewed_mat_sequence_label_carrier(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -1038,7 +1018,7 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "Left hand", "2": "Right hand"}
                         ),
                     },
@@ -1048,7 +1028,7 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
                         "placement_method": "time_field",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     },
@@ -1105,9 +1085,10 @@ def test_apply_interpretation_blocks_sequence_label_apply_count_mismatch(
     service = ApplicationService(Study())
     raw = _raw_with_event_codes(eeg_path, [768, 768])
     _use_test_raw_factory(service, raw)
-    label_service = MagicMock()
-    label_service.apply_labels_batch_checked.return_value = 0
-    service.dataset._label_service_provider = lambda: lambda: label_service
+    monkeypatch.setattr(
+        "XBrainLab.backend.load_data.label_import.LabelImportService.apply_labels_batch_checked",
+        lambda *_args: 0,
+    )
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     service.execute(
@@ -1149,17 +1130,7 @@ def test_apply_interpretation_filters_sequence_labels_to_selected_event_codes(
     label_path = source_dir / "A01T.mat"
     eeg_path.write_bytes(b"not loaded during scan")
     savemat(label_path, {"classlabel": np.array([1, 2])})
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "768": {"count": 2, "description": "768"},
-                "769": {"count": 1, "description": "769"},
-                "770": {"count": 1, "description": "770"},
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, {"768": 2, "769": 1, "770": 1})
     service = ApplicationService(Study())
     raw = _raw_with_event_codes(eeg_path, [768, 768, 769, 770])
     _use_test_raw_factory(service, raw)
@@ -1175,7 +1146,7 @@ def test_apply_interpretation_filters_sequence_labels_to_selected_event_codes(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -1227,7 +1198,7 @@ def test_apply_interpretation_applies_reviewed_mat_sample_anchor_label_carrier(
                         "sample_index_base": "zero_based",
                         "sample_index_origin": "recording_relative",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     }
@@ -1278,16 +1249,7 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
         "event_code\tcondition\n11\tleft\n12\tright\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "11": {"count": 2, "description": "11"},
-                "12": {"count": 1, "description": "12"},
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, {"11": 2, "12": 1})
     service = ApplicationService(Study())
     raw = _raw_mock()
     raw.get_filepath.return_value = str(eeg_path)
@@ -1311,7 +1273,7 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
                         # when a label table also carries timing-style metadata.
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     }
@@ -1362,7 +1324,7 @@ def test_apply_interpretation_honors_interval_end_field(
                         "placement_method": "interval",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     }
@@ -1415,17 +1377,7 @@ def test_apply_interpretation_records_internal_event_epoch_hint(
     source_dir.mkdir()
     eeg_path = source_dir / "A01T.gdf"
     eeg_path.write_bytes(b"not loaded during scan")
-    monkeypatch.setattr(
-        data_interpretation_internal_events,
-        "_read_internal_events_for_file",
-        lambda _path: {
-            "events": {
-                "769": {"count": 72, "description": "769"},
-                "770": {"count": 72, "description": "770"},
-                "768": {"count": 288, "description": "768"},
-            }
-        },
-    )
+    stub_internal_event_counts(monkeypatch, {"769": 72, "770": 72, "768": 288})
     service = ApplicationService(Study())
     raw = _raw_mock()
     raw.get_filepath.return_value = str(eeg_path)
@@ -1502,7 +1454,7 @@ def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -1512,7 +1464,7 @@ def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -1567,7 +1519,7 @@ def test_apply_interpretation_blocks_ambiguous_multi_file_sequence_labels(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },
@@ -1621,7 +1573,7 @@ def test_apply_interpretation_blocks_partial_manual_sequence_label_mapping(
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left hand", "2": "right hand"}
                         ),
                     },

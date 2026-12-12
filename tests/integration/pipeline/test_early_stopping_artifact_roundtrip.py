@@ -15,16 +15,19 @@ from XBrainLab.backend.application.saliency_resource import (
     estimate_saliency_resources,
 )
 from XBrainLab.backend.application.training_history import project_training_history_rows
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
+from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import RecordKey, TrainRecord
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-from XBrainLab.backend.training_manager import TrainingManager
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
 
 
 class TinyLinear(torch.nn.Module):
@@ -182,8 +185,6 @@ def test_failure_then_fresh_real_training_preserves_failed_history(
     manager.apply_configuration(
         model_holder=model_holder,
         training_option=option,
-        update_model=True,
-        update_option=True,
     )
     manager.generate_plan([dataset])
     failed_holder = manager.get_training_plan_holders_snapshot()[0]
@@ -266,7 +267,7 @@ def test_training_panel_preserves_real_early_stop_status(
         CapabilityPolicy,
     )
     from XBrainLab.backend.application.results import ChangedState, CommandResult
-    from XBrainLab.backend.training_state_contract import TrainingTerminalOutcome
+    from XBrainLab.backend.training.state import TrainingTerminalOutcome
     from XBrainLab.ui.panels.training.panel import TrainingPanel
 
     dataset, option, model_holder = tiny_training

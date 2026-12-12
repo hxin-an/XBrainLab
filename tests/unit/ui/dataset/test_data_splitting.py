@@ -16,16 +16,15 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitChoice,
     DatasetSplitContext,
     DatasetSplitPreviewRow,
-    DatasetSplitSpecification,
 )
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
     DataSplittingPreviewDialog,
 )
@@ -149,7 +148,7 @@ def test_validation_card_is_visible_only_when_a_validation_rule_exists(
     )
     assert title.isVisible() is validation_enabled
     assert bool(window.val_widgets) is validation_enabled
-    assert bool(window.val_splitter_list) is validation_enabled
+    assert bool(window.config.val_splitter_list) is validation_enabled
     assert any(
         label.isVisible() and label.text() == "Testing split"
         for label in window.findChildren(QLabel)
@@ -256,7 +255,7 @@ def test_step_two_rehydrates_saved_validation_unit_value_and_payload(
     unit_combo, entry = window.val_widgets[0]
     assert unit_combo.currentText() == split_unit.value
     assert entry.text() == value
-    assert window._split_config_payload()["val_splitters"][0]["value"] == value
+    assert window.get_current_specification() == specification
 
 
 @pytest.mark.parametrize(

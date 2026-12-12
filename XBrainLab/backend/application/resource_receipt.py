@@ -9,9 +9,12 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from threading import RLock
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from .resource_preflight import ResourceConfirmationChallenge
+
+if TYPE_CHECKING:
+    from .resource_guard import ResourcePreflightResult
 
 DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS = 120.0
 DEFAULT_RESOURCE_RECEIPT_LIMIT = 8
@@ -264,6 +267,62 @@ class ResourceReceiptAuthority(Generic[_T]):
             supplied is _UNSET or _optional_text(supplied) == expected
             for supplied, expected in checks
         )
+
+
+class PreflightReceiptAuthority(ResourceReceiptAuthority["ResourcePreflightResult"]):
+    """Admit one attempt against the currently measured resource risk and scope."""
+
+    def authorize_preflight(
+        self,
+        preflight: ResourcePreflightResult,
+        *,
+        token: str | None,
+        confirmed: bool,
+        reuse_pending: bool,
+        fingerprints: Mapping[str, Any] | None = None,
+        candidate_id: str | None = None,
+    ) -> bool:
+        """Consume a matching token, or return a scoped challenge before mutation."""
+        from .resource_guard import (  # noqa: PLC0415
+            ResourceConfirmationRequiredError,
+            enforce_resource_preflight,
+        )
+
+        with self._lock:
+            if preflight.blocking or not preflight.requires_confirmation:
+                self.discard(token)
+                enforce_resource_preflight(preflight, confirmed=False)
+                return False
+
+            source = preflight.diagnostics if fingerprints is None else fingerprints
+            scope = {
+                key: str(source[key])
+                for key in (
+                    "scope_fingerprint",
+                    "configuration_fingerprint",
+                    "preflight_fingerprint",
+                )
+            }
+            receipt = self.peek(token, candidate_id=candidate_id, **scope)
+            if receipt is not None:
+                if not confirmed:
+                    raise ResourceConfirmationRequiredError(
+                        receipt.payload, challenge=receipt.challenge
+                    )
+                enforce_resource_preflight(preflight, confirmed=True)
+                if self.consume(token, candidate_id=candidate_id, **scope) is not None:
+                    return True
+                # A token can expire between its initial check and consumption.
+                receipt = None
+            elif reuse_pending:
+                receipt = self.pending(candidate_id=candidate_id, **scope)
+            if receipt is None:
+                receipt = self.issue(
+                    payload=preflight, candidate_id=candidate_id, **scope
+                )
+            raise ResourceConfirmationRequiredError(
+                receipt.payload, challenge=receipt.challenge
+            )
 
 
 def fingerprint_resource_preflight(value: Any) -> str:

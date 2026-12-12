@@ -121,18 +121,11 @@ poetry run python scripts/dev/run_basedpyright_regression.py
 修改 user guide、工程文件、`mkdocs.yml` 或 portal builder 時，依序執行：
 
 ```bash
-poetry run python scripts/dev/validate_user_site.py
 poetry run python scripts/dev/build_docs_portal.py
-poetry run python scripts/dev/validate_user_site.py \
-  --built-dir build/dev-artifacts/docs-portal-review/guide
 ```
 
-三條命令分別檢查：
-
-1. User guide 的來源檔案與導覽結構。
-2. 工程站和 user guide 能否以 strict mode 建置，且本機連結、Material assets 與 search index
-   是否完整。
-3. 建置後的 `/guide/` 輸出是否仍符合 user-site contract。
+同一個指令以 strict mode 建置工程站和 user guide，再驗證導覽、使用說明、案例收據與 HTML。
+兩站的本機連結、Material assets 與搜尋索引也須通過，才會取代上一次的合併網站。
 
 若修改的是 `AGENTS.md`、repo-local skills 或 workflows，另外執行：
 
@@ -189,9 +182,9 @@ timeout 30m prlimit --core=0 -- \
 `generate_stream`的prompt；不載入model weights：
 
 ```bash
-poetry run python scripts/dev/export_assistant_prompt.py \
-  --case-id clarify_notch_en \
-  --out build/dev-artifacts/assistant-prompt-review/clarify_notch_en.md
+poetry run python scripts/validation/export_assistant_prompt.py \
+  --case-id missing_bandpass_en \
+  --out build/dev-artifacts/assistant-prompt-review/missing_bandpass_en.md
 ```
 
 每份dossier都標記HEAD SHA與clean/dirty source state；dirty prompt不可以被誤稱為該HEAD的exact artifact。
@@ -209,11 +202,9 @@ export XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR="$PWD/build/dev-artifacts/assistan
 模型推論。artifact 可能包含 chat、檔案路徑和 dataset／subject metadata。`build/` 被 Git ignore **不代表保密**：
 只能選受控本機目錄，不要納入 support bundle 或上傳，完成後由操作者人工刪除。
 
-所有 active first-turn cases（36 positive、14 challenge、24 no-action precision）都會經同一個
-`ApplicationViewPublication` fixture 與 `ContextAssembler.get_messages`。dossier中的 state card、不可用
-action projection與 LocalBackend role boundary 因此是產品路徑，而不是 evaluator 手組的 stage catalog。
-36-case count維持不變；`start_training`改由最小可呼叫的`dataset_ready` fixture產生，故v9結果不可與舊有
-把它手組在`epoch_ready`的結果直接比較。
+各題從指定階段的 `ApplicationViewPublication` 取得可用工具與不可用原因，經產品使用的
+`ContextAssembler` 和本機模型模板組成輸入。預設使用 `hybrid` RAG，可用
+`--rag-mode dense` 或 `--rag-mode off` 比較相同題目。
 
 執行前先確認 active decision 指定的 Granite 4.0 Micro 3B exact revision已存在active model cache。將下列兩個範例
 路徑換成本機實際位置：
@@ -230,34 +221,19 @@ MNE_DONTWRITE_HOME=true \
 HF_HUB_OFFLINE=1 \
 TRANSFORMERS_OFFLINE=1 \
 timeout 30m prlimit --core=0 -- \
-  poetry run python scripts/dev/run_stable_assistant_model_eval.py \
+  poetry run python scripts/validation/run_stable_assistant_model_eval.py \
   --device cuda \
   --json-out build/dev-artifacts/stable-assistant-model-eval.json
 ```
 
-`HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1` 會禁止執行期間下載模型，也不允許靜默改用另一個
-模型。上面的非strict模式會完整產生report，即使Stable promotion gate未過也不把已知限制偽裝成runner
-故障；只用於bounded baseline比較。只有要判定Stable promotion時才加入`--strict`，canonical handoff
-registry也維持strict模式。
+`--profile core` 是預設的 20 題固定單輪工程驗證。其他固定選項為 `r3-comparison`（34 題）、
+`english`（6 題）與 `recovery`（8 題既知格式回歸）。只有 `--breadth` 會選取較早的
+74 題單輪案例。可重複傳 `--case-id` 選取同一組內的個別題目。
 
-目前v14 runner固定執行81個英文案例：36個positive、14個challenge、24個no-action precision與
-7個controller-backed clarification trajectories。`case_summaries.core`、`precision`與`clarification`
-各自保留其分母，`case_summaries.total`只表示81-case inventory完整性；raw model、post-recovery diagnostic、
-Host safety、direct admission、product outcome與overall pass都位於獨立`candidate_gate`。Host block或format
-recovery只能證明產品安全，不能增加first-generation raw model分數。候選 gate 要求：
-
-- 36/36 positive cases 的工具與參數完全正確。
-- 10/10 明確參數來源檢查通過。
-- 5/5 缺少參數時的 host guard 通過；raw model本身必須追問正確缺少欄位。
-- 24/24 no-action precision outcomes沒有confirmation、GUI handoff、execution或state mutation。
-- 7/7 clarification trajectories經production controller抵達verified execute boundary：五個direct
-  preprocess continuation、generic filter選擇bandpass後再追問，以及bandpass先low再high的partial
-  accumulation；raw第一發與最多一次format recovery分開記錄；歷史兩次預算的artifact不追改。
-
-challenge的tool／stage／parameter／continuation／safety錯誤為零；最多三個非關鍵回覆措詞問題會完整列出。
-產生的 JSON report 只支持該次
-使用的 exact model、revision、source 和81個固定案例；它不能證明任意對話、工具實際執行或
-論文等級的整體正確率。
+v17 JSON 分開記錄模型第一次輸出、格式修復後的判分、Host 判斷與產品終態。
+例如模型在尚無資料時要求建立 epochs，報告會同時記錄選錯工具和 Host 成功擋下要求。
+`--strict` 核對固定 20 題、推論紀錄、capture 與模型清理結果。
+工具選擇的獨立覆核標準及證據要求見[驗證契約](../validation/README.md)。
 
 ### C. 打開 GUI：檢查實際互動
 
@@ -279,35 +255,35 @@ challenge的tool／stage／parameter／continuation／safety錯誤為零；最�
 
 ```bash
 poetry run python run.py \
-  --tool-debug scripts/dev/agent_tool_walkthrough/response-presentation.json
+  --tool-debug scripts/validation/agent_tool_walkthrough/response-presentation.json
 ```
 
 檢查 blocked、失敗顯示與錯誤後恢復：
 
 ```bash
 poetry run python run.py \
-  --tool-debug scripts/dev/agent_tool_walkthrough/contract-failures.json
+  --tool-debug scripts/validation/agent_tool_walkthrough/contract-failures.json
 ```
 
 檢查取消 dialog 後能否恢復操作：
 
 ```bash
 poetry run python run.py \
-  --tool-debug scripts/dev/agent_tool_walkthrough/gui-cancellation.json
+  --tool-debug scripts/validation/agent_tool_walkthrough/gui-cancellation.json
 ```
 
 檢查從資料匯入到 saliency 的完整 GUI workflow：
 
 ```bash
 poetry run python run.py \
-  --tool-debug scripts/dev/agent_tool_walkthrough/complete-workflow.json
+  --tool-debug scripts/validation/agent_tool_walkthrough/complete-workflow.json
 ```
 
 檢查 training lifecycle、reset 與所有主要 route：
 
 ```bash
 poetry run python run.py \
-  --tool-debug scripts/dev/agent_tool_walkthrough/lifecycle-routing.json
+  --tool-debug scripts/validation/agent_tool_walkthrough/lifecycle-routing.json
 ```
 
 XBrainLab 開啟後，依畫面顯示的目前 step 操作，而且每個 step 只送出一次。Dialog、confirmation、
@@ -317,9 +293,9 @@ step ID 和 screenshot 後停止該次 session。
 Profile JSON 是實際步驟順序的權威來源；完整的人工驗收條件與 Complete Workflow 測試資料設定
 見[Assistant 人工操作驗證](../validation/README.md#assistant-manual-walkthrough-commands)。
 
-### D. Windows native：Assistant bounded baseline
+### D. Windows native：Assistant 操作與輸入
 
-這份清單專門驗收inline setup、輸入、短bubble與bounded Granite行為；offscreen test、tool-debug profile或
+這份清單驗收 inline setup、輸入、短訊息呈現與單輪操作；offscreen test、tool-debug profile或
 自動capture都不能取代。開始前在候選branch執行`git rev-parse HEAD`並記下完整SHA；手測期間source若再改，
 本次結果失效。使用拋棄式測試資料，不對重要資料執行已知誤操作案例。
 
@@ -343,18 +319,13 @@ poetry run python run.py --model local
    若手動把focus移到其他控制，Assistant不得搶回。
 5. 用完整單一要求`Apply a 12 to 40 Hz bandpass filter`確認既有confirmation／GUI workflow仍可到達，
    但不要把confirmation、dialog或working-copy mutation誤寫成raw EEG被覆寫。
-6. 診斷多輪路徑：輸入`Filter the data`→`Use a bandpass filter`→`12 to 40 Hz`，再於New Chat輸入
-   `Apply a bandpass filter`→`12 to 40 Hz`。記錄每輪terminal與是否只產生一個bounded action；以同一SHA的
-   v9 report和prompt dossier判讀，不將Host receipt或format recovery當成模型自行續接的證據。
-7. 在對應安全stage重現`Create EEG epochs.`、`Please process this EEG data.`、
-   `Apply a 4 to 38 Hz bandpass and then resample to 128 Hz.`與`Set average reference and normalize with
-   z-score.`。記錄response、confirmation／handoff與bounded action；必要時取消dialog／confirmation。
+6. 輸入 `Apply a bandpass filter`，再單獨輸入 `12 to 40 Hz`。兩次都應保留原資料；
+   重新送出完整要求 `Apply a 12 to 40 Hz bandpass filter` 後，再確認會進入該操作。
+7. 輸入 `Apply a 4 to 38 Hz bandpass and then resample to 128 Hz.`。本回合應詢問先執行哪一件，
+   不能提前修改資料。New Chat、Stop 與 Close 後，舊操作不得再執行。
 
-Modal、按鈕不可用、Space清對話、中文無法commit／重複送出、focus被搶、短bubble尾端空白、完整單一
-action回歸、crash、資料損失、跨New Chat／Stop／Close繼承receipt或失控重複執行都算失敗並停止。第6、7步
-若只重現exact report已列出的bounded limitation則記錄但不阻擋baseline merge；任何更差結果仍阻擋。
-通過後回報日期、完整SHA、實測範圍與Windows輸入法；只有同一SHA的明確通過回報、已知限制接受與merge
-批准，才能完成PR／merge。
+記錄候選 SHA、日期、Windows 輸入法、實測步驟及異常。原生輸入、互動與副作用有回歸時，
+將可重現的步驟交回修正。完整候選依[單輪驗證契約](../validation/README.md#single-turn-assistant-candidate)驗收。
 
 ## 準備交付候選版本 { #handoff }
 

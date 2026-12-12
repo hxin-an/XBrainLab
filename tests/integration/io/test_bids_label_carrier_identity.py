@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
+import mne
 import numpy as np
 import pytest
 
@@ -23,6 +24,7 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.load_data.recipe import ImportRecipe
 
 
 def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -514,6 +516,118 @@ def test_single_recording_reads_its_reviewed_bids_table(
         _assert_applied_labels(service)
     finally:
         service.close()
+
+
+@pytest.mark.parametrize("required", ["excluded", "ambiguous", "selected", "missing"])
+def test_recipe_requires_original_carrier_even_when_only_one_namesake_is_active(
+    tmp_path: Path, required: str, request: pytest.FixtureRequest
+) -> None:
+    root = tmp_path.resolve()
+    eeg = root / "sub-01_task-mi_raw.fif"
+    raw = mne.io.RawArray(
+        np.zeros((1, 500)), mne.create_info(["Cz"], 100, "eeg"), verbose=False
+    )
+    raw.save(eeg, verbose=False)
+    first = root / "A" / "events.tsv"
+    second = root / "B" / "events.tsv"
+    for path, label in ((first, "left"), (second, "right")):
+        if required == "missing" and path == first:
+            continue
+        path.parent.mkdir()
+        path.write_text(
+            f"onset\tduration\ttrial_type\n0.5\t0\t{label}\n", encoding="utf-8"
+        )
+    saved = {
+        "excluded": str(first),
+        "ambiguous": first.name,
+        "selected": str(second),
+        "missing": str(first),
+    }
+    recipe_path = root / "recipe.json"
+    ImportRecipe(
+        recipe_id="namesakes",
+        interpretation_id="reviewed",
+        source_path=str(root),
+        source_kind="folder",
+        selected_eeg_files=[str(eeg)],
+        label_carriers=[saved[required]],
+        excluded_label_carriers=[] if required == "missing" else [str(first)],
+        label_carrier_plan=[
+            {
+                "path": str(second),
+                "selected_target_file": str(eeg),
+                "selected_label_field": "trial_type",
+                "selected_anchor": "onset",
+                "selected_duration_field": "duration",
+                "time_model": "seconds",
+                "placement_method": "interval",
+                "value_decisions": {
+                    "right": {
+                        "role": "stimulus",
+                        "keep_event": True,
+                        "use_as_class": True,
+                        "class_name": "right",
+                    }
+                },
+            }
+        ],
+    ).write_json(str(recipe_path))
+
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    replay = service.execute(
+        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
+    )
+    assert replay.ok, replay.message
+    if required == "missing":
+        summary = replay.diagnostics["preview"]["recipe_reload_summary"]
+        assert [
+            option["saved"] for option in summary["label_carrier_remap_options"]
+        ] == [str(first)], summary
+    decision = service.execute(ValidateInterpretationCommand()).diagnostics[
+        "validation_decision"
+    ]
+    if required == "selected":
+        assert decision["decision"] == "safe", decision
+        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert applied.ok, applied.message
+        assert applied.state.interpretation.class_map == {"right": "right"}
+    else:
+        assert decision["decision"] == "blocked", decision
+        assert any(saved[required] in reason for reason in decision["blocked_reasons"])
+        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+        assert not applied.ok
+        assert applied.state.raw.count == 0
+        assert not service.study.loaded_data_list
+
+
+@pytest.mark.parametrize("required_count", [0, 1, 2])
+def test_remap_cannot_overwrite_another_carriers_classes(
+    tmp_path, request, required_count
+):
+    _root, eeg, events = _fixture(tmp_path)
+    missing = tmp_path / "missing" / events.name
+    choices = _choices(eeg, events)
+    plan = choices["label_carrier_choices"][str(events)]
+    decisions = plan["value_decisions"]
+    choices["required_label_carriers"] = [str(events), str(missing)][:required_count]
+    choices["label_carrier_remap"] = {str(missing): str(events)}
+    choices["label_carrier_choices"][str(missing)] = {
+        **plan,
+        "value_decisions": {
+            key: {**value, "class_name": "wrong"} for key, value in decisions.items()
+        },
+    }
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    assert service.execute(ScanSourceCommand(str(eeg), source_hint="file")).ok
+    preview = service.execute(PreviewInterpretationCommand(choices=choices))
+    assert preview.ok, preview.message
+    assert preview.state.interpretation.class_map == {"0": "Target 0", "1": "Target 1"}
+    decision = service.execute(ValidateInterpretationCommand())
+    assert decision.diagnostics["validation_decision"]["decision"] == "blocked"
+    assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
+    assert not service.study.loaded_data_list
 
 
 @pytest.mark.parametrize("keep_unknown", [True, False], ids=["retained", "omitted"])

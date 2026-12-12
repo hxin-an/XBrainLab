@@ -9,26 +9,29 @@ from typing import Any, cast
 
 import numpy as np
 
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
-
-from ...utils.filesystem_identity import (
-    FilesystemIdentityError,
-    StableDirectoryIdentity,
+from XBrainLab.backend.evaluation.metrics import per_class_metrics
+from XBrainLab.backend.saliency.methods import (
+    SALIENCY_METHOD_STORE_NAMES,
+    has_saliency_data,
 )
-from ...utils.logger import logger
-from ..saliency_artifact_integrity import (
+
+from ...saliency.artifact_integrity import (
     SaliencyArtifactIntegrityError,
-    SaliencyIntegrityDiagnostic,
     SaliencyIntegrityReason,
     build_saliency_artifact_manifest,
     compose_saliency_artifact_manifest,
     verify_saliency_artifact_manifest,
 )
-from ..saliency_provenance import (
+from ...saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
     SaliencyProducerIdentity,
 )
+from ...utils.filesystem_identity import (
+    FilesystemIdentityError,
+    StableDirectoryIdentity,
+)
+from ...utils.logger import logger
 from .artifact_store import (
     EVALUATION_RECORD_ARTIFACT_TYPE,
     ArtifactStoreError,
@@ -72,13 +75,6 @@ def _readonly_array_view(canonical: np.ndarray) -> np.ndarray:
         dtype=canonical.dtype,
         buffer=canonical.base,
     )
-
-
-def _has_items(value: Any) -> bool:
-    try:
-        return len(value) > 0
-    except TypeError:
-        return False
 
 
 def _decode_eval_artifact(
@@ -145,30 +141,6 @@ def _decode_eval_artifact(
         "output": arrays[output_array],
         **reconstructed_stores,
     }
-
-
-def calculate_confusion(output: np.ndarray, label: np.ndarray) -> np.ndarray:
-    """Calculate the confusion matrix from model outputs and ground truth labels.
-
-    Args:
-        output: Model output array of shape ``(n, num_classes)``.
-        label: Ground truth label array of shape ``(n,)``.
-
-    Returns:
-        A confusion matrix of shape ``(num_classes, num_classes)`` where
-        entry ``[i][j]`` is the count of samples with true label ``i``
-        predicted as label ``j``.
-
-    """
-    class_num = output.shape[1] if output.ndim > 1 else len(np.unique(label))
-    confusion = np.zeros((class_num, class_num), dtype=np.uint32)
-    output = output.argmax(axis=1)
-    for ground_truth in range(class_num):
-        for predict in range(class_num):
-            confusion[ground_truth][predict] = (
-                output[label == ground_truth] == predict
-            ).sum()
-    return confusion
 
 
 class EvalRecord:
@@ -379,7 +351,7 @@ class EvalRecord:
             self.saliency_method_parameters = {
                 method: {}
                 for method, store in self._saliency_stores().items()
-                if _has_items(store)
+                if has_saliency_data(store)
             }
         if (
             not _from_artifact
@@ -415,19 +387,10 @@ class EvalRecord:
             return None
         return self._saliency_integrity_error.reason
 
-    @property
-    def saliency_integrity_diagnostics(
-        self,
-    ) -> tuple[SaliencyIntegrityDiagnostic, ...]:
-        """Return bounded method/class diagnostics for an integrity failure."""
-        if self._saliency_integrity_error is None:
-            return ()
-        return self._saliency_integrity_error.diagnostics
-
     def has_saliency_data(self) -> bool:
         """Return whether any attribution method contains class results."""
         return any(
-            _has_items(store)
+            has_saliency_data(store)
             for store in (
                 self.gradient,
                 self.gradient_input,
@@ -471,31 +434,6 @@ class EvalRecord:
             self._seal_saliency_integrity()
             return current
         return self._validate_saliency_context(current)
-
-    def validate_saliency_context(
-        self,
-        epoch_data: Any,
-        *,
-        producer_identity: SaliencyProducerIdentity | None = None,
-    ) -> SaliencyArtifactContext:
-        """Validate an existing artifact identity without mutating the record."""
-        self._raise_saliency_context_error()
-        if self.saliency_context is None:
-            if self._loaded_from_artifact:
-                raise SaliencyContextError(
-                    "This legacy saliency artifact does not contain identity "
-                    "context. Recompute saliency for the current dataset."
-                )
-            raise SaliencyContextError(
-                "Saliency identity context is not bound. Recompute saliency "
-                "before rendering."
-            )
-        return self._validate_saliency_context(
-            self._build_saliency_context(
-                epoch_data,
-                producer_identity=producer_identity,
-            )
-        )
 
     def _build_saliency_context(
         self,
@@ -601,9 +539,7 @@ class EvalRecord:
         """Preserve metrics while retaining a typed fail-closed saliency error."""
         self.mark_saliency_context_incompatible(str(error))
         self._saliency_integrity_error = SaliencyArtifactIntegrityError(
-            error.reason,
-            self._saliency_context_error or str(error),
-            diagnostics=error.diagnostics,
+            error.reason, self._saliency_context_error or str(error)
         )
 
     def _raise_saliency_context_error(self) -> None:
@@ -1017,51 +953,5 @@ class EvalRecord:
         return sum(self.output.argmax(axis=1) == self.label) / len(self.label)
 
     def get_per_class_metrics(self) -> dict:
-        """Get per-class precision, recall, f1-score, and support.
-
-        Returns:
-            Dictionary where keys are class indices and values are dicts containing:
-            'precision', 'recall', 'f1-score', 'support'
-
-        """
-        if len(self.label) == 0:
-            raise ValueError(
-                "Found empty input array (e.g., `y_true` or `y_pred`) while a "
-                "minimum of 1 sample is required."
-            )
-        class_num = self.output.shape[1]
-        confusion = calculate_confusion(self.output, self.label)
-
-        metrics: dict[int | str, dict[str, float | int]] = {}
-        precision_scores: list[float] = []
-        recall_scores: list[float] = []
-        f1_scores: list[float] = []
-        total_support = 0
-        for class_index in range(class_num):
-            true_positive = int(confusion[class_index, class_index])
-            predicted_count = int(confusion[:, class_index].sum())
-            support = int(confusion[class_index].sum())
-            precision = true_positive / predicted_count if predicted_count else 0.0
-            recall = true_positive / support if support else 0.0
-            f1_denominator = predicted_count + support
-            f1_score = 2.0 * true_positive / f1_denominator if f1_denominator else 0.0
-            metrics[class_index] = {
-                "precision": precision,
-                "recall": recall,
-                "f1-score": f1_score,
-                "support": support,
-            }
-            precision_scores.append(precision)
-            recall_scores.append(recall)
-            f1_scores.append(f1_score)
-            total_support += support
-
-        # Calculate macro average
-        metrics["macro_avg"] = {
-            "precision": float(np.mean(precision_scores)),
-            "recall": float(np.mean(recall_scores)),
-            "f1-score": float(np.mean(f1_scores)),
-            "support": total_support,
-        }
-
-        return metrics
+        """Compute per-class and macro metrics for this record's saved predictions."""
+        return per_class_metrics(self.output, self.label)

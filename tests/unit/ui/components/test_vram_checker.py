@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -29,16 +28,25 @@ from XBrainLab.ui.components.vram_checker import VRAMConflictChecker
 from XBrainLab.ui.qt_settings import application_settings
 
 
+class _VisualizationPanel(QWidget):
+    tabs: QTabWidget
+
+
+class _MainWindow(QMainWindow):
+    stack: QStackedWidget
+    visualization_panel: QWidget
+
+
 @pytest.fixture()
 def widget_main_window(qtbot):
-    main_window = QMainWindow()
+    main_window = _MainWindow()
     stack = QStackedWidget(main_window)
     # The visible workspace order is intentionally fixed here rather than
     # derived from the implementation constants being consolidated.
     for _ in range(4):
         stack.addWidget(QWidget(stack))
 
-    visualization_panel = QWidget(stack)
+    visualization_panel = _VisualizationPanel(stack)
     tabs = QTabWidget(visualization_panel)
     for label in (
         "Saliency Map",
@@ -82,13 +90,13 @@ def acknowledge_warning(allow_real_modals):
 
         def acknowledge():
             dialog = QApplication.activeModalWidget()
+            assert isinstance(dialog, ModalAlertDialog)
             dialogs.append(dialog)
             dialog.acknowledge_button.click()
 
         QTimer.singleShot(0, acknowledge)
         action()
         assert len(dialogs) == 1
-        assert isinstance(dialogs[0], ModalAlertDialog)
         return dialogs[0]
 
     return run
@@ -145,6 +153,8 @@ def test_real_widgets_skip_warning_outside_active_local_3d_conditions(
     checker = VRAMConflictChecker(widget_main_window, lambda: snapshot)
 
     checker.check()
+    if tab_index != 3:
+        checker.on_viz_tab_changed(tab_index)
 
     assert widget_main_window.visualization_panel.isHidden() is (
         panel_hidden or stack_index != 4
@@ -174,7 +184,6 @@ def test_real_widgets_warn_when_switching_to_3d_with_local_mode(
 ):
     widget_main_window.visualization_panel.tabs.setCurrentIndex(0)
 
-    widget_checker.on_viz_tab_changed(0)
     acknowledge_warning(lambda: widget_checker.on_viz_tab_changed(3))
 
 
@@ -194,10 +203,16 @@ def test_real_widgets_skip_warning_for_lazy_visualization_placeholder(
     widget_main_window,
     local_runtime_snapshot,
 ):
-    lazy_placeholder = QWidget(widget_main_window)
+    stack = widget_main_window.stack
+    stack.removeWidget(widget_main_window.visualization_panel)
+    lazy_placeholder = QWidget(stack)
+    stack.addWidget(lazy_placeholder)
+    stack.setCurrentWidget(lazy_placeholder)
     widget_main_window.visualization_panel = lazy_placeholder
     checker = VRAMConflictChecker(widget_main_window, lambda: local_runtime_snapshot)
 
+    assert stack.currentIndex() == 4
+    assert lazy_placeholder.isVisible()
     checker.check()
 
 
@@ -214,6 +229,7 @@ def test_checked_acknowledgement_persists_advisory_opt_out(
     widget_main_window,
     local_runtime_snapshot,
     allow_real_modals,
+    qtbot,
     checked,
     dismiss,
     persisted,
@@ -223,10 +239,11 @@ def test_checked_acknowledgement_persists_advisory_opt_out(
 
     def acknowledge():
         dialog = QApplication.activeModalWidget()
+        assert isinstance(dialog, ModalAlertDialog)
         checkbox = dialog.findChild(QCheckBox)
         observed.append(checkbox is not None)
         if checkbox is not None and checked:
-            QTest.mouseClick(
+            qtbot.mouseClick(
                 checkbox,
                 Qt.MouseButton.LeftButton,
                 pos=QPoint(8, checkbox.height() // 2),
@@ -236,7 +253,7 @@ def test_checked_acknowledgement_persists_advisory_opt_out(
         if dismiss == "ok":
             dialog.acknowledge_button.click()
         elif dismiss == "escape":
-            QTest.keyClick(dialog, Qt.Key.Key_Escape)
+            qtbot.keyClick(dialog, Qt.Key.Key_Escape)
         else:
             dialog.close()
 

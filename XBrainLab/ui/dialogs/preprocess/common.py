@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import QCheckBox, QFrame, QLabel, QVBoxLayout, QWidget
 
-from XBrainLab.ui.dialogs.common import icon_path
+from XBrainLab.ui.styles import icon_path
 
 _DIALOG_MARGINS = (18, 12, 18, 12)
 _DIALOG_SPACING = 12

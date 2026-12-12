@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from threading import Event
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -18,51 +17,14 @@ from XBrainLab.backend.application import (
     ApplicationService,
     SaveDatasetSplitCommand,
 )
-from XBrainLab.backend.dataset import (
-    Epochs,
-    EpochWindowProvenance,
-)
-from XBrainLab.backend.load_data.raw import Raw
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 THREAD_WATCHDOG_SECONDS = 5.0
-
-
-def _off_class_weighting() -> dict[str, object]:
-    """Return detached record metadata for lightweight TrainRecord test stubs."""
-    return {
-        "requested": {
-            "mode": "off",
-            "custom_class_weights": {},
-            "class_map_fingerprint": None,
-        },
-        "resolved": {
-            "class_names": [],
-            "class_order": [],
-            "class_counts": [],
-            "weights": [],
-        },
-    }
-
-
-def _class_value_decisions(
-    class_names: dict[str, str],
-) -> dict[str, dict[str, object]]:
-    return {
-        raw_value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": class_name,
-        }
-        for raw_value, class_name in class_names.items()
-    }
 
 
 def _use_test_raw_factory(
@@ -81,12 +43,12 @@ def _use_test_raw_factory(
         return _minimal_raw(Path(path))
 
     load_mock = MagicMock(side_effect=load)
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load_mock)
+    service.dataset._read_recording = load_mock
     return load_mock
 
 
 def _valid_model_holder() -> ModelHolder:
-    return ModelHolder(int, {})
+    return ModelHolder(torch.nn.Identity, {})
 
 
 def _valid_training_option(*, batch_size: int = 4) -> TrainingOption:

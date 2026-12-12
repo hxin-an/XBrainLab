@@ -15,10 +15,10 @@ __all__ = [
 ]
 
 
-def get_random_state() -> tuple:
+def get_random_state(*, include_cuda: bool = True) -> tuple:
     """Return the current RNG state, importing torch-backed helpers on demand."""
     seed_module = import_module(f"{__name__}.seed")
-    return seed_module.get_random_state()
+    return seed_module.get_random_state(include_cuda=include_cuda)
 
 
 def set_random_state(state: tuple) -> None:

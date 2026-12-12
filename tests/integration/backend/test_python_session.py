@@ -8,6 +8,7 @@ from threading import Event
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
@@ -16,7 +17,6 @@ from XBrainLab.backend.application.commands import (
     SaveInterpretationRecipeCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.application.python_script import preview_python_script
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.runtime import get_application_service
 
@@ -71,7 +71,6 @@ def test_python_session_processes_reviewed_raw_and_preserves_rejected_state(tmp_
 
 def _bids_import(tmp_path):
     from tests.integration.backend.test_application_service_workflow import (
-        _class_value_decisions,
         _write_bids_eeg_motor_imagery_fixture,
     )
 
@@ -87,7 +86,7 @@ def _bids_import(tmp_path):
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": _class_value_decisions(
+                "value_decisions": class_value_decisions(
                     {"left": "Left hand", "right": "Right hand"}
                 ),
             }
@@ -111,7 +110,8 @@ def test_python_bids_workflow_reads_current_sources_and_recipe_checks_drift(
         assert set(labels) == {"Left hand", "Right hand"}
         recipe = tmp_path / "reviewed.json"
         assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
-        script, blocker = preview_python_script(session.study)
+        assert service.wait_for_background_tasks(timeout=5)
+        script, blocker = service.get_python_script_preview()
         assert not blocker, blocker
         assert "sha256" not in script
         assert "def load_reviewed_recordings(session):" in script

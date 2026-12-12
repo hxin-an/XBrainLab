@@ -22,10 +22,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
+from XBrainLab.backend.utils.logger import logger
+from XBrainLab.ui.chat.controller import (
     ChatMessagePresentationKind,
 )
-from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
@@ -371,11 +371,11 @@ class _MessageContentView(QWidget):
         for index, block in enumerate(blocks[:common_prefix]):
             if block.text == self._blocks[index].text:
                 continue
-            view = retained_views[index]
-            if isinstance(view, QTextBrowser):
-                view.setMarkdown(block.text)
-            elif isinstance(view, _CodeBlockView):
-                view.set_streaming_text(block.text)
+            retained = retained_views[index]
+            if isinstance(retained, QTextBrowser):
+                retained.setMarkdown(block.text)
+            elif isinstance(retained, _CodeBlockView):
+                retained.set_streaming_text(block.text)
 
         while self._layout.count() > common_prefix:
             item = self._layout.takeAt(common_prefix)

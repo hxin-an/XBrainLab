@@ -18,10 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
-)
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.dev.handoff_gate_spec import (
+    DASHBOARD_LATEST_PATHS,
     HANDOFF_GATE_SPECS,
     HANDOFF_RELEASE_PROFILES,
     MODEL_CACHE_DIR_TOKEN,
@@ -41,8 +43,10 @@ from scripts.dev.sensitive_path_redaction import (
 from scripts.dev.sensitive_path_redaction import (
     redact_sensitive_text as _redact_sensitive_text,
 )
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
+)
 
-ROOT = Path(__file__).resolve().parents[2]
 DOSSIER_NAME = "handoff-evidence.json"
 SCHEMA_VERSION = 5
 DEFAULT_BRANCH = "main"
@@ -59,6 +63,7 @@ _SANITIZED_INHERITED_ENVIRONMENT = (
     "XBRAINLAB_MODEL_CACHE_DIR",
     "XBRAINLAB_RAG_CACHE_DIR",
 )
+_LOG_TAIL_LENGTH = 4_000
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 
 
@@ -121,12 +126,12 @@ def record_handoff_command(
             "Stdout artifact registration is controlled by the registered gate spec."
         )
 
-    checkout = _checkout_identity(
+    checkout = read_checkout_identity(
         root,
         expected_branch=expected_branch,
         require_upstream=require_upstream,
     )
-    output_root, evidence_root_policy = _validated_evidence_root(
+    output_root, evidence_root_policy = validate_evidence_root(
         evidence_root,
         repo_root=root,
         commit_sha=str(checkout["commit_sha"]),
@@ -140,154 +145,155 @@ def record_handoff_command(
     output_root.mkdir(parents=True, exist_ok=True)
     logs_dir = output_root / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    _prepare_registered_artifacts(output_root, spec=spec)
 
-    source_before = (
-        collect_source_identity(root, refresh=True)
-        if manifest_source_identity is None
-        else _validated_manifest_source_identity(
-            manifest_source_identity,
-            root=root,
-            checkout=checkout,
-        )
+    source_before = _recording_source_identity(
+        manifest_source_identity, root=root, checkout=checkout
     )
-    _require_clean_source(source_before)
     required_environment = _resolved_required_environment(
         spec,
         model_cache_dir=model_cache_dir,
         rag_cache_dir=rag_cache_dir,
     )
     recorded_environment = _recorded_environment(spec, required_environment)
+    dossier = _dossier_before_gate(
+        output_root,
+        checkout=checkout,
+        evidence_root_policy=evidence_root_policy,
+        source_identity=source_before,
+        check_id=check_name,
+        release_profile=profile,
+        deferred=defer_dossier_update,
+    )
+    _prepare_registered_artifacts(output_root, spec=spec)
     execution_environment = os.environ.copy()
     for name in _SANITIZED_INHERITED_ENVIRONMENT:
         execution_environment.pop(name, None)
     execution_environment.update(required_environment)
     started_at = datetime.now(UTC)
     started = time.monotonic()
-    return_code, stdout, stderr, timed_out = _run_bounded_command(
-        argv,
-        cwd=root,
-        timeout_seconds=float(timeout_seconds),
-        environment=execution_environment,
-    )
-    if timed_out:
-        stderr += (
-            f"\nCommand exceeded the recorder timeout of {timeout_seconds:.3f}s.\n"
+    recorded_pass = False
+    try:
+        return_code, stdout, stderr, timed_out = _run_bounded_command(
+            argv,
+            cwd=root,
+            timeout_seconds=float(timeout_seconds),
+            environment=execution_environment,
         )
-    redactions = _sensitive_environment_redactions(spec, required_environment)
-    stdout = _redact_sensitive_text(stdout, redactions)
-    stderr = _redact_sensitive_text(stderr, redactions)
-    duration_seconds = round(time.monotonic() - started, 3)
-
-    stem = f"section-{section_name}-{check_name}"
-    stdout_path = logs_dir / f"{stem}.stdout.log"
-    stderr_path = logs_dir / f"{stem}.stderr.log"
-    _write_text_exact(stdout_path, stdout)
-    _write_text_exact(stderr_path, stderr)
-    if spec.stdout_artifact_path:
-        artifact_path = _contained_output_path(
-            output_root,
-            spec.stdout_artifact_path,
-        )
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_text_exact(artifact_path, stdout)
-    _redact_registered_text_artifacts(
-        output_root,
-        spec=spec,
-        redactions=redactions,
-    )
-
-    if manifest_source_identity is None:
-        source_after = collect_source_identity(root, refresh=True)
-    else:
-        try:
-            checkout_after = _checkout_identity(
-                root,
-                expected_branch=expected_branch,
-                require_upstream=require_upstream,
+        if timed_out:
+            stderr += (
+                f"\nCommand exceeded the recorder timeout of {timeout_seconds:.3f}s.\n"
             )
-        except HandoffEvidenceError as error:
+        redactions = _sensitive_environment_redactions(spec, required_environment)
+        stdout = _redact_sensitive_text(stdout, redactions)
+        stderr = _redact_sensitive_text(stderr, redactions)
+        duration_seconds = round(time.monotonic() - started, 3)
+
+        stem = f"section-{section_name}-{check_name}"
+        stdout_path = logs_dir / f"{stem}.stdout.log"
+        stderr_path = logs_dir / f"{stem}.stderr.log"
+        _write_text_exact(stdout_path, stdout)
+        _write_text_exact(stderr_path, stderr)
+        if spec.stdout_artifact_path:
+            artifact_path = _contained_output_path(
+                output_root,
+                spec.stdout_artifact_path,
+            )
+            artifact_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_text_exact(artifact_path, stdout)
+        _redact_registered_text_artifacts(
+            output_root,
+            spec=spec,
+            redactions=redactions,
+        )
+
+        if manifest_source_identity is None:
             source_after = collect_source_identity(root, refresh=True)
-            source_after["gate_guard_error"] = str(error)
         else:
-            source_after = (
-                source_before
-                if checkout_after == checkout
-                else {
-                    **collect_source_identity(root, refresh=True),
-                    "gate_guard_error": "Checkout identity changed during gate.",
-                }
-            )
-    source_stable = bool(source_before.get("source_digest")) and (
-        source_before == source_after
-    )
-    pytest_attestation, pytest_attestation_failure = _validated_pytest_attestation(
-        output_root,
-        spec=spec,
-        return_code=return_code,
-    )
-    pytest_outcomes = _pytest_outcomes_from_evidence(
-        spec,
-        pytest_attestation,
-        output=f"{stdout}\n{stderr}",
-    )
-    artifact_records, artifact_failures = _collect_registered_artifacts(
-        output_root,
-        spec=spec,
-    )
-    failure_reasons = _derive_failure_reasons(
-        spec=spec,
-        timed_out=timed_out,
-        return_code=return_code,
-        source_stable=source_stable,
-        pytest_outcomes=pytest_outcomes,
-        pytest_attestation_failure=pytest_attestation_failure,
-        artifact_failures=artifact_failures,
-    )
-
-    record: dict[str, Any] = {
-        "section": section_name,
-        "check_id": check_name,
-        "command": list(argv),
-        "started_at": started_at.isoformat(),
-        "duration_seconds": duration_seconds,
-        "timeout_seconds": float(timeout_seconds),
-        "environment": recorded_environment,
-        "sanitized_environment_names": list(_SANITIZED_INHERITED_ENVIRONMENT),
-        "outcome_policy": _outcome_policy_record(spec),
-        "artifact_policy": _artifact_policy_record(spec),
-        "timed_out": timed_out,
-        "return_code": return_code,
-        "passed": not failure_reasons,
-        "failure_reason": " ".join(failure_reasons),
-        "source_stable": bool(source_stable),
-        "source_before": source_before,
-        "source_after": source_after,
-        "protected_dirty_paths": list(checkout["protected_dirty_paths"]),
-        "pytest_attestation_enforced": spec.outcome.require_pytest_attestation,
-        "pytest_outcomes": pytest_outcomes,
-        "pytest_completion_attestation": pytest_attestation,
-        "artifacts": artifact_records,
-        "stdout_log": _file_record(stdout_path, root=output_root),
-        "stderr_log": _file_record(stderr_path, root=output_root),
-        "stdout_tail": stdout[-4_000:],
-        "stderr_tail": stderr[-4_000:],
-    }
-    if spec.stdout_artifact_path:
-        record["stdout_artifact"] = _file_record(
-            _contained_output_path(output_root, spec.stdout_artifact_path),
-            root=output_root,
+            try:
+                checkout_after = read_checkout_identity(
+                    root,
+                    expected_branch=expected_branch,
+                    require_upstream=require_upstream,
+                )
+            except HandoffEvidenceError as error:
+                source_after = collect_source_identity(root, refresh=True)
+                source_after["gate_guard_error"] = str(error)
+            else:
+                source_after = (
+                    source_before
+                    if checkout_after == checkout
+                    else {
+                        **collect_source_identity(root, refresh=True),
+                        "gate_guard_error": "Checkout identity changed during gate.",
+                    }
+                )
+        source_stable = bool(source_before.get("source_digest")) and (
+            source_before == source_after
         )
-    if not defer_dossier_update:
-        _update_dossier(
+        pytest_attestation, pytest_attestation_failure = _validated_pytest_attestation(
             output_root,
-            checkout=checkout,
-            evidence_root_policy=evidence_root_policy,
-            source_identity=source_before,
-            record=record,
-            release_profile=profile,
+            spec=spec,
+            return_code=return_code,
         )
-    return record
+        pytest_outcomes = _pytest_outcomes_from_evidence(
+            spec,
+            pytest_attestation,
+            output=f"{stdout}\n{stderr}",
+        )
+        artifact_records, artifact_failures = _collect_registered_artifacts(
+            output_root,
+            spec=spec,
+        )
+        failure_reasons = _derive_failure_reasons(
+            spec=spec,
+            timed_out=timed_out,
+            return_code=return_code,
+            source_stable=source_stable,
+            pytest_outcomes=pytest_outcomes,
+            pytest_attestation_failure=pytest_attestation_failure,
+            artifact_failures=artifact_failures,
+        )
+
+        record: dict[str, Any] = {
+            "section": section_name,
+            "check_id": check_name,
+            "command": list(argv),
+            "started_at": started_at.isoformat(),
+            "duration_seconds": duration_seconds,
+            "timeout_seconds": float(timeout_seconds),
+            "environment": recorded_environment,
+            "sanitized_environment_names": list(_SANITIZED_INHERITED_ENVIRONMENT),
+            "outcome_policy": _outcome_policy_record(spec),
+            "artifact_policy": _artifact_policy_record(spec),
+            "timed_out": timed_out,
+            "return_code": return_code,
+            "passed": not failure_reasons,
+            "failure_reason": " ".join(failure_reasons),
+            "source_stable": bool(source_stable),
+            "source_before": source_before,
+            "source_after": source_after,
+            "protected_dirty_paths": list(checkout["protected_dirty_paths"]),
+            "pytest_attestation_enforced": spec.outcome.require_pytest_attestation,
+            "pytest_outcomes": pytest_outcomes,
+            "pytest_completion_attestation": pytest_attestation,
+            "artifacts": artifact_records,
+            "stdout_log": _file_record(stdout_path, root=output_root),
+            "stderr_log": _file_record(stderr_path, root=output_root),
+            "stdout_tail": stdout[-_LOG_TAIL_LENGTH:],
+            "stderr_tail": stderr[-_LOG_TAIL_LENGTH:],
+        }
+        if spec.stdout_artifact_path:
+            record["stdout_artifact"] = _file_record(
+                _contained_output_path(output_root, spec.stdout_artifact_path),
+                root=output_root,
+            )
+        if not defer_dossier_update:
+            _append_dossier_record(output_root, dossier, record)
+        recorded_pass = not defer_dossier_update and record["passed"]
+        return record
+    finally:
+        if check_name == HANDOFF_RELEASE_PROFILES[profile][-1] and not recorded_pass:
+            withdraw_dashboard_latest(output_root)
 
 
 def persist_handoff_records(
@@ -309,27 +315,20 @@ def persist_handoff_records(
         return
     root = repo_root.expanduser().resolve(strict=True)
     profile = _validated_release_profile(release_profile or "handoff")
-    checkout = _checkout_identity(
+    checkout = read_checkout_identity(
         root,
         expected_branch=expected_branch,
         require_upstream=require_upstream,
     )
-    output_root, evidence_root_policy = _validated_evidence_root(
+    output_root, evidence_root_policy = validate_evidence_root(
         evidence_root,
         repo_root=root,
         commit_sha=str(checkout["commit_sha"]),
         allow_external=allow_external_evidence_root,
     )
-    source_identity = (
-        collect_source_identity(root, refresh=True)
-        if manifest_source_identity is None
-        else _validated_manifest_source_identity(
-            manifest_source_identity,
-            root=root,
-            checkout=checkout,
-        )
+    source_identity = _recording_source_identity(
+        manifest_source_identity, root=root, checkout=checkout
     )
-    _require_clean_source(source_identity)
     check_ids = tuple(
         _validated_id(str(record.get("check_id", "")), field="check id")
         for record in pending
@@ -371,14 +370,15 @@ def persist_handoff_records(
             raise HandoffEvidenceError(f"Deferred handoff record is invalid: {reason}")
         normalized_records.append(record)
     for record in normalized_records:
-        _update_dossier(
+        dossier = _dossier_before_gate(
             output_root,
             checkout=checkout,
             evidence_root_policy=evidence_root_policy,
             source_identity=source_identity,
-            record=record,
+            check_id=record["check_id"],
             release_profile=profile,
         )
+        _append_dossier_record(output_root, dossier, record)
 
 
 def validate_handoff_dossier(
@@ -400,12 +400,12 @@ def validate_handoff_dossier(
             required_check_ids=required_check_ids,
         )
         root = repo_root.expanduser().resolve(strict=True)
-        checkout = _checkout_identity(
+        checkout = read_checkout_identity(
             root,
             expected_branch=expected_branch,
             require_upstream=require_upstream,
         )
-        output_root, evidence_root_policy = _validated_evidence_root(
+        output_root, evidence_root_policy = validate_evidence_root(
             evidence_root,
             repo_root=root,
             commit_sha=str(checkout["commit_sha"]),
@@ -511,8 +511,7 @@ def _validate_check_record(
         )
     except HandoffEvidenceError as error:
         return False, str(error)
-    redactions = _sensitive_environment_redactions(spec, required_environment)
-    sensitive_redactions = redactions
+    sensitive_redactions = _sensitive_environment_redactions(spec, required_environment)
     if raw_record.get("environment") != _recorded_environment(
         spec,
         required_environment,
@@ -548,33 +547,23 @@ def _validate_check_record(
     if source_before != current_source or source_after != current_source:
         return False, f"Handoff check source is stale: {check_id}."
 
-    stdout_ok, stdout_reason, stdout_content = _validate_file_record(
-        output_root,
-        raw_record.get("stdout_log"),
-        expected_relative_path=(f"logs/section-{spec.section}-{check_id}.stdout.log"),
-    )
-    if not stdout_ok:
-        return False, f"{check_id} {stdout_reason}"
-    stderr_ok, stderr_reason, stderr_content = _validate_file_record(
-        output_root,
-        raw_record.get("stderr_log"),
-        expected_relative_path=(f"logs/section-{spec.section}-{check_id}.stderr.log"),
-    )
-    if not stderr_ok:
-        return False, f"{check_id} {stderr_reason}"
-    stdout = stdout_content.decode("utf-8", errors="replace")
-    stderr = stderr_content.decode("utf-8", errors="replace")
-    if _contains_sensitive_path(
-        stdout, sensitive_redactions
-    ) or _contains_sensitive_path(
-        stderr,
-        sensitive_redactions,
+    logs: dict[str, str] = {}
+    for stream in ("stdout", "stderr"):
+        valid, reason, content = _validate_file_record(
+            output_root,
+            raw_record.get(f"{stream}_log"),
+            expected_relative_path=f"logs/section-{spec.section}-{check_id}.{stream}.log",
+        )
+        if not valid:
+            return False, f"{check_id} {reason}"
+        logs[stream] = content.decode("utf-8", errors="replace")
+    if any(
+        _contains_sensitive_path(log, sensitive_redactions) for log in logs.values()
     ):
         return False, f"Handoff check log contains a sensitive cache path: {check_id}."
-    if raw_record.get("stdout_tail") != stdout[-4_000:]:
-        return False, f"Handoff check stdout tail was edited: {check_id}."
-    if raw_record.get("stderr_tail") != stderr[-4_000:]:
-        return False, f"Handoff check stderr tail was edited: {check_id}."
+    for stream, log in logs.items():
+        if raw_record.get(f"{stream}_tail") != log[-_LOG_TAIL_LENGTH:]:
+            return False, f"Handoff check {stream} tail was edited: {check_id}."
 
     timed_out = raw_record.get("timed_out")
     return_code = raw_record.get("return_code")
@@ -594,7 +583,7 @@ def _validate_check_record(
     pytest_outcomes = _pytest_outcomes_from_evidence(
         spec,
         pytest_attestation,
-        output=f"{stdout}\n{stderr}",
+        output=f"{logs['stdout']}\n{logs['stderr']}",
     )
     if raw_record.get("pytest_outcomes") != pytest_outcomes:
         return False, f"Handoff check pytest summary was edited: {check_id}."
@@ -651,7 +640,7 @@ def _validate_check_record(
     return True, ""
 
 
-def _checkout_identity(
+def read_checkout_identity(
     root: Path,
     *,
     expected_branch: str,
@@ -690,15 +679,21 @@ def _checkout_identity(
     }
 
 
-def _validated_manifest_source_identity(
-    identity: Mapping[str, Any],
+def _recording_source_identity(
+    identity: Mapping[str, Any] | None,
     *,
     root: Path,
     checkout: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Validate the manifest's full-source barrier for one lightweight gate run."""
-    candidate = dict(identity)
+    """Require clean source for immediate and deferred gate records."""
+    candidate = (
+        collect_source_identity(root, refresh=True)
+        if identity is None
+        else dict(identity)
+    )
     _require_clean_source(candidate)
+    if identity is None:
+        return candidate
     expected = {
         "repo_root": str(root),
         "branch": checkout.get("branch"),
@@ -780,7 +775,7 @@ def _require_clean_source(identity: dict[str, Any]) -> None:
         raise HandoffEvidenceError("Handoff evidence requires clean source identity.")
 
 
-def _validated_evidence_root(
+def validate_evidence_root(
     path: Path,
     *,
     repo_root: Path,
@@ -1069,22 +1064,7 @@ def _derive_failure_reasons(
         failure_reasons.append("Source changed while the gate command was running.")
     if pytest_attestation_failure is not None:
         failure_reasons.append(pytest_attestation_failure)
-    if (
-        spec.outcome.require_pytest_attestation
-        and pytest_outcomes.get("passed", 0) <= 0
-    ):
-        failure_reasons.append("Required pytest attestation reported no passing cases.")
-    disallowed = {
-        key: pytest_outcomes.get(key, 0)
-        for key in spec.outcome.forbidden_pytest_outcomes
-        if pytest_outcomes.get(key, 0) > 0
-    }
-    if disallowed:
-        failure_reasons.append(
-            "Disallowed pytest outcome was reported: "
-            + ", ".join(f"{key}={value}" for key, value in sorted(disallowed.items()))
-            + "."
-        )
+    failure_reasons.extend(spec.outcome.pytest_failures(pytest_outcomes))
     failure_reasons.extend(artifact_failures)
     return failure_reasons
 
@@ -1280,16 +1260,17 @@ def _validate_file_record(
     return True, "", content
 
 
-def _update_dossier(
+def _dossier_before_gate(
     output_root: Path,
     *,
     checkout: dict[str, Any],
     evidence_root_policy: dict[str, str],
     source_identity: dict[str, Any],
-    record: dict[str, Any],
+    check_id: str,
     release_profile: str,
-) -> None:
-    dossier_path = output_root / DOSSIER_NAME
+    deferred: bool = False,
+) -> dict[str, Any]:
+    dossier_path = _contained_output_path(output_root, DOSSIER_NAME)
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "profile": release_profile,
@@ -1307,10 +1288,12 @@ def _update_dossier(
                 "Existing handoff dossier is unreadable."
             ) from error
         if (
-            existing.get("schema_version") != SCHEMA_VERSION
+            not isinstance(existing, dict)
+            or existing.get("schema_version") != SCHEMA_VERSION
             or existing.get("profile") != release_profile
-            or existing.get("checkout", {}).get("commit_sha")
-            != checkout.get("commit_sha")
+            or not isinstance(existing.get("checkout"), dict)
+            or not isinstance(existing.get("source_identity"), dict)
+            or existing["checkout"].get("commit_sha") != checkout.get("commit_sha")
             or existing.get("evidence_root_policy") != evidence_root_policy
             or existing.get("source_identity", {}).get("source_digest")
             != source_identity.get("source_digest")
@@ -1330,7 +1313,11 @@ def _update_dossier(
         raise HandoffEvidenceError(
             "Existing handoff dossier execution order is malformed."
         )
-    check_id = str(record["check_id"])
+    final = HANDOFF_RELEASE_PROFILES[release_profile][-1]
+    if final in checks and (check_id == final or deferred):
+        raise HandoffEvidenceError(
+            "Dashboard is recorded. Rerun a preceding gate first."
+        )
     registry_order = tuple(HANDOFF_GATE_SPECS)
     registry_index = {name: index for index, name in enumerate(registry_order)}
     current_index = registry_index[check_id]
@@ -1340,11 +1327,37 @@ def _update_dossier(
         if name in registry_index and registry_index[name] < current_index
     ]
     retained_checks = {name: checks[name] for name in retained_order if name in checks}
+    if deferred and retained_order != execution_order:
+        raise HandoffEvidenceError("Reopen the dossier before starting parallel gates.")
+    withdraw_dashboard_latest(output_root)
     payload["checks"] = retained_checks
-    payload["execution_order"] = [*retained_order, check_id]
-    checks = retained_checks
-    checks[check_id] = record
-    _atomic_write_json(dossier_path, payload)
+    payload["execution_order"] = retained_order
+    if retained_order != execution_order:
+        # Invalidate superseded evidence before a command can fail or be interrupted.
+        _atomic_write_json(dossier_path, payload)
+    return payload
+
+
+def _append_dossier_record(
+    root: Path, payload: dict[str, Any], record: dict[str, Any]
+) -> None:
+    check_id = record["check_id"]
+    payload["checks"][check_id] = record
+    payload["execution_order"].append(check_id)
+    payload["generated_at"] = datetime.now(UTC).isoformat()
+    _atomic_write_json(root / DOSSIER_NAME, payload)
+
+
+def withdraw_dashboard_latest(evidence_root: Path) -> None:
+    """Remove only the two replaceable views, without traversing a directory link."""
+    for relative in DASHBOARD_LATEST_PATHS:
+        path = Path(relative)
+        parent = _contained_output_path(evidence_root, path.parent.as_posix())
+        if parent.resolve() != parent:
+            raise HandoffEvidenceError(
+                "Dashboard output directory must not be redirected."
+            )
+        (parent / path.name).unlink(missing_ok=True)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:

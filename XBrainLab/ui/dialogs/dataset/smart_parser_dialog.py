@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.load_data.metadata import RECORDING_ENTITIES
 from XBrainLab.backend.utils.filename_parser import FilenameParser
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -381,7 +382,7 @@ class SmartParserDialog(BaseDialog):
         self.table.setObjectName("SmartParserPreviewTable")
         self.table.setColumnCount(5)
         self.table.setHorizontalHeaderLabels(
-            ["File", "Subject", "Session", "Task", "Run"],
+            ["File", *(key.title() for key in RECORDING_ENTITIES)],
         )
         self.table.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -709,33 +710,18 @@ class SmartParserDialog(BaseDialog):
                 sub = self._clean_metadata_value(sub)
                 sess = self._clean_metadata_value(sess)
 
-            # Update Table
-            sub_item = QTableWidgetItem(sub)
-            sess_item = QTableWidgetItem(sess)
-            task_item = QTableWidgetItem(task)
-            run_item = QTableWidgetItem(run)
-
-            # Highlight if found
-            if sub != "-":
-                sub_item.setBackground(QColor("#1f5e3a"))
-                sub_item.setForeground(QColor("#ffffff"))
-            if sess != "-":
-                sess_item.setBackground(QColor("#214c7a"))
-                sess_item.setForeground(QColor("#ffffff"))
-            if task != "-":
-                task_item.setBackground(QColor("#3d4154"))
-                task_item.setForeground(QColor("#ffffff"))
-            if run != "-":
-                run_item.setBackground(QColor("#3d4154"))
-                run_item.setForeground(QColor("#ffffff"))
-
-            self.table.setItem(row, 1, sub_item)
-            self.table.setItem(row, 2, sess_item)
-            self.table.setItem(row, 3, task_item)
-            self.table.setItem(row, 4, run_item)
-
-            if any(value != "-" for value in (sub, sess, task, run)):
-                self.parsed_data[filepath] = (sub, sess, task, run)
+            values = (sub, sess, task, run)
+            colors = {"subject": "#1f5e3a", "session": "#214c7a"}
+            for column, (field, value) in enumerate(
+                zip(RECORDING_ENTITIES, values, strict=True), 1
+            ):
+                item = QTableWidgetItem(value)
+                if value != "-":
+                    item.setBackground(QColor(colors.get(field, "#3d4154")))
+                    item.setForeground(QColor("#ffffff"))
+                self.table.setItem(row, column, item)
+            if any(value != "-" for value in values):
+                self.parsed_data[filepath] = values
 
         self._sync_preview_table_height()
 
@@ -776,7 +762,7 @@ class SmartParserDialog(BaseDialog):
     @staticmethod
     def _bids_metadata_from_filename(filename: str) -> tuple[str, str, str, str]:
         fields = []
-        for key in ("sub", "ses", "task", "run"):
+        for key in RECORDING_ENTITIES.values():
             match = re.search(rf"(?:^|_){key}-([^_]+)", filename)
             fields.append(match.group(1) if match else "-")
         return (fields[0], fields[1], fields[2], fields[3])

@@ -18,7 +18,7 @@ from XBrainLab.backend.application import (
     resource_guard,
 )
 from XBrainLab.backend.application.resource_guard import ResourceCheckResult
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.main_window import MainWindow
@@ -110,7 +110,7 @@ def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
         def exec(self):
             return True
 
-        def get_params(self):
+        def get_result(self):
             return ((-0.2, 0.0), selected_events, -0.2, 1.0)
 
         def get_confirmation_receipt(self):
@@ -214,7 +214,7 @@ def test_epoch_ram_block_is_shown_without_copy_or_materialization(
         def exec(self):
             return True
 
-        def get_params(self):
+        def get_result(self):
             return (None, ["left", "right"], -0.2, 1.0)
 
         def get_confirmation_receipt(self):

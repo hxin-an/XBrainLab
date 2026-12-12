@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from scripts.dev.moabb_ui_evidence import cli
-from scripts.dev.moabb_ui_evidence.contract import (
+from scripts.validation.moabb_ui_evidence import cli
+from scripts.validation.moabb_ui_evidence.contract import (
     ARTIFACT_TYPE,
     build_capture_manifest,
     require_build_output_path,
@@ -389,9 +389,11 @@ def test_dirty_application_source_cannot_qualify_site(tmp_path: Path) -> None:
 def test_real_finished_journey_keeps_service_open_until_capture(
     qapp, tmp_path_factory, monkeypatch, close_failure
 ):
-    from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
-    from scripts.dev.moabb_ui_evidence import capture
-    from scripts.dev.moabb_user_journeys.registry import (
+    from scripts.validation.chatpanel_training_fixture import (
+        write_training_ready_raw_fif,
+    )
+    from scripts.validation.moabb_ui_evidence import capture
+    from scripts.validation.moabb_user_journeys.registry import (
         REPO_ROOT,
         load_registry,
         materialize_dataset,
@@ -478,7 +480,7 @@ def test_real_finished_journey_keeps_service_open_until_capture(
 def test_finished_journey_setup_exception_closes_real_service(
     qapp, tmp_path, monkeypatch, close_raises
 ):
-    from scripts.dev.moabb_ui_evidence import capture
+    from scripts.validation.moabb_ui_evidence import capture
     from XBrainLab.backend import application
 
     service = application.ApplicationService()

@@ -2,40 +2,46 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import InitVar, dataclass, replace
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
+from io import BytesIO
+from math import prod
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.evaluation.results import EvaluationCrossFoldIdentity
+from XBrainLab.backend.saliency.methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.training.state import TrainingReadBoundary
 
 if TYPE_CHECKING:
-    from XBrainLab.backend.training.saliency_provenance import (
-        SaliencyProducerIdentity,
-    )
+    from XBrainLab.backend.saliency.provenance import SaliencyProducerIdentity
 from .errors import PreconditionError
-from .evaluation_render import build_evaluation_cross_fold_choices
+from .evaluation_render import (
+    EvaluationCrossFoldChoice,
+    build_evaluation_cross_fold_choices,
+)
 from .montage_capability import (
     MontageCoordinateDimension,
     project_montage_geometry,
 )
+from .render_arrays import readonly_array
 from .training_runtime import TrainingRuntimePort
-from .view_publication import ApplicationViewPublication
+from .view_publication import (
+    ApplicationViewPublication,
+    stale_render_diagnostics,
+    validate_render_source,
+)
 
 
 def _saliency_producer_identity_class() -> type[SaliencyProducerIdentity]:
     """Load training provenance only when a saliency render is requested."""
-    from XBrainLab.backend.training.saliency_provenance import (  # noqa: PLC0415
+    from XBrainLab.backend.saliency.provenance import (  # noqa: PLC0415
         SaliencyProducerIdentity,
     )
 
     return SaliencyProducerIdentity
-
-
-_DETACHED_SALIENCY_ARRAYS = object()
 
 
 @dataclass(frozen=True)
@@ -98,6 +104,19 @@ class SaliencyCrossFoldIdentity:
             raise ValueError("cross-fold saliency members must use canonical order")
         if len({member.run_index for member in self.members}) != 1:
             raise ValueError("cross-fold saliency members must use one run index")
+
+    @classmethod
+    def from_evaluation(
+        cls, cohort: EvaluationCrossFoldIdentity
+    ) -> SaliencyCrossFoldIdentity:
+        return cls(
+            tuple(
+                SaliencyRunIdentity(
+                    SaliencyPlanIdentity(member.plan.plan_index), member.run_index
+                )
+                for member in cohort.members
+            )
+        )
 
     @property
     def run_index(self) -> int:
@@ -210,11 +229,20 @@ class SaliencyRenderRequest:
         object.__setattr__(self, "view", view)
 
 
-def _copy_array_readonly(value: Any) -> np.ndarray:
-    """Copy one array-like payload and permanently disable writes."""
-    copied = np.array(value, copy=True)
-    copied.setflags(write=False)
-    return copied
+class _PublishedSaliencyArrays(Mapping[object, np.ndarray]):
+    """Give each consumer a private shape header over the published numeric bytes."""
+
+    def __init__(self, arrays: dict[object, np.ndarray]) -> None:
+        self._arrays = arrays
+
+    def __getitem__(self, key: object) -> np.ndarray:
+        return readonly_array(self._arrays[key])
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self._arrays)
+
+    def __len__(self) -> int:
+        return len(self._arrays)
 
 
 @dataclass(frozen=True)
@@ -236,9 +264,8 @@ class SaliencyRenderData:
     producer_identities: tuple[SaliencyProducerIdentity, ...] = ()
     subject_choices: tuple[tuple[int, str], ...] = ()
     selected_subject_id: int | None = None
-    _detached_arrays: InitVar[object | None] = None
 
-    def __post_init__(self, _detached_arrays: object | None) -> None:
+    def __post_init__(self) -> None:
         method = str(self.method).strip()
         if not method:
             raise ValueError("render method must be a non-empty string")
@@ -273,11 +300,7 @@ class SaliencyRenderData:
                 completed=index,
                 total=total_classes,
             )
-            copied_store[key] = (
-                self._adopt_detached_array(value)
-                if _detached_arrays is _DETACHED_SALIENCY_ARRAYS
-                else _copy_array_readonly(value)
-            )
+            copied_store[key] = readonly_array(value)
             owned_work_checkpoint(
                 "Copying saliency classes",
                 completed=index + 1,
@@ -319,7 +342,7 @@ class SaliencyRenderData:
         object.__setattr__(
             self,
             "saliency_by_class",
-            MappingProxyType(copied_store),
+            _PublishedSaliencyArrays(copied_store),
         )
         object.__setattr__(
             self,
@@ -350,18 +373,6 @@ class SaliencyRenderData:
         object.__setattr__(self, "tmin", tmin)
         object.__setattr__(self, "source_split", source_split)
         object.__setattr__(self, "aggregation", aggregation)
-
-    @staticmethod
-    def _adopt_detached_array(value: Any) -> np.ndarray:
-        """Freeze one private array that was freshly allocated for this DTO."""
-        if (
-            not isinstance(value, np.ndarray)
-            or not value.flags.owndata
-            or value.base is not None
-        ):
-            raise ValueError("Detached saliency arrays must own their storage")
-        value.setflags(write=False)
-        return value
 
     @property
     def expected_class_count(self) -> int | None:
@@ -416,23 +427,11 @@ class SaliencyRenderPublication:
             raise ValueError("training_generation must be a non-negative integer")
         if not isinstance(self.data, SaliencyRenderData):
             raise TypeError("data must be SaliencyRenderData")
-        if self.operation_id is not None and (
-            not isinstance(self.operation_id, str) or not self.operation_id.strip()
-        ):
-            raise TypeError("operation_id must be a non-empty string or None")
-        if self.split_specification_fingerprint is not None and (
-            not isinstance(self.split_specification_fingerprint, str)
-            or not self.split_specification_fingerprint.strip()
-        ):
-            raise TypeError(
-                "split_specification_fingerprint must be a non-empty string or None"
-            )
-        if self.split_epoch_revision is not None and (
-            isinstance(self.split_epoch_revision, bool)
-            or not isinstance(self.split_epoch_revision, int)
-            or self.split_epoch_revision < 1
-        ):
-            raise TypeError("split_epoch_revision must be a positive integer or None")
+        validate_render_source(
+            operation_id=self.operation_id,
+            split_specification_fingerprint=self.split_specification_fingerprint,
+            split_epoch_revision=self.split_epoch_revision,
+        )
 
 
 def _plan_runs(holder: Any) -> list[Any]:
@@ -475,7 +474,7 @@ def _record_source_split(eval_record: Any) -> str:
     return str(getattr(eval_record, "evaluation_split", None) or "unknown").strip()
 
 
-def _epoch_data_for_holder(holder: Any) -> Any:
+def _dataset_and_epochs(holder: Any) -> tuple[Any, Any]:
     dataset_getter = getattr(holder, "get_dataset", None)
     dataset = (
         dataset_getter()
@@ -488,7 +487,7 @@ def _epoch_data_for_holder(holder: Any) -> Any:
         raise SaliencyRenderPublisher._target_error(
             "EEG epoch data is no longer available"
         )
-    return epoch_data
+    return dataset, epoch_data
 
 
 def _saliency_producer_identity(
@@ -540,11 +539,11 @@ def _ordered_store_keys(
     return None
 
 
-def _validated_method_shape(
+def _validated_method_keys(
     records: list[Any],
     method: str,
     class_map: tuple[tuple[object, str], ...],
-) -> tuple[tuple[object, ...], tuple[int, int]] | None:
+) -> tuple[object, ...] | None:
     attribute = SALIENCY_METHOD_STORE_NAMES[method]
     expected_keys: tuple[object, ...] | None = None
     trailing_shape: tuple[int, int] | None = None
@@ -587,48 +586,33 @@ def _validated_method_shape(
                 return None
     if expected_keys is None or trailing_shape is None:
         return None
-    return expected_keys, trailing_shape
+    return expected_keys
 
 
-def build_saliency_cross_fold_choices(
+def visualization_cross_fold_choices(
     plans: Iterable[Any],
-) -> tuple[SaliencyCrossFoldChoice, ...]:
-    """Publish pooled out-of-fold summaries admitted by Evaluation evidence."""
+) -> Iterator[tuple[EvaluationCrossFoldChoice, SaliencyCrossFoldChoice | None]]:
+    """Pair each admitted evaluation fold set with its available saliency."""
     indexed_plans = list(plans)
-    choices: list[SaliencyCrossFoldChoice] = []
-    for evaluation_choice in build_evaluation_cross_fold_choices(indexed_plans):
+    for evaluation in build_evaluation_cross_fold_choices(indexed_plans):
         try:
-            validated = _validate_saliency_cross_fold_choice(
-                indexed_plans,
-                evaluation_choice,
-            )
+            saliency = _validate_saliency_cross_fold_choice(indexed_plans, evaluation)
         except (AssertionError, TypeError, ValueError):
-            continue
-        choices.append(validated.choice)
-    return tuple(choices)
-
-
-def _saliency_members(evaluation_choice: Any) -> tuple[SaliencyRunIdentity, ...]:
-    return tuple(
-        SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(member.plan.plan_index),
-            run_index=member.run_index,
-        )
-        for member in evaluation_choice.identity.members
-    )
+            yield evaluation, None
+        else:
+            yield evaluation, saliency.choice
 
 
 def _validate_saliency_cross_fold_choice(
     indexed_plans: list[Any],
-    evaluation_choice: Any,
+    evaluation_choice: EvaluationCrossFoldChoice,
 ) -> _ValidatedSaliencyCrossFoldChoice:
-    members = _saliency_members(evaluation_choice)
+    identity = SaliencyCrossFoldIdentity.from_evaluation(evaluation_choice.identity)
     records: list[Any] = []
     contexts: list[Any] = []
     epoch_data_items: list[Any] = []
-    source_splits: set[str] = set()
     repeats: set[int] = set()
-    for member in members:
+    for member in identity.members:
         holder, run = _holder_and_run(indexed_plans, member)
         repeat = getattr(run, "repeat", None)
         if isinstance(repeat, bool) or not isinstance(repeat, int):
@@ -637,15 +621,13 @@ def _validate_saliency_cross_fold_choice(
         record = _saliency_eval_record(run)
         if record is None:
             raise ValueError("cross-fold saliency record is unavailable")
-        source_split = _record_source_split(record)
-        if source_split != "test":
+        if _record_source_split(record) != "test":
             raise ValueError("cross-fold saliency must use test data")
-        source_splits.add(source_split)
         producer_identity = _saliency_producer_identity(holder, run, record)
         validator = getattr(record, "validate_sealed_saliency_render_snapshot", None)
         if producer_identity is None or not callable(validator):
             raise ValueError("saliency provenance is unavailable")
-        epoch_data = _epoch_data_for_holder(holder)
+        _, epoch_data = _dataset_and_epochs(holder)
         context = validator(
             epoch_data,
             producer_identity=producer_identity,
@@ -653,7 +635,7 @@ def _validate_saliency_cross_fold_choice(
         records.append(record)
         contexts.append(context)
         epoch_data_items.append(epoch_data)
-    if len(repeats) != 1 or len(source_splits) != 1:
+    if len(repeats) != 1:
         raise ValueError("cross-fold run identity differs")
     axis_identities = {_context_axis_identity(context) for context in contexts}
     if len(axis_identities) != 1:
@@ -664,10 +646,9 @@ def _validate_saliency_cross_fold_choice(
     methods: list[str] = []
     class_store_keys: tuple[object, ...] | None = None
     for method in SALIENCY_METHOD_STORE_NAMES:
-        method_shape = _validated_method_shape(records, method, class_map)
-        if method_shape is None:
+        store_keys = _validated_method_keys(records, method, class_map)
+        if store_keys is None:
             continue
-        store_keys, _shape = method_shape
         if class_store_keys is None:
             class_store_keys = store_keys
         elif class_store_keys != store_keys:
@@ -677,7 +658,7 @@ def _validate_saliency_cross_fold_choice(
         raise ValueError("cross-fold methods are incomplete")
     return _ValidatedSaliencyCrossFoldChoice(
         choice=SaliencyCrossFoldChoice(
-            identity=SaliencyCrossFoldIdentity(members=members),
+            identity=identity,
             display_name=evaluation_choice.display_name,
             run_label=evaluation_choice.run_label,
             methods=tuple(methods),
@@ -696,6 +677,69 @@ def _validate_saliency_cross_fold_choice(
         contexts=tuple(contexts),
         epoch_data=tuple(epoch_data_items),
     )
+
+
+def _immutable_blocks(
+    shape: tuple[int, ...], dtype: np.dtype, blocks: Iterable[np.ndarray]
+) -> np.ndarray:
+    """Write contiguous numeric blocks directly into this class's final storage."""
+    if dtype.hasobject:
+        raise TypeError("Saliency arrays must not contain Python objects")
+    with BytesIO() as storage:
+        byte_count = prod(shape) * dtype.itemsize
+        if byte_count:
+            storage.seek(byte_count - 1)
+            storage.write(b"\0")
+            storage.seek(0)
+        for block in blocks:
+            storage.write(np.ascontiguousarray(block, dtype=dtype).data)
+        if storage.tell() != byte_count:
+            raise ValueError("Saliency values do not match the expected shape")
+        return np.ndarray(shape, dtype=dtype, buffer=storage.getvalue())
+
+
+def _render_class_arrays(
+    arrays: tuple[np.ndarray, ...], *, scale: float | None, fold_stage: str = ""
+) -> np.ndarray:
+    """Pool or normalize a class without a second full-size payload."""
+    from .owned_work import owned_work_checkpoint  # noqa: PLC0415
+
+    if len(arrays) == 1 and scale is None:
+        return readonly_array(arrays[0])
+    dtype = np.result_type(*(array.dtype for array in arrays))
+    if scale is not None and not np.issubdtype(dtype, np.floating):
+        dtype = np.dtype(np.float64)
+    shape = arrays[0].shape
+    if len(arrays) > 1:
+        if not shape or any(a.shape[1:] != shape[1:] or not a.ndim for a in arrays):
+            raise ValueError(
+                "Cross-fold saliency arrays must share channel and time axes"
+            )
+        shape = (sum(array.shape[0] for array in arrays), *shape[1:])
+
+    def blocks() -> Iterator[np.ndarray]:
+        for index, array in enumerate(arrays):
+            if fold_stage:
+                owned_work_checkpoint(fold_stage, completed=index, total=len(arrays))
+            for block in np.nditer(
+                array,
+                flags=["external_loop", "buffered", "zerosize_ok"],
+                order="C",
+                op_dtypes=[dtype],
+                casting="safe",
+                buffersize=65536,
+            ):
+                yield (
+                    np.asarray(block)
+                    if scale is None
+                    else np.divide(block, np.asarray(scale, dtype=dtype))
+                )
+            if fold_stage:
+                owned_work_checkpoint(
+                    fold_stage, completed=index + 1, total=len(arrays)
+                )
+
+    return _immutable_blocks(shape, dtype, blocks())
 
 
 def _normalize_saliency_store(
@@ -732,18 +776,10 @@ def _normalize_saliency_store(
                 "Saliency data contains non-finite values",
                 diagnostics={"retryable": False},
             )
-        maxima.append(float(np.max(np.abs(values), initial=0.0)))
+        maxima.append(
+            max(abs(float(values.min(initial=0))), abs(float(values.max(initial=0))))
+        )
     scale = max(maxima)
-    if scale <= np.finfo(np.float64).eps:
-        copied: dict[object, np.ndarray] = {}
-        for index, (key, values) in enumerate(arrays.items(), start=1):
-            owned_work_checkpoint(
-                "Normalizing saliency values",
-                completed=index,
-                total=total,
-            )
-            copied[key] = np.array(values, copy=True)
-        return copied
     normalized: dict[object, np.ndarray] = {}
     for index, (key, values) in enumerate(arrays.items(), start=1):
         owned_work_checkpoint(
@@ -751,18 +787,9 @@ def _normalize_saliency_store(
             completed=index - 1,
             total=total,
         )
-        output_dtype = (
-            values.dtype
-            if np.issubdtype(values.dtype, np.floating)
-            else np.dtype(np.float64)
+        normalized[key] = _render_class_arrays(
+            (values,), scale=scale if scale > np.finfo(np.float64).eps else None
         )
-        destination = np.empty(values.shape, dtype=output_dtype)
-        np.divide(
-            values,
-            np.asarray(scale, dtype=output_dtype),
-            out=destination,
-        )
-        normalized[key] = destination
         owned_work_checkpoint(
             "Normalizing saliency values",
             completed=index,
@@ -805,7 +832,7 @@ def _pool_cross_fold_saliency(
         total = len(arrays_by_key)
         for index, (key, arrays) in enumerate(arrays_by_key.items()):
             owned_work_checkpoint(stage, completed=index, total=total)
-            pooled[key] = np.concatenate(arrays, axis=0)
+            pooled[key] = _render_class_arrays(arrays, scale=None)
             owned_work_checkpoint(stage, completed=index + 1, total=total)
         return pooled
 
@@ -822,7 +849,11 @@ def _pool_cross_fold_saliency(
                 completed=scale_count,
                 total=scale_total,
             )
-            maxima.append(float(np.max(np.abs(values), initial=0.0)))
+            maxima.append(
+                max(
+                    abs(float(values.min(initial=0))), abs(float(values.max(initial=0)))
+                )
+            )
             scale_count += 1
             owned_work_checkpoint(
                 "Scaling cross-fold saliency",
@@ -841,38 +872,9 @@ def _pool_cross_fold_saliency(
             completed=class_index,
             total=class_total,
         )
-        total_epochs = sum(int(values.shape[0]) for values in arrays)
-        source_dtype = np.result_type(*(values.dtype for values in arrays))
-        output_dtype = (
-            source_dtype
-            if np.issubdtype(source_dtype, np.floating)
-            else np.dtype(np.float64)
+        pooled[key] = _render_class_arrays(
+            arrays, scale=scale, fold_stage="Normalizing cross-fold saliency folds"
         )
-        destination = np.empty(
-            (total_epochs, *arrays[0].shape[1:]),
-            dtype=output_dtype,
-        )
-        offset = 0
-        fold_total = len(arrays)
-        for fold_index, values in enumerate(arrays):
-            owned_work_checkpoint(
-                "Normalizing cross-fold saliency folds",
-                completed=fold_index,
-                total=fold_total,
-            )
-            next_offset = offset + int(values.shape[0])
-            np.divide(
-                values,
-                np.asarray(scale, dtype=output_dtype),
-                out=destination[offset:next_offset],
-            )
-            offset = next_offset
-            owned_work_checkpoint(
-                "Normalizing cross-fold saliency folds",
-                completed=fold_index + 1,
-                total=fold_total,
-            )
-        pooled[key] = destination
         owned_work_checkpoint(
             "Normalizing cross-fold saliency classes",
             completed=class_index + 1,
@@ -911,7 +913,6 @@ def normalized_saliency_render_publication(
         producer_identities=source.producer_identities,
         subject_choices=source.subject_choices,
         selected_subject_id=source.selected_subject_id,
-        _detached_arrays=_DETACHED_SALIENCY_ARRAYS,
     )
     return SaliencyRenderPublication(
         request=replace(publication.request, normalize=True),
@@ -1057,17 +1058,7 @@ class SaliencyRenderPublisher:
         if eval_record is None:
             raise self._target_error("The selected run has no evaluation record")
 
-        dataset_getter = getattr(holder, "get_dataset", None)
-        dataset = (
-            dataset_getter()
-            if callable(dataset_getter)
-            else getattr(holder, "dataset", None)
-        )
-        epoch_getter = getattr(dataset, "get_epoch_data", None)
-        epoch_data = epoch_getter() if callable(epoch_getter) else None
-        if epoch_data is None:
-            raise self._target_error("EEG epoch data is no longer available")
-
+        dataset, epoch_data = _dataset_and_epochs(holder)
         saliency_store = self._saliency_store(eval_record, request.method)
         class_map, producer_identities = self._validated_class_map(
             eval_record,
@@ -1095,7 +1086,6 @@ class SaliencyRenderPublisher:
             fold_count=1,
             producer_identities=producer_identities,
             subject_choices=subject_choices,
-            adopt_saliency_store=request.normalize or request.subject_id is not None,
         )
 
     def _copy_cross_fold_render_data(
@@ -1109,9 +1099,7 @@ class SaliencyRenderPublisher:
             (
                 candidate
                 for candidate in build_evaluation_cross_fold_choices(holders)
-                if SaliencyCrossFoldIdentity(
-                    members=_saliency_members(candidate),
-                )
+                if SaliencyCrossFoldIdentity.from_evaluation(candidate.identity)
                 == request.run
             ),
             None,
@@ -1188,7 +1176,6 @@ class SaliencyRenderPublisher:
                 )
             ),
             subject_choices=subject_choices,
-            adopt_saliency_store=True,
         )
 
     @staticmethod
@@ -1277,7 +1264,15 @@ class SaliencyRenderPublisher:
             if values.ndim != 3 or values.shape[0] != len(class_subjects):
                 raise invalid_mapping()
             if request.subject_id is not None:
-                filtered[key] = values[class_subjects == request.subject_id]
+                rows = np.flatnonzero(class_subjects == request.subject_id)
+                if len(rows) == len(values):
+                    filtered[key] = values
+                else:
+                    filtered[key] = _immutable_blocks(
+                        (len(rows), *values.shape[1:]),
+                        values.dtype,
+                        (values[index] for index in rows),
+                    )
         return (filtered if request.subject_id is not None else store), choices
 
     def _render_data_from_epoch(
@@ -1291,7 +1286,6 @@ class SaliencyRenderPublisher:
         aggregation: str,
         fold_count: int,
         producer_identities: tuple[SaliencyProducerIdentity, ...] = (),
-        adopt_saliency_store: bool = False,
         subject_choices: tuple[tuple[int, str], ...] = (),
     ) -> SaliencyRenderData:
         event_ids = getattr(epoch_data, "event_id", {}) or {}
@@ -1331,12 +1325,13 @@ class SaliencyRenderPublisher:
                 raise self._position_precondition_error(request.view)
             positions = list(geometry.positions)
         if not positions and request.view in _POSITION_DEPENDENT_VIEWS:
-            positions = self._automatic_montage_projection(
+            projected = self._automatic_montage_projection(
                 channel_names,
                 view=request.view,
             )
-            if not positions:
+            if not projected:
                 raise self._position_precondition_error(request.view)
+            positions = projected
         model_args = self._required_call(epoch_data, "get_model_args")
         sfreq = model_args.get("sfreq") if isinstance(model_args, dict) else None
         if sfreq is None:
@@ -1362,9 +1357,6 @@ class SaliencyRenderPublisher:
             producer_identities=producer_identities,
             subject_choices=subject_choices,
             selected_subject_id=request.subject_id,
-            _detached_arrays=(
-                _DETACHED_SALIENCY_ARRAYS if adopt_saliency_store else None
-            ),
         )
 
     def _automatic_montage_projection(
@@ -1530,18 +1522,12 @@ class SaliencyRenderPublisher:
             "Refresh Visualization and try again.",
             diagnostics={
                 "saliency_render_stale": True,
-                "training_state_changed": before_boundary != after_boundary
-                or not after_boundary.stable,
-                "retryable": True,
-                "publication_generation_before": request.publication_generation,
-                "publication_generation_after": after_publication.generation,
-                "observed_publication_generation_before": (
-                    before_publication.generation
-                ),
-                "training_generation_before": before_boundary.token.generation,
-                "training_generation_after": after_boundary.token.generation,
-                "trainer_identity_changed": (
-                    before_boundary.trainer_identity != after_boundary.trainer_identity
+                **stale_render_diagnostics(
+                    request.publication_generation,
+                    before_publication,
+                    after_publication,
+                    before_boundary,
+                    after_boundary,
                 ),
             },
         )
@@ -1558,6 +1544,6 @@ __all__ = [
     "SaliencyRenderRequest",
     "SaliencyRunIdentity",
     "SaliencySelectionIdentity",
-    "build_saliency_cross_fold_choices",
     "normalized_saliency_render_publication",
+    "visualization_cross_fold_choices",
 ]

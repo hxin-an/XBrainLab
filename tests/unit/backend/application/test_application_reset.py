@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from tests.unit.backend.application.application_test_support import (
+    _positive_epoch_data,
     _raw_mock,
     _valid_model_holder,
     _valid_training_option,
@@ -40,12 +41,14 @@ from XBrainLab.backend.application.state import (
     ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
 )
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data.raw import Raw
-from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
+from XBrainLab.backend.application.training_recommendation import (
+    TrainingRecommendationContext,
 )
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
+from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.trainer import Trainer
 
 
 def test_reset_preprocess_is_blocked_while_training_is_running() -> None:
@@ -88,55 +91,83 @@ def test_reset_preprocess_command_does_not_mutate_live_training_state() -> None:
     assert service.study.training_manager.trainer is trainer
 
 
-def test_reset_preprocess_command_rolls_back_stale_training_commit() -> None:
-    service = ApplicationService(Study())
-    manager = service.study.data_manager
-    raw = _raw_mock()
-    raw.get_preprocess_history.return_value = ["filter"]
-    backup = _raw_mock()
-    preprocessed = _raw_mock()
-    preprocessed.get_preprocess_history.return_value = ["filter"]
-    epoch = MagicMock()
-    dataset = MagicMock()
-    generator = MagicMock()
-    trainer = Trainer([])
-    trainer.is_running = MagicMock(return_value=False)
-    manager.loaded_data_list = [raw]
-    manager.backup_loaded_data_list = [backup]
-    manager.preprocessed_data_list = [preprocessed]
-    manager.epoch_data = epoch
-    manager.datasets = [dataset]
-    manager.dataset_generator = generator
-    manager.dataset_locked = True
-    service.study.training_manager.trainer = trainer
-
-    def reset_preprocess(*, force_update: bool) -> None:
-        assert force_update is True
-        manager.loaded_data_list = [backup]
-        manager.backup_loaded_data_list = None
-        manager.preprocessed_data_list = []
-        manager.epoch_data = None
-        manager.datasets = []
-        manager.dataset_generator = None
-        manager.dataset_locked = False
-
-    service.study.reset_preprocess = MagicMock(side_effect=reset_preprocess)
-    service.study.training_manager.retire_trainer_if_current = MagicMock(
-        side_effect=StaleTrainingPipelineMutationError(),
+@pytest.fixture
+def resettable_pipeline():
+    study = Study()
+    raw = Raw(
+        "reset-test.fif",
+        mne.io.RawArray(
+            np.arange(200, dtype=float).reshape(2, 100),
+            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
+            verbose="ERROR",
+        ),
     )
+    study.set_loaded_data_list([raw], force_update=True)
+    service = ApplicationService(study)
+    try:
+        assert service.execute(
+            PreprocessCommand(
+                operation=PreprocessOperation.SELECT_CHANNELS,
+                channels=["C3"],
+            )
+        ).ok
+        assert service.execute(
+            PreprocessCommand(
+                operation=PreprocessOperation.NORMALIZE,
+                method="z-score",
+            )
+        ).ok
+        study.data_manager.epoch_data = _positive_epoch_data()
+        generator = study.get_datasets_generator(
+            DataSplittingConfig(
+                TrainingType.FULL,
+                False,
+                [],
+                [DataSplitter(SplitByType.TRIAL, "0.3", SplitUnit.RATIO)],
+            )
+        )
+        study.data_manager.set_datasets(generator.generate())
+        study.data_manager.dataset_generator = generator
+        study.training_manager.trainer = Trainer([])
+        yield service
+    finally:
+        service.close()
 
+
+@pytest.mark.parametrize(
+    "superseded", [False, True], ids=["write-failure", "new-trainer"]
+)
+def test_reset_preprocess_restores_all_data_after_failed_commit(
+    resettable_pipeline,
+    monkeypatch,
+    superseded,
+):
+    service = resettable_pipeline
+    study = service.study
+    before = service.pipeline_transaction.capture()
+    original = study.trainer
+    replacement = Trainer([])
+    reset = study.reset_preprocess
+
+    def reset_then_fail(*, force_update):
+        reset(force_update=force_update)
+        if superseded:
+            study.training_manager.trainer = replacement
+        else:
+            raise RuntimeError("reset publication failed")
+
+    monkeypatch.setattr(study, "reset_preprocess", reset_then_fail)
     result = service.execute(ResetPreprocessCommand(confirmed=True))
 
-    assert result.failed is True
-    assert result.error_type == ErrorType.PRECONDITION
-    assert manager.loaded_data_list == [raw]
-    assert manager.backup_loaded_data_list == [backup]
-    assert manager.preprocessed_data_list == [preprocessed]
-    assert manager.epoch_data is epoch
-    assert manager.datasets == [dataset]
-    assert manager.dataset_generator is generator
-    assert manager.dataset_locked is True
-    assert service.study.training_manager.trainer is trainer
+    assert result.failed
+    if superseded:
+        assert result.error_type is ErrorType.PRECONDITION
+        assert result.diagnostics["code"] == "training_pipeline_boundary_changed"
+        assert study.trainer is replacement
+    else:
+        assert "reset publication failed" in result.message
+        assert study.trainer is original
+    assert service.pipeline_transaction.capture() == before
 
 
 @pytest.mark.parametrize("command_type", [ResetSessionCommand, NewSessionCommand])
@@ -262,68 +293,72 @@ def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
     ids=["lazy", "materialized"],
 )
 def test_session_reset_uses_one_training_configuration_owner_regardless_of_laziness(
-    monkeypatch: pytest.MonkeyPatch,
     command_type: type[ResetSessionCommand] | type[NewSessionCommand],
     materialize_training_service: bool,
 ) -> None:
     study = Study()
     service = ApplicationService(study)
     manager = study.training_manager
-    manager.set_model_holder(_valid_model_holder())
-    manager.set_training_option(_valid_training_option())
+    manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     manager.saliency_params = {"SmoothGrad": {"nt_samples": 5}}
     if materialize_training_service:
         assert service.training_commands is not None
 
-    reset_owner = service.training_configuration_reset
-    original_clear = reset_owner.clear
-    clear_count = 0
-
-    def record_clear() -> None:
-        nonlocal clear_count
-        clear_count += 1
-        original_clear()
-
-    monkeypatch.setattr(reset_owner, "clear", record_clear)
-
+    context = TrainingRecommendationContext(
+        model_name="braindecode.eegnet",
+        model_params={},
+        epoch_count=64,
+        n_channels=4,
+        n_times=128,
+        dataset_count=1,
+        training_sample_count=40,
+        validation_sample_count=12,
+        device="cpu",
+    )
+    before = service.training_recommendation.recommend(context)
+    assert (
+        service.training_recommendation.for_state_snapshot(context, current_option=None)
+        is before
+    )
     result = service.execute(command_type(confirmed=True))
 
     assert result.ok is True
-    assert clear_count == 1
+    assert (
+        service.training_recommendation.for_state_snapshot(context, current_option=None)
+        is None
+    )
     assert manager.model_holder is None
     assert manager.training_option is None
     assert manager.saliency_params is None
     assert ("training_commands" in vars(service)) is (materialize_training_service)
 
 
-def test_reset_preprocess_command_clears_downstream_training_plan():
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    raw.get_preprocess_history.return_value = ["filter"]
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.study.data_manager.epoch_data = MagicMock()
-    service.study.data_manager.datasets = [MagicMock()]
-    service.study.training_manager.trainer = Trainer([])
-    service.study.reset_preprocess = MagicMock(
-        side_effect=lambda force_update: (
-            setattr(service.study.data_manager, "epoch_data", None),
-            setattr(service.study.data_manager, "datasets", []),
-            setattr(service.study.data_manager, "dataset_generator", None),
-        )
-    )
-
+def test_reset_preprocess_command_clears_downstream_training_plan(resettable_pipeline):
+    service = resettable_pipeline
+    study = service.study
+    before = service.pipeline_transaction.capture()
+    assert before.backup_loaded_data and before.datasets and before.epoch_data
+    trainer = study.trainer
     unconfirmed = service.execute(ResetPreprocessCommand())
-    assert unconfirmed.failed is True
-    assert unconfirmed.error_type == ErrorType.CONFIRMATION_REQUIRED
+    assert unconfirmed.error_type is ErrorType.CONFIRMATION_REQUIRED
+    assert service.pipeline_transaction.capture() == before
+    assert study.trainer is trainer
 
     result = service.execute(ResetPreprocessCommand(confirmed=True))
 
-    assert result.ok is True
-    assert result.state.epoch.available is False
-    assert result.state.dataset.available is False
-    assert result.state.training.has_trainer is False
+    assert result.ok
+    assert result.message == "Preprocessing reset to loaded raw data."
+    assert result.diagnostics["had_epoch_data"] is True
+    assert result.diagnostics["dataset_count_before"] == len(before.datasets)
+    assert result.diagnostics["preprocess_operations_before"]
     assert result.diagnostics["trainer_cleared"] is True
+    assert tuple(study.loaded_data_list) == before.backup_loaded_data
+    assert study.preprocessed_data_list == study.loaded_data_list
+    assert study.data_manager.backup_loaded_data_list is None
+    assert study.epoch_data is None and not study.datasets and study.trainer is None
+    assert not result.state.training.has_trainer
 
 
 def test_clear_datasets_and_training_history_commands_route_cleanup():
@@ -364,3 +399,48 @@ def test_clear_datasets_reads_trainer_presence_from_runtime_not_study_alias():
     assert result.ok is True
     assert result.diagnostics["trainer_cleared"] is True
     assert study.training_manager.trainer is None
+
+
+def test_reset_rollback_failure_keeps_original_error_and_marks_unrestored_state(
+    monkeypatch,
+):
+    study = Study()
+    source = Raw(
+        "reset-source.fif",
+        mne.io.RawArray(
+            np.arange(100, dtype=float)[None, :], mne.create_info(["Cz"], 100, "eeg")
+        ),
+    )
+    study.set_loaded_data_list([source], force_update=True)
+    service = ApplicationService(study)
+    try:
+        assert service.execute(
+            PreprocessCommand(operation=PreprocessOperation.NORMALIZE, method="z-score")
+        ).ok
+        processed = study.preprocessed_data_list[0]
+        assert processed is not source
+        assert processed.get_preprocess_history()
+        reset = study.reset_preprocess
+
+        def reset_then_fail(*, force_update):
+            reset(force_update=force_update)
+            raise RuntimeError("reset publication failed")
+
+        def restore_failure(_snapshot):
+            raise RuntimeError("reset rollback failed")
+
+        monkeypatch.setattr(study, "reset_preprocess", reset_then_fail)
+        monkeypatch.setattr(service.pipeline_transaction, "restore", restore_failure)
+        result = service.execute(ResetPreprocessCommand(confirmed=True))
+
+        assert result.failed
+        assert "reset publication failed" in result.message
+        assert result.diagnostics["state_preserved"] is False
+        assert result.diagnostics["rollback_failed"] is True
+        assert result.diagnostics["rollback_errors"] == ["reset rollback failed"]
+        assert study.preprocessed_data_list == [source]
+        assert source.get_preprocess_history() == []
+        assert processed.get_preprocess_history()
+        np.testing.assert_array_equal(source.get_mne().get_data()[0], np.arange(100))
+    finally:
+        service.close()

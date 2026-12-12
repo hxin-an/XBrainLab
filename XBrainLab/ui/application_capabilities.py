@@ -16,6 +16,7 @@ from XBrainLab.backend.application.commands import (
     CommandName,
     QueryStateCommand,
 )
+from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.owned_work import OwnedWorkKind
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
         DatasetSplitContextRequest,
         DatasetSplitPreviewPublication,
         DatasetSplitPreviewRequest,
-        DatasetSplitSpecification,
     )
     from XBrainLab.backend.application.epoch_context import EpochDialogContext
     from XBrainLab.backend.application.evaluation_render import (
@@ -44,9 +44,6 @@ if TYPE_CHECKING:
         EvaluationRenderRequest,
     )
     from XBrainLab.backend.application.owned_work import OwnedOperationSnapshot
-    from XBrainLab.backend.application.preprocess_preparation import (
-        ApplicationPreprocessBoundary,
-    )
     from XBrainLab.backend.application.preprocess_render import (
         PreprocessRenderPublication,
         PreprocessRenderRequest,
@@ -59,6 +56,7 @@ if TYPE_CHECKING:
         SaliencyRenderPublication,
         SaliencyRenderRequest,
     )
+    from XBrainLab.backend.application.state import PreparedCommandBoundary
     from XBrainLab.backend.application.training_recommendation import (
         TrainingRecommendation,
     )
@@ -68,6 +66,7 @@ if TYPE_CHECKING:
     from XBrainLab.backend.application.view_publication import (
         InterpretationReviewIdentity,
     )
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE = (
     "XBrainLab could not safely complete this action from the current window "
@@ -106,12 +105,14 @@ class DatasetSplitQueryPort(Protocol):
         ...
 
 
-class EvaluationQueryPort(Protocol):
-    """Narrow read port used by the Evaluation panel."""
-
+class _PublicationReader(Protocol):
     def get_view_publication(self) -> ApplicationViewPublication:
         """Return one committed state/capability publication."""
         ...
+
+
+class EvaluationQueryPort(_PublicationReader, Protocol):
+    """Narrow read port used by the Evaluation panel."""
 
     def begin_evaluation_render(
         self,
@@ -129,8 +130,8 @@ class EvaluationQueryPort(Protocol):
         ...
 
 
-class EvaluationActionPort(Protocol):
-    """Narrow command port used by the Evaluation panel."""
+class ApplicationCommandPort(Protocol):
+    """Narrow command dispatch port for desktop panels."""
 
     def execute(
         self,
@@ -138,16 +139,12 @@ class EvaluationActionPort(Protocol):
         *,
         expected_publication_generation: int | None = None,
     ) -> CommandResult:
-        """Execute one Evaluation query through ApplicationService."""
+        """Execute one generation-bound command through ApplicationService."""
         ...
 
 
-class PreprocessQueryPort(Protocol):
+class PreprocessQueryPort(_PublicationReader, Protocol):
     """Narrow detached read port used by the Preprocess panel."""
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
     def get_preprocess_render(
         self,
@@ -170,22 +167,15 @@ class ApplicationPublicationSubscriptionPort(Protocol):
 
 
 class ApplicationViewPublicationPort(
+    _PublicationReader,
     ApplicationPublicationSubscriptionPort,
     Protocol,
 ):
     """Narrow query/subscription port for committed application publications."""
 
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
-
-class TrainingQueryPort(Protocol):
+class TrainingQueryPort(_PublicationReader, Protocol):
     """Narrow detached query port used by the Training panel."""
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
     def query_training_history(
         self,
@@ -247,23 +237,6 @@ class TrainingQueryPort(Protocol):
         ...
 
 
-class TrainingPublicationPort(ApplicationViewPublicationPort, Protocol):
-    """Committed state/capability publication port used by Training."""
-
-
-class TrainingActionPort(Protocol):
-    """Narrow command port used by Training actions."""
-
-    def execute(
-        self,
-        command: Command,
-        *,
-        expected_publication_generation: int | None = None,
-    ) -> CommandResult:
-        """Execute one Training action through ApplicationService."""
-        ...
-
-
 class TrainingTransientProgressPort(Protocol):
     """Notification-only port for non-authoritative live Training progress."""
 
@@ -276,12 +249,8 @@ class TrainingTransientProgressPort(Protocol):
         ...
 
 
-class VisualizationQueryPort(Protocol):
+class VisualizationQueryPort(_PublicationReader, Protocol):
     """Narrow read port used by the Visualization panel."""
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        """Return one committed state/capability publication."""
-        ...
 
     def get_saliency_render(
         self,
@@ -322,26 +291,6 @@ class VisualizationQueryPort(Protocol):
         ...
 
 
-class VisualizationPublicationPort(
-    ApplicationViewPublicationPort,
-    Protocol,
-):
-    """Narrow application publication port used by Visualization."""
-
-
-class VisualizationActionPort(Protocol):
-    """Narrow command port used by the Visualization panel."""
-
-    def execute(
-        self,
-        command: Command,
-        *,
-        expected_publication_generation: int | None = None,
-    ) -> CommandResult:
-        """Execute one Visualization query or action through ApplicationService."""
-        ...
-
-
 @dataclass(frozen=True)
 class CommandReviewContext:
     """One command capability and the publication generation it came from."""
@@ -367,14 +316,10 @@ class DatasetSplitDialogBinding:
 class ApplicationUiRuntime(
     DatasetSplitQueryPort,
     EvaluationQueryPort,
-    EvaluationActionPort,
     PreprocessQueryPort,
     TrainingQueryPort,
-    TrainingPublicationPort,
-    TrainingActionPort,
+    ApplicationViewPublicationPort,
     VisualizationQueryPort,
-    VisualizationPublicationPort,
-    VisualizationActionPort,
     Protocol,
 ):
     """Application command boundary used by UI capability helpers."""
@@ -384,7 +329,7 @@ class ApplicationUiRuntime(
         command: Command,
         *,
         expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
         """Execute a command, optionally bound to scheduled operation identity."""
@@ -429,36 +374,6 @@ class ApplicationUiRuntime(
     def get_epoch_dialog_context(self) -> EpochDialogContext:
         """Return one detached epoch setup bound to application truth."""
         ...
-
-    def get_saliency_render(
-        self,
-        request: SaliencyRenderRequest,
-    ) -> SaliencyRenderPublication:
-        """Return a detached saliency render publication."""
-        ...
-
-    def begin_saliency_render(
-        self,
-        request: SaliencyRenderRequest,
-    ) -> OwnedOperationSnapshot: ...
-
-    def prepare_saliency_render_variants(
-        self,
-        operation_id: str,
-        request: SaliencyRenderRequest,
-        *,
-        include_normalized: bool,
-    ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]: ...
-
-    def finish_saliency_render(
-        self,
-        operation_id: str,
-        phase: str,
-        *,
-        message: str = "",
-    ) -> None: ...
-
-    def enter_saliency_render_commit(self, operation_id: str) -> bool: ...
 
     def request_shutdown_fence(self) -> None:
         """Close command admission before application shutdown."""
@@ -521,26 +436,9 @@ class _StudyApplicationUiRuntime:
         command: Command,
         *,
         expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
-        if operation_id is None:
-            if reviewed_preprocess_boundary is None:
-                return self._service().execute(
-                    command,
-                    expected_publication_generation=expected_publication_generation,
-                )
-            return self._service().execute(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-            )
-        if reviewed_preprocess_boundary is None:
-            return self._service().execute(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                operation_id=operation_id,
-            )
         return self._service().execute(
             command,
             expected_publication_generation=expected_publication_generation,
@@ -737,6 +635,9 @@ class _StudyApplicationUiRuntime:
         self._service().subscribe(event_name, callback)
 
     def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
+        from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
+            get_initialized_application_service,
+        )
         from XBrainLab.backend.application.view_publication import (  # noqa: PLC0415
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         )
@@ -751,17 +652,9 @@ class _StudyApplicationUiRuntime:
         )
         if callable(cancel_deferred) and cancel_deferred(event_name, callback):
             return
-        if bool(getattr(host, "_closing_in_progress", False)):
-            from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-                get_initialized_application_service,
-            )
-
-            service = get_initialized_application_service(self.study)
-            if service is None:
-                return
+        service = get_initialized_application_service(self.study)
+        if service is not None:
             service.unsubscribe(event_name, callback)
-            return
-        self._service().unsubscribe(event_name, callback)
 
     def request_shutdown_fence(self) -> None:
         self._service().request_shutdown_fence()
@@ -983,6 +876,20 @@ def get_application_view_publication(
     return publication
 
 
+def published_capability(
+    publication: ApplicationViewPublication | None,
+    command_name: CommandName | str,
+) -> CommandCapability | None:
+    """Read a single published decision without falling back to a newer generation."""
+    if publication is None:
+        return None
+    try:
+        capability = publication.effective_capabilities.get(command_name)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return capability if isinstance(capability, CommandCapability) else None
+
+
 def get_command_capability(
     context: Any,
     command_name: CommandName | str,
@@ -991,9 +898,7 @@ def get_command_capability(
 ) -> CommandCapability | None:
     """Read one command capability from the shared ApplicationService policy."""
     publication = get_application_view_publication(context, runtime=runtime)
-    if publication is None:
-        return None
-    return publication.effective_capabilities.get(command_name)
+    return published_capability(publication, command_name)
 
 
 def get_command_review_context(
@@ -1004,10 +909,11 @@ def get_command_review_context(
 ) -> CommandReviewContext | None:
     """Bind a reviewed command capability to one immutable publication."""
     publication = get_application_view_publication(context, runtime=runtime)
-    if publication is None:
+    capability = published_capability(publication, command_name)
+    if publication is None or capability is None:
         return None
     return CommandReviewContext(
-        capability=publication.effective_capabilities.get(command_name),
+        capability=capability,
         publication_generation=publication.generation,
     )
 
@@ -1080,7 +986,10 @@ def begin_saliency_render_operation(
     application_runtime = _resolve_application_ui_runtime(context, runtime)
     if application_runtime is None:
         return None
-    snapshot = application_runtime.begin_saliency_render(request)
+    try:
+        snapshot = application_runtime.begin_saliency_render(request)
+    except PreconditionError:
+        return None
     operation_id = getattr(snapshot, "operation_id", None)
     if not isinstance(operation_id, str) or not operation_id:
         raise TypeError("Application runtime returned invalid saliency ownership")
@@ -1158,7 +1067,10 @@ def begin_evaluation_render_operation(
     begin = getattr(application_runtime, "begin_evaluation_render", None)
     if not callable(begin):
         return None
-    snapshot = begin(request)
+    try:
+        snapshot = begin(request)
+    except PreconditionError:
+        return None
     operation_id = getattr(snapshot, "operation_id", None)
     if not isinstance(operation_id, str) or not operation_id:
         raise TypeError("Application runtime returned invalid Evaluation ownership")
@@ -1278,7 +1190,7 @@ def _execute_runtime_command(
     command: Command,
     *,
     expected_publication_generation: int | None,
-    reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+    reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
     operation_id: str | None = None,
 ) -> CommandResult:
     if operation_id is None:
@@ -1407,7 +1319,7 @@ def execute_application_command(
     command: Command,
     *,
     expected_publication_generation: int | None = None,
-    reviewed_preprocess_boundary: ApplicationPreprocessBoundary | None = None,
+    reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
     runtime: ApplicationUiRuntime | None = None,
 ) -> CommandResult | None:
     """Execute an ApplicationService command for real Study-backed UI paths.
@@ -1530,6 +1442,8 @@ def execute_application_command_async(
 
     try:
         operation_id = _begin_runtime_operation(application_runtime, command)
+    except PreconditionError:
+        return False
     except Exception:
         logger.exception("Could not allocate async application operation")
         return False

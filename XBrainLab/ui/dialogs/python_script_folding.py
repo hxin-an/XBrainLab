@@ -96,10 +96,11 @@ class StudyScriptEditor(QPlainTextEdit):
         if document is None:
             return
         # Track the header block across insertions and deletions above a list.
-        available = {}
-        for button, (header, _) in self._ranges.items():
-            if header.isValid():
-                available[header.blockNumber()] = button
+        available = {
+            header.blockNumber(): button
+            for button, (header, _) in self._ranges.items()
+            if header.isValid()
+        }
         previous = self._ranges
         self._ranges = {}
         hidden: set[int] = set()

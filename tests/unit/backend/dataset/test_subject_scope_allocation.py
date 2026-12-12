@@ -3,12 +3,11 @@
 import numpy as np
 import pytest
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
@@ -128,11 +127,9 @@ def test_oversized_ratio_pair_is_rejected_without_silent_shrink():
         validation=DataSplitter(ValSplitByType.TRIAL, "0.8", SplitUnit.RATIO),
     )
     generator = DatasetGenerator(epochs, specification)
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError):
         generator.generate()
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize(
@@ -156,11 +153,9 @@ def test_full_failure_names_infeasible_subject_and_rolls_back():
     epochs = scoped_epochs()
     epochs.trial_group[epochs.subject == 4] = 999
     generator = DatasetGenerator(epochs, config())
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError, match="S05"):
         generator.generate()
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
 
 
 @pytest.mark.parametrize("cv", [False, True])
@@ -419,13 +414,11 @@ def test_paired_holdout_retains_feasible_training_groups(
     train_group,
 ):
     """A proportional Test choice must not hide a feasible Validation/Train pair."""
-    from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitSpecification,
-    )
-    from XBrainLab.backend.dataset.split_audit import (
+    from XBrainLab.backend.splitting.audit import (
         audit_dataset_splits,
         split_protocols_for_config,
     )
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 
     epochs = _uneven_group_epochs(
         class_counts, split_type, extra_training_class=extra_training_class
@@ -501,7 +494,7 @@ def _six_group_paired_config(*, finer_validation=False):
 
 
 def test_paired_repair_uses_remaining_scope_for_finer_validation():
-    from XBrainLab.backend.dataset.split_audit import (
+    from XBrainLab.backend.splitting.audit import (
         audit_dataset_splits,
         split_protocols_for_config,
     )
@@ -536,12 +529,10 @@ def test_cancellation_during_paired_repair_rolls_back(monkeypatch):
     monkeypatch.setattr(
         generator, "_validation_mask", cancel_before_repaired_validation
     )
-    sequence = Dataset.SEQ
     with pytest.raises(KeyboardInterrupt):
         generator.generate()
     assert repair_reached
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
     assert generator.interrupted
     assert generator.preview_failed
 
@@ -552,11 +543,9 @@ def test_paired_repair_rejects_impossible_train_without_partial_publication():
     # retaining one Train group cannot meet the exact requested counts.
     epochs.label[(epochs.trial_group == 5) & (epochs.label == 0)] = 1
     generator = DatasetGenerator(epochs, specification)
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError, match="requested group counts"):
         generator.generate()
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
     assert generator.preview_failed
 
 
@@ -595,10 +584,8 @@ def test_impossible_train_class_capacity_does_not_repeat_validation_search(
         return original_validation(scope, test_mask)
 
     monkeypatch.setattr(generator, "_validation_mask", count_validation_attempts)
-    sequence = Dataset.SEQ
     with pytest.raises(ValueError, match="requested group counts"):
         generator.generate()
     assert validation_attempts == ordinary_attempts
     assert generator.datasets == []
-    assert sequence == Dataset.SEQ
     assert generator.preview_failed

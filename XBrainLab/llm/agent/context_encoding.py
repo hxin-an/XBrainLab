@@ -430,79 +430,89 @@ def _sanitize_value(
     if type(value) is str:
         safe = sanitize_untrusted_text(value, max_chars=max_string_chars)
         return safe, safe.endswith(_TRUNCATION_MARKER)
+    if type(value) not in {dict, list, tuple, set, frozenset}:
+        return _UNSUPPORTED_VALUE_MARKER, False
+    if not projection_budget.enter_container(value):
+        return _REPEATED_REFERENCE_MARKER, True
     if type(value) is dict:
-        if not projection_budget.enter_container(value):
-            return _REPEATED_REFERENCE_MARKER, True
-        item_limit = min(_MAX_MAPPING_ITEMS, projection_budget.remaining_nodes)
-        truncated = len(value) > item_limit
-        safe_mapping: dict[str, Any] = {}
-        for raw_key, raw_item in islice(dict.items(value), item_limit):
-            if projection_budget.remaining_nodes <= 0:
-                safe_mapping["projection_truncated"] = _PROJECTION_BUDGET_MARKER
-                projection_budget.truncated = True
-                truncated = True
-                break
-            key = sanitize_untrusted_text(raw_key, max_chars=_SOURCE_LABEL_CHARS)
-            if not key:
-                key = "field"
-            safe_item, item_truncated = _sanitize_value(
-                raw_item,
-                max_string_chars=max_string_chars,
-                depth=depth + 1,
-                projection_budget=projection_budget,
-                field_name=key,
-            )
-            safe_mapping[key] = safe_item
-            truncated = truncated or item_truncated
-        return safe_mapping, truncated
-    if type(value) in {list, tuple}:
-        if not projection_budget.enter_container(value):
-            return _REPEATED_REFERENCE_MARKER, True
-        item_limit = min(_MAX_COLLECTION_ITEMS, projection_budget.remaining_nodes)
-        truncated = len(value) > item_limit
-        safe_items: list[Any] = []
-        for item in islice(value, item_limit):
-            if projection_budget.remaining_nodes <= 0:
-                safe_items.append(_PROJECTION_BUDGET_MARKER)
-                projection_budget.truncated = True
-                truncated = True
-                break
-            safe_item, item_truncated = _sanitize_value(
-                item,
-                max_string_chars=max_string_chars,
-                depth=depth + 1,
-                projection_budget=projection_budget,
-            )
-            safe_items.append(safe_item)
-            truncated = truncated or item_truncated
-        return safe_items, truncated
-    if type(value) in {set, frozenset}:
-        if not projection_budget.enter_container(value):
-            return _REPEATED_REFERENCE_MARKER, True
-        item_limit = min(_MAX_COLLECTION_ITEMS, projection_budget.remaining_nodes)
-        if len(value) > item_limit:
+        return _sanitize_mapping(
+            value,
+            max_string_chars=max_string_chars,
+            depth=depth,
+            projection_budget=projection_budget,
+        )
+
+    return _sanitize_collection(
+        value,
+        max_string_chars=max_string_chars,
+        depth=depth,
+        projection_budget=projection_budget,
+    )
+
+
+def _sanitize_collection(
+    value: list | tuple | set | frozenset,
+    *,
+    max_string_chars: int,
+    depth: int,
+    projection_budget: _ProjectionBudget,
+) -> tuple[list[Any], bool]:
+    item_limit = min(_MAX_COLLECTION_ITEMS, projection_budget.remaining_nodes)
+    truncated = len(value) > item_limit
+    unordered = type(value) in {set, frozenset}
+    if unordered and truncated:
+        # An arbitrary subset would depend on hash iteration order.
+        projection_budget.truncated = True
+        return [_TRUNCATION_MARKER], True
+    safe_items: list[Any] = []
+    for item in islice(value, item_limit):
+        if projection_budget.remaining_nodes <= 0:
+            safe_items.append(_PROJECTION_BUDGET_MARKER)
             projection_budget.truncated = True
-            return [_TRUNCATION_MARKER], True
-        safe_set_items: list[Any] = []
-        truncated = False
-        raw_set_items = list(islice(value, item_limit))
-        for item in raw_set_items:
-            if projection_budget.remaining_nodes <= 0:
-                safe_set_items.append(_PROJECTION_BUDGET_MARKER)
-                projection_budget.truncated = True
-                truncated = True
-                break
-            safe_item, item_truncated = _sanitize_value(
-                item,
-                max_string_chars=max_string_chars,
-                depth=depth + 1,
-                projection_budget=projection_budget,
-            )
-            safe_set_items.append(safe_item)
-            truncated = truncated or item_truncated
-        safe_set_items.sort(key=_json_dumps)
-        return safe_set_items, truncated
-    return _UNSUPPORTED_VALUE_MARKER, False
+            truncated = True
+            break
+        safe_item, item_truncated = _sanitize_value(
+            item,
+            max_string_chars=max_string_chars,
+            depth=depth + 1,
+            projection_budget=projection_budget,
+        )
+        safe_items.append(safe_item)
+        truncated = truncated or item_truncated
+    if unordered:
+        safe_items.sort(key=_json_dumps)
+    return safe_items, truncated
+
+
+def _sanitize_mapping(
+    value: dict,
+    *,
+    max_string_chars: int,
+    depth: int,
+    projection_budget: _ProjectionBudget,
+) -> tuple[dict[str, Any], bool]:
+    item_limit = min(_MAX_MAPPING_ITEMS, projection_budget.remaining_nodes)
+    truncated = len(value) > item_limit
+    safe_mapping: dict[str, Any] = {}
+    for raw_key, raw_item in islice(dict.items(value), item_limit):
+        if projection_budget.remaining_nodes <= 0:
+            safe_mapping["projection_truncated"] = _PROJECTION_BUDGET_MARKER
+            projection_budget.truncated = True
+            truncated = True
+            break
+        key = sanitize_untrusted_text(raw_key, max_chars=_SOURCE_LABEL_CHARS)
+        if not key:
+            key = "field"
+        safe_item, item_truncated = _sanitize_value(
+            raw_item,
+            max_string_chars=max_string_chars,
+            depth=depth + 1,
+            projection_budget=projection_budget,
+            field_name=key,
+        )
+        safe_mapping[key] = safe_item
+        truncated = truncated or item_truncated
+    return safe_mapping, truncated
 
 
 def _is_protected_role_assignment(

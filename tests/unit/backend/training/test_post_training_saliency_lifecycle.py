@@ -17,16 +17,12 @@ from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
     StaleSaliencyUpdateError,
 )
-from XBrainLab.backend.training.training_plan import (
-    PreparedSaliencyUpdate,
-    SaliencyUpdatePlan,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
@@ -36,6 +32,10 @@ from XBrainLab.backend.training_state_contract import (
     TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
+)
+from XBrainLab.backend.training.training_plan import (
+    PreparedSaliencyUpdate,
+    SaliencyUpdatePlan,
 )
 
 _BASELINE_PARAMS = {
@@ -613,7 +613,7 @@ def test_scheduler_returns_typed_terminal_outcome_for_every_rejection(
 
         patches.append(
             patch(
-                "XBrainLab.backend.training_manager.Thread",
+                "XBrainLab.backend.training.manager.Thread",
                 _ThreadStartFailure,
             )
         )
@@ -664,7 +664,7 @@ def test_thread_start_failure_publishes_terminal_after_scheduler_lock_release() 
     manager.subscribe_post_training_saliency_terminal(observe_terminal)
 
     with (
-        patch("XBrainLab.backend.training_manager.Thread", _ThreadStartFailure),
+        patch("XBrainLab.backend.training.manager.Thread", _ThreadStartFailure),
         manager.defer_post_training_saliency_terminal_notifications(),
     ):
         with post_training_saliency_target(target):
@@ -715,7 +715,7 @@ def test_scheduler_terminal_paths_do_not_reacquire_non_reentrant_job_lock(
                 raise RuntimeError("thread construction failed")
 
         scheduler_patch = patch(
-            "XBrainLab.backend.training_manager.Thread",
+            "XBrainLab.backend.training.manager.Thread",
             _ThreadConstructionFailure,
         )
         expected_reason = PostTrainingSaliencyScheduleReason.THREAD_START_FAILED
@@ -856,7 +856,7 @@ def test_post_training_saliency_cuda_oom_releases_cache_and_fails_safely() -> No
             "publish_prepared_saliency_updates",
             side_effect=_publish_updates,
         ),
-        patch("XBrainLab.backend.training_manager.release_cuda_cache") as release_cache,
+        patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
     ):
         with post_training_saliency_target(_target(run)):
             manager.set_saliency_params(_BASELINE_PARAMS)
@@ -1364,7 +1364,9 @@ def test_terminal_delivery_is_idempotent_for_reentrant_subscriber() -> None:
     assert terminal_events == [current]
 
 
-def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> None:
+def _manager_with_failed_saliency_status() -> tuple[
+    TrainingManager, PostTrainingSaliencyStatus
+]:
     manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
     status = PostTrainingSaliencyStatus.pending(
         generation=1,
@@ -1381,6 +1383,11 @@ def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> Non
     with manager._saliency_job_lock:
         manager._saliency_job_sequence = status.generation
         manager._post_training_saliency_status = status
+    return manager, status
+
+
+def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> None:
+    manager, status = _manager_with_failed_saliency_status()
 
     attempts: list[PostTrainingSaliencyStatus] = []
     callback_lock_states: list[bool] = []
@@ -1396,20 +1403,17 @@ def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> Non
 
     manager.subscribe_post_training_saliency_terminal(fail_first_delivery)
     with patch(
-        "XBrainLab.backend.training_manager."
-        "_POST_TRAINING_SALIENCY_TERMINAL_RETRY_SECONDS",
+        "XBrainLab.backend.training.lifecycle.RETRY_DELAY",
         60.0,
     ):
         manager._notify_post_training_saliency_terminal(status)
 
     with manager._saliency_terminal_delivery_lock:
-        retry_timer = manager._saliency_terminal_retry_timer
         assert manager._saliency_terminal_delivered_generation == 0
         assert manager._saliency_terminal_pending == {status.generation: status}
-    assert retry_timer is not None
-    retry_timer.cancel()
-    with manager._saliency_terminal_delivery_lock:
-        manager._saliency_terminal_retry_timer = None
+    assert (
+        manager.get_post_training_saliency_terminal_delivery_state().retry_owner_active
+    )
 
     manager.retry_post_training_saliency_terminal_delivery()
 
@@ -1418,25 +1422,11 @@ def test_terminal_observer_failure_retains_ledger_until_scheduled_retry() -> Non
     assert manager._saliency_terminal_delivered_generation == status.generation
     assert manager._saliency_terminal_pending == {}
     assert manager.wait_for_saliency_terminal_delivery(timeout=0.1)
+    manager.discard_post_training_saliency_terminal_delivery()
 
 
 def test_terminal_retry_survives_timer_start_failure_without_external_trigger() -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    status = PostTrainingSaliencyStatus.pending(
-        generation=1,
-        run=run,
-        training_generation=7,
-        methods=("Gradient",),
-    ).transition(
-        generation=1,
-        phase=PostTrainingSaliencyPhase.FAILED,
-        error_code="fault_injection",
-        message="Injected terminal failure.",
-        diagnostic_type=RuntimeError.__name__,
-    )
-    with manager._saliency_job_lock:
-        manager._saliency_job_sequence = status.generation
-        manager._post_training_saliency_status = status
+    manager, status = _manager_with_failed_saliency_status()
 
     attempts: list[PostTrainingSaliencyStatus] = []
     delivered = Event()
@@ -1457,7 +1447,7 @@ def test_terminal_retry_survives_timer_start_failure_without_external_trigger() 
             raise RuntimeError("timer start failed")
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
-    with patch("XBrainLab.backend.training_manager.Timer", _TimerStartFailure):
+    with patch("XBrainLab.backend.training.lifecycle.Timer", _TimerStartFailure):
         manager._notify_post_training_saliency_terminal(status)
         assert delivered.wait(timeout=2.0)
 
@@ -1466,56 +1456,7 @@ def test_terminal_retry_survives_timer_start_failure_without_external_trigger() 
     with manager._saliency_terminal_delivery_lock:
         assert manager._saliency_terminal_pending == {}
         assert manager._saliency_terminal_delivered_generation == status.generation
-        assert manager._saliency_terminal_retry_timer is None
-
-
-def test_terminal_retry_survives_timer_constructor_failure_without_external_trigger() -> (
-    None
-):
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    status = PostTrainingSaliencyStatus.pending(
-        generation=1,
-        run=run,
-        training_generation=7,
-        methods=("Gradient",),
-    ).transition(
-        generation=1,
-        phase=PostTrainingSaliencyPhase.FAILED,
-        error_code="fault_injection",
-        message="Injected terminal failure.",
-        diagnostic_type=RuntimeError.__name__,
-    )
-    with manager._saliency_job_lock:
-        manager._saliency_job_sequence = status.generation
-        manager._post_training_saliency_status = status
-
-    attempts: list[PostTrainingSaliencyStatus] = []
-    delivered = Event()
-
-    def fail_once(delivery: PostTrainingSaliencyStatus) -> None:
-        attempts.append(delivery)
-        if len(attempts) == 1:
-            raise RuntimeError("transient observer failure")
-        delivered.set()
-
-    class _TimerConstructorFailure:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            raise RuntimeError("timer constructor failed")
-
-    manager.subscribe_post_training_saliency_terminal(fail_once)
-    with patch(
-        "XBrainLab.backend.training_manager.Timer",
-        _TimerConstructorFailure,
-    ):
-        manager._notify_post_training_saliency_terminal(status)
-        assert delivered.wait(timeout=2.0)
-
-    assert attempts == [status, status]
-    assert manager.wait_for_saliency_terminal_delivery(timeout=0.1)
-    state = manager.get_post_training_saliency_terminal_delivery_state()
-    assert state.pending_generations == ()
-    assert state.delivered_generation == status.generation
-    assert state.retry_unavailable is False
+    assert not manager.get_post_training_saliency_terminal_delivery_state().retry_owner_active
 
 
 @pytest.mark.parametrize("timer_failure", ["construct", "start"])
@@ -1524,22 +1465,7 @@ def test_terminal_retry_owner_constructor_matrix_fails_closed(
     timer_failure: str,
     thread_failure: str,
 ) -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    status = PostTrainingSaliencyStatus.pending(
-        generation=1,
-        run=run,
-        training_generation=7,
-        methods=("Gradient",),
-    ).transition(
-        generation=1,
-        phase=PostTrainingSaliencyPhase.FAILED,
-        error_code="fault_injection",
-        message="Injected terminal failure.",
-        diagnostic_type=RuntimeError.__name__,
-    )
-    with manager._saliency_job_lock:
-        manager._saliency_job_sequence = status.generation
-        manager._post_training_saliency_status = status
+    manager, status = _manager_with_failed_saliency_status()
 
     attempts: list[PostTrainingSaliencyStatus] = []
 
@@ -1568,8 +1494,8 @@ def test_terminal_retry_owner_constructor_matrix_fails_closed(
 
     manager.subscribe_post_training_saliency_terminal(fail_once)
     with (
-        patch("XBrainLab.backend.training_manager.Timer", _TimerFailure),
-        patch("XBrainLab.backend.training_manager.Thread", _ThreadFailure),
+        patch("XBrainLab.backend.training.lifecycle.Timer", _TimerFailure),
+        patch("XBrainLab.backend.training.lifecycle.Thread", _ThreadFailure),
     ):
         manager._notify_post_training_saliency_terminal(status)
 
@@ -1592,22 +1518,7 @@ def test_terminal_retry_owner_constructor_matrix_fails_closed(
 
 
 def test_discard_terminal_delivery_releases_pending_retry_ownership() -> None:
-    manager, run = _manager_with_compute(lambda _plan, _should_cancel: object())
-    status = PostTrainingSaliencyStatus.pending(
-        generation=1,
-        run=run,
-        training_generation=7,
-        methods=("Gradient",),
-    ).transition(
-        generation=1,
-        phase=PostTrainingSaliencyPhase.FAILED,
-        error_code="fault_injection",
-        message="Injected terminal failure.",
-        diagnostic_type=RuntimeError.__name__,
-    )
-    with manager._saliency_job_lock:
-        manager._saliency_job_sequence = status.generation
-        manager._post_training_saliency_status = status
+    manager, status = _manager_with_failed_saliency_status()
 
     def reject_delivery(_status: PostTrainingSaliencyStatus) -> None:
         raise RuntimeError("terminal observer is unavailable")

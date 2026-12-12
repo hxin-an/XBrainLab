@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -10,16 +12,18 @@ import pytest
 from PIL import Image
 
 from scripts.dev import validate_user_site as user_site
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    source_identity_digest,
-)
-from scripts.dev.moabb_ui_evidence.contract import (
-    build_capture_manifest,
-    dataset_revision,
-)
 from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
+    _validate_source_files,
     publish_capture_manifest,
+)
+from scripts.validation.capture_artifacts import (
+    publication_io_path,
+    source_identity_digest,
+)
+from scripts.validation.moabb_ui_evidence.contract import (
+    build_capture_manifest,
+    dataset_revision,
 )
 
 DATASET_IDS = (
@@ -308,7 +312,8 @@ def _dataset_fixture(
     return registry_dataset, capture_dataset
 
 
-def _publication_fixture(tmp_path: Path) -> dict[str, Any]:
+@pytest.fixture
+def publication_fixture(tmp_path: Path) -> Iterator[dict[str, Any]]:
     run_id = "capture-20260809"
     capture_root = tmp_path / run_id
     capture_root.mkdir()
@@ -341,7 +346,7 @@ def _publication_fixture(tmp_path: Path) -> dict[str, Any]:
     )
     manifest_path = capture_root / "qt-capture-manifest.json"
     manifest_path.write_text(json.dumps(capture), encoding="utf-8")
-    return {
+    yield {
         "capture": capture,
         "manifest_path": manifest_path,
         "registry_path": registry_path,
@@ -351,6 +356,10 @@ def _publication_fixture(tmp_path: Path) -> dict[str, Any]:
             for index, dataset_id in enumerate(DATASET_IDS, start=1)
         },
     }
+    # CPython's ordinary Windows rmtree cannot enumerate the longest receipts.
+    docs_root = publication_io_path(tmp_path / "user_docs")
+    if docs_root.exists():
+        shutil.rmtree(docs_root)
 
 
 def _rewrite_capture(fixture: dict[str, Any], dataset_index: int = 0) -> None:
@@ -372,9 +381,11 @@ def _publish(fixture: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
-    tmp_path: Path,
+    publication_fixture: dict[str, Any],
 ) -> None:
-    fixture = _publication_fixture(tmp_path)
+    fixture = publication_fixture
+
+    fixture["docs_dir"] /= "named-publication-workspace-" * 3
 
     published = _publish(fixture)
 
@@ -392,9 +403,11 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     assert "internal_loss" not in json.dumps(first["metrics"])
     assert any("Windows acceptance" in item for item in first["limitations"])
     references = first["identity"]["evidence_files"]
-    assert references
+    assert max(len(str(fixture["docs_dir"] / item)) for item in references) > 260
     assert all(published["manifest_sha256"] in item for item in references)
-    assert all((fixture["docs_dir"] / item).is_file() for item in references)
+    assert all(
+        publication_io_path(fixture["docs_dir"] / item).is_file() for item in references
+    )
     assert {item["kind"] for item in first["published_artifacts"]} >= {
         "bounded_metrics",
         "training_curves",
@@ -415,11 +428,11 @@ def test_valid_exact_run_publishes_content_addressed_bounded_evidence(
     ],
 )
 def test_incomplete_or_stale_run_fails_without_publishing_assets(
-    tmp_path: Path,
+    publication_fixture: dict[str, Any],
     mutation: str,
     match: str,
 ) -> None:
-    fixture = _publication_fixture(tmp_path)
+    fixture = publication_fixture
     capture = fixture["capture"]
     capture_root = fixture["manifest_path"].parent
     if mutation == "stale_registry":
@@ -453,13 +466,17 @@ def test_incomplete_or_stale_run_fails_without_publishing_assets(
     assert not (fixture["docs_dir"] / "assets").exists()
 
 
-def test_published_asset_conflict_fails_closed(tmp_path: Path) -> None:
-    fixture = _publication_fixture(tmp_path)
+def test_published_asset_conflict_fails_closed(
+    publication_fixture: dict[str, Any],
+) -> None:
+    fixture = publication_fixture
     published = _publish(fixture)
     first_reference = published["datasets"][DATASET_IDS[0]]["identity"][
         "evidence_files"
     ][0]
-    (fixture["docs_dir"] / first_reference).write_bytes(b"changed after publication")
+    publication_io_path(fixture["docs_dir"] / first_reference).write_bytes(
+        b"changed after publication"
+    )
 
     with pytest.raises(EvidencePublicationError, match="immutable publication target"):
         _publish(fixture)
@@ -563,9 +580,10 @@ def test_sync_does_not_preserve_manual_evidence_promotion() -> None:
 
 def test_normal_site_validation_rehashes_published_receipts(
     tmp_path: Path,
+    publication_fixture: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fixture = _publication_fixture(tmp_path)
+    fixture = publication_fixture
     published = _publish(fixture)
     dataset_id = DATASET_IDS[0]
     result = published["datasets"][dataset_id]
@@ -605,7 +623,9 @@ def test_normal_site_validation_rehashes_published_receipts(
         for item in result["publication"]["published_artifacts"]
         if item["kind"] == "bounded_metrics"
     )
-    (fixture["docs_dir"] / metrics_receipt["reference"]).write_bytes(b"changed")
+    publication_io_path(fixture["docs_dir"] / metrics_receipt["reference"]).write_bytes(
+        b"changed"
+    )
     user_site._check_moabb_publication_record(
         record,
         record_path,
@@ -617,7 +637,9 @@ def test_normal_site_validation_rehashes_published_receipts(
     assert any("artifact integrity failed" in failure for failure in failures)
 
 
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
 def test_publication_file_transaction_rolls_back_after_later_replace_failure(
+    failure,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -641,12 +663,14 @@ def test_publication_file_transaction_rolls_back_after_later_replace_failure(
         nonlocal replace_calls
         replace_calls += 1
         if replace_calls == 2:
-            raise OSError("injected later replacement failure")
+            if failure is KeyboardInterrupt:
+                real_replace(source, target)
+            raise failure("injected later replacement failure")
         real_replace(source, target)
 
     monkeypatch.setattr(user_site.os, "replace", fail_second_replace)
 
-    with pytest.raises(OSError, match="injected later replacement failure"):
+    with pytest.raises(failure, match="injected later replacement failure"):
         transaction.commit()
 
     assert [target.read_text(encoding="utf-8") for target in targets] == [
@@ -714,7 +738,7 @@ def test_publication_cli_rolls_back_when_post_write_site_validation_fails(
         user_site, "_run_site_checks", lambda source, built_dir: next(checks)
     )
     monkeypatch.setattr(
-        user_site, "_publish_moabb_cases", publish_then_return_transaction
+        user_site, "_write_moabb_cases", publish_then_return_transaction
     )
 
     result = user_site.main(
@@ -724,3 +748,81 @@ def test_publication_cli_rolls_back_when_post_write_site_validation_fails(
     assert result == 1
     assert target.read_text(encoding="utf-8") == "unverified\n"
     assert not created_asset.exists()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_sync_rejection_restores_registry_pages_and_case_records(
+    tmp_path, monkeypatch, interrupt
+):
+    docs = tmp_path / "user_docs"
+    manifests = docs / "case-studies" / "manifests"
+    manifests.mkdir(parents=True)
+    registry = docs / "assets" / "manifests" / "moabb-datasets-v1.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_bytes(b"previous registry\r\n")
+    page = docs / next(iter(user_site.MOABB_CASES.values()))["page"]
+    page.write_bytes(b"previous case page\r\n")
+    monkeypatch.setattr(user_site, "DOCS_DIR", docs)
+    monkeypatch.setattr(user_site, "MANIFEST_DIR", manifests)
+    monkeypatch.setattr(user_site, "MOABB_SITE_COPY", registry)
+
+    def reject_rendered_site(source, *, built_dir):
+        assert registry.read_bytes() == user_site.MOABB_SOURCE.read_bytes()
+        assert page.read_bytes() != b"previous case page\r\n"
+        if interrupt:
+            raise KeyboardInterrupt
+        return ["rendered site failed validation"]
+
+    monkeypatch.setattr(user_site, "_run_site_checks", reject_rendered_site)
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            user_site.main(["--sync-moabb"])
+    else:
+        assert user_site.main(["--sync-moabb"]) == 1
+    assert registry.read_bytes() == b"previous registry\r\n"
+    assert page.read_bytes() == b"previous case page\r\n"
+    assert {p for p in docs.rglob("*") if p.is_file()} == {registry, page}
+
+
+def test_website_rejects_source_digests_from_two_different_files(
+    recording_replaced_on_read,
+):
+    cached, original, replacement = recording_replaced_on_read()
+    checksum = {
+        "algorithm": "md5",
+        "value": hashlib.md5(replacement, usedforsecurity=False).hexdigest(),
+    }
+    row = {
+        "url": "https://example.com/source",
+        "size_bytes": len(original),
+        "checksum": checksum,
+    }
+    observed = {
+        **row,
+        "path": str(cached),
+        "sha256": hashlib.sha256(original).hexdigest(),
+        "expected_checksum": checksum,
+    }
+    with pytest.raises(EvidencePublicationError, match="source checksum changed"):
+        _validate_source_files([observed], [row], dataset_id="fixture")
+
+
+def test_website_checks_size_against_the_bytes_that_were_hashed(
+    recording_replaced_on_read,
+):
+    cached, original, replacement = recording_replaced_on_read(1, b"other bytes")
+    digest = hashlib.sha256(replacement).hexdigest()
+    checksum = {"algorithm": "sha256", "value": digest}
+    row = {
+        "url": "https://example.com/source",
+        "size_bytes": len(original),
+        "checksum": checksum,
+    }
+    observed = {
+        **row,
+        "path": str(cached),
+        "sha256": digest,
+        "expected_checksum": checksum,
+    }
+    with pytest.raises(EvidencePublicationError, match="source size does not match"):
+        _validate_source_files([observed], [row], dataset_id="fixture")

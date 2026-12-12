@@ -5,10 +5,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QScrollArea, QVBoxLayout
+from PyQt6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
 from tests.unit.ui.test_evaluation_panel_redesign import (
-    MockMainWindow,
     _detached_render,
     _install_evaluation_read_side,
     _serialized_evaluation_result,
@@ -17,8 +16,21 @@ from XBrainLab.backend.application import EvaluationPlanIdentity
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
 
+@pytest.fixture
+def panel_parent(qtbot):
+    parent = QWidget()
+
+    def close_panel(host):
+        panel = host.findChild(EvaluationPanel)
+        if panel is not None:
+            panel.close()
+
+    qtbot.addWidget(parent, before_close_func=close_panel)
+    return parent
+
+
 def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
-    qtbot, monkeypatch
+    qtbot, monkeypatch, panel_parent
 ):
     runtime, _ = _install_evaluation_read_side(
         monkeypatch,
@@ -51,9 +63,8 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
             ),
         )
 
-    runtime.render = render
-    parent = MockMainWindow()
-    qtbot.addWidget(parent)
+    monkeypatch.setattr(runtime.evaluation_render, "render", render)
+    parent = panel_parent
     panel = EvaluationPanel(parent=parent)
     layout = QVBoxLayout(parent)
     layout.addWidget(panel)
@@ -89,15 +100,16 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
 
 
 @pytest.mark.parametrize("second_finished", [False, True])
-def test_summary_requires_multiple_completed_runs(qtbot, monkeypatch, second_finished):
+def test_summary_requires_multiple_completed_runs(
+    qtbot, monkeypatch, second_finished, panel_parent
+):
     _install_evaluation_read_side(
         monkeypatch,
         lambda *_args, **_kwargs: _serialized_evaluation_result(
             second_run_finished=second_finished,
         ),
     )
-    parent = MockMainWindow()
-    qtbot.addWidget(parent)
+    parent = panel_parent
     panel = EvaluationPanel(parent=parent)
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=2000)
@@ -191,3 +203,18 @@ def test_evaluation_popup_edges_and_last_item(qtbot, qapp, tmp_path, selector, c
         combo.hidePopup()
         combo.blockSignals(False)
         qapp.setStyle(previous_style)
+
+
+def test_queued_resize_cannot_reparent_charts_after_close(qtbot):
+    panel = EvaluationPanel()
+    qtbot.addWidget(panel)
+    panel.resize(1800, 920)
+    panel.show()
+    qtbot.waitUntil(lambda: not panel._charts_are_tabbed)
+    before = panel.matrix_widget.parentWidget()
+    panel.resize(560, 620)
+    assert panel.matrix_widget.parentWidget() is before
+    panel.close()
+    assert panel.matrix_widget.canvas is None
+    QApplication.processEvents()
+    assert panel.matrix_widget.parentWidget() is before

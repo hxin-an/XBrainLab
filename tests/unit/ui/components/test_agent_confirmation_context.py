@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.agent.confirmation import AgentConfirmationRequest
 from XBrainLab.ui.components.agent_presentation_service import AgentPresentationService
 

@@ -17,21 +17,11 @@ from XBrainLab.llm.agent.verifier import (
     VerificationLayer,
     add_start_training_confirmation_details,
 )
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
     ToolAvailabilityContext,
 )
-from XBrainLab.llm.tools.definitions.training_def import BaseStartTrainingTool
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
-
-
-class _Registry:
-    def __init__(self) -> None:
-        self.tool = BaseStartTrainingTool()
-
-    def get_tool(self, name: str):
-        return self.tool if name == "start_training" else None
 
 
 class _ContextSource:
@@ -65,9 +55,11 @@ def _training_state(*, output_dir: str, checkpoint_epoch: int) -> dict[str, Any]
 
 
 def _attempt(state: dict[str, Any]):
-    tool = BaseStartTrainingTool()
+    tool = tool_catalog()["start_training"]
+    registry = {}
+    registry[tool.name] = tool
     coordinator = ToolAttemptCoordinator(
-        registry=_Registry(),
+        registry=registry,
         verifier=VerificationLayer(tool_schemas={"start_training": tool.parameters}),
         context_source=_ContextSource(state),
     )
@@ -101,7 +93,13 @@ def test_start_training_confirmation_uses_authoritative_backend_values() -> None
     params = decision.params
     assert (
         VerificationLayer(
-            tool_schemas={"start_training": BaseStartTrainingTool().parameters}
+            tool_schemas={
+                "start_training": next(
+                    t.parameters
+                    for t in tool_catalog().values()
+                    if t.name == "start_training"
+                )
+            }
         )
         .verify_tool_call(("start_training", params))
         .is_valid
@@ -169,9 +167,7 @@ def test_start_training_confirmation_reports_disabled_checkpoints() -> None:
     ],
 )
 def test_training_wizard_rejects_supplied_output_directory(path, text) -> None:
-    registry = ToolRegistry()
-    for tool in get_all_tools():
-        registry.register(tool)
+    registry = tool_catalog()
     source = _ContextSource(
         {"interpretation": {"source_path": "/invented", "source_kind": "folder"}}
     )
@@ -183,7 +179,7 @@ def test_training_wizard_rejects_supplied_output_directory(path, text) -> None:
     coordinator = ToolAttemptCoordinator(
         registry=registry,
         verifier=VerificationLayer(
-            tool_schemas={t.name: t.parameters for t in registry.get_all_tools()}
+            tool_schemas={t.name: t.parameters for t in registry.values()}
         ),
         context_source=source,
     )
@@ -204,9 +200,7 @@ def test_training_wizard_rejects_supplied_output_directory(path, text) -> None:
 
 
 def test_training_wizard_rejects_even_an_exact_user_provided_output_path() -> None:
-    registry = ToolRegistry()
-    for tool in get_all_tools():
-        registry.register(tool)
+    registry = tool_catalog()
     source = _ContextSource({})
     source.context = ToolAvailabilityContext(
         availability=ToolAvailability(tool_name="configure_training", enabled=True),
@@ -216,9 +210,7 @@ def test_training_wizard_rejects_even_an_exact_user_provided_output_path() -> No
     coordinator = ToolAttemptCoordinator(
         registry=registry,
         verifier=VerificationLayer(
-            tool_schemas={
-                tool.name: tool.parameters for tool in registry.get_all_tools()
-            }
+            tool_schemas={tool.name: tool.parameters for tool in registry.values()}
         ),
         context_source=source,
     )
@@ -241,15 +233,13 @@ def test_training_wizard_rejects_even_an_exact_user_provided_output_path() -> No
 
 
 def test_retired_file_tools_fail_at_current_prompt_admission() -> None:
-    registry = ToolRegistry()
-    for tool in get_all_tools():
-        registry.register(tool)
+    registry = tool_catalog()
     assembler = ContextAssembler(registry, Study())
     assembler.build_system_prompt()
     coordinator = ToolAttemptCoordinator(
         registry=registry,
         verifier=VerificationLayer(
-            tool_schemas={t.name: t.parameters for t in registry.get_all_tools()}
+            tool_schemas={t.name: t.parameters for t in registry.values()}
         ),
         context_source=_ContextSource({}),
     )

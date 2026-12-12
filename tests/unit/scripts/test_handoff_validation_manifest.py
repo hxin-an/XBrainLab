@@ -16,7 +16,6 @@ from scripts.dev.handoff_gate_spec import (
     GateSpec,
     OutcomePolicy,
 )
-from scripts.dev.update_quality_dashboard import REQUIRED_PUBLIC_IO_TEST_NODES
 from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -43,7 +42,6 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "rag-offline",
     "human-like-product",
     "ui-reviewer-fixes",
-    "dataset-narrow",
     "visualization-render",
     "chatpanel-dpi",
     "data-import-wizard-capture",
@@ -54,7 +52,6 @@ EXPECTED_HANDOFF_CHECK_IDS = (
     "fetch-required-ci",
     "verify-required-ci",
     "dataset-validation-matrix",
-    "data-interpretation-matrix",
     "real-data-interpretation-training",
     "moabb-import-conformance",
     "wizard-format-matrix",
@@ -222,7 +219,7 @@ def test_stable_assistant_frontend_and_model_gates_are_exact() -> None:
         "run",
         "--",
         "python",
-        "scripts/dev/run_stable_assistant_model_eval.py",
+        "scripts/validation/run_stable_assistant_model_eval.py",
         "--device",
         "cuda",
         "--strict",
@@ -255,7 +252,7 @@ def test_resource_calibration_is_generated_then_preserved_for_dashboard() -> Non
         "run",
         "--",
         "python",
-        "scripts/dev/calibrate_resource_guard.py",
+        "scripts/validation/calibrate_resource_guard.py",
         "--strict",
         "--output",
         f"{EVIDENCE_ROOT_TOKEN}/resource-calibration.json",
@@ -268,9 +265,14 @@ def test_resource_calibration_is_generated_then_preserved_for_dashboard() -> Non
     )
     assert dashboard.required_artifact_paths == (
         "resource-calibration.json",
-        "dashboard",
+        "dashboard/history.jsonl",
+        "dashboard/latest.json",
+        "dashboard/latest.md",
     )
-    assert dashboard.preserved_input_artifact_paths == ("resource-calibration.json",)
+    assert dashboard.preserved_input_artifact_paths == (
+        "resource-calibration.json",
+        "dashboard/history.jsonl",
+    )
     assert REQUIRED_HANDOFF_CHECK_IDS[-4:] == (
         "resource-calibration",
         "startup-smoke",
@@ -284,7 +286,7 @@ def test_startup_and_visual_baseline_are_explicit_pre_dashboard_gates() -> None:
     baseline = HANDOFF_GATE_SPECS["ui-visual-baseline"]
     dashboard = HANDOFF_GATE_SPECS["handoff-dashboard"]
 
-    assert startup.argv[-1] == "scripts/dev/run_startup_smoke.py"
+    assert startup.argv[-1] == "scripts/validation/run_startup_smoke.py"
     assert startup.required_artifact_paths == ("startup-smoke.json",)
     assert startup.stdout_artifact_path == "startup-smoke.json"
     assert baseline.argv[-2:] == (
@@ -417,9 +419,28 @@ def test_required_public_io_gate_uses_exact_mandatory_nodes() -> None:
     argv = HANDOFF_GATE_SPECS["required-public-io"].argv
     declared_nodes = tuple(item for item in argv if item.startswith("tests/"))
 
-    assert declared_nodes[: len(REQUIRED_PUBLIC_IO_TEST_NODES)] == (
-        REQUIRED_PUBLIC_IO_TEST_NODES
+    expected = (
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_gdf_file_success",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_gdf_file_restores_known_graz_channel_names",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_supported_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_application_service_import_supported_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration"
+        "::test_application_service_summary_excludes_resolved_gdf_channel_normalization",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_public_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_application_service_import_public_real_formats",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_non_existent_file",
+        "tests/integration/io/test_io_integration.py"
+        "::TestIOIntegration::test_load_invalid_extension",
     )
+    assert declared_nodes[: len(expected)] == expected
     assert "test_openneuro_bids_channels_apply_to_real_mne_raw" not in argv
     assert "test_sleep_edf_infers_prefixed_types_without_renaming_channels" not in argv
     assert "test_chbmit_duplicate_channel_names_keep_mne_unique_identity" not in argv

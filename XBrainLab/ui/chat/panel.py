@@ -24,11 +24,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
-    ChatHistoryReplacement,
-    ChatHistoryReplacementKind,
-)
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
 from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
@@ -36,6 +31,11 @@ from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.runtime_state import AssistantRuntimePhase
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+    ChatHistoryReplacement,
+    ChatHistoryReplacementKind,
+)
 from XBrainLab.ui.product_language import workflow_stage_text_label
 
 from ..styles.theme import Theme

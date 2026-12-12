@@ -11,9 +11,10 @@ import numpy as np
 import pytest
 import torch
 
-import scripts.dev.run_public_cross_source_training_smoke as smoke_script
-from scripts.dev.chatpanel_training_fixture import write_training_ready_raw_fif
-from scripts.dev.run_public_cross_source_training_smoke import (
+import scripts.validation.run_public_cross_source_training_smoke as smoke_script
+from scripts.validation.capture_artifacts import publication_io_path
+from scripts.validation.chatpanel_training_fixture import write_training_ready_raw_fif
+from scripts.validation.run_public_cross_source_training_smoke import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
     PUBLIC_TRAINING_FIXTURES,
     REQUIRED_PUBLIC_SMOKE_CASE_IDS,
@@ -21,13 +22,14 @@ from scripts.dev.run_public_cross_source_training_smoke import (
     build_snapshot,
     render_markdown,
 )
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from tests.integration.pipeline.test_trainer_model_integration import (
     _make_synthetic_dataset,
 )
 from XBrainLab.backend.application import ApplicationService
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import ModelHolder, TrainingEvaluation, TrainingOption
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import EvalRecord, RecordKey, TrainRecord
 
 
@@ -53,7 +55,7 @@ def real_smoke_case(monkeypatch, request):
     service = ApplicationService()
     request.addfinalizer(service.close)
     monkeypatch.setattr(smoke_script, "get_application_service", lambda _study: service)
-    monkeypatch.setattr(smoke_script, "_public_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(smoke_script, "resolve_public_fixture_dir", lambda: tmp_path)
     monkeypatch.setattr(smoke_script, "ROOT", tmp_path)
     runner = (
         smoke_script.run_fixture_boundary_smoke
@@ -74,6 +76,32 @@ def test_public_runner_real_case_finishes_and_releases_resources(real_smoke_case
     assert result.artifacts_reloaded is (result.protocol == "training")
     assert result.dataset_count == (1 if result.protocol == "training" else 0)
     assert not output_parent.exists() or not list(output_parent.iterdir())
+
+
+@pytest.mark.parametrize("real_smoke_case", ["training"], indirect=True)
+def test_public_runner_reports_owned_output_cleanup_failure(
+    real_smoke_case, monkeypatch
+):
+    service, fixture, runner, output_parent = real_smoke_case
+    remove = smoke_script.shutil.rmtree
+
+    def deny_output_cleanup(path, *args, **kwargs):
+        if Path(path).parent.name == output_parent.name:
+            raise PermissionError("owned training output locked")
+        return remove(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(smoke_script.shutil, "rmtree", deny_output_cleanup)
+            result = runner(fixture)
+    finally:
+        if output_parent.exists():
+            remove(publication_io_path(output_parent))
+
+    assert service.is_closed
+    assert result.artifacts_reloaded
+    assert result.status == "failed"
+    assert "owned training output locked" in result.message
 
 
 @pytest.mark.parametrize("real_smoke_case", ["training"], indirect=True)
@@ -154,7 +182,7 @@ def test_output_setup_failure_closes_real_imported_service(
     }
     service = ApplicationService()
     monkeypatch.setattr(smoke_script, "get_application_service", lambda _study: service)
-    monkeypatch.setattr(smoke_script, "_public_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(smoke_script, "resolve_public_fixture_dir", lambda: tmp_path)
     monkeypatch.setattr(smoke_script, "ROOT", tmp_path)
     if failure_stage == "parent_directory":
         (tmp_path / "build").write_text("not a directory", encoding="utf-8")
@@ -262,18 +290,7 @@ def test_training_artifact_evidence_rejects_corrupt_record(
         verify_real_training_artifacts(artifact_dir)
 
 
-def test_public_data_dir_uses_canonical_data_root_when_configured(
-    tmp_path,
-    monkeypatch,
-):
-    monkeypatch.setenv("XBRAINLAB_DATA_DIR", str(tmp_path))
-
-    assert smoke_script._public_data_dir() == (
-        tmp_path / "datasets" / "public-fixtures"
-    )
-
-
-def test_build_snapshot_summarizes_runner_results(monkeypatch):
+def test_build_snapshot_summarizes_and_renders_runner_results(monkeypatch):
     fixture_names = {fixture["name"] for fixture in PUBLIC_TRAINING_FIXTURES}
 
     def fake_run_fixture_smoke(fixture):
@@ -311,11 +328,11 @@ def test_build_snapshot_summarizes_runner_results(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "scripts.dev.run_public_cross_source_training_smoke.run_fixture_smoke",
+        "scripts.validation.run_public_cross_source_training_smoke.run_fixture_smoke",
         fake_run_fixture_smoke,
     )
     monkeypatch.setattr(
-        "scripts.dev.run_public_cross_source_training_smoke.run_fixture_boundary_smoke",
+        "scripts.validation.run_public_cross_source_training_smoke.run_fixture_boundary_smoke",
         fake_run_fixture_boundary_smoke,
     )
 
@@ -329,36 +346,12 @@ def test_build_snapshot_summarizes_runner_results(monkeypatch):
     assert snapshot["summary"]["missing"] == 1
     assert snapshot["summary"]["failed"] == 1
 
-
-def test_render_markdown_includes_summary():
-    snapshot = {
-        "results": [
-            {
-                "name": "bbci-gdf",
-                "filename": "bbci-competition-iii-O3VR.gdf",
-                "source_family": "BBCI",
-                "status": "passed",
-                "dataset_count": 1,
-                "message": "ok",
-                "protocol": "training",
-            }
-        ],
-        "summary": {
-            "passed": 1,
-            "missing": 0,
-            "failed": 0,
-            "required_case_count": 4,
-            "passed_required_case_count": 1,
-            "all_required_passed": False,
-            "message": "Event-rich public local-only fixtures provide repeatable training smoke where class-balanced splits are viable.",
-        },
-    }
-
     rendered = render_markdown(snapshot)
 
     assert "# Public Cross-Source Training Smoke" in rendered
     assert "bbci-competition-iii-O3VR.gdf" in rendered
-    assert "passed" in rendered
+    assert "| BBCI | training | passed | True | 1 | ok |" in rendered
+    assert "| PhysioNet | training | failed | False | 0 | boom |" in rendered
     assert "training smoke" in rendered
 
 
@@ -427,6 +420,24 @@ def test_cli_help_does_not_require_writable_mne_home(tmp_path):
     assert "--strict" in completed.stdout
 
 
+@pytest.fixture
+def passing_boundary_smoke(monkeypatch):
+    monkeypatch.setattr(
+        smoke_script,
+        "run_fixture_boundary_smoke",
+        lambda fixture: SmokeResult(
+            name=fixture["name"],
+            filename=fixture["filename"],
+            source_family=fixture["source_family"],
+            status="passed",
+            dataset_count=0,
+            message="ok",
+            protocol="import-preprocess-only",
+        ),
+    )
+
+
+@pytest.mark.usefixtures("passing_boundary_smoke")
 def test_strict_smoke_denominator_is_fixed_when_fixture_configuration_shrinks(
     monkeypatch,
 ):
@@ -452,19 +463,6 @@ def test_strict_smoke_denominator_is_fixed_when_fixture_configuration_shrinks(
             artifacts_reloaded=True,
         ),
     )
-    monkeypatch.setattr(
-        smoke_script,
-        "run_fixture_boundary_smoke",
-        lambda fixture: SmokeResult(
-            name=fixture["name"],
-            filename=fixture["filename"],
-            source_family=fixture["source_family"],
-            status="passed",
-            dataset_count=0,
-            message="ok",
-            protocol="import-preprocess-only",
-        ),
-    )
 
     summary = build_snapshot()["summary"]
 
@@ -473,6 +471,7 @@ def test_strict_smoke_denominator_is_fixed_when_fixture_configuration_shrinks(
     assert summary["all_required_passed"] is False
 
 
+@pytest.mark.usefixtures("passing_boundary_smoke")
 def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
     monkeypatch,
 ):
@@ -505,19 +504,6 @@ def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
         "run_fixture_smoke",
         fake_run_fixture_smoke,
     )
-    monkeypatch.setattr(
-        smoke_script,
-        "run_fixture_boundary_smoke",
-        lambda fixture: SmokeResult(
-            name=fixture["name"],
-            filename=fixture["filename"],
-            source_family=fixture["source_family"],
-            status="passed",
-            dataset_count=0,
-            message="ok",
-            protocol="import-preprocess-only",
-        ),
-    )
 
     summary = build_snapshot()["summary"]
 
@@ -528,6 +514,7 @@ def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
     assert summary["all_required_passed"] is False
 
 
+@pytest.mark.usefixtures("passing_boundary_smoke")
 def test_strict_snapshot_rejects_duplicate_result_ids(monkeypatch):
     duplicate_result_id = str(PUBLIC_TRAINING_FIXTURES[0]["name"])
 
@@ -542,19 +529,6 @@ def test_strict_snapshot_rejects_duplicate_result_ids(monkeypatch):
             dataset_count=1,
             message="ok",
             artifacts_reloaded=True,
-        ),
-    )
-    monkeypatch.setattr(
-        smoke_script,
-        "run_fixture_boundary_smoke",
-        lambda fixture: SmokeResult(
-            name=fixture["name"],
-            filename=fixture["filename"],
-            source_family=fixture["source_family"],
-            status="passed",
-            dataset_count=0,
-            message="ok",
-            protocol="import-preprocess-only",
         ),
     )
 

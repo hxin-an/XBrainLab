@@ -6,16 +6,14 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-DEV_SCRIPTS = ROOT / "scripts" / "dev"
+VALIDATION = ROOT / "scripts" / "validation"
 CAPTURE_SOURCES = (
-    *sorted(DEV_SCRIPTS.glob("capture_*.py")),
-    *sorted(DEV_SCRIPTS.glob("chatpanel_*/*.py")),
-    *sorted((ROOT / "scripts" / "agent" / "evals").glob("*.py")),
-    DEV_SCRIPTS / "report_data_interpretation_format_matrix.py",
-    DEV_SCRIPTS / "report_teacher_dataset_preflight.py",
-    DEV_SCRIPTS / "run_chatpanel_ui_dpi_gate.py",
-    DEV_SCRIPTS / "run_teacher_handoff_gate.py",
-    DEV_SCRIPTS / "update_quality_dashboard.py",
+    *sorted(VALIDATION.glob("capture_*.py")),
+    *sorted(VALIDATION.glob("chatpanel_*/*.py")),
+    VALIDATION / "report_data_interpretation_format_matrix.py",
+    VALIDATION / "report_teacher_dataset_preflight.py",
+    VALIDATION / "run_chatpanel_ui_dpi_gate.py",
+    ROOT / "scripts/dev/update_quality_dashboard.py",
 )
 TRACKED_DEFAULT_ALLOWLIST: set[tuple[str, str]] = set()
 OUTPUT_OPTIONS = {"--artifact-dir", "--artifacts-dir", "--eval-dir", "--output-dir"}

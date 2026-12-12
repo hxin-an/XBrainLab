@@ -184,29 +184,3 @@ class ApplicationViewEventPublisher:
             raise ValueError("Application view revision must be positive.")
         with self._state_lock:
             return self._delivered_revision >= revision
-
-    def reject(
-        self,
-        publication: ApplicationViewPublication,
-        *,
-        owner: object | None = None,
-    ) -> bool:
-        """Release a deferred revision after its visible consumer failed to render."""
-        if not isinstance(publication, ApplicationViewPublication):
-            raise TypeError(
-                "Application view rejection requires ApplicationViewPublication."
-            )
-        with self._state_lock:
-            if (
-                self._acknowledgement_owner is not None
-                and owner is not self._acknowledgement_owner
-            ):
-                return False
-            if publication.revision <= self._delivered_revision:
-                return True
-            pending = self._pending
-            if pending is None or publication.revision >= pending.revision:
-                self._pending = deepcopy(publication)
-            if self._awaiting_ack_revision == publication.revision:
-                self._awaiting_ack_revision = None
-        return True

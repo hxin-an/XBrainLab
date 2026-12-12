@@ -1,23 +1,27 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image
 
-from scripts.dev.capture_ui_baseline import (
+from scripts.validation import capture_ui_baseline as baseline
+from scripts.validation.capture_artifacts import (
+    collect_source_identity,
+)
+from scripts.validation.capture_ui_baseline import (
     AI_DOCK_STEP,
     EXPECTED_UI_ARTIFACTS,
     _prepare_capture_step,
-    _shutdown_snapshot_is_clean,
     _validate_consecutive_frames,
     build_ui_baseline_evidence,
+    compare_ui_images,
     is_nearly_black,
+    shutdown_snapshot_is_clean,
+    validate_ui_artifacts,
     validate_ui_baseline_evidence,
-)
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    collect_source_identity,
 )
 
 
@@ -27,7 +31,7 @@ def test_capture_callback_failure_closes_real_service(
 ):
     from PyQt6.QtCore import QTimer
 
-    from scripts.dev import capture_ui_baseline as capture
+    from scripts.validation import capture_ui_baseline as capture
     from XBrainLab.backend.application import runtime
 
     services = []
@@ -81,7 +85,7 @@ def test_capture_callback_failure_closes_real_service(
 
 
 def test_default_baseline_covers_both_filter_section_states():
-    from scripts.dev.run_app_polish_ui_dpi_gate import DPI_APP_POLISH_SURFACES
+    from scripts.validation.run_app_polish_ui_dpi_gate import DPI_APP_POLISH_SURFACES
 
     assert {
         "preprocess-filtering-default.png",
@@ -125,7 +129,7 @@ def test_consecutive_frame_gate_rejects_partial_repaint(tmp_path):
     assert _validate_consecutive_frames(first, second) == 5
 
 
-def test_baseline_evidence_binds_candidate_references_and_source(tmp_path):
+def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monkeypatch):
     candidate_dir = tmp_path / "candidate"
     reference_dir = tmp_path / "references"
     candidate_dir.mkdir()
@@ -164,6 +168,43 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path):
 
     assert ok, reason
     assert payload["passed"] is True
+
+    for update in (
+        {"claim_boundary": "Approved by humans"},
+        {"capture_environment": None},
+        {
+            "capture_environment": {
+                **payload["capture_environment"],
+                "device_pixel_ratio": 1.5,
+            }
+        },
+    ):
+        ok, _ = validate_ui_baseline_evidence(
+            {**payload, **update},
+            output_dir=candidate_dir,
+            reference_dir=reference_dir,
+            current_source_identity=source_identity,
+        )
+        assert not ok
+
+    ok, _ = validate_ui_baseline_evidence(
+        payload,
+        output_dir=reference_dir,
+        reference_dir=reference_dir,
+        current_source_identity=source_identity,
+    )
+    assert not ok
+
+    for metric in ("mean_diff", "changed_ratio"):
+        with monkeypatch.context() as patch:
+            patch.setitem(payload["comparisons"][EXPECTED_UI_ARTIFACTS[0]], metric, 0.5)
+            ok, reason = validate_ui_baseline_evidence(
+                payload,
+                output_dir=candidate_dir,
+                reference_dir=reference_dir,
+                current_source_identity=source_identity,
+            )
+            assert not ok and "comparison" in reason, metric
 
     Image.new("RGB", (24, 16), (200, 20, 20)).save(
         reference_dir / EXPECTED_UI_ARTIFACTS[0]
@@ -209,7 +250,7 @@ def test_baseline_evidence_rejects_missing_clean_shutdown(tmp_path):
 
 
 def test_shutdown_snapshot_requires_owned_work_to_be_idle():
-    assert _shutdown_snapshot_is_clean(
+    assert shutdown_snapshot_is_clean(
         {
             "application_closed": True,
             "pre_close_application_idle": True,
@@ -218,7 +259,7 @@ def test_shutdown_snapshot_requires_owned_work_to_be_idle():
             "close_attempt_id": "ui-baseline-close-attempt",
         }
     )
-    assert not _shutdown_snapshot_is_clean(
+    assert not shutdown_snapshot_is_clean(
         {
             "application_closed": True,
             "pre_close_application_idle": True,
@@ -269,3 +310,90 @@ def test_prepare_capture_step_opens_ai_dock_on_dataset_page(qapp):
     assert window.agent_manager.agent_initialized is False
     chat_dock.show.assert_called_once_with()
     window.agent_manager.update_ai_btn_state.assert_called_once_with(True)
+
+
+def test_validate_ui_artifacts_detects_missing_files(tmp_path: Path):
+    status, summary = validate_ui_artifacts(tmp_path, reference_dir=tmp_path / "refs")
+
+    assert status == "fail"
+    assert "Missing UI artifacts" in summary
+
+
+def test_validate_ui_artifacts_accepts_visible_files(tmp_path: Path):
+    reference_dir = tmp_path / "refs"
+    reference_dir.mkdir()
+    for filename in EXPECTED_UI_ARTIFACTS:
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(tmp_path / filename)
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(reference_dir / filename)
+
+    status, summary = validate_ui_artifacts(tmp_path, reference_dir=reference_dir)
+
+    assert status == "pass"
+    assert "match approved references" in summary
+
+
+def test_validate_ui_artifacts_fails_when_reference_images_drift(tmp_path: Path):
+    reference_dir = tmp_path / "refs"
+    reference_dir.mkdir()
+    for filename in EXPECTED_UI_ARTIFACTS:
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(reference_dir / filename)
+        Image.new("RGB", (20, 20), (255, 255, 255)).save(tmp_path / filename)
+
+    Image.new("RGB", (20, 20), (0, 0, 0)).save(tmp_path / EXPECTED_UI_ARTIFACTS[0])
+
+    status, summary = validate_ui_artifacts(tmp_path, reference_dir=reference_dir)
+
+    assert status == "fail"
+    assert "Nearly black UI artifacts" in summary
+
+
+def test_compare_ui_images_detects_visual_drift(tmp_path: Path):
+    reference = tmp_path / "reference.png"
+    candidate = tmp_path / "candidate.png"
+    Image.new("RGB", (20, 20), (255, 255, 255)).save(reference)
+    Image.new("RGB", (20, 20), (255, 255, 255)).save(candidate)
+
+    status, metrics = compare_ui_images(reference, candidate)
+
+    assert status == "pass"
+    assert metrics["mean_diff"] == 0
+    assert metrics["changed_ratio"] == 0
+
+    Image.new("RGB", (20, 20), (0, 0, 0)).save(candidate)
+    status, metrics = compare_ui_images(reference, candidate)
+
+    assert status == "fail"
+    assert isinstance(metrics["mean_diff"], float)
+    assert metrics["mean_diff"] > 0
+
+
+@pytest.mark.parametrize("overlap", ["same", "hardlink", "temporary", "approved"])
+def test_capture_refuses_reference_alias_before_any_write(
+    tmp_path, monkeypatch, overlap
+):
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    output = reference if overlap == "same" else tmp_path / "output"
+    output.mkdir(exist_ok=True)
+    approved = output if overlap == "approved" else reference
+    monkeypatch.setattr(baseline, "REFERENCE_UI_DIR", approved)
+    name = EXPECTED_UI_ARTIFACTS[0]
+    frame = reference / name
+    frame.write_bytes(b"approved")
+    if overlap == "hardlink":
+        (output / name).hardlink_to(frame)
+    if overlap == "temporary":
+        (output / f".{frame.stem}-frame-1.png").hardlink_to(frame)
+    manifest = output / baseline.MANIFEST_NAME
+    manifest.write_bytes(b"previous")
+
+    def reject_capture(*args, **kwargs):
+        pytest.fail("Capture started before checking for overlapping inputs")
+
+    monkeypatch.setattr(baseline, "collect_source_identity", reject_capture)
+    assert (
+        baseline.main(["--output-dir", str(output), "--reference-dir", str(reference)])
+        != 0
+    )
+    assert manifest.read_bytes() == b"previous"
+    assert frame.read_bytes() == b"approved"

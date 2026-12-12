@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 from PyQt6.QtCore import QSettings
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QComboBox, QDialogButtonBox, QLabel, QTableWidget
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialogButtonBox,
+    QLabel,
+    QStyle,
+    QStyleOptionButton,
+    QTableWidget,
+)
 
 from XBrainLab.ui.styles.theme import Theme
 
@@ -45,10 +53,6 @@ def dialog(qtbot, channel_names, montage_positions):
             "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
             return_value={"ch_pos": montage_positions},
         ),
-        patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-            return_value=montage_positions,
-        ),
     ):
         from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
             PickMontageDialog,
@@ -73,7 +77,8 @@ def test_large_mapping_batches_style_updates_and_keeps_live_feedback(
         PickMontageDialog,
     )
 
-    channels = make_standard_montage("standard_1005").ch_names[:channel_count]
+    standard = make_standard_montage("standard_1005")
+    channels = standard.ch_names[:channel_count]
     style_writes = []
     original_set_style = QComboBox.setStyleSheet
 
@@ -121,12 +126,75 @@ def test_large_mapping_batches_style_updates_and_keeps_live_feedback(
     picker.on_montage_select("standard_1005")
     assert picker.apply_button.isEnabled()
     picker.accept()
+    actual_channels, actual_positions = picker.get_result()
+    assert actual_channels == channels
+    standard_positions = standard.get_positions()["ch_pos"]
+    np.testing.assert_array_equal(
+        actual_positions, [standard_positions[ch] for ch in channels]
+    )
     reopened = PickMontageDialog(
         None, channels, default_montage="standard_1005", is_bids_source=True
     )
     qtbot.addWidget(reopened)
     assert reopened.apply_button.isEnabled()
     assert reopened.table.cellWidget(0, 1).currentText() == original_electrode
+
+
+@pytest.fixture
+def unavailable_layout():
+    # The reason must wrap even with narrow offscreen fonts such as Agency FB.
+    return {
+        "source": None,
+        "status": "limited",
+        "preparation_state": "ready",
+        "preparation_reason": (
+            "No BIDS electrode positions were found, so this dataset needs a "
+            "reviewed manual layout before it can be used for visualization. "
+            "Verify the channel names in channels.tsv and check electrodes.tsv "
+            "for missing or invalid positions before selecting the corresponding "
+            "electrodes."
+        ),
+    }
+
+
+def _assert_shown_summary_geometry(dialog, *, wrapped_reason=None):
+    page = dialog.summary_page
+    context = page.findChild(QLabel, "ElectrodeLayoutSummaryContext")
+    title = page.findChild(QLabel, "ElectrodeLayoutSummaryTitle")
+    facts = page.findChild(QLabel, "ElectrodeLayoutSummaryFacts")
+    close = dialog.btn_close
+    change = dialog.btn_change_layout
+    assert dialog.minimumHeight() == 150
+    assert dialog.height() >= dialog.minimumHeight()
+    assert dialog.rect().contains(page.geometry())
+    for widget in (context, title, facts, close, change):
+        assert widget is not None and widget.isVisible()
+        assert page.rect().contains(widget.geometry())
+    assert context.geometry().bottom() < title.y()
+    assert title.geometry().bottom() < facts.y()
+    required_height = facts.heightForWidth(facts.width())
+    assert facts.height() >= required_height
+    if wrapped_reason is not None:
+        assert facts.text() == wrapped_reason
+        assert required_height > facts.fontMetrics().height()
+        assert dialog.height() > dialog.minimumHeight()
+
+    assert close.geometry().right() < change.x()
+    for button, text in ((close, "Close"), (change, "Change layout…")):
+        assert button.y() - facts.geometry().bottom() - 1 >= 16
+        assert button.text() == text
+        option = QStyleOptionButton()
+        button.initStyleOption(option)
+        contents = button.style().subElementRect(
+            QStyle.SubElement.SE_PushButtonContents, option, button
+        )
+        assert contents.width() >= button.fontMetrics().horizontalAdvance(text)
+        assert contents.height() >= button.fontMetrics().height()
+    change_bottom = page.y() + change.geometry().bottom() + 1
+    floor_surplus = 0
+    if dialog.height() == dialog.minimumHeight():
+        floor_surplus = max(0, dialog.minimumHeight() - dialog.sizeHint().height())
+    assert 14 <= dialog.height() - change_bottom <= 16 + floor_surplus
 
 
 class TestPickMontageInit:
@@ -461,7 +529,7 @@ class TestPickMontageInit:
         assert bids_dialog.btn_change_layout.isVisible() is True
 
     def test_unavailable_bids_summary_keeps_eyebrow_and_actions_visible(
-        self, dialog, qtbot, channel_names
+        self, dialog, qtbot, channel_names, unavailable_layout
     ):
         from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
             PickMontageDialog,
@@ -471,46 +539,15 @@ class TestPickMontageInit:
             parent=None,
             channel_names=channel_names,
             is_bids_source=True,
-            current_layout={
-                "source": None,
-                "status": "limited",
-                "preparation_state": "ready",
-                "preparation_reason": (
-                    "No BIDS electrode positions were found, so this dataset needs a "
-                    "reviewed manual layout before it can be used for visualization."
-                ),
-            },
+            current_layout=unavailable_layout,
         )
         qtbot.addWidget(bids_dialog)
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 
-        context = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryContext")
-        assert context is not None
-        assert context.isVisible() is True
-        assert bids_dialog.btn_close.isVisible() is True
-        assert bids_dialog.btn_change_layout.isVisible() is True
-        assert context.mapTo(bids_dialog, context.rect().topLeft()).y() >= 0
-        assert (
-            bids_dialog.btn_close.mapTo(
-                bids_dialog, bids_dialog.btn_close.rect().bottomRight()
-            ).y()
-            < bids_dialog.height()
+        _assert_shown_summary_geometry(
+            bids_dialog, wrapped_reason=unavailable_layout["preparation_reason"]
         )
-        assert (
-            bids_dialog.btn_change_layout.mapTo(
-                bids_dialog, bids_dialog.btn_change_layout.rect().bottomRight()
-            ).y()
-            < bids_dialog.height()
-        )
-        change_bottom = (
-            bids_dialog.btn_change_layout.mapTo(
-                bids_dialog, bids_dialog.btn_change_layout.rect().bottomLeft()
-            ).y()
-            + 1
-        )
-        assert bids_dialog.height() > 150
-        assert 14 <= bids_dialog.height() - change_bottom <= 16
 
     def test_pending_summary_refreshes_but_mapping_page_is_not_replaced(
         self, dialog, qtbot, channel_names
@@ -552,7 +589,7 @@ class TestPickMontageInit:
         assert title.text() == "BIDS coordinates unavailable"
 
     def test_shown_summary_refresh_reflows_long_then_short_content(
-        self, dialog, qtbot, channel_names
+        self, dialog, qtbot, channel_names, unavailable_layout
     ):
         from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
             PickMontageDialog,
@@ -572,54 +609,18 @@ class TestPickMontageInit:
         bids_dialog.show()
         qtbot.waitExposed(bids_dialog)
 
-        context = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryContext")
         title = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryTitle")
-        facts = bids_dialog.findChild(QLabel, "ElectrodeLayoutSummaryFacts")
-        assert context is not None
         assert title is not None
-        assert facts is not None
+        _assert_shown_summary_geometry(bids_dialog)
+        pending_height = bids_dialog.height()
 
-        def assert_shown_summary_geometry(minimum_height: int | None = None) -> None:
-            assert bids_dialog.minimumHeight() == 150
-            if minimum_height is not None:
-                assert bids_dialog.height() >= minimum_height
-            context_top = context.mapTo(bids_dialog, context.rect().topLeft()).y()
-            title_top = title.mapTo(bids_dialog, title.rect().topLeft()).y()
-            facts_bottom = facts.mapTo(bids_dialog, facts.rect().bottomLeft()).y() + 1
-            action_top = bids_dialog.btn_change_layout.mapTo(
-                bids_dialog, bids_dialog.btn_change_layout.rect().topLeft()
-            ).y()
-            action_bottom = (
-                bids_dialog.btn_change_layout.mapTo(
-                    bids_dialog, bids_dialog.btn_change_layout.rect().bottomLeft()
-                ).y()
-                + 1
-            )
-            assert context_top >= 0
-            assert title_top > context_top
-            assert facts_bottom <= action_top - 16
-            assert bids_dialog.btn_close.isVisible() is True
-            assert bids_dialog.btn_change_layout.isVisible() is True
-            floor_surplus = max(
-                0, bids_dialog.minimumHeight() - bids_dialog.sizeHint().height()
-            )
-            assert 14 <= bids_dialog.height() - action_bottom <= 16 + floor_surplus
-
-        assert_shown_summary_geometry(minimum_height=150)
-        bids_dialog.refresh_bids_layout(
-            {
-                "source": None,
-                "status": "limited",
-                "preparation_state": "ready",
-                "preparation_reason": (
-                    "No BIDS electrode positions were found, so this dataset needs a "
-                    "reviewed manual layout before it can be used for visualization."
-                ),
-            }
-        )
+        bids_dialog.refresh_bids_layout(unavailable_layout)
         assert title.text() == "BIDS coordinates unavailable"
-        assert bids_dialog.height() > 150
-        assert_shown_summary_geometry()
+        _assert_shown_summary_geometry(
+            bids_dialog, wrapped_reason=unavailable_layout["preparation_reason"]
+        )
+        expanded_height = bids_dialog.height()
+        assert expanded_height > pending_height
 
         bids_dialog.refresh_bids_layout(
             {
@@ -632,7 +633,8 @@ class TestPickMontageInit:
             }
         )
         assert title.text() == "standard_1020"
-        assert_shown_summary_geometry(minimum_height=150)
+        _assert_shown_summary_geometry(bids_dialog)
+        assert bids_dialog.height() < expanded_height
 
     def test_manual_override_wins_over_stale_bids_preparation_failure(
         self, dialog, qtbot, channel_names
@@ -880,10 +882,6 @@ class TestPickMontageInit:
                 "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
                 return_value={"ch_pos": montage_positions},
             ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-                return_value=montage_positions,
-            ),
         ):
             from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
                 PickMontageDialog,
@@ -1051,10 +1049,6 @@ class TestMontageSelection:
                     }
                 },
             ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-                return_value=[(-1, 0, 0), (0, 1, 0), (1, 0, 0)],
-            ),
         ):
             first = PickMontageDialog(parent=None, channel_names=["C3", "Cz", "C4"])
             qtbot.addWidget(first)
@@ -1071,9 +1065,6 @@ class TestMontageSelection:
 
 
 class TestTableActions:
-    def test_clear_selections(self, dialog):
-        dialog.clear_selections()
-
     def test_apply_requires_a_complete_topographic_mapping(self, dialog):
         apply_button = dialog.button_box.button(QDialogButtonBox.StandardButton.Ok)
         missing = dialog.table.cellWidget(0, 1)
@@ -1114,21 +1105,6 @@ class TestAcceptReject:
         assert dialog.get_result() == (None, None)
         assert dialog.settings.value(f"mapping_v2/{montage_name}", {}) == existing
 
-    def test_accept_valid(self, dialog):
-        # Fill all combos with valid montage channels
-        for row in range(dialog.table.rowCount()):
-            combo = dialog.table.cellWidget(row, 1)
-            if combo and combo.count() > 1:
-                combo.setCurrentIndex(min(row + 1, combo.count() - 1))
-        with patch("PyQt6.QtWidgets.QDialog.accept"):
-            dialog.accept()
-
-    def test_get_result_default(self, dialog):
-        result = dialog.get_result()
-        # May return ([], {}) or (chs, positions)
-        assert isinstance(result, tuple)
-        assert len(result) == 2
-
 
 class TestMontagePickerEdgeCases:
     """Additional edge-case tests for PickMontageDialog methods."""
@@ -1142,23 +1118,63 @@ class TestMontagePickerEdgeCases:
         # Should not accept
         assert dialog.chs is None
 
-    def test_accept_error_processing(self, dialog):
-        for row in range(dialog.table.rowCount()):
-            combo = dialog.table.cellWidget(row, 1)
-            if isinstance(combo, QComboBox) and combo.count() > 1:
-                combo.setCurrentIndex(min(row + 1, combo.count() - 1))
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_channel_positions",
-                side_effect=RuntimeError("bad montage"),
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog."
-                "present_unexpected_error"
-            ),
+    def test_failed_coordinates_preserve_saved_settings_and_allow_retry(
+        self,
+        dialog,
+        tmp_path,
+        montage_positions,
+    ):
+        dialog.montage_combo.setCurrentText("standard_1020")
+        mapping = {}
+        for row, channel in enumerate(dialog.channel_names):
+            selector = dialog.table.cellWidget(row, 1)
+            selector.setCurrentText(channel)
+            mapping[channel] = channel
+        key = "mapping_v2/standard_1020"
+        old_mapping = {"channel_schema": ["C3"], "mapping": {"C3": "C4"}}
+        dialog.settings = QSettings(
+            str(tmp_path / "montage.ini"), QSettings.Format.IniFormat
+        )
+        dialog.settings.setValue("last_montage", "biosemi64")
+        dialog.settings.setValue(key, old_mapping)
+        dialog.show()
+
+        # An invalid coordinate must not publish a partially reviewed mapping.
+        invalid = dict(montage_positions, Fp1=(float("nan"), 0.0, 0.0))
+        with patch(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
+            return_value={"ch_pos": invalid},
+        ):
+            dialog.on_montage_select("standard_1020")
+        assert not dialog.apply_button.isEnabled()
+        with patch(
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.show_warning"
         ):
             dialog.accept()
-        assert dialog.chs is None
+        assert dialog.isVisible()
+        assert dialog.get_result() == (None, None)
+        assert dialog.settings.value("last_montage") == "biosemi64"
+        assert dialog.settings.value(key) == old_mapping
+
+        dialog.on_montage_select("standard_1020")
+        # Apply must return exactly the reviewed coordinates, including row order,
+        # even when another read of that montage is impossible.
+        with patch(
+            "mne.channels.make_standard_montage", side_effect=OSError("unavailable")
+        ):
+            dialog.apply_button.click()
+        assert dialog.result() == dialog.DialogCode.Accepted
+        channels, positions = dialog.get_result()
+        assert channels == list(dialog.channel_names)
+        np.testing.assert_array_equal(
+            positions, [montage_positions[ch] for ch in channels]
+        )
+        assert dialog.get_electrode_names() == list(dialog.channel_names)
+        assert dialog.settings.value("last_montage") == "standard_1020"
+        assert dialog.settings.value(key) == {
+            "channel_schema": list(dialog.channel_names),
+            "mapping": mapping,
+        }
 
     def test_empty_channel_names(self, qtbot):
         with (
@@ -1178,15 +1194,25 @@ class TestMontagePickerEdgeCases:
             qtbot.addWidget(dlg)
             mock_error.assert_called_once()
 
-    def test_on_montage_select_error(self, dialog):
+    def test_switch_to_unreadable_montage_clears_previous_mapping(self, dialog):
+        dialog.montage_combo.setCurrentText("standard_1020")
+        assert dialog.apply_button.isEnabled()
         with (
             patch(
                 "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_montage_positions",
-                side_effect=RuntimeError("fail"),
+                side_effect=RuntimeError("layout unavailable"),
             ),
             patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog."
-                "present_unexpected_error"
-            ),
+                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.present_unexpected_error"
+            ) as warning,
         ):
-            dialog.on_montage_select("standard_1020")
+            dialog.montage_combo.setCurrentText("standard_1005")
+        assert warning.called
+        assert not dialog.apply_button.isEnabled()
+        assert all(
+            dialog.table.cellWidget(row, 1).currentText() == ""
+            for row in range(dialog.table.rowCount())
+        )
+
+        dialog.montage_combo.setCurrentText("standard_1020")
+        assert dialog.apply_button.isEnabled()

@@ -114,7 +114,15 @@ def test_greedy_controls_reflow_for_width_membership_and_explicit_refresh(qtbot)
         > model.mapTo(bar, model.rect().topRight()).x()
     )
 
-    replacement.setText("A deliberately longer optional action requiring its own row")
+    # Choose a label that fits on its own but cannot share the current row,
+    # even with the narrower Windows offscreen font.
+    glyph_width = replacement.fontMetrics().horizontalAdvance("W")
+    replacement.setText("W" * ((bar.width() - 50) // glyph_width))
+    assert (
+        bar.width() - model.minimumWidth()
+        < replacement.sizeHint().width()
+        <= bar.width()
+    )
     bar.refresh_layout()
     qtbot.waitUntil(bar.is_wrapped)
     assert (

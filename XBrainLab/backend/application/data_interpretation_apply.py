@@ -4,48 +4,55 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from numbers import Real
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 import numpy as np
 
-from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
-from XBrainLab.backend.load_data.event_loader import timestamp_rows_from_sample_index
-from XBrainLab.backend.load_data.raw import (
+from XBrainLab.backend.dataset.recording import (
     SOURCE_CONTENT_IDENTITY_RUNTIME_KEY,
     Raw,
     normalize_source_content_identity,
 )
-from XBrainLab.backend.services.dataset_state_service import DatasetInterpretationPort
-from XBrainLab.backend.services.label_import_errors import (
+from XBrainLab.backend.event_semantics import (
+    mark_gdf_rejected_trials,
+    sorted_event_codes,
+)
+from XBrainLab.backend.exceptions import (
     AtomicLabelApplyError,
     AtomicLabelStateUnknownError,
 )
-from XBrainLab.backend.services.label_import_service import (
+from XBrainLab.backend.load_data.bids import (
+    bids_plan_for_target,
+    prepare_bids_timestamp_rows_for_placement,
+)
+from XBrainLab.backend.load_data.bids_channels import apply_bids_channel_review
+from XBrainLab.backend.load_data.candidate import InterpretationCandidate
+from XBrainLab.backend.load_data.content_identity import assert_review_content_unchanged
+from XBrainLab.backend.load_data.event_loader import timestamp_rows_from_sample_index
+from XBrainLab.backend.load_data.event_values import (
+    class_map_from_value_decisions,
+    filter_kept_label_values,
+)
+from XBrainLab.backend.load_data.internal_events import resolve_run_event_mappings
+from XBrainLab.backend.load_data.label_import import (
     LabelImportService,
+)
+from XBrainLab.backend.load_data.label_resource_reader import (
+    AdmittedLabelResourceReader,
+)
+from XBrainLab.backend.load_data.pairing import resolve_label_file_pairing
+from XBrainLab.backend.load_data.path_identity import (
+    bind_file_choices,
+    normalized_path_identity,
 )
 from XBrainLab.backend.utils.logger import logger
 
 from .commands import LabelImportPlan
-from .data_interpretation import InterpretationCandidate
-from .data_interpretation_bids import (
-    bids_plan_for_target,
-    prepare_bids_timestamp_rows_for_placement,
-)
-from .data_interpretation_bids_channels import apply_bids_channel_review
-from .data_interpretation_content_identity import assert_review_content_unchanged
-from .data_interpretation_event_values import (
-    class_map_from_value_decisions,
-    filter_kept_label_values,
-)
-from .data_interpretation_internal_events import resolve_run_event_mappings
-from .data_interpretation_pairing import resolve_label_file_pairing
-from .data_interpretation_path_identity import normalized_path_identity
 from .epoch_context import EPOCH_HINT_KEY
 from .errors import ApplicationError
-from .label_resource_admission import AdmittedLabelResourceSession
 from .results import ErrorType
 
 
@@ -97,12 +104,12 @@ class DataInterpretationApplyService:
 
     def __init__(
         self,
-        dataset_controller: DatasetInterpretationPort,
+        loaded_data: Sequence[Any],
         *,
         data_filepath: Callable[[Any], str],
         record_label_import: LabelImportRecorder,
     ) -> None:
-        self.dataset = dataset_controller
+        self._recordings = tuple(loaded_data)
         self._data_filepath = data_filepath
         self._record_label_import = record_label_import
 
@@ -111,16 +118,13 @@ class DataInterpretationApplyService:
         candidate: InterpretationCandidate,
     ) -> list[dict[str, str]]:
         """Mirror reviewed interpretation metadata onto loaded Raw wrappers."""
-        metadata_by_path = {
-            self._path_key(item.file): item for item in candidate.metadata
-        }
-        metadata_by_name = {Path(item.file).name: item for item in candidate.metadata}
+        paths = [self._safe_data_filepath(row) for row in self._recordings]
+        metadata_by_path = bind_file_choices(
+            {item.file: item for item in candidate.metadata}, paths
+        )
         updated: list[dict[str, str]] = []
-        for data in list(self.dataset.get_loaded_data_list() or []):
-            filepath = self._safe_data_filepath(data)
-            metadata = metadata_by_path.get(self._path_key(filepath))
-            if metadata is None:
-                metadata = metadata_by_name.get(Path(filepath).name)
+        for filepath, data in zip(paths, self._recordings, strict=True):
+            metadata = metadata_by_path.get(filepath)
             if metadata is None:
                 continue
 
@@ -139,19 +143,6 @@ class DataInterpretationApplyService:
             updated.append({"file": Path(filepath).name, **values})
 
         return updated
-
-    def detached_copy(
-        self,
-        dataset_controller: DatasetInterpretationPort,
-        *,
-        record_label_import: LabelImportRecorder,
-    ) -> DataInterpretationApplyService:
-        """Create the same apply policy over a detached Dataset holder."""
-        return type(self)(
-            dataset_controller,
-            data_filepath=self._data_filepath,
-            record_label_import=record_label_import,
-        )
 
     def bind_source_content_identity(
         self,
@@ -181,7 +172,7 @@ class DataInterpretationApplyService:
                 raise ValueError("Reviewed EEG content identity is invalid.") from exc
 
         bound: list[dict[str, Any]] = []
-        for data in list(self.dataset.get_loaded_data_list() or []):
+        for data in self._recordings:
             path = self._path_key(self._safe_data_filepath(data))
             identity = identity_by_path.get(path)
             if identity is None:
@@ -213,14 +204,14 @@ class DataInterpretationApplyService:
             return []
         return apply_bids_channel_review(
             review=review,
-            loaded_data=list(self.dataset.get_loaded_data_list() or []),
+            loaded_data=list(self._recordings),
             data_filepath=self._data_filepath,
         )
 
     def apply_label_carriers(
         self,
         candidate: InterpretationCandidate,
-        label_resources: AdmittedLabelResourceSession | None = None,
+        label_resources: AdmittedLabelResourceReader | None = None,
         *,
         recheck_content_identity: bool = True,
     ) -> dict[str, Any]:
@@ -240,49 +231,19 @@ class DataInterpretationApplyService:
                 "success_count": 0,
             }
 
-        timestamp_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_timestamp_label_plan(item)
-        ]
-        anchored_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_anchored_label_plan(item, candidate.class_map)
-        ]
-        sequence_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_sequence_label_plan(item, candidate.class_map)
-        ]
-        event_code_applicable = [
-            item
-            for item in candidate.label_carrier_plan
-            if self._is_auto_applicable_event_code_label_plan(item, candidate.class_map)
-        ]
-        if (
-            not timestamp_applicable
-            and not anchored_applicable
-            and not sequence_applicable
-            and not event_code_applicable
-        ):
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for item in candidate.label_carrier_plan:
+            placement = self._automatic_label_mode(item, candidate.class_map)
+            if placement is not None:
+                groups.setdefault(placement, []).append(item)
+        if not groups:
             return {
                 "status": "failed",
                 "reason": ("No reviewed label carrier is safe to apply automatically."),
                 "success_count": 0,
             }
 
-        applicable_groups = [
-            group
-            for group in (
-                timestamp_applicable,
-                anchored_applicable,
-                event_code_applicable,
-                sequence_applicable,
-            )
-            if group
-        ]
-        if len(applicable_groups) > 1:
+        if len(groups) > 1:
             return {
                 "status": "failed",
                 "reason": (
@@ -292,26 +253,13 @@ class DataInterpretationApplyService:
                 "success_count": 0,
             }
 
-        applicable = (
-            timestamp_applicable
-            or anchored_applicable
-            or event_code_applicable
-            or sequence_applicable
-        )
+        ((mode, applicable),) = groups.items()
         if label_resources is None:
             raise ValueError(
                 "Reviewed external labels require an admitted bounded reader."
             )
-        if timestamp_applicable:
-            mode = "timestamp"
-        elif anchored_applicable:
-            mode = "anchored"
-        elif event_code_applicable:
-            mode = "event_code"
-        else:
-            mode = "sequence"
 
-        target_files = list(self.dataset.get_loaded_data_list() or [])
+        target_files = list(self._recordings)
         if not target_files:
             return {
                 "status": "skipped",
@@ -515,7 +463,7 @@ class DataInterpretationApplyService:
         label_plans: list[dict[str, Any]],
         file_mapping: dict[str, str],
         candidate: InterpretationCandidate,
-        label_resources: AdmittedLabelResourceSession,
+        label_resources: AdmittedLabelResourceReader,
     ) -> tuple[dict[str, Any], int]:
         label_map = self._load_event_code_label_map(
             label_plans,
@@ -554,7 +502,7 @@ class DataInterpretationApplyService:
     def _load_event_code_label_map(
         self,
         label_plans: list[dict[str, Any]],
-        label_resources: AdmittedLabelResourceSession,
+        label_resources: AdmittedLabelResourceReader,
     ) -> dict[str, list[dict[str, str]]]:
         label_map: dict[str, list[dict[str, str]]] = {}
         for carrier in label_plans:
@@ -646,7 +594,7 @@ class DataInterpretationApplyService:
             ).items()
         }
         records: list[dict[str, Any]] = []
-        for data in list(self.dataset.get_loaded_data_list() or []):
+        for data in self._recordings:
             mark_gdf_rejected_trials(data)
             setter = getattr(data, "set_runtime_detail", None)
             if not callable(setter):
@@ -693,20 +641,13 @@ class DataInterpretationApplyService:
                 for code in mapping
             ] or candidate.class_map.keys()
 
-        def sort_key(value: str) -> tuple[int, int | str]:
-            text = str(value).strip()
-            return (0, int(text)) if text.isdigit() else (1, text.casefold())
-
-        return sorted(
-            {str(item).strip() for item in values if str(item).strip()},
-            key=sort_key,
-        )
+        return sorted_event_codes(values)
 
     @staticmethod
     def _load_reviewed_label_map(
         label_plans: list[dict[str, Any]],
         mode: str,
-        label_resources: AdmittedLabelResourceSession,
+        label_resources: AdmittedLabelResourceReader,
     ) -> dict[str, Any]:
         label_map: dict[str, Any] = {}
         for carrier in label_plans:
@@ -1117,6 +1058,7 @@ class DataInterpretationApplyService:
         ]
         if not applicable_targets:
             return 0
+        label_import = LabelImportService()
         if self._has_per_run_mapping(candidate, label_plans):
             plan_by_path = {
                 str(plan.get("path") or "").strip(): plan for plan in label_plans
@@ -1127,7 +1069,7 @@ class DataInterpretationApplyService:
                 carrier_path = applicable_file_mapping[data_path]
                 plan = plan_by_path.get(carrier_path, {})
                 count += int(
-                    self.dataset.apply_labels_batch(
+                    label_import.apply_labels_batch_checked(
                         [target],
                         {carrier_path: label_map[carrier_path]},
                         {data_path: carrier_path},
@@ -1137,7 +1079,7 @@ class DataInterpretationApplyService:
                 )
             return count
         return int(
-            self.dataset.apply_labels_batch(
+            label_import.apply_labels_batch_checked(
                 applicable_targets,
                 applicable_label_map,
                 applicable_file_mapping,
@@ -1264,7 +1206,7 @@ class DataInterpretationApplyService:
     def _selected_event_names_for_sequence_plans(
         label_plans: list[dict[str, Any]],
     ) -> set[str] | None:
-        selected: list[str] = []
+        selected: set[str] = set()
         for carrier in label_plans:
             if str(carrier.get("placement_method") or "").strip() not in {
                 "",
@@ -1276,10 +1218,8 @@ class DataInterpretationApplyService:
             )
             if not target_events:
                 return None
-            for event_name in sorted(target_events):
-                if event_name not in selected:
-                    selected.append(event_name)
-        return set(selected) if selected else None
+            selected.update(target_events)
+        return selected or None
 
     @staticmethod
     def _sequence_target_event_names(plan: dict[str, Any]) -> set[str]:
@@ -1326,68 +1266,39 @@ class DataInterpretationApplyService:
         return str(path)
 
     @staticmethod
-    def _is_auto_applicable_timestamp_label_plan(plan: dict[str, Any]) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        placement_method = str(plan.get("placement_method") or "").strip().lower()
+    def _automatic_label_mode(
+        plan: dict[str, Any], class_map: dict[str, str]
+    ) -> str | None:
+        """Select the placement allowed by the reviewed carrier and time model."""
+        if not str(plan.get("selected_label_field") or "").strip():
+            return None
+        carrier = str(plan.get("format") or "").strip()
+        placement = str(plan.get("placement_method") or "").strip().lower()
+        anchor = str(plan.get("selected_anchor") or "").strip()
         time_model = str(plan.get("time_model") or "").strip().lower()
-        return (
-            carrier_format in {"BIDS events", "CSV", "TSV"}
-            and placement_method != "event_code"
-            and bool(str(plan.get("selected_label_field") or "").strip())
-            and bool(str(plan.get("selected_anchor") or "").strip())
-            and time_model in {"seconds", "relative_time", "sample_index"}
-        )
+        table = carrier in {"BIDS events", "CSV", "TSV"}
+        mat = carrier in {"MAT", "MAT labels"}
+        if table and anchor:
+            if placement == "event_code":
+                return "event_code" if class_map else None
+            if time_model in {"seconds", "relative_time", "sample_index"}:
+                return "timestamp"
 
-    @staticmethod
-    def _is_auto_applicable_anchored_label_plan(
-        plan: dict[str, Any],
-        class_map: dict[str, str],
-    ) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        time_model = str(plan.get("time_model") or "").strip().lower()
-        granularity = str(plan.get("granularity") or "").strip().lower()
-        return (
-            carrier_format in {"MAT", "MAT labels"}
-            and bool(str(plan.get("selected_label_field") or "").strip())
-            and bool(str(plan.get("selected_anchor") or "").strip())
-            and time_model == "sample_index"
-            and granularity == "trial"
-            and bool(class_map)
-        )
-
-    @staticmethod
-    def _is_auto_applicable_sequence_label_plan(
-        plan: dict[str, Any],
-        class_map: dict[str, str],
-    ) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        placement_method = str(plan.get("placement_method") or "").strip().lower()
-        time_model = str(plan.get("time_model") or "").strip().lower()
-        granularity = str(plan.get("granularity") or "").strip().lower()
-        return (
-            carrier_format in {"MAT", "MAT labels", "TXT", "CSV", "TSV", "BIDS events"}
-            and placement_method in {"", "eeg_event"}
-            and bool(str(plan.get("selected_label_field") or "").strip())
+        if (
+            not class_map
+            or str(plan.get("granularity") or "").strip().lower() != "trial"
+        ):
+            return None
+        if mat and anchor and time_model == "sample_index":
+            return "anchored"
+        if (
+            (table or mat or carrier == "TXT")
+            and placement in {"", "eeg_event"}
             and time_model == "trial_order"
-            and granularity == "trial"
-            and bool(DataInterpretationApplyService._sequence_target_event_names(plan))
-            and bool(class_map)
-        )
-
-    @staticmethod
-    def _is_auto_applicable_event_code_label_plan(
-        plan: dict[str, Any],
-        class_map: dict[str, str],
-    ) -> bool:
-        carrier_format = str(plan.get("format") or "").strip()
-        placement_method = str(plan.get("placement_method") or "").strip().lower()
-        return (
-            carrier_format in {"CSV", "TSV", "BIDS events"}
-            and placement_method == "event_code"
-            and bool(str(plan.get("selected_label_field") or "").strip())
-            and bool(str(plan.get("selected_anchor") or "").strip())
-            and bool(class_map)
-        )
+            and DataInterpretationApplyService._sequence_target_event_names(plan)
+        ):
+            return "sequence"
+        return None
 
     @staticmethod
     def _label_import_mapping_from_class_map(

@@ -10,7 +10,7 @@ import pytest
 from XBrainLab.backend.application.resource_preflight import (
     ResourceConfirmationChallenge,
 )
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.agent.assembler import PromptToolPublication
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
@@ -36,7 +36,7 @@ class _Registry:
     def __init__(self, tool: _Tool | None = None) -> None:
         self.tool = tool or _Tool()
 
-    def get_tool(self, name: str) -> Any:
+    def get(self, name: str) -> Any:
         del name
         return self.tool
 

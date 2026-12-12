@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from itertools import combinations
-from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -13,22 +12,6 @@ from PyQt6.QtWidgets import QLabel, QMainWindow
 
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
 from XBrainLab.ui.components.agent_manager import AgentManager
-
-ASSISTANT_DOCK_SOURCE = (
-    Path(__file__).resolve().parents[4]
-    / "XBrainLab"
-    / "ui"
-    / "chat"
-    / "assistant_dock.py"
-)
-FORBIDDEN_TOOLBAR_GLYPHS = (
-    "\N{VERTICAL ELLIPSIS}",
-    "\N{UP ARROWHEAD}",
-    "^",
-    "\N{MULTIPLICATION SIGN}",
-    "\N{LEFTWARDS ARROW}",
-    "\N{RIGHTWARDS ARROW}",
-)
 
 
 def _assistant_dock(manager: AgentManager) -> AssistantDockView:
@@ -48,17 +31,6 @@ def assistant_manager(qtbot) -> Any:
     manager.init_ui()
     yield manager
     manager.close()
-
-
-def test_assistant_toolbar_source_has_no_options_menu_or_painted_icons() -> None:
-    source = ASSISTANT_DOCK_SOURCE.read_text(encoding="utf-8")
-
-    for glyph in FORBIDDEN_TOOLBAR_GLYPHS:
-        assert f'QPushButton("{glyph}")' not in source
-    assert "QMenu" not in source
-    assert "QAction" not in source
-    assert "def _assistant_title_icon(" not in source
-    assert "QPainter" not in source
 
 
 def test_assistant_toolbar_direct_buttons_have_one_accessible_contract(
@@ -90,6 +62,7 @@ def test_assistant_toolbar_direct_buttons_have_one_accessible_contract(
         else:
             assert button.text() == ""
             assert not button.icon().isNull()
+        assert button.menu() is None
         assert button.size() == QSize(30, 30)
         assert button.iconSize() == QSize(16, 16)
         assert button.toolTip()
@@ -102,9 +75,6 @@ def test_assistant_toolbar_direct_buttons_have_one_accessible_contract(
     assert settings_button.isCheckable() is False
     assert settings_button.isChecked() is False
     assert settings_button.isDown() is False
-    assert "QPushButton:checked" not in settings_button.styleSheet()
-    assert not hasattr(assistant_manager, "settings_menu")
-    assert not hasattr(assistant_manager, "retry_title_btn")
 
 
 def test_assistant_toolbar_narrow_layout_keeps_essential_actions_reachable(
@@ -157,7 +127,6 @@ def test_assistant_toolbar_buttons_trigger_their_own_actions(
     open_settings.assert_called_once_with()
 
     assert dock.isFloating() is False
-    assert not hasattr(assistant_manager, "float_btn")
 
     close_button = _assistant_dock(assistant_manager).close_button
     assert close_button is not None

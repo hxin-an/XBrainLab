@@ -88,18 +88,10 @@ def _launch_spec(
     config = LLMConfig(model_name=requested)
     monkeypatch.setattr(
         config,
-        "local_backend_ready",
+        "has_local_model_cache",
         lambda candidate=None: candidate == model_id,
     )
-    monkeypatch.setattr(
-        config,
-        "local_backend_status_message",
-        lambda candidate=None: (
-            "Local runtime ready."
-            if candidate == model_id
-            else f"Model cache not found for {candidate}."
-        ),
-    )
+    monkeypatch.setattr(config, "missing_local_runtime_packages", list)
     monkeypatch.setattr(config, "local_backend_cpu_fallback_reason", lambda: None)
     resolution = AssistantRuntimeLaunchResolver().resolve(config)
     assert resolution.launch_spec is not None

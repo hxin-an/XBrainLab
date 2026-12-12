@@ -64,16 +64,6 @@ def test_editor_requires_explicit_role_and_use_before_complete(qtbot) -> None:
             }
         }
     }
-    assert editor.evidence_rows() == [
-        {
-            "event_value": "left_hand",
-            "event_role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": "Left hand",
-            "sources": ["/data/run-01_events.tsv"],
-        }
-    ]
 
 
 def test_use_as_only_offers_training_class_and_do_not_use(qtbot) -> None:
@@ -251,8 +241,8 @@ def test_editor_groups_identical_values_across_files_and_preserves_output(
     qtbot.addWidget(editor)
 
     assert editor.row_count() == 1
-    assert "7 occurrences" in editor.coverage_text("left")
-    assert "2/2 files" in editor.coverage_text("left")
+    coverage = editor.findChild(QLabel, "DataImportValueDecisionCoverage")
+    assert coverage.toolTip() == "7 occurrences · 2/2 files"
     assert [
         label.text()
         for label in editor.findChildren(QLabel, "DataImportValueDecisionValue")

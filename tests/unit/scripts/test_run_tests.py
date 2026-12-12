@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,11 @@ def test_headless_runner_uses_one_wsl_safe_temp_namespace(monkeypatch) -> None:
 
     temp_root = Path(os.environ["TMPDIR"]).resolve()
     matplotlib_root = Path(os.environ["MPLCONFIGDIR"]).resolve()
-    if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
+    if (
+        sys.platform == "linux"
+        and Path("/dev/shm").is_dir()
+        and os.access("/dev/shm", os.W_OK)
+    ):
         assert temp_root.is_relative_to("/dev/shm")
     else:
         repo_root = Path(run_tests.__file__).resolve().parents[2]
@@ -57,7 +62,11 @@ def test_attested_runner_cleans_only_successful_owned_fake_weight_temp(
     test_file = child_test_project / "test_fake_weight.py"
     test_file.write_text(
         "from pathlib import Path\n"
+        "import os, sys\n"
         "def test_fake_weight(tmp_path):\n"
+        "    if sys.platform == 'win32':\n"
+        "        root = Path(os.environ['XBRAINLAB_TEST_TMPDIR'])\n"
+        "        assert tmp_path.parent.parent == root\n"
         "    (tmp_path / 'fake-weight.bin').write_bytes(b'weight')\n"
         f"    assert {passes!r}\n",
         encoding="utf-8",
@@ -160,15 +169,20 @@ def test_repository_coverage_records_python_worker_thread_execution(
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-def test_run_shards_executes_every_declared_domain(monkeypatch) -> None:
+@pytest.fixture
+def pytest_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     calls: list[tuple[str, ...]] = []
 
-    def record(args):
+    def record(args: Sequence[str]) -> int:
         calls.append(tuple(args))
         return 0
 
+    monkeypatch.setattr(run_tests, "configure_headless_ui_env", lambda: None)
     monkeypatch.setattr(run_tests, "run_pytest", record)
+    return calls
 
+
+def test_run_shards_executes_every_declared_domain(pytest_calls) -> None:
     run_tests._run_shards(
         gate_name="Example",
         shards=(
@@ -177,7 +191,7 @@ def test_run_shards_executes_every_declared_domain(monkeypatch) -> None:
         ),
     )
 
-    assert calls == [
+    assert pytest_calls == [
         ("--capture=sys", "tests/backend", "-q"),
         ("--capture=sys", "tests/ui", "-q"),
     ]
@@ -186,17 +200,11 @@ def test_run_shards_executes_every_declared_domain(monkeypatch) -> None:
 def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
     monkeypatch,
     tmp_path,
+    pytest_calls,
 ) -> None:
-    calls: list[tuple[str, ...]] = []
     junit_dir = tmp_path / "junit"
     monkeypatch.setenv("XBL_TEST_JUNIT_DIR", str(junit_dir))
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-
-    monkeypatch.setattr(
-        run_tests,
-        "run_pytest",
-        lambda args: calls.append(tuple(args)) or 0,
-    )
 
     run_tests._run_shards(
         gate_name="Linux CI linux-integration-rest",
@@ -206,7 +214,7 @@ def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
         ),
     )
 
-    assert calls == [
+    assert pytest_calls == [
         (
             "--capture=sys",
             "tests/integration/assistant_runtime",
@@ -401,27 +409,14 @@ def test_covered_all_gate_uses_the_reviewed_wall_clock_split(monkeypatch) -> Non
 
 
 def test_platform_gate_runs_only_explicit_cross_platform_regressions(
-    monkeypatch,
+    pytest_calls,
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    monkeypatch.setattr(
-        run_tests,
-        "configure_headless_ui_env",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        run_tests,
-        "run_pytest",
-        lambda args: calls.append(tuple(args)) or 0,
-    )
-
     run_tests.platform()
 
     expected_calls = [
         ("--capture=sys", *paths, "-q") for _label, paths in run_tests.PLATFORM_SHARDS
     ]
-    assert calls == expected_calls
+    assert pytest_calls == expected_calls
 
     selected_paths = [
         path for _label, paths in run_tests.PLATFORM_SHARDS for path in paths
@@ -430,6 +425,8 @@ def test_platform_gate_runs_only_explicit_cross_platform_regressions(
     assert len(selected_paths) == len(set(selected_paths))
     selected_files = [Path(path.split("::", 1)[0]) for path in selected_paths]
     assert all(path.is_file() for path in selected_files)
+    wizard = Path("tests/unit/ui/dialogs/dataset/import_wizard")
+    assert set(wizard.glob("test_*.py")) <= set(selected_files)
     assert all(path.name.startswith("test_") for path in selected_files)
     assert "tests/unit" not in selected_paths
     assert "tests/integration" not in selected_paths
@@ -462,14 +459,19 @@ def test_platform_product_gate_includes_braindecode_catalog_runtime() -> None:
     )
 
 
-def test_platform_core_contracts_include_parsed_cache_contract() -> None:
-    groups = dict(run_tests.PLATFORM_CI_GROUPS)
+@pytest.mark.parametrize("windows", [True, False])
+def test_platform_core_contracts_cover_cache_and_resource_identity(
+    windows: bool,
+) -> None:
+    groups = run_tests.platform_ci_groups(windows=windows)
     core_shards = dict(groups["platform-core-contracts"])
 
-    assert (
-        "tests/unit/backend/application/test_data_interpretation_parsed_cache.py"
-        in (core_shards["portability-contracts"])
-    )
+    assert {
+        "tests/unit/backend/application/test_application_interpretation_preparation.py",
+        "tests/unit/backend/load_data/test_parsed_cache.py",
+        "tests/unit/backend/load_data/test_resource_reader.py",
+        "tests/unit/backend/utils/test_filesystem_identity.py",
+    } <= set(core_shards["portability-contracts"])
 
 
 def test_process_and_launcher_contracts_retain_manual_environment() -> None:
@@ -781,21 +783,8 @@ def test_declared_integration_shards_cover_every_test_domain() -> None:
 
 
 def test_ui_gate_runs_every_ui_domain_in_isolated_processes(
-    monkeypatch,
+    pytest_calls,
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    monkeypatch.setattr(
-        run_tests,
-        "configure_headless_ui_env",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        run_tests,
-        "run_pytest",
-        lambda args: calls.append(tuple(args)) or 0,
-    )
-
     run_tests.ui()
 
     expected_paths = {
@@ -811,7 +800,7 @@ def test_ui_gate_runs_every_ui_domain_in_isolated_processes(
     }
 
     assert expected_paths == root_tests | domain_paths
-    assert calls == [
+    assert pytest_calls == [
         ("--capture=sys", *paths, "-q") for _label, paths in run_tests.UI_UNIT_SHARDS
     ]
 
@@ -823,21 +812,8 @@ def test_ui_shard_paths_are_portable_posix_cli_arguments() -> None:
 
 
 def test_llm_gate_runs_every_native_domain_in_isolated_processes(
-    monkeypatch,
+    pytest_calls,
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    monkeypatch.setattr(
-        run_tests,
-        "configure_headless_ui_env",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        run_tests,
-        "run_pytest",
-        lambda args: calls.append(tuple(args)) or 0,
-    )
-
     run_tests.run_llm_tests()
 
     root = Path("tests/unit/llm")
@@ -848,35 +824,25 @@ def test_llm_gate_runs_every_native_domain_in_isolated_processes(
         if path.is_dir() and any(path.rglob("test_*.py"))
     }
     executed_paths = {
-        path for call in calls for path in call if path.startswith("tests/unit/llm")
+        path
+        for call in pytest_calls
+        for path in call
+        if path.startswith("tests/unit/llm")
     }
 
     assert executed_paths == root_tests | domain_paths
-    assert len(calls) == len(domain_paths) + 1
-    assert all("tests/unit/llm" not in call for call in calls)
+    assert len(pytest_calls) == len(domain_paths) + 1
+    assert all("tests/unit/llm" not in call for call in pytest_calls)
 
 
 def test_default_unit_gate_uses_the_llm_native_process_boundaries(
-    monkeypatch,
+    pytest_calls,
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    monkeypatch.setattr(
-        run_tests,
-        "configure_headless_ui_env",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        run_tests,
-        "run_pytest",
-        lambda args: calls.append(tuple(args)) or 0,
-    )
-
     run_tests.unit()
 
     llm_calls = [
         call
-        for call in calls
+        for call in pytest_calls
         if any(path.startswith("tests/unit/llm") for path in call)
     ]
     assert len(llm_calls) == len(run_tests.LLM_UNIT_SHARDS)
@@ -884,25 +850,14 @@ def test_default_unit_gate_uses_the_llm_native_process_boundaries(
 
 
 def test_default_unit_gate_uses_the_ui_native_process_boundaries(
-    monkeypatch,
+    pytest_calls,
 ) -> None:
-    calls: list[tuple[str, ...]] = []
-
-    monkeypatch.setattr(
-        run_tests,
-        "configure_headless_ui_env",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        run_tests,
-        "run_pytest",
-        lambda args: calls.append(tuple(args)) or 0,
-    )
-
     run_tests.unit()
 
     ui_calls = [
-        call for call in calls if any(path.startswith("tests/unit/ui") for path in call)
+        call
+        for call in pytest_calls
+        if any(path.startswith("tests/unit/ui") for path in call)
     ]
     assert len(ui_calls) == len(run_tests.UI_UNIT_SHARDS)
     assert all("tests/unit/ui" not in call for call in ui_calls)
@@ -951,15 +906,15 @@ def test_main_owns_one_complete_coverage_lifecycle(monkeypatch, tmp_path) -> Non
         assert sink is None
         calls.append(("dispatch",))
 
+    def verify_summary(path: Path) -> int:
+        calls.append(("verify", str(path)))
+        return 0
+
     monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
     monkeypatch.setattr(run_tests.subprocess, "run", record_command)
     monkeypatch.setattr(run_tests, "_dispatch", fake_dispatch)
     monkeypatch.setattr(run_tests, "LOCAL_COVERAGE_SUMMARY_PATH", summary_path)
-    monkeypatch.setattr(
-        run_tests,
-        "verify_coverage_summary",
-        lambda path: calls.append(("verify", str(path))) or 0,
-    )
+    monkeypatch.setattr(run_tests, "verify_coverage_summary", verify_summary)
 
     assert run_tests.main(["all"]) == 0
     assert calls == [

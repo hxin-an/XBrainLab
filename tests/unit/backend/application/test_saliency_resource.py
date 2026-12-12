@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from XBrainLab.backend.application import saliency_resource
-from XBrainLab.backend.application.saliency_policy import (
+from XBrainLab.backend.saliency.policy import (
     baseline_saliency_params,
     normalize_saliency_params,
 )

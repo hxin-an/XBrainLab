@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingTerminalOutcome,
@@ -325,3 +325,47 @@ class ApplicationStateSnapshot:
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dictionary."""
         return serialize_json_value(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedCommandBoundary:
+    """Application version and verified state captured before detached preparation."""
+
+    publication_generation: int
+    publication_revision: int
+    state: ApplicationStateSnapshot
+
+    def __post_init__(self) -> None:
+        for field_name in ("publication_generation", "publication_revision"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{field_name} must be a non-negative integer")
+
+
+def only_montage_preparation_status_changed(
+    expected: ApplicationStateSnapshot,
+    current: ApplicationStateSnapshot,
+) -> bool:
+    """Allow advisory BIDS geometry progress without staling EEG work."""
+    expected_visualization = expected.visualization
+    current_visualization = current.visualization
+    progress_changed = (
+        expected_visualization.montage_preparation_state
+        != current_visualization.montage_preparation_state
+        or expected_visualization.montage_preparation_reason
+        != current_visualization.montage_preparation_reason
+    )
+    if not progress_changed:
+        return False
+    normalized_expected = replace(
+        expected,
+        visualization=replace(
+            expected_visualization,
+            montage_preparation_state=(current_visualization.montage_preparation_state),
+            montage_preparation_reason=(
+                current_visualization.montage_preparation_reason
+            ),
+        ),
+        electrode_layout=current.electrode_layout,
+    )
+    return normalized_expected == current

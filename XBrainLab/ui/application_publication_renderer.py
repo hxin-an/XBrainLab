@@ -73,9 +73,13 @@ class ApplicationPublicationRenderLedger(QObject):
     def pending_publication(self) -> ApplicationViewPublication | None:
         return self._pending_publication
 
-    @property
-    def render_in_progress(self) -> bool:
-        return self._render_in_progress
+    def finish_direct_render(
+        self, publication: ApplicationViewPublication | None
+    ) -> bool:
+        """A queued render commits after its callback returns successfully."""
+        if publication is None or self._render_in_progress:
+            return True
+        return self.record_rendered(publication)
 
     def queue(self, publication: ApplicationViewPublication) -> bool:
         """Queue a newer publication and re-arm only within its retry budget."""

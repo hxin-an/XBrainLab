@@ -1,20 +1,26 @@
-"""Retrieval-Augmented Generation (RAG) sub-package.
+"""Local retrieval configuration and opt-in indexing and search components."""
 
-Provides configuration, indexing, and retrieval components for
-augmenting LLM prompts with semantically similar gold-set examples.
+from typing import TYPE_CHECKING, Any
 
-Includes a lightweight BM25 scorer for hybrid (dense + sparse)
-retrieval — see ``bm25.py`` and ``retriever.py``.
-"""
+from XBrainLab import _load_export
 
-from .bm25 import BM25Index
 from .config import RAGConfig
-from .indexer import RAGIndexer
-from .retriever import RAGRetriever
 
-__all__ = [
-    "BM25Index",
-    "RAGConfig",
-    "RAGIndexer",
-    "RAGRetriever",
-]
+if TYPE_CHECKING:
+    from .bm25 import BM25Index
+    from .indexer import RAGIndexer
+    from .retriever import RAGRetriever
+
+__all__ = ["BM25Index", "RAGConfig", "RAGIndexer", "RAGRetriever"]
+
+
+def __getattr__(name: str) -> Any:
+    return _load_export(
+        name,
+        __name__,
+        {
+            "BM25Index": ".bm25",
+            "RAGIndexer": ".indexer",
+            "RAGRetriever": ".retriever",
+        },
+    )

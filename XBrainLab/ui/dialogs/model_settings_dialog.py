@@ -1629,12 +1629,12 @@ class ModelSettingsDialog(BaseDialog):
         self._download_observers_attached = False
         self._pending_inspection_request_id = None
         if self._restart_observers_attached:
-            for name, slot in (
+            for name, restart_slot in (
                 ("assistant_restart_progress", self._on_assistant_restart_progress),
                 ("assistant_restart_finished", self._on_assistant_restart_finished),
             ):
                 with contextlib.suppress(AttributeError, RuntimeError, TypeError):
-                    getattr(self.agent_manager, name).disconnect(slot)
+                    getattr(self.agent_manager, name).disconnect(restart_slot)
             self._restart_observers_attached = False
         if self._deactivation_observer_attached:
             signal = getattr(

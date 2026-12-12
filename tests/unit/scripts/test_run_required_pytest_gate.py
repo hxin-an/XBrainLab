@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,21 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.dev import run_required_pytest_gate as gate
+
+
+def _assert_pytest_args(args: list[str], target: str) -> None:
+    # Only a managed Windows shard needs a short, dedicated pytest directory.
+    root = Path(os.environ.get("XBRAINLAB_TEST_TMPDIR", ""))
+    if (
+        sys.platform == "win32"
+        and root.name.startswith("pytest-run-")
+        and "--basetemp" not in os.environ.get("PYTEST_ADDOPTS", "")
+    ):
+        option, *args = args
+        assert option.startswith("--basetemp=")
+        child = Path(option.split("=", 1)[1])
+        assert child.is_dir() and child.parent == root
+    assert args == [target, "-q"]
 
 
 def test_required_gate_records_skip_xpass_and_deselection() -> None:
@@ -47,7 +63,7 @@ def test_required_gate_records_skip_xpass_and_deselection() -> None:
 
 def test_required_gate_main_fails_when_pytest_skips(monkeypatch, tmp_path) -> None:
     def fake_main(args, *, plugins):
-        assert args == ["tests/integration/io/test_public_bids_fixture.py", "-q"]
+        _assert_pytest_args(args, "tests/integration/io/test_public_bids_fixture.py")
         plugin = plugins[0]
         plugin.pytest_runtest_logreport(
             SimpleNamespace(
@@ -87,7 +103,7 @@ def test_required_gate_allows_explicit_platform_contract_skip(
     monkeypatch, tmp_path
 ) -> None:
     def fake_main(args, *, plugins):
-        assert args == ["tests/test_platform.py", "-q"]
+        _assert_pytest_args(args, "tests/test_platform.py")
         observer = plugins[0]
         observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
         observer.pytest_runtest_logreport(
@@ -164,7 +180,7 @@ def test_main_allows_only_explicit_optional_public_fixture_skip(
     monkeypatch, tmp_path
 ) -> None:
     def fake_main(args, *, plugins):
-        assert args == ["tests/test_public.py", "-q"]
+        _assert_pytest_args(args, "tests/test_public.py")
         observer = plugins[0]
         observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
         observer.pytest_runtest_logreport(
@@ -237,7 +253,7 @@ def test_required_gate_writes_clean_completion_attestation(
     monkeypatch, tmp_path
 ) -> None:
     def fake_main(args, *, plugins):
-        assert args == ["tests/test_clean.py", "-q"]
+        _assert_pytest_args(args, "tests/test_clean.py")
         observer = plugins[0]
         observer.pytest_collection_finish(SimpleNamespace(items=[object()]))
         observer.pytest_runtest_logreport(

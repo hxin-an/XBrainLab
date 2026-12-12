@@ -1,20 +1,19 @@
 """Raw data loader implementations for various EEG file formats.
 
-Registers loader functions with :class:`RawDataLoaderFactory` for supported
+Selects an MNE reader by file suffix for supported
 formats including EEGLAB (.set), BIOSIG (.gdf), MNE (.fif), EDF (.edf),
 BioSemi (.bdf), Neuroscan (.cnt), and BrainVision (.vhdr).
 """
 
+import os
 import re
 import warnings
 
 import mne
 
-from XBrainLab.backend.exceptions import FileCorruptedError
-from XBrainLab.backend.load_data.factory import RawDataLoaderFactory
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.exceptions import FileCorruptedError, UnsupportedFormatError
 from XBrainLab.backend.utils.logger import logger
-
-from .raw import Raw
 
 _DUPLICATE_GDF_CHANNEL_WARNING = "Channel names are not unique"
 _RUNNING_NUMBER_SUFFIX = re.compile(r"^(?P<base>.+)-(?P<index>\d+)$")
@@ -511,93 +510,69 @@ def _edf_inference_unavailable_detail(selected_data, preserved_names, *, reason)
     }
 
 
-def load_bdf_file(filepath):
-    """Load a BioSemi ``.bdf`` file and return a Raw wrapper.
-
-    Args:
-        filepath: Path to the ``.bdf`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If loading fails.
-
-    """
+def _load_continuous_recording(
+    filepath, reader_name: str, format_name: str
+) -> Raw | None:
+    """Wrap formats with a single lazy MNE reader and no channel conversion."""
     try:
-        selected_data = mne.io.read_raw_bdf(filepath, preload=False)
-        if selected_data:
-            return Raw(filepath, selected_data)
+        # MNE resolves reader modules lazily, so lookup itself can fail.
+        reader = getattr(mne.io, reader_name)
+        selected_data = reader(filepath, preload=False)
+        return Raw(filepath, selected_data) if selected_data else None
     except Exception as e:
-        logger.error("Failed to load BDF file %s: %s", filepath, e, exc_info=True)
+        logger.error(
+            "Failed to load %s file %s: %s", format_name, filepath, e, exc_info=True
+        )
         raise FileCorruptedError(filepath, str(e)) from e
-    return None
+
+
+def load_bdf_file(filepath):
+    """Load a BioSemi ``.bdf`` recording."""
+    return _load_continuous_recording(filepath, "read_raw_bdf", "BDF")
 
 
 def load_cnt_file(filepath):
-    """Load a Neuroscan ``.cnt`` file and return a Raw wrapper.
-
-    Args:
-        filepath: Path to the ``.cnt`` file.
-
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
-
-    Raises:
-        FileCorruptedError: If loading fails.
-
-    """
-    try:
-        selected_data = mne.io.read_raw_cnt(filepath, preload=False)
-        if selected_data:
-            return Raw(filepath, selected_data)
-    except Exception as e:
-        logger.error("Failed to load CNT file %s: %s", filepath, e, exc_info=True)
-        raise FileCorruptedError(filepath, str(e)) from e
-    return None
+    """Load a Neuroscan ``.cnt`` recording."""
+    return _load_continuous_recording(filepath, "read_raw_cnt", "CNT")
 
 
 def load_brainvision_file(filepath):
-    """Load a BrainVision ``.vhdr`` file and return a Raw wrapper.
+    """Load a BrainVision ``.vhdr`` recording."""
+    return _load_continuous_recording(filepath, "read_raw_brainvision", "BrainVision")
 
-    Args:
-        filepath: Path to the ``.vhdr`` file.
 
-    Returns:
-        Raw object wrapping the loaded data, or None on failure.
+_READERS = {
+    ".set": load_set_file,
+    ".gdf": load_gdf_file,
+    ".fif": load_fif_file,
+    ".fif.gz": load_fif_file,
+    ".edf": load_edf_file,
+    ".bdf": load_bdf_file,
+    ".cnt": load_cnt_file,
+    ".vhdr": load_brainvision_file,
+}
 
-    Raises:
-        FileCorruptedError: If loading fails.
 
-    """
+def read_recording(filepath: str) -> Raw | None:
+    """Read one recording using the supported file suffixes."""
+    if not os.path.exists(filepath):
+        raise FileNotFoundError(f"File not found: {filepath}")
+    normalized = filepath.lower()
+    suffix = (
+        ".fif.gz" if normalized.endswith(".fif.gz") else os.path.splitext(normalized)[1]
+    )
+    reader = _READERS.get(suffix)
+    if reader is None:
+        raise UnsupportedFormatError(os.path.splitext(filepath)[1])
     try:
-        selected_data = mne.io.read_raw_brainvision(filepath, preload=False)
-        if selected_data:
-            return Raw(filepath, selected_data)
-    except Exception as e:
-        logger.error(
-            "Failed to load BrainVision file %s: %s",
-            filepath,
-            e,
-            exc_info=True,
-        )
-        raise FileCorruptedError(filepath, str(e)) from e
-    return None
-
-
-# Register loaders
-RawDataLoaderFactory.register_loader(".set", load_set_file)
-RawDataLoaderFactory.register_loader(".gdf", load_gdf_file)
-RawDataLoaderFactory.register_loader(".fif", load_fif_file)
-RawDataLoaderFactory.register_loader(".fif.gz", load_fif_file)
-RawDataLoaderFactory.register_loader(".edf", load_edf_file)
-RawDataLoaderFactory.register_loader(".bdf", load_bdf_file)
-RawDataLoaderFactory.register_loader(".cnt", load_cnt_file)
-RawDataLoaderFactory.register_loader(".vhdr", load_brainvision_file)
+        return reader(filepath)
+    except Exception as exc:
+        logger.error("Error loading file %s: %s", filepath, exc, exc_info=True)
+        raise FileCorruptedError(filepath, str(exc)) from exc
 
 
 def load_raw_data(filepath: str) -> Raw:
-    """Load raw EEG data from file using the registered factory.
+    """Load raw EEG data from file using its format reader.
 
     Args:
         filepath: Path to the data file.
@@ -611,7 +586,7 @@ def load_raw_data(filepath: str) -> Raw:
         FileCorruptedError: If the file is corrupted or unreadable.
 
     """
-    raw = RawDataLoaderFactory.load(filepath)
+    raw = read_recording(filepath)
     if raw is None:
         raise ValueError(f"Failed to load raw data from {filepath}")
     return raw

@@ -8,11 +8,25 @@ from PyQt6 import sip
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QWidget
 
+from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui.application_publication_renderer import (
+    is_valid_application_view_publication,
+)
 from XBrainLab.ui.core.observer_bridge import QtObserverBridge
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from XBrainLab.backend.application.view_publication import (
+        ApplicationViewPublication,
+    )
+    from XBrainLab.ui.application_capabilities import (
+        ApplicationViewPublicationPort,
+    )
+    from XBrainLab.ui.application_publication_renderer import (
+        ApplicationPublicationRenderLedger,
+    )
 
 
 class BasePanel(QWidget):
@@ -74,12 +88,45 @@ class BasePanel(QWidget):
         Optional override for subclasses that need reactive updates.
         """
 
+    _application_view_publication: ApplicationViewPublication | None
+    _application_render_ledger: ApplicationPublicationRenderLedger
+    _last_application_revision: int
+
+    def _read_panel_publication(
+        self,
+        port: ApplicationViewPublicationPort | None,
+        *,
+        fallback: Callable[[], ApplicationViewPublication | None] | None = None,
+    ) -> ApplicationViewPublication | None:
+        """Prefer pending work and preserve the latest committed revision."""
+        pending = self._application_render_ledger.pending_publication
+        if pending is not None and pending.revision > self._last_application_revision:
+            self._application_view_publication = pending
+            return pending
+        if port is None:
+            return fallback() if fallback is not None else None
+        try:
+            publication = port.get_view_publication()
+        except Exception:
+            logger.error(
+                "%s application publication is unavailable.",
+                type(self).__name__.removesuffix("Panel"),
+                exc_info=True,
+            )
+            self._application_view_publication = None
+            return None
+        if not is_valid_application_view_publication(publication):
+            self._application_view_publication = None
+        elif publication.revision >= self._last_application_revision:
+            self._application_view_publication = publication
+        return self._application_view_publication
+
     def _create_bridge(
         self,
-        controller: Observable,
+        controller: Observable | None,
         event: str,
         handler: Callable,
-    ) -> QtObserverBridge:
+    ) -> QtObserverBridge | None:
         """Create and register a ``QtObserverBridge``.
 
         Convenience helper that reduces boilerplate in
@@ -96,6 +143,8 @@ class BasePanel(QWidget):
             The created ``QtObserverBridge`` instance.
 
         """
+        if controller is None:
+            return None
         bridge = QtObserverBridge(controller, event, self)
         bridge.connect_to(handler)
         self._bridges.append(bridge)

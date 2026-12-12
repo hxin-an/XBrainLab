@@ -1,7 +1,7 @@
 from unittest.mock import patch
 
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
-from XBrainLab.backend.training import ModelHolder
+from XBrainLab.backend.training.model_holder import ModelHolder
 
 
 class FakeModel:

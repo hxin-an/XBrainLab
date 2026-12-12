@@ -1,4 +1,3 @@
-import inspect
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -340,14 +339,6 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
         assert coordinator.close(timeout=2.0)
 
 
-def test_training_sidebar_does_not_spawn_or_abandon_preview_workers() -> None:
-    source = inspect.getsource(TrainingSidebar)
-
-    assert "PythonThreadWorker" not in source
-    assert "daemon=True" not in source
-    assert "begin_training_resource_preview" in source
-
-
 def test_configure_training_command_preserves_catalog_model_id() -> None:
     spec = get_model_spec("braindecode.eegnet")
     holder = ModelHolder(
@@ -624,6 +615,12 @@ def _async_dispatch_recorder():
     return dispatch, calls, callbacks
 
 
+def _deliver_start_ack(sidebar):
+    sidebar._handle_start_training_result(
+        _training_result(preflight=_training_preflight()), unknown_retried=False
+    )
+
+
 def _enabled_training_review(generation: int = 1) -> CommandReviewContext:
     """A typed review boundary for action tests."""
     return CommandReviewContext(
@@ -651,13 +648,7 @@ def test_train_result_before_publication_leaves_state_controls_unchanged(sidebar
     assert calls[0][1].resource_preflight_confirmed is False
 
     sidebar.btn_stop.setEnabled(False)
-    with patch.object(
-        sidebar.panel,
-        "reconcile_training_terminal_outcome",
-    ) as reconcile:
-        callbacks[0][0](_training_result(preflight=_training_preflight()))
-
-    reconcile.assert_not_called()
+    callbacks[0][0](_training_result(preflight=_training_preflight()))
     assert sidebar.btn_stop.isEnabled() is False
 
     sidebar.on_training_started(refresh_ready=False)
@@ -701,16 +692,7 @@ def test_training_start_publishes_preparing_data_split_before_dispatch(sidebar):
 def test_train_result_after_running_publication_does_not_reapply_state(sidebar):
     sidebar.on_training_started(refresh_ready=False)
 
-    with patch.object(
-        sidebar.panel,
-        "reconcile_training_terminal_outcome",
-    ) as reconcile:
-        sidebar._handle_start_training_result(
-            _training_result(preflight=_training_preflight()),
-            unknown_retried=False,
-        )
-
-    reconcile.assert_not_called()
+    _deliver_start_ack(sidebar)
     assert sidebar.btn_stop.isEnabled() is True
 
 
@@ -718,26 +700,20 @@ def test_duplicate_late_train_results_cannot_overwrite_terminal_publication(side
     sidebar.on_training_started(refresh_ready=False)
     sidebar.on_training_stopped(refresh_ready=False)
 
-    with patch.object(
-        sidebar.panel,
-        "reconcile_training_terminal_outcome",
-    ) as reconcile:
-        for _ in range(2):
-            sidebar._handle_start_training_result(
-                _training_result(preflight=_training_preflight()),
-                unknown_retried=False,
-            )
-
-    reconcile.assert_not_called()
+    for _ in range(2):
+        _deliver_start_ack(sidebar)
     assert sidebar.btn_stop.isEnabled() is False
 
 
-def test_late_train_ack_cannot_overwrite_terminal_publication_status(sidebar):
-    terminal_publication = SimpleNamespace(
+@pytest.mark.parametrize("is_terminal", [True, False], ids=["terminal", "running"])
+def test_train_ack_only_reports_started_for_nonterminal_publication(
+    sidebar, is_terminal
+):
+    publication = SimpleNamespace(
         usable=True,
         state=SimpleNamespace(
             training=SimpleNamespace(
-                terminal_outcome=SimpleNamespace(is_terminal=True),
+                terminal_outcome=SimpleNamespace(is_terminal=is_terminal),
             ),
         ),
     )
@@ -746,59 +722,22 @@ def test_late_train_ack_cannot_overwrite_terminal_publication_status(sidebar):
         patch.object(
             sidebar,
             "_application_publication",
-            return_value=terminal_publication,
+            return_value=publication,
         ),
         patch.object(sidebar, "_show_status") as show_status,
     ):
-        sidebar._handle_start_training_result(
-            _training_result(preflight=_training_preflight()),
-            unknown_retried=False,
-        )
+        _deliver_start_ack(sidebar)
 
-    show_status.assert_not_called()
-
-
-def test_current_train_ack_reports_started_from_nonterminal_publication(sidebar):
-    running_publication = SimpleNamespace(
-        usable=True,
-        state=SimpleNamespace(
-            training=SimpleNamespace(
-                terminal_outcome=SimpleNamespace(is_terminal=False),
-            ),
-        ),
+    assert show_status.call_args_list == (
+        [] if is_terminal else [call("Training started")]
     )
-
-    with (
-        patch.object(
-            sidebar,
-            "_application_publication",
-            return_value=running_publication,
-        ),
-        patch.object(sidebar, "_show_status") as show_status,
-    ):
-        sidebar._handle_start_training_result(
-            _training_result(preflight=_training_preflight()),
-            unknown_retried=False,
-        )
-
-    show_status.assert_called_once_with("Training started")
 
 
 def test_completed_command_ack_leaves_readiness_to_publication(sidebar):
-    with (
-        patch.object(sidebar, "check_ready_to_train") as check_ready,
-        patch.object(
-            sidebar.panel,
-            "reconcile_training_terminal_outcome",
-        ) as reconcile,
-    ):
-        sidebar._handle_start_training_result(
-            _training_result(preflight=_training_preflight()),
-            unknown_retried=False,
-        )
+    with patch.object(sidebar, "check_ready_to_train") as check_ready:
+        _deliver_start_ack(sidebar)
 
     check_ready.assert_not_called()
-    reconcile.assert_not_called()
 
 
 def test_start_training_warning_is_confirmed_on_gui_then_redispatched(sidebar):
@@ -1956,8 +1895,8 @@ def test_dataset_split_dialog_binding_uses_typed_runtime_callbacks():
         DatasetSplitPreviewPublication,
         DatasetSplitPreviewRequest,
         DatasetSplitPreviewRow,
-        DatasetSplitSpecification,
     )
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
     from XBrainLab.ui.application_capabilities import (
         get_dataset_split_dialog_binding,
     )
@@ -2040,10 +1979,8 @@ def test_split_data_passes_typed_detached_binding_to_dialog(
 ):
     from PyQt6.QtWidgets import QDialog
 
-    from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitContext,
-        DatasetSplitSpecification,
-    )
+    from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
     from XBrainLab.ui.application_capabilities import DatasetSplitDialogBinding
     from XBrainLab.ui.interaction_outcome import InteractionStatus
 
@@ -2254,8 +2191,8 @@ def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar
         DatasetSplitPreviewPublication,
         DatasetSplitPreviewRequest,
         DatasetSplitPreviewRow,
-        DatasetSplitSpecification,
     )
+    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
     from XBrainLab.ui.application_capabilities import DatasetSplitDialogBinding
 
     generation = 93

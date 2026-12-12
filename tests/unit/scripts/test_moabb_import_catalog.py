@@ -5,9 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.moabb_user_journeys.import_catalog import (
+from scripts.validation.moabb_user_journeys.import_catalog import (
     load_catalog,
-    render_inventory_rows,
     require_no_regressions,
     resolve_case_manifest,
     validate_catalog,
@@ -18,7 +17,14 @@ def test_human_inventory_matches_executable_catalog():
     path = Path(__file__).resolve().parents[3] / "docs/validation/moabb-inventory.md"
     content = path.read_text(encoding="utf-8")
     table = content[content.index("| Dataset export |") :].split("\n\n", 1)[0]
-    assert table + "\n" == render_inventory_rows(load_catalog())
+    observed = [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in table.splitlines()[2:]
+    ]
+    assert observed == [
+        [row["id"], f"`{row['module']}`", row["evidence_note"]]
+        for row in load_catalog()["entries"]
+    ]
 
 
 def test_catalog_admission_itself_rejects_a_downgraded_required_case():

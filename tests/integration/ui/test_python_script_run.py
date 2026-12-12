@@ -1,11 +1,16 @@
 """An edited workflow publishes into the visible Preprocess panel only on success."""
 
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import QTimer
 
 from XBrainLab import Session
+from XBrainLab.backend.application.commands import SaveInterpretationRecipeCommand
+from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.ui.main_window import MainWindow
 
 EEG = (
@@ -28,6 +33,7 @@ def test_edited_script_replaces_visible_signal_and_preserves_a_failed_draft(qtbo
 
     def open_editor():
         window.script_btn.click()
+        qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
         return window._python_script_run.dialog
 
     def run_to_completion(editor):
@@ -99,6 +105,7 @@ def test_stale_or_closing_destination_rejects_background_script(
     qtbot.addWidget(window)
     window.show()
     window.script_btn.click()
+    qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
     editor = window._python_script_run.dialog
 
     # Coordinate with real Python on its worker without delaying the GUI thread.
@@ -172,6 +179,7 @@ def test_opened_bids_script_applies_external_event_classes_to_empty_window(
     qtbot.addWidget(window)
     window.show()
     window.script_btn.click()
+    qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
     editor = window._python_script_run.dialog
 
     def choose_file(picker):
@@ -229,6 +237,7 @@ def test_cancelling_downstream_replacement_does_not_start_the_script(
     qtbot.addWidget(window)
     window.show()
     window.script_btn.click()
+    qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
     editor = window._python_script_run.dialog
 
     def choose(picker):
@@ -268,3 +277,99 @@ def test_cancelling_downstream_replacement_does_not_start_the_script(
     assert window._python_script_run is None, editor.open_error.text()
     assert marker.is_file() and service.get_state().electrode_layout.source != "manual"
     window.close()
+
+
+@pytest.mark.parametrize("during_read", ["open", "change_recipe", "close"])
+def test_slow_recipe_preview_keeps_desktop_responsive(
+    qtbot, tmp_path, monkeypatch, during_read
+):
+    recipe = tmp_path / "review.json"
+    with closing(Session()) as source:
+        source.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
+        saved = get_application_service(source.study).execute(
+            SaveInterpretationRecipeCommand(str(recipe))
+        )
+        assert saved.ok, saved.message
+
+    started, heartbeat = Event(), Event()
+    open_file = Path.open
+    observations = []
+
+    def wait_for_desktop(path, *args, **kwargs):
+        if path == recipe and args == ("rb",):
+            started.set()
+            observations.append(heartbeat.wait(timeout=2))
+        return open_file(path, *args, **kwargs)
+
+    with closing(Session()) as session:
+        session.load_recipe(recipe, confirmed=True)
+        window = MainWindow(session.study)
+        qtbot.addWidget(window)
+        window.show()
+        monkeypatch.setattr(Path, "open", wait_for_desktop)
+        timer = QTimer(window)
+
+        def interact():
+            if not started.is_set():
+                return
+            timer.stop()
+            owner = window._python_script_run
+            window.script_btn.click()
+            assert window._python_script_run is owner
+            if during_read == "change_recipe":
+                recipe.write_text("{}", encoding="utf-8")
+            elif during_read == "close":
+                window.close()
+            heartbeat.set()
+
+        timer.timeout.connect(interact)
+        timer.start(10)
+        window.script_btn.click()
+        qtbot.waitUntil(lambda: bool(observations), timeout=5000)
+        assert observations == [True]
+        if during_read == "close":
+            qtbot.waitUntil(lambda: not window.isVisible())
+            assert window._python_script_run is None
+            return
+        qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
+        dialog = window._python_script_run.dialog
+        if during_read == "change_recipe":
+            assert "recipe" in dialog.status_label.text().lower()
+            assert not dialog.export_button.isEnabled()
+        else:
+            assert "session.load_recipe(" in dialog.preview.toPlainText()
+        dialog.close()
+        window.close()
+
+
+def test_empty_preview_does_not_replace_a_newly_loaded_study(qtbot, monkeypatch):
+    captured, release = Event(), Event()
+    with closing(Session()) as session:
+        service = get_application_service(session.study)
+        preview = service.get_python_script_preview
+
+        def wait_for_import():
+            result = preview()
+            captured.set()
+            release.wait(timeout=5)
+            return result
+
+        monkeypatch.setattr(service, "get_python_script_preview", wait_for_import)
+        window = MainWindow(session.study)
+        qtbot.addWidget(window)
+        window.show()
+        window.script_btn.click()
+        try:
+            qtbot.waitUntil(captured.is_set)
+            session.import_data(EEG, choices={"skip_labels": True}, confirmed=True)
+        finally:
+            release.set()
+        qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
+        dialog = window._python_script_run.dialog
+        assert (
+            dialog.status_label.text()
+            == "Updating study. Reopen Python Script in a moment."
+        )
+        assert not dialog.export_button.isEnabled()
+        dialog.close()
+        window.close()

@@ -20,29 +20,21 @@ import pytest
 import torch
 from sklearn.metrics import cohen_kappa_score, roc_auc_score
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import RecordKey, TrainRecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 SOURCE_EVENT_CODES = {
     "left-hand imagery": 11,
@@ -154,7 +146,7 @@ def test_individual_subject_folds_finish_and_reload_from_nested_output(
         [DataSplitter(SplitByType.TRIAL, "5", SplitUnit.KFOLD, True)],
         seed=173,
     )
-    datasets = DatasetGenerator(epochs, config).prepare_result()
+    datasets = DatasetGenerator(epochs, config).generate()
     assert len(datasets) == 15
     monkeypatch.chdir(tmp_path)
     output = tmp_path / ("o" * (145 - len(str(tmp_path)) - 1))
@@ -222,9 +214,9 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     dataset = _build_controlled_oracle_split(epochs)
 
     split_indices = {
-        "train": set(dataset.get_training_indices().tolist()),
-        "validation": set(dataset.get_val_indices().tolist()),
-        "test": set(dataset.get_test_indices().tolist()),
+        "train": set(np.flatnonzero(dataset.train_mask).tolist()),
+        "validation": set(np.flatnonzero(dataset.val_mask).tolist()),
+        "test": set(np.flatnonzero(dataset.test_mask).tolist()),
     }
     assert split_indices == {
         "train": set(range(8)),
@@ -234,7 +226,6 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     for left, right in combinations(split_indices.values(), 2):
         assert left.isdisjoint(right)
     assert set().union(*split_indices.values()) == set(range(len(EXPECTED_CLASSES)))
-    assert not dataset.get_remaining_mask().any()
 
     output_root = tmp_path / "training-output"
     option = TrainingOption(
@@ -292,7 +283,7 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     targets = np.asarray(evaluation.label)
     logits = np.asarray(evaluation.output)
     predictions = logits.argmax(axis=1)
-    test_indices = dataset.get_test_indices()
+    test_indices = np.flatnonzero(dataset.test_mask)
 
     assert targets.shape == predictions.shape == (len(test_indices),)
     assert logits.shape == (len(test_indices), len(EVENT_TO_CLASS))

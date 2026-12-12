@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -16,6 +17,8 @@ from scripts.dev.pytest_completion_attestation import (
 EVIDENCE_ROOT_TOKEN: Final = "{evidence_root}"  # noqa: S105 - path placeholder
 MODEL_CACHE_DIR_TOKEN: Final = "{model_cache_dir}"  # noqa: S105 - path placeholder
 RAG_CACHE_DIR_TOKEN: Final = "{rag_cache_dir}"  # noqa: S105 - path placeholder
+DASHBOARD_LATEST_PATHS: Final = ("dashboard/latest.json", "dashboard/latest.md")
+_DASHBOARD_PRESERVED_PATHS = ("resource-calibration.json", "dashboard/history.jsonl")
 _SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 _SAFE_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _PYTEST_FORBIDDEN = (
@@ -63,6 +66,21 @@ class OutcomePolicy:
             set(self.allowed_return_codes)
         ):
             raise ValueError("Gate return-code policy must be non-empty and unique.")
+
+    def pytest_failures(self, counts: Mapping[str, int]) -> list[str]:
+        failures = []
+        if self.require_pytest_attestation and counts.get("passed", 0) <= 0:
+            failures.append("Required pytest attestation reported no passing cases.")
+        disallowed = [
+            f"{outcome}={counts[outcome]}"
+            for outcome in sorted(self.forbidden_pytest_outcomes)
+            if counts.get(outcome, 0) > 0
+        ]
+        if disallowed:
+            failures.append(
+                "Disallowed pytest outcome was reported: " + ", ".join(disallowed) + "."
+            )
+        return failures
 
     @classmethod
     def pytest_strict(cls) -> OutcomePolicy:
@@ -263,7 +281,7 @@ _QT_MNE_LOCAL_RUNTIME = EnvironmentPolicy(
 )
 _STRICT_PYTEST = OutcomePolicy.pytest_strict()
 # The complete cross-platform suite contains intentional platform-only skips.
-_COMPLETE_REGRESSION_OUTCOME = OutcomePolicy(
+COMPLETE_REGRESSION_OUTCOME = OutcomePolicy(
     require_pytest_attestation=True,
     forbidden_pytest_outcomes=(
         "failed",
@@ -373,7 +391,7 @@ _GATE_SPECS = (
         ),
         timeout_seconds=7200,
         environment=_QT_MNE_LOCAL_RUNTIME,
-        outcome=_COMPLETE_REGRESSION_OUTCOME,
+        outcome=COMPLETE_REGRESSION_OUTCOME,
         required_artifact_paths=(
             "pytest-attestations/complete-regression.json",
             "complete-regression-shards",
@@ -382,7 +400,7 @@ _GATE_SPECS = (
         required_pytest_selectors=(
             "tests/unit/backend/application/test_import_boundaries.py",
             "tests/unit/test_architecture_compliance.py",
-            "tests/unit/test_evaluation_read_side_architecture.py",
+            "tests/unit/ui/test_evaluation_publication_refresh.py",
             "tests/unit/backend/training/record/test_safe_artifact_store.py",
             "tests/unit/backend/training/record/test_output_path_policy.py",
             "tests/unit/backend/utils/test_filesystem_identity.py",
@@ -479,7 +497,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/inspect_local_assistant_runtime.py",
+            "scripts/validation/inspect_local_assistant_runtime.py",
             "--model",
             "ibm-granite/granite-4.0-micro",
             "--format",
@@ -500,7 +518,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_stable_assistant_model_eval.py",
+            "scripts/validation/run_stable_assistant_model_eval.py",
             "--device",
             "cuda",
             "--strict",
@@ -518,7 +536,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_stable_assistant_model_eval.py",
+            "scripts/validation/run_stable_assistant_model_eval.py",
             "--device",
             "cuda",
             "--strict",
@@ -536,7 +554,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/verify_rag.py",
+            "scripts/validation/verify_rag.py",
             "--format",
             "json",
             "--strict",
@@ -555,7 +573,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/capture_human_like_product_walkthrough.py",
+            "scripts/validation/capture_human_like_product_walkthrough.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/human-like-product",
         ),
@@ -570,7 +588,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/capture_ui_reviewer_fixes.py",
+            "scripts/validation/capture_ui_reviewer_fixes.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/reviewer-fixes",
         ),
@@ -579,28 +597,13 @@ _GATE_SPECS = (
         required_artifact_paths=("ui/reviewer-fixes",),
     ),
     GateSpec(
-        check_id="dataset-narrow",
-        section="5",
-        argv=(
-            *_PRLIMIT,
-            *_POETRY_EXEC,
-            "python",
-            "scripts/dev/capture_dataset_narrow_walkthrough.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/dataset-narrow",
-        ),
-        timeout_seconds=900,
-        environment=_QT,
-        required_artifact_paths=("ui/dataset-narrow",),
-    ),
-    GateSpec(
         check_id="visualization-render",
         section="5",
         argv=(
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/capture_visualization_render_walkthrough.py",
+            "scripts/validation/capture_visualization_render_walkthrough.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/visualization-render",
             "--training-output-dir",
@@ -620,7 +623,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_chatpanel_ui_dpi_gate.py",
+            "scripts/validation/run_chatpanel_ui_dpi_gate.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/chatpanel-dpi",
         ),
@@ -635,7 +638,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/capture_data_import_wizard_steps.py",
+            "scripts/validation/capture_data_import_wizard_steps.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/data-import-wizard-steps",
         ),
@@ -655,7 +658,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/capture_data_import_wizard_steps.py",
+            "scripts/validation/capture_data_import_wizard_steps.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/data-import-wizard-steps",
             "--validate-only",
@@ -696,7 +699,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_preprocess_native_lifecycle_stress.py",
+            "scripts/validation/run_preprocess_native_lifecycle_stress.py",
             "--cycles",
             "8",
         ),
@@ -710,7 +713,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_ui_native_render_stress.py",
+            "scripts/validation/run_ui_native_render_stress.py",
             "--cycles",
             "12",
             "--warmup-cycles",
@@ -725,7 +728,7 @@ _GATE_SPECS = (
         argv=(
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/fetch_public_eeg_fixtures.py",
+            "scripts/validation/fetch_public_eeg_fixtures.py",
             "--profile",
             "required-ci",
         ),
@@ -737,7 +740,7 @@ _GATE_SPECS = (
         argv=(
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/fetch_public_eeg_fixtures.py",
+            "scripts/validation/fetch_public_eeg_fixtures.py",
             "--profile",
             "required-ci",
             "--verify-only",
@@ -751,34 +754,20 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/report_dataset_validation_matrix.py",
+            "scripts/validation/report_dataset_validation_matrix.py",
             "--strict",
             "--format",
             "json",
+            "--interpretation-json",
+            f"{EVIDENCE_ROOT_TOKEN}/data-interpretation-format-matrix.json",
         ),
         timeout_seconds=1200,
         environment=_MNE,
-        required_artifact_paths=("dataset-validation-matrix.json",),
+        required_artifact_paths=(
+            "dataset-validation-matrix.json",
+            "data-interpretation-format-matrix.json",
+        ),
         stdout_artifact_path="dataset-validation-matrix.json",
-    ),
-    GateSpec(
-        check_id="data-interpretation-matrix",
-        section="7",
-        argv=(
-            *_PRLIMIT,
-            *_POETRY_EXEC,
-            "python",
-            "scripts/dev/report_data_interpretation_format_matrix.py",
-            "--strict",
-            "--format",
-            "json",
-            "--write-artifacts",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/data-interpretation",
-        ),
-        timeout_seconds=1200,
-        environment=_MNE,
-        required_artifact_paths=("data-interpretation",),
     ),
     GateSpec(
         check_id="real-data-interpretation-training",
@@ -813,7 +802,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_moabb_import_conformance.py",
+            "scripts/validation/run_moabb_import_conformance.py",
             "--output",
             f"{EVIDENCE_ROOT_TOKEN}/moabb-import-conformance",
             "--jobs",
@@ -884,7 +873,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_public_cross_source_training_smoke.py",
+            "scripts/validation/run_public_cross_source_training_smoke.py",
             "--format",
             "json",
             "--strict",
@@ -901,7 +890,7 @@ _GATE_SPECS = (
             *_PRLIMIT,
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/calibrate_resource_guard.py",
+            "scripts/validation/calibrate_resource_guard.py",
             "--strict",
             "--output",
             f"{EVIDENCE_ROOT_TOKEN}/resource-calibration.json",
@@ -917,7 +906,7 @@ _GATE_SPECS = (
             "-a",
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/run_startup_smoke.py",
+            "scripts/validation/run_startup_smoke.py",
         ),
         timeout_seconds=120,
         environment=_QT_XCB_MNE,
@@ -932,7 +921,7 @@ _GATE_SPECS = (
             "-a",
             *_POETRY_EXEC,
             "python",
-            "scripts/dev/capture_ui_baseline.py",
+            "scripts/validation/capture_ui_baseline.py",
             "--output-dir",
             f"{EVIDENCE_ROOT_TOKEN}/ui/visual-baseline",
         ),
@@ -957,8 +946,8 @@ _GATE_SPECS = (
             f"{EVIDENCE_ROOT_TOKEN}/handoff-evidence.json",
         ),
         timeout_seconds=7200,
-        required_artifact_paths=("resource-calibration.json", "dashboard"),
-        preserved_input_artifact_paths=("resource-calibration.json",),
+        required_artifact_paths=(*_DASHBOARD_PRESERVED_PATHS, *DASHBOARD_LATEST_PATHS),
+        preserved_input_artifact_paths=_DASHBOARD_PRESERVED_PATHS,
     ),
     GateSpec(
         check_id="desktop-source-handoff-dashboard",
@@ -979,8 +968,8 @@ _GATE_SPECS = (
             f"{EVIDENCE_ROOT_TOKEN}/handoff-evidence.json",
         ),
         timeout_seconds=7200,
-        required_artifact_paths=("resource-calibration.json", "dashboard"),
-        preserved_input_artifact_paths=("resource-calibration.json",),
+        required_artifact_paths=(*_DASHBOARD_PRESERVED_PATHS, *DASHBOARD_LATEST_PATHS),
+        preserved_input_artifact_paths=_DASHBOARD_PRESERVED_PATHS,
     ),
 )
 

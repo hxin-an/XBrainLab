@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
-    _class_value_decisions,
     _use_test_raw_factory,
 )
 from tests.unit.backend.application.preprocess_test_support import (
@@ -27,7 +26,9 @@ from XBrainLab.backend.application import (
     SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    data_interpretation_internal_events,
+)
+from XBrainLab.backend.application.data_interpretation_apply import (
+    DataInterpretationApplyService,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -35,7 +36,10 @@ from XBrainLab.backend.application.owned_work import (
 from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
 )
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
+)
 from XBrainLab.backend.study import Study
 
 
@@ -196,7 +200,7 @@ def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
         return _minimal_raw(Path(path))
 
     load_mock = MagicMock(side_effect=load)
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load_mock)
+    service.dataset._read_recording = load_mock
     assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
     preview = service.execute(
         PreviewInterpretationCommand(
@@ -299,7 +303,7 @@ def test_prepared_apply_rejects_reviewed_resource_changed_during_materialization
         return raw
 
     load_mock = MagicMock(side_effect=load)
-    service.dataset._raw_factory_provider = lambda: SimpleNamespace(load=load_mock)
+    service.dataset._read_recording = load_mock
 
     rejected = service.execute(
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
@@ -350,28 +354,15 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
     if mutation_phase == "before_apply":
         _mutate_file_same_size(label_path)
     else:
-        interpretation = service.interpretation
-        original_detached_copy = interpretation.apply_service.detached_copy
+        original_apply = DataInterpretationApplyService.apply_label_carriers
 
-        def detached_copy(*args: Any, **kwargs: Any) -> Any:
-            detached = original_detached_copy(*args, **kwargs)
-            original_apply = detached.apply_label_carriers
-
-            def apply_then_mutate(
-                *apply_args: Any,
-                **apply_kwargs: Any,
-            ) -> dict[str, Any]:
-                result = original_apply(*apply_args, **apply_kwargs)
-                _mutate_file_same_size(label_path)
-                return result
-
-            detached.apply_label_carriers = apply_then_mutate
-            return detached
+        def apply_then_mutate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = original_apply(*args, **kwargs)
+            _mutate_file_same_size(label_path)
+            return result
 
         monkeypatch.setattr(
-            interpretation.apply_service,
-            "detached_copy",
-            detached_copy,
+            DataInterpretationApplyService, "apply_label_carriers", apply_then_mutate
         )
 
     rejected = service.execute(
@@ -593,7 +584,7 @@ def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions({"left": "left"}),
+                        "value_decisions": class_value_decisions({"left": "left"}),
                     }
                 }
             }
@@ -654,7 +645,7 @@ def test_prepared_apply_uses_the_target_candidates_confirmation_requirement(
                         "anchor": "onset",
                         "time_model": "seconds",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions({"left": "left"}),
+                        "value_decisions": class_value_decisions({"left": "left"}),
                     }
                 }
             }
@@ -731,7 +722,7 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
                         "placement_method": "eeg_event",
                         "time_model": "trial_order",
                         "granularity": "trial",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"1": "left", "2": "right"}
                         ),
                     }
@@ -986,6 +977,7 @@ def test_cancelled_command_fails_closed_when_rollback_state_does_not_match(
 
 def test_failed_replacement_restores_raw_interpretation_and_recipe(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     old_source = tmp_path / "old_source"
     new_source = tmp_path / "new_source"
@@ -1047,16 +1039,11 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     )
     service.execute(ValidateInterpretationCommand())
     interpretation = service.interpretation
-    original_detached_copy = interpretation.apply_service.detached_copy
-
-    def _failing_detached_copy(*args, **kwargs):
-        detached = original_detached_copy(*args, **kwargs)
-        detached.apply_candidate_metadata_to_loaded_data = MagicMock(
-            side_effect=RuntimeError("replacement metadata failed"),
-        )
-        return detached
-
-    interpretation.apply_service.detached_copy = _failing_detached_copy
+    monkeypatch.setattr(
+        DataInterpretationApplyService,
+        "apply_candidate_metadata_to_loaded_data",
+        MagicMock(side_effect=RuntimeError("replacement metadata failed")),
+    )
 
     failed = service.execute(ApplyInterpretationCommand(confirmed=True))
 
@@ -1068,5 +1055,8 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     )
     assert failed.state.interpretation.latest_recipe_id == old_recipe_id
     assert failed.state.interpretation.recipe_path == str(recipe_path)
-    assert interpretation.state.resolve_recipe(None).recipe_id == old_recipe_id
-    assert interpretation.state.resolve_recipe(None).label_imports == []
+    assert (
+        interpretation.state.checkpoint_session_state().recipe.recipe_id
+        == old_recipe_id
+    )
+    assert interpretation.state.checkpoint_session_state().recipe.label_imports == []

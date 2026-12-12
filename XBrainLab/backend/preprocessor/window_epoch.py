@@ -4,10 +4,11 @@ from contextlib import suppress
 
 import mne
 
-from ..application.owned_work import owned_work_checkpoint
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
-from ..load_data import Raw
 from .base import PreprocessBase
+from .epoch_validation import validate_epoch_events
 from .normalize import Normalize
 
 
@@ -18,39 +19,9 @@ class WindowEpoch(PreprocessBase):
     be raw (not already epoched) and must contain exactly one event label.
     """
 
-    def check_data(self):
-        """Validates that data is raw and contains exactly one event label.
-
-        Raises:
-            ValueError: If data is already epoched, has no event markers,
-                or has more than one event label.
-
-        """
-        super().check_data()
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Validating sliding-window EEG recordings",
-                completed=index,
-                total=total,
-            )
-            if not preprocessed_data.is_raw():
-                raise ValueError("Only raw data can be epoched, got epochs")
-            events, event_id = preprocessed_data.get_event_list()
-            if not event_id:
-                raise ValueError(
-                    f"No event markers found for {preprocessed_data.get_filename()}",
-                )
-            if len(events) != 1 or len(event_id) != 1:
-                raise ValueError(
-                    "Should only contain single event label, "
-                    f"found events={len(events)}, event_id={len(event_id)}",
-                )
-            owned_work_checkpoint(
-                "Validating sliding-window EEG recordings",
-                completed=index + 1,
-                total=total,
-            )
+    def __init__(self, preprocessed_data_list: list[Raw]):
+        super().__init__(preprocessed_data_list)
+        validate_epoch_events(self.preprocessed_data_list, windowed=True)
 
     def get_preprocess_desc(self, duration: float, overlap: float):
         """Returns a description of the window-epoch step.
@@ -71,21 +42,9 @@ class WindowEpoch(PreprocessBase):
         overlap: float | str,
     ) -> list[Raw]:
         """Create windows, then apply any leakage-safe normalization request."""
-        result = super().data_preprocess(duration, overlap)
-        total = len(result)
-        for index, preprocessed_data in enumerate(result):
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index,
-                total=total,
-            )
-            Normalize.apply_pending_epoch_normalization(preprocessed_data)
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index + 1,
-                total=total,
-            )
-        return result
+        return Normalize.apply_pending_to_epochs(
+            super().data_preprocess(duration, overlap)
+        )
 
     def _data_preprocess(
         self,

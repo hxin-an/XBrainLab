@@ -18,8 +18,9 @@ from tests.integration.assistant_runtime.test_lifecycle import (
     _runtime_harness,
     _send_request,
 )
+from tests.integration.ui.saliency_output import has_finite_saliency
 from XBrainLab.backend.application import SaliencyCommand, get_application_service
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 from XBrainLab.ui.qt_settings import application_settings
 
@@ -145,9 +146,7 @@ def test_visualization_navigation_distinguishes_missing_and_rendered_saliency(
                     lambda view=widget: view.property("renderStatus") == "completed",
                     timeout=_TIMEOUT_MS,
                 )
-                summary = widget.property("saliencyNumericSummary")
-                assert summary["finite_count"] > 0
-                assert summary["nonfinite_count"] == 0
+                assert has_finite_saliency(widget)
             else:
                 assert widget.property("renderStatus") != "completed"
                 assert panel.saliency_action_bar.isVisible()

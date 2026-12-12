@@ -20,14 +20,9 @@ from tests.unit.backend.training.test_training_plan import (  # noqa: F401
     model_holder,
     training_option,
 )
-from XBrainLab.backend.dataset import (
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-)
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.training.record import TrainRecord
 from XBrainLab.backend.training.record.key import RecordKey
 from XBrainLab.backend.utils import filesystem_identity, set_seed
@@ -56,19 +51,6 @@ class _Option:
 
 class Model:
     pass
-
-
-class _EpochData:
-    def __init__(self, subject_name: str | list[str]):
-        self.subject_names = (
-            [subject_name] if isinstance(subject_name, str) else list(subject_name)
-        )
-
-    def get_subject_index_list(self) -> list[int]:
-        return list(range(len(self.subject_names)))
-
-    def get_subject_name(self, subject_idx: int) -> str:
-        return self.subject_names[subject_idx]
 
 
 def _record(
@@ -204,20 +186,6 @@ def test_training_identity_normalizes_canonical_unicode_but_hashes_distinct_valu
     assert first != second
 
 
-def test_individual_dataset_name_preserves_unicode_display_metadata() -> None:
-    subject_name = "Cafe\u0301-\u53d7\u8a66\u8005"
-    generator = DatasetGenerator.__new__(DatasetGenerator)
-    mutable_generator = cast(Any, generator)
-    mutable_generator.epoch_data = _EpochData(subject_name)
-    mutable_generator.interrupted = False
-    captured: list[str] = []
-    mutable_generator.handle = lambda name, _hook=None: captured.append(name)
-
-    generator.handle_ind()
-
-    assert captured == [f"Subject-{subject_name}"]
-
-
 def test_individual_subject_display_metadata_uses_safe_training_identity(
     tmp_path: Path,
     epochs,  # noqa: F811
@@ -228,13 +196,15 @@ def test_individual_subject_display_metadata_uses_safe_training_identity(
         [],
         [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.NUMBER)],
     )
+    name = "Cafe\u0301-\u53d7\u8a66\u8005"
+    epochs.subject_map[0] = name
     generated_dataset = DatasetGenerator(epochs, config).generate()[0]
     record = _record(tmp_path / "authorized", "unused")
     record.dataset = generated_dataset
 
     record.init_dir()
 
-    assert generated_dataset.get_name() == "Subject-1_0"
+    assert generated_dataset.get_name() == f"Subject-{name}_0"
     target = Path(record.target_path or "")
     assert target.relative_to((tmp_path / "authorized").resolve()).parts[0] == (
         _expected_identity(generated_dataset.get_name())
@@ -257,16 +227,21 @@ def test_individual_subject_display_metadata_uses_safe_training_identity(
 )
 def test_individual_dataset_generation_rejects_unsafe_subject_metadata(
     subject_name: str,
+    epochs,  # noqa: F811
 ) -> None:
-    generator = DatasetGenerator.__new__(DatasetGenerator)
-    mutable_generator = cast(Any, generator)
-    mutable_generator.epoch_data = _EpochData(subject_name)
-    mutable_generator.handle = lambda *_args, **_kwargs: pytest.fail(
-        "unsafe subject metadata reached dataset generation"
+    epochs.subject_map[1] = subject_name
+    config = DataSplittingConfig(
+        TrainingType.IND,
+        False,
+        [],
+        [DataSplitter(SplitByType.TRIAL, "1", SplitUnit.NUMBER)],
     )
-
+    generator = DatasetGenerator(epochs, config)
     with pytest.raises(ValueError, match="subject metadata"):
-        generator.handle_ind()
+        generator.generate()
+    assert not generator.datasets
+    with pytest.raises(ValueError, match="not clean"):
+        generator.generate()
 
 
 @pytest.mark.parametrize(
@@ -359,54 +334,6 @@ def test_pre_sec02_output_namespace_is_rejected_explicitly(tmp_path: Path) -> No
         field="dataset display metadata",
     )
     assert not safe_target.exists()
-
-
-def test_individual_generation_rolls_back_all_subjects_on_metadata_failure() -> None:
-    generator = DatasetGenerator.__new__(DatasetGenerator)
-    mutable_generator = cast(Any, generator)
-    mutable_generator.epoch_data = _EpochData(["safe", "../escape"])
-    mutable_generator.config = type("Config", (), {"train_type": TrainingType.IND})()
-    mutable_generator.datasets = []
-    mutable_generator.interrupted = False
-    mutable_generator.preview_failed = False
-    mutable_generator.done = False
-    mutable_generator.handle = (
-        lambda name, _hook=None: mutable_generator.datasets.append(name)
-    )
-
-    with pytest.raises(ValueError, match="subject metadata"):
-        generator.generate()
-
-    assert generator.datasets == []
-    assert generator.preview_failed is True
-    with pytest.raises(ValueError, match="not clean"):
-        generator.generate()
-
-
-def test_individual_generation_rolls_back_when_later_subject_handling_fails() -> None:
-    generator = DatasetGenerator.__new__(DatasetGenerator)
-    mutable_generator = cast(Any, generator)
-    mutable_generator.epoch_data = _EpochData(["first", "second"])
-    mutable_generator.config = type("Config", (), {"train_type": TrainingType.IND})()
-    mutable_generator.datasets = []
-    mutable_generator.interrupted = False
-    mutable_generator.preview_failed = False
-    mutable_generator.done = False
-
-    def handle(name: str, _hook=None) -> None:
-        mutable_generator.datasets.append(name)
-        if name == "Subject-second":
-            raise RuntimeError("later subject failed")
-
-    mutable_generator.handle = handle
-
-    with pytest.raises(RuntimeError, match="later subject failed"):
-        generator.generate()
-
-    assert generator.datasets == []
-    assert generator.preview_failed is True
-    with pytest.raises(ValueError, match="not clean"):
-        generator.generate()
 
 
 @pytest.mark.platform_contract

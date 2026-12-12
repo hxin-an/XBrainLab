@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from .errors import PreconditionError
+from .render_arrays import readonly_array
 from .view_publication import ApplicationViewPublication
 
 DEFAULT_PREPROCESS_PREVIEW_SECONDS = 5.0
@@ -23,14 +24,6 @@ class PreprocessSignalState(str, Enum):
     NO_DATA = "no_data"
     RAW = "raw"
     LOCKED = "locked"
-
-
-def _copy_array_readonly(value: Any, *, field_name: str) -> np.ndarray:
-    source = np.asarray(value)
-    if source.dtype.hasobject:
-        raise TypeError(f"{field_name} must not contain Python objects")
-    immutable_buffer = source.tobytes(order="C")
-    return np.frombuffer(immutable_buffer, dtype=source.dtype).reshape(source.shape)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,11 +72,11 @@ class SignalSeries:
     sampling_frequency: float
 
     def __post_init__(self) -> None:
-        time_seconds = _copy_array_readonly(
+        time_seconds = readonly_array(
             self.time_seconds,
             field_name="time_seconds",
         )
-        values_volts = _copy_array_readonly(
+        values_volts = readonly_array(
             self.values_volts,
             field_name="values_volts",
         )

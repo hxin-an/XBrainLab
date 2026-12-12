@@ -5,7 +5,6 @@ from typing import Any
 import pytest
 
 from XBrainLab.backend.application.state_read_models import (
-    EvaluationStateReadModel,
     TrainingStateReadModel,
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
@@ -83,32 +82,9 @@ def test_training_state_read_model_formats_history_without_controller_lookup() -
     ]
 
 
-def test_evaluation_state_read_model_lists_plans_without_controller_lookup() -> None:
-    plans = EvaluationStateReadModel(_Runtime()).get_plans()  # type: ignore[arg-type]
-
-    assert len(plans) == 1
-    assert isinstance(plans[0], _Plan)
-
-
 def test_training_state_read_failure_is_not_reported_as_idle() -> None:
     runtime = _Runtime()
     runtime.is_training = lambda: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="boom"):
         TrainingStateReadModel(runtime).is_training()  # type: ignore[arg-type]
-
-
-def test_evaluation_state_read_failure_is_not_reported_as_no_plans() -> None:
-    runtime = _Runtime()
-    runtime.trainer = type(
-        "BrokenTrainer",
-        (),
-        {
-            "get_training_plan_holders": lambda self: (_ for _ in ()).throw(
-                RuntimeError("plans unavailable")
-            )
-        },
-    )()
-
-    with pytest.raises(RuntimeError, match="plans unavailable"):
-        EvaluationStateReadModel(runtime).get_plans()  # type: ignore[arg-type]

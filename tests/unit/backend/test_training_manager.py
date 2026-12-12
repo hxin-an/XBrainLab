@@ -11,24 +11,21 @@ from XBrainLab.backend.exceptions import (
     StaleSaliencyUpdateError,
     StaleTrainingPipelineMutationError,
 )
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 class _StablePipelineTrainer:
@@ -401,19 +398,10 @@ class TestTrainingCompletionIdentity:
 
 
 class TestSetTrainingOption:
-    def test_sets_valid_option(self):
-        tm = TrainingManager()
-        option = _valid_training_option()
-        tm.set_training_option(option)
-        published = tm.training_option
-        assert published is not None
-        assert published is not option
-        assert published.epoch == option.epoch
-
     def test_rejects_invalid_type(self):
         tm = TrainingManager()
         with pytest.raises(TypeError):
-            tm.set_training_option(cast(Any, "not_an_option"))
+            tm.apply_configuration(training_option=cast(Any, "not_an_option"))
 
     @pytest.mark.parametrize(
         ("field", "invalid_value"),
@@ -436,11 +424,11 @@ class TestSetTrainingOption:
         tm = TrainingManager()
         existing = _valid_training_option()
         candidate = _valid_training_option()
-        tm.set_training_option(existing)
+        tm.apply_configuration(training_option=existing)
         setattr(candidate, field, invalid_value)
 
         with pytest.raises(ValueError):
-            tm.set_training_option(candidate)
+            tm.apply_configuration(training_option=candidate)
 
         published = tm.training_option
         assert published is not None
@@ -450,7 +438,7 @@ class TestSetTrainingOption:
         tm = TrainingManager()
         option = _valid_training_option()
 
-        tm.set_training_option(option)
+        tm.apply_configuration(training_option=option)
         cast(Any, option).epoch = 1.5
 
         published = tm.training_option
@@ -460,7 +448,7 @@ class TestSetTrainingOption:
 
     def test_returned_option_cannot_mutate_manager_state(self):
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
+        tm.apply_configuration(training_option=_valid_training_option())
 
         published = tm.training_option
         assert published is not None
@@ -472,21 +460,12 @@ class TestSetTrainingOption:
 
 
 class TestSetModelHolder:
-    def test_sets_valid_holder(self):
-        tm = TrainingManager()
-        holder = ModelHolder(int, {})
-        tm.set_model_holder(holder)
-        published = tm.model_holder
-        assert published is not holder
-        assert published is not None
-        assert published.target_model is holder.target_model
-
     def test_published_holder_is_isolated_from_caller_mutation(self):
         tm = TrainingManager()
         params = {"dropout": 0.25}
         holder = ModelHolder(int, params)
 
-        tm.set_model_holder(holder)
+        tm.apply_configuration(model_holder=holder)
         params["dropout"] = 0.9
 
         published = tm.model_holder
@@ -496,7 +475,7 @@ class TestSetModelHolder:
 
     def test_returned_holder_cannot_mutate_manager_state(self):
         tm = TrainingManager()
-        tm.set_model_holder(ModelHolder(int, {"nested": {"depth": 2}}))
+        tm.apply_configuration(model_holder=ModelHolder(int, {"nested": {"depth": 2}}))
 
         published = tm.model_holder
         assert published is not None
@@ -512,7 +491,7 @@ class TestSetModelHolder:
     def test_rejects_invalid_type(self):
         tm = TrainingManager()
         with pytest.raises(TypeError):
-            tm.set_model_holder(cast(Any, "not_a_holder"))
+            tm.apply_configuration(model_holder=cast(Any, "not_a_holder"))
 
 
 class TestApplyConfiguration:
@@ -524,8 +503,6 @@ class TestApplyConfiguration:
         tm.apply_configuration(
             model_holder=holder,
             training_option=option,
-            update_model=True,
-            update_option=True,
         )
 
         published_holder = tm.model_holder
@@ -541,15 +518,14 @@ class TestApplyConfiguration:
         tm = TrainingManager()
         existing_holder = ModelHolder(str, {})
         existing_option = _valid_training_option()
-        tm.model_holder = existing_holder
-        tm.training_option = existing_option
+        tm.apply_configuration(
+            model_holder=existing_holder, training_option=existing_option
+        )
 
         with pytest.raises(TypeError):
             tm.apply_configuration(
                 model_holder=ModelHolder(int, {}),
                 training_option=cast(Any, "not-an-option"),
-                update_model=True,
-                update_option=True,
             )
 
         published_holder = tm.model_holder
@@ -565,15 +541,14 @@ class TestApplyConfiguration:
         existing_option = _valid_training_option()
         invalid_option = _valid_training_option()
         invalid_option.lr = float("nan")
-        tm.model_holder = existing_holder
-        tm.training_option = existing_option
+        tm.apply_configuration(
+            model_holder=existing_holder, training_option=existing_option
+        )
 
         with pytest.raises(ValueError):
             tm.apply_configuration(
                 model_holder=ModelHolder(int, {}),
                 training_option=invalid_option,
-                update_model=True,
-                update_option=True,
             )
 
         published_holder = tm.model_holder
@@ -587,8 +562,9 @@ class TestApplyConfiguration:
 class TestGeneratePlan:
     def test_no_datasets_raises(self):
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         with pytest.raises(ValueError, match="No valid dataset"):
             tm.generate_plan(datasets=[])
 
@@ -596,8 +572,9 @@ class TestGeneratePlan:
         tm = TrainingManager()
         existing_trainer = MagicMock()
         tm.trainer = existing_trainer
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
 
         with pytest.raises(ValueError, match="No valid dataset"):
             tm.generate_plan(datasets=[], force_update=True)
@@ -607,42 +584,15 @@ class TestGeneratePlan:
 
     def test_no_training_option_raises(self):
         tm = TrainingManager()
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(model_holder=ModelHolder(int, {}))
         with pytest.raises(ValueError, match="training option"):
             tm.generate_plan(datasets=[MagicMock()])
 
     def test_no_model_holder_raises(self):
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
+        tm.apply_configuration(training_option=_valid_training_option())
         with pytest.raises(ValueError, match="model holder"):
             tm.generate_plan(datasets=[MagicMock()])
-
-    @patch("XBrainLab.backend.training.Trainer")
-    @patch("XBrainLab.backend.training.TrainingPlanHolder")
-    def test_creates_trainer(self, mock_tph, mock_trainer):
-        tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
-        datasets = [MagicMock(), MagicMock()]
-
-        tm.generate_plan(datasets=datasets)
-
-        assert mock_tph.call_count == 2
-        mock_trainer.assert_called_once()
-        assert tm.trainer == mock_trainer.return_value
-
-    @patch("XBrainLab.backend.training.TrainingPlanHolder")
-    def test_append_to_existing(self, mock_tph):
-        tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
-        existing_trainer = MagicMock()
-        tm.trainer = existing_trainer
-        datasets = [MagicMock()]
-
-        tm.generate_plan(datasets=datasets, append=True)
-
-        existing_trainer.add_training_plan_holders.assert_called_once()
 
     def test_plan_construction_publishes_operation_without_holding_lock(
         self,
@@ -651,8 +601,9 @@ class TestGeneratePlan:
         release_construction = Event()
         errors: list[BaseException] = []
         tm = TrainingManager()
-        tm.set_training_option(_valid_training_option())
-        tm.set_model_holder(ModelHolder(int, {}))
+        tm.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         existing_trainer = MagicMock()
         tm.trainer = existing_trainer
 
@@ -669,7 +620,7 @@ class TestGeneratePlan:
 
         worker = Thread(target=generate, daemon=True)
         with patch(
-            "XBrainLab.backend.training.TrainingPlanHolder",
+            "XBrainLab.backend.training.training_plan.TrainingPlanHolder",
             side_effect=construct_plan,
         ):
             worker.start()
@@ -688,7 +639,7 @@ class TestGeneratePlan:
         existing_trainer.add_training_plan_holders.assert_called_once()
 
     @patch(
-        "XBrainLab.backend.training.TrainingPlanHolder",
+        "XBrainLab.backend.training.training_plan.TrainingPlanHolder",
         side_effect=RuntimeError("plan construction failed"),
     )
     def test_plan_construction_failure_releases_operation_lease(
@@ -696,8 +647,9 @@ class TestGeneratePlan:
         _mock_plan_holder,
     ) -> None:
         manager = TrainingManager()
-        manager.set_training_option(_valid_training_option())
-        manager.set_model_holder(ModelHolder(int, {}))
+        manager.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         existing_trainer = MagicMock()
         manager.trainer = existing_trainer
 
@@ -710,14 +662,15 @@ class TestGeneratePlan:
         assert manager.trainer is existing_trainer
         assert manager._training_operation_owner is None
 
-    @patch("XBrainLab.backend.training.TrainingPlanHolder")
+    @patch("XBrainLab.backend.training.training_plan.TrainingPlanHolder")
     def test_append_publication_failure_releases_operation_lease(
         self,
         mock_plan_holder,
     ) -> None:
         manager = TrainingManager()
-        manager.set_training_option(_valid_training_option())
-        manager.set_model_holder(ModelHolder(int, {}))
+        manager.apply_configuration(
+            training_option=_valid_training_option(), model_holder=ModelHolder(int, {})
+        )
         existing_trainer = MagicMock()
         existing_trainer.add_training_plan_holders.side_effect = RuntimeError(
             "append failed",
@@ -740,12 +693,6 @@ class TestTrain:
         tm = TrainingManager()
         with pytest.raises(ValueError, match="No valid trainer"):
             tm.train()
-
-    def test_calls_run(self):
-        tm = TrainingManager()
-        tm.trainer = MagicMock()
-        tm.train(interact=True)
-        tm.trainer.run.assert_called_once_with(interact=True)
 
     def test_synchronous_training_does_not_block_stop_admission(self) -> None:
         run_started = Event()
@@ -886,18 +833,6 @@ class TestStopTraining:
         tm.trainer.stop.return_value = True
         assert tm.stop_training(wait_timeout=0.25) is True
         tm.trainer.stop.assert_called_once_with(wait_timeout=0.25)
-
-
-class TestIsTraining:
-    def test_no_trainer_returns_false(self):
-        tm = TrainingManager()
-        assert tm.is_training() is False
-
-    def test_delegates_to_trainer(self):
-        tm = TrainingManager()
-        tm.trainer = MagicMock()
-        tm.trainer.is_running.return_value = True
-        assert tm.is_training() is True
 
 
 class TestSaliencyParams:
@@ -1152,21 +1087,12 @@ class TestCleanTrainer:
         assert tm.trainer is None
 
 
-class TestHasTrainer:
-    def test_false_when_none(self):
-        tm = TrainingManager()
-        assert tm.has_trainer() is False
-
-    def test_true_when_set(self):
-        tm = TrainingManager()
-        tm.trainer = MagicMock()
-        assert tm.has_trainer() is True
-
-
 def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
     manager = TrainingManager()
+    assert not manager.has_trainer() and not manager.is_training()
     trainer = Trainer([])
     manager.trainer = trainer
+    assert manager.has_trainer() and not manager.is_training()
     started = Event()
     finish = Event()
 
@@ -1177,8 +1103,9 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
             pass
 
     monkeypatch.setattr(trainer, "job", job)
-    trainer.run(interact=True)
+    manager.train(interact=True)
     assert started.wait(timeout=2)
+    assert manager.is_training()
     reviewed = trainer.get_terminal_outcome().run
     original_stop = trainer.stop
 
@@ -1194,6 +1121,7 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
             is True
         )
         assert trainer.get_terminal_outcome().state is TrainingOutcomeState.CANCELLED
+        assert manager.has_trainer() and not manager.is_training()
     finally:
         finish.set()
         assert trainer.wait_for_completion(timeout=3)

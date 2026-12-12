@@ -10,12 +10,11 @@ Review whether an experiment supports the written claim.
 ## Workflow
 
 1. State the hypothesis, unit of analysis, population/task boundary, and success metric.
-2. Freeze exact model, revision, quantization/runtime, prompt, tool registry, dataset/cases, scorer,
+2. Identify exact model, revision, quantization/runtime, prompt, tool registry, dataset/cases, scorer,
    seed, repeats, environment, and source SHA.
-3. Check positive, negative, blocked, recovery, ambiguity, and multi-step coverage.
-4. Separate tool selection, arguments, admission, execution, verification, trajectory, and final
-   answer scoring.
-5. Audit scorer false positives/negatives with blinded human review.
+3. Check case coverage against the stated task boundary.
+4. Separate model decisions, host admission and execution. Score only declared outcomes.
+5. Check available evidence of scorer errors and whether independent human review took place.
 6. Report per-case outcomes, variance, failures, exclusions, and reproducible artifact identity.
 7. Compare only runs with equivalent protocols; never silently substitute model or revision.
 

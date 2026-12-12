@@ -31,7 +31,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
     ApplicationViewStore,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
@@ -638,6 +638,7 @@ def test_evaluation_keeps_transient_progress_out_of_render_refresh(qtbot) -> Non
 
     port.notify("training_updated")
 
+    assert not panel._application_refresh_timer.isActive()
     panel.update_panel.assert_not_called()
 
 

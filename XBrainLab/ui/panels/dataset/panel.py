@@ -43,6 +43,7 @@ from XBrainLab.ui.application_capabilities import (
     get_application_view_publication,
     is_application_runtime_deferred,
     is_stale_publication_result,
+    published_capability,
 )
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
@@ -149,13 +150,11 @@ class DatasetPanel(BasePanel):
 
     def _setup_bridges(self):
         """Register the application-publication render bridge."""
-        if self._publication_port is not None:
-            self._create_bridge(
-                cast(Any, self._publication_port),
-                APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                self._on_application_view_publication_changed,
-            )
-            return
+        self._create_bridge(
+            cast(Any, self._publication_port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
 
     def rebind_application_publication_port(
         self,
@@ -208,29 +207,10 @@ class DatasetPanel(BasePanel):
         self._last_application_revision = publication.revision
 
     def _read_application_publication(self) -> ApplicationViewPublication | None:
-        pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision > self._last_application_revision:
-            self._application_view_publication = pending
-            return pending
-        port = self._publication_port
-        if port is None:
-            return get_application_view_publication(self)
-        try:
-            publication = port.get_view_publication()
-        except Exception:
-            logger.error(
-                "Dataset application publication is unavailable.",
-                exc_info=True,
-            )
-            self._application_view_publication = None
-            return None
-        if not is_valid_application_view_publication(publication):
-            self._application_view_publication = None
-            return None
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision >= self._last_application_revision:
-            self._application_view_publication = typed_publication
-        return self._application_view_publication
+        return self._read_panel_publication(
+            self._publication_port,
+            fallback=lambda: get_application_view_publication(self),
+        )
 
     def cleanup(self) -> None:
         """Cancel queued publication work before releasing observer bridges."""
@@ -435,12 +415,9 @@ class DatasetPanel(BasePanel):
         del args, kwargs
         if self._update_panel_content() is False:
             return False
-        if self._application_render_ledger.render_in_progress:
-            return True
-        publication = self._application_view_publication
-        if publication is not None:
-            return self._application_render_ledger.record_rendered(publication)
-        return True
+        return self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def _update_panel_content(self) -> bool:
         """Refresh the sidebar and table from committed application truth."""
@@ -519,8 +496,8 @@ class DatasetPanel(BasePanel):
         )
         self.table.setProperty("eventLabels", event_labels)
         self.table.setProperty("publicationGeneration", render_generation)
-        metadata_capability = publication.effective_capabilities.get(
-            CommandName.UPDATE_METADATA
+        metadata_capability = published_capability(
+            publication, CommandName.UPDATE_METADATA
         )
         self._table_metadata_capability = metadata_capability
         metadata_editable = (
@@ -896,16 +873,8 @@ class DatasetPanel(BasePanel):
             )
             return
 
-        if selection.publication_generation is None:
-            show_warning(
-                self,
-                "Metadata blocked",
-                _METADATA_AVAILABILITY_UNAVAILABLE,
-            )
-            self.update_panel()
-            return
         metadata_capability = self._table_metadata_capability
-        if metadata_capability is None:
+        if selection.publication_generation is None or metadata_capability is None:
             show_warning(
                 self,
                 "Metadata blocked",
@@ -913,7 +882,7 @@ class DatasetPanel(BasePanel):
             )
             self.update_panel()
             return
-        if metadata_capability is not None and not metadata_capability.enabled:
+        if not metadata_capability.enabled:
             show_warning(
                 self,
                 "Metadata blocked",
@@ -933,51 +902,28 @@ class DatasetPanel(BasePanel):
         if resolved_rows is None or len(resolved_rows) != 1:
             return
         resolved_row = resolved_rows[0]
-        expected_generation = selection.publication_generation
-
-        if col == 1:  # Subject
-            result = execute_application_command(
+        command = (
+            UpdateMetadataCommand(index=resolved_row, subject=new_value)
+            if col == 1
+            else UpdateMetadataCommand(index=resolved_row, session=new_value)
+        )
+        result = execute_application_command(
+            self,
+            command,
+            expected_publication_generation=selection.publication_generation,
+        )
+        if result is None:
+            show_warning(
                 self,
-                UpdateMetadataCommand(index=resolved_row, subject=new_value),
-                expected_publication_generation=expected_generation,
+                "Metadata blocked",
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
-            if result is None:
-                show_warning(
-                    self,
-                    "Metadata blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                self._restore_rejected_metadata_edit()
-                return
-            if result.failed:
-                title = (
-                    "Refresh Dataset and Edit Again"
-                    if is_stale_publication_result(result)
-                    else "Metadata blocked"
-                )
-                show_warning(self, title, result.message)
-                self._restore_rejected_metadata_edit()
-                return
-        elif col == 2:  # Session
-            result = execute_application_command(
-                self,
-                UpdateMetadataCommand(index=resolved_row, session=new_value),
-                expected_publication_generation=expected_generation,
+            self._restore_rejected_metadata_edit()
+        elif result.failed:
+            title = (
+                "Refresh Dataset and Edit Again"
+                if is_stale_publication_result(result)
+                else "Metadata blocked"
             )
-            if result is None:
-                show_warning(
-                    self,
-                    "Metadata blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                self._restore_rejected_metadata_edit()
-                return
-            if result.failed:
-                title = (
-                    "Refresh Dataset and Edit Again"
-                    if is_stale_publication_result(result)
-                    else "Metadata blocked"
-                )
-                show_warning(self, title, result.message)
-                self._restore_rejected_metadata_edit()
-                return
+            show_warning(self, title, result.message)
+            self._restore_rejected_metadata_edit()

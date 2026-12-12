@@ -6,10 +6,12 @@ from collections import Counter
 
 import pytest
 
-from scripts.dev import run_stable_assistant_model_eval as runner
+from scripts.validation import run_stable_assistant_model_eval as runner
+from XBrainLab.llm.tools import tool_catalog
 
 MANIFEST = (
-    runner.ROOT / "scripts/dev/stable_assistant_english_generalization_cases_v1.json"
+    runner.ROOT
+    / "scripts/validation/stable_assistant_english_generalization_cases_v1.json"
 )
 FROZEN_SHA256 = "74f24fe9d8e7c17db5ee2abdafdd41b42f2a2ce6d92ffb75487eb585b9835d2b"
 CASES = json.loads(MANIFEST.read_text(encoding="utf-8"))["cases"]
@@ -34,7 +36,7 @@ def test_six_case_freeze_remains_separate_from_fixed_twenty():
 
 @pytest.mark.parametrize("row", CASES, ids=lambda row: row["id"])
 def test_frozen_oracle_matches_required_fields_and_current_input(row):
-    tool = runner.target_tool_registry().get_tool(row["requested_tool"])
+    tool = tool_catalog().get(row["requested_tool"])
     assert tool is not None
     provided = row["provided_parameters"]
     assert set(tool.parameters["required"]) - set(provided) == set(
@@ -56,9 +58,7 @@ def test_frozen_oracle_matches_required_fields_and_current_input(row):
         response = json.dumps(
             {"tool_name": row["tool_name"], "parameters": row["parameters"]}
         )
-        assert runner.score_model_response(
-            case, response, runner.target_tool_registry()
-        ).passed
+        assert runner.score_model_response(case, response, tool_catalog()).passed
         assert row["parameters"] == provided
     else:
         assert row["tool_name"] == "respond_to_user"

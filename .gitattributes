@@ -1,0 +1,5 @@
+# The Assistant scorer verifies the exact bytes of its case banks and RAG corpus.
+scripts/validation/stable_assistant_*cases*.json text eol=lf
+scripts/validation/rag_*probes.json text eol=lf
+tests/unit/llm/rag/retrieval_admission_cases_v*.json text eol=lf
+XBrainLab/llm/rag/data/gold_set.json text eol=lf

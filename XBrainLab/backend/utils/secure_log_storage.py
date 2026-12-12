@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from pathlib import Path
 
 from XBrainLab.backend.utils.public_diagnostics import (
@@ -49,16 +50,7 @@ def prepare_secure_log_directory(log_dir: str) -> None:
         | getattr(os, "O_NOFOLLOW", 0),
     )
     try:
-        os.fchmod(descriptor, _OWNER_DIRECTORY_MODE)
-        status = os.fstat(descriptor)
-        if (
-            stat.S_IMODE(status.st_mode) != _OWNER_DIRECTORY_MODE
-            or status.st_uid != os.geteuid()
-        ):
-            raise OSError(
-                "Log directory does not enforce owner-only access; "
-                "file logging is unavailable."
-            )
+        _secure_posix_descriptor(descriptor, _OWNER_DIRECTORY_MODE, "directory")
     finally:
         os.close(descriptor)
 
@@ -157,8 +149,7 @@ def open_regular_log_descriptor(log_file: str, flags: int) -> int:
         if os.name == "nt":
             secure_private_windows_file_descriptor(descriptor)
         else:
-            os.fchmod(descriptor, _OWNER_READ_WRITE)
-            _require_owner_only_descriptor(descriptor)
+            _secure_posix_descriptor(descriptor, _OWNER_READ_WRITE, "file")
     except Exception:
         os.close(descriptor)
         raise
@@ -264,14 +255,15 @@ def _require_regular_unlinked_status(status: os.stat_result) -> None:
         raise OSError("Log path must be a regular file without links.")
 
 
-def _require_owner_only_descriptor(descriptor: int) -> None:
+def _secure_posix_descriptor(descriptor: int, mode: int, kind: str) -> None:
+    if sys.platform == "win32":
+        raise OSError("Windows log storage requires an owner-only ACL.")
+    os.fchmod(descriptor, mode)
     status = os.fstat(descriptor)
-    if (
-        stat.S_IMODE(status.st_mode) != _OWNER_READ_WRITE
-        or status.st_uid != os.geteuid()
-    ):
+    if stat.S_IMODE(status.st_mode) != mode or status.st_uid != os.geteuid():
         raise OSError(
-            "Log file does not enforce owner-only access; file logging is unavailable."
+            f"Log {kind} does not enforce owner-only access; "
+            "file logging is unavailable."
         )
 
 

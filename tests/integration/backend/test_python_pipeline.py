@@ -41,6 +41,56 @@ def labeled_session(tmp_path):
         session.close()
 
 
+def test_training_preview_measures_the_model_with_the_recordings_channel_info(
+    labeled_session,
+):
+    import torch
+
+    from XBrainLab.backend.application.resource_guard import (
+        TrainingResourcePreviewRequest,
+    )
+
+    service = get_application_service(labeled_session.study)
+    result = service.execute(
+        ApplyMontageCommand(
+            channels=["EEG0", "EEG1", "EEG2", "EEG3"],
+            positions=[
+                (0.03, 0, 0.08),
+                (-0.03, 0, 0.08),
+                (0, 0.03, 0.08),
+                (0, -0.03, 0.08),
+            ],
+        )
+    )
+    assert result.success, result.message
+    labeled_session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1)
+    model_name = "legacy.braindecode.dgcnn"
+    inputs = service.get_training_model_signal_context()
+    assert inputs is not None
+    model = service.training_commands.build_model_holder(
+        model_name, {}, signal_context=inputs
+    ).get_model(inputs)
+    with torch.no_grad():
+        assert model(torch.zeros(2, inputs["channels"], inputs["samples"])).shape == (
+            2,
+            2,
+        )
+
+    preview = service.get_training_resource_preview(
+        TrainingResourcePreviewRequest(
+            request_generation=1,
+            publication_generation=service.get_view_publication().generation,
+            model_name=model_name,
+            model_params={},
+            device="cuda",
+            batch_size=2,
+            optimizer="Adam",
+        )
+    )
+    assert preview.model_parameter_estimate_source == "instantiated"
+    assert preview.model_parameter_estimate_reliable
+
+
 def test_epoch_and_split_use_reviewed_names_and_backend_rules(labeled_session):
     session = labeled_session
     service = get_application_service(session.study)
@@ -90,6 +140,7 @@ def test_completed_script_updates_evaluation_and_saliency_in_the_same_window(
     qtbot.addWidget(window)
     window.show()
     window.script_btn.click()
+    qtbot.waitUntil(lambda: window._python_script_run.dialog is not None)
     dialog = window._python_script_run.dialog
     workflow = [
         'session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1.5)',
@@ -152,10 +203,12 @@ def test_desktop_split_script_recreates_verified_membership(
     from XBrainLab.backend.application.commands import SaveDatasetSplitCommand
     from XBrainLab.backend.application.dataset_split_preview import (
         DatasetSplitPreviewRequest,
+    )
+    from XBrainLab.backend.splitting.specification import (
         DatasetSplitRule,
         DatasetSplitSpecification,
     )
-    from XBrainLab.script_execution import build_script_session
+    from XBrainLab.scripting.execution import build_script_session
 
     session = labeled_session
     session.create_epochs(event_names=["left", "right"], start_s=0, end_s=1)
@@ -204,7 +257,7 @@ def test_desktop_split_script_recreates_verified_membership(
 @pytest.mark.parametrize("operation", list(PreprocessOperation))
 def test_every_preprocess_operation_has_a_replay_path(labeled_session, operation):
     """Exercise each backend operation, including the desktop's montage approval path."""
-    from XBrainLab.script_execution import build_script_session
+    from XBrainLab.scripting.execution import build_script_session
 
     service = get_application_service(labeled_session.study)
     if operation is PreprocessOperation.SET_MONTAGE:

@@ -10,7 +10,7 @@ from XBrainLab.backend.application.bids_montage_coordinator import (
 )
 from XBrainLab.backend.application.commands import ResetPreprocessCommand
 from XBrainLab.backend.application.runtime import get_application_service
-from XBrainLab.script_execution import build_script_session
+from XBrainLab.scripting.execution import build_script_session
 
 
 def _bids_layout_files(tmp_path):

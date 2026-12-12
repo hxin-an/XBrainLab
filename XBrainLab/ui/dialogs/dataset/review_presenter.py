@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.load_data.metadata import RECORDING_ENTITIES
+
 ReviewRow = tuple[str, str, str, str]
 
 
@@ -41,15 +43,12 @@ def is_optional_metadata_review_row(row: ReviewRow) -> bool:
     if not is_metadata_review_row(row):
         return False
     fields = metadata_fields_in_review_rows([row])
-    return bool(fields) and fields <= {"session", "task", "run"}
+    return bool(fields) and "subject" not in fields
 
 
 def metadata_review_action_row(rows: list[ReviewRow]) -> ReviewRow:
-    fields = [
-        field for field in ("subject",) if field in metadata_fields_in_review_rows(rows)
-    ]
-    if fields:
-        impact = "Required fields need review: " + ", ".join(fields) + "."
+    if "subject" in metadata_fields_in_review_rows(rows):
+        impact = "Required fields need review: subject."
     else:
         impact = "Metadata choices need review."
     files = review_group_files(rows)
@@ -67,7 +66,7 @@ def metadata_fields_in_review_rows(rows: list[ReviewRow]) -> set[str]:
     text = " ".join(" ".join(row) for row in rows).lower()
     return {
         field
-        for field in ("subject", "session", "task", "run")
+        for field in RECORDING_ENTITIES
         if re.search(rf"\b{re.escape(field)}\b", text)
     }
 

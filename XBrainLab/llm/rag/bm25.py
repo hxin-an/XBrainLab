@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .config import RAGConfig
-from .example_policy import example_search_text
+from .example_policy import example_search_text, gold_set_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -97,22 +97,15 @@ class BM25Index:
             data = json.load(f)
 
         for item in data:
-            content = item.get("input", "")
-            if not content:
-                continue
-            doc_id = str(item.get("id", len(self._docs)))
-            metadata = {
-                "id": item.get("id"),
-                "category": item.get("category"),
-                "proposal": json.dumps(item.get("expected_proposal")),
-                "source_text": content,
-            }
-            if "prior_turn" in item:
+            metadata = gold_set_metadata(item)
+            if metadata is None:
                 continue
             search_text = example_search_text(metadata)
             if not search_text:
                 continue
-            self.add_document(doc_id, search_text, metadata)
+            self.add_document(
+                str(item.get("id", len(self._docs))), search_text, metadata
+            )
 
         logger.info("BM25 index built: %d documents", self.doc_count)
 

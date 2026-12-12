@@ -6,6 +6,7 @@ import contextlib
 import math
 import warnings
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Protocol, cast
@@ -13,7 +14,7 @@ from typing import Any, Protocol, cast
 import mne
 import numpy as np
 
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.utils import validate_type
 
 _MNE_EXCLUDED_CLASS_PREFIXES = ("bad", "edge")
@@ -394,7 +395,7 @@ def timestamp_row_timing(
 def _normalize_timestamp_rows(
     label_list: list[Any],
     *,
-    event_name_map: dict[Any, str],
+    event_name_map: Mapping[Any, str],
     raw_mne: Any,
 ) -> list[_TimestampRow]:
     sfreq = float(raw_mne.info["sfreq"])
@@ -688,7 +689,7 @@ class EventLoader:
 
     def create_event(
         self,
-        event_name_map: dict[Any, str],
+        event_name_map: Mapping[Any, str],
         selected_event_ids: list[int] | None = None,
     ) -> tuple[np.ndarray | None, dict[str, int] | None]:
         """Create event array and event ID mapping from loaded labels.

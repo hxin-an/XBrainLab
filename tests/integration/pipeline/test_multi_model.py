@@ -19,10 +19,8 @@ def test_reselecting_current_model_in_settings_is_idempotent(test_app, qtbot):
     config.model_name = primary_model
     config.inference_mode = "local"
     config.active_mode = "local"
-    config.local_backend_ready = lambda _model=None: True  # type: ignore[method-assign]
-    config.local_backend_status_message = (  # type: ignore[method-assign]
-        lambda _model=None: "Local runtime ready."
-    )
+    config.has_local_model_cache = lambda _model=None: True  # type: ignore[method-assign]
+    config.missing_local_runtime_packages = list  # type: ignore[method-assign]
 
     with (
         patch("XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner") as MockEngine,

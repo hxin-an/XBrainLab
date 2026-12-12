@@ -1,9 +1,4 @@
-"""Verification layer for validating proposed tool calls.
-
-Provides safety checks between the LLM output parser and the tool
-execution engine, including structure validation and parameter-level
-semantic validation via pluggable strategies.
-"""
+"""Verify model tool calls against the current tool schemas and parameter rules."""
 
 from __future__ import annotations
 
@@ -11,14 +6,9 @@ import logging
 import math
 import re
 import unicodedata
-from abc import ABC, abstractmethod
 from decimal import Decimal, InvalidOperation
 from typing import Any, NamedTuple
 
-from XBrainLab.llm.tools.application_surface import (
-    AuthoritativeConfirmationParameter,
-    start_training_confirmation_truth,
-)
 from XBrainLab.llm.tools.result_contract import redact_public_text
 
 logger = logging.getLogger(__name__)
@@ -179,63 +169,28 @@ def _normalized_method(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.casefold())
 
 
-# ---------------------------------------------------------------------------
-# Validator Strategy interface + built-in strategies
-# ---------------------------------------------------------------------------
+def _verify_bandpass_range(params: dict[str, Any]) -> VerificationResult:
+    low, high = params.get("low_freq"), params.get("high_freq")
+    if low is None or high is None:
+        return VerificationResult(True)
+    try:
+        low, high = float(low), float(high)
+    except (TypeError, ValueError, OverflowError):
+        return VerificationResult(False, "Frequency values must be finite numbers.")
+    if not math.isfinite(low) or not math.isfinite(high):
+        return VerificationResult(False, "Frequency values must be finite numbers.")
+    if low <= 0 or high <= 0:
+        return VerificationResult(
+            False, f"Frequencies must be positive, got low={low}, high={high}"
+        )
+    if low >= high:
+        return VerificationResult(
+            False, f"low_freq ({low}) must be < high_freq ({high})"
+        )
+    return VerificationResult(True)
 
 
-class ValidatorStrategy(ABC):
-    """Abstract base for parameter-level validation strategies."""
-
-    @abstractmethod
-    def validate(self, name: str, params: dict[str, Any]) -> VerificationResult:
-        """Validate parameters for a tool call.
-
-        Args:
-            name: Tool name.
-            params: Tool parameters dict.
-
-        Returns:
-            ``VerificationResult`` with ``is_valid=True`` if OK.
-
-        """
-
-
-class FrequencyRangeValidator(ValidatorStrategy):
-    """Reject bandpass where low_freq >= high_freq or non-positive."""
-
-    def validate(self, name: str, params: dict[str, Any]) -> VerificationResult:
-        if name != "apply_bandpass_filter":
-            return VerificationResult(is_valid=True)
-
-        lo, hi = params.get("low_freq"), params.get("high_freq")
-
-        if lo is not None and hi is not None:
-            try:
-                lo, hi = float(lo), float(hi)
-            except (TypeError, ValueError):
-                return VerificationResult(
-                    is_valid=False,
-                    error_message=(
-                        f"Frequency values must be numeric, got {lo!r} and {hi!r}"
-                    ),
-                )
-            if lo <= 0 or hi <= 0:
-                return VerificationResult(
-                    is_valid=False,
-                    error_message=(
-                        f"Frequencies must be positive, got low={lo}, high={hi}"
-                    ),
-                )
-            if lo >= hi:
-                return VerificationResult(
-                    is_valid=False,
-                    error_message=f"low_freq ({lo}) must be < high_freq ({hi})",
-                )
-        return VerificationResult(is_valid=True)
-
-
-class ToolSchemaValidator(ValidatorStrategy):
+class ToolSchemaValidator:
     """Validate tool parameters against the registered JSON-like schema."""
 
     def __init__(self, tool_schemas: dict[str, dict[str, Any]]):
@@ -281,11 +236,16 @@ class ToolSchemaValidator(ValidatorStrategy):
         param_name: str,
         value: Any,
     ) -> bool:
-        return bool(
-            tool_name == "start_training"
-            and param_name in {"output_directory", "checkpoint_policy"}
-            and isinstance(value, AuthoritativeConfirmationParameter)
+        if tool_name != "start_training" or param_name not in {
+            "output_directory",
+            "checkpoint_policy",
+        }:
+            return False
+        from XBrainLab.llm.tools.application_surface import (  # noqa: PLC0415
+            AuthoritativeConfirmationParameter,
         )
+
+        return isinstance(value, AuthoritativeConfirmationParameter)
 
     @staticmethod
     def _validate_required(
@@ -496,18 +456,16 @@ def add_start_training_confirmation_details(
     state: dict[str, Any] | None,
 ) -> None:
     """Replace model-proposed display values with authoritative training state."""
+    from XBrainLab.llm.tools.application_surface import (  # noqa: PLC0415
+        start_training_confirmation_truth,
+    )
+
     truth = start_training_confirmation_truth(state)
     if truth is None:
         return
     params.pop("output_directory", None)
     params.pop("checkpoint_policy", None)
     params.update(truth.as_host_parameters())
-
-
-# Default validators applied to every tool call
-DEFAULT_VALIDATORS: list[ValidatorStrategy] = [
-    FrequencyRangeValidator(),
-]
 
 
 def _json_type_matches(value: Any, expected_type: str) -> bool:
@@ -542,57 +500,12 @@ def _json_enum_matches(value: Any, enum_values: list[Any]) -> bool:
 
 
 class VerificationLayer:
-    """Safety guard between LLM output and tool execution.
+    """Check model output before executing a registered tool."""
 
-    Validates the structure of proposed tool calls and runs pluggable
-    ``ValidatorStrategy`` checks against tool parameters.
+    def __init__(self, *, tool_schemas: dict[str, dict[str, Any]]) -> None:
+        self._schema = ToolSchemaValidator(tool_schemas)
 
-    Attributes:
-        validators: List of ``ValidatorStrategy`` instances to run on
-            each tool call after structure checks pass.
-
-    """
-
-    def __init__(
-        self,
-        validators: list[ValidatorStrategy] | None = None,
-        tool_schemas: dict[str, dict[str, Any]] | None = None,
-    ):
-        """Initializes the VerificationLayer.
-
-        Args:
-            validators: Optional list of ``ValidatorStrategy``
-                instances.  Defaults to :data:`DEFAULT_VALIDATORS`.
-            tool_schemas: Optional registered tool schemas used to validate
-                required fields, JSON-like parameter types, enums, and
-                unknown tool names before execution.
-
-        """
-        self.validators: list[ValidatorStrategy] = []
-        if tool_schemas is not None:
-            self.validators.append(ToolSchemaValidator(tool_schemas))
-        self.validators.extend(
-            validators if validators is not None else list(DEFAULT_VALIDATORS)
-        )
-
-    def verify_tool_call(
-        self,
-        tool_call: tuple[str, dict],
-    ) -> VerificationResult:
-        """Verifies a proposed tool call before execution.
-
-        Checks structural validity (correct tuple format and types), then
-        runs all registered ``ValidatorStrategy`` checks.
-
-        Args:
-            tool_call: A ``(tool_name, parameters)`` tuple representing
-                the proposed tool invocation.
-
-        Returns:
-            A ``VerificationResult`` indicating whether the call is valid.
-
-        """
-        # 1. Structure Check
+    def verify_tool_call(self, tool_call: tuple[str, dict]) -> VerificationResult:
         if not isinstance(tool_call, tuple) or len(tool_call) != 2:
             return VerificationResult(
                 is_valid=False,
@@ -606,19 +519,14 @@ class VerificationLayer:
                 error_message="Tool call elements must be (str, dict)",
             )
 
-        # 2. Parameter Validation Strategies
-        for validator in self.validators:
-            result = validator.validate(name, params)
-            if not result.is_valid:
-                safe_error = redact_public_text(
-                    result.error_message or "Tool parameters did not pass validation."
-                )
-                logger.warning(
-                    "Validator %s rejected %s: %s",
-                    type(validator).__name__,
-                    redact_public_text(name),
-                    redact_public_text(safe_error),
-                )
-                return VerificationResult(False, safe_error)
+        result = self._schema.validate(name, params)
+        if result.is_valid and name == "apply_bandpass_filter":
+            result = _verify_bandpass_range(params)
+        if result.is_valid:
+            return result
 
-        return VerificationResult(is_valid=True)
+        safe_error = redact_public_text(
+            result.error_message or "Tool parameters did not pass validation."
+        )
+        logger.warning("Rejected %s: %s", redact_public_text(name), safe_error)
+        return VerificationResult(False, safe_error)

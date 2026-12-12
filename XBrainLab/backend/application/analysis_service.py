@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypedDict
+from typing import Any
 
 import numpy as np
 
-from ..training_manager import current_post_training_saliency_target
-from ..training_state_contract import PostTrainingSaliencyPhase
+from XBrainLab.backend.evaluation.results import summarize_runs
+
+from ..saliency.policy import normalize_saliency_params
+from ..training.manager import current_post_training_saliency_target
+from ..training.state import PostTrainingSaliencyPhase
 from .capabilities import SALIENCY_TRAINING_ACTIVE_REASON
 from .commands import (
     Command,
@@ -20,43 +23,21 @@ from .errors import PreconditionError
 from .evaluation_render import (
     EvaluationModelSummary,
     EvaluationModelSummaryPreparation,
-    EvaluationPlanIdentity,
-    EvaluationRunIdentity,
     EvaluationSummaryIdentity,
     build_evaluation_cross_fold_choices,
-    build_evaluation_model_summary_result,
     build_prepared_evaluation_model_summary,
     prepare_evaluation_model_summary,
 )
 from .owned_work import owned_work_checkpoint
 from .resource_guard import ResourcePreflightResult
-from .saliency_policy import normalize_saliency_params
-from .saliency_render import build_saliency_cross_fold_choices
+from .results import HandlerResult
+from .saliency_render import visualization_cross_fold_choices
 from .saliency_resource import (
     SaliencyResourceAdmission,
     check_saliency_resource_preflight,
 )
 from .state import ApplicationStateSnapshot
 from .training_runtime import TrainingProjectionReadPort
-
-HandlerResult = str | tuple[str, dict[str, Any]]
-
-
-class _EvaluationRunSummary(TypedDict):
-    identity: dict[str, int]
-    name: str
-    finished: bool
-    evaluation_split: str
-    evaluation_splits: list[str]
-
-
-class _EvaluationPlanSummary(TypedDict):
-    identity: dict[str, int]
-    name: str
-    run_count: int
-    finished_run_count: int
-    evaluation_splits: list[str]
-    runs: list[_EvaluationRunSummary]
 
 
 def _strict_saliency_params_equal(left: Any, right: Any) -> bool:
@@ -92,33 +73,19 @@ class AnalysisCommandService:
     def handle_evaluate(self, command: Command) -> HandlerResult:
         if not isinstance(command, EvaluateCommand):
             raise TypeError("Invalid command for evaluate")
-        result, _plans = self._build_evaluation_catalog(command)
-        if command.summary_identity is None:
-            return result
-        model_summary = build_evaluation_model_summary_result(
-            self.training_runtime,
-            command.summary_identity,
-        )
-        return self.complete_prepared_evaluate(result, command, model_summary)
+        return self._build_evaluation_catalog(command, self._evaluation_plans())
+
+    def _evaluation_plans(self) -> list[Any]:
+        owned_work_checkpoint("Reading evaluation plans")
+        plans = list(self.training_runtime.training_plan_holders())
+        owned_work_checkpoint("Evaluation plans ready")
+        return plans
 
     def prepare_evaluate(
-        self,
-        command: Command,
-    ) -> tuple[
-        tuple[str, dict[str, Any]],
-        EvaluationModelSummaryPreparation | None,
-    ]:
-        """Capture an Evaluation catalog and lightweight summary target."""
-        if not isinstance(command, EvaluateCommand):
-            raise TypeError("Invalid command for evaluate")
-        result, plans = self._build_evaluation_catalog(command)
-        if command.summary_identity is None:
-            return result, None
-        preparation = prepare_evaluation_model_summary(
-            plans,
-            command.summary_identity,
-        )
-        return result, preparation
+        self, identity: EvaluationSummaryIdentity
+    ) -> EvaluationModelSummaryPreparation:
+        """Capture the selected model before releasing the command lock."""
+        return prepare_evaluation_model_summary(self._evaluation_plans(), identity)
 
     def revalidate_prepared_evaluate(
         self,
@@ -126,13 +93,13 @@ class AnalysisCommandService:
         preparation: EvaluationModelSummaryPreparation,
     ) -> tuple[str, dict[str, Any]] | None:
         """Return the fresh catalog only while the exact summary target remains."""
+        plans = self._evaluation_plans()
         try:
-            result, current = self.prepare_evaluate(command)
+            current = prepare_evaluation_model_summary(plans, preparation.identity)
         except (IndexError, PreconditionError):
             return None
         if (
-            current is None
-            or current.selected_plan is not preparation.selected_plan
+            current.selected_plan is not preparation.selected_plan
             or current.selected_run is not preparation.selected_run
             or current.dataset is not preparation.dataset
             or current.model_instance is not preparation.model_instance
@@ -140,7 +107,7 @@ class AnalysisCommandService:
             or current.terminal != preparation.terminal
         ):
             return None
-        return result
+        return self._build_evaluation_catalog(command, plans)
 
     @staticmethod
     def build_prepared_model_summary(
@@ -176,69 +143,12 @@ class AnalysisCommandService:
     def _build_evaluation_catalog(
         self,
         command: EvaluateCommand,
-    ) -> tuple[tuple[str, dict[str, Any]], list[Any]]:
-        """Build the lightweight Evaluation catalog without model inspection."""
-        owned_work_checkpoint("Reading evaluation plans")
-        plans = list(self.training_runtime.training_plan_holders())
-        owned_work_checkpoint("Evaluation plans ready")
-        summaries: list[_EvaluationPlanSummary] = []
-        evaluation_splits: set[str] = set()
-        for plan_idx, plan in enumerate(plans):
-            owned_work_checkpoint(
-                f"Reading evaluation plan {plan_idx + 1} of {len(plans)}",
-                completed=plan_idx,
-                total=len(plans),
-            )
-            runs = self._safe_plan_runs(plan)
-            finished = []
-            run_summaries: list[_EvaluationRunSummary] = []
-            for run_index, run in enumerate(runs):
-                owned_work_checkpoint(
-                    (f"Reading evaluation run {run_index + 1} of {len(runs)}"),
-                    completed=run_index,
-                    total=len(runs),
-                )
-                run_finished = self._run_finished(run)
-                if run_finished:
-                    finished.append(run)
-                run_summaries.append(
-                    {
-                        "identity": EvaluationRunIdentity(
-                            plan=EvaluationPlanIdentity(plan_index=plan_idx),
-                            run_index=run_index,
-                        ).to_dict(),
-                        "name": self._safe_run_name(run, run_index),
-                        "finished": run_finished,
-                        "evaluation_split": str(
-                            getattr(
-                                run.get_eval_record(),
-                                "evaluation_split",
-                                None,
-                            )
-                            or "unknown"
-                        ),
-                        "evaluation_splits": self._run_evaluation_splits(run),
-                    }
-                )
-            plan_evaluation_splits = self._evaluation_splits(finished)
-            evaluation_splits.update(plan_evaluation_splits)
-            plan_identity = EvaluationPlanIdentity(plan_index=plan_idx)
-            summaries.append(
-                {
-                    "identity": plan_identity.to_dict(),
-                    "name": self._safe_plan_name(plan, plan_idx),
-                    "run_count": len(runs),
-                    "finished_run_count": len(finished),
-                    "evaluation_splits": plan_evaluation_splits,
-                    "runs": run_summaries,
-                }
-            )
-            owned_work_checkpoint(
-                f"Evaluation plan {plan_idx + 1} ready",
-                completed=plan_idx + 1,
-                total=len(plans),
-            )
-        finished_total = sum(item["finished_run_count"] for item in summaries)
+        plans: list[Any],
+    ) -> tuple[str, dict[str, Any]]:
+        """Build the display catalog from a single set of training plans."""
+        summaries, evaluation_splits, finished_total = summarize_runs(
+            plans, owned_work_checkpoint
+        )
         message = (
             "Evaluation summary ready."
             if finished_total
@@ -258,20 +168,12 @@ class AnalysisCommandService:
                 for choice in build_evaluation_cross_fold_choices(plans)
             ],
         }
-        if command.summary_identity is not None and not isinstance(
-            command.summary_identity,
-            EvaluationSummaryIdentity,
-        ):
-            raise TypeError(
-                "EvaluateCommand.summary_identity must be an EvaluationSummaryIdentity"
-            )
-        return (message, diagnostics), plans
+        return message, diagnostics
 
     def handle_visualize(self, command: Command) -> HandlerResult:
         if not isinstance(command, VisualizeCommand):
             raise TypeError("Invalid command for visualize")
         state = self._get_state()
-        trainers = self._call_list(self.visualization.get_trainers)
         available_views = []
         blocked_views: dict[str, list[str]] = {}
         if state.epoch.available:
@@ -315,23 +217,14 @@ class AnalysisCommandService:
             if available_views
             else "No visualization views are ready yet."
         )
-        holders = tuple(self.training_runtime.training_plan_holders())
-        saliency_cross_fold_choices = build_saliency_cross_fold_choices(holders)
-        saliency_choice_members = {
-            tuple(
-                (member.plan.plan_index, member.run_index)
-                for member in choice.identity.members
-            )
-            for choice in saliency_cross_fold_choices
-        }
+        holders = self.training_runtime.training_plan_holders()
+        saliency_cross_fold_choices = []
         evaluation_cross_fold_choices = []
-        for choice in build_evaluation_cross_fold_choices(holders):
-            payload = choice.to_dict()
-            members = tuple(
-                (member.plan.plan_index, member.run_index)
-                for member in choice.identity.members
-            )
-            available = members in saliency_choice_members
+        for evaluation, saliency in visualization_cross_fold_choices(holders):
+            if saliency is not None:
+                saliency_cross_fold_choices.append(saliency.to_dict())
+            available = saliency is not None
+            payload = evaluation.to_dict()
             payload["saliency_available"] = available
             payload["saliency_reason"] = (
                 ""
@@ -347,7 +240,7 @@ class AnalysisCommandService:
             "available_views": available_views,
             "blocked_views": blocked_views,
             "plot_views_available": plot_views_available,
-            "trainer_count": len(trainers),
+            "trainer_count": len(holders),
             "channel_count": state.visualization.channel_count,
             "montage_available": state.visualization.montage_available,
             "montage_source": state.visualization.montage_source,
@@ -359,9 +252,7 @@ class AnalysisCommandService:
             ),
             "saliency_configured": state.visualization.saliency_configured,
             "saliency_available": state.visualization.saliency_available,
-            "saliency_cross_fold_choices": [
-                choice.to_dict() for choice in saliency_cross_fold_choices
-            ],
+            "saliency_cross_fold_choices": saliency_cross_fold_choices,
             "evaluation_cross_fold_choices": evaluation_cross_fold_choices,
         }
         return (
@@ -563,47 +454,6 @@ class AnalysisCommandService:
             identities.add(id(dataset))
             datasets.append(dataset)
         return tuple(datasets)
-
-    @staticmethod
-    def _call_list(call: Callable[[], Any]) -> list[Any]:
-        value = call()
-        return list(value) if value is not None else []
-
-    @staticmethod
-    def _safe_plan_runs(plan: Any) -> list[Any]:
-        return list(plan.get_plans())
-
-    @staticmethod
-    def _safe_plan_name(plan: Any, idx: int) -> str:
-        try:
-            return str(plan.get_name())
-        except Exception:
-            return f"Plan {idx + 1}"
-
-    @staticmethod
-    def _safe_run_name(run: Any, idx: int) -> str:
-        try:
-            return str(run.get_name())
-        except Exception:
-            return f"Repeat-{idx}"
-
-    @staticmethod
-    def _run_finished(run: Any) -> bool:
-        return bool(run.is_finished())
-
-    @staticmethod
-    def _evaluation_splits(runs: list[Any]) -> list[str]:
-        """Return every saved prediction split across completed runs."""
-        splits = {
-            split
-            for run in runs
-            for split in AnalysisCommandService._run_evaluation_splits(run)
-        }
-        return sorted(splits)
-
-    @staticmethod
-    def _run_evaluation_splits(run: Any) -> list[str]:
-        return list(run.get_available_evaluation_splits())
 
     @classmethod
     def _json_safe(cls, value: Any) -> Any:

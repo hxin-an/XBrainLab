@@ -24,6 +24,18 @@ def _run_import_probe(code: str) -> str:
     return result.stdout
 
 
+def test_public_session_import_is_headless() -> None:
+    _run_import_probe(
+        """
+        import sys
+        from XBrainLab import Session
+
+        desktop = {"PyQt6", "PySide6", "XBrainLab.ui", "XBrainLab.llm"}
+        assert desktop.isdisjoint(sys.modules), desktop.intersection(sys.modules)
+        """
+    )
+
+
 def test_application_package_root_is_contract_light() -> None:
     """Importing command contracts must not load runtime/training stacks."""
     output = _run_import_probe(
@@ -67,7 +79,12 @@ def test_application_package_root_is_contract_light() -> None:
         loaded = sorted(
             module
             for module in sys.modules
-            if any(module == root or module.startswith(root + ".") for root in bad_roots)
+            if module not in {
+                "XBrainLab.backend.training",
+                "XBrainLab.backend.training.input_contract",
+                "XBrainLab.backend.training.state",
+            }
+            and any(module == root or module.startswith(root + ".") for root in bad_roots)
         )
         assert not loaded, loaded
         print("PASS")
@@ -176,7 +193,7 @@ def test_dataset_state_import_does_not_load_io_or_preprocessor_stack() -> None:
             "XBrainLab.backend.preprocessor",
         )
 
-        import XBrainLab.backend.services.dataset_state_service
+        import XBrainLab.backend.dataset.state
 
         loaded = sorted(
             module
@@ -188,3 +205,26 @@ def test_dataset_state_import_does_not_load_io_or_preprocessor_stack() -> None:
         """,
     )
     assert "PASS" in output
+
+
+def test_public_domain_packages_are_light_until_their_exports_are_requested() -> None:
+    _run_import_probe(
+        """
+        import sys
+        from XBrainLab.backend import dataset, load_data, preprocessor, training
+
+        assert {"mne", "numpy", "torch"}.isdisjoint(sys.modules)
+        from XBrainLab.backend.dataset import DatasetGenerator, Epochs
+        from XBrainLab.backend.load_data import Raw
+        from XBrainLab.backend.preprocessor import Filtering
+        from XBrainLab.backend.training import Trainer
+        from XBrainLab.backend.dataset.recording import Raw as Recording
+        from XBrainLab.backend.splitting.allocation import DatasetGenerator as Generator
+
+        assert Raw is Recording
+        assert DatasetGenerator is Generator
+        for package in (dataset, load_data, preprocessor, training):
+            for name in package.__all__:
+                assert getattr(package, name).__name__ == name
+        """
+    )

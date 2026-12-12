@@ -31,16 +31,16 @@ from XBrainLab.backend.application.commands import (
     TrainCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.application.data_interpretation_recipe import ImportRecipe
 from XBrainLab.backend.application.resource_guard import (
     ResourceConfirmationRequiredError,
     ResourcePreflightResult,
 )
 from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.dataset import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.load_data.recipe import ImportRecipe
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.training.trainer import Trainer
 
 
 @dataclass(frozen=True)
@@ -124,7 +124,7 @@ def _install_minimal_training_epoch(service: ApplicationService) -> None:
         )
         for index in range(len(labels))
     )
-    service.study.epoch_data = epoch
+    service.study.data_manager.epoch_data = epoch
     service.get_state()
 
 

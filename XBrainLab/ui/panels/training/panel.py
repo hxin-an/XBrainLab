@@ -1,6 +1,5 @@
 """Training panel for configuring, running, and monitoring model training."""
 
-from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import cast
@@ -28,7 +27,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
 )
 from XBrainLab.backend.training.record.key import RecordKey, TrainRecordKey
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingTerminalOutcome,
 )
@@ -36,11 +35,12 @@ from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     TRAINING_PROGRESS_UPDATED_EVENT,
-    TrainingActionPort,
-    TrainingPublicationPort,
+    ApplicationCommandPort,
+    ApplicationViewPublicationPort,
     TrainingQueryPort,
     TrainingTransientProgressPort,
     application_ui_runtime,
+    published_capability,
     training_transient_ui_port,
 )
 from XBrainLab.ui.application_publication_renderer import (
@@ -77,6 +77,7 @@ class _TrainingPublicationSignature:
     training_missing_requirements: tuple[str, ...]
     training_history_signature: tuple[tuple[object, ...], ...] | None
     train_capability: CommandCapability | None
+    clear_capability: CommandCapability | None
 
 
 class TrainingPanel(BasePanel):
@@ -105,8 +106,8 @@ class TrainingPanel(BasePanel):
         parent=None,
         *,
         query_port: TrainingQueryPort | None = None,
-        publication_port: TrainingPublicationPort | None = None,
-        action_port: TrainingActionPort | None = None,
+        publication_port: ApplicationViewPublicationPort | None = None,
+        action_port: ApplicationCommandPort | None = None,
         transient_port: TrainingTransientProgressPort | None = None,
     ):
         """Initialize the training panel.
@@ -172,18 +173,16 @@ class TrainingPanel(BasePanel):
 
     def _setup_bridges(self):
         """Register Qt observer bridges for training and dataset events."""
-        if self._publication_port is not None:
-            self._create_bridge(
-                cast(Observable, self._publication_port),
-                APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-                self._on_application_view_publication_changed,
-            )
-        if self._transient_port is not None:
-            self._create_bridge(
-                cast(Observable, self._transient_port),
-                TRAINING_PROGRESS_UPDATED_EVENT,
-                self._on_training_updated,
-            )
+        self._create_bridge(
+            cast("Observable | None", self._publication_port),
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            self._on_application_view_publication_changed,
+        )
+        self._create_bridge(
+            cast("Observable | None", self._transient_port),
+            TRAINING_PROGRESS_UPDATED_EVENT,
+            self._on_training_updated,
+        )
 
     def _on_application_view_publication_changed(
         self,
@@ -229,9 +228,6 @@ class TrainingPanel(BasePanel):
         state = publication.state
         training = state.training
         boundary = publication.training_boundary
-        train_capability = publication.effective_capabilities.capabilities.get(
-            CommandName.TRAIN.value
-        )
         return _TrainingPublicationSignature(
             usable=publication.usable,
             state_reliable=state.state_reliable,
@@ -250,7 +246,10 @@ class TrainingPanel(BasePanel):
             training_history_signature=TrainingPanel._training_history_signature(
                 publication.training_history
             ),
-            train_capability=train_capability,
+            train_capability=published_capability(publication, CommandName.TRAIN),
+            clear_capability=published_capability(
+                publication, CommandName.CLEAR_TRAINING_HISTORY
+            ),
         )
 
     @classmethod
@@ -291,31 +290,6 @@ class TrainingPanel(BasePanel):
                 )
             )
         return tuple(signatures)
-
-    def _read_application_publication(self) -> ApplicationViewPublication | None:
-        pending = self._application_render_ledger.pending_publication
-        if pending is not None and pending.revision > self._last_application_revision:
-            self._application_view_publication = pending
-            return pending
-        port = self._publication_port
-        if port is None:
-            return None
-        try:
-            publication = port.get_view_publication()
-        except Exception:
-            logger.error(
-                "Training application publication is unavailable.",
-                exc_info=True,
-            )
-            self._application_view_publication = None
-            return None
-        if not is_valid_application_view_publication(publication):
-            self._application_view_publication = None
-            return None
-        typed_publication = cast(ApplicationViewPublication, publication)
-        if typed_publication.revision >= self._last_application_revision:
-            self._application_view_publication = typed_publication
-        return self._application_view_publication
 
     def _render_training_publication(
         self,
@@ -654,18 +628,11 @@ class TrainingPanel(BasePanel):
         if message not in self.log_text.toPlainText():
             self.log_text.append(message)
 
-    def reconcile_training_terminal_outcome(self) -> bool:
-        """Re-read a terminal outcome after async command publication."""
-        return self.training_finished(
-            refresh_ready=False,
-            report_unverified=False,
-        )
-
     def _training_terminal_outcome(
         self,
     ) -> tuple[TrainingOutcomeState | None, str | None]:
         """Read the backend's typed terminal outcome without inferring from copy."""
-        publication = self._read_application_publication()
+        publication = self._read_panel_publication(self._publication_port)
         if publication is None or not publication.usable:
             return None, None
         outcome = publication.state.training.terminal_outcome
@@ -678,43 +645,21 @@ class TrainingPanel(BasePanel):
     def update_panel(self, *args):
         """Refresh Training and commit a direct render only after success."""
         self._update_panel_content(*args)
-        if self._application_render_ledger.render_in_progress:
-            return
-        publication = self._application_view_publication
-        if publication is not None:
-            self._application_render_ledger.record_rendered(publication)
+        self._application_render_ledger.finish_direct_render(
+            self._application_view_publication
+        )
 
     def _update_panel_content(self, *args):
         """Update state-changing content from committed application truth."""
-        publication = self._read_application_publication()
-        if self._publication_port is not None and (
-            publication is None or not publication.usable
-        ):
-            if hasattr(self, "sidebar"):
-                self.sidebar.check_ready_to_train(publication=None)
-            return
-        if publication is not None:
+        publication = self._read_panel_publication(self._publication_port)
+        if publication is not None and publication.usable:
             self._render_training_publication(publication)
         if hasattr(self, "sidebar"):
             self.sidebar.check_ready_to_train(publication=publication)
-        self.update_loop()
-
-    def refresh_terminal_publication(self) -> None:
-        """Render one accepted terminal generation after observer coalescing."""
-        self.update_panel()
-        if not self.training_completed_shown or not hasattr(self, "sidebar"):
-            return
-        outcome = self._latest_terminal_outcome
-        if outcome is not None:
-            self._ensure_terminal_log_visible(outcome.state, outcome.detail)
-        else:
-            terminal_state, terminal_detail = self._training_terminal_outcome()
-            if terminal_state is not None:
-                self._ensure_terminal_log_visible(
-                    terminal_state,
-                    terminal_detail,
-                )
-        self.sidebar.btn_stop.setEnabled(False)
+        if self._publication_port is None or (
+            publication is not None and publication.usable
+        ):
+            self.update_loop()
 
     def update_loop(self, force_active=False, log_epochs=False):
         """Handle real-time training updates."""
@@ -1066,7 +1011,7 @@ class TrainingPanel(BasePanel):
 
     def _history_for_render(self):
         result: CommandResult | None
-        publication = self._read_application_publication()
+        publication = self._read_panel_publication(self._publication_port)
         if publication is None or not publication.usable:
             self._has_verified_history_render = False
             return None
@@ -1155,37 +1100,9 @@ class TrainingPanel(BasePanel):
         self,
     ) -> dict[str, int | bool]:
         """Return exact backend preview ownership for desktop close accounting."""
-        query_port = self._query_port
-        get_snapshot = getattr(
-            query_port,
-            "training_resource_preview_background_work_snapshot",
-            None,
-        )
-        if not callable(get_snapshot):
+        if self._query_port is None:
             return {"idle": True, "remaining_workers": 0, "alive_workers": 0}
-        try:
-            snapshot = get_snapshot()
-        except Exception:
-            logger.exception("Could not verify Training resource preview cleanup.")
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        if not isinstance(snapshot, Mapping):
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        remaining = snapshot.get("remaining_workers", 0)
-        alive = snapshot.get("alive_workers", 0)
-        if (
-            isinstance(remaining, bool)
-            or not isinstance(remaining, int)
-            or remaining < 0
-            or isinstance(alive, bool)
-            or not isinstance(alive, int)
-            or alive < 0
-        ):
-            return {"idle": False, "remaining_workers": 1, "alive_workers": 0}
-        return {
-            "idle": remaining == 0,
-            "remaining_workers": remaining,
-            "alive_workers": alive,
-        }
+        return self._query_port.training_resource_preview_background_work_snapshot()
 
     def cleanup(self) -> None:
         """Cancel queued publication work and release observer bridges."""

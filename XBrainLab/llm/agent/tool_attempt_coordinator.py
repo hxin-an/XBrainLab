@@ -8,6 +8,7 @@ verification, backend capability, confirmation, and one-action admission.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
@@ -17,9 +18,8 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightContractError,
     ResourcePreflightView,
 )
-from XBrainLab.backend.training_state_contract import TrainingRunIdentity
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.tools.application_surface import (
-    READ_ONLY_TOOLS,
     TOOL_TO_COMMAND,
     CapabilityPolicyUnavailableError,
     ToolAvailability,
@@ -41,7 +41,6 @@ from .confirmation import (
     AgentConfirmationRisk,
     running_training_identity,
 )
-from .execution_policy import HostExecutionPolicy
 from .parser import ToolCommand
 from .verifier import (
     VerificationResult,
@@ -50,6 +49,22 @@ from .verifier import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _needs_confirmation(
+    tool: BaseTool | None, availability: ToolAvailability | None
+) -> bool:
+    if tool is not None and tool.requires_confirmation:
+        return True
+    if availability is None:
+        return False
+    return (
+        availability.requires_confirmation
+        or availability.confirmation_required
+        or availability.long_running
+        or availability.destructive
+        or not availability.can_auto_execute
+    )
 
 
 def _resource_receipt_contract_error(
@@ -126,12 +141,6 @@ class ApplicationToolContextSource:
         return get_application_context(self.study, tool_name)
 
 
-class ToolRegistryView(Protocol):
-    """Registry surface needed by tool-attempt policy."""
-
-    def get_tool(self, name: str) -> BaseTool | None: ...
-
-
 class ToolCallVerifier(Protocol):
     """Schema/semantic verifier surface needed by tool-attempt policy."""
 
@@ -152,15 +161,13 @@ class ToolAttemptCoordinator:
     def __init__(
         self,
         *,
-        registry: ToolRegistryView,
+        registry: Mapping[str, BaseTool],
         verifier: ToolCallVerifier,
         context_source: ToolContextSource,
-        execution_policy: HostExecutionPolicy | None = None,
     ) -> None:
         self._registry = registry
         self._verifier = verifier
         self._context_source = context_source
-        self._execution_policy = execution_policy or HostExecutionPolicy()
 
     def admit_proposal(
         self,
@@ -170,14 +177,10 @@ class ToolAttemptCoordinator:
         cancelled: bool,
     ) -> ToolCommand | None:
         """Admit the parser's single proposal under cancellation and turn limits."""
-        start = self._execution_policy.before_command(
-            execution_count=execution_count,
-            cancelled=cancelled,
-        )
-        if not start.continue_workflow:
+        if cancelled or execution_count >= 1:
             logger.info(
                 "Host policy rejected tool proposal: %s",
-                redact_public_text(start.reason),
+                "cancelled" if cancelled else "tool_cap",
             )
             return None
         tool_name, params = command
@@ -339,12 +342,9 @@ class ToolAttemptCoordinator:
                 result=self.blocked_result(command_name, context),
             )
 
-        tool = self._registry.get_tool(command_name)
+        tool = self._registry.get(command_name)
         params = dict(params)
-        if self._execution_policy.needs_confirmation(
-            context.availability,
-            tool_requires_confirmation=bool(tool and tool.requires_confirmation),
-        ):
+        if _needs_confirmation(tool, context.availability):
             return ToolAttemptDecision(
                 ToolAttemptAction.CONFIRMATION_REQUIRED,
                 command_name,
@@ -405,7 +405,6 @@ class ToolAttemptCoordinator:
                 command_name=(
                     mapped_command.value if mapped_command is not None else None
                 ),
-                read_only=command_name in READ_ONLY_TOOLS,
                 can_auto_execute=False,
             ),
             state=None,
@@ -480,20 +479,13 @@ class ToolAttemptCoordinator:
         if decision.confirmation_kind == "resource_preflight" and receipt is None:
             raise ValueError("Resource confirmation requires an authoritative receipt.")
         context = decision.context
-        requires_command_confirmation = self._execution_policy.needs_confirmation(
-            (
-                context.availability
-                if isinstance(context, ToolAvailabilityContext)
-                else None
-            ),
-            tool_requires_confirmation=bool(
-                decision.tool and decision.tool.requires_confirmation
-            ),
-        )
+        availability = context.availability if context is not None else None
         return self.confirmed_params(
             decision.command_name,
             decision.params,
-            requires_command_confirmation=requires_command_confirmation,
+            requires_command_confirmation=_needs_confirmation(
+                decision.tool, availability
+            ),
             confirmation_kind=decision.confirmation_kind,
             resource_preflight_receipt=receipt,
         )

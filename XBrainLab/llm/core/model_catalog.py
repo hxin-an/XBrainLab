@@ -132,6 +132,8 @@ class DownloadPreflightResult:
     max_total_cache_bytes: int
     available_disk_bytes: int
     cleanup_candidates: tuple[str, ...] = ()
+    # Early preflight failures can precede snapshot inspection.
+    cache_complete: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -293,20 +295,12 @@ _PARTIAL_SUFFIXES = (".incomplete", ".lock", ".partial", ".tmp")
 _MAX_SMALL_MANIFEST_BYTES = 8 * 1024 * 1024
 
 
-def _path_is_within(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
 def _artifact_size(path: Path, *, cache_root: Path) -> int | None:
     """Return a file's size only when its resolved target stays in the cache."""
     try:
         resolved_root = cache_root.resolve(strict=True)
         resolved_path = path.resolve(strict=True)
-        if not _path_is_within(resolved_path, resolved_root):
+        if not resolved_path.is_relative_to(resolved_root):
             return None
         if not resolved_path.is_file():
             return None
@@ -331,7 +325,7 @@ def _tree_has_unsafe_links(root: Path, *, cache_root: Path) -> bool:
             for name in (*directories, *files):
                 candidate = Path(current_root) / name
                 target = candidate.resolve(strict=True)
-                if not _path_is_within(target, resolved_cache):
+                if not target.is_relative_to(resolved_cache):
                     return True
                 # Hub locks truncate and incomplete blobs append. A hardlink
                 # would modify the other name even though resolution stays here.
@@ -383,11 +377,7 @@ def _safe_relative_artifact(root: Path, raw_name: object) -> Path | None:
     if not name or os.path.isabs(name):
         return None
     candidate = root / name
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return None
-    if ".." in Path(name).parts:
+    if not candidate.is_relative_to(root) or ".." in Path(name).parts:
         return None
     return candidate
 
@@ -447,7 +437,7 @@ def _model_artifacts_complete(
         return False
     if (
         not root.is_dir()
-        or not _path_is_within(resolved_root, resolved_cache)
+        or not resolved_root.is_relative_to(resolved_cache)
         or _contains_partial_markers(root)
         or _tree_has_unsafe_links(root, cache_root=cache_root)
     ):
@@ -515,7 +505,7 @@ def _download_policy_error(repo_id: str, cache_dir: str) -> str | None:
         root / ".locks" / hf_model_cache_name(repo_id),
     )
     try:
-        if any(not _path_is_within(path.resolve(), root) for path in candidates):
+        if any(not path.resolve().is_relative_to(root) for path in candidates):
             return "Model cache contains a download path outside its cache boundary."
         for artifact_root in (
             model_root,
@@ -649,6 +639,13 @@ def _directory_size_bytes(
     return total
 
 
+def _model_cache_bytes(cache_dir: str, repo_id: str) -> int:
+    return sum(
+        _directory_size_bytes(Path(path))
+        for path in model_cache_candidates(cache_dir, repo_id)
+    )
+
+
 def cache_usage_bytes(
     cache_dir: str,
     *,
@@ -757,10 +754,7 @@ def inspect_model_download_consumption(
         )
 
     try:
-        model_bytes = sum(
-            _directory_size_bytes(Path(path))
-            for path in model_cache_candidates(cache_dir, repo_id)
-        )
+        model_bytes = _model_cache_bytes(cache_dir, repo_id)
         total_bytes = cache_usage_bytes(cache_dir)
     except CacheInspectionError as exc:
         return _result(
@@ -819,240 +813,145 @@ def plan_model_download(
     max_single_bytes = _bytes_from_gb(max_single_model_gb)
     max_total_bytes = _bytes_from_gb(max_total_cache_gb)
     free_bytes = available_disk_bytes(cache_dir)
+
+    def preflight_failure(
+        message: str,
+        *,
+        current_bytes: int = 0,
+        cleanup: tuple[str, ...] = (),
+        estimate: int = 0,
+    ) -> DownloadPreflightResult:
+        # A failed inspection cannot establish a projected increase.
+        return DownloadPreflightResult(
+            ok=False,
+            model_id=repo_id,
+            message=message,
+            cache_dir=cache_dir,
+            estimated_download_bytes=estimate,
+            current_cache_bytes=current_bytes,
+            projected_cache_bytes=current_bytes,
+            max_single_model_bytes=max_single_bytes,
+            max_total_cache_bytes=max_total_bytes,
+            available_disk_bytes=free_bytes,
+            cleanup_candidates=cleanup,
+        )
+
     try:
         current_bytes = cache_usage_bytes(cache_dir)
         cleanup = tuple(disallowed_cache_candidates(cache_dir))
     except CacheInspectionError:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                "Local model cache usage could not be verified. Check cache "
-                "permissions and try again."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=0,
-            projected_cache_bytes=0,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
+        return preflight_failure(
+            "Local model cache usage could not be verified. Check cache "
+            "permissions and try again."
         )
 
-    if policy_error is not None:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=policy_error,
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
+    if policy_error is not None or spec is None:
+        return preflight_failure(
+            policy_error
+            if policy_error is not None
+            else f"Local model {repo_id} is not in the supported product catalog.",
+            current_bytes=current_bytes,
+            cleanup=cleanup,
         )
 
-    if spec is None:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=f"Local model {repo_id} is not in the supported product catalog.",
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
     estimated_bytes = _bytes_from_gb(spec.estimated_download_gb)
     try:
-        target_cache_bytes = sum(
-            _directory_size_bytes(Path(path))
-            for path in model_cache_candidates(cache_dir, repo_id)
-        )
+        target_cache_bytes = _model_cache_bytes(cache_dir, repo_id)
     except CacheInspectionError:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                f"The cache for {repo_id} could not be verified. Check cache "
-                "permissions and try again."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
+        return preflight_failure(
+            f"The cache for {repo_id} could not be verified. Check cache "
+            "permissions and try again.",
+            current_bytes=current_bytes,
+            cleanup=cleanup,
+            estimate=estimated_bytes,
         )
     cache_complete = model_cache_complete(cache_dir, repo_id)
+    download_bytes = 0 if cache_complete else estimated_bytes
+    projected_bytes = current_bytes + download_bytes
 
-    if target_cache_bytes > max_single_bytes:
+    def inspected_result(ok: bool, message: str) -> DownloadPreflightResult:
         return DownloadPreflightResult(
-            ok=False,
+            ok=ok,
             model_id=repo_id,
-            message=(
-                f"The cache for {repo_id} is larger than the "
-                f"{max_single_model_gb:.2f} GB per-model limit. "
-                "Remove it before installing the model again."
-            ),
+            message=message,
             cache_dir=cache_dir,
-            estimated_download_bytes=0 if cache_complete else estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=(
-                current_bytes if cache_complete else current_bytes + estimated_bytes
-            ),
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
-
-    if current_bytes > max_total_bytes:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                "The local model cache is already above the "
-                f"{max_total_cache_gb:.2f} GB total limit. "
-                "Remove unused model files before continuing."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=0 if cache_complete else estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=(
-                current_bytes if cache_complete else current_bytes + estimated_bytes
-            ),
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
-
-    if cache_complete:
-        return DownloadPreflightResult(
-            ok=True,
-            model_id=repo_id,
-            message=(
-                f"Model {repo_id} is already cached; no download is required. "
-                f"Current cache usage is {format_bytes(current_bytes)}."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
-
-    if free_bytes <= 0:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                "Available disk space could not be verified. Check that the model "
-                "cache drive is available and try again."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes + estimated_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
-
-    if estimated_bytes > max_single_bytes:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                f"Estimated download for {repo_id} is "
-                f"{spec.estimated_download_gb:.2f} GB, "
-                f"above the {max_single_model_gb:.2f} GB per-model limit."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes + estimated_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
-
-    minimum_free_after_download = _bytes_from_gb(MIN_DISK_FREE_AFTER_DOWNLOAD_GB)
-    if estimated_bytes + minimum_free_after_download > free_bytes:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                f"Estimated download for {repo_id} is "
-                f"{spec.estimated_download_gb:.2f} GB, "
-                f"but only {format_bytes(free_bytes)} is available on the cache disk. "
-                f"Keep at least {MIN_DISK_FREE_AFTER_DOWNLOAD_GB:.2f} GB free after "
-                "the download."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes + estimated_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
-
-    projected_bytes = current_bytes + estimated_bytes
-    if projected_bytes > max_total_bytes:
-        cleanup_hint = (
-            " Remove blocked or unused model caches first."
-            if cleanup
-            else " Remove unused model caches first."
-        )
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                f"Downloading {repo_id} would raise local model cache usage to "
-                f"{format_bytes(projected_bytes)}, above the "
-                f"{max_total_cache_gb:.2f} GB total cache limit.{cleanup_hint}"
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=estimated_bytes,
+            estimated_download_bytes=download_bytes,
             current_cache_bytes=current_bytes,
             projected_cache_bytes=projected_bytes,
             max_single_model_bytes=max_single_bytes,
             max_total_cache_bytes=max_total_bytes,
             available_disk_bytes=free_bytes,
             cleanup_candidates=cleanup,
+            cache_complete=cache_complete,
         )
 
-    return DownloadPreflightResult(
-        ok=True,
-        model_id=repo_id,
-        message=(
-            f"Download allowed for {repo_id}: estimated "
-            f"{spec.estimated_download_gb:.2f} GB; "
-            f"projected cache {format_bytes(projected_bytes)}."
-        ),
-        cache_dir=cache_dir,
-        estimated_download_bytes=estimated_bytes,
-        current_cache_bytes=current_bytes,
-        projected_cache_bytes=projected_bytes,
-        max_single_model_bytes=max_single_bytes,
-        max_total_cache_bytes=max_total_bytes,
-        available_disk_bytes=free_bytes,
-        cleanup_candidates=cleanup,
+    if target_cache_bytes > max_single_bytes:
+        return inspected_result(
+            False,
+            f"The cache for {repo_id} is larger than the "
+            f"{max_single_model_gb:.2f} GB per-model limit. "
+            "Remove it before installing the model again.",
+        )
+
+    if current_bytes > max_total_bytes:
+        return inspected_result(
+            False,
+            "The local model cache is already above the "
+            f"{max_total_cache_gb:.2f} GB total limit. "
+            "Remove unused model files before continuing.",
+        )
+
+    if cache_complete:
+        return inspected_result(
+            True,
+            f"Model {repo_id} is already cached; no download is required. "
+            f"Current cache usage is {format_bytes(current_bytes)}.",
+        )
+
+    if free_bytes <= 0:
+        return inspected_result(
+            False,
+            "Available disk space could not be verified. Check that the model "
+            "cache drive is available and try again.",
+        )
+
+    if estimated_bytes > max_single_bytes:
+        return inspected_result(
+            False,
+            f"Estimated download for {repo_id} is "
+            f"{spec.estimated_download_gb:.2f} GB, "
+            f"above the {max_single_model_gb:.2f} GB per-model limit.",
+        )
+
+    minimum_free_after_download = _bytes_from_gb(MIN_DISK_FREE_AFTER_DOWNLOAD_GB)
+    if estimated_bytes + minimum_free_after_download > free_bytes:
+        return inspected_result(
+            False,
+            f"Estimated download for {repo_id} is "
+            f"{spec.estimated_download_gb:.2f} GB, "
+            f"but only {format_bytes(free_bytes)} is available on the cache disk. "
+            f"Keep at least {MIN_DISK_FREE_AFTER_DOWNLOAD_GB:.2f} GB free after "
+            "the download.",
+        )
+
+    if projected_bytes > max_total_bytes:
+        cleanup_hint = (
+            " Remove blocked or unused model caches first."
+            if cleanup
+            else " Remove unused model caches first."
+        )
+        return inspected_result(
+            False,
+            f"Downloading {repo_id} would raise local model cache usage to "
+            f"{format_bytes(projected_bytes)}, above the "
+            f"{max_total_cache_gb:.2f} GB total cache limit.{cleanup_hint}",
+        )
+
+    return inspected_result(
+        True,
+        f"Download allowed for {repo_id}: estimated "
+        f"{spec.estimated_download_gb:.2f} GB; "
+        f"projected cache {format_bytes(projected_bytes)}.",
     )
 
 
@@ -1106,8 +1005,8 @@ def validate_downloaded_model_cache(
     resolved_expected = expected_snapshot.resolve(strict=False)
 
     if (
-        not _path_is_within(resolved_expected, resolved_cache)
-        or not _path_is_within(resolved_returned, resolved_cache)
+        not resolved_expected.is_relative_to(resolved_cache)
+        or not resolved_returned.is_relative_to(resolved_cache)
         or resolved_returned != resolved_expected
     ):
         return _result(

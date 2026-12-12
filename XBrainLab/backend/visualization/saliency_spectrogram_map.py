@@ -198,16 +198,16 @@ class SaliencySpectrogramPreparationCache:
             flight.completed.wait()
             with self._lock:
                 invalidated = flight.invalidated
-                error = flight.error
+                preparation_error = flight.error
                 raw_prepared = flight.raw
                 prepared = flight.normalized if normalized else raw_prepared
             if invalidated:
                 self._release_waiter(key=key, flight=flight)
                 prepared = None
                 continue
-            if error is not None:
+            if preparation_error is not None:
                 self._release_waiter(key=key, flight=flight)
-                raise error
+                raise preparation_error
             if raw_prepared is None:
                 self._release_waiter(key=key, flight=flight)
                 raise RuntimeError("Spectrogram preparation completed without a result")

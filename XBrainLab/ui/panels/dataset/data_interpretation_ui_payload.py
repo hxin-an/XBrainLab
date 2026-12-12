@@ -26,32 +26,20 @@ def decision_reason(decision: dict[str, Any]) -> str:
     return "This data interpretation cannot be applied."
 
 
-def _merge_label_carrier_choices(
-    previous: dict[str, Any],
-    updates: dict[str, Any],
-) -> dict[str, Any]:
-    merged = dict(previous)
-    for carrier, carrier_update in updates.items():
-        prior_choice = merged.get(carrier)
-        if not isinstance(carrier_update, dict):
-            merged[carrier] = carrier_update
+def _merge_file_edits(previous: Any, updates: dict[str, Any]) -> dict[str, Any]:
+    """Overlay edited fields per recording or carrier, and decisions per event value."""
+    merged = dict(previous) if isinstance(previous, dict) else {}
+    for path, edits in updates.items():
+        original = merged.get(path)
+        if not isinstance(original, dict) or not isinstance(edits, dict):
+            merged[path] = edits
             continue
-
-        carrier_choice = dict(prior_choice) if isinstance(prior_choice, dict) else {}
-        for key, value in carrier_update.items():
-            if key == "value_decisions" and isinstance(value, dict):
-                previous_decisions = carrier_choice.get(key)
-                carrier_choice[key] = {
-                    **(
-                        previous_decisions
-                        if isinstance(previous_decisions, dict)
-                        else {}
-                    ),
-                    **value,
-                }
-            else:
-                carrier_choice[key] = value
-        merged[carrier] = carrier_choice
+        fields = original | edits
+        prior_decisions = original.get("value_decisions")
+        new_decisions = edits.get("value_decisions")
+        if isinstance(prior_decisions, dict) and isinstance(new_decisions, dict):
+            fields["value_decisions"] = prior_decisions | new_decisions
+        merged[path] = fields
     return merged
 
 
@@ -70,57 +58,28 @@ def merge_interpretation_choices(
         "label_carrier_choices",
         "label_carrier_remap",
     )
-    if not any(key in updates for key in label_choice_keys):
-        for key, value in updates.items():
-            if key == "metadata_overrides" and isinstance(value, dict):
-                previous = merged.get(key)
-                merged[key] = {
-                    **(previous if isinstance(previous, dict) else {}),
-                    **value,
-                }
-            else:
-                merged[key] = value
-        return merged
-
-    previous_carrier_choices = merged.get("label_carrier_choices")
-    for key in label_choice_keys:
-        merged.pop(key, None)
-
     skip_labels = bool(updates.get("skip_labels"))
     label_carrier = str(updates.get("label_carrier") or "").strip()
-    if skip_labels or label_carrier == "embedded_events":
-        for key in (
-            "required_label_carriers",
-            "label_carrier_choices",
-            "label_carrier_remap",
-            "excluded_label_carriers",
-        ):
+    if any(key in updates for key in label_choice_keys):
+        for key in label_choice_keys:
             merged.pop(key, None)
-    if skip_labels or label_carrier != "embedded_events":
-        for key in (
-            "internal_event_selection",
-            "run_event_mappings",
-            "class_map",
-            "event_roles",
-        ):
-            merged.pop(key, None)
+
+        if skip_labels or label_carrier == "embedded_events":
+            merged.pop("required_label_carriers", None)
+        if skip_labels or label_carrier != "embedded_events":
+            merged.pop("internal_event_selection", None)
+            merged.pop("run_event_mappings", None)
 
     for key, value in updates.items():
         if key == "metadata_overrides" and isinstance(value, dict):
-            previous = merged.get(key)
-            merged[key] = {
-                **(previous if isinstance(previous, dict) else {}),
-                **value,
-            }
+            merged[key] = _merge_file_edits(base.get(key), value)
         elif key == "label_carrier_choices" and isinstance(value, dict):
             previous = (
-                previous_carrier_choices
-                if isinstance(previous_carrier_choices, dict)
-                and not skip_labels
-                and label_carrier != "embedded_events"
-                else {}
+                None
+                if skip_labels or label_carrier == "embedded_events"
+                else base.get(key)
             )
-            merged[key] = _merge_label_carrier_choices(previous, value)
+            merged[key] = _merge_file_edits(previous, value)
         else:
             merged[key] = value
     return merged

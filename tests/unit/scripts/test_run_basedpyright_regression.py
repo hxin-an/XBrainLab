@@ -94,11 +94,6 @@ def test_checked_in_baseline_and_all_handoff_consumers_are_read_only() -> None:
         "python",
         "scripts/dev/run_basedpyright_regression.py",
     )
-    dashboard_source = (ROOT / "scripts/dev/update_quality_dashboard.py").read_text(
-        encoding="utf-8"
-    )
-    assert "scripts/dev/run_basedpyright_regression.py" in dashboard_source
-    assert "--writebaseline" not in dashboard_source
 
 
 def test_typecheck_excludes_only_reviewed_third_party_model_source() -> None:

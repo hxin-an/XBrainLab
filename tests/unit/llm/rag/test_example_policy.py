@@ -137,7 +137,7 @@ def test_response_is_not_an_executable_tool_or_partial_parameter_store():
     )
     assert prompt_proposal_from_metadata(_metadata(proposal)) == proposal
     assert example_decision_name(_metadata(proposal)) == "respond_to_user"
-    assert "respond_to_user" not in AGENT_ACTION_CONTRACTS.model_tool_names()
+    assert "respond_to_user" not in AGENT_ACTION_CONTRACTS.tool_names()
     malformed = _proposal("respond_to_user", {"message": "Upper?", "low_freq": 4})
     assert prompt_proposal_from_metadata(_metadata(malformed)) is None
 
@@ -168,10 +168,8 @@ def test_corpus_covers_all_actions_with_complete_schemas_and_current_sources():
         counts[example_decision_name(metadata)] += 1
         parsed = CommandParser.parse_product(json.dumps(item["expected_proposal"]))
         assert parsed.status in (ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL)
-    assert set(counts) == AGENT_ACTION_CONTRACTS.model_tool_names() | {
-        "respond_to_user"
-    }
-    assert all(counts[name] >= 4 for name in AGENT_ACTION_CONTRACTS.model_tool_names())
+    assert set(counts) == AGENT_ACTION_CONTRACTS.tool_names() | {"respond_to_user"}
+    assert all(counts[name] >= 4 for name in AGENT_ACTION_CONTRACTS.tool_names())
     assert counts["respond_to_user"] >= 12
     assert len({item["id"] for item in items}) == len(items)
     assert len({item["input"].strip().casefold() for item in items}) == len(items)

@@ -28,6 +28,7 @@ PRODUCT_LOG_ROOTS = (
     PROJECT_ROOT / "XBrainLab/llm",
     PROJECT_ROOT / "XBrainLab/ui",
     PROJECT_ROOT / "scripts/dev",
+    PROJECT_ROOT / "scripts/validation",
 )
 LOGGER_MODULE = PROJECT_ROOT / "XBrainLab/backend/utils/logger.py"
 MODEL_CACHE_ROOT = PROJECT_ROOT / "XBrainLab/llm/core/models"
@@ -728,9 +729,11 @@ def test_public_diagnostic_secret_assignment_preserves_any_next_sentence(
         "王小明",
         "Mary van Example",
         "Mary Anne van Example",
+        "alice.smith",
+        "García, María",
     ],
 )
-def test_public_diagnostic_redacts_unicode_and_long_unquoted_identities(
+def test_public_diagnostic_redacts_unquoted_identities(
     identity: str,
 ) -> None:
     redacted = public_diagnostic_text(
@@ -749,23 +752,6 @@ def test_public_diagnostic_redacts_multiword_unquoted_identity() -> None:
 
     assert "Mary" not in redacted
     assert "Example" not in redacted
-    assert "subject_id=[SUBJECT_REF:" in redacted
-    assert "; retry after review." in redacted
-
-
-@pytest.mark.parametrize(
-    "identity",
-    [
-        "alice.smith",
-        "García, María",
-    ],
-)
-def test_public_diagnostic_redacts_complete_punctuated_identity(identity: str) -> None:
-    redacted = public_diagnostic_text(
-        f"Import failed for subject_id={identity}; retry after review."
-    )
-
-    assert identity not in redacted
     assert "subject_id=[SUBJECT_REF:" in redacted
     assert "; retry after review." in redacted
 
@@ -831,23 +817,6 @@ def test_public_diagnostic_redacts_extended_text_identity_without_losing_action(
             "张伟",
             "预处理失败。请检查数据。",
         ),
-    ],
-)
-def test_public_diagnostic_redacts_natural_identity_failure_sentences(
-    message: str,
-    identity: str,
-    preserved: str,
-) -> None:
-    redacted = public_diagnostic_text(message)
-
-    assert identity not in redacted
-    assert "[SUBJECT_REF:" in redacted
-    assert preserved in redacted
-
-
-@pytest.mark.parametrize(
-    ("message", "identity", "preserved"),
-    (
         (
             "Subject Jos\u00e9 \u00c1lvarez completed preprocessing.",
             "Jos\u00e9 \u00c1lvarez",
@@ -868,9 +837,9 @@ def test_public_diagnostic_redacts_natural_identity_failure_sentences(
             "\u9673\u5c0f\u660e",
             "\u5df2\u5b8c\u6210\u532f\u5165\u3002",
         ),
-    ),
+    ],
 )
-def test_public_diagnostic_redacts_natural_identity_success_sentences(
+def test_public_diagnostic_redacts_identities_in_status_sentences(
     message: str,
     identity: str,
     preserved: str,
@@ -1279,9 +1248,27 @@ def test_quoted_identity_projection_is_idempotent() -> None:
     [
         "Digest alpha=8, beta=13 frequency-band results before review.",
         "Digest value=SHA256(data), then compare the BIDS manifest.",
+        "PASSWORD requirements are missing.",
+        "TOKEN count is 5.",
+        "Subject ID mapping was rejected by the schema.",
+        "Subject ID confidence was rejected as a feature.",
+        "Subject ID mapping was accepted by the schema.",
+        "Participant workflow completed validation.",
+        "Patient record loaded successfully.",
+        "Patient data in the import wizard remains available.",
+        "Subject mapping because the schema is strict.",
+        "Participant workflow at the validation stage is ready.",
+        "\u53c3\u8207\u8005\u8cc7\u6599\u5df2\u5b8c\u6210\u532f\u5165\u3002",
+        "患者資料在匯入精靈中仍然可用。",
+        "受試者對映因為結構限制而被停用。",
+        "EEG label subject-id-independent remains available.",
+        "Use basic alpha-band normalization",
+        "Subject: press the left button",
+        "/reset",
+        "Researcher Jane Doe failed preprocessing.",
     ],
 )
-def test_public_diagnostic_preserves_scientific_digest_parameter_text(
+def test_public_diagnostic_preserves_non_sensitive_domain_text(
     message: str,
 ) -> None:
     assert public_diagnostic_text(message) == message
@@ -1371,17 +1358,6 @@ def test_public_diagnostic_preserves_https_urls() -> None:
         assert public_diagnostic_text(public_url) == public_url
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        "PASSWORD requirements are missing.",
-        "TOKEN count is 5.",
-    ],
-)
-def test_public_diagnostic_preserves_uppercase_domain_labels(message: str) -> None:
-    assert public_diagnostic_text(message) == message
-
-
 def test_public_diagnostic_preserves_eeg_domain_language_and_missing_status() -> None:
     message = (
         "Use subject-specific and subject-independent validation. "
@@ -1423,7 +1399,7 @@ def test_public_diagnostic_redacts_natural_subject_id_rejection() -> None:
 
 @pytest.mark.parametrize(
     ("message", "private_identity", "preserved"),
-    (
+    [
         (
             "Error for patient Mary Example at preprocessing.",
             "Mary Example",
@@ -1454,23 +1430,6 @@ def test_public_diagnostic_redacts_natural_subject_id_rejection() -> None:
             "林小華",
             "於驗證階段被拒絕。",
         ),
-    ),
-)
-def test_public_diagnostic_redacts_natural_labeled_identity_context(
-    message: str,
-    private_identity: str,
-    preserved: str,
-) -> None:
-    rendered = public_diagnostic_text(message)
-
-    assert private_identity not in rendered
-    assert "[SUBJECT_REF:" in rendered
-    assert preserved in rendered
-
-
-@pytest.mark.parametrize(
-    ("message", "private_identity", "preserved"),
-    (
         (
             "Import failed for subject Jane Doe during validation.",
             "Jane Doe",
@@ -1491,9 +1450,49 @@ def test_public_diagnostic_redacts_natural_labeled_identity_context(
             "王小明",
             " during validation.",
         ),
-    ),
+        (
+            "Client Jane Doe failed validation. Retry.",
+            "Jane Doe",
+            " failed validation. Retry.",
+        ),
+        (
+            "Clie\u200bnt Mary Example was rejected. Retry.",
+            "Mary Example",
+            " was rejected. Retry.",
+        ),
+        (
+            "client_identity=Bob Jones; retry.",
+            "Bob Jones",
+            "; retry.",
+        ),
+        (
+            "client_\u200bname=Jane Doe; retry.",
+            "Jane Doe",
+            "; retry.",
+        ),
+        (
+            "客戶王小明從匯入畫面載入成功。",
+            "王小明",
+            "從匯入畫面載入成功。",
+        ),
+        (
+            "客\u200b戶王小明從\u200b匯入畫面載入成功。",
+            "王小明",
+            "從匯入畫面載入成功。",
+        ),
+        (
+            "客户王小明从导入画面加载成功。",
+            "王小明",
+            "从导入画面加载成功。",
+        ),
+        (
+            "客\u200b户王小明从\u200b导入画面加载成功。",
+            "王小明",
+            "从导入画面加载成功。",
+        ),
+    ],
 )
-def test_public_diagnostic_redacts_identity_after_failure_for_prefix(
+def test_public_diagnostic_redacts_labeled_identities_in_context(
     message: str,
     private_identity: str,
     preserved: str,
@@ -1553,101 +1552,6 @@ def test_public_diagnostic_redacts_labeled_identity_at_end_of_text(
     assert private_identity not in rendered
     assert "[REDACTED_PATH]" in rendered
     assert "[SUBJECT_REF:" in rendered
-
-
-@pytest.mark.parametrize(
-    ("message", "private_identity", "preserved"),
-    (
-        (
-            "Client Jane Doe failed validation. Retry.",
-            "Jane Doe",
-            " failed validation. Retry.",
-        ),
-        (
-            "Clie\u200bnt Mary Example was rejected. Retry.",
-            "Mary Example",
-            " was rejected. Retry.",
-        ),
-        (
-            "client_identity=Bob Jones; retry.",
-            "Bob Jones",
-            "; retry.",
-        ),
-        (
-            "client_\u200bname=Jane Doe; retry.",
-            "Jane Doe",
-            "; retry.",
-        ),
-        (
-            "客戶王小明從匯入畫面載入成功。",
-            "王小明",
-            "從匯入畫面載入成功。",
-        ),
-        (
-            "客\u200b戶王小明從\u200b匯入畫面載入成功。",
-            "王小明",
-            "從匯入畫面載入成功。",
-        ),
-        (
-            "客户王小明从导入画面加载成功。",
-            "王小明",
-            "从导入画面加载成功。",
-        ),
-        (
-            "客\u200b户王小明从\u200b导入画面加载成功。",
-            "王小明",
-            "从导入画面加载成功。",
-        ),
-    ),
-)
-def test_public_diagnostic_text_redacts_client_identity_variants(
-    message: str,
-    private_identity: str,
-    preserved: str,
-) -> None:
-    rendered = public_diagnostic_text(message)
-
-    assert private_identity not in rendered
-    assert "[SUBJECT_REF:" in rendered
-    assert preserved in rendered
-
-
-@pytest.mark.parametrize(
-    "message",
-    (
-        "Subject ID mapping was rejected by the schema.",
-        "Subject ID confidence was rejected as a feature.",
-        "Subject ID mapping was accepted by the schema.",
-        "Participant workflow completed validation.",
-        "Patient record loaded successfully.",
-        "Patient data in the import wizard remains available.",
-        "Subject mapping because the schema is strict.",
-        "Participant workflow at the validation stage is ready.",
-        "\u53c3\u8207\u8005\u8cc7\u6599\u5df2\u5b8c\u6210\u532f\u5165\u3002",
-        "患者資料在匯入精靈中仍然可用。",
-        "受試者對映因為結構限制而被停用。",
-        "EEG label subject-id-independent remains available.",
-    ),
-)
-def test_public_diagnostic_preserves_nonidentity_subject_id_domain_terms(
-    message: str,
-) -> None:
-    assert public_diagnostic_text(message) == message
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "Use basic alpha-band normalization",
-        "Subject: press the left button",
-        "/reset",
-        "Researcher Jane Doe failed preprocessing.",
-    ],
-)
-def test_public_diagnostic_preserves_nonsecret_nonidentity_workflow_text(
-    message: str,
-) -> None:
-    assert public_diagnostic_text(message) == message
 
 
 def test_public_diagnostic_sanitizer_is_bounded_near_linear() -> None:
@@ -1757,7 +1661,7 @@ def test_public_diagnostic_redacts_quoted_paths_with_embedded_quotes(
 
 @pytest.mark.parametrize(
     ("message", "private_identity", "preserved_action"),
-    (
+    [
         (
             "Patient maría garcía encountered an import error.",
             "maría garcía",
@@ -1768,23 +1672,6 @@ def test_public_diagnostic_redacts_quoted_paths_with_embedded_quotes(
             "王小明",
             "發生匯入錯誤，請重試",  # noqa: RUF001
         ),
-    ),
-)
-def test_public_diagnostic_redacts_multilingual_natural_identities(
-    message: str,
-    private_identity: str,
-    preserved_action: str,
-) -> None:
-    rendered = public_diagnostic_text(message)
-
-    assert private_identity not in rendered
-    assert "[SUBJECT_REF:" in rendered
-    assert preserved_action in rendered
-
-
-@pytest.mark.parametrize(
-    ("message", "private_identity", "preserved_action"),
-    (
         (
             "Could not load subject Jane Doe",
             "Jane Doe",
@@ -1810,9 +1697,9 @@ def test_public_diagnostic_redacts_multilingual_natural_identities(
             "王小明",
             "無法完成前處理",
         ),
-    ),
+    ],
 )
-def test_public_diagnostic_redacts_identity_in_natural_failure_forms(
+def test_public_diagnostic_redacts_natural_identities_and_preserves_actions(
     message: str,
     private_identity: str,
     preserved_action: str,

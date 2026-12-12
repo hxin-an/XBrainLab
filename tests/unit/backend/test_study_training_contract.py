@@ -1,4 +1,4 @@
-"""Unit-level Study training configuration compatibility contracts."""
+"""Study and its training manager expose isolated configuration snapshots."""
 
 import ast
 from pathlib import Path
@@ -7,7 +7,7 @@ from typing import Any, cast
 import torch
 
 from XBrainLab import Study
-from XBrainLab.backend.training import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 
 _TRAINING_OUTPUT_TEST_PATHS = (
     "tests/integration/pipeline/test_study_training_facade.py",
@@ -47,24 +47,24 @@ def test_study_exposes_training_option_property_not_training_setting():
     assert not hasattr(study, "training_setting")
 
 
-def test_study_set_training_option_updates_training_manager(tmp_path):
-    """Study.set_training_option remains a domain compatibility contract."""
+def test_manager_configuration_publishes_isolated_study_training_options(tmp_path):
     study = Study()
     option = _training_option(tmp_path)
 
-    study.set_training_option(option)
+    study.training_manager.apply_configuration(training_option=option)
 
+    option.epoch = 99
     published = study.training_option
-    manager_published = study.training_manager.training_option
     assert published is not None
-    assert manager_published is not None
-    assert published is not option
-    assert manager_published is not option
-    assert published.epoch == option.epoch
-    assert manager_published.epoch == option.epoch
-    assert option.epoch == 5
-    assert option.lr == 0.001
-    assert option.optim == torch.optim.Adam
+    assert (published.epoch, published.lr, published.optim) == (
+        5,
+        0.001,
+        torch.optim.Adam,
+    )
+
+    published.epoch = 2
+    manager_option = study.training_manager.training_option
+    assert manager_option is not None and manager_option.epoch == 5
 
 
 def test_training_output_paths_are_scoped_to_pytest_tmp_path():

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from XBrainLab.backend.application.data_interpretation import AppliedInterpretation
 from XBrainLab.backend.application.data_interpretation_state import (
     DataInterpretationSessionState,
 )
+from XBrainLab.backend.load_data.applied import AppliedInterpretation
 
 
 def test_epoch_handoff_uses_only_class_targets_for_defaults() -> None:

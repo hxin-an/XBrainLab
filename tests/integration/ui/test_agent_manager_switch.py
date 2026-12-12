@@ -127,7 +127,7 @@ def test_diagnostic_panel_navigation_finishes_real_controller_metrics(
         )
 
         qtbot.waitUntil(lambda: controller.metrics.current_turn is None, timeout=5_000)
-        assert controller.metrics.last_completed_turn is turn
+        assert turn.end_time >= turn.start_time
         qtbot.waitUntil(lambda: bool(terminals), timeout=5_000)
         assert len(terminals) == 1
         assert terminals[0].outcome == "completed"

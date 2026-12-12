@@ -8,9 +8,25 @@ from pathlib import Path
 from typing import Any, TypedDict, Unpack
 from uuid import uuid4
 
+from XBrainLab.backend.application.dataset_split_preview import (
+    DatasetSplitPreviewRequest,
+)
+from XBrainLab.backend.saliency.policy import RECOMMENDED_SALIENCY_METHODS
+from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
+from XBrainLab.backend.splitting.specification import (
+    DatasetSplitRule,
+    DatasetSplitSpecification,
+)
+from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    TrainingOutcomeState,
+)
+
 from .backend.application.commands import (
     ApplyMontageCommand,
     ApplySmartParseCommand,
+    Command,
     ConfigureTrainingCommand,
     CreateEpochCommand,
     MetadataUpdate,
@@ -25,11 +41,6 @@ from .backend.application.commands import (
     TrainCommand,
     UpdateMetadataCommand,
 )
-from .backend.application.dataset_split_preview import (
-    DatasetSplitPreviewRequest,
-    DatasetSplitRule,
-    DatasetSplitSpecification,
-)
 from .backend.application.errors import ApplicationError, PreconditionError
 from .backend.application.evaluation_render import (
     EvaluationPlanIdentity,
@@ -41,14 +52,7 @@ from .backend.application.runtime import (
     get_application_service,
     get_initialized_application_service,
 )
-from .backend.application.saliency_policy import RECOMMENDED_SALIENCY_METHODS
-from .backend.dataset.data_splitter import DEFAULT_SPLIT_SEED
-from .backend.dataset.option import SplitByType, SplitUnit, TrainingType
 from .backend.study import Study
-from .backend.training_state_contract import (
-    PostTrainingSaliencyPhase,
-    TrainingOutcomeState,
-)
 
 # A desktop script run owns only the Sessions constructed in its execution context.
 _script_sessions: ContextVar[list[Session] | None] = ContextVar(
@@ -56,7 +60,7 @@ _script_sessions: ContextVar[list[Session] | None] = ContextVar(
 )
 
 
-def _require_success(result: CommandResult) -> None:
+def _require_success(result: CommandResult) -> CommandResult:
     if result.failed:
         raise ApplicationError(
             result.message,
@@ -64,6 +68,7 @@ def _require_success(result: CommandResult) -> None:
             result.recoverable,
             result.diagnostics,
         )
+    return result
 
 
 class _TrainingOptions(TypedDict, total=False):
@@ -105,6 +110,18 @@ class Session:
         """Access the Study used by all operations and the desktop window."""
         return self._study
 
+    def _execute(self, command: Command) -> CommandResult:
+        return _require_success(get_application_service(self.study).execute(command))
+
+    def _execute_on_current_publication(self, command: Command) -> CommandResult:
+        service = get_application_service(self.study)
+        return _require_success(
+            service.execute(
+                command,
+                expected_publication_generation=service.get_view_publication().generation,
+            )
+        )
+
     def import_data(
         self,
         source: str | Path,
@@ -137,41 +154,27 @@ class Session:
 
     def set_recording_metadata(self, updates: Sequence[dict[str, Any]]) -> None:
         """Edit subject or session for zero-based rows in the current recording list."""
-        service = get_application_service(self.study)
-        _require_success(
-            service.execute(
-                UpdateMetadataCommand(
-                    updates=[MetadataUpdate(**item) for item in updates]
-                ),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        self._execute_on_current_publication(
+            UpdateMetadataCommand(updates=[MetadataUpdate(**item) for item in updates]),
         )
 
     def apply_filename_metadata(self, results: dict[str, list[str]]) -> None:
         """Apply reviewed filename-parser results as subject/session pairs by path."""
-        _require_success(
-            get_application_service(self.study).execute(ApplySmartParseCommand(results))
-        )
+        self._execute(ApplySmartParseCommand({**results}))
 
     def remove_recordings(self, indices: Sequence[int]) -> None:
         """Remove zero-based rows from the study. Source files stay on disk."""
-        service = get_application_service(self.study)
-        _require_success(
-            service.execute(
-                RemoveFilesCommand(list(indices)),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        self._execute_on_current_publication(
+            RemoveFilesCommand(list(indices)),
         )
 
     def select_channels(self, channels: Sequence[str]) -> None:
         """Keep the named channels in the supplied order, as in the Import panel."""
         if isinstance(channels, (str, bytes)):
             raise ValueError("Supply a sequence of channel names.")
-        _require_success(
-            get_application_service(self.study).execute(
-                PreprocessCommand(
-                    PreprocessOperation.SELECT_CHANNELS, channels=list(channels)
-                )
+        self._execute(
+            PreprocessCommand(
+                PreprocessOperation.SELECT_CHANNELS, channels=list(channels)
             )
         )
 
@@ -225,20 +228,12 @@ class Session:
 
     def reset_preprocess(self, *, confirmed: bool = False) -> None:
         """Reset derived EEG to the loaded recordings, as in the Preprocess panel."""
-        _require_success(
-            get_application_service(self.study).execute(
-                ResetPreprocessCommand(confirmed=confirmed)
-            )
-        )
+        self._execute(ResetPreprocessCommand(confirmed=confirmed))
 
     def restore_bids_layout(self) -> None:
         """Restore a prepared automatic BIDS layout after a manual override."""
-        service = get_application_service(self.study)
-        _require_success(
-            service.execute(
-                ApplyMontageCommand(restore_bids=True),
-                expected_publication_generation=service.get_view_publication().generation,
-            )
+        self._execute_on_current_publication(
+            ApplyMontageCommand(restore_bids=True),
         )
 
     def load_recipe(self, path: str | Path, *, confirmed: bool = False) -> None:
@@ -307,8 +302,7 @@ class Session:
             raise ValueError(
                 "event_names must contain one or more reviewed event names."
             )
-        service = get_application_service(self.study)
-        result = service.execute(
+        self._execute_on_current_publication(
             CreateEpochCommand(
                 t_min=start_s,
                 t_max=end_s,
@@ -316,9 +310,7 @@ class Session:
                 event_ids=event_codes if event_names is None else list(event_names),
                 confirmation_receipt=confirmation_receipt,
             ),
-            expected_publication_generation=service.get_view_publication().generation,
         )
-        _require_success(result)
 
     def split_data(
         self,
@@ -394,7 +386,7 @@ class Session:
         self, low_freq: float, high_freq: float, *, notch_freq: float | None = None
     ) -> None:
         """Apply a band-pass and optional notch filter in Hz."""
-        self._preprocess(
+        self._execute(
             PreprocessCommand(
                 PreprocessOperation.BANDPASS,
                 low_freq=low_freq,
@@ -405,15 +397,13 @@ class Session:
 
     def notch(self, frequency: float) -> None:
         """Apply a standalone notch filter in Hz."""
-        self._preprocess(
+        self._execute(
             PreprocessCommand(PreprocessOperation.NOTCH, notch_freq=frequency)
         )
 
     def normalize(self, method: str) -> None:
         """Normalize each epoch and channel. Raw EEG waits for epoching."""
-        self._preprocess(
-            PreprocessCommand(PreprocessOperation.NORMALIZE, method=method)
-        )
+        self._execute(PreprocessCommand(PreprocessOperation.NORMALIZE, method=method))
 
     def rereference(self, reference: str | list[str] = "average") -> None:
         """Reference EEG to the average or to one or more named channels."""
@@ -422,7 +412,7 @@ class Session:
             if isinstance(reference, str)
             else PreprocessCommand(PreprocessOperation.REREFERENCE, channels=reference)
         )
-        self._preprocess(command)
+        self._execute(command)
 
     def standard_preprocess(
         self,
@@ -435,7 +425,7 @@ class Session:
         normalization: str | None = None,
     ) -> None:
         """Apply the standard backend pipeline as one operation."""
-        self._preprocess(
+        self._execute(
             PreprocessCommand(
                 PreprocessOperation.STANDARD,
                 low_freq=low_freq,
@@ -447,12 +437,9 @@ class Session:
             )
         )
 
-    def _preprocess(self, command: PreprocessCommand) -> None:
-        _require_success(get_application_service(self.study).execute(command))
-
     def resample(self, rate: int) -> None:
         """Resample the current signals to the requested frequency in Hz."""
-        self._preprocess(PreprocessCommand(PreprocessOperation.RESAMPLE, rate=rate))
+        self._execute(PreprocessCommand(PreprocessOperation.RESAMPLE, rate=rate))
 
     def _save_training_configuration(
         self,
@@ -470,7 +457,7 @@ class Session:
             fields["output_dir"] = str(output_dir)
         if fields.get("pretrained_weight_path") is not None:
             fields["pretrained_weight_path"] = str(fields["pretrained_weight_path"])
-        result = get_application_service(self.study).execute(
+        return self._execute(
             ConfigureTrainingCommand(
                 model_name=model,
                 epoch=epochs,
@@ -479,8 +466,6 @@ class Session:
                 **fields,
             )
         )
-        _require_success(result)
-        return result
 
     def configure_training(
         self,

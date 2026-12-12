@@ -137,6 +137,7 @@ def test_script_button_opens_the_empty_study_preview(test_app, qtbot):
     ) + 1 == test_app.top_bar_layout.indexOf(test_app.ai_btn)
     button.setFocus(Qt.FocusReason.TabFocusReason)
     qtbot.keyClick(button, Qt.Key.Key_Space)
+    qtbot.waitUntil(lambda: test_app.findChild(PythonScriptDialog) is not None)
     dialog = test_app.findChild(PythonScriptDialog)
     assert dialog is not None and dialog.isVisible()
     assert "def build_session():" in dialog.preview.toPlainText()

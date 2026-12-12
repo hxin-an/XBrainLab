@@ -7,17 +7,23 @@ import json
 import math
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
+from scripts.validation.capture_artifacts import (
     SOURCE_IDENTITY_REQUIRED_FIELDS,
+    publication_io_path,
     source_identity_digest,
 )
-from scripts.dev.moabb_ui_evidence.contract import validate_capture_manifest
+from scripts.validation.moabb_ui_evidence.contract import validate_capture_manifest
+from scripts.validation.moabb_user_journeys.storage import (
+    file_sha256,
+    source_file_digests,
+)
 
 CAPTURE_MANIFEST_NAME = "qt-capture-manifest.json"
 PUBLICATION_SCHEMA_VERSION = "1.0.0"
@@ -87,10 +93,10 @@ def publish_capture_manifest(
     """Validate one exact Qt capture and publish only bounded immutable assets."""
     capture_path = capture_manifest_path.expanduser().resolve()
     registry_path = registry_path.expanduser().resolve()
-    docs_root = docs_dir.expanduser().resolve()
+    docs_root = publication_io_path(docs_dir.expanduser()).resolve()
     capture = _read_json(capture_path, "capture manifest")
     registry = _read_json(registry_path, "MOABB journey registry")
-    manifest_sha = _sha256(capture_path)
+    manifest_sha = file_sha256(capture_path)
     verified = _validate_capture(
         capture,
         capture_path=capture_path,
@@ -114,7 +120,7 @@ def publish_capture_manifest(
         "run_id": capture["run_id"],
         "manifest_sha256": manifest_sha,
         "application_source_digest": capture["application_source"]["source_digest"],
-        "registry_sha256": _sha256(registry_path),
+        "registry_sha256": file_sha256(registry_path),
         "datasets": published_datasets,
         "_created_asset_paths": [str(path) for path in created_assets],
     }
@@ -165,7 +171,7 @@ def _validate_capture(
     if not HEX_SHA256.fullmatch(manifest_sha):
         raise EvidencePublicationError("capture manifest digest is invalid")
 
-    registry_sha = _sha256(registry_path)
+    registry_sha = file_sha256(registry_path)
     recorded_registry = _mapping(capture.get("registry"))
     if recorded_registry.get("sha256") != registry_sha:
         raise EvidencePublicationError("capture registry digest is stale")
@@ -244,7 +250,7 @@ def _validate_dataset(
         execution.get("evidence_path"),
         label=f"{dataset_id} execution evidence",
     )
-    if _sha256(evidence_path) != execution.get("evidence_sha256"):
+    if file_sha256(evidence_path) != execution.get("evidence_sha256"):
         raise EvidencePublicationError(f"{dataset_id}: execution evidence hash changed")
     evidence = _read_json(evidence_path, f"{dataset_id} execution evidence")
     if _mapping(evidence.get("dataset")).get("id") != dataset_id:
@@ -377,19 +383,24 @@ def _validate_source_files(
             or path.stat().st_size != size
         ):
             raise EvidencePublicationError(f"{dataset_id}: source size does not match")
-        sha256 = _hash_file(path, "sha256")
+        algorithm = str(checksum.get("algorithm") or "").casefold()
+        expected_digest = str(checksum.get("value") or "").casefold()
+        try:
+            measured_size, sha256, actual_digest = source_file_digests(path, algorithm)
+        except ValueError as exc:
+            if source.get("sha256") != file_sha256(path):
+                raise EvidencePublicationError(
+                    f"{dataset_id}: source SHA-256 does not match"
+                ) from exc
+            raise EvidencePublicationError(
+                f"{dataset_id}: source checksum algorithm is unsupported"
+            ) from exc
+        if measured_size != size:
+            raise EvidencePublicationError(f"{dataset_id}: source size does not match")
         if source.get("sha256") != sha256:
             raise EvidencePublicationError(
                 f"{dataset_id}: source SHA-256 does not match"
             )
-        algorithm = str(checksum.get("algorithm") or "").casefold()
-        expected_digest = str(checksum.get("value") or "").casefold()
-        try:
-            actual_digest = _hash_file(path, algorithm)
-        except ValueError as exc:
-            raise EvidencePublicationError(
-                f"{dataset_id}: source checksum algorithm is unsupported"
-            ) from exc
         if actual_digest != expected_digest:
             raise EvidencePublicationError(f"{dataset_id}: source checksum changed")
         result.append(
@@ -619,7 +630,7 @@ def _validate_screenshots(
             raise EvidencePublicationError(
                 f"{dataset_id}: {stage_name} screenshot is not PNG"
             )
-        digest = _sha256(path)
+        digest = file_sha256(path)
         if (
             screenshot.get("sha256") != digest
             or screenshot.get("size_bytes") != path.stat().st_size
@@ -687,7 +698,7 @@ def _validate_artifact(
         or size <= 0
         or size != path.stat().st_size
         or not HEX_SHA256.fullmatch(digest)
-        or _sha256(path) != digest
+        or file_sha256(path) != digest
     ):
         raise EvidencePublicationError(f"{dataset_id}: {label} integrity failed")
     return _CopySource(path=path, sha256=digest, size_bytes=size, kind=kind or label)
@@ -881,7 +892,7 @@ def _preflight_targets(plans: Sequence[_WritePlan], *, docs_root: Path) -> None:
         target_conflicts = plan.target.exists() and (
             not plan.target.is_file()
             or plan.target.stat().st_size != plan.size_bytes
-            or _sha256(plan.target) != plan.sha256
+            or file_sha256(plan.target) != plan.sha256
         )
         if target_is_unsafe or target_conflicts:
             raise EvidencePublicationError(
@@ -897,32 +908,33 @@ def _write_assets(plans: Sequence[_WritePlan]) -> list[Path]:
             if plan.reference in written or plan.target.is_file():
                 continue
             written.add(plan.reference)
-            plan.target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = plan.target.with_name(f".{plan.target.name}.part")
-            temporary.unlink(missing_ok=True)
-            try:
-                if plan.source is not None:
-                    shutil.copyfile(plan.source, temporary)
-                elif plan.content is not None:
-                    temporary.write_bytes(plan.content)
-                else:  # pragma: no cover - guarded by construction
-                    raise EvidencePublicationError("publication plan has no source")
-                if (
-                    temporary.stat().st_size != plan.size_bytes
-                    or _sha256(temporary) != plan.sha256
-                ):
-                    raise EvidencePublicationError(
-                        f"verified asset changed during publication: {plan.reference}"
-                    )
-                temporary.replace(plan.target)
-                created.append(plan.target)
-            finally:
-                temporary.unlink(missing_ok=True)
+            _write_verified_asset(plan)
+            created.append(plan.target)
     except Exception:
         for path in reversed(created):
             path.unlink(missing_ok=True)
         raise
     return created
+
+
+def _write_verified_asset(plan: _WritePlan) -> None:
+    plan.target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=plan.target.parent) as directory:
+        temporary = Path(directory) / "asset"
+        if plan.source is not None:
+            shutil.copyfile(plan.source, temporary)
+        elif plan.content is not None:
+            temporary.write_bytes(plan.content)
+        else:  # pragma: no cover - guarded by construction
+            raise EvidencePublicationError("publication plan has no source")
+        if (
+            temporary.stat().st_size != plan.size_bytes
+            or file_sha256(temporary) != plan.sha256
+        ):
+            raise EvidencePublicationError(
+                f"verified asset changed during publication: {plan.reference}"
+            )
+        temporary.replace(plan.target)
 
 
 def _receipt(plan: _WritePlan) -> dict[str, Any]:
@@ -969,21 +981,6 @@ def _read_json(path: Path, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise EvidencePublicationError(f"{label} must contain an object")
     return value
-
-
-def _hash_file(path: Path, algorithm: str) -> str:
-    try:
-        digest = hashlib.new(algorithm)
-    except ValueError:
-        raise
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _sha256(path: Path) -> str:
-    return _hash_file(path, "sha256")
 
 
 def _json_digest(value: Mapping[str, Any]) -> str:

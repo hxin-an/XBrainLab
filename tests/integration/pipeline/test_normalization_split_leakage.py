@@ -6,14 +6,13 @@ import mne
 import numpy as np
 import pytest
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor import Normalize, TimeEpoch
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
+from XBrainLab.backend.training.training_plan import to_holder
 
 
 def _supervised_dataset_with_test_only_offset(
@@ -79,9 +78,21 @@ def test_raw_normalization_cannot_leak_test_only_offset_into_training_input(
         normalization=normalization,
     )
 
-    baseline_training, baseline_labels = baseline.get_training_data()
-    shifted_training, shifted_labels = shifted_test.get_training_data()
+    def training_batch(dataset):
+        epochs = dataset.get_epoch_data()
+        loader = to_holder(
+            epochs.get_data(),
+            epochs.get_label_list(),
+            np.flatnonzero(dataset.train_mask),
+            "cpu",
+            bs=2,
+            seed=1,
+        )
+        assert loader is not None
+        return next(iter(loader))
 
+    baseline_training, baseline_labels = training_batch(baseline)
+    shifted_training, shifted_labels = training_batch(shifted_test)
     np.testing.assert_array_equal(shifted_labels, baseline_labels)
     np.testing.assert_allclose(
         shifted_training,

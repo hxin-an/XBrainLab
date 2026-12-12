@@ -1,8 +1,7 @@
 import pytest
 
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
@@ -35,7 +34,6 @@ def test_splitter_accepts_interior_values_for_every_enum_and_unit(
 
     assert splitter.is_option == is_option
     assert splitter.split_type == split_type
-    assert splitter.text == split_type.value
     assert splitter.value_var == value_var
     assert splitter.split_unit == split_unit
 
@@ -61,6 +59,7 @@ def test_splitter_accepts_interior_values_for_every_enum_and_unit(
         (SplitUnit.NUMBER, "0"),
         (SplitUnit.NUMBER, "-1"),
         (SplitUnit.NUMBER, "1.5"),
+        (SplitUnit.NUMBER, "²"),
         (SplitUnit.KFOLD, "0"),
         (SplitUnit.KFOLD, "1"),
         (SplitUnit.KFOLD, "-1"),
@@ -106,16 +105,6 @@ def test_splitter_not_implemented():
         splitter.is_valid()
 
 
-def test_splitter_getter():
-    split_type = SplitByType.SESSION
-    split_unit = SplitUnit.KFOLD
-    value_var = "1"
-    is_option = True
-    splitter = DataSplitter(split_type, value_var, split_unit, is_option)
-
-    assert splitter.get_split_unit() == split_unit
-
-
 def test_config():
     train_type = TrainingType.FULL
     is_cross_validation = True
@@ -130,4 +119,14 @@ def test_config():
     assert config.val_splitter_list == val_splitter_list
     assert config.test_splitter_list == test_splitter_list
 
-    assert config.get_splitter_option() == (val_splitter_list, test_splitter_list)
+
+def test_explicit_disabled_validation_never_advertises_a_validation_audit():
+    from XBrainLab.backend.splitting.audit import split_protocols_for_config
+
+    config = DataSplittingConfig(
+        TrainingType.FULL,
+        False,
+        [DataSplitter(ValSplitByType.DISABLE)],
+        [DataSplitter(SplitByType.SUBJECT, "1", SplitUnit.NUMBER)],
+    )
+    assert split_protocols_for_config(config) == {"test": "subject-wise"}

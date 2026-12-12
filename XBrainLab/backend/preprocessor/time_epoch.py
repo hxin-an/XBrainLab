@@ -10,10 +10,12 @@ from typing import Any
 import mne
 import numpy as np
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..application.owned_work import owned_work_checkpoint
 from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
-from ..load_data import Raw
 from .base import PreprocessBase
+from .epoch_validation import validate_epoch_events
 from .normalize import Normalize
 
 
@@ -119,14 +121,8 @@ class TimeEpoch(PreprocessBase):
     (non-epoched) data that contains event markers.
     """
 
-    def check_data(self):
-        """Validates that data is raw and contains event markers.
-
-        Raises:
-            ValueError: If data is already epoched or has no event markers.
-
-        """
-        super().check_data()
+    def __init__(self, preprocessed_data_list: list[Raw]):
+        super().__init__(preprocessed_data_list)
         sampling_frequencies = [
             float(data.get_sfreq()) for data in self.preprocessed_data_list
         ]
@@ -145,25 +141,7 @@ class TimeEpoch(PreprocessBase):
                 f"({frequencies}). Resample them to one shared rate before "
                 "creating epochs."
             )
-        total = len(self.preprocessed_data_list)
-        for index, preprocessed_data in enumerate(self.preprocessed_data_list):
-            owned_work_checkpoint(
-                "Validating EEG epoch recordings",
-                completed=index,
-                total=total,
-            )
-            if not preprocessed_data.is_raw():
-                raise ValueError("Only raw data can be epoched, got epochs")
-            _, event_id = preprocessed_data.get_event_list()
-            if not event_id:
-                raise ValueError(
-                    f"No event markers found for {preprocessed_data.get_filename()}",
-                )
-            owned_work_checkpoint(
-                "Validating EEG epoch recordings",
-                completed=index + 1,
-                total=total,
-            )
+        validate_epoch_events(self.preprocessed_data_list, windowed=False)
 
     def get_preprocess_desc(
         self,
@@ -237,20 +215,7 @@ class TimeEpoch(PreprocessBase):
                 completed=index + 1,
                 total=total,
             )
-        result = self.preprocessed_data_list
-        for index, preprocessed_data in enumerate(result):
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index,
-                total=total,
-            )
-            Normalize.apply_pending_epoch_normalization(preprocessed_data)
-            owned_work_checkpoint(
-                "Applying queued EEG epoch normalization",
-                completed=index + 1,
-                total=total,
-            )
-        return result
+        return Normalize.apply_pending_to_epochs(self.preprocessed_data_list)
 
     def _data_preprocess(
         self,

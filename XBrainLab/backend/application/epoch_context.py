@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 
+from XBrainLab.backend.event_semantics import event_code_sort_key
+
 from .capabilities import CommandCapability
 from .errors import PreconditionError
 from .resource_receipt import fingerprint_resource_scope
@@ -560,10 +562,10 @@ def _aggregate_epoch_hints(hints: list[dict[str, Any]]) -> dict[str, Any]:
     if not hints:
         return {}
     if len(hints) == 1:
-        result = dict(hints[0])
-        semantic_error = _epoch_hint_semantic_error(result)
-        result["semantic_errors"] = [semantic_error] if semantic_error else []
-        return result
+        single_hint = dict(hints[0])
+        semantic_error = _epoch_hint_semantic_error(single_hint)
+        single_hint["semantic_errors"] = [semantic_error] if semantic_error else []
+        return single_hint
 
     result: dict[str, Any] = {"hint_count": len(hints)}
     for field_name in (
@@ -1241,7 +1243,4 @@ def _placement_label(method: str) -> str:
 
 
 def _event_sort_key(value: str) -> tuple[int, int | str]:
-    text = str(value).strip()
-    if text.isdigit():
-        return (0, int(text))
-    return (1, text.casefold())
+    return event_code_sort_key(str(value).strip())

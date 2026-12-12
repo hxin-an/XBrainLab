@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import torch
 
-from ...dataset import Dataset, DataSplittingConfig
-from ...training import TrainingOption
+from ...dataset.dataset import Dataset
+from ...splitting.config import DataSplittingConfig
 from ...utils import get_random_state, set_random_state
 from ...utils.filesystem_identity import (
     ContainedOutputDirectory,
@@ -28,6 +28,7 @@ from ...utils.logger import logger
 from ..option import (
     ClassWeightMode,
     TrainingEvaluation,
+    TrainingOption,
     class_map_fingerprint,
     class_weighting_request,
     is_canonical_class_map_fingerprint,
@@ -540,11 +541,11 @@ class TrainRecord:
     Attributes:
         repeat: int
             Index of the repeat
-        dataset: :class:`XBrainLab.backend.dataset.Dataset`
+        dataset: :class:`XBrainLab.backend.dataset.dataset.Dataset`
             Dataset used for training
         model: :class:`torch.nn.Module`
             Model used for training
-        option: :class:`XBrainLab.backend.training.TrainingOption`
+        option: :class:`XBrainLab.backend.training.option.TrainingOption`
             Training option
         seed: int
             Random seed
@@ -647,7 +648,7 @@ class TrainRecord:
         self._artifact_io_path: str | None = None
         self._output_directory: ContainedOutputDirectory | None = None
         self.init_dir()
-        self.random_state = get_random_state()
+        self.random_state = get_random_state(include_cuda=not self.option.use_cpu)
         self.start_timestamp: float | None = None
         self.end_timestamp: float | None = None
 
@@ -737,7 +738,7 @@ class TrainRecord:
         not captured.
         """
         with self._state_mutation():
-            self.random_state = get_random_state()
+            self.random_state = get_random_state(include_cuda=not self.option.use_cpu)
             self.end_timestamp = time.time()
 
     def get_name(self) -> str:
@@ -911,28 +912,6 @@ class TrainRecord:
         with self._state_mutation():
             self.epoch += 1
 
-    def set_eval_record(self, eval_record: EvalRecord) -> None:
-        """Set the evaluation record after training completes.
-
-        Args:
-            eval_record: The :class:`EvalRecord` containing final evaluation results.
-
-        """
-        with self._state_mutation():
-            self._replace_primary_evaluation_record(eval_record)
-
-    def _replace_primary_evaluation_record(self, eval_record: EvalRecord) -> None:
-        """Replace the compatibility record and its matching split entry."""
-        self.eval_record = eval_record
-        evaluation_records = self._evaluation_record_store()
-        split = (
-            str(getattr(eval_record, "evaluation_split", None) or "unknown")
-            .strip()
-            .casefold()
-        )
-        if split in EVALUATION_SPLITS:
-            evaluation_records[split] = eval_record
-
     def _replace_saliency_evaluation_record(self, eval_record: EvalRecord) -> None:
         """Store saliency on its source split without changing primary metrics."""
         split = (
@@ -940,10 +919,10 @@ class TrainRecord:
             .strip()
             .casefold()
         )
-        if split not in EVALUATION_SPLITS:
-            self._replace_primary_evaluation_record(eval_record)
-            return
         evaluation_records = self._evaluation_record_store()
+        if split not in EVALUATION_SPLITS:
+            self.eval_record = eval_record
+            return
         primary_split = (
             str(getattr(self.eval_record, "evaluation_split", None) or "unknown")
             .strip()

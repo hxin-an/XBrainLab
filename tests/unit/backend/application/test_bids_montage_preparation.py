@@ -7,19 +7,17 @@ from pathlib import Path
 import pytest
 
 from XBrainLab.backend.application import bids_montage_preparation
-from XBrainLab.backend.application.bids_dataset_index import build_bids_dataset_index
 from XBrainLab.backend.application.bids_montage_preparation import (
     BidsMontageRecordingRequest,
     admit_bids_montage_resources,
     prepare_bids_montage,
-    resolve_bids_montage_resource_paths,
 )
-from XBrainLab.backend.application.data_interpretation_scan import _ScanBudget
-from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.montage_preparation_lifecycle import (
     ManualMontageOverride,
     MontagePreparationLifecycle,
 )
+from XBrainLab.backend.load_data.bids_dataset_index import build_bids_dataset_index
+from XBrainLab.backend.load_data.scan import _ScanBudget
 
 
 def _write_bids_dataset(root: Path) -> None:
@@ -174,13 +172,12 @@ def test_montage_inheritance_consumes_current_index_without_rewalking_root(
 
     monkeypatch.setattr(Path, "iterdir", _forbid_rewalk)
 
-    resources = resolve_bids_montage_resource_paths(
-        recording,
-        bids_index=index,
-    )
-
-    assert resources == tuple(str(path.resolve()) for path in inherited)
-    assert resolve_bids_montage_resource_paths(recording) == resources
+    request = BidsMontageRecordingRequest(str(recording), ("Cz",))
+    expected = tuple(str(path.resolve()) for path in inherited)
+    indexed = admit_bids_montage_resources((request,), bids_index=index)
+    automatic = admit_bids_montage_resources((request,))
+    assert indexed.resources_for(recording) == expected
+    assert automatic.resources_for(recording) == expected
 
 
 @pytest.mark.parametrize("consumer", ["explicit", "automatic", "admitted"])
@@ -219,8 +216,9 @@ def test_new_recording_geometry_is_detected_even_when_directory_times_collide(
     )
 
     if consumer == "explicit":
-        with pytest.raises(PreconditionError, match="index changed"):
-            resolve_bids_montage_resource_paths(recording, bids_index=index)
+        snapshot = prepare_bids_montage((request,), generation=2, bids_index=index)
+        assert snapshot.state == "failed"
+        assert "index changed" in (snapshot.reason or "")
     elif consumer == "automatic":
         assert _prepare(recording).aggregate.positions_m == ((0.2, 0.0, 0.0),)
     else:
@@ -267,8 +265,10 @@ def test_montage_rejects_still_current_but_incomplete_index(tmp_path: Path) -> N
     assert not index.completeness.traversal_complete
     assert index.contains_recording(recording)
 
-    with pytest.raises(PreconditionError, match="incomplete"):
-        resolve_bids_montage_resource_paths(recording, bids_index=index)
+    request = BidsMontageRecordingRequest(str(recording), ("Cz",))
+    snapshot = prepare_bids_montage((request,), generation=1, bids_index=index)
+    assert snapshot.state == "failed"
+    assert "incomplete" in (snapshot.reason or "")
     assert _prepare(recording).state == "failed"
 
 
@@ -286,7 +286,8 @@ def test_montage_registry_chooses_nested_exact_bids_root(tmp_path: Path) -> None
     )
     parent_index = build_bids_dataset_index(parent)
 
-    resources = resolve_bids_montage_resource_paths(recording)
+    request = BidsMontageRecordingRequest(str(recording), ("Cz",))
+    resources = admit_bids_montage_resources((request,)).resources_for(recording)
 
     assert not any(
         item.file == str(recording.resolve()) for item in parent_index.recordings

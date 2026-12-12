@@ -1,7 +1,6 @@
 """Tests for product-safe assistant presentation copy."""
 
 from dataclasses import replace
-from typing import Any, cast
 
 import pytest
 
@@ -19,88 +18,17 @@ from XBrainLab.backend.application.view_publication import (
     PUBLIC_VIEW_UNAVAILABLE_MESSAGE,
     ApplicationViewPublication,
 )
-from XBrainLab.backend.application.workflow_projection import (
-    build_workflow_projection,
-)
-from XBrainLab.backend.controller.chat_controller import ChatMessagePresentationKind
-from XBrainLab.backend.training_state_contract import TrainingOutcomeState
-from XBrainLab.llm.agent.assistant_activity import (
-    AssistantDecisionOwner,
-    AssistantTurnActivity,
-    AssistantTurnActivityPhase,
-)
+from XBrainLab.backend.training.state import TrainingOutcomeState
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
+from XBrainLab.ui.chat.controller import ChatMessagePresentationKind
 from XBrainLab.ui.components.agent_presentation_service import (
     AgentPresentationService,
 )
 from XBrainLab.ui.components.assistant_status_projection import (
     AssistantStatusProjection,
-    AssistantWorkflowSurface,
     build_assistant_status_projection,
 )
-
-
-@pytest.mark.parametrize(
-    ("activity", "expected"),
-    [
-        (
-            AssistantTurnActivity(AssistantTurnActivityPhase.PREPARING),
-            "Checking data",
-        ),
-        (
-            AssistantTurnActivity(AssistantTurnActivityPhase.THINKING),
-            "Thinking",
-        ),
-        (
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.RUNNING_COMMAND,
-                command_name="create_epoch",
-            ),
-            "Running: Create EEG epochs",
-        ),
-        (
-            AssistantTurnActivity(AssistantTurnActivityPhase.RUNNING_COMMAND),
-            "Running workflow step",
-        ),
-        (
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name="create_epoch",
-                request_id="epoch-dialog-1",
-                decision_owner=AssistantDecisionOwner.GUI_DIALOG,
-            ),
-            "Waiting for decision",
-        ),
-        (
-            AssistantTurnActivity(AssistantTurnActivityPhase.STOPPING),
-            "Stopping",
-        ),
-        (
-            AssistantTurnActivity(AssistantTurnActivityPhase.NEEDS_ATTENTION),
-            "Needs attention",
-        ),
-        (AssistantTurnActivity(AssistantTurnActivityPhase.IDLE), ""),
-    ],
-)
-def test_workflow_status_uses_typed_turn_activity(activity, expected):
-    assert AgentPresentationService.workflow_status(activity) == expected
-
-
-def test_activity_message_cannot_override_the_typed_phase() -> None:
-    activity = AssistantTurnActivity(
-        phase=AssistantTurnActivityPhase.THINKING,
-        command_name="reset_preprocess",
-        message="Executing: reset_preprocess failed while waiting for confirmation",
-    )
-
-    assert AgentPresentationService.workflow_status(activity) == "Thinking"
-
-
-def test_workflow_status_rejects_raw_status_text() -> None:
-    with pytest.raises(TypeError, match="typed assistant turn activity"):
-        AgentPresentationService.workflow_status(
-            cast(Any, "Executing: create_epoch...")
-        )
+from XBrainLab.ui.product_language import command_label, decision_field_labels
 
 
 def test_raw_status_diagnostic_normalizes_without_classifying_activity() -> None:
@@ -259,7 +187,7 @@ def _publication(
                 ),
             ),
             "apply_interpretation",
-            AssistantWorkflowSurface.DATA_IMPORT,
+            "Data Import",
             ("metadata_review", "label_matching"),
         ),
         (
@@ -273,7 +201,7 @@ def _publication(
                 ),
             ),
             "create_epoch",
-            AssistantWorkflowSurface.EPOCH_SETTINGS,
+            "EEG epoch settings",
             ("target_event", "epoch_window"),
         ),
         (
@@ -297,7 +225,7 @@ def _publication(
                 ),
             ),
             "configure_dataset_split",
-            AssistantWorkflowSurface.DATASET_SPLIT,
+            "Dataset split",
             ("split_strategy", "training_mode"),
         ),
         (
@@ -311,7 +239,7 @@ def _publication(
                 training=TrainingStateSnapshot(),
             ),
             "configure_training",
-            AssistantWorkflowSurface.TRAINING_SETTINGS,
+            "Training settings",
             ("model", "training_options"),
         ),
     ],
@@ -323,22 +251,21 @@ def test_status_projection_preserves_atomic_backend_workflow_truth(
     decision_fields,
 ) -> None:
     publication = _publication(state)
-    backend_projection = build_workflow_projection(
-        publication.state,
-        publication.effective_capabilities,
-    )
 
     projection = build_assistant_status_projection(publication)
 
     assert isinstance(projection, AssistantStatusProjection)
     assert projection.publication_generation == publication.generation
     assert projection.publication_revision == publication.revision
-    assert projection.recommended_command == command_name
-    assert projection.recommended_command == backend_projection.recommended_command
-    assert projection.blocked_command == backend_projection.blocked_command
-    assert projection.blocked_reasons == backend_projection.blocked_reasons
-    assert projection.decision_fields == backend_projection.decision_fields
-    assert projection.existing_ui_surface is surface
+    assert f"Suggested next action: {command_label(command_name)}" in projection.tooltip
+    assert f"Continue in: {surface}" in projection.tooltip
+    if decision_fields:
+        assert (
+            "Required choices: " + ", ".join(decision_field_labels(decision_fields))
+            in projection.tooltip
+        )
+    else:
+        assert "Required choices:" not in projection.tooltip
 
 
 def test_status_projection_leaves_raw_preparation_choice_open() -> None:
@@ -348,21 +275,11 @@ def test_status_projection_leaves_raw_preparation_choice_open() -> None:
         active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
     )
     publication = _publication(state)
-    backend_projection = build_workflow_projection(
-        publication.state,
-        publication.effective_capabilities,
-    )
 
     projection = build_assistant_status_projection(publication)
 
-    assert projection.recommended_command is None
-    assert projection.recommended_command == backend_projection.recommended_command
-    assert projection.decision_fields == ()
-    assert projection.decision_fields == backend_projection.decision_fields
-
-
-def test_epoch_settings_surface_uses_eeg_domain_language() -> None:
-    assert AssistantWorkflowSurface.EPOCH_SETTINGS.value == "EEG epoch settings"
+    assert "Suggested next action: none" in projection.tooltip
+    assert "Required choices:" not in projection.tooltip
 
 
 def test_status_projection_uses_recommended_command_blocker_not_train_blocker() -> None:
@@ -388,9 +305,10 @@ def test_status_projection_uses_recommended_command_blocker_not_train_blocker() 
 
     projection = build_assistant_status_projection(_publication(state))
 
-    assert projection.recommended_command is None
-    assert projection.blocked_command == "configure_dataset_split"
-    assert projection.blocked_reasons == ("Resolve label mapping before training.",)
+    assert (
+        "Blocked next action: " + command_label("configure_dataset_split")
+        in projection.tooltip
+    )
     assert projection.blocked_reason == "Resolve label mapping before training."
     assert "Select a model before training." not in projection.tooltip
 
@@ -415,9 +333,7 @@ def test_status_projection_does_not_suggest_a_next_step_during_training() -> Non
 
     projection = build_assistant_status_projection(_publication(state))
 
-    assert projection.recommended_command is None
     assert "Suggested next action: none" in projection.tooltip
-    assert projection.blocked_reasons == ()
     assert projection.blocked_reason is None
     assert "Action required" not in projection.footer_hint
 
@@ -445,9 +361,7 @@ def test_status_projection_fails_closed_for_unusable_publication(
     assert projection.usable is False
     assert projection.publication_generation == 11
     assert projection.stage == "Workflow status unavailable"
-    assert projection.recommended_command is None
-    assert projection.existing_ui_surface is None
-    assert projection.blocked_reasons == (PUBLIC_VIEW_UNAVAILABLE_MESSAGE,)
+    assert projection.blocked_reason == PUBLIC_VIEW_UNAVAILABLE_MESSAGE
     assert "private backend diagnostic" not in projection.tooltip
 
 
@@ -466,5 +380,5 @@ def test_status_projection_fails_closed_for_unreliable_state_payload() -> None:
     projection = build_assistant_status_projection(publication)
 
     assert projection.usable is False
-    assert projection.blocked_reasons == (PUBLIC_VIEW_UNAVAILABLE_MESSAGE,)
+    assert projection.blocked_reason == PUBLIC_VIEW_UNAVAILABLE_MESSAGE
     assert "private state reconstruction failure" not in projection.tooltip

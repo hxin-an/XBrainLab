@@ -6,14 +6,14 @@ from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
 
-from ..training_state_contract import (
+from ..utils import validate_list_type
+from ..utils.logger import logger
+from .state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
-from ..utils import validate_list_type
-from ..utils.logger import logger
 from .state_tracker import TrainingStateTracker
 from .training_plan import TrainingPlanHolder
 
@@ -107,17 +107,6 @@ class Trainer:
     def _bind_plan_holder(self, holder: TrainingPlanHolder) -> None:
         """Bind nested holder/record mutations to this trainer's token."""
         holder.bind_state_tracker(self._state_tracker)
-
-    def add_plan(self, plan: TrainingPlanHolder) -> None:
-        """Add a new training plan to the queue.
-
-        Args:
-            plan: The training plan holder to append.
-
-        """
-        with self._state_tracker.mutation(), self._state_lock:
-            self._bind_plan_holder(plan)
-            self.training_plan_holders.append(plan)
 
     def add_training_plan_holders(self, plans: list[TrainingPlanHolder]) -> None:
         """Add a list of training plans to the queue.

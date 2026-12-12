@@ -4,7 +4,8 @@ import json
 
 import pytest
 
-from scripts.dev import run_stable_assistant_model_eval as runner
+from scripts.validation import run_stable_assistant_model_eval as runner
+from XBrainLab.llm.tools import tool_catalog
 
 
 @pytest.mark.parametrize(
@@ -41,7 +42,7 @@ def test_comparison_manifest_corruption_fails_closed(profile, tmp_path, monkeypa
 
 def test_english_replies_score_only_tool_decision_and_never_host_rescue():
     cases = runner.load_eval_profile("english")
-    registry = runner.target_tool_registry()
+    registry = tool_catalog()
     for case in cases[2:]:
         # The approved scope excludes prose quality, including this poor answer.
         good = runner.evaluate_case_trajectory(
@@ -62,7 +63,7 @@ def test_english_replies_score_only_tool_decision_and_never_host_rescue():
 
 
 def test_recovery_cases_publish_expected_action_without_oracle_in_request():
-    registry = runner.target_tool_registry()
+    registry = tool_catalog()
     cases = runner.load_eval_profile("recovery")
     assert [case.case_id for case in cases] == [
         "TEST-A02-01-V0",

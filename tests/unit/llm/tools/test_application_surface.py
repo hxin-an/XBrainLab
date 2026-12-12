@@ -14,25 +14,25 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
-from XBrainLab.backend.load_data.raw import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
     AgentExecutionKind,
 )
 from XBrainLab.llm.agent.tool_feedback import summarize_tool_result
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     APPLICATION_COMMAND_TOOLS,
-    READ_ONLY_TOOLS,
     TOOL_TO_COMMAND,
     UI_REQUEST_TOOLS,
     ToolAvailability,
+    ToolAvailabilityContext,
     _command_for_tool,
     build_agent_tool_policy,
+    checked_application_result,
     execute_application_tool_command,
     get_application_context,
-    normalize_tool_result,
 )
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
@@ -62,8 +62,7 @@ def test_registry_is_the_complete_runtime_and_prompt_boundary() -> None:
     )
 
     assert AGENT_ACTION_CONTRACTS.tool_names() == expected
-    assert {tool.name for tool in get_all_tools()} == expected
-    assert frozenset() == READ_ONLY_TOOLS
+    assert {tool.name for tool in tool_catalog().values()} == expected
     assert expected == APPLICATION_COMMAND_TOOLS | UI_REQUEST_TOOLS
     assert frozenset() == APPLICATION_COMMAND_TOOLS & UI_REQUEST_TOOLS
 
@@ -287,8 +286,12 @@ def test_normalization_preserves_complete_typed_result_without_rewriting_fields(
         changed_state={"preprocessed_changed": True},
     )
 
-    result = normalize_tool_result(
-        object(), "resample_data", raw, availability=availability, state=context_state
+    result = checked_application_result(
+        object(),
+        "resample_data",
+        raw,
+        ToolAvailabilityContext(availability, context_state, 7),
+        None,
     )
 
     assert result is raw
@@ -306,9 +309,12 @@ def test_normalization_rejects_unadapted_backend_command_result() -> None:
     raw = get_application_service(Study()).execute(QueryStateCommand())
     assert raw.ok is True
 
-    result = normalize_tool_result(
-        object(), "resample_data", raw, state={"state_reliable": True}
+    context = ToolAvailabilityContext(
+        ToolAvailability("resample_data", enabled=True, command_name="preprocess"),
+        state={"state_reliable": True},
+        generation=7,
     )
+    result = checked_application_result(object(), "resample_data", raw, context, None)
 
     assert isinstance(result, ToolCommandResult)
     assert result.ok is False

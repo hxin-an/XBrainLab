@@ -28,37 +28,26 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
 from XBrainLab.backend.application.runtime import get_application_service
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.saliency import provenance as saliency_provenance
+from XBrainLab.backend.saliency.provenance import SaliencyContextError
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-    saliency_provenance,
-)
 from XBrainLab.backend.training import training_plan as training_plan_module
-from XBrainLab.backend.training.record import eval as eval_module
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.record.train import TrainRecord
-from XBrainLab.backend.training.saliency_provenance import SaliencyContextError
-from XBrainLab.backend.training.training_plan import (
-    PreparedSaliencyUpdate,
-    publish_prepared_saliency_updates,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.record import eval as eval_module
+from XBrainLab.backend.training.record.eval import EvalRecord
+from XBrainLab.backend.training.record.train import TrainRecord, _off_class_weighting
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleReason,
@@ -66,6 +55,12 @@ from XBrainLab.backend.training_state_contract import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
     TrainingRunIdentity,
+)
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import (
+    PreparedSaliencyUpdate,
+    TrainingPlanHolder,
+    publish_prepared_saliency_updates,
 )
 from XBrainLab.ui.application_capabilities import (
     release_application_shutdown_fence,
@@ -75,23 +70,6 @@ from XBrainLab.ui.main_window import MainWindow
 
 _THREAD_WATCHDOG_SECONDS = 3.0
 _BASELINE_METHODS = ("Gradient", "Gradient * Input")
-
-
-def _off_class_weighting() -> dict[str, object]:
-    """Return detached record metadata for the partial TrainRecord fixture."""
-    return {
-        "requested": {
-            "mode": "off",
-            "custom_class_weights": {},
-            "class_map_fingerprint": None,
-        },
-        "resolved": {
-            "class_names": [],
-            "class_order": [],
-            "class_counts": [],
-            "weights": [],
-        },
-    }
 
 
 class _TrainerAliasRaisesStudy(Study):
@@ -233,8 +211,9 @@ def _completed_training_service(
     assert outcome.state is TrainingOutcomeState.COMPLETED
     assert outcome.run is not None
 
-    target_study.training_manager.set_model_holder(model_holder)
-    target_study.training_manager.set_training_option(option)
+    target_study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     target_study.training_manager.trainer = trainer
     service = (
         get_application_service(target_study)
@@ -262,11 +241,31 @@ def _publish_renderable_saliency(
     record: TrainRecord,
 ) -> tuple[EvalRecord, Any]:
     eval_record = _bound_saliency_eval_record(holder, record)
-    record.set_eval_record(eval_record)
+    record.set_evaluation_records({"test": eval_record}, primary_split="test")
     service.get_state()
     publication = service.get_view_publication()
     assert publication.state.visualization.saliency_available is True
     return eval_record, publication
+
+
+def _pause_saliency_compute(
+    monkeypatch, holder, record, initial_eval_record, *, expect_cancel: bool | None
+) -> tuple[Event, Event]:
+    """Pause the worker at compute while its real publication lifecycle runs."""
+    started, release = Event(), Event()
+    terminal_record = _bound_saliency_eval_record(holder, record)
+
+    def compute(plan, *, should_cancel, epoch_data_fingerprints=None):
+        started.set()
+        assert release.wait(timeout=_THREAD_WATCHDOG_SECONDS)
+        if expect_cancel is not None:
+            assert should_cancel() is expect_cancel
+        return PreparedSaliencyUpdate(
+            plan=plan, eval_records=((record, initial_eval_record, terminal_record),)
+        )
+
+    monkeypatch.setattr(holder, "compute_saliency_update", compute)
+    return started, release
 
 
 def _render_request(publication) -> SaliencyRenderRequest:
@@ -413,8 +412,9 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
         for holder in (*subject_a, *subject_b)
     )
     study = Study()
-    study.training_manager.set_model_holder(model_holder)
-    study.training_manager.set_training_option(option)
+    study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
     real_fingerprint = saliency_provenance.fingerprint_saliency_epoch_data
@@ -506,7 +506,9 @@ def test_real_mne_eegnet_all_finished_compute_republishes_coverage(
         record = holder.get_plans()[0].get_saliency_eval_record()
         assert record is not None
         record.mark_saliency_context_incompatible("Test stale saliency context.")
-        holder.get_plans()[0].set_eval_record(record)
+        holder.get_plans()[0].set_evaluation_records(
+            {"test": record}, primary_split="test"
+        )
     service.get_state()
     invalid_state = service.execute(QueryStateCommand()).state
     invalid_coverages = {
@@ -577,20 +579,9 @@ def test_cancelled_close_reconciles_retained_terminal_after_owned_saliency_quies
         run=outcome.run,
         finished_runs_after=1,
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        assert should_cancel() is True
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=True
+    )
     command = SaliencyCommand(
         method="Gradient",
         params={
@@ -736,20 +727,9 @@ def test_saliency_worker_terminal_state_republishes_query_and_coverage(
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        assert should_cancel() is False
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+    )
     pending = _schedule_baseline(service, trainer)
     terminal_events: list[TrainingLifecycleEvent] = []
     service.training.subscribe(
@@ -822,7 +802,7 @@ def test_scheduler_thread_start_failure_publishes_failed_view_and_events_once(
         lambda: saliency_events.append("saliency_changed"),
     )
     monkeypatch.setattr(
-        "XBrainLab.backend.training_manager.Thread",
+        "XBrainLab.backend.training.manager.Thread",
         _ThreadStartFailure,
     )
 
@@ -859,23 +839,12 @@ def test_worker_terminal_notification_survives_get_state_prepublish_race(
         service, trainer, holder, record, initial_eval_record = (
             _completed_training_service()
         )
-        compute_started = Event()
-        release_compute = Event()
         manager_notify_entered = Event()
         release_manager_notify = Event()
         manager_notify_completed = Event()
-        terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-        def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-            compute_started.set()
-            assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-            assert should_cancel() is False
-            return PreparedSaliencyUpdate(
-                plan=plan,
-                eval_records=((record, initial_eval_record, terminal_eval_record),),
-            )
-
-        monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+        compute_started, release_compute = _pause_saliency_compute(
+            monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+        )
         pending = _schedule_baseline(service, trainer)
         manager = service.study.training_manager
         original_notify = manager._saliency_lifecycle_events.notify
@@ -951,21 +920,10 @@ def test_terminal_refresh_failure_retries_delivery_from_public_state_reads(
         service, trainer, holder, record, initial_eval_record = (
             _completed_training_service()
         )
-        compute_started = Event()
-        release_compute = Event()
         terminal_refresh_failed = Event()
-        terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-        def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-            compute_started.set()
-            assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-            assert should_cancel() is False
-            return PreparedSaliencyUpdate(
-                plan=plan,
-                eval_records=((record, initial_eval_record, terminal_eval_record),),
-            )
-
-        monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+        compute_started, release_compute = _pause_saliency_compute(
+            monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+        )
         pending = _schedule_baseline(service, trainer)
         manager = service.study.training_manager
         original_build = service.state_snapshot.build
@@ -1064,22 +1022,11 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
     terminal_refresh_failed = Event()
     handoff_failed = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        assert should_cancel() is False
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=False
+    )
     pending = _schedule_baseline(service, trainer)
     manager = service.study.training_manager
     original_build = service.state_snapshot.build
@@ -1112,7 +1059,7 @@ def test_terminal_queue_handoff_failure_retries_once_after_shutdown_fence(
     assert application_events == []
     assert saliency_events == []
 
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
     original_enqueue = boundary._enqueue_deliveries
 
     def fail_first_handoff(notifications):
@@ -1216,7 +1163,7 @@ def test_terminal_queue_handoff_failure_retries_without_public_state_read(
             publication_delivered.set(),
         ),
     )
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
     original_enqueue = boundary._enqueue_deliveries
     handoff_attempts = 0
 
@@ -1381,7 +1328,7 @@ def test_newer_terminal_generation_supersedes_failed_old_public_delivery() -> No
     service.publication_lifecycle.publish_post_training_saliency_terminal_state(second)
 
     assert second_delivered.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-    assert service.publication_lifecycle.saliency_notification_boundary.wait_for_idle(
+    assert service.publication_lifecycle.coordinator.wait_for_saliency_delivery(
         timeout=_THREAD_WATCHDOG_SECONDS
     )
     publication = service.get_view_publication()
@@ -1434,7 +1381,7 @@ def test_shutdown_release_retries_real_ui_adapter_handoff_before_reopening(
     )
     assert service.publication_lifecycle.pending_saliency_terminal() == terminal_status
 
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
     original_enqueue = boundary._enqueue_deliveries
     handoff_attempts = 0
 
@@ -1511,8 +1458,8 @@ def test_shutdown_release_waits_for_manager_terminal_ledger_commit(
 
     def notify_then_try_release(event: str, status: PostTrainingSaliencyStatus):
         delivered = original_notify(event, status)
-        boundary = service.publication_lifecycle.saliency_notification_boundary
-        assert boundary.has_delivered_generation(status.generation)
+        coordinator = service.publication_lifecycle.coordinator
+        assert coordinator.has_delivered_saliency_generation(status.generation)
         service.request_shutdown_fence()
         race_ledgers.append(
             manager.get_post_training_saliency_terminal_delivery_state()
@@ -1585,11 +1532,11 @@ def test_shutdown_release_retries_unowned_manager_terminal_after_primitive_failu
     service.request_shutdown_fence()
     with monkeypatch.context() as retry_faults:
         retry_faults.setattr(
-            "XBrainLab.backend.training_manager.Timer",
+            "XBrainLab.backend.training.lifecycle.Timer",
             _RetryPrimitiveConstructorFailure,
         )
         retry_faults.setattr(
-            "XBrainLab.backend.training_manager.Thread",
+            "XBrainLab.backend.training.lifecycle.Thread",
             _RetryPrimitiveConstructorFailure,
         )
         manager._notify_post_training_saliency_terminal(terminal_status)
@@ -1735,7 +1682,7 @@ def test_close_discards_retryable_terminal_after_queue_handoff_failure(
         "saliency_changed",
         lambda: saliency_events.append("saliency_changed"),
     )
-    boundary = service.publication_lifecycle.saliency_notification_boundary
+    boundary = service.publication_lifecycle.coordinator._saliency_boundary
 
     def fail_handoff(_notifications) -> None:
         raise RuntimeError("terminal queue unavailable during close")
@@ -1807,7 +1754,7 @@ def test_close_discards_committed_terminal_after_public_observer_failure() -> No
     service.close()
 
     assert service.publication_lifecycle.pending_saliency_terminal() is None
-    assert service.publication_lifecycle.saliency_notification_boundary.wait_for_idle(
+    assert service.publication_lifecycle.coordinator.wait_for_saliency_delivery(
         timeout=0.1
     )
     assert saliency_events == []
@@ -2018,19 +1965,9 @@ def test_reset_does_not_deadlock_with_terminal_publication_callback(
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=None
+    )
     pending = _schedule_baseline(service, trainer)
     pending_status_generation = (
         pending.state.visualization.post_training_saliency.generation
@@ -2060,19 +1997,9 @@ def test_shutdown_fence_blocks_late_worker_terminal_publication(monkeypatch) -> 
     service, trainer, holder, record, initial_eval_record = (
         _completed_training_service()
     )
-    compute_started = Event()
-    release_compute = Event()
-    terminal_eval_record = _bound_saliency_eval_record(holder, record)
-
-    def bounded_compute(plan, *, should_cancel, epoch_data_fingerprints=None):
-        compute_started.set()
-        assert release_compute.wait(timeout=_THREAD_WATCHDOG_SECONDS)
-        return PreparedSaliencyUpdate(
-            plan=plan,
-            eval_records=((record, initial_eval_record, terminal_eval_record),),
-        )
-
-    monkeypatch.setattr(holder, "compute_saliency_update", bounded_compute)
+    compute_started, release_compute = _pause_saliency_compute(
+        monkeypatch, holder, record, initial_eval_record, expect_cancel=None
+    )
     pending = _schedule_baseline(service, trainer)
     terminal_events: list[TrainingLifecycleEvent] = []
     service.training.subscribe(
@@ -2416,7 +2343,7 @@ def test_saliency_render_rejects_a_stale_publication_generation() -> None:
     stale_request = _render_request(first_publication)
 
     replacement = _bound_saliency_eval_record(holder, record, saliency_value=2.0)
-    record.set_eval_record(replacement)
+    record.set_evaluation_records({"test": replacement}, primary_split="test")
     service.get_state()
     current_publication = service.get_view_publication()
 
@@ -2492,11 +2419,12 @@ def test_sealed_saliency_renders_after_complete_montage_apply(tmp_path: Path) ->
     )
 
     study = Study()
-    study.epoch_data = epoch_data
+    study.data_manager.epoch_data = epoch_data
     study.data_manager.loaded_data_list = [source]
     study.data_manager.preprocessed_data_list = [source]
-    study.training_manager.set_model_holder(model_holder)
-    study.training_manager.set_training_option(option)
+    study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
 
@@ -2574,19 +2502,19 @@ def test_saliency_render_rejects_a_commit_that_crosses_the_copy_barrier(
 
     from XBrainLab.backend.application import saliency_render
 
-    original_copy = saliency_render._copy_array_readonly
+    original_copy = saliency_render.readonly_array
     commit_count = 0
 
     def commit_during_first_copy(value):
         nonlocal commit_count
         commit_count += 1
         if commit_count == 1:
-            record.set_eval_record(replacement)
+            record.set_evaluation_records({"test": replacement}, primary_split="test")
         return original_copy(value)
 
     monkeypatch.setattr(
         saliency_render,
-        "_copy_array_readonly",
+        "readonly_array",
         commit_during_first_copy,
     )
 
@@ -2612,6 +2540,8 @@ def test_saliency_render_arrays_are_readonly_and_detached() -> None:
     copied = render.data.saliency_by_class[0]
 
     assert copied.flags.writeable is False
+    with pytest.raises(ValueError):
+        copied.setflags(write=True)
     with pytest.raises(ValueError):
         source_record.gradient[0].fill(9.0)
     assert np.all(copied == 1.0)

@@ -6,7 +6,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from XBrainLab.backend.training_state_contract import TrainingStateToken
+from XBrainLab.backend.training.state import TrainingStateToken
 
 _STABLE_READ_WAIT_SECONDS = 0.05
 

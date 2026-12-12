@@ -21,8 +21,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.dev import capture_visualization_render_walkthrough as capture_script
-from scripts.dev.capture_visualization_render_walkthrough import (
+from scripts.validation import (
+    capture_visualization_render_walkthrough as capture_script,
+)
+from scripts.validation.capture_artifacts import (
+    source_identity_digest,
+)
+from scripts.validation.capture_visualization_render_walkthrough import (
     RENDER_TAB_SPECS,
     ROOT,
     THREE_D_TAB_SPECS,
@@ -50,9 +55,6 @@ from scripts.dev.capture_visualization_render_walkthrough import (
     stable_artifact_payload,
     validate_visualization_render_payload,
 )
-from scripts.dev.chatpanel_guided_boundary.artifact_integrity import (
-    source_identity_digest,
-)
 from XBrainLab.backend.application import (
     ApplyMontageCommand,
     SaliencyCommand,
@@ -69,13 +71,16 @@ from XBrainLab.ui.interaction_outcome import InteractionOutcome
 def test_failed_training_preparation_releases_real_service_and_exception_hook(
     qapp, tmp_path, monkeypatch, unexpected
 ) -> None:
-    from XBrainLab.backend import study as study_module
-    from XBrainLab.backend.application import get_application_service
+    services = []
+    get_service = capture_script.get_application_service
 
-    study = study_module.Study()
-    service = get_application_service(study)
+    def observe_service(study):
+        service = get_service(study)
+        services.append(service)
+        return service
+
     original_hook = capture_script.sys.excepthook
-    monkeypatch.setattr(study_module, "Study", lambda: study)
+    monkeypatch.setattr(capture_script, "get_application_service", observe_service)
     monkeypatch.setattr(capture_script, "collect_source_identity", lambda *_a, **_k: {})
     if unexpected:
 
@@ -105,10 +110,11 @@ def test_failed_training_preparation_releases_real_service_and_exception_hook(
             )
             assert payload["status"] == "failed"
             assert payload["failure_reason"] == "Dataset preparation failed."
-        assert service.is_closed
+        assert services and all(service.is_closed for service in services)
         assert capture_script.sys.excepthook is original_hook
     finally:
-        service.close()
+        for service in services:
+            service.close()
         capture_script.sys.excepthook = original_hook
 
 
@@ -467,29 +473,30 @@ def test_native_framebuffer_composite_places_render_in_plotter_geometry(
         assert image.getpixel((60, 40)) == (180, 70, 45)
 
 
+class _FramebufferCanvas(QWidget):
+    def draw(self) -> None:
+        return None
+
+    def buffer_rgba(self) -> np.ndarray:
+        frame = np.zeros((60, 160, 4), dtype=np.uint8)
+        frame[:, :, 0] = 180
+        frame[:, :, 1] = 70
+        frame[:, :, 2] = 45
+        frame[:, :, 3] = 255
+        return frame
+
+
 def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
     qapp,
     tmp_path,
 ) -> None:
-    class FramebufferCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            frame = np.zeros((60, 160, 4), dtype=np.uint8)
-            frame[:, :, 0] = 180
-            frame[:, :, 1] = 70
-            frame[:, :, 2] = 45
-            frame[:, :, 3] = 255
-            return frame
-
     window = QMainWindow()
     content = QWidget()
     layout = QVBoxLayout(content)
     header = QLabel("Visualization shell")
     header.setStyleSheet("background: rgb(40, 45, 50); color: white;")
     header.setFixedHeight(30)
-    canvas = FramebufferCanvas()
+    canvas = _FramebufferCanvas()
     canvas.setStyleSheet("background: rgb(16, 18, 20);")
     canvas.setMinimumSize(160, 160)
     footer = QLabel("Application status")
@@ -560,29 +567,17 @@ def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
         assert red > green > blue
 
 
+@pytest.mark.parametrize("missing_scrollbar", [False, True])
 def test_matplotlib_window_capture_preserves_scroll_area_canvas(
-    qapp,
-    tmp_path,
+    qapp, tmp_path, monkeypatch, missing_scrollbar
 ) -> None:
-    class FramebufferCanvas(QWidget):
-        def draw(self) -> None:
-            return None
-
-        def buffer_rgba(self) -> np.ndarray:
-            frame = np.zeros((60, 160, 4), dtype=np.uint8)
-            frame[:, :, 0] = 180
-            frame[:, :, 1] = 70
-            frame[:, :, 2] = 45
-            frame[:, :, 3] = 255
-            return frame
-
     window = QMainWindow()
     content = QWidget()
     layout = QHBoxLayout(content)
     scroll_area = QScrollArea()
     scroll_area.setWidgetResizable(False)
-    canvas = FramebufferCanvas()
-    canvas.setFixedSize(260, 180)
+    canvas = _FramebufferCanvas()
+    canvas.setFixedSize(460, 380)
     scroll_area.setWidget(canvas)
     sidebar = QLabel("Sidebar")
     sidebar.setStyleSheet("background: rgb(20, 150, 40); color: white;")
@@ -593,9 +588,26 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     window.resize(340, 240)
     window.show()
     qapp.processEvents()
+    horizontal = scroll_area.horizontalScrollBar()
+    vertical = scroll_area.verticalScrollBar()
+    horizontal.setValue(33)
+    vertical.setValue(47)
+    assert (horizontal.value(), vertical.value()) == (33, 47)
     geometry = capture_script._widget_geometry(canvas, window)
     screenshot = tmp_path / "scrollable-matplotlib-window.png"
 
+    captured_scroll = []
+    capture_window = capture_script._capture_fully_rendered_window
+
+    def observe_capture(*args, **kwargs):
+        captured_scroll.append((horizontal.value(), vertical.value()))
+        return capture_window(*args, **kwargs)
+
+    monkeypatch.setattr(
+        capture_script, "_capture_fully_rendered_window", observe_capture
+    )
+    if missing_scrollbar:
+        monkeypatch.setattr(scroll_area, "horizontalScrollBar", lambda: None)
     capture_code = _capture_matplotlib_window(
         window,
         canvas,
@@ -604,10 +616,16 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
         validate_complete=False,
     )
 
-    assert capture_code == 0
+    assert captured_scroll == ([] if missing_scrollbar else [(33, 47)])
+    assert capture_code == (3 if missing_scrollbar else 0)
+    assert (horizontal.value(), vertical.value()) == (33, 47)
     assert scroll_area.widget() is canvas
     assert canvas.isVisible()
+    if missing_scrollbar:
+        assert not screenshot.exists()
+        return
     with Image.open(screenshot) as image:
+        assert image.getpixel((geometry["x"] + 10, geometry["y"] + 10)) == (180, 70, 45)
         red, green, blue = image.getpixel((300, 120))
         assert green > blue > red
 
@@ -821,54 +839,14 @@ def _base_payload():
         },
         "renders": [
             {
-                "tab": "Saliency Map",
+                "tab": tab,
                 "transform_controls": _transform_controls(
-                    "Saliency Map", absolute_visible=True
+                    tab, absolute_visible=tab != "Spectrogram"
                 ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean over EEG epochs"
-                ),
-                "screenshot": "map.png",
+                "explanation_context": f"A01T.gdf +2 files · Fold 1 · Run 1 · {context}",
+                "screenshot": screenshot,
                 "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True},
-                "screenshot_region": {"ok": True},
-            },
-            {
-                "tab": "Spectrogram",
-                "transform_controls": _transform_controls(
-                    "Spectrogram", absolute_visible=False
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean magnitude over EEG epochs and channels"
-                ),
-                "screenshot": "spectrogram.png",
-                "ok": True,
-                "error_visible": False,
-                "axes_count": 3,
-                "image_count": 2,
-                "canvas_visible": True,
-                "canvas_geometry": {"ok": True},
-                "artist_layout": {"ok": True},
-                "screenshot_region": {"ok": True},
-            },
-            {
-                "tab": "Topographic Map",
-                "transform_controls": _transform_controls(
-                    "Topographic Map", absolute_visible=True
-                ),
-                "explanation_context": (
-                    "A01T.gdf +2 files · Fold 1 · Run 1 · "
-                    "True class · Mean over EEG epochs and time"
-                ),
-                "screenshot": "topomap.png",
-                "ok": True,
+                "render_settled": True,
                 "error_visible": False,
                 "axes_count": 3,
                 "image_count": 2,
@@ -876,7 +854,20 @@ def _base_payload():
                 "canvas_geometry": {"ok": True},
                 "artist_layout": {"ok": True, "right_margin_pixels": 12.0},
                 "screenshot_region": {"ok": True},
-            },
+            }
+            for tab, screenshot, context in (
+                ("Saliency Map", "map.png", "True class · Mean over EEG epochs"),
+                (
+                    "Spectrogram",
+                    "spectrogram.png",
+                    "True class · Mean magnitude over EEG epochs and channels",
+                ),
+                (
+                    "Topographic Map",
+                    "topomap.png",
+                    "True class · Mean over EEG epochs and time",
+                ),
+            )
         ],
         "blocked_renders": [
             {
@@ -947,9 +938,28 @@ def _payload_with_screenshots(tmp_path):
         for y in range(10, 110, 8):
             for x in range(112, 154):
                 image.putpixel((x, y), (190, 198, 206))
+        pixels = {"x": 20, "y": 100, "width": 64, "height": 16}
+        blocked = item["tab"] == "3D Plot"
+        for x in range(20, 84):
+            for y in range(100, 116):
+                if not blocked or y == 108:
+                    image.putpixel((x, y), (60 if blocked else 40 + x, 95, 155))
         image.save(path)
         item["screenshot"] = str(path)
         item["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        size = {"width": image.width, "height": image.height}
+        if blocked:
+            item["message_geometry"] = {"ok": True, **pixels}
+        else:
+            item["window_size"] = size
+            item["canvas_geometry"] = {"ok": True, **pixels}
+        item["screenshot_region"] = _screenshot_region_evidence(
+            path,
+            pixels,
+            window_size=size,
+            require_chromatic_content=True,
+            allow_sparse_foreground=blocked,
+        )
     return payload
 
 
@@ -976,6 +986,7 @@ def _interactive_payload_with_screenshots(tmp_path):
                 (40 + (x % 160), 35 + (y % 120), 190 - (x % 90)),
             )
     image.save(screenshot)
+    pixels = {"x": 18, "y": 16, "width": 64, "height": 64}
     payload["interactive_renders"] = [
         {
             "tab": "3D Plot",
@@ -986,7 +997,7 @@ def _interactive_payload_with_screenshots(tmp_path):
             "terminal_settled": True,
             "plotter_created": True,
             "plotter_visible": True,
-            "plotter_geometry": {"ok": True},
+            "plotter_geometry": {"ok": True, **pixels},
             "render_evidence": {
                 "ok": True,
                 "render_window_rendered": True,
@@ -1008,12 +1019,12 @@ def _interactive_payload_with_screenshots(tmp_path):
                     "after_tab_return",
                 )
             },
-            "screenshot_region": {
-                "ok": True,
-                "unique_color_count": 200,
-                "chromatic_fraction": 0.4,
-                "sentinel_fraction": 0.0,
-            },
+            "screenshot_region": _screenshot_region_evidence(
+                screenshot,
+                pixels,
+                window_size={"width": 160, "height": 120},
+                require_chromatic_content=True,
+            ),
             "capture_method": "vtk_framebuffer_composite",
         }
     ]
@@ -1232,6 +1243,16 @@ def test_validate_visualization_payload_requires_exact_source_identity(tmp_path)
     assert "source identity" in reason.lower()
 
 
+def test_visualization_rejects_forged_summary_with_matching_source_snapshots(tmp_path):
+    payload = _payload_with_screenshots(tmp_path)
+    payload["source_capture"]["commit_sha"] = "0" * 40
+
+    ok, reason = validate_visualization_render_payload(payload)
+
+    assert not ok
+    assert "source capture summary is inconsistent" in reason
+
+
 def test_validate_visualization_payload_rejects_source_change_during_capture(tmp_path):
     payload = _payload_with_screenshots(tmp_path)
     changed = dict(payload["source_identity_at_completion"])
@@ -1247,41 +1268,25 @@ def test_validate_visualization_payload_rejects_source_change_during_capture(tmp
     assert "changed" in reason.lower() or "stale" in reason.lower()
 
 
-def test_validate_visualization_payload_requires_tab_transform_state(tmp_path):
+@pytest.mark.parametrize(
+    ("tab", "damage", "messages"),
+    [
+        (1, {"visible": True}, ("Spectrogram", "Absolute")),
+        (2, {"visible": False}, ("Topographic Map", "restored")),
+        (1, {"grid_position": [0, 7, 1, 1]}, ("empty Absolute control slot",)),
+    ],
+)
+def test_validate_visualization_payload_requires_tab_transform_state(
+    tmp_path, tab, damage, messages
+):
     payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["transform_controls"]["absolute"]["visible"] = True
+    payload["renders"][tab]["transform_controls"]["absolute"].update(damage)
 
     ok, reason = validate_visualization_render_payload(payload)
 
     assert ok is False
-    assert "Spectrogram" in reason
-    assert "Absolute" in reason
-
-
-def test_validate_visualization_payload_requires_absolute_restoration(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["transform_controls"]["absolute"]["visible"] = False
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
-    assert "restored" in reason
-
-
-def test_validate_visualization_payload_rejects_hidden_absolute_layout_hole(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["transform_controls"]["absolute"]["grid_position"] = [
-        0,
-        7,
-        1,
-        1,
-    ]
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "empty Absolute control slot" in reason
+    for message in messages:
+        assert message in reason
 
 
 def test_validate_visualization_payload_requires_normalize_before_absolute(tmp_path):
@@ -1321,86 +1326,118 @@ def test_validate_visualization_payload_requires_each_render_tab(tmp_path):
     assert "Topographic Map" in reason
 
 
-def test_validate_visualization_payload_rejects_placeholder_canvas(tmp_path):
+@pytest.mark.parametrize(
+    ("tab", "field", "invalid_value", "expected_reason"),
+    [
+        ("Saliency Map", "render_settled", False, "capture timeout"),
+        ("Saliency Map", "axes_count", 0, "rendered axes"),
+        ("Saliency Map", "image_count", 0, "rendered image"),
+        ("Saliency Map", "screenshot_sha256", "0" * 64, "SHA-256"),
+        (
+            "Spectrogram",
+            "screenshot_region",
+            {
+                "ok": False,
+                "reason": "plot region is visually empty",
+                "unique_color_count": 1,
+                "dominant_color_fraction": 1.0,
+            },
+            "visually empty",
+        ),
+        (
+            "Spectrogram",
+            "explanation_context",
+            "Grouped by true class label · Mean across evaluated epochs",
+            "scientific context",
+        ),
+        (
+            "Spectrogram",
+            "artist_layout",
+            {
+                "ok": False,
+                "reason": "axes 0 extends beyond the canvas",
+                "clipped_axes": [0],
+            },
+            "extends beyond the canvas",
+        ),
+        (
+            "Topographic Map",
+            "artist_layout",
+            {"ok": True, "right_margin_pixels": 1.0},
+            "colorbar",
+        ),
+    ],
+)
+def test_validate_visualization_payload_rejects_invalid_tab_evidence(
+    tmp_path, tab, field, invalid_value, expected_reason
+):
     payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0]["image_count"] = 0
+    render = next(item for item in payload["renders"] if item["tab"] == tab)
+    render[field] = invalid_value
 
     ok, reason = validate_visualization_render_payload(payload)
 
     assert ok is False
-    assert "Saliency Map" in reason
-    assert "rendered image" in reason
+    assert tab in reason
+    assert expected_reason in reason
 
 
-def test_validate_visualization_payload_rejects_blank_render_region(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["screenshot_region"] = {
-        "ok": False,
-        "reason": "plot region is visually empty",
-        "unique_color_count": 1,
-        "dominant_color_fraction": 1.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "visually empty" in reason
-
-
-def test_validate_visualization_payload_rejects_stale_explanation_context(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["explanation_context"] = (
-        "Grouped by true class label · Mean across evaluated epochs"
+@pytest.mark.parametrize("group", ["renders", "interactive_renders", "blocked_renders"])
+def test_saved_screenshot_rejects_erased_render_with_valid_digest(tmp_path, group):
+    payload = (
+        _interactive_payload_with_screenshots(tmp_path)
+        if group == "interactive_renders"
+        else _payload_with_screenshots(tmp_path)
     )
+    render = payload[group][0]
+    path = Path(render["screenshot"])
+    rect = render["screenshot_region"]["pixel_rect"]
+    box = (rect["x"], rect["y"], rect["x"] + rect["width"], rect["y"] + rect["height"])
+    with Image.open(path) as captured:
+        damaged = captured.copy()
+    damaged.paste((32, 32, 32), box)
+    damaged.save(path)
+    render["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
 
     ok, reason = validate_visualization_render_payload(payload)
 
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "scientific context" in reason
+    assert not ok
+    assert "visually empty" in reason, reason
+
+
+@pytest.mark.parametrize(
+    ("group", "geometry"),
+    [
+        ("interactive_renders", "plotter_geometry"),
+        ("blocked_renders", "message_geometry"),
+    ],
+)
+def test_saved_3d_rejects_painted_crop_outside_widget(tmp_path, group, geometry):
+    payload = (
+        _interactive_payload_with_screenshots(tmp_path)
+        if group == "interactive_renders"
+        else _payload_with_screenshots(tmp_path)
+    )
+    render = payload[group][0]
+    # Leave the PNG and its correctly measured painted crop intact.
+    render[geometry] = {"ok": True, "x": 2, "y": 20, "width": 10, "height": 20}
+
+    ok, reason = validate_visualization_render_payload(payload)
+
+    assert not ok
+    assert "visually empty" in reason, reason
 
 
 def test_validate_visualization_payload_rejects_duplicate_tab_capture(tmp_path):
     payload = _payload_with_screenshots(tmp_path)
     payload["renders"][2]["screenshot"] = payload["renders"][1]["screenshot"]
-    payload["renders"][2]["screenshot_sha256"] = payload["renders"][1][
-        "screenshot_sha256"
-    ]
+    digest = payload["renders"][1]["screenshot_sha256"]
+    payload["renders"][2]["screenshot_sha256"] = f" {digest.upper()} "
 
     ok, reason = validate_visualization_render_payload(payload)
 
     assert ok is False
     assert "identical screenshot" in reason
-
-
-def test_validate_visualization_payload_rejects_clipped_matplotlib_artist(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][1]["artist_layout"] = {
-        "ok": False,
-        "reason": "axes 0 extends beyond the canvas",
-        "clipped_axes": [0],
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Spectrogram" in reason
-    assert "extends beyond the canvas" in reason
-
-
-def test_validate_visualization_payload_rejects_tight_topomap_colorbar(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][2]["artist_layout"] = {
-        "ok": True,
-        "right_margin_pixels": 1.0,
-    }
-
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
-    assert "colorbar" in reason
 
 
 def test_validate_visualization_payload_requires_3d_blocked_reason(tmp_path):
@@ -1529,90 +1566,42 @@ def test_interactive_capture_grabs_framebuffer_before_tab_transition(
     assert result["ok"] is True
 
 
-def test_orientation_binding_evidence_rejects_centered_overlay_viewport() -> None:
-    class RenderWindow:
-        def GetActualSize(self):
-            return (750, 750)
-
-    class Renderer:
-        def __init__(self, viewport):
-            self.viewport = viewport
-
-        def GetViewport(self):
-            return self.viewport
-
-        def GetRenderWindow(self):
-            return RenderWindow()
-
-    parent_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-    overlay_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-
-    class Representation:
-        def GetRenderer(self):
-            return overlay_renderer
-
-    class OrientationWidget:
-        def GetRepresentation(self):
-            return Representation()
-
-        def GetParentRenderer(self):
-            return parent_renderer
-
-    widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=OrientationWidget()),
-        plotter_widget=SimpleNamespace(
-            renderer=parent_renderer,
+@pytest.mark.parametrize(
+    ("overlay_viewport", "expected_ok"),
+    [
+        pytest.param((0, 0, 1, 1), False, id="centered-overlay"),
+        pytest.param(
+            (622 / 750, 622 / 750, 734 / 750, 734 / 750), True, id="top-right-overlay"
         ),
+    ],
+)
+def test_orientation_binding_measures_overlay_in_parent_viewport(
+    overlay_viewport, expected_ok
+):
+    window = SimpleNamespace(GetActualSize=lambda: (750, 750))
+    parent = SimpleNamespace(
+        GetViewport=lambda: (0, 0, 1, 1), GetRenderWindow=lambda: window
+    )
+    overlay = SimpleNamespace(
+        GetViewport=lambda: overlay_viewport, GetRenderWindow=lambda: window
+    )
+    orientation = SimpleNamespace(
+        GetRepresentation=lambda: SimpleNamespace(GetRenderer=lambda: overlay),
+        GetParentRenderer=lambda: parent,
+    )
+    widget = SimpleNamespace(
+        _saliency_scene=SimpleNamespace(_orientation_widget=orientation),
+        plotter_widget=SimpleNamespace(renderer=parent),
     )
 
     evidence = capture_script._orientation_binding_evidence(widget)
-
-    assert evidence["ok"] is False
-    assert evidence["renderer_viewport"] == [0.0, 0.0, 1.0, 1.0]
-    assert "geometry is invalid" in evidence["reason"]
-
-
-def test_orientation_binding_evidence_accepts_750px_top_right_overlay() -> None:
-    class RenderWindow:
-        def GetActualSize(self):
-            return (750, 750)
-
-    class Renderer:
-        def __init__(self, viewport):
-            self.viewport = viewport
-
-        def GetViewport(self):
-            return self.viewport
-
-        def GetRenderWindow(self):
-            return RenderWindow()
-
-    parent_renderer = Renderer((0.0, 0.0, 1.0, 1.0))
-    overlay_renderer = Renderer((622 / 750, 622 / 750, 734 / 750, 734 / 750))
-
-    class Representation:
-        def GetRenderer(self):
-            return overlay_renderer
-
-    class OrientationWidget:
-        def GetRepresentation(self):
-            return Representation()
-
-        def GetParentRenderer(self):
-            return parent_renderer
-
-    widget = SimpleNamespace(
-        _saliency_scene=SimpleNamespace(_orientation_widget=OrientationWidget()),
-        plotter_widget=SimpleNamespace(
-            renderer=parent_renderer,
-        ),
-    )
-
-    evidence = capture_script._orientation_binding_evidence(widget)
-
-    assert evidence["ok"] is True
-    assert evidence["overlay_size_pixels"] == [112.0, 112.0]
-    assert evidence["right_top_gap_pixels"] == [16.0, 16.0]
+    assert evidence["ok"] is expected_ok
+    assert evidence["renderer_viewport"] == list(overlay_viewport)
+    if expected_ok:
+        assert evidence["overlay_size_pixels"] == [112.0, 112.0]
+        assert evidence["right_top_gap_pixels"] == [16.0, 16.0]
+    else:
+        assert "geometry is invalid" in evidence["reason"]
 
 
 @pytest.fixture
@@ -1925,15 +1914,18 @@ def test_validate_visualization_payload_rejects_missing_screenshot_file(tmp_path
     assert "Saliency Map screenshot file was not found" in reason
 
 
-def test_validate_visualization_payload_rejects_screenshot_digest_mismatch(tmp_path):
+def test_saved_render_rejects_corrupt_image_even_when_digest_matches(tmp_path):
     payload = _payload_with_screenshots(tmp_path)
-    payload["renders"][0]["screenshot_sha256"] = "0" * 64
+    render = payload["renders"][0]
+    path = Path(render["screenshot"])
+    invalid = b"invalid screenshot bytes"
+    path.write_bytes(invalid)
+    render["screenshot_sha256"] = hashlib.sha256(invalid).hexdigest()
 
     ok, reason = validate_visualization_render_payload(payload)
 
-    assert ok is False
-    assert "Saliency Map" in reason
-    assert "SHA-256" in reason
+    assert not ok
+    assert "could not read the PNG" in reason
 
 
 def test_validate_screenshot_rejects_partially_black_main_window_shell(tmp_path):
@@ -1980,6 +1972,24 @@ def test_validate_screenshot_accepts_painted_dark_theme_shell(tmp_path):
 
     assert ok is True
     assert reason == ""
+
+
+def test_screenshot_region_fractions_count_pixels_not_distinct_colors():
+    image = Image.new("RGB", (10, 10), "white")
+    image.paste((0, 0, 0), (0, 0, 2, 10))
+    image.paste((255, 0, 255), (2, 0, 5, 10))
+    image.paste((15, 45, 92), (5, 0, 9, 10))
+    evidence = _screenshot_region_evidence(
+        image,
+        {"ok": True, "x": 0, "y": 0, "width": 10, "height": 10},
+        window_size={"width": 10, "height": 10},
+        require_chromatic_content=True,
+    )
+    assert evidence["near_black_fraction"] == 0.2
+    assert evidence["sentinel_fraction"] == 0.3
+    assert evidence["dominant_color_fraction"] == 0.4
+    assert evidence["chromatic_fraction"] == 0.7
+    assert evidence["unique_color_count"] == 4
 
 
 def test_screenshot_region_evidence_rejects_flat_canvas(tmp_path):

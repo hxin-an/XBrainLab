@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ctypes
+import gc
 import inspect
 import os
+import sys
+from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -50,12 +54,88 @@ def test_directory_snapshot_rejects_same_path_replacement(tmp_path: Path) -> Non
 
 
 @pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Windows native handle queries")
+def test_repeated_artifact_reads_release_per_operation_types(tmp_path: Path) -> None:
+    artifact = tmp_path / "artifact.bin"
+    artifact.write_bytes(b"data")
+    snapshot = capture_directory_identity(tmp_path)
+
+    def read_artifact() -> None:
+        with (
+            retain_directory_identity(tmp_path, expected=snapshot) as identity,
+            identity.open_existing_binary(artifact) as stream,
+        ):
+            assert stream.read() == b"data"
+
+    def live_native_types() -> int:
+        gc.collect()
+        return sum(
+            1
+            for obj in gc.get_objects()
+            if isinstance(obj, type)
+            and obj.__module__ == filesystem_identity.__name__
+            and issubclass(obj, ctypes.Structure)
+        )
+
+    read_artifact()
+    initial = live_native_types()
+    for _ in range(4):
+        read_artifact()
+    assert live_native_types() == initial
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory sharing contract")
+def test_windows_directory_can_be_renamed_after_lease_closes(tmp_path: Path) -> None:
+    target = tmp_path / "original"
+    moved = tmp_path / "moved"
+    target.mkdir()
+    snapshot = capture_directory_identity(target)
+    with retain_directory_identity(target, expected=snapshot):
+        with pytest.raises(PermissionError) as error:
+            target.rename(moved)
+        assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION
+    target.rename(moved)
+    assert moved.is_dir()
+
+
+@pytest.mark.platform_contract
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory identity contract")
 def test_non_windows_directory_identity_revalidates_normally(tmp_path: Path) -> None:
     with retain_directory_identity(tmp_path) as identity:
         identity.assert_matches(tmp_path)
 
     assert identity.closed is True
+
+
+def test_windows_batch_pins_distinct_case_paths_and_releases_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = PureWindowsPath(r"\\wsl.localhost\Ubuntu\data")
+    directories = [str(root / name) for name in ("Active", "active", "missing")]
+    opened: dict[str, _FakeHandle] = {}
+
+    def open_directory(path: PureWindowsPath, *, prevent_replacement: bool):
+        assert prevent_replacement
+        assert str(path) not in opened
+        if path.name == "missing":
+            assert all(not handle.closed for handle in opened.values())
+            raise FileNotFoundError(str(path))
+        handle = _FakeHandle()
+        opened[str(path)] = handle
+        return handle
+
+    monkeypatch.setattr(filesystem_identity, "_is_windows", lambda: True)
+    monkeypatch.setattr(filesystem_identity, "Path", PureWindowsPath)
+    monkeypatch.setattr(filesystem_identity, "_canonical_directory", str)
+    monkeypatch.setattr(
+        filesystem_identity, "_open_windows_directory_handle", open_directory
+    )
+    with pytest.raises(FileNotFoundError), ExitStack() as stack:
+        filesystem_identity.guard_source_directories(directories, stack)
+
+    assert set(opened) == {root.anchor, str(root), *directories[:2]}
+    assert all(handle.closed for handle in opened.values())
 
 
 def test_simulated_windows_ancestor_replacement_fails_closed(
@@ -182,3 +262,68 @@ def test_directory_handle_identity_requires_a_supported_provider_and_file_id(
     else:
         identity = filesystem_identity._windows_handle_identity(path, handle)
         assert (identity.device, identity.file_id) == (41, inode)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory notifications")
+def test_directory_monitor_allows_neighbours_but_detects_restored_ancestor(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "recordings"
+    leaf = root / "sub-01"
+    leaf.mkdir(parents=True)
+    with ExitStack() as stack:
+        moved = filesystem_identity.guard_source_directories([str(leaf)], stack)
+        (leaf / "notes.txt").touch()
+        assert not moved()
+        root.rename(tmp_path / "parked").rename(root)
+        assert moved()
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+def test_traversable_shared_parent_does_not_require_a_directory_listing(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+    leaf = shared / "public"
+    leaf.mkdir(parents=True)
+    shared.chmod(0o111)
+    try:
+        with ExitStack() as stack:
+            moved = filesystem_identity.guard_source_directories([str(leaf)], stack)
+            neighbour = tmp_path / "notes.txt"
+            neighbour.touch()
+            neighbour.rename(tmp_path / "unrelated.txt").unlink()
+            assert not moved()
+            shared.rename(tmp_path / "shifted").rename(shared)
+            assert moved()
+    finally:
+        shared.chmod(0o700)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux inotify instance limit")
+def test_import_checks_directory_versions_when_inotify_instances_run_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    def exhausted(flags):
+        ctypes.set_errno(errno.EMFILE)
+        return -1
+
+    leaf = tmp_path / "recordings"
+    leaf.mkdir()
+    with ExitStack() as stack:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ctypes,
+                "CDLL",
+                lambda *a, **kw: SimpleNamespace(inotify_init1=exhausted),
+            )
+            moved = filesystem_identity.guard_source_directories([str(leaf)], stack)
+        assert not moved()
+        leaf.rename(tmp_path / "previous")
+        leaf.mkdir()
+        assert moved()

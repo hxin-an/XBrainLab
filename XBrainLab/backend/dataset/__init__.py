@@ -1,28 +1,26 @@
-"""Dataset package for data splitting, epoch management, and dataset generation."""
+"""EEG recording, epoch, and partitioned dataset representations."""
 
-from .data_splitter import DataSplitter, DataSplittingConfig
-from .dataset import Dataset
-from .dataset_generator import DatasetGenerator
-from .epochs import Epochs, EpochWindowProvenance
-from .option import SplitByType, SplitUnit, TrainingType, ValSplitByType
-from .split_audit import (
-    SplitAuditIssue,
-    SplitAuditResult,
-    audit_dataset_splits,
-)
+from typing import Any
 
-__all__ = [
-    "DataSplitter",
-    "DataSplittingConfig",
-    "Dataset",
-    "DatasetGenerator",
-    "EpochWindowProvenance",
-    "Epochs",
-    "SplitAuditIssue",
-    "SplitAuditResult",
-    "SplitByType",
-    "SplitUnit",
-    "TrainingType",
-    "ValSplitByType",
-    "audit_dataset_splits",
-]
+from XBrainLab import _load_export
+
+_EXPORT_MODULES = {
+    "DataSplitter": "..splitting.config",
+    "DataSplittingConfig": "..splitting.config",
+    "Dataset": ".dataset",
+    "DatasetGenerator": "..splitting.allocation",
+    "EpochWindowProvenance": ".epochs",
+    "Epochs": ".epochs",
+    "SplitAuditIssue": "..splitting.audit",
+    "SplitAuditResult": "..splitting.audit",
+    "SplitByType": "..splitting.options",
+    "SplitUnit": "..splitting.options",
+    "TrainingType": "..splitting.options",
+    "ValSplitByType": "..splitting.options",
+    "audit_dataset_splits": "..splitting.audit",
+}
+__all__ = list(_EXPORT_MODULES)  # pyright: ignore[reportUnsupportedDunderAll]
+
+
+def __getattr__(name: str) -> Any:
+    return _load_export(name, __name__, _EXPORT_MODULES)

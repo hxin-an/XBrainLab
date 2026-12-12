@@ -39,6 +39,7 @@ from XBrainLab.backend.application.epoch_context import (
     validated_epoch_context_availability,
     validated_epoch_window_mode,
 )
+from XBrainLab.backend.event_semantics import event_code_sort_key
 from XBrainLab.ui.components.modal_presentation import show_warning
 from XBrainLab.ui.components.presentation import fit_table_to_all_rows
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -750,7 +751,7 @@ class EpochingDialog(BaseDialog):
         grid.setVerticalSpacing(6)
         label_field = str(self.epoch_context.get("label_field") or "").strip()
         if self._is_bids_epoch_context():
-            rows = []
+            rows: list[tuple[str, str | None]] = []
             if label_field:
                 rows.append(("Label field", label_field))
             rows.append(("Window mode", self._effective_window_mode_text()))
@@ -1014,9 +1015,7 @@ class EpochingDialog(BaseDialog):
     @staticmethod
     def _event_item_sort_key(item: dict) -> tuple[int, int | str]:
         text = str(item.get("name") or "").strip()
-        if text.isdigit():
-            return (0, int(text))
-        return (1, text.casefold())
+        return event_code_sort_key(text)
 
     @staticmethod
     def _dialog_style() -> str:
@@ -1343,15 +1342,6 @@ class EpochingDialog(BaseDialog):
                 checked_events.append(event_item.text())
         return checked_events
 
-    def get_params(self):
-        """Return the configured epoching parameters.
-
-        Returns:
-            Tuple of (baseline, selected_events, tmin, tmax) or None.
-
-        """
-        return self.params
-
     def get_result(self):
         """Return the configured epoching parameters.
 
@@ -1359,7 +1349,7 @@ class EpochingDialog(BaseDialog):
             Tuple of (baseline, selected_events, tmin, tmax) or None.
 
         """
-        return self.get_params()
+        return self.params
 
     def get_confirmation_receipt(self) -> str | None:
         """Return the backend-issued receipt accepted for the current parameters."""

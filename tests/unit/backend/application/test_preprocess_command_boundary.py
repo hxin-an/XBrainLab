@@ -33,20 +33,18 @@ from XBrainLab.backend.application.bids_montage_preparation import (
     MontagePreparationSnapshot,
 )
 from XBrainLab.backend.application.owned_work import OwnedWorkPhase
-from XBrainLab.backend.application.preprocess_preparation import (
-    ApplicationPreprocessBoundary,
-)
 from XBrainLab.backend.application.resource_guard import (
     ResourceChecker,
     ResourceCheckResult,
 )
+from XBrainLab.backend.application.state import PreparedCommandBoundary
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.load_data.raw import Raw
 from XBrainLab.backend.preprocessor.channel_selection import ChannelSelection
 from XBrainLab.backend.preprocessor.normalize import Normalize
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.training.trainer import Trainer
 
 THREAD_WATCHDOG_SECONDS = 5.0
 
@@ -80,8 +78,17 @@ def test_invalid_frequency_preserves_signal_and_history(command):
 
 
 @pytest.mark.parametrize("frequency", (50.0, 60.0))
-def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
+@pytest.mark.parametrize(
+    "operation, error_code",
+    [
+        (PreprocessOperation.NOTCH, "notch_frequency_at_or_above_nyquist"),
+        (PreprocessOperation.BANDPASS, "bandpass_high_frequency_at_or_above_nyquist"),
+    ],
+)
+def test_filter_at_or_above_lowest_source_nyquist_preserves_pipeline(
     frequency: float,
+    operation: PreprocessOperation,
+    error_code: str,
 ) -> None:
     study = Study()
     raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
@@ -94,12 +101,12 @@ def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
     service.preprocess.commit_prepared = commit_prepared
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NOTCH,
-            notch_freq=frequency,
-        )
+    command = (
+        PreprocessCommand(operation=operation, notch_freq=frequency)
+        if operation is PreprocessOperation.NOTCH
+        else PreprocessCommand(operation=operation, low_freq=1.0, high_freq=frequency)
     )
+    result = service.execute(command)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -112,7 +119,7 @@ def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     assert result.state.raw == before.state.raw
     assert result.state.preprocessed == before.state.preprocessed
     assert result.state.epoch == before.state.epoch
-    assert result.diagnostics["code"] == "notch_frequency_at_or_above_nyquist"
+    assert result.diagnostics["code"] == error_code
     assert result.diagnostics["requested_frequency"] == frequency
     assert result.diagnostics["sampling_rate"] == 100.0
     assert result.diagnostics["nyquist"] == 50.0
@@ -123,7 +130,23 @@ def test_notch_at_or_above_lowest_source_nyquist_preserves_pipeline(
     assert raw.get_preprocess_history() == []
 
 
-def test_notch_below_lowest_source_nyquist_uses_existing_prepare_and_commit() -> None:
+@pytest.mark.parametrize(
+    "command, history",
+    [
+        (
+            PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=40.0),
+            "notch 40 hz",
+        ),
+        (
+            PreprocessCommand(
+                operation=PreprocessOperation.BANDPASS, low_freq=1.0, high_freq=40.0
+            ),
+            "filtering 1.0 ~ 40.0 hz",
+        ),
+    ],
+    ids=["notch", "bandpass"],
+)
+def test_filter_below_nyquist_prepares_and_commits_once(command, history):
     study = Study()
     raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
     study.set_loaded_data_list([raw], force_update=True)
@@ -133,79 +156,34 @@ def test_notch_below_lowest_source_nyquist_uses_existing_prepare_and_commit() ->
     commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
     service.preprocess.commit_prepared = commit_prepared
 
-    result = service.execute(
-        PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=40.0)
-    )
+    result = service.execute(command)
 
     assert result.ok
     assert prepare_filter.call_count == 1
     assert commit_prepared.call_count == 1
     assert (
-        "notch 40 hz"
-        in study.preprocessed_data_list[0].get_preprocess_history()[-1].lower()
+        history in study.preprocessed_data_list[0].get_preprocess_history()[-1].lower()
     )
 
 
-@pytest.mark.parametrize("frequency", (50.0, 60.0))
-def test_bandpass_at_or_above_lowest_source_nyquist_preserves_pipeline(
-    frequency: float,
-) -> None:
-    """Reject cutoffs before detached filtering can mutate the pipeline."""
-    study = Study()
-    raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
-    study.set_loaded_data_list([raw], force_update=True)
-    service = ApplicationService(study)
-    before = service.get_view_publication()
-    original_data = study.preprocessed_data_list
-    prepare_filter = MagicMock(wraps=service.preprocess.prepare_filter)
-    service.preprocess.prepare_filter = prepare_filter
-    commit_prepared = MagicMock(wraps=service.preprocess.commit_prepared)
-    service.preprocess.commit_prepared = commit_prepared
-
-    result = service.execute(
+@pytest.mark.parametrize(
+    "command",
+    [
+        PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=60.0),
         PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=1.0,
-            high_freq=frequency,
-        )
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert f"{frequency:g} Hz" in result.message
-    assert "100 Hz" in result.message
-    assert "Nyquist limit 50 Hz" in result.message
-    assert "reset preprocessing" in result.message.lower()
-    assert result.changed_state == ChangedState(error_changed=True)
-    assert result.state.pipeline_stage == before.state.pipeline_stage
-    assert result.state.raw == before.state.raw
-    assert result.state.preprocessed == before.state.preprocessed
-    assert result.state.epoch == before.state.epoch
-    assert result.diagnostics["code"] == "bandpass_high_frequency_at_or_above_nyquist"
-    assert result.diagnostics["requested_frequency"] == frequency
-    assert result.diagnostics["sampling_rate"] == 100.0
-    assert result.diagnostics["nyquist"] == 50.0
-    assert result.diagnostics["state_preserved"] is True
-    assert prepare_filter.call_count == 0
-    assert commit_prepared.call_count == 0
-    assert study.preprocessed_data_list is original_data
-    assert raw.get_preprocess_history() == []
-
-
-def test_bandpass_uses_lowest_reliable_sampling_rate_across_recordings() -> None:
+            operation=PreprocessOperation.BANDPASS, low_freq=1.0, high_freq=60.0
+        ),
+    ],
+    ids=["notch", "bandpass"],
+)
+def test_filter_uses_lowest_reliable_sampling_rate_across_recordings(command):
     study = Study()
     high_rate = _minimal_raw(Path("high-rate.fif"), sfreq=200.0)
     low_rate = _minimal_raw(Path("low-rate.fif"), sfreq=100.0)
     study.set_loaded_data_list([high_rate, low_rate], force_update=True)
     service = ApplicationService(study)
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=1.0,
-            high_freq=60.0,
-        )
-    )
+    result = service.execute(command)
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -241,49 +219,6 @@ def test_bandpass_uses_the_resampled_rate_for_its_nyquist_limit() -> None:
     assert result.diagnostics["nyquist"] == 50.0
     assert study.preprocessed_data_list is resampled_data
     assert study.preprocessed_data_list[0].get_preprocess_history() == resampled_history
-
-
-def test_bandpass_below_lowest_source_nyquist_uses_existing_prepare_and_commit() -> (
-    None
-):
-    study = Study()
-    raw = _minimal_raw(Path("low-rate-recording.fif"), sfreq=100.0)
-    study.set_loaded_data_list([raw], force_update=True)
-    service = ApplicationService(study)
-
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=1.0,
-            high_freq=40.0,
-        )
-    )
-
-    assert result.ok
-    assert (
-        "filtering 1.0 ~ 40.0 hz"
-        in study.preprocessed_data_list[0].get_preprocess_history()[-1].lower()
-    )
-
-
-def test_notch_uses_lowest_reliable_sampling_rate_across_recordings() -> None:
-    study = Study()
-    high_rate = _minimal_raw(Path("high-rate.fif"), sfreq=200.0)
-    low_rate = _minimal_raw(Path("low-rate.fif"), sfreq=100.0)
-    study.set_loaded_data_list([high_rate, low_rate], force_update=True)
-    service = ApplicationService(study)
-
-    result = service.execute(
-        PreprocessCommand(operation=PreprocessOperation.NOTCH, notch_freq=60.0)
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["requested_frequency"] == 60.0
-    assert result.diagnostics["sampling_rate"] == 100.0
-    assert result.diagnostics["nyquist"] == 50.0
-    assert high_rate.get_preprocess_history() == []
-    assert low_rate.get_preprocess_history() == []
 
 
 def test_notch_skips_unreadable_sampling_rate_and_uses_existing_prepare_path() -> None:
@@ -351,14 +286,16 @@ def test_prepared_epoch_uses_reviewed_display_aliases_and_rejects_unreviewed_tar
             epoch_data = service.study.epoch_data
             assert epoch_data is not None
             assert epoch_data.get_data_length() == 3
-            assert epoch_data.get_label_map() == {
+            label_map = epoch_data.get_label_map()
+            assert label_map == {
                 0: "Left hand",
                 1: "Right hand",
             }
-            assert [
-                epoch_data.get_label_name(int(label))
-                for label in epoch_data.get_label_list()
-            ] == ["Left hand", "Right hand", "Left hand"]
+            assert [label_map[int(label)] for label in epoch_data.get_label_list()] == [
+                "Left hand",
+                "Right hand",
+                "Left hand",
+            ]
             assert np.bincount(epoch_data.get_label_list()).tolist() == [2, 1]
             assert service.study.is_locked() is True
         else:
@@ -801,7 +738,7 @@ def test_preprocess_allows_background_montage_status_to_settle_during_prepare() 
     )
 
 
-def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
+def _two_channel_study() -> Study:
     study = Study()
     raw = Raw(
         "channels.fif",
@@ -812,6 +749,11 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
         ),
     )
     study.set_loaded_data_list([raw], force_update=True)
+    return study
+
+
+def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> None:
+    study = _two_channel_study()
     service = ApplicationService(study)
     montage_status = [
         MontagePreparationSnapshot.pending(
@@ -821,7 +763,7 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
     ]
     service.state_snapshot.montage_snapshot_provider = lambda: montage_status[0]
     reviewed = service._view_coordinator.refresh_opportunistic()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,
@@ -864,19 +806,10 @@ def test_channel_selection_allows_reviewed_montage_settle_before_admission() -> 
 
 
 def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,
@@ -903,19 +836,10 @@ def test_channel_selection_reviewed_boundary_rejects_material_state_change() -> 
 
 
 def test_channel_selection_reviewed_boundary_rejects_unusable_publication() -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     reviewed = service.get_view_publication()
-    reviewed_boundary = ApplicationPreprocessBoundary(
+    reviewed_boundary = PreparedCommandBoundary(
         publication_generation=reviewed.generation,
         publication_revision=reviewed.revision,
         state=reviewed.state,
@@ -1131,17 +1055,10 @@ def test_preprocess_base_exception_survives_best_effort_rollback_failure(
     assert service.pipeline_transaction.capture() == pipeline_before
 
 
-def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry() -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
+    monkeypatch,
+) -> None:
+    study = _two_channel_study()
     service = ApplicationService(study)
     original_loaded = study.loaded_data_list
     original_preprocessed = study.preprocessed_data_list
@@ -1158,7 +1075,10 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry() -> Non
                 assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
             return super().data_preprocess(selected_channels)
 
-    service.dataset._channel_selection_provider = lambda: _BlockingChannelSelection
+    monkeypatch.setattr(
+        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
+        _BlockingChannelSelection,
+    )
     command = PreprocessCommand(
         operation=PreprocessOperation.CHANNEL_SELECTION,
         channels=["C3"],
@@ -1217,17 +1137,10 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry() -> Non
     assert study.is_locked() is True
 
 
-def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata() -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
+    monkeypatch,
+) -> None:
+    study = _two_channel_study()
     service = ApplicationService(study)
     processing_started = Event()
     release_processing = Event()
@@ -1238,7 +1151,10 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata() -> No
             assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
             return super().data_preprocess(selected_channels)
 
-    service.dataset._channel_selection_provider = lambda: _BlockingChannelSelection
+    monkeypatch.setattr(
+        "XBrainLab.backend.preprocessor.channel_selection.ChannelSelection",
+        _BlockingChannelSelection,
+    )
     command = PreprocessCommand(
         operation=PreprocessOperation.SELECT_CHANNELS,
         channels=["C3"],
@@ -1278,16 +1194,7 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata() -> No
 def test_channel_selection_commit_failure_restores_backup_and_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _two_channel_study()
     service = ApplicationService(study)
     snapshot = service.pipeline_transaction.capture()
     original_set = study.set_loaded_data_list

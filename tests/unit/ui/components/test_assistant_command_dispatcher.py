@@ -7,10 +7,12 @@ from typing import Any
 import pytest
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
+from tests.unit.ui.components.assistant_resolutions import (
+    cancelled_confirmation,
+    cancelled_handoff,
+)
 from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationRequest,
     AgentConfirmationResolution,
-    AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
@@ -24,9 +26,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
-    WorkflowUiHandoffResolutionStatus,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
@@ -52,29 +52,6 @@ def _launch_spec() -> AssistantRuntimeLaunchSpec:
         outcome=AssistantRuntimeSelectionOutcome.EXACT,
         selection_detail="Exact local runtime selected.",
         settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-    )
-
-
-def _confirmation() -> AgentConfirmationResolution:
-    request = AgentConfirmationRequest.for_action(
-        command_name="reset_preprocess",
-        params={},
-        action_label="Clear dataset",
-        description="Clear the current dataset.",
-        destructive=True,
-        publication_generation=1,
-    )
-    return AgentConfirmationResolution.for_request(
-        request,
-        status=AgentConfirmationResolutionStatus.CANCELLED,
-    )
-
-
-def _handoff() -> WorkflowUiHandoffResolution:
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    return WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.CANCELLED,
     )
 
 
@@ -235,8 +212,8 @@ def _dispatch_all(dispatcher: AssistantCommandDispatcher) -> dict[str, bool]:
         "stop": dispatcher.stop(),
         "set_model": dispatcher.set_model(launch_spec),
         "reset": dispatcher.reset(),
-        "confirm": dispatcher.confirm(_confirmation()),
-        "resolve_ui_handoff": dispatcher.resolve_ui_handoff(_handoff()),
+        "confirm": dispatcher.confirm(cancelled_confirmation()),
+        "resolve_ui_handoff": dispatcher.resolve_ui_handoff(cancelled_handoff()),
         "resolve_panel_navigation": dispatcher.resolve_panel_navigation(
             AssistantPanelNavigationRequest(AssistantPanelTarget.DATASET),
             success=True,

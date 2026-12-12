@@ -5,17 +5,17 @@ import threading
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain, islice
 from types import ModuleType
 from typing import Any, cast
 
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.backend_bases import Event, MouseEvent
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, Qt, QThread, QThreadPool, pyqtSignal, pyqtSlot
@@ -28,7 +28,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from XBrainLab.backend.application.saliency_render import SaliencyRenderPublication
 from XBrainLab.backend.application.state import SaliencyMethodCoverageSnapshot
+from XBrainLab.ui.core.figure_canvas import OwnedDrawFigureCanvas as FigureCanvas
 from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.styles.theme import Theme
 
@@ -42,6 +44,16 @@ SALIENCY_PREPARATION_FAILED_TEXT = (
     "This saliency view could not be prepared. "
     "Recompute saliency or choose another view."
 )
+
+
+def _checked_saliency_coverage(
+    coverage: SaliencyMethodCoverageSnapshot | None,
+) -> SaliencyMethodCoverageSnapshot | None:
+    if coverage is not None and not isinstance(
+        coverage, SaliencyMethodCoverageSnapshot
+    ):
+        raise TypeError("saliency coverage publication is invalid")
+    return coverage
 
 
 class SaliencyViewUnavailableError(ValueError):
@@ -78,90 +90,79 @@ def _disconnect_figure_canvas(figure: Figure | None, canvas: object) -> None:
             cast(Any, canvas).figure = None
 
 
+def _callable_captures_widget(
+    value: object, visit: Callable[[object], bool], limit: int
+) -> bool:
+    """Keep recursive reads inside the guard for empty cells and deleted Qt objects."""
+    bound_self = getattr(value, "__self__", None)
+    if bound_self is not None and visit(bound_self):
+        return True
+    for cell in getattr(value, "__closure__", None) or ():
+        with suppress(ValueError):
+            if visit(cell.cell_contents):
+                return True
+    for field in ("__defaults__", "__kwdefaults__"):
+        defaults = getattr(value, field, None)
+        if defaults is not None and visit(defaults):
+            return True
+    if not callable(value):
+        return False
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, dict) and any(
+        visit(child) for child in islice(attributes.values(), limit)
+    ):
+        return True
+    return _slots_capture_widget(value, visit, limit)
+
+
+def _slots_capture_widget(
+    value: object, visit: Callable[[object], bool], limit: int
+) -> bool:
+    for cls in getattr(type(value), "__mro__", ())[:8]:
+        declared = getattr(cls, "__slots__", ())
+        if isinstance(declared, str):
+            declared = (declared,)
+        for slot in declared:
+            if slot in {"__dict__", "__weakref__"}:
+                continue
+            with suppress(AttributeError, RuntimeError):
+                if visit(getattr(value, str(slot))):
+                    return True
+            limit -= 1
+            if not limit:
+                return False
+    return False
+
+
 def _render_callable_captures_qwidget(render_fn: Callable[[], object]) -> bool:
-    """Return whether a bounded callable graph captures a QWidget."""
+    """Reject QWidget captures before sending rendering to a worker thread."""
     seen: set[int] = set()
-    max_nodes = 512
-    max_depth = 10
     max_attributes = 128
 
-    def captures(value: object, *, depth: int = 0) -> bool:
-        if depth > max_depth or len(seen) >= max_nodes:
+    def captures(value: object, depth: int) -> bool:
+        if depth > 10 or len(seen) >= 512 or id(value) in seen:
             return False
-        value_id = id(value)
-        if value_id in seen:
-            return False
-        seen.add(value_id)
+        seen.add(id(value))
         if isinstance(value, QWidget):
             return True
         if isinstance(value, (ModuleType, type)):
             return False
+        children: Iterator[object]
         if isinstance(value, partial):
-            return (
-                captures(value.func, depth=depth + 1)
-                or any(captures(item, depth=depth + 1) for item in value.args)
-                or any(
-                    captures(item, depth=depth + 1)
-                    for item in (value.keywords or {}).values()
-                )
+            children = chain((value.func,), value.args, (value.keywords or {}).values())
+        elif isinstance(value, dict):
+            children = (
+                item for pair in islice(value.items(), max_attributes) for item in pair
             )
-        if isinstance(value, dict):
-            items = list(value.items())[:max_attributes]
-            return any(
-                captures(item, depth=depth + 1) for pair in items for item in pair
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            children = islice(value, max_attributes)
+        else:
+            return _callable_captures_widget(
+                value, lambda child: captures(child, depth + 1), max_attributes
             )
-        if isinstance(value, (list, tuple, set, frozenset)):
-            return any(
-                captures(item, depth=depth + 1) for item in list(value)[:max_attributes]
-            )
-        bound_self = getattr(value, "__self__", None)
-        if bound_self is not None and captures(bound_self, depth=depth + 1):
-            return True
-        closure = getattr(value, "__closure__", None)
-        if closure is not None:
-            for cell in closure:
-                with suppress(ValueError):
-                    if captures(cell.cell_contents, depth=depth + 1):
-                        return True
-        defaults = getattr(value, "__defaults__", None)
-        if defaults is not None and captures(defaults, depth=depth + 1):
-            return True
-        keyword_defaults = getattr(value, "__kwdefaults__", None)
-        if keyword_defaults is not None and captures(
-            keyword_defaults,
-            depth=depth + 1,
-        ):
-            return True
-        attributes = getattr(value, "__dict__", None)
-        if not callable(value):
-            return False
-        if isinstance(attributes, dict) and any(
-            captures(attribute, depth=depth + 1)
-            for attribute in list(attributes.values())[:max_attributes]
-        ):
-            return True
-        slot_names: list[str] = []
-        for cls in getattr(type(value), "__mro__", ())[:8]:
-            declared_slots = getattr(cls, "__slots__", ())
-            if isinstance(declared_slots, str):
-                declared_slots = (declared_slots,)
-            slot_names.extend(
-                str(slot)
-                for slot in declared_slots
-                if slot not in {"__dict__", "__weakref__"}
-            )
-            if len(slot_names) >= max_attributes:
-                break
-        for slot_name in slot_names[:max_attributes]:
-            with suppress(AttributeError, RuntimeError):
-                if captures(
-                    getattr(value, slot_name),
-                    depth=depth + 1,
-                ):
-                    return True
-        return False
+        return any(captures(child, depth + 1) for child in children)
 
-    return captures(render_fn)
+    return captures(render_fn, 0)
 
 
 def _start_worker_atomically(
@@ -853,6 +854,17 @@ class BaseSaliencyView(QWidget):
 
         # Apply Theme
         Theme.apply_matplotlib_dark_theme(self.fig)
+        axis = self.fig.add_subplot(111)
+        Theme.apply_matplotlib_dark_theme(self.fig, ax=axis)
+        axis.text(
+            0.5,
+            0.5,
+            "Select a fold and method to visualize",
+            color=Theme.WARNING,
+            ha="center",
+            va="center",
+        )
+        axis.axis("off")
 
         if getattr(self, "_scrollable_canvas", False):
             scroll_area = QScrollArea(self)
@@ -948,12 +960,55 @@ class BaseSaliencyView(QWidget):
         coverage: SaliencyMethodCoverageSnapshot | None,
     ) -> None:
         """Receive coverage from the parent Application publication."""
-        if coverage is not None and not isinstance(
-            coverage,
-            SaliencyMethodCoverageSnapshot,
-        ):
-            raise TypeError("saliency coverage publication is invalid")
-        self._saliency_coverage = coverage
+        self._saliency_coverage = _checked_saliency_coverage(coverage)
+
+    def update_plot(
+        self,
+        publication: SaliencyRenderPublication,
+        absolute: bool,
+        *,
+        selected_label_key: object | None = None,
+        display_mode: str = "all",
+        display_normalized: bool | None = None,
+    ) -> None:
+        """Dispatch only a complete, detached publication to the figure worker."""
+        if not isinstance(publication, SaliencyRenderPublication):
+            message = "saliency render publication is invalid"
+            logger.error("Error preparing %s: %s", self._plot_context, message)
+            self.show_error(message)
+            return
+        try:
+            self.require_complete_saliency_coverage(publication.data.method)
+            render = self._figure_task(
+                publication,
+                absolute,
+                selected_label_key,
+                display_mode,
+                display_normalized,
+            )
+            if render is not None:
+                self._render_figure_async(
+                    render,
+                    error_context=self._plot_context,
+                    publication_generation=publication.generation,
+                )
+        except SaliencyViewUnavailableError as exc:
+            self.show_error(str(exc))
+        except Exception:
+            logger.exception("Error preparing %s", self._plot_context)
+            self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
+
+    _plot_context: str
+
+    def _figure_task(
+        self,
+        publication: SaliencyRenderPublication,
+        absolute: bool,
+        selected_label_key: object | None,
+        display_mode: str,
+        display_normalized: bool | None,
+    ) -> Callable[[], Figure | None] | None:
+        raise NotImplementedError
 
     def require_complete_saliency_coverage(
         self,
@@ -1036,7 +1091,7 @@ class BaseSaliencyView(QWidget):
             if min_height > 0:
                 installed_canvas.setMinimumHeight(min_height)
             if self._canvas_scroll_area is not None:
-                old_canvas = self._canvas_scroll_area.takeWidget()
+                self._canvas_scroll_area.takeWidget()
                 self._canvas_scroll_area.setWidget(installed_canvas)
             else:
                 self.main_layout.insertWidget(0, installed_canvas)

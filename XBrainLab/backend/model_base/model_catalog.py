@@ -24,10 +24,20 @@ from XBrainLab.backend.model_base.braindecode_catalog import (
     BRAINCDECODE_SOURCE_REVISION,
     BraindecodeCatalogEntry,
 )
-from XBrainLab.backend.model_catalog_contract import (
-    BRAINDECODE_MODEL_IDS,
-    DEFAULT_MODEL_ID,
+
+BRAINDECODE_MODEL_IDS = (
+    "braindecode.eegnet",
+    "braindecode.shallowfbcspnet",
+    "braindecode.deep4net",
+    "braindecode.eegconformer",
+    "braindecode.atcnet",
+    "braindecode.eeginceptionerp",
+    "braindecode.sccnet",
+    "braindecode.eegnex",
+    "braindecode.eegitnet",
+    "braindecode.ctnet",
 )
+DEFAULT_MODEL_ID = "braindecode.eegnet"
 
 ModelFactory = Callable[..., Any]
 _BRAINCDECODE_MATPLOTLIB_STYLE_LOCK = RLock()
@@ -100,245 +110,191 @@ def _parameter(key: str, label: str, default: Any, description: str) -> ModelPar
     return ModelParameter(key=key, label=label, default=default, tooltip=description)
 
 
-_BRAINCDECODE_MODELS: tuple[tuple[str, str, tuple[ModelParameter, ...]], ...] = (
-    (
-        "EEGNet",
-        "EEGNet",
-        (
-            _parameter("F1", "Temporal filters", 8, "Number of temporal filters."),
-            _parameter(
-                "D", "Depth multiplier", 2, "Spatial filters per temporal filter."
-            ),
-            _parameter(
-                "F2",
-                "Pointwise filters",
-                None,
-                "Pointwise filters; None derives F1 x D.",
-            ),
-            _parameter(
-                "kernel_length",
-                "Temporal kernel",
-                64,
-                "Temporal kernel length in samples.",
-            ),
-            _parameter("drop_prob", "Dropout", 0.25, "Dropout probability."),
+_BRAINCDECODE_PARAMETERS: dict[str, tuple[ModelParameter, ...]] = {
+    "EEGNet": (
+        _parameter("F1", "Temporal filters", 8, "Number of temporal filters."),
+        _parameter("D", "Depth multiplier", 2, "Spatial filters per temporal filter."),
+        _parameter(
+            "F2",
+            "Pointwise filters",
+            None,
+            "Pointwise filters; None derives F1 x D.",
+        ),
+        _parameter(
+            "kernel_length",
+            "Temporal kernel",
+            64,
+            "Temporal kernel length in samples.",
+        ),
+        _parameter("drop_prob", "Dropout", 0.25, "Dropout probability."),
+    ),
+    "ShallowFBCSPNet": (
+        _parameter(
+            "n_filters_time", "Temporal filters", 40, "Number of temporal filters."
+        ),
+        _parameter(
+            "filter_time_length",
+            "Temporal kernel",
+            25,
+            "Temporal kernel length in samples.",
+        ),
+        _parameter(
+            "n_filters_spat", "Spatial filters", 40, "Number of spatial filters."
+        ),
+        _parameter(
+            "pool_time_length", "Pooling window", 75, "Pooling window in samples."
+        ),
+        _parameter(
+            "pool_time_stride", "Pooling stride", 15, "Pooling stride in samples."
+        ),
+        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+    ),
+    "Deep4Net": (
+        _parameter(
+            "n_filters_time", "Temporal filters", 25, "First temporal-filter count."
+        ),
+        _parameter(
+            "filter_time_length",
+            "Temporal kernel",
+            10,
+            "First temporal kernel in samples.",
+        ),
+        _parameter(
+            "n_filters_spat", "Spatial filters", 25, "First spatial-filter count."
+        ),
+        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+    ),
+    "EEGConformer": (
+        _parameter(
+            "n_filters_time",
+            "Temporal filters",
+            40,
+            "Convolutional temporal-filter count.",
+        ),
+        _parameter(
+            "num_layers",
+            "Transformer layers",
+            6,
+            "Number of transformer encoder layers.",
+        ),
+        _parameter("num_heads", "Attention heads", 10, "Number of attention heads."),
+        _parameter("drop_prob", "Dropout", 0.5, "Convolutional dropout probability."),
+        _parameter(
+            "att_drop_prob",
+            "Attention dropout",
+            0.5,
+            "Attention dropout probability.",
         ),
     ),
-    (
-        "ShallowFBCSPNet",
-        "ShallowFBCSPNet",
-        (
-            _parameter(
-                "n_filters_time", "Temporal filters", 40, "Number of temporal filters."
-            ),
-            _parameter(
-                "filter_time_length",
-                "Temporal kernel",
-                25,
-                "Temporal kernel length in samples.",
-            ),
-            _parameter(
-                "n_filters_spat", "Spatial filters", 40, "Number of spatial filters."
-            ),
-            _parameter(
-                "pool_time_length", "Pooling window", 75, "Pooling window in samples."
-            ),
-            _parameter(
-                "pool_time_stride", "Pooling stride", 15, "Pooling stride in samples."
-            ),
-            _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+    "ATCNet": (
+        _parameter(
+            "conv_block_n_filters",
+            "Convolution filters",
+            16,
+            "Convolution-block filter count.",
+        ),
+        _parameter(
+            "n_windows",
+            "Attention windows",
+            5,
+            "Number of temporal attention windows.",
+        ),
+        _parameter("num_heads", "Attention heads", 2, "Number of attention heads."),
+        _parameter("tcn_depth", "TCN depth", 2, "Temporal-convolution network depth."),
+        _parameter(
+            "conv_block_dropout",
+            "Convolution dropout",
+            0.3,
+            "Convolution-block dropout probability.",
+        ),
+        _parameter("tcn_drop_prob", "TCN dropout", 0.3, "TCN dropout probability."),
+    ),
+    "EEGInceptionERP": (
+        _parameter(
+            "n_filters", "Inception filters", 8, "Filters per inception branch."
+        ),
+        _parameter(
+            "depth_multiplier",
+            "Depth multiplier",
+            2,
+            "Depthwise convolution multiplier.",
+        ),
+        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+    ),
+    "SCCNet": (
+        _parameter(
+            "n_spatial_filters",
+            "Spatial filters",
+            22,
+            "First spatial-filter count.",
+        ),
+        _parameter(
+            "n_spatial_filters_smooth",
+            "Smoothed spatial filters",
+            20,
+            "Spatio-temporal filter count.",
+        ),
+        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+    ),
+    "EEGNeX": (
+        _parameter("filter_1", "First filters", 8, "First convolution filter count."),
+        _parameter(
+            "filter_2", "Second filters", 32, "Second convolution filter count."
+        ),
+        _parameter(
+            "depth_multiplier",
+            "Depth multiplier",
+            2,
+            "Depthwise convolution multiplier.",
+        ),
+        _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
+    ),
+    "EEGITNet": (
+        _parameter("n_filters_time", "Temporal filters", 2, "Temporal filter count."),
+        _parameter(
+            "kernel_length",
+            "Temporal kernel",
+            16,
+            "Temporal kernel length in samples.",
+        ),
+        _parameter("pool_kernel", "Pooling window", 4, "Pooling window in samples."),
+        _parameter(
+            "tcn_in_channel",
+            "TCN channels",
+            14,
+            "Input channels for the TCN block.",
+        ),
+        _parameter("drop_prob", "Dropout", 0.4, "Dropout probability."),
+    ),
+    "CTNet": (
+        _parameter("num_heads", "Attention heads", 4, "Number of attention heads."),
+        _parameter(
+            "embed_dim", "Embedding size", 40, "Transformer embedding dimension."
+        ),
+        _parameter(
+            "num_layers", "Transformer layers", 6, "Number of transformer layers."
+        ),
+        _parameter(
+            "kernel_size",
+            "Temporal kernel",
+            64,
+            "Temporal kernel length in samples.",
+        ),
+        _parameter(
+            "depth_multiplier",
+            "Depth multiplier",
+            2,
+            "Depthwise convolution multiplier.",
+        ),
+        _parameter("cnn_drop_prob", "CNN dropout", 0.3, "CNN dropout probability."),
+        _parameter(
+            "final_drop_prob",
+            "Final dropout",
+            0.5,
+            "Classifier dropout probability.",
         ),
     ),
-    (
-        "Deep4Net",
-        "Deep4Net",
-        (
-            _parameter(
-                "n_filters_time", "Temporal filters", 25, "First temporal-filter count."
-            ),
-            _parameter(
-                "filter_time_length",
-                "Temporal kernel",
-                10,
-                "First temporal kernel in samples.",
-            ),
-            _parameter(
-                "n_filters_spat", "Spatial filters", 25, "First spatial-filter count."
-            ),
-            _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
-        ),
-    ),
-    (
-        "EEGConformer",
-        "EEGConformer",
-        (
-            _parameter(
-                "n_filters_time",
-                "Temporal filters",
-                40,
-                "Convolutional temporal-filter count.",
-            ),
-            _parameter(
-                "num_layers",
-                "Transformer layers",
-                6,
-                "Number of transformer encoder layers.",
-            ),
-            _parameter(
-                "num_heads", "Attention heads", 10, "Number of attention heads."
-            ),
-            _parameter(
-                "drop_prob", "Dropout", 0.5, "Convolutional dropout probability."
-            ),
-            _parameter(
-                "att_drop_prob",
-                "Attention dropout",
-                0.5,
-                "Attention dropout probability.",
-            ),
-        ),
-    ),
-    (
-        "ATCNet",
-        "ATCNet",
-        (
-            _parameter(
-                "conv_block_n_filters",
-                "Convolution filters",
-                16,
-                "Convolution-block filter count.",
-            ),
-            _parameter(
-                "n_windows",
-                "Attention windows",
-                5,
-                "Number of temporal attention windows.",
-            ),
-            _parameter("num_heads", "Attention heads", 2, "Number of attention heads."),
-            _parameter(
-                "tcn_depth", "TCN depth", 2, "Temporal-convolution network depth."
-            ),
-            _parameter(
-                "conv_block_dropout",
-                "Convolution dropout",
-                0.3,
-                "Convolution-block dropout probability.",
-            ),
-            _parameter("tcn_drop_prob", "TCN dropout", 0.3, "TCN dropout probability."),
-        ),
-    ),
-    (
-        "EEGInceptionERP",
-        "EEGInceptionERP",
-        (
-            _parameter(
-                "n_filters", "Inception filters", 8, "Filters per inception branch."
-            ),
-            _parameter(
-                "depth_multiplier",
-                "Depth multiplier",
-                2,
-                "Depthwise convolution multiplier.",
-            ),
-            _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
-        ),
-    ),
-    (
-        "SCCNet",
-        "SCCNet",
-        (
-            _parameter(
-                "n_spatial_filters",
-                "Spatial filters",
-                22,
-                "First spatial-filter count.",
-            ),
-            _parameter(
-                "n_spatial_filters_smooth",
-                "Smoothed spatial filters",
-                20,
-                "Spatio-temporal filter count.",
-            ),
-            _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
-        ),
-    ),
-    (
-        "EEGNeX",
-        "EEGNeX",
-        (
-            _parameter(
-                "filter_1", "First filters", 8, "First convolution filter count."
-            ),
-            _parameter(
-                "filter_2", "Second filters", 32, "Second convolution filter count."
-            ),
-            _parameter(
-                "depth_multiplier",
-                "Depth multiplier",
-                2,
-                "Depthwise convolution multiplier.",
-            ),
-            _parameter("drop_prob", "Dropout", 0.5, "Dropout probability."),
-        ),
-    ),
-    (
-        "EEGITNet",
-        "EEGITNet",
-        (
-            _parameter(
-                "n_filters_time", "Temporal filters", 2, "Temporal filter count."
-            ),
-            _parameter(
-                "kernel_length",
-                "Temporal kernel",
-                16,
-                "Temporal kernel length in samples.",
-            ),
-            _parameter(
-                "pool_kernel", "Pooling window", 4, "Pooling window in samples."
-            ),
-            _parameter(
-                "tcn_in_channel",
-                "TCN channels",
-                14,
-                "Input channels for the TCN block.",
-            ),
-            _parameter("drop_prob", "Dropout", 0.4, "Dropout probability."),
-        ),
-    ),
-    (
-        "CTNet",
-        "CTNet",
-        (
-            _parameter("num_heads", "Attention heads", 4, "Number of attention heads."),
-            _parameter(
-                "embed_dim", "Embedding size", 40, "Transformer embedding dimension."
-            ),
-            _parameter(
-                "num_layers", "Transformer layers", 6, "Number of transformer layers."
-            ),
-            _parameter(
-                "kernel_size",
-                "Temporal kernel",
-                64,
-                "Temporal kernel length in samples.",
-            ),
-            _parameter(
-                "depth_multiplier",
-                "Depth multiplier",
-                2,
-                "Depthwise convolution multiplier.",
-            ),
-            _parameter("cnn_drop_prob", "CNN dropout", 0.3, "CNN dropout probability."),
-            _parameter(
-                "final_drop_prob",
-                "Final dropout",
-                0.5,
-                "Classifier dropout probability.",
-            ),
-        ),
-    ),
-)
+}
 
 _REQUIRED_LOCAL_ARGUMENTS = {"self", "n_classes", "channels", "samples", "sfreq"}
 _LOCAL_DISPLAY_NAMES = {
@@ -356,11 +312,6 @@ _PARAMETER_LABELS = {
     "pool_len": "Pooling window",
     "pool_stride": "Pooling stride",
 }
-
-
-def default_model_id() -> str:
-    """Return the product default architecture."""
-    return DEFAULT_MODEL_ID
 
 
 def braindecode_provider_status() -> BraindecodeProviderStatus:
@@ -457,8 +408,7 @@ def discover_model_specs(
             )
         else:
             specs.extend(
-                _braindecode_specs(
-                    BRAINCDECODE_CATALOG_ENTRIES,
+                discover_braindecode_model_specs(
                     provider_status=provider_status,
                     signal_context=signal_context,
                 )
@@ -487,7 +437,7 @@ def discover_legacy_braindecode_model_specs(
 ) -> tuple[ModelSpec, ...]:
     """Return reviewed local recovery contracts with distinct stable IDs."""
     return tuple(
-        _legacy_braindecode_model_spec(entry, signal_context=signal_context)
+        _braindecode_model_spec(entry, None, signal_context=signal_context)
         for entry in BRAINCDECODE_CATALOG_ENTRIES
         if entry.legacy_copy_allowed
     )
@@ -502,47 +452,27 @@ def get_model_spec(
     """Resolve a stable id, display label, or compatible legacy model name."""
     model_base = importlib.import_module("XBrainLab.backend.model_base")
     normalized = str(model_name).strip().casefold()
-    requested_is_legacy = normalized.startswith("legacy.braindecode.")
-    effective_status = provider_status
-    if effective_status is None and not requested_is_legacy:
-        effective_status = braindecode_provider_status()
-    specs = list(
-        discover_model_specs(
-            model_base,
-            provider_status=effective_status,
-            signal_context=signal_context,
-        )
-    )
-    if requested_is_legacy and not any(
-        spec.model_id.casefold() == normalized for spec in specs
-    ):
-        specs.extend(
-            discover_legacy_braindecode_model_specs(
-                signal_context=signal_context,
-            )
-        )
-    by_value: dict[str, ModelSpec] = {}
-    for spec in specs:
-        values = (
-            (spec.model_id,)
-            if spec.provider == LEGACY_BRAINCDECODE_PROVIDER
-            else (spec.model_id, spec.display_name, *spec.aliases)
-        )
-        by_value.update({value.casefold(): spec for value in values})
-    for spec in specs:
-        class_name = getattr(spec.factory, "__name__", "")
-        if spec.source == "xbrainlab":
-            # Preserve old recipes and agent calls: an unsuffixed local class name
-            # keeps its historical meaning instead of silently changing architecture.
-            by_value[class_name.casefold()] = spec
-    for spec in specs:
-        class_name = getattr(spec.factory, "__name__", "")
-        if spec.source == "braindecode":
-            by_value.setdefault(class_name.removeprefix("Braindecode").casefold(), spec)
-    result = by_value.get(normalized)
-    if result is None:
-        raise ValueError(f"Unknown model architecture: {model_name}")
-    return result
+    # Bare historical names select the local implementation even when an
+    # upstream architecture has the same name.
+    for spec in discover_model_specs(model_base, include_braindecode=False):
+        if any(
+            normalized == value.casefold()
+            for value in (spec.model_id, spec.display_name, *spec.aliases)
+        ):
+            return spec
+    for entry in BRAINCDECODE_CATALOG_ENTRIES:
+        if normalized == f"legacy.{entry.model_id}" and entry.legacy_copy_allowed:
+            return _braindecode_model_spec(entry, None, signal_context=signal_context)
+        if normalized in (
+            entry.model_id,
+            entry.class_name.casefold(),
+            entry.display_name.casefold(),
+        ):
+            status = provider_status or braindecode_provider_status()
+            if status.checked and not status.available:
+                break
+            return _braindecode_model_spec(entry, status, signal_context=signal_context)
+    raise ValueError(f"Unknown model architecture: {model_name}")
 
 
 def _braindecode_specs(
@@ -572,101 +502,60 @@ def _braindecode_specs(
 
 def _braindecode_model_spec(
     entry: BraindecodeCatalogEntry,
-    provider_status: BraindecodeProviderStatus,
+    provider_status: BraindecodeProviderStatus | None,
     *,
     signal_context: Mapping[str, Any] | None = None,
 ) -> ModelSpec:
-    curated_parameters = {
-        class_name: parameters
-        for class_name, _display_name, parameters in _BRAINCDECODE_MODELS
-    }
-    provider_reason = ""
-    if not provider_status.checked:
-        provider_reason = (
-            provider_status.reason
-            or "Braindecode provider readiness has not been checked."
-        )
-    elif not provider_status.available:
-        provider_reason = (
-            provider_status.reason or "Braindecode provider is unavailable."
-        )
+    """Bind pinned metadata to the selected upstream or local recovery provider."""
+    aliases: tuple[str, ...]
+    if provider_status is None:
+        provider = LEGACY_BRAINCDECODE_PROVIDER
+        model_id = f"legacy.braindecode.{entry.class_name.casefold()}"
+        display_name = f"{entry.class_name} (Local recovery)"
+        revision = LEGACY_BRAINCDECODE_SOURCE_REVISION
+        factory = _legacy_braindecode_factory(entry)
+        aliases = ()
+        provider_reason = entry.legacy_unavailable_reason
+    else:
+        provider = "braindecode"
+        model_id = entry.model_id
+        display_name = entry.display_name
+        revision = BRAINCDECODE_SOURCE_REVISION
+        factory = _braindecode_factory(entry)
+        aliases = (entry.class_name,)
+        provider_reason = ""
+        if not provider_status.checked:
+            provider_reason = (
+                provider_status.reason
+                or "Braindecode provider readiness has not been checked."
+            )
+        elif not provider_status.available:
+            provider_reason = (
+                provider_status.reason or "Braindecode provider is unavailable."
+            )
+
     dataset_reason = (
         _dataset_unavailable_reason(entry.class_name, signal_context)
-        if entry.available and provider_status.available and provider_status.checked
+        if entry.available and not provider_reason
         else ""
     )
-    unavailable_reasons = tuple(
-        reason
-        for reason in (entry.unavailable_reason, provider_reason, dataset_reason)
-        if reason
-    )
     return ModelSpec(
-        model_id=entry.model_id,
-        display_name=f"{entry.class_name} (Braindecode)",
-        source="braindecode",
-        factory=_braindecode_factory(entry),
-        parameters=curated_parameters.get(entry.class_name, ()),
-        provider="braindecode",
-        source_revision=BRAINCDECODE_SOURCE_REVISION,
+        model_id=model_id,
+        display_name=display_name,
+        source=provider,
+        factory=factory,
+        parameters=_BRAINCDECODE_PARAMETERS.get(entry.class_name, ()),
+        provider=provider,
+        source_revision=revision,
         family=entry.family,
         task=entry.task,
-        aliases=(entry.class_name,),
+        aliases=aliases,
         license_id=entry.license_id,
         required_inputs=entry.required_inputs,
-        available=(
-            entry.available
-            and provider_status.available
-            and provider_status.checked
-            and not dataset_reason
+        available=entry.available and not provider_reason and not dataset_reason,
+        unavailable_reason=" ".join(
+            filter(None, (entry.unavailable_reason, provider_reason, dataset_reason))
         ),
-        unavailable_reason=" ".join(unavailable_reasons),
-        legacy_copy_allowed=entry.legacy_copy_allowed,
-        legacy_unavailable_reason=entry.legacy_unavailable_reason,
-    )
-
-
-def _legacy_braindecode_model_spec(
-    entry: BraindecodeCatalogEntry,
-    *,
-    signal_context: Mapping[str, Any] | None = None,
-) -> ModelSpec:
-    curated_parameters = {
-        class_name: parameters
-        for class_name, _display_name, parameters in _BRAINCDECODE_MODELS
-    }
-    dataset_reason = (
-        _dataset_unavailable_reason(entry.class_name, signal_context)
-        if entry.available and not entry.legacy_unavailable_reason
-        else ""
-    )
-    unavailable_reasons = tuple(
-        reason
-        for reason in (
-            entry.unavailable_reason,
-            entry.legacy_unavailable_reason,
-            dataset_reason,
-        )
-        if reason
-    )
-    return ModelSpec(
-        model_id=f"legacy.braindecode.{entry.class_name.casefold()}",
-        display_name=f"{entry.class_name} (Local recovery)",
-        source=LEGACY_BRAINCDECODE_PROVIDER,
-        factory=_legacy_braindecode_factory(entry),
-        parameters=curated_parameters.get(entry.class_name, ()),
-        provider=LEGACY_BRAINCDECODE_PROVIDER,
-        source_revision=LEGACY_BRAINCDECODE_SOURCE_REVISION,
-        family=entry.family,
-        task=entry.task,
-        aliases=(),
-        license_id=entry.license_id,
-        required_inputs=entry.required_inputs,
-        available=(
-            entry.available
-            and not entry.legacy_unavailable_reason
-            and not dataset_reason
-        ),
-        unavailable_reason=" ".join(unavailable_reasons),
         legacy_copy_allowed=entry.legacy_copy_allowed,
         legacy_unavailable_reason=entry.legacy_unavailable_reason,
     )
@@ -853,7 +742,7 @@ def _matches_labram_channel_order(
 
 def _local_model_spec(class_name: str, model_class: type) -> ModelSpec:
     parameters: list[ModelParameter] = []
-    for name, parameter in inspect.signature(model_class.__init__).parameters.items():
+    for name, parameter in inspect.signature(model_class).parameters.items():
         if name in _REQUIRED_LOCAL_ARGUMENTS:
             continue
         default = (

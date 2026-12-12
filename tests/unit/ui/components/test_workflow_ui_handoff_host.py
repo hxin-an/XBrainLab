@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.unit.llm.tools.real.dispatch import dispatch_ui_tool
 from XBrainLab.backend.application.commands import CommandName
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.llm.agent.ui_handoff import (
@@ -17,11 +18,11 @@ from XBrainLab.llm.agent.ui_handoff import (
     build_tool_workflow_handoff,
     workflow_ui_handoff_routes,
 )
-from XBrainLab.llm.tools import get_all_tools
 from XBrainLab.llm.tools.result_contract import UiRequest, UiRequestKind
 from XBrainLab.ui.components.workflow_surface_router import WorkflowPanel
 from XBrainLab.ui.components.workflow_ui_handoff_host import WorkflowUiHandoffHost
 from XBrainLab.ui.interaction_outcome import (
+    InteractionCommandCallbacks,
     InteractionCompletionEvent,
     InteractionCompletionStatus,
     InteractionOutcome,
@@ -106,6 +107,16 @@ def _main_window() -> Any:
     return window
 
 
+def _registered_tool_handoff(tool_name: str) -> WorkflowUiHandoffRequest:
+    outcome = dispatch_ui_tool(tool_name, {})
+    assert outcome.success
+    assert isinstance(outcome.result, UiRequest)
+    assert outcome.result.kind is UiRequestKind.WORKFLOW_HANDOFF
+    request = build_tool_workflow_handoff(outcome.result.params)
+    assert request is not None
+    return request
+
+
 @pytest.mark.parametrize(
     ("tool_name", "command", "panel_index", "expected_method"),
     [
@@ -166,12 +177,7 @@ def test_registered_gui_tools_reach_their_existing_surface(
     expected_method,
 ) -> None:
     """Use real tool producers, not hand-authored legacy handoff payloads."""
-    tool = next(tool for tool in get_all_tools() if tool.name == tool_name)
-    effect = tool.execute(None)
-    assert isinstance(effect, UiRequest)
-    assert effect.kind is UiRequestKind.WORKFLOW_HANDOFF
-    request = build_tool_workflow_handoff(effect.params)
-    assert request is not None
+    request = _registered_tool_handoff(tool_name)
     assert request.command is command
     assert request.tool_name == tool_name
     window = _main_window()
@@ -206,7 +212,9 @@ def test_host_route_table_is_derived_from_typed_handoff_descriptors() -> None:
         )
 
 
-def _scheduled_acceptance() -> InteractionOutcome:
+def _scheduled_acceptance(
+    scheduled_callbacks: list[InteractionCommandCallbacks] | None = None,
+) -> InteractionOutcome:
     completion = current_interaction_completion()
     assert completion is not None
     callbacks = completion.prepare_command(
@@ -215,6 +223,8 @@ def _scheduled_acceptance() -> InteractionOutcome:
         on_error=None,
     )
     callbacks.mark_started(True)
+    if scheduled_callbacks is not None:
+        scheduled_callbacks.append(callbacks)
     return InteractionOutcome.accepted("Epoch creation was scheduled.")
 
 
@@ -303,11 +313,7 @@ def test_training_handoff_stops_when_model_selection_is_cancelled() -> None:
         InteractionOutcome.cancelled("Model selection was cancelled.")
     )
     host = WorkflowUiHandoffHost(window)
-    tool = next(tool for tool in get_all_tools() if tool.name == "select_model")
-    effect = tool.execute(None)
-    assert isinstance(effect, UiRequest)
-    request = build_tool_workflow_handoff(effect.params)
-    assert request is not None
+    request = _registered_tool_handoff("select_model")
 
     outcome = host.open(request)
 
@@ -324,11 +330,7 @@ def test_training_options_handoff_preserves_cancelled_outcome() -> None:
         InteractionOutcome.cancelled("Training settings were cancelled.")
     )
     host = WorkflowUiHandoffHost(window)
-    tool = next(tool for tool in get_all_tools() if tool.name == "configure_training")
-    effect = tool.execute(None)
-    assert isinstance(effect, UiRequest)
-    request = build_tool_workflow_handoff(effect.params)
-    assert request is not None
+    request = _registered_tool_handoff("configure_training")
 
     outcome = host.open(request)
 
@@ -383,19 +385,9 @@ def test_epoch_handoff_retains_request_until_correlated_terminal_completion() ->
     window = _main_window()
     scheduled_callbacks = []
 
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled_callbacks)
+    )
     host = WorkflowUiHandoffHost(window)
     request = WorkflowUiHandoffRequest.for_decision("create_epoch")
     terminal = []
@@ -424,19 +416,9 @@ def test_epoch_handoff_command_mismatch_fails_instead_of_waiting_forever() -> No
     window = _main_window()
     scheduled_callbacks = []
 
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled_callbacks)
+    )
     host = WorkflowUiHandoffHost(window)
     request = WorkflowUiHandoffRequest.for_decision("create_epoch")
     terminal = []
@@ -461,19 +443,9 @@ def test_stop_abandons_pending_host_and_late_command_callback_is_harmless() -> N
     window = _main_window()
     scheduled_callbacks = []
 
-    def _schedule_command() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=lambda _result: None,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Epoch creation was scheduled.")
-
-    window.preprocess_panel.sidebar.open_epoching.side_effect = _schedule_command
+    window.preprocess_panel.sidebar.open_epoching.side_effect = (
+        lambda: _scheduled_acceptance(scheduled_callbacks)
+    )
     host = WorkflowUiHandoffHost(window)
     terminal = []
     host.open(

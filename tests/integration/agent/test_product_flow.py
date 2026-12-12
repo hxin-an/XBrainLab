@@ -21,13 +21,12 @@ import pytest
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
-from tests.qt_lifecycle import close_controller_and_wait
+from tests.qt_lifecycle import EmptyRagLifecycle, close_controller_and_wait
 from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     get_application_service,
 )
-from XBrainLab.backend.controller.chat_controller import ChatController
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import PromptToolPublication
 from XBrainLab.llm.agent.controller import LLMController
@@ -47,6 +46,7 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnRequest,
 )
 from XBrainLab.llm.agent.worker import AgentWorker
+from XBrainLab.ui.chat.controller import ChatController
 
 
 class _NoopWorker(AgentWorker):
@@ -86,66 +86,12 @@ class _NoopWorker(AgentWorker):
         return True
 
 
-class _NoopRag:
-    def initialize(self) -> None:
-        return None
-
-    def get_similar_examples(
-        self,
-        _text: str,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> str:
-        del allowed_tool_names
-        return ""
-
-    def close(self) -> None:
-        return None
-
-
-class _ImmediateRagLifecycle:
-    """Deterministic lifecycle seam without bypassing controller RAG behavior."""
-
-    def __init__(self, retriever: _NoopRag | None = None) -> None:
-        self.retriever = retriever or _NoopRag()
-        self.retrieve_calls: list[tuple[int, str]] = []
-
-    def start(self) -> bool:
-        self.retriever.initialize()
-        return True
-
-    def retrieve(
-        self,
-        turn_id: int,
-        query: str,
-        callback,
-        *,
-        allowed_tool_names: frozenset[str] | None = None,
-    ) -> bool:
-        self.retrieve_calls.append((turn_id, query))
-        callback(
-            turn_id,
-            query,
-            self.retriever.get_similar_examples(
-                query,
-                allowed_tool_names=allowed_tool_names,
-            ),
-            "",
-        )
-        return True
-
-    def close(self) -> bool:
-        self.retriever.close()
-        return True
-
-
 @dataclass
 class ProductHarness:
     controller: LLMController
     chat: ChatController
     statuses: list[str]
     generation_events: list[AssistantGenerationEvent]
-    rag_lifecycle: _ImmediateRagLifecycle
     wait_for_generation_start: Callable[[], None]
     turn_sequence: int = 0
 
@@ -188,7 +134,7 @@ def product_harness(qtbot) -> Iterator[ProductHarness]:
     statuses: list[str] = []
     generation_events: list[AssistantGenerationEvent] = []
     with patch("XBrainLab.llm.agent.controller.AgentWorker", _NoopWorker):
-        rag_lifecycle = _ImmediateRagLifecycle()
+        rag_lifecycle = EmptyRagLifecycle()
         controller = LLMController(Study(), rag_lifecycle=rag_lifecycle)
         chat = ChatController()
 
@@ -210,7 +156,6 @@ def product_harness(qtbot) -> Iterator[ProductHarness]:
             chat=chat,
             statuses=statuses,
             generation_events=generation_events,
-            rag_lifecycle=rag_lifecycle,
             wait_for_generation_start=lambda: qtbot.waitUntil(
                 lambda: (
                     controller._turn_orchestrator.dispatch_phase
@@ -357,6 +302,7 @@ def test_two_field_action_cannot_execute_after_same_stage_publication_changes(
     starts = []
     controller.application_command_started.connect(lambda: starts.append(True))
 
+    prior = service.get_view_publication()
     product_harness.send("Resample to 64 Hz.")
     product_harness.wait_for_generation_start()
     publication = controller._turn_orchestrator.active_publication
@@ -367,7 +313,7 @@ def test_two_field_action_cannot_execute_after_same_stage_publication_changes(
         PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=96)
     ).success
     changed = service.get_view_publication()
-    assert changed.state.pipeline_stage == publication.workflow_stage
+    assert changed.state.pipeline_stage == prior.state.pipeline_stage
     assert changed.generation != publication.backend_generation
 
     controller.current_response = _tool_json("resample_data", {"rate": 64})
@@ -447,7 +393,6 @@ def test_training_wizard_schema_boundary_has_no_backend_side_effect(
     controller._turn_orchestrator.set_active_publication(
         PromptToolPublication(
             tool_names=frozenset({"configure_training"}),
-            workflow_stage="empty",
             backend_generation=context.generation,
         )
     )
@@ -508,7 +453,7 @@ def test_qt_chat_wiring_rejects_prose_prefixed_target_action_without_execution(
         patch("XBrainLab.llm.agent.controller.AgentWorker", _NoopWorker),
         patch(
             "XBrainLab.llm.agent.controller.ProcessRAGRetrieverLifecycle",
-            _ImmediateRagLifecycle,
+            EmptyRagLifecycle,
         ),
     ):
         controller = LLMController(Study())

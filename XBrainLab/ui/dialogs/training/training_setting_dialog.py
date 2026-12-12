@@ -37,13 +37,13 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationField,
 )
-from XBrainLab.backend.training import (
+from XBrainLab.backend.training.input_contract import DEFAULT_TRAINING_OUTPUT_DIR
+from XBrainLab.backend.training.option import (
+    ClassWeightMode,
     TrainingEvaluation,
     TrainingOption,
     parse_optim_name,
 )
-from XBrainLab.backend.training.input_contract import DEFAULT_TRAINING_OUTPUT_DIR
-from XBrainLab.backend.training.option import ClassWeightMode
 from XBrainLab.backend.training.utils import (
     get_device_count,
     get_device_name,
@@ -156,8 +156,6 @@ class TrainingSettingDialog(BaseDialog):
         self.optim = self.optim_classes.get("Adam")
         self.optim_params: dict[str, Any] = {}
         self.device = "auto"
-        self.use_cpu = True
-        self.gpu_idx: int | None = None
         self._recommendation: TrainingRecommendation | None = None
         self._recommendation_invalid_fields: set[TrainingRecommendationField] = set()
         self._edited_recommendation_fields: set[TrainingRecommendationField] = set()
@@ -389,32 +387,23 @@ class TrainingSettingDialog(BaseDialog):
         evaluation = option.get("evaluation_option")
         if evaluation and self.evaluation_combo:
             self._set_evaluation_option(evaluation)
-        if self.epoch_entry and option.get("epoch") is not None:
-            self.epoch_entry.setText(str(option["epoch"]))
-        if self.bs_entry and option.get("batch_size") is not None:
-            self.bs_entry.setText(str(option["batch_size"]))
-        if self.lr_entry and option.get("learning_rate") is not None:
-            self.lr_entry.setText(str(option["learning_rate"]))
-        if self.checkpoint_entry and option.get("checkpoint_epoch") is not None:
-            self.checkpoint_entry.setText(str(option["checkpoint_epoch"]))
-        if self.repeat_entry and option.get("repeat") is not None:
-            self.repeat_entry.setText(str(option["repeat"]))
+        for key, entry in (
+            ("epoch", self.epoch_entry),
+            ("batch_size", self.bs_entry),
+            ("learning_rate", self.lr_entry),
+            ("checkpoint_epoch", self.checkpoint_entry),
+            ("repeat", self.repeat_entry),
+        ):
+            if entry is not None and option.get(key) is not None:
+                entry.setText(str(option[key]))
         if self.early_stopping_check is not None and "early_stopping_enabled" in option:
             self.early_stopping_check.setChecked(bool(option["early_stopping_enabled"]))
-        if (
-            self.early_stopping_patience_entry is not None
-            and "early_stopping_patience" in option
+        for key, entry in (
+            ("early_stopping_patience", self.early_stopping_patience_entry),
+            ("early_stopping_min_delta", self.early_stopping_min_delta_entry),
         ):
-            self.early_stopping_patience_entry.setText(
-                str(option["early_stopping_patience"])
-            )
-        if (
-            self.early_stopping_min_delta_entry is not None
-            and "early_stopping_min_delta" in option
-        ):
-            self.early_stopping_min_delta_entry.setText(
-                str(option["early_stopping_min_delta"])
-            )
+            if entry is not None and key in option:
+                entry.setText(str(option[key]))
 
         optimizer_name = option.get("optimizer")
         if optimizer_name:
@@ -433,21 +422,8 @@ class TrainingSettingDialog(BaseDialog):
                     self._optimizer_summary(self.optim, self.optim_params)
                 )
 
-        device = str(option.get("device") or "")
-        if device:
-            self.device = self._normalize_device_value(device)
-            self.use_cpu = not self.device.startswith("cuda")
-            self.gpu_idx = self._gpu_index_from_device(self.device)
-            if self.device_combo is not None:
-                with QSignalBlocker(self.device_combo):
-                    index = self.device_combo.findData(self.device)
-                    if index < 0:
-                        self.device_combo.addItem(
-                            self._device_display_name(self.device), self.device
-                        )
-                        index = self.device_combo.count() - 1
-                    self.device_combo.setCurrentIndex(index)
-                self.device_combo.setToolTip(self.device_combo.currentText())
+        if device := str(option.get("device") or ""):
+            self._restore_device(device)
 
         output_dir = option.get("output_dir")
         if output_dir:
@@ -495,6 +471,15 @@ class TrainingSettingDialog(BaseDialog):
     ) -> frozenset[TrainingRecommendationField]:
         """Return recommendation fields explicitly edited in this dialog."""
         return frozenset(self._edited_recommendation_fields)
+
+    @property
+    def use_cpu(self) -> bool:
+        # Auto stays unresolved until the application handles the command.
+        return not self.device.startswith("cuda")
+
+    @property
+    def gpu_idx(self) -> int | None:
+        return self._gpu_index_from_device(self.device)
 
     def get_device_value(self) -> str:
         """Return the detached device choice without resolving local hardware."""
@@ -1063,6 +1048,20 @@ class TrainingSettingDialog(BaseDialog):
                 self._track_recommendation_edit(TrainingRecommendationField.OPTIMIZER)
                 self._schedule_resource_preview()
 
+    def _restore_device(self, device: str) -> None:
+        """Restore a saved choice without querying hardware or triggering user edits."""
+        self.device = self._normalize_device_value(device)
+        combo = self.device_combo
+        if combo is None:
+            return
+        with QSignalBlocker(combo):
+            index = combo.findData(self.device)
+            if index < 0:
+                combo.addItem(self._device_display_name(self.device), self.device)
+                index = combo.count() - 1
+            combo.setCurrentIndex(index)
+        combo.setToolTip(combo.currentText())
+
     def _on_device_changed(self, _index: int) -> None:
         """Update only this dialog's draft and invalidate device-sensitive advice."""
         if self.device_combo is None:
@@ -1071,8 +1070,6 @@ class TrainingSettingDialog(BaseDialog):
         if device == self.device:
             return
         self.device = device
-        self.use_cpu = not device.startswith("cuda")
-        self.gpu_idx = self._gpu_index_from_device(device)
         self._accepted_resource_preview_receipt = None
         self._resource_preview_generation += 1
         self._refresh_recommendation_for_device()

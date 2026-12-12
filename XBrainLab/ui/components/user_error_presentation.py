@@ -190,14 +190,6 @@ class UnexpectedErrorContext(Enum):
         log_message="Unexpected failure while preparing a montage mapping",
         severity=_UnexpectedErrorSeverity.WARNING,
     )
-    MONTAGE_MAPPING_APPLY = _UnexpectedErrorPresentation(
-        title="Montage mapping could not be applied",
-        message=(
-            "XBrainLab could not apply the montage channel mapping because of an "
-            "unexpected problem. Review the mapped channels and try again."
-        ),
-        log_message="Unexpected failure while applying a montage mapping",
-    )
     SALIENCY_SETTINGS = _UnexpectedErrorPresentation(
         title="Saliency settings could not be applied",
         message=(

@@ -164,19 +164,23 @@ def user_cache_dir(
 
     current_system = system_name or platform.system()
     if current_system == "Windows":
-        return (
-            user_data_dir(environ=env, system_name=current_system, home=user_home)
-            / "cache"
-        )
-    if current_system == "Darwin":
-        return user_home / "Library" / "Caches" / "XBrainLab"
+        data_override = _explicit_path(env, DATA_DIR_ENV, user_home)
+        if data_override is not None:
+            return data_override / "cache"
+    return _os_cache_dir(env, current_system, user_home)
 
-    xdg_cache = _absolute_environment_path(
-        env,
-        "XDG_CACHE_HOME",
-        user_home / ".cache",
+
+def _os_cache_dir(env: Mapping[str, str], system: str, home: Path) -> Path:
+    if system == "Windows":
+        local = _absolute_environment_path(
+            env, "LOCALAPPDATA", home / "AppData" / "Local"
+        )
+        return local / "XBrainLab" / "cache"
+    if system == "Darwin":
+        return home / "Library" / "Caches" / "XBrainLab"
+    return (
+        _absolute_environment_path(env, "XDG_CACHE_HOME", home / ".cache") / "xbrainlab"
     )
-    return xdg_cache / "xbrainlab"
 
 
 def user_log_dir(
@@ -247,22 +251,7 @@ def user_rag_cache_dir(
     explicit = _explicit_path(env, RAG_CACHE_DIR_ENV, user_home)
     if explicit is not None:
         return explicit.resolve(strict=False)
-    current_system = system_name or platform.system()
-    if current_system == "Windows":
-        base = (
-            _absolute_environment_path(
-                env, "LOCALAPPDATA", user_home / "AppData" / "Local"
-            )
-            / "XBrainLab"
-            / "cache"
-        )
-    elif current_system == "Darwin":
-        base = user_home / "Library" / "Caches" / "XBrainLab"
-    else:
-        base = (
-            _absolute_environment_path(env, "XDG_CACHE_HOME", user_home / ".cache")
-            / "xbrainlab"
-        )
+    base = _os_cache_dir(env, system_name or platform.system(), user_home)
     return (base / "rag").resolve(strict=False)
 
 

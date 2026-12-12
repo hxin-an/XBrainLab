@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from XBrainLab.backend.exceptions import (
+    AtomicLabelApplyError,
     DataMismatchError,
     FileCorruptedError,
     SaliencyCancellationTimeoutError,
@@ -15,7 +16,6 @@ from XBrainLab.backend.exceptions import (
     UnsupportedFormatError,
     XBrainLabError,
 )
-from XBrainLab.backend.services.label_import_errors import AtomicLabelApplyError
 from XBrainLab.backend.utils.filesystem_identity import LegacyOutputNamespaceError
 from XBrainLab.backend.utils.public_diagnostics import (
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,

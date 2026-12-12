@@ -19,7 +19,7 @@ from XBrainLab.backend.application import (
     QueryStateCommand,
     ResetPreprocessCommand,
 )
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 
 def _first_data(service: ApplicationService) -> Raw:

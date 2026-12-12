@@ -1090,8 +1090,8 @@ def test_existing_log_family_removes_noncanonical_and_excess_numeric_backups(
     Path(f"{log_file}.01").write_bytes(b"c" * 200)
     Path(f"{log_file}.0002").write_bytes(b"d" * 200)
     Path(f"{log_file}.3").write_bytes(b"e" * 200)
-    huge_suffix = "9" * 200
-    huge_backup = Path(f"{log_file}.{huge_suffix}")
+    # Exceed a machine-sized index while keeping the fixture within Windows MAX_PATH.
+    huge_backup = Path(f"{log_file}.{2**128}")
     huge_backup.write_bytes(b"f" * 200)
 
     handler = SafeRotatingFileHandler(

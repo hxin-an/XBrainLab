@@ -2,11 +2,11 @@ import mne
 import numpy as np
 import pytest
 
+from tests.unit.backend.recording_fixtures import _generate_mne, _set_event
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.exceptions import DataMismatchError
-from XBrainLab.backend.load_data import Raw, RawDataLoader
+from XBrainLab.backend.load_data.data_loader import RawDataLoader
 from XBrainLab.backend.study import Study
-
-from .test_raw import _generate_mne, _set_event
 
 
 def test_raw_data_loader():

@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -56,20 +57,6 @@ def test_real_data_handoff_gate_uses_canonical_public_fixture_root() -> None:
 
     assert expected_root / "mne-bids-tiny-eeg" == PUBLIC_BIDS_ROOT
     assert expected_root / "physionet-eegmmidb-S008R04.edf" == PHYSIONET_MOTOR_EDF
-
-
-def _class_value_decisions(
-    class_names: dict[str, str],
-) -> dict[str, dict[str, object]]:
-    return {
-        raw_value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": class_name,
-        }
-        for raw_value, class_name in class_names.items()
-    }
 
 
 def _close_service(service: ApplicationService) -> None:
@@ -123,7 +110,7 @@ def test_graz_external_labels_reach_real_training_through_interpretation_spine(
                 "placement_method": "eeg_event",
                 "time_model": "trial_order",
                 "granularity": "trial",
-                "value_decisions": _class_value_decisions(GRAZ_CLASS_NAMES),
+                "value_decisions": class_value_decisions(GRAZ_CLASS_NAMES),
             }
         },
     }
@@ -259,7 +246,7 @@ def test_public_bids_reaches_epoch_and_split_configuration_readiness(
                 "duration_field": "duration",
                 "time_model": "seconds",
                 "placement_method": "interval",
-                "value_decisions": _class_value_decisions(
+                "value_decisions": class_value_decisions(
                     {
                         "show_stimulus": "show_stimulus",
                         "start_experiment": "start_experiment",

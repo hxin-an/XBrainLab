@@ -50,6 +50,16 @@ def test_preview_exports_exact_displayed_unicode_and_cancel_keeps_file(
     assert target.name in dialog.status_label.text()
 
 
+def test_file_dialog_accepted_without_selection_keeps_the_draft(qtbot, monkeypatch):
+    dialog = _preview(qtbot, "study = 1")
+    monkeypatch.setattr(QFileDialog, "exec", lambda _: QDialog.DialogCode.Accepted)
+    monkeypatch.setattr(QFileDialog, "selectedFiles", lambda _: [])
+    dialog.open_button.click()
+    dialog.export_button.click()
+    assert dialog.preview.toPlainText() == "study = 1"
+    assert dialog.source_tabs.count() == 1 and dialog.isVisible()
+
+
 def test_failed_export_can_retry_without_closing(qtbot, monkeypatch, tmp_path):
     dialog = _preview(qtbot, "data = []\n")
     target = tmp_path / "missing" / "study.py"

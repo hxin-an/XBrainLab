@@ -321,9 +321,8 @@ class SynchronousTrainingLifecycleCoordinator:
             diagnostics=diagnostics,
         )
 
-    @classmethod
+    @staticmethod
     def _merge_result_envelopes(
-        cls,
         started: CommandResult,
         completed: CommandResult,
     ) -> CommandResult:
@@ -332,34 +331,6 @@ class SynchronousTrainingLifecycleCoordinator:
         diagnostics.pop("synchronous_completion_deferred", None)
         return replace(
             completed,
-            changed_state=cls._merge_changed_state(
-                started.changed_state,
-                completed.changed_state,
-            ),
+            changed_state=started.changed_state.merged_with(completed.changed_state),
             diagnostics=diagnostics,
-        )
-
-    @staticmethod
-    def _merge_changed_state(
-        first: ChangedState,
-        second: ChangedState,
-    ) -> ChangedState:
-        """Union state deltas produced by start and terminal completion phases."""
-        return ChangedState(
-            raw_changed=first.raw_changed or second.raw_changed,
-            preprocessed_changed=(
-                first.preprocessed_changed or second.preprocessed_changed
-            ),
-            epoch_changed=first.epoch_changed or second.epoch_changed,
-            datasets_changed=first.datasets_changed or second.datasets_changed,
-            training_changed=first.training_changed or second.training_changed,
-            evaluation_changed=first.evaluation_changed or second.evaluation_changed,
-            visualization_changed=(
-                first.visualization_changed or second.visualization_changed
-            ),
-            interpretation_changed=(
-                first.interpretation_changed or second.interpretation_changed
-            ),
-            error_changed=first.error_changed or second.error_changed,
-            state_unknown=first.state_unknown or second.state_unknown,
         )

@@ -44,10 +44,8 @@ from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    TrainingEvaluation,
-)
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation
 
 
 def test_training_recommendation_previews_model_family_without_committing_model():
@@ -261,8 +259,8 @@ def test_start_admission_rejects_stale_early_stopping_without_validation() -> No
     option = _valid_training_option()
     option.evaluation_option = TrainingEvaluation.VAL_LOSS
     option.early_stopping_enabled = True
-    service.study.set_training_option(option)
-    service.study.datasets = []
+    service.study.training_manager.apply_configuration(training_option=option)
+    service.study.data_manager.datasets = []
 
     with pytest.raises(PreconditionError, match="validation split"):
         service.training_commands._validate_early_stopping_admission()
@@ -452,7 +450,7 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
         side_effect=AssertionError("recommendation materialized epoch payload")
     )
     get_epoch_data = MagicMock(return_value=SimpleNamespace(get_data=epoch_get_data))
-    service.study.datasets = [
+    service.study.data_manager.datasets = [
         SimpleNamespace(name="payload-trap", get_epoch_data=get_epoch_data)
     ]
     unknown_vram = {
@@ -593,12 +591,14 @@ def test_train_resource_warning_is_returned_before_training_starts(monkeypatch):
     service = ApplicationService(Study())
     option = _valid_training_option(batch_size=4)
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(option)
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=option
+    )
     service.training.start_training = MagicMock(return_value=1)
     monkeypatch.setattr(
         "XBrainLab.backend.application.resource_guard.available_ram_bytes",
-        lambda: 200_000_000,
+        # The tiny split with a parameter-free Identity model needs 2,040 B.
+        lambda: 3_000,
     )
 
     warning = service.execute(TrainCommand(confirmed=True))

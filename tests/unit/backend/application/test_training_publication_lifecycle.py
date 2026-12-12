@@ -17,7 +17,7 @@ from XBrainLab.backend.application.training_publication_lifecycle import (
     TrainingPublicationLifecycleCoordinator,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,

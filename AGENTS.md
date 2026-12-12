@@ -1,9 +1,5 @@
 # XBrainLab Agent Guide
 
-最後更新：`2026-09-24`
-
-Repo 級不變量；產品、plan、gate 由 canonical source 擁有。
-
 ## 權威與讀取
 
 按任務需要讀取，不預防性載入全部文件：
@@ -32,8 +28,8 @@ Context compaction後依`.agents/README.md`續做，不因此停工等催促。
 - 依既有授權完成施工、驗證及 commit/push/PR，不重複詢問；未授權 PR 仍須確認。
 - 使用者指令優先於 skill；若 skill 導致暫停，指出指令並先完成未受阻的授權工作。
 
-Adjacent finding 只因重現 defect、破壞 contract、安全／資料損失或妨礙驗證而阻擋；
-其餘最多三項 follow-up，不實作且不阻擋 scope-complete。
+範圍內的驗收缺口不限項數，含未改檔。範圍外只因重現 defect、破壞 contract、
+安全／資料損失或妨礙驗證而阻擋。其餘最多三項建議，不實作、不阻擋。
 
 ## Plan-first repair
 

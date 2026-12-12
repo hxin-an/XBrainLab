@@ -30,14 +30,12 @@ from XBrainLab.backend.application import (
     get_application_service,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    Trainer,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
 )
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 class _SlowCancellationPlan(TrainingPlanHolder):
@@ -73,23 +71,25 @@ class _SlowCancellationPlan(TrainingPlanHolder):
         self.interrupt_requested.clear()
 
 
+def _use_trainer_for_plan_generation(
+    service: ApplicationService, trainer: Trainer
+) -> None:
+    def generate_plan(*, force_update: bool = False, append: bool = False) -> None:
+        service.study.training_manager.trainer = trainer
+
+    service.study.generate_plan = generate_plan  # type: ignore[method-assign]
+
+
 def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() -> None:
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     plan = _RecoveryBlockingPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
 
-    def install_blocking_plan(
-        *,
-        force_update: bool = False,
-        append: bool = False,
-    ) -> None:
-        del force_update, append
-        service.study.training_manager.trainer = trainer
-
-    service.study.generate_plan = install_blocking_plan  # type: ignore[method-assign]
+    _use_trainer_for_plan_generation(service, trainer)
     train_results: list[CommandResult] = []
     stop_results: list[CommandResult] = []
     train_thread = Thread(
@@ -177,8 +177,9 @@ def test_train_command_blocked_until_backend_ready():
 def test_train_command_requires_confirmation_before_long_running_start():
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     service.training.start_training = MagicMock(return_value=1)
 
     result = service.execute(TrainCommand())
@@ -231,8 +232,9 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
 ) -> None:
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
 
     def install_failing_plan(
         *,
@@ -240,7 +242,7 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
         append: bool = False,
     ) -> None:
         del force_update, append
-        service.study.trainer = Trainer(
+        service.study.training_manager.trainer = Trainer(
             [cast(TrainingPlanHolder, _SynchronousFailingTrainingPlan(failure_message))]
         )
 
@@ -270,8 +272,9 @@ def test_synchronous_training_failure_waits_for_exact_terminal_handoff(
     """Worker failure is not returned until its monitor publication is terminal."""
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     failure_message = "training data loader failed"
     plan = _SynchronousFailingTrainingPlan(failure_message)
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
@@ -280,14 +283,6 @@ def test_synchronous_training_failure_waits_for_exact_terminal_handoff(
     monitor_waiting = Event()
     release_monitor_poll = Event()
     results: list[CommandResult] = []
-
-    def install_failing_plan(
-        *,
-        force_update: bool = False,
-        append: bool = False,
-    ) -> None:
-        del force_update, append
-        service.study.training_manager.trainer = trainer
 
     def controlled_monitor_wait(_timeout: float | None = None) -> bool:
         monitor_waiting.set()
@@ -300,7 +295,7 @@ def test_synchronous_training_failure_waits_for_exact_terminal_handoff(
         plan.error = failure_message
 
     plan.train = blocking_failure  # type: ignore[method-assign]
-    service.study.generate_plan = install_failing_plan  # type: ignore[method-assign]
+    _use_trainer_for_plan_generation(service, trainer)
     training_state = cast(Any, service.training)
     monkeypatch.setattr(
         training_state._shutdown_event,
@@ -488,8 +483,9 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) 
     """Worker exit alone is not completion until monitor callbacks have returned."""
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     monitor_waiting = Event()
@@ -497,14 +493,6 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) 
     terminal_events: list[TrainingLifecycleEvent] = []
     results: list[CommandResult] = []
     failures: list[BaseException] = []
-
-    def install_plan(
-        *,
-        force_update: bool = False,
-        append: bool = False,
-    ) -> None:
-        del force_update, append
-        service.study.training_manager.trainer = trainer
 
     def controlled_monitor_wait(_timeout: float | None = None) -> bool:
         monitor_waiting.set()
@@ -525,7 +513,7 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) 
         except BaseException as exc:  # pragma: no cover - asserted below
             failures.append(exc)
 
-    service.study.generate_plan = install_plan  # type: ignore[method-assign]
+    _use_trainer_for_plan_generation(service, trainer)
     training_state = cast(Any, service.training)
     monkeypatch.setattr(
         training_state._shutdown_event,
@@ -803,21 +791,14 @@ def test_close_stops_worker_blocking_synchronous_training_completion() -> None:
 def test_close_does_not_commit_while_real_synchronous_worker_ignores_stop() -> None:
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     results: list[CommandResult] = []
 
-    def install_plan(
-        *,
-        force_update: bool = False,
-        append: bool = False,
-    ) -> None:
-        del force_update, append
-        service.study.training_manager.trainer = trainer
-
-    service.study.generate_plan = install_plan  # type: ignore[method-assign]
+    _use_trainer_for_plan_generation(service, trainer)
     train_thread = Thread(
         target=lambda: results.append(
             service.execute(
@@ -895,8 +876,9 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
 ) -> None:
     service = ApplicationService(Study())
     _prepare_saved_training_split(service)
-    service.study.set_model_holder(_valid_model_holder())
-    service.study.set_training_option(_valid_training_option())
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
     plan = _SlowCancellationPlan()
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     completion_wait_entered = Event()
@@ -905,14 +887,6 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
     callback_states: list[bool] = []
     results: list[CommandResult] = []
     original_wait = service.training_runtime.wait_for_training_completion
-
-    def install_plan(
-        *,
-        force_update: bool = False,
-        append: bool = False,
-    ) -> None:
-        del force_update, append
-        service.study.training_manager.trainer = trainer
 
     def delayed_completion_wait(
         *,
@@ -930,7 +904,7 @@ def test_close_waits_for_synchronous_completion_publication_to_quiesce(
         callback_states.append(service.is_closed)
         return True
 
-    service.study.generate_plan = install_plan  # type: ignore[method-assign]
+    _use_trainer_for_plan_generation(service, trainer)
     monkeypatch.setattr(
         service.training_runtime,
         "wait_for_training_completion",

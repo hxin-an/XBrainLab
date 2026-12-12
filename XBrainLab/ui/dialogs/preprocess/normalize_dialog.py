@@ -73,15 +73,6 @@ class NormalizeDialog(BaseDialog):
         self.params = method
         super().accept()
 
-    def get_params(self):
-        """Return the selected normalization method.
-
-        Returns:
-            String ``'z score'`` or ``'minmax'``, or None if not set.
-
-        """
-        return self.params
-
     def get_result(self):
         """Return the selected normalization method.
 
@@ -89,4 +80,4 @@ class NormalizeDialog(BaseDialog):
             String ``'z score'`` or ``'minmax'``, or None if not set.
 
         """
-        return self.get_params()
+        return self.params

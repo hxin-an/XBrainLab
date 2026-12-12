@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from XBrainLab.backend import preprocessor
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 from .test_base import (
     _generate_mne,

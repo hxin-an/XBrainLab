@@ -1,14 +1,10 @@
-"""Tool registration, debug execution and shared runtime utility regressions."""
+"""Tool registration, debug execution regressions."""
 
 from __future__ import annotations
-
-from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 
 
-# --- tool_debug_mode.py ---
 class TestToolDebugMode:
     def test_loads_reserved_response_without_registering_it_as_a_tool(
         self,
@@ -179,38 +175,3 @@ class TestToolDebugMode:
         assert not dbg.can_dispatch
         assert dbg.begin_call() is None
         assert not dbg.is_complete
-
-
-# --- logger.py ---
-class TestLogger:
-    def test_setup_logger_default(self, tmp_path):
-        from XBrainLab.backend.utils.logger import setup_logger
-
-        log_file = str(tmp_path / "test.log")
-        lgr = setup_logger("test_logger_cov", log_file)
-        assert lgr.name == "test_logger_cov"
-        lgr.info("test message")
-        # Second call returns same logger (early return)
-        lgr2 = setup_logger("test_logger_cov", log_file)
-        assert lgr is lgr2
-
-    def test_safe_rotating_handler_permission_error(self, tmp_path):
-        import logging
-
-        from XBrainLab.backend.utils.logger import setup_logger
-
-        log_file = str(tmp_path / "rotate.log")
-        lgr = setup_logger("test_rotate_cov", log_file, level=logging.DEBUG)
-        # Find the SafeRotatingFileHandler and trigger doRollover
-        for h in lgr.handlers:
-            if hasattr(h, "doRollover"):
-                handler = cast(Any, h)
-                # Simulate PermissionError during rollover
-                with patch.object(
-                    type(handler).__bases__[0],
-                    "doRollover",
-                    side_effect=PermissionError("locked"),
-                ):
-                    handler.stream = None
-                    handler.doRollover()
-                break

@@ -67,3 +67,16 @@ def dialog_context_kwargs(
         "preview_provider": preview_provider,
         "preview_canceller": lambda _request_id: True,
     }
+
+
+def split_config_payload() -> dict[str, object]:
+    return {
+        "train_type": "Individual",
+        "is_cross_validation": False,
+        "val_splitters": [
+            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
+        ],
+        "test_splitters": [
+            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
+        ],
+    }

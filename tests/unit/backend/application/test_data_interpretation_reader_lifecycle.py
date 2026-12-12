@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import mne
 import numpy as np
 import pytest
 
-from XBrainLab.backend.application import (
-    data_interpretation_internal_events,
-    data_interpretation_scan,
-    resource_guard,
+from XBrainLab.backend.application import resource_guard
+from XBrainLab.backend.load_data import (
+    internal_events as data_interpretation_internal_events,
 )
+from XBrainLab.backend.load_data import scan as data_interpretation_scan
 
 
 class _FailingCloseableMneObject:
@@ -88,10 +87,7 @@ def test_import_preflight_closes_raw_when_header_metadata_read_fails(
     source = tmp_path / "recording.edf"
     source.write_bytes(b"header")
     raw = _FailingHeaderRaw()
-    fake_mne = SimpleNamespace(
-        io=SimpleNamespace(read_raw_edf=lambda *_args, **_kwargs: raw),
-    )
-    monkeypatch.setattr(resource_guard, "import_module", lambda _name: fake_mne)
+    monkeypatch.setattr(mne.io, "read_raw_edf", lambda *_args, **_kwargs: raw)
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
         "get_system_ram_status",
@@ -138,7 +134,7 @@ def test_internal_event_preview_closes_reader_when_metadata_read_fails(
     [
         (
             True,
-            ["12", "Stimulus/S  11"],
+            ["12", "Stimulus/S  11", "²"],
         ),
         (False, ["99"]),
     ],
@@ -162,9 +158,9 @@ def test_internal_event_preview_reads_saved_fif_annotation_or_stim_events(
     if with_annotations:
         raw.set_annotations(
             mne.Annotations(
-                onset=[0.1, 0.5],
-                duration=[0.0, 0.0],
-                description=["Stimulus/S  11", "0012"],
+                onset=[0.1, 0.5, 0.7],
+                duration=[0.0, 0.0, 0.0],
+                description=["Stimulus/S  11", "0012", "²"],
             )
         )
     raw.save(source, overwrite=True, verbose="ERROR")

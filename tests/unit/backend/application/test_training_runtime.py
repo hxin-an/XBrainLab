@@ -1,433 +1,205 @@
+"""StudyTrainingRuntime must report and guard actual manager-owned state."""
+
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from typing import Any
+from threading import Event
 
 import pytest
 
+from tests.unit.backend.application.application_test_support import (
+    _positive_epoch_data,
+    _valid_model_holder,
+    _valid_training_option,
+)
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.training_runtime import StudyTrainingRuntime
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.training_manager import PostTrainingSaliencyTerminalDeliveryState
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
+from XBrainLab.backend.study import Study
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
-    TrainingPipelineMutationBoundary,
-    TrainingReadBoundary,
-    TrainingRunIdentity,
-    TrainingStateToken,
-    TrainingTerminalOutcome,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 
-class _Trainer:
-    current_idx = 0
-
-    def get_terminal_outcome(self) -> TrainingTerminalOutcome:
-        return TrainingTerminalOutcome(
-            state=TrainingOutcomeState.COMPLETED,
-            run=TrainingRunIdentity(trainer_id="runtime-port", run_id=1),
-        )
-
-    def get_state_snapshot_identity(self) -> str:
-        return "runtime-port"
-
-    def get_state_snapshot_token(self) -> TrainingStateToken:
-        return TrainingStateToken(generation=7, stable=True)
-
-    def get_training_plan_holders(self) -> list[str]:
-        return ["plan-a", "plan-b"]
-
-
-class _TrainingManager:
-    def __init__(self) -> None:
-        self.model_holder: Any | None = object()
-        self.training_option: Any | None = object()
-        self.saliency_params: Any | None = {"Gradient": {}}
-        self.trainer: Any | None = _Trainer()
-        self.calls: list[tuple[Any, ...]] = []
-        self.status = PostTrainingSaliencyStatus.idle(generation=3)
-        self.saliency_work_active = False
-        self.training_work_active = False
-        self.delivery_state = PostTrainingSaliencyTerminalDeliveryState(
-            pending_generations=(),
-            active_generation=None,
-            delivered_generation=3,
-            retry_owner_active=False,
-            retry_unavailable=False,
-        )
-
-    def stop_training(self, wait_timeout: float | None = None) -> bool:
-        self.calls.append(("stop", wait_timeout))
-        return True
-
-    def stop_training_if_present(self, wait_timeout: float | None = None) -> bool:
-        if self.trainer is None:
-            return False
-        return self.stop_training(wait_timeout=wait_timeout)
-
-    def wait_for_training_completion(
-        self,
-        timeout: float | None = None,
-        *,
-        expected_trainer_identity: str | None = None,
-    ) -> bool:
-        self.calls.append(("wait_training", expected_trainer_identity, timeout))
-        return True
-
-    def is_training(self) -> bool:
-        self.calls.append(("is_training",))
-        return True
-
-    def has_trainer(self) -> bool:
-        return self.trainer is not None
-
-    def get_training_plan_holders_snapshot(self) -> tuple[Any, ...]:
-        if self.trainer is None:
-            return ()
-        return tuple(self.trainer.get_training_plan_holders())
-
-    def get_current_training_plan_index(self) -> int | None:
-        if self.trainer is None:
-            return None
-        return int(self.trainer.current_idx)
-
-    def get_training_progress_text(self) -> str:
-        return "Training"
-
-    def get_training_terminal_outcome(self) -> TrainingTerminalOutcome:
-        if self.trainer is None:
-            return TrainingTerminalOutcome(state=TrainingOutcomeState.UNKNOWN)
-        return self.trainer.get_terminal_outcome()
-
-    def get_post_training_saliency_status(self) -> PostTrainingSaliencyStatus:
-        self.calls.append(("status",))
-        return self.status
-
-    def get_post_training_saliency_terminal_delivery_state(
-        self,
-    ) -> PostTrainingSaliencyTerminalDeliveryState:
-        self.calls.append(("delivery_state",))
-        return self.delivery_state
-
-    def subscribe_post_training_saliency_terminal(self, callback: Any) -> None:
-        self.calls.append(("subscribe", callback))
-
-    def unsubscribe_post_training_saliency_terminal(self, callback: Any) -> None:
-        self.calls.append(("unsubscribe", callback))
-
-    @contextmanager
-    def defer_post_training_saliency_terminal_notifications(
-        self,
-        stage: Any = None,
-    ) -> Iterator[None]:
-        self.calls.append(("defer_enter", stage))
-        try:
-            yield
-        finally:
-            self.calls.append(("defer_exit", stage))
-
-    def wait_for_saliency_job(self, timeout: float | None = None) -> bool:
-        self.calls.append(("wait_job", timeout))
-        return True
-
-    def cancel_saliency_job(self) -> None:
-        self.calls.append(("cancel_job",))
-
-    def wait_for_saliency_terminal_delivery(
-        self,
-        timeout: float | None = None,
-    ) -> bool:
-        self.calls.append(("wait_delivery", timeout))
-        return True
-
-    def retry_post_training_saliency_terminal_delivery(self) -> None:
-        self.calls.append(("retry_delivery",))
-
-    def discard_post_training_saliency_terminal_delivery(self) -> None:
-        self.calls.append(("discard_delivery",))
-
-    def capture_pipeline_mutation_boundary(self) -> TrainingPipelineMutationBoundary:
-        trainer = self.trainer
-        read_boundary = (
-            TrainingReadBoundary.no_trainer()
-            if trainer is None
-            else TrainingReadBoundary(
-                trainer_identity=trainer.get_state_snapshot_identity(),
-                token=trainer.get_state_snapshot_token(),
-            )
-        )
-        terminal_outcome = (
-            TrainingTerminalOutcome(
-                state=TrainingOutcomeState.UNKNOWN,
-                detail="No trainer is configured.",
-            )
-            if trainer is None
-            else trainer.get_terminal_outcome()
-        )
-        return TrainingPipelineMutationBoundary(
-            read_boundary=read_boundary,
-            terminal_outcome=terminal_outcome,
-            saliency_status=self.status,
-            saliency_work_active=self.saliency_work_active,
-            training_work_active=self.training_work_active,
-        )
-
-    def capture_training_read_boundary(self) -> TrainingReadBoundary:
-        return self.capture_pipeline_mutation_boundary().read_boundary
-
-    def retire_trainer_if_current(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-    ) -> bool:
-        current = self.capture_pipeline_mutation_boundary()
-        if current != expected:
-            raise StaleTrainingPipelineMutationError
-        retired = self.trainer is not None
-        self.trainer = None
-        self.status = PostTrainingSaliencyStatus.idle(
-            generation=self.status.generation + 1,
-        )
-        self.calls.append(("retire_pipeline", expected))
-        return retired
-
-    def commit_pipeline_replacement(
-        self,
-        expected: TrainingPipelineMutationBoundary,
-        *,
-        publish: Callable[[], None],
-    ) -> bool:
-        current = self.capture_pipeline_mutation_boundary()
-        if current != expected:
-            raise StaleTrainingPipelineMutationError
-        publish()
-        retired = self.trainer is not None
-        self.trainer = None
-        self.status = PostTrainingSaliencyStatus.idle(
-            generation=self.status.generation + 1,
-        )
-        self.calls.append(("commit_replacement", expected))
-        return retired
-
-
-class _Study:
-    def __init__(self, manager: _TrainingManager) -> None:
-        self.datasets = ["dataset-a", "dataset-b"]
-        self.training_manager = manager
-
-
-def _runtime() -> tuple[StudyTrainingRuntime, _TrainingManager]:
-    manager = _TrainingManager()
-    study = _Study(manager)
-    return StudyTrainingRuntime(study), manager
-
-
-def test_training_runtime_publishes_typed_context_and_terminal_truth() -> None:
-    runtime, manager = _runtime()
-
+def test_configuration_and_resource_snapshots_reflect_and_isolate_saved_inputs():
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    study.data_manager.epoch_data = _positive_epoch_data()
+    config = DataSplittingConfig(
+        TrainingType.FULL,
+        False,
+        [],
+        [DataSplitter(SplitByType.TRIAL, "0.3", SplitUnit.RATIO)],
+    )
+    datasets = study.get_datasets_generator(config).generate()
+    study.data_manager.set_datasets(datasets)
+    runtime.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
+    manager = study.training_manager
+    manager.set_saliency_params({"Gradient": {}})
     context = runtime.resource_context()
     configuration = runtime.configuration_snapshot()
 
-    assert context.datasets == ("dataset-a", "dataset-b")
-    assert context.training_option is manager.training_option
-    assert context.model_holder is manager.model_holder
-    assert configuration.training_option is manager.training_option
-    assert configuration.model_holder is manager.model_holder
-    assert configuration.saliency_params == manager.saliency_params
-    assert configuration.saliency_params is not manager.saliency_params
-    assert runtime.has_trainer() is True
-    assert runtime.is_training() is True
-    assert runtime.training_plan_holders() == ("plan-a", "plan-b")
-    assert runtime.current_training_plan_index() == 0
-    assert runtime.capture_read_boundary().trainer_identity == "runtime-port"
-    assert runtime.capture_read_boundary().token == TrainingStateToken(7, True)
-    assert runtime.stop_training(wait_timeout=0.25) is True
-    assert runtime.terminal_outcome().state is TrainingOutcomeState.COMPLETED
-    assert manager.calls == [("is_training",), ("stop", 0.25)]
-
-
-def test_training_configuration_snapshot_cannot_mutate_manager_saliency() -> None:
-    runtime, manager = _runtime()
-
-    configuration = runtime.configuration_snapshot()
+    assert context.datasets == tuple(datasets)
+    assert context.training_option is not None and context.training_option.bs == 4
+    assert context.model_holder is not None
+    assert configuration.model_holder is not None
+    assert configuration.training_option is not None
+    assert (
+        configuration.model_holder.catalog_identity
+        == context.model_holder.catalog_identity
+    )
+    configuration.model_holder.display_name = "isolated"
+    configuration.training_option.bs = 99
+    assert (
+        manager.model_holder is not None
+        and manager.model_holder.display_name != "isolated"
+    )
+    assert manager.training_option is not None and manager.training_option.bs == 4
     assert configuration.saliency_params is not None
     configuration.saliency_params["Gradient"]["nt_samples"] = 99
-
     assert manager.saliency_params == {"Gradient": {}}
 
-
-def test_training_runtime_clear_configuration_owns_manager_fields() -> None:
-    runtime, manager = _runtime()
-
     runtime.clear_configuration()
-
-    assert manager.model_holder is None
-    assert manager.training_option is None
-    assert manager.saliency_params is None
-
-
-def test_training_runtime_forwards_saliency_lifecycle_without_changing_identity() -> (
-    None
-):
-    runtime, manager = _runtime()
-
-    def callback(_status: PostTrainingSaliencyStatus) -> bool:
-        return True
-
-    def stage(_status: PostTrainingSaliencyStatus) -> bool:
-        return True
-
-    assert runtime.saliency_status() is manager.status
-    assert runtime.saliency_delivery_state() is manager.delivery_state
-    runtime.subscribe_saliency_terminal(callback)
-    runtime.unsubscribe_saliency_terminal(callback)
-    with runtime.defer_saliency_terminal(stage):
-        manager.calls.append(("inside",))
-    assert runtime.wait_for_saliency_job(timeout=0.5) is True
-    runtime.cancel_saliency_job()
-    assert runtime.wait_for_saliency_delivery(timeout=0.75) is True
-    runtime.retry_saliency_delivery()
-    runtime.discard_saliency_delivery()
-
-    assert manager.calls == [
-        ("status",),
-        ("delivery_state",),
-        ("subscribe", callback),
-        ("unsubscribe", callback),
-        ("defer_enter", stage),
-        ("inside",),
-        ("defer_exit", stage),
-        ("wait_job", 0.5),
-        ("cancel_job",),
-        ("wait_delivery", 0.75),
-        ("retry_delivery",),
-        ("discard_delivery",),
-    ]
+    assert (
+        manager.model_holder
+        is manager.training_option
+        is manager.saliency_params
+        is None
+    )
+    assert runtime.resource_context().datasets == tuple(datasets)
 
 
-def test_training_runtime_stop_without_trainer_is_a_noop() -> None:
-    runtime, manager = _runtime()
-    manager.trainer = None
-
-    assert runtime.stop_training(wait_timeout=1.0) is False
+def test_no_trainer_and_unstarted_trainer_have_distinct_replacement_policies():
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    assert not runtime.has_trainer()
+    assert not runtime.stop_training(wait_timeout=0)
     assert runtime.terminal_outcome().state is TrainingOutcomeState.UNKNOWN
-    assert manager.calls == []
+    assert runtime.begin_raw_replacement().read_boundary.trainer_identity is None
 
-
-def test_training_runtime_raw_replacement_requires_no_trainer() -> None:
-    runtime, _manager = _runtime()
-
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
     with pytest.raises(PreconditionError, match="training history"):
         runtime.begin_raw_replacement()
-
-
-def test_training_runtime_rejects_unknown_outcome_when_trainer_exists() -> None:
-    runtime, manager = _runtime()
-    assert manager.trainer is not None
-    manager.trainer.get_terminal_outcome = lambda: TrainingTerminalOutcome(
-        state=TrainingOutcomeState.UNKNOWN,
-        detail="backend read failed",
-    )
-
-    with pytest.raises(PreconditionError, match="could not be verified"):
-        runtime.begin_downstream_replacement()
-
-
-def test_training_runtime_allows_not_started_trainer_replacement() -> None:
-    runtime, manager = _runtime()
-    assert manager.trainer is not None
-    manager.trainer.get_terminal_outcome = lambda: TrainingTerminalOutcome(
-        state=TrainingOutcomeState.NOT_STARTED,
-    )
-
     boundary = runtime.begin_downstream_replacement()
-
     assert boundary.terminal_outcome.state is TrainingOutcomeState.NOT_STARTED
+    assert (
+        boundary.read_boundary.trainer_identity == trainer.get_state_snapshot_identity()
+    )
 
 
-def test_training_runtime_blocks_active_lifecycle_operation() -> None:
-    runtime, manager = _runtime()
-    manager.training_work_active = True
+def test_trainer_read_failure_blocks_downstream_replacement(monkeypatch):
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
 
-    with pytest.raises(PreconditionError, match="lifecycle operation"):
+    def failed_read():
+        raise RuntimeError("backend read failed")
+
+    monkeypatch.setattr(trainer, "get_terminal_outcome", failed_read)
+    with pytest.raises(PreconditionError) as failure:
         runtime.begin_downstream_replacement()
+    assert failure.value.diagnostics["code"] == "training_pipeline_outcome_unverified"
+    assert study.trainer is trainer
+
+
+def test_stopping_active_run_preserves_identity_until_worker_finishes(monkeypatch):
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
+    started, release = Event(), Event()
+
+    def paused_job():
+        started.set()
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(trainer, "job", paused_job)
+    trainer.run(interact=True)
+    try:
+        assert started.wait(timeout=5)
+        outcome = runtime.terminal_outcome()
+        assert outcome.state is TrainingOutcomeState.RUNNING and outcome.run is not None
+        assert runtime.is_training()
+        assert not runtime.wait_for_training_completion(
+            timeout=0, expected_trainer_identity="another-trainer"
+        )
+        assert runtime.stop_training(wait_timeout=0, expected_run=outcome.run) is False
+        assert runtime.terminal_outcome().state is TrainingOutcomeState.STOP_REQUESTED
+        with pytest.raises(PreconditionError) as failure:
+            runtime.begin_downstream_replacement()
+        assert failure.value.diagnostics["code"] == "training_pipeline_active"
+    finally:
+        release.set()
+        assert trainer.wait_for_completion(timeout=5)
+
+    assert runtime.wait_for_training_completion(
+        timeout=0, expected_trainer_identity=trainer.get_state_snapshot_identity()
+    )
+    assert runtime.terminal_outcome().state is TrainingOutcomeState.CANCELLED
+    assert runtime.begin_downstream_replacement().terminal_outcome.run == outcome.run
 
 
 @pytest.mark.parametrize(
-    "phase",
-    [PostTrainingSaliencyPhase.PENDING, PostTrainingSaliencyPhase.RUNNING],
+    "phase", [PostTrainingSaliencyPhase.PENDING, PostTrainingSaliencyPhase.RUNNING]
 )
-def test_training_runtime_blocks_downstream_replacement_during_saliency(
-    phase: PostTrainingSaliencyPhase,
-) -> None:
-    runtime, manager = _runtime()
-    pending = PostTrainingSaliencyStatus.pending(
-        generation=4,
-        run=TrainingRunIdentity(trainer_id="runtime-port", run_id=1),
-        training_generation=7,
+def test_published_saliency_phase_blocks_downstream_replacement(monkeypatch, phase):
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
+    trainer.run(interact=False)
+    run = runtime.terminal_outcome().run
+    assert run is not None
+    status = PostTrainingSaliencyStatus.pending(
+        generation=1,
+        run=run,
+        training_generation=runtime.capture_read_boundary().token.generation,
         methods=("Gradient",),
     )
-    manager.status = (
-        pending
-        if phase is PostTrainingSaliencyPhase.PENDING
-        else pending.transition(
-            generation=4,
-            phase=PostTrainingSaliencyPhase.RUNNING,
-        )
+    if phase is PostTrainingSaliencyPhase.RUNNING:
+        status = status.transition(generation=1, phase=phase)
+    monkeypatch.setattr(
+        study.training_manager, "_post_training_saliency_status", status
     )
-    manager.saliency_work_active = True
 
-    with pytest.raises(PreconditionError, match=r"(?i)saliency"):
+    with pytest.raises(PreconditionError) as failure:
         runtime.begin_downstream_replacement()
+    assert failure.value.diagnostics["code"] == "training_pipeline_saliency_active"
 
 
-def test_training_runtime_commit_rejects_changed_boundary() -> None:
-    runtime, manager = _runtime()
-    boundary = runtime.begin_downstream_replacement()
-    manager.status = PostTrainingSaliencyStatus.idle(generation=99)
+def test_replacement_rejects_superseded_trainer_and_publishes_before_retirement():
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    first, replacement = Trainer([]), Trainer([])
+    study.training_manager.trainer = first
+    stale = runtime.begin_downstream_replacement()
+    study.training_manager.trainer = replacement
 
     with pytest.raises(PreconditionError, match="changed"):
-        runtime.commit_pipeline_invalidation(boundary)
+        runtime.commit_pipeline_invalidation(stale)
+    assert study.trainer is replacement
 
-    assert manager.trainer is not None
+    replacement.run(interact=False)
+    current = runtime.begin_downstream_replacement()
+    assert current.terminal_outcome.state is TrainingOutcomeState.COMPLETED
+    published = []
 
+    def publish():
+        assert study.trainer is replacement
+        with pytest.raises(PreconditionError) as failure:
+            runtime.begin_downstream_replacement()
+        assert failure.value.diagnostics["code"] == "training_pipeline_operation_active"
+        published.append(current.terminal_outcome.run)
 
-def test_training_runtime_commit_retires_stable_trainer_once() -> None:
-    runtime, manager = _runtime()
-    boundary = runtime.begin_downstream_replacement()
-
-    assert runtime.commit_pipeline_invalidation(boundary) is True
-    assert manager.trainer is None
-    assert manager.status == PostTrainingSaliencyStatus.idle(generation=4)
-    assert [call[0] for call in manager.calls].count("retire_pipeline") == 1
-
-
-def test_training_runtime_waits_for_training_completion() -> None:
-    runtime, manager = _runtime()
-
-    assert (
-        runtime.wait_for_training_completion(
-            expected_trainer_identity="runtime-port",
-            timeout=0.5,
-        )
-        is True
-    )
-    assert manager.calls == [("wait_training", "runtime-port", 0.5)]
-
-
-def test_training_runtime_commits_publication_and_retirement_together() -> None:
-    runtime, manager = _runtime()
-    boundary = runtime.begin_downstream_replacement()
-    published: list[str] = []
-
-    retired = runtime.commit_pipeline_replacement(
-        boundary,
-        publish=lambda: published.append("datasets"),
-    )
-
-    assert retired is True
-    assert published == ["datasets"]
-    assert manager.trainer is None
-    assert [call[0] for call in manager.calls].count("commit_replacement") == 1
+    assert runtime.commit_pipeline_replacement(current, publish=publish)
+    assert study.trainer is None
+    with pytest.raises(PreconditionError, match="changed"):
+        runtime.commit_pipeline_replacement(current, publish=publish)
+    assert published == [current.terminal_outcome.run]

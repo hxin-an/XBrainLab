@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-import scripts.dev.fetch_public_eeg_fixtures as fixture_fetcher
-from scripts.dev.fetch_public_eeg_fixtures import (
+import scripts.validation.fetch_public_eeg_fixtures as fixture_fetcher
+from scripts.validation.fetch_public_eeg_fixtures import (
     CI_REQUIRED_GROUP_NAMES,
     CI_REQUIRED_MAX_BYTES,
     DEFAULT_FIXTURE_PROFILE,
@@ -116,7 +116,7 @@ def test_downloader_and_required_gate_consumer_share_configured_root(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("MNE_DONTWRITE_HOME", "true")
-    from scripts.dev import report_dataset_validation_matrix as validation_matrix
+    from scripts.validation import report_dataset_validation_matrix as validation_matrix
 
     payload = b"central-fixture"
     fixture_file: FixtureFile = {
@@ -156,7 +156,7 @@ def test_downloader_and_required_gate_consumer_share_configured_root(
 
     assert fixture_fetcher.main() == 0
 
-    consumer_root = validation_matrix._public_fixture_dir(validation_matrix.ROOT)
+    consumer_root = validation_matrix.resolve_public_fixture_dir(validation_matrix.ROOT)
     assert consumer_root == tmp_path / "datasets" / "public-fixtures"
     assert (consumer_root / fixture_file["filename"]).read_bytes() == payload
 

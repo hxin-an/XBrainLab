@@ -457,8 +457,9 @@ def test_internal_hf_blob_symlinks_are_supported(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("small_weight_limit")
-def test_sharded_weights_require_every_indexed_artifact(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "models"
+def test_sharded_weights(tmp_path: Path) -> None:
+    # Keep room for the pinned revision and shard names on Windows.
+    cache_dir = tmp_path
     snapshot = (
         cache_dir
         / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
@@ -699,3 +700,20 @@ def test_cache_scan_error_fails_closed_instead_of_assuming_zero(
     assert result.ok is False
     assert result.current_cache_bytes == 0
     assert "could not be verified" in result.message
+
+
+def test_failed_target_scan_retains_estimate_without_projecting_a_download(
+    tmp_path: Path,
+) -> None:
+    with patch.object(
+        model_catalog,
+        "_directory_size_bytes",
+        side_effect=[123, CacheInspectionError("unreadable target")],
+    ):
+        result = plan_model_download(PRIMARY_MODEL_ID, str(tmp_path))
+
+    assert not result.ok
+    assert result.cache_complete is None
+    assert result.estimated_download_bytes > 0
+    assert result.projected_cache_bytes == result.current_cache_bytes == 123
+    assert PRIMARY_MODEL_ID in result.message

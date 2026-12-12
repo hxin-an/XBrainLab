@@ -1,0 +1,1229 @@
+"""Assistant and GUI-with-Agent walkthrough contract validation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from scripts.validation.human_like_walkthrough.contract import (
+    ASSISTANT_CONFIRMED_TERMINAL_MESSAGE,
+    ASSISTANT_CONVERSATION_SCREENSHOTS,
+    ASSISTANT_NARROW_DOCK_WIDTH,
+    ASSISTANT_PHASE_SCREENSHOTS,
+    ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
+    ASSISTANT_STANDARD_DOCK_WIDTH,
+    ASSISTANT_STOPPED_MESSAGE,
+    MIN_CHAT_COMPOSER_CLEARANCE_PX,
+    build_artifact_contract,
+)
+from XBrainLab.llm.core.model_catalog import PRIMARY_LOCAL_MODEL_ID
+
+ASSISTANT_REVIEW_KEYS = (
+    "assistant_processing_contract_review",
+    "assistant_runtime_contract_review",
+    "assistant_dock_contract_review",
+    "assistant_full_window_contract_review",
+    "assistant_notice_contract_review",
+    "assistant_signal_path_review",
+    "assistant_error_contract_review",
+    "assistant_claim_contract_review",
+    "assistant_interaction_contract_review",
+    "assistant_settings_recovery_review",
+)
+
+
+def build_assistant_contract_reviews(
+    phases: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Build every assistant-specific review from one phase collection."""
+    return {
+        "assistant_stage_copy_review": build_assistant_stage_copy_review(phases),
+        "assistant_processing_contract_review": (
+            build_assistant_processing_contract_review(phases)
+        ),
+        "assistant_runtime_contract_review": build_assistant_runtime_contract_review(
+            phases
+        ),
+        "assistant_dock_contract_review": build_assistant_dock_contract_review(phases),
+        "assistant_full_window_contract_review": (
+            build_assistant_full_window_contract_review(phases)
+        ),
+        "assistant_notice_contract_review": build_assistant_notice_contract_review(
+            phases
+        ),
+        "assistant_signal_path_review": build_assistant_signal_path_review(phases),
+        "assistant_error_contract_review": build_assistant_error_contract_review(
+            phases
+        ),
+        "assistant_claim_contract_review": build_assistant_claim_contract_review(
+            phases
+        ),
+        "assistant_interaction_contract_review": (
+            build_assistant_interaction_contract_review(phases)
+        ),
+        "assistant_settings_recovery_review": (
+            build_assistant_settings_recovery_review(phases)
+        ),
+    }
+
+
+def assistant_contract_findings(
+    reviews: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Flatten findings from the required assistant behavior contracts."""
+    findings: list[str] = []
+    for key in ASSISTANT_REVIEW_KEYS:
+        findings.extend(str(item) for item in reviews[key].get("findings", []))
+    return findings
+
+
+def validate_assistant_artifact_contract(
+    payload: dict[str, Any],
+    *,
+    forbidden_visible_text: Callable[[list[str]], list[str]],
+) -> tuple[bool, str]:
+    """Verify the declared Assistant capture contract and user-facing transcript."""
+    expected_contract = build_artifact_contract()
+    contract = payload.get("artifact_contract", {})
+    if not isinstance(contract, dict):
+        return False, "walkthrough artifact contract is missing"
+    if contract.get("version") != expected_contract["version"]:
+        return False, "walkthrough JSON uses a stale evidence contract version"
+    if any(
+        contract.get(key) != value
+        for key, value in expected_contract.items()
+        if key.startswith("assistant_")
+    ):
+        return False, "walkthrough assistant evidence bypasses the product contract"
+
+    transcript_text = [
+        str(item.get("text") or "")
+        for item in payload.get("user_facing_message_transcript", [])
+        if isinstance(item, dict)
+    ]
+    visible_internal = forbidden_visible_text(transcript_text)
+    if visible_internal:
+        return False, f"assistant artifact exposes internal text: {visible_internal}"
+    return True, ""
+
+
+def _record(value: object) -> dict[str, Any]:
+    """Treat a missing or malformed nested observation as absent evidence."""
+    return value if isinstance(value, dict) else {}
+
+
+def build_assistant_processing_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate processing controls, readable status, and idle restoration."""
+    matches = [
+        phase for phase in phases if phase.get("phase") == "assistant_processing_state"
+    ]
+    findings: list[str] = []
+    if len(matches) != 1:
+        findings.append(
+            "assistant processing contract requires exactly one processing phase"
+        )
+    if not matches:
+        return {
+            "passed": False,
+            "checked_phases": 0,
+            "findings": findings,
+            "evidence": {},
+        }
+    idle_matches = [
+        phase for phase in phases if phase.get("phase") == "assistant_idle_after_stop"
+    ]
+    if len(idle_matches) != 1:
+        findings.append(
+            "assistant processing contract requires one idle-after-Stop phase"
+        )
+
+    phase = matches[0]
+    notes = _record(phase.get("notes"))
+    processing = _record(notes.get("assistant_processing"))
+    restored = _record(notes.get("restored_state"))
+    visible_text = {
+        " ".join(str(item).split()) for item in phase.get("visible_text", [])
+    }
+    button_states = [
+        item for item in phase.get("button_state", []) if isinstance(item, dict)
+    ]
+
+    if not bool(processing.get("controller_processing")) or not bool(
+        processing.get("panel_processing")
+    ):
+        findings.append("assistant processing did not capture active request state")
+    if processing.get("runtime_phase") != "ready":
+        findings.append("assistant processing occurred before runtime was ready")
+    if bool(processing.get("composer_input_enabled", True)):
+        findings.append("assistant processing composer input is not disabled")
+
+    if bool(processing.get("manual_mode_selector_present")):
+        findings.append("assistant processing still exposes a manual mode selector")
+
+    stop_button = _record(processing.get("stop_button"))
+    visible_stop = next(
+        (item for item in button_states if item.get("text") == "Stop"),
+        None,
+    )
+    if (
+        stop_button.get("text") != "Stop"
+        or not bool(stop_button.get("visible"))
+        or not bool(stop_button.get("enabled"))
+        or int(stop_button.get("width", 0) or 0) <= 0
+        or int(stop_button.get("height", 0) or 0) <= 0
+        or visible_stop is None
+        or "Stop" not in visible_text
+    ):
+        findings.append("assistant processing visible Stop button evidence is missing")
+
+    turn_activity = _record(processing.get("turn_activity"))
+    primary_status = _record(turn_activity.get("primary_status"))
+    step = _record(turn_activity.get("step"))
+    if (
+        not bool(turn_activity.get("visible"))
+        or turn_activity.get("phase") != "working"
+        or turn_activity.get("cancelability") != "cancellable"
+        or primary_status.get("text") != "Preparing your request"
+        or not bool(primary_status.get("visible"))
+        or step.get("text") != "Current step: Checking the current EEG workflow"
+        or not bool(step.get("visible"))
+        or "Preparing your request" not in visible_text
+    ):
+        findings.append("assistant processing typed turn activity is not visible")
+    activity_overflows = (
+        not bool(primary_status.get("fits_height"))
+        or not bool(step.get("fits_height"))
+        or int(primary_status.get("available_width", 0) or 0) <= 0
+        or int(step.get("available_width", 0) or 0) <= 0
+    )
+    if activity_overflows:
+        findings.append("assistant processing turn activity text overflows its bounds")
+
+    stopping = _record(notes.get("stopping_state"))
+    stopping_activity = _record(stopping.get("turn_activity"))
+    stopping_button = _record(stopping.get("stop_button"))
+    if (
+        not bool(stopping.get("controller_processing"))
+        or not bool(stopping.get("panel_processing"))
+        or stopping_activity.get("phase") != "stopping"
+        or stopping_activity.get("cancelability") != "stopping"
+        or stopping_button.get("text") != "Stopping"
+        or not bool(stopping_button.get("visible"))
+        or bool(stopping_button.get("enabled"))
+    ):
+        findings.append("assistant Stop did not expose a valid Stopping state")
+
+    idle_evidence = (
+        (idle_matches[0].get("notes") or {}).get("assistant_idle", {})
+        if idle_matches
+        else {}
+    )
+    restored_ok = (
+        not bool(restored.get("manual_mode_selector_present"))
+        and not bool(restored.get("controller_processing", True))
+        and not bool(restored.get("panel_processing", True))
+        and bool(restored.get("composer_input_enabled"))
+        and restored.get("send_button_text") == "Send"
+        and not bool(restored.get("workflow_status_visible", True))
+        and idle_evidence == restored
+    )
+    if not restored_ok:
+        findings.append("assistant processing did not restore the idle state")
+
+    cancelled_turn = (
+        (idle_matches[0].get("notes") or {}).get("assistant_cancelled_turn", {})
+        if idle_matches
+        else {}
+    )
+    cancelled_turn = _record(cancelled_turn)
+    terminal_messages = [
+        " ".join(str(item).split())
+        for item in cancelled_turn.get("terminal_messages", [])
+    ]
+    idle_visible_text = {
+        " ".join(str(item).split())
+        for item in (idle_matches[0].get("visible_text", []) if idle_matches else [])
+    }
+    if terminal_messages != [ASSISTANT_STOPPED_MESSAGE] or (
+        ASSISTANT_STOPPED_MESSAGE not in idle_visible_text
+    ):
+        findings.append("assistant terminal cancellation result is missing")
+
+    return {
+        "passed": len(matches) == 1 and not findings,
+        "checked_phases": len(matches),
+        "findings": findings,
+        "evidence": {
+            "turn_activity": dict(turn_activity),
+            "stopping_state": dict(stopping),
+            "stop_button": dict(stop_button),
+            "composer_input_enabled": processing.get("composer_input_enabled"),
+            "restored_state": dict(restored),
+            "idle_after_stop": dict(idle_evidence),
+            "cancelled_turn": dict(cancelled_turn),
+        },
+    }
+
+
+def build_assistant_runtime_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate setup, loading, recovery, ready, and failed runtime semantics."""
+    findings: list[str] = []
+    evidence_by_phase: dict[str, dict[str, Any]] = {}
+    expected = {
+        "idle": "assistant_runtime_idle",
+        "loading": "assistant_runtime_loading",
+        "recovery": "assistant_runtime_recovery_loading",
+        "ready": "assistant_runtime_ready",
+        "failed": "assistant_runtime_failed",
+    }
+    for runtime_phase, phase_name in expected.items():
+        matches = [phase for phase in phases if phase.get("phase") == phase_name]
+        if len(matches) != 1:
+            findings.append(
+                f"assistant runtime contract requires one {runtime_phase} phase"
+            )
+            continue
+        evidence = (matches[0].get("notes") or {}).get("assistant_runtime", {})
+        evidence_by_phase[runtime_phase] = _record(evidence)
+
+    for runtime_phase, evidence in evidence_by_phase.items():
+        if bool(evidence.get("panel_processing")) and runtime_phase != "ready":
+            findings.append(
+                f"assistant processing is invalid during {runtime_phase} runtime state"
+            )
+        if runtime_phase != "ready" and evidence.get("send_button_text") == "Stop":
+            label = (
+                "setup-required"
+                if runtime_phase in {"idle", "failed"}
+                else runtime_phase
+            )
+            findings.append(f"assistant {label} state incorrectly presented Stop")
+
+    for runtime_phase in ("idle", "loading", "recovery", "failed"):
+        evidence = evidence_by_phase.get(runtime_phase, {})
+        if not bool(evidence.get("inline_state_visible")):
+            findings.append(
+                f"assistant {runtime_phase} state has no visible inline runtime state"
+            )
+        if evidence.get("inline_state_location") != "content":
+            findings.append(
+                f"assistant {runtime_phase} runtime state is not in conversation content"
+            )
+        if not bool(evidence.get("composer_visible")):
+            findings.append(f"assistant {runtime_phase} hides the disabled composer")
+
+    for runtime_phase, title in (
+        ("idle", "Assistant setup required"),
+        ("failed", "Assistant unavailable"),
+    ):
+        evidence = evidence_by_phase.get(runtime_phase, {})
+        if evidence.get("inline_state_title") != title:
+            findings.append(
+                f"assistant {runtime_phase} state uses incorrect recovery copy"
+            )
+        if not _runtime_action_matches(
+            evidence,
+            "setup",
+            "Open Assistant Settings",
+            compact_aliases=("Settings",) if runtime_phase == "failed" else (),
+        ):
+            findings.append(
+                f"assistant {runtime_phase} state has an incorrect settings action"
+            )
+        retry_label = "Retry local assistant" if runtime_phase == "failed" else None
+        if not _runtime_action_matches(evidence, "retry", retry_label):
+            findings.append(
+                f"assistant {runtime_phase} state has incorrect runtime retry action"
+            )
+        if bool(evidence.get("composer_input_enabled")) or bool(
+            evidence.get("send_button_enabled")
+        ):
+            findings.append(
+                f"assistant {runtime_phase} composer is enabled before recovery"
+            )
+
+    idle = evidence_by_phase.get("idle", {})
+    if idle.get("phase") != "idle":
+        findings.append("assistant runtime idle phase was not published")
+
+    loading = evidence_by_phase.get("loading", {})
+    if loading.get("phase") != "loading":
+        findings.append("assistant runtime loading phase was not published")
+    if bool(loading.get("composer_input_enabled")):
+        findings.append("assistant composer remained enabled while loading")
+    if bool(loading.get("send_button_enabled")):
+        findings.append("assistant Send remained enabled while loading")
+    if loading.get("send_button_text") != "Send":
+        findings.append("assistant loading state incorrectly presented Stop")
+    if loading.get("inline_state_title") != "Loading local assistant":
+        findings.append("assistant loading state has no visible loading cue")
+    if bool(loading.get("status_visible")):
+        findings.append("assistant loading state duplicated runtime copy in the footer")
+    if bool(loading.get("setup_action_visible")):
+        findings.append("assistant loading state exposes a stale setup action")
+
+    recovery = evidence_by_phase.get("recovery", {})
+    if recovery.get("phase") != "loading":
+        findings.append("assistant runtime recovery loading phase was not published")
+    recovery_title = str(recovery.get("inline_state_title") or "")
+    recovery_detail = str(recovery.get("inline_state_detail") or "")
+    stale_recovery_text = f"{recovery_title} {recovery_detail}".lower()
+    if "retry" not in recovery_title.lower():
+        findings.append("assistant recovery does not clearly show retrying")
+    if any(
+        marker in stale_recovery_text for marker in ("unavailable", "setup required")
+    ):
+        findings.append(
+            "assistant recovery leaves stale unavailable or setup copy visible"
+        )
+    if bool(recovery.get("setup_action_visible")):
+        findings.append("assistant recovery leaves a stale setup action visible")
+    if bool(recovery.get("status_visible")):
+        findings.append("assistant recovery duplicated runtime copy in the footer")
+    if bool(recovery.get("composer_input_enabled")) or bool(
+        recovery.get("send_button_enabled")
+    ):
+        findings.append("assistant recovery enabled the composer before runtime ready")
+
+    ready = evidence_by_phase.get("ready", {})
+    if ready.get("phase") != "ready":
+        findings.append("assistant runtime ready phase was not published")
+    if not bool(ready.get("composer_input_enabled")):
+        findings.append("assistant composer did not enable when runtime became ready")
+    if bool(ready.get("send_button_enabled")) != bool(ready.get("composer_has_text")):
+        findings.append(
+            "assistant Send state does not match whether the ready composer has input"
+        )
+    if ready.get("send_button_text") != "Send":
+        findings.append("assistant ready state did not present Send")
+    if bool(ready.get("inline_state_visible")):
+        findings.append("assistant ready state left stale runtime copy visible")
+    if bool(ready.get("setup_action_visible")):
+        findings.append("assistant ready state left Open Assistant Settings visible")
+
+    failed = evidence_by_phase.get("failed", {})
+    if failed.get("phase") != "failed":
+        findings.append("assistant runtime failed phase was not published")
+    if bool(failed.get("composer_input_enabled")):
+        findings.append("assistant composer remained enabled after runtime failure")
+    if bool(failed.get("send_button_enabled")):
+        findings.append("assistant Send remained enabled after runtime failure")
+    if failed.get("send_button_text") != "Send":
+        findings.append("assistant failed state incorrectly presented Stop")
+    return {
+        "passed": not findings,
+        "findings": findings,
+        "evidence": evidence_by_phase,
+    }
+
+
+def _runtime_action_matches(
+    evidence: dict[str, Any],
+    action: str,
+    semantic: str | None,
+    *,
+    compact_aliases: tuple[str, ...] = (),
+) -> bool:
+    """Accept full, intentional compact, or native prefix-elided action text."""
+    visible = bool(evidence.get(f"{action}_action_visible"))
+    enabled = bool(evidence.get(f"{action}_action_enabled"))
+    if semantic is None:
+        return not visible and not enabled
+    rendered = evidence.get(f"{action}_action_text")
+    if not visible or not enabled:
+        return False
+    if evidence.get(f"{action}_action_semantic_text", rendered) != semantic:
+        return False
+    normalized = " ".join(str(rendered or "").split())
+    if normalized == semantic or normalized in compact_aliases:
+        return True
+    if normalized.endswith("..."):
+        prefix = normalized[:-3].rstrip()
+    elif normalized.endswith("…"):
+        prefix = normalized[:-1].rstrip()
+    else:
+        return False
+    return len(prefix) >= 4 and semantic.startswith(prefix)
+
+
+def build_assistant_signal_path_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Reject evidence that bypassed AgentManager or Qt signals."""
+    findings: list[str] = []
+    checked = 0
+    for phase in phases:
+        phase_name = str(phase.get("phase") or "")
+        if not phase_name.startswith("assistant_"):
+            continue
+        checked += 1
+        notes = _record(phase.get("notes"))
+        path = _record(notes.get("assistant_signal_path", {}))
+        if (
+            notes.get("evidence_scope") != "agent_manager_qt_signal_product_evidence"
+            or not bool(path.get("manager_path"))
+            or not bool(path.get("qt_signal_path"))
+            or bool(path.get("direct_chat_controller_injection", True))
+        ):
+            findings.append(
+                f"{phase_name} used direct or unverified chat injection instead of "
+                "AgentManager Qt signals"
+            )
+    if checked == 0:
+        findings.append("assistant signal-path review found no assistant phases")
+    return {
+        "passed": checked > 0 and not findings,
+        "checked_phases": checked,
+        "findings": findings,
+    }
+
+
+def build_assistant_notice_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require runtime failure notice ownership and clear terminal UI states."""
+    findings: list[str] = []
+    checked = 0
+    notice_free_phases = {
+        "assistant_runtime_recovery_loading",
+        "assistant_runtime_ready",
+        "assistant_idle_after_stop",
+        "assistant_blocked_command",
+        "assistant_successful_tool_result",
+        "assistant_sanitized_error",
+    }
+    for phase in phases:
+        phase_name = str(phase.get("phase") or "")
+        if not phase_name.startswith("assistant_"):
+            continue
+        notice = (phase.get("notes") or {}).get("assistant_notice", {})
+        if not isinstance(notice, dict):
+            findings.append(f"{phase_name} is missing assistant notice evidence")
+            continue
+        checked += 1
+        if bool(notice.get("duplicate_with_transcript")):
+            findings.append(f"{phase_name} duplicates a transcript message in a notice")
+        if phase_name == "assistant_runtime_failed":
+            if not bool(notice.get("visible")):
+                findings.append(
+                    "assistant_runtime_failed is missing its runtime-owned notice"
+                )
+            elif notice.get("owner") != "runtime":
+                findings.append(
+                    "assistant_runtime_failed notice is not owned by the runtime"
+                )
+        elif phase_name in notice_free_phases and bool(notice.get("visible")):
+            findings.append(f"{phase_name} leaves a stale notice visible")
+    if checked == 0:
+        findings.append("assistant notice review found no assistant phases")
+    return {
+        "passed": checked > 0 and not findings,
+        "checked_phases": checked,
+        "findings": findings,
+    }
+
+
+def _dock_action_fits(action: dict[str, Any], label: str | None) -> bool:
+    if label is None:
+        return not action.get("visible") and not action.get("enabled")
+    return action.get("text") == label and all(
+        action.get(key)
+        for key in (
+            "visible",
+            "enabled",
+            "inside_runtime_actions",
+            "inside_bounds",
+            "fits_width",
+        )
+    )
+
+
+def build_assistant_dock_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require every assistant phase to show a complete, non-overflowing dock."""
+    findings: list[str] = []
+    evidence: dict[str, Any] = {"phases": {}}
+    checked = 0
+    for phase in phases:
+        phase_name = str(phase.get("phase") or "")
+        if not phase_name.startswith("assistant_"):
+            continue
+        checked += 1
+        dock = _record((phase.get("notes") or {}).get("assistant_dock"))
+        evidence["phases"][phase_name] = dock
+        if dock.get("capture_target") != "full_dock":
+            findings.append(f"{phase_name} did not capture the full dock")
+        width = geometry_int(dock, "dock_width")
+        if (
+            phase_name == "assistant_narrow_panel"
+            and width != ASSISTANT_NARROW_DOCK_WIDTH
+        ):
+            findings.append(f"{phase_name} is not a 320px narrow dock: {width}px")
+        elif (
+            phase_name != "assistant_narrow_panel"
+            and width != ASSISTANT_STANDARD_DOCK_WIDTH
+        ):
+            findings.append(f"{phase_name} is not a 420px standard dock: {width}px")
+        if not bool(dock.get("title_bar_visible")):
+            findings.append(f"{phase_name} does not include the visible dock title bar")
+        if dock.get("title_text") != "XBrainLab Assistant" or not bool(
+            dock.get("title_text_fits")
+        ):
+            findings.append(f"{phase_name} dock title text does not fit")
+        if not bool(dock.get("title_bar_inside_bounds")) or not bool(
+            dock.get("panel_inside_bounds")
+        ):
+            findings.append(f"{phase_name} dock content overflows its outer bounds")
+        maximum = dock.get("horizontal_scrollbar_max")
+        if type(maximum) is not int or maximum != 0:
+            findings.append(
+                f"{phase_name} lacks verified zero horizontal assistant scrolling"
+            )
+        overflowing = list(dock.get("overflowing_widgets", []) or [])
+        if overflowing:
+            findings.append(
+                f"{phase_name} has overflowing widgets: {', '.join(map(str, overflowing))}"
+            )
+        transcript_message_count = int(dock.get("transcript_message_count", 0) or 0)
+        empty_state_visible = bool(dock.get("empty_state_visible"))
+        if transcript_message_count > 0 and empty_state_visible:
+            findings.append(
+                f"{phase_name} shows the assistant empty state beside an active transcript"
+            )
+        if phase_name == "assistant_empty_state" and (
+            not empty_state_visible or transcript_message_count != 0
+        ):
+            findings.append(
+                "assistant_empty_state does not exclusively show the empty-state surface"
+            )
+        if phase_name == "assistant_empty_state":
+            states = (phase.get("notes") or {}).get("open_close")
+            expected = (
+                ("open-1", True),
+                ("close-1", False),
+                ("open-2", True),
+                ("close-2", False),
+            )
+            if (
+                not isinstance(states, list)
+                or len(states) != len(expected)
+                or any(
+                    not isinstance(state, dict)
+                    or state.get("step") != step
+                    or state.get("visible") is not visible
+                    for state, (step, visible) in zip(states, expected, strict=True)
+                )
+            ):
+                findings.append("Assistant dock did not show and hide in both cycles")
+        runtime = _record((phase.get("notes") or {}).get("assistant_runtime"))
+        runtime_phase = str(runtime.get("phase") or "")
+        runtime_geometry = _record(dock.get("runtime_state"))
+        if (
+            runtime_phase
+            and runtime_phase != "ready"
+            and not all(
+                runtime_geometry.get(key)
+                for key in ("visible", "inside_content", "inside_bounds")
+            )
+        ):
+            findings.append(
+                f"{phase_name} inline runtime state is outside conversation content"
+            )
+        if runtime_phase in {"idle", "failed"}:
+            setup_label = (
+                "Settings" if runtime_phase == "failed" else "Open Assistant Settings"
+            )
+            if not _dock_action_fits(_record(dock.get("setup_action")), setup_label):
+                findings.append(f"{phase_name} settings action does not fit its dock")
+            retry_label = "Retry local assistant" if runtime_phase == "failed" else None
+            if not _dock_action_fits(_record(dock.get("retry_action")), retry_label):
+                findings.append(f"{phase_name} retry action does not fit its dock")
+    if checked == 0:
+        findings.append("assistant dock review found no assistant phases")
+    by_name = evidence["phases"]
+    evidence["standard"] = by_name.get("assistant_empty_state", {})
+    evidence["narrow"] = by_name.get("assistant_narrow_panel", {})
+    return {
+        "passed": checked > 0 and not findings,
+        "checked_phases": checked,
+        "findings": findings,
+        "evidence": evidence,
+    }
+
+
+def build_assistant_full_window_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require full-product-window evidence for every critical assistant state."""
+    expected_status = {
+        "assistant_runtime_idle": "unavailable",
+        "assistant_runtime_loading": "loading",
+        "assistant_runtime_failed": "failed",
+        "assistant_runtime_ready": "ready",
+        "assistant_blocked_command": "blocked",
+        "assistant_narrow_panel": "ready",
+        "assistant_existing_ui_handoff": "ready",
+    }
+    findings: list[str] = []
+    evidence: dict[str, Any] = {}
+    checked = 0
+    for (
+        phase_name,
+        screenshot_key,
+    ) in ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.items():
+        matches = [phase for phase in phases if phase.get("phase") == phase_name]
+        if len(matches) != 1:
+            findings.append(f"{phase_name} requires one full-window assistant phase")
+            continue
+        checked += 1
+        notes = _record(matches[0].get("notes"))
+        state = _record(notes.get("assistant_main_window"))
+        evidence[phase_name] = state
+        if (
+            state.get("capture_target") != "full_main_window"
+            or state.get("screenshot_key") != screenshot_key
+            or not str(state.get("screenshot") or "")
+        ):
+            findings.append(
+                f"{phase_name} is missing its full-window screenshot evidence"
+            )
+        if state.get("state") != phase_name:
+            findings.append(f"{phase_name} records the wrong full-window state")
+        if state.get("workflow_status") != expected_status[phase_name]:
+            findings.append(
+                f"{phase_name} records the wrong workflow status: "
+                f"{state.get('workflow_status')!r}"
+            )
+        if (
+            not bool(state.get("main_window_visible"))
+            or int(state.get("window_width", 0) or 0) <= 0
+            or int(state.get("window_height", 0) or 0) <= 0
+            or not bool(state.get("dock_visible"))
+            or bool(state.get("dock_floating"))
+            or not bool(state.get("dock_inside_window"))
+        ):
+            findings.append(f"{phase_name} assistant dock is outside the main window")
+        if state.get("title_text") != "XBrainLab Assistant" or not bool(
+            state.get("title_text_fits")
+        ):
+            findings.append(f"{phase_name} full-window assistant title does not fit")
+        if (
+            not bool(state.get("composer_visible"))
+            or not bool(state.get("composer_inside_window"))
+            or not bool(state.get("composer_inside_dock"))
+        ):
+            findings.append(f"{phase_name} full-window composer is not readable")
+        if (
+            state.get("primary_action_text") not in {"Send", "Stop"}
+            or not bool(state.get("primary_action_visible"))
+            or not bool(state.get("primary_action_inside_window"))
+            or not bool(state.get("primary_action_inside_dock"))
+        ):
+            findings.append(f"{phase_name} full-window primary action is not readable")
+        if (
+            not bool(state.get("main_content_visible"))
+            or not bool(state.get("main_content_inside_window"))
+            or (
+                int(state.get("main_navigation_visible_count", 0) or 0) <= 0
+                and not bool(state.get("compact_navigation_visible"))
+            )
+        ):
+            findings.append(f"{phase_name} does not show the complete main product UI")
+        nav_outside = [
+            str(item) for item in state.get("main_navigation_outside_window", []) or []
+        ]
+        if nav_outside:
+            findings.append(
+                f"{phase_name} has navigation outside the full window: "
+                f"{', '.join(nav_outside)}"
+            )
+        nav_overflow = [
+            str(item) for item in state.get("main_navigation_text_overflow", []) or []
+        ]
+        if nav_overflow:
+            findings.append(
+                f"{phase_name} has clipped main navigation text: "
+                f"{', '.join(nav_overflow)}"
+            )
+        if bool(state.get("compact_navigation_visible")) and (
+            not bool(state.get("compact_navigation_inside_window"))
+            or not bool(state.get("compact_navigation_text_fits"))
+            or not str(state.get("compact_navigation_text") or "").strip()
+        ):
+            findings.append(
+                f"{phase_name} has an unreadable compact navigation selector"
+            )
+        out_of_window = [
+            str(item) for item in state.get("out_of_window_widgets", []) or []
+        ]
+        if out_of_window:
+            findings.append(
+                f"{phase_name} has widgets outside the full window: "
+                f"{', '.join(out_of_window)}"
+            )
+        overlaps = [str(item) for item in state.get("overlapping_widgets", []) or []]
+        if overlaps:
+            findings.append(
+                f"{phase_name} has overlapping full-window widgets: "
+                f"{', '.join(overlaps)}"
+            )
+        if not bool(state.get("geometry_passed")):
+            findings.append(f"{phase_name} full-window geometry did not pass")
+        if phase_name == "assistant_narrow_panel":
+            plot = _record(state.get("evaluation_plot_readability"))
+            if not bool(plot.get("available")) or not bool(
+                plot.get("readable_reachable")
+            ):
+                overlap = ", ".join(
+                    str(item) for item in plot.get("overlapping_x_ticks", []) or []
+                )
+                clipped = ", ".join(
+                    str(item) for item in plot.get("clipped_labels", []) or []
+                )
+                detail = overlap or clipped
+                findings.append(
+                    f"{phase_name} narrow Evaluation plot is unreadable"
+                    + (f": {detail}" if detail else "")
+                )
+    return {
+        "passed": checked == len(ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS)
+        and not findings,
+        "checked_phases": checked,
+        "findings": findings,
+        "evidence": evidence,
+    }
+
+
+def build_assistant_error_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require a raw-error injection whose visible result is sanitized."""
+    matches = [
+        phase for phase in phases if phase.get("phase") == "assistant_sanitized_error"
+    ]
+    findings: list[str] = []
+    if len(matches) != 1:
+        findings.append("assistant error contract requires one sanitized-error phase")
+        return {"passed": False, "findings": findings, "evidence": {}}
+    evidence = (matches[0].get("notes") or {}).get("assistant_error", {})
+    if not bool(evidence.get("raw_error_injected")):
+        findings.append("assistant sanitized-error phase did not inject a raw error")
+    if bool(evidence.get("raw_error_visible")):
+        findings.append("assistant sanitized-error phase exposed a raw traceback")
+    if not bool(evidence.get("sanitized_message_visible")):
+        findings.append("assistant sanitized-error phase lacks an actionable message")
+    return {"passed": not findings, "findings": findings, "evidence": evidence}
+
+
+def build_assistant_claim_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare visible assistant success claims with the recorded backend state."""
+    matches = [
+        phase
+        for phase in phases
+        if phase.get("phase") == "assistant_successful_tool_result"
+    ]
+    findings: list[str] = []
+    if len(matches) != 1:
+        findings.append("assistant claim contract requires one state-result phase")
+        return {"passed": False, "findings": findings, "evidence": {}}
+
+    phase = matches[0]
+    notes = _record(phase.get("notes"))
+    evidence = _record(notes.get("assistant_claims"))
+    command = _record(evidence.get("command_result"))
+    claims = [str(item) for item in evidence.get("claims", [])]
+    response_text = str(evidence.get("response_text") or "")
+    lowered = response_text.lower()
+    success_markers = ("complete", "finished", "available", "ready", "success")
+
+    if not bool(command.get("ok")):
+        findings.append("assistant state query failed; success phase cannot pass")
+        if claims or any(marker in lowered for marker in success_markers):
+            findings.append("failed assistant command rendered success language")
+
+    state = _record(phase.get("workflow_state"))
+    training = state.get("training", {})
+    evaluation = state.get("evaluation", {})
+    visualization = state.get("visualization", {})
+    supported = {
+        "training_complete": isinstance(training, dict)
+        and int(training.get("finished_run_count", 0) or 0) > 0,
+        "evaluation_available": isinstance(evaluation, dict)
+        and bool(evaluation.get("available", False)),
+        "visualization_available": isinstance(visualization, dict)
+        and bool(
+            visualization.get("available", False)
+            or visualization.get("saliency_available", False)
+            or visualization.get("montage_available", False)
+        ),
+    }
+    for claim in claims:
+        if claim not in supported:
+            findings.append(f"assistant recorded unknown claim: {claim}")
+        elif not supported[claim]:
+            findings.append(
+                f"assistant claim is not supported by backend state: {claim}"
+            )
+
+    copy_claims = {
+        "training_complete": "training" in lowered
+        and ("finished" in lowered or "complete" in lowered),
+        "evaluation_available": "evaluation" in lowered
+        and ("available" in lowered or "ready" in lowered),
+        "visualization_available": "visualization" in lowered
+        and ("available" in lowered or "ready" in lowered),
+    }
+    for claim, present in copy_claims.items():
+        if present and claim not in claims:
+            findings.append(f"assistant copy lacks structured claim evidence: {claim}")
+
+    return {
+        "passed": not findings,
+        "findings": findings,
+        "evidence": {
+            "command_result": dict(command),
+            "claims": claims,
+            "supported": supported,
+            "response_text": response_text,
+        },
+    }
+
+
+def build_assistant_interaction_contract_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require isolated confirmation and typed main-window handoff evidence."""
+    expected = {
+        "assistant_confirmation_cancelled": (
+            "production_confirmation_card",
+            "cancelled",
+            0,
+            2,
+        ),
+        "assistant_confirmation_confirmed": (
+            "production_confirmation_card",
+            "confirmed",
+            1,
+            2,
+        ),
+        "assistant_existing_ui_handoff": (
+            "correlated_panel_navigation",
+            "ready_in_main_window",
+            0,
+            2,
+        ),
+    }
+    findings: list[str] = []
+    evidence: dict[str, Any] = {}
+    checked = 0
+    for phase_name, (
+        request_kind,
+        decision,
+        execution_count,
+        scenario_message_count,
+    ) in expected.items():
+        matches = [phase for phase in phases if phase.get("phase") == phase_name]
+        if len(matches) != 1:
+            findings.append(f"assistant interaction contract requires one {phase_name}")
+            continue
+        checked += 1
+        interaction = _record(
+            (matches[0].get("notes") or {}).get("assistant_interaction")
+        )
+        evidence[phase_name] = interaction
+        if interaction.get("request_kind") != request_kind:
+            findings.append(f"{phase_name} did not use {request_kind} routing")
+        if interaction.get("decision") != decision:
+            findings.append(f"{phase_name} did not record {decision}")
+        if request_kind == "production_confirmation_card":
+            if (
+                not bool(interaction.get("card_opened"))
+                or interaction.get("card_title") != "High-risk confirmation"
+                or not bool(interaction.get("request_correlated"))
+                or not str(interaction.get("card_request_id") or "")
+            ):
+                findings.append(
+                    f"{phase_name} did not use one correlated inline confirmation card"
+                )
+            if not interaction.get("destructive"):
+                findings.append(f"{phase_name} did not mark the reset as destructive")
+            if (
+                interaction.get("command_name") != "reset_preprocessing"
+                or interaction.get("execution_evidence") != "scripted_presentation_only"
+            ):
+                findings.append(
+                    f"{phase_name} must identify scripted preprocessing confirmation"
+                )
+            waiting = _record(interaction.get("waiting_surface"))
+            waiting_activity = _record(waiting.get("turn_activity"))
+            waiting_button = _record(waiting.get("stop_button"))
+            cancelability = _record(waiting_activity.get("cancelability_text"))
+            if (
+                waiting.get("header_status") != "Local · Waiting"
+                or waiting_activity.get("phase") != "waiting"
+                or waiting_button.get("text") != "Waiting"
+                or bool(waiting_button.get("enabled"))
+                or bool(waiting.get("composer_input_enabled", True))
+                or cancelability.get("text")
+                != "Use the confirmation card to continue or cancel."
+            ):
+                findings.append(
+                    f"{phase_name} presents a pending decision as active work"
+                )
+        if request_kind == "correlated_panel_navigation":
+            correlation = interaction.get("correlation")
+            resolved = interaction.get("resolution_correlation")
+            if (
+                interaction.get("target") != "evaluation"
+                or interaction.get("resolution_target") != "evaluation"
+                or not bool(interaction.get("typed_navigation_emitted"))
+                or interaction.get("navigation_success") is not True
+                or interaction.get("terminal_count") != 1
+            ):
+                findings.append(
+                    f"{phase_name} did not finish one typed Evaluation navigation"
+                )
+            if (
+                not isinstance(correlation, dict)
+                or set(correlation) != {"generation", "turn_id"}
+                or any(type(value) is not int for value in correlation.values())
+                or correlation["generation"] < 0
+                or correlation["turn_id"] <= 0
+                or resolved != correlation
+                or not bool(interaction.get("request_resolution_correlated"))
+            ):
+                findings.append(
+                    f"{phase_name} did not preserve navigation request/resolution correlation"
+                )
+            handoff = _record(interaction.get("main_window_handoff"))
+            if (
+                handoff.get("capture_target") != "full_main_window"
+                or not bool(handoff.get("main_window_visible"))
+                or handoff.get("active_panel") != "Evaluation"
+                or int(handoff.get("active_index", -1))
+                != int(handoff.get("evaluation_index", -2))
+                or not bool(handoff.get("evaluation_nav_checked"))
+                or not bool(handoff.get("active_page_visible"))
+                or not bool(handoff.get("assistant_dock_visible"))
+            ):
+                findings.append(
+                    f"{phase_name} does not prove a full-window active Evaluation view"
+                )
+            plot = _record(handoff.get("evaluation_plot_readability"))
+            if not bool(plot.get("available")) or not bool(
+                plot.get("readable_reachable")
+            ):
+                clipped = ", ".join(
+                    str(item) for item in plot.get("clipped_labels", [])
+                )
+                findings.append(
+                    "assistant_existing_ui_handoff hard gate: Evaluation "
+                    "confusion-matrix labels or responsive layout are unreadable"
+                    + (f" ({clipped})" if clipped else "")
+                )
+        terminal = [str(item) for item in interaction.get("terminal_messages", [])]
+        if len(terminal) != 1:
+            findings.append(f"{phase_name} must have one terminal message")
+        if bool(interaction.get("duplicate_terminal_message")):
+            findings.append(f"{phase_name} contains a duplicate terminal message")
+        if (
+            int(interaction.get("confirmed_execution_count", -1) or 0)
+            != execution_count
+        ):
+            findings.append(
+                f"{phase_name} recorded the wrong confirmed execution count"
+            )
+        if (
+            int(interaction.get("scenario_start_message_count", -1)) != 0
+            or int(interaction.get("scenario_message_count", -1))
+            != scenario_message_count
+            or not bool(interaction.get("scenario_isolated"))
+        ):
+            findings.append(f"{phase_name} is not an isolated assistant scenario")
+        if phase_name == "assistant_confirmation_cancelled":
+            cancel_text = " ".join(terminal)
+            if cancel_text != (
+                "Preprocessing reset cancelled. Your current workflow is unchanged."
+            ):
+                findings.append(
+                    "cancelled confirmation lacks the preprocessing reset result"
+                )
+            if any(
+                marker in cancel_text
+                for marker in ("background action completed", "success", "ready")
+            ):
+                findings.append(
+                    "cancelled confirmation rendered later success language"
+                )
+        if phase_name == "assistant_confirmation_confirmed" and terminal != [
+            ASSISTANT_CONFIRMED_TERMINAL_MESSAGE
+        ]:
+            findings.append("confirmed reset lacks one clear terminal result")
+        if phase_name == "assistant_existing_ui_handoff" and terminal != [
+            "Opened Evaluation panel."
+        ]:
+            findings.append("Evaluation handoff lacks main-window guidance")
+
+    return {
+        "passed": checked == len(expected) and not findings,
+        "checked_phases": checked,
+        "findings": findings,
+        "evidence": evidence,
+    }
+
+
+def build_assistant_settings_recovery_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require a real settings save between failed and ready runtime states."""
+    ready = [
+        phase for phase in phases if phase.get("phase") == "assistant_runtime_ready"
+    ]
+    findings: list[str] = []
+    if len(ready) != 1:
+        findings.append("assistant settings recovery requires one ready phase")
+        return {"passed": False, "findings": findings, "evidence": {}}
+    evidence = _record((ready[0].get("notes") or {}).get("assistant_settings_recovery"))
+    for key, label in (
+        ("open_settings_clicked", "Open Assistant Settings click"),
+        ("dialog_opened", "real settings dialog open"),
+        ("activate_clicked", "settings Activate click"),
+        ("save_observed", "settings save"),
+        ("isolated_config", "isolated settings config"),
+        ("host_config_unchanged", "host config restoration"),
+    ):
+        if not bool(evidence.get(key)):
+            findings.append(f"assistant recovery lacks {label} evidence")
+    if evidence.get("dialog_title") != "Assistant Settings":
+        findings.append("assistant recovery did not open the real settings dialog")
+    if evidence.get("selected_model") != PRIMARY_LOCAL_MODEL_ID:
+        findings.append(
+            "assistant recovery did not capture the primary local model "
+            f"{PRIMARY_LOCAL_MODEL_ID}"
+        )
+    if list(evidence.get("runtime_sequence", [])) != [
+        "failed",
+        "loading",
+        "ready",
+    ]:
+        findings.append("assistant recovery did not observe failed -> loading -> ready")
+    if not str(evidence.get("settings_screenshot") or ""):
+        findings.append("assistant recovery is missing the settings dialog screenshot")
+    return {"passed": not findings, "findings": findings, "evidence": evidence}
+
+
+def build_assistant_stage_copy_review(
+    phases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require the stable onboarding copy approved for an empty transcript."""
+    rows: list[dict[str, Any]] = []
+    for phase in phases:
+        if phase.get("phase") != "assistant_empty_state":
+            continue
+        expected_heading = "Get started with XBrainLab"
+        expected_intro = "Choose a prompt or ask your own question."
+        visible_text = [str(item) for item in phase.get("visible_text", [])]
+        rows.append(
+            {
+                "phase": phase.get("phase"),
+                "expected_heading": expected_heading,
+                "expected_intro": expected_intro,
+                "matched": (
+                    expected_heading in visible_text and expected_intro in visible_text
+                ),
+            }
+        )
+    findings = [row for row in rows if not row["matched"]]
+    return {
+        "passed": bool(rows) and not findings,
+        "checked_states": len(rows),
+        "findings": findings,
+    }
+
+
+def build_chat_geometry_review(phases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check ChatPanel evidence for latest-message clipping near the composer."""
+    checked_widgets = 0
+    findings: list[dict[str, str]] = []
+    for phase in phases:
+        phase_name = str(phase.get("phase", ""))
+        if phase_name not in ASSISTANT_PHASE_SCREENSHOTS:
+            continue
+        notes = phase.get("notes")
+        dock = notes.get("assistant_dock") if isinstance(notes, dict) else None
+        geometry = notes.get("chat_geometry") if isinstance(notes, dict) else None
+        visible = dock.get("visible_message_count") if isinstance(dock, dict) else None
+        total = dock.get("transcript_message_count") if isinstance(dock, dict) else None
+        if (
+            type(visible) is not int
+            or type(total) is not int
+            or not 0 <= visible <= total
+        ):
+            reason = "Missing or inconsistent dock message counts."
+        elif visible == 0 and phase_name in ASSISTANT_CONVERSATION_SCREENSHOTS:
+            reason = "The conversation phase has no visible messages."
+        elif geometry is None and visible == 0:
+            continue
+        elif not isinstance(geometry, dict):
+            reason = "Missing geometry for visible chat messages."
+        else:
+            checked_widgets += 1
+            bubbles = geometry.get("visible_bubble_count")
+            bottom = geometry.get("latest_message_bottom_y")
+            composer = geometry.get("composer_top_y")
+            clearance = geometry.get("bottom_clearance_px")
+            panel_height = geometry.get("panel_height")
+            if (
+                type(bubbles) is not int
+                or bubbles <= 0
+                or not visible <= bubbles <= total
+            ):
+                reason = (
+                    "Measured bubble count disagrees with the visible conversation."
+                )
+            elif (
+                type(bottom) is not int
+                or type(composer) is not int
+                or type(clearance) is not int
+            ):
+                reason = "Missing or invalid measured chat coordinates."
+            # Earlier captures recorded both positions but not the panel height.
+            elif "panel_height" in geometry and (
+                type(panel_height) is not int or not 0 <= composer < panel_height
+            ):
+                reason = "The composer position is outside the measured panel."
+            elif clearance != composer - bottom:
+                reason = "Recorded clearance disagrees with the measured positions."
+            elif (
+                clearance < MIN_CHAT_COMPOSER_CLEARANCE_PX
+                or geometry.get("latest_message_clear_of_composer") is not True
+            ):
+                reason = "The latest bubble lacks verified clearance from the composer."
+            else:
+                continue
+        findings.append({"phase": phase_name, "reason": reason})
+    return {
+        "passed": not findings,
+        "checked_widgets": checked_widgets,
+        "findings": findings,
+        "boundary": (
+            "Automated ChatPanel geometry checks whether the latest visible bubble "
+            "is clear of the composer. Human review still checks typography and "
+            "visual comfort."
+        ),
+    }
+
+
+def geometry_int(state: dict[str, Any], key: str) -> int:
+    """Read an integer geometry field from an artifact row."""
+    try:
+        return int(state.get(key, 0))
+    except (TypeError, ValueError):
+        return 0

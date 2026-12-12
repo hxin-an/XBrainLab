@@ -11,9 +11,9 @@ from scripts.dev import native_process_safety
 
 ROOT = Path(__file__).resolve().parents[3]
 NATIVE_STRESS_SCRIPTS = (
-    ROOT / "scripts" / "dev" / "run_ui_native_render_stress.py",
-    ROOT / "scripts" / "dev" / "run_preprocess_async_filter_stress.py",
-    ROOT / "scripts" / "dev" / "run_preprocess_native_lifecycle_stress.py",
+    ROOT / "scripts" / "validation" / "run_ui_native_render_stress.py",
+    ROOT / "scripts" / "validation" / "run_preprocess_async_filter_stress.py",
+    ROOT / "scripts" / "validation" / "run_preprocess_native_lifecycle_stress.py",
 )
 
 

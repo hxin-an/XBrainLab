@@ -1,20 +1,15 @@
-from unittest.mock import patch
-
 import numpy as np
-import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplitter,
-    DataSplittingConfig,
-    Epochs,
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.audit import audit_dataset_splits
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     SplitUnit,
     TrainingType,
     ValSplitByType,
-    audit_dataset_splits,
 )
 
 from .test_epochs import (
@@ -24,47 +19,6 @@ from .test_epochs import (
     session_list,
     subject_list,
 )
-
-
-def test_dataset_generator(
-    epochs,  # noqa: F811
-):
-    train_type = TrainingType.IND
-    is_cross_validation = False
-    test_splitter_list = []
-    val_splitter_list = []
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    with pytest.raises(ValueError):
-        DatasetGenerator(epochs, config, ["test"])
-    generator = DatasetGenerator(epochs, config)
-    assert generator.datasets == []
-    assert generator.interrupted is False
-    assert generator.preview_failed is False
-    assert generator.done is False
-    assert generator.is_clean()
-
-
-def test_dataset_generator_failed(
-    epochs,  # noqa: F811
-):
-    train_type = TrainingType.FULL
-    is_cross_validation = False
-    val_splitter_list = []
-    test_splitter_list = []
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    generator = DatasetGenerator(epochs, config)
-    generator.preview_failed = True
-    assert not generator.is_clean()
-
-    with pytest.raises(ValueError):
-        generator.prepare_result()
-
-    with pytest.raises(ValueError):
-        generator.generate()
 
 
 def test_dataset_generator_handle_individual(
@@ -83,6 +37,7 @@ def test_dataset_generator_handle_individual(
     )
     generator = DatasetGenerator(epochs, config)
     result = generator.generate()
+    assert generator.generate() is result
     assert len(result) == len(subject_list)
     for subject, dataset in enumerate(result):
         assert dataset.get_name() == f"Subject-{subject + 1}_0"
@@ -229,131 +184,12 @@ def test_dataset_generator_trial_kfold_cross_validation_is_non_leaking(
         "Fold_4",
     ]
     for dataset in datasets:
-        train = set(dataset.get_training_indices())
-        val = set(dataset.get_val_indices())
-        test = set(dataset.get_test_indices())
+        train = set(np.flatnonzero(dataset.train_mask))
+        val = set(np.flatnonzero(dataset.val_mask))
+        test = set(np.flatnonzero(dataset.test_mask))
         assert train
         assert val
         assert test
         assert not (train & val)
         assert not (train & test)
         assert not (val & test)
-
-
-@pytest.mark.parametrize(
-    "train_type, handle_func_name",
-    [(TrainingType.IND, "handle_ind"), (TrainingType.FULL, "handle_full")],
-)
-@pytest.mark.parametrize(
-    "datasets, has_error", [([], True), ([1], False), ([1, 2, 3], False)]
-)
-def test_dataset_generator_generate(
-    epochs,  # noqa: F811
-    train_type,
-    handle_func_name,
-    datasets,
-    has_error,
-):
-    is_cross_validation = False
-    test_splitter_list = val_splitter_list = []
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    generator = DatasetGenerator(epochs, config)
-
-    def handle():
-        generator.datasets.extend(datasets)
-
-    with patch.object(generator, handle_func_name, side_effect=handle) as handle_mock:
-        if has_error:
-            with pytest.raises(ValueError):
-                generator.generate()
-            assert not generator.is_clean()
-        else:
-            generator.generate()
-        handle_mock.assert_called_once()
-
-
-@pytest.mark.parametrize("train_type", ["error", None])
-def test_dataset_generator_generate_not_implemented(
-    epochs,  # noqa: F811
-    train_type,
-):
-    is_cross_validation = False
-    test_splitter_list = val_splitter_list = []
-    config = DataSplittingConfig(
-        TrainingType.IND, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    config.train_type = train_type
-    generator = DatasetGenerator(epochs, config)
-    with pytest.raises(NotImplementedError):
-        generator.generate()
-
-
-@pytest.mark.parametrize("train_type", [(TrainingType.IND), (TrainingType.FULL)])
-def test_dataset_generator_generate_exists(
-    epochs,  # noqa: F811
-    train_type,
-):
-    is_cross_validation = False
-    test_splitter_list = val_splitter_list = []
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    generator = DatasetGenerator(epochs, config)
-    datasets = [1, 2, 3]
-    generator.datasets = datasets
-    result = generator.generate()
-    assert result == datasets
-
-
-def _dataset_generator(selected):
-    def func(epoch):
-        train_type = TrainingType.IND
-        is_cross_validation = False
-        test_splitter_list = val_splitter_list = []
-        config = DataSplittingConfig(
-            train_type, is_cross_validation, val_splitter_list, test_splitter_list
-        )
-        dataset = Dataset(epoch, config)
-        dataset.set_selection(selected)
-        return dataset
-
-    return func
-
-
-@pytest.mark.parametrize(
-    "datasets, has_error",
-    [
-        ([], True),
-        ([_dataset_generator(False)], True),
-        ([_dataset_generator(True)], False),
-        ([_dataset_generator(False), _dataset_generator(True)], False),
-        ([_dataset_generator(False), _dataset_generator(False)], True),
-    ],
-)
-@pytest.mark.parametrize("train_type", [(TrainingType.IND), (TrainingType.FULL)])
-def test_dataset_generator_prepare_result(
-    epochs,  # noqa: F811
-    train_type,
-    datasets,
-    has_error,
-):
-    is_cross_validation = False
-    test_splitter_list = val_splitter_list = []
-    config = DataSplittingConfig(
-        train_type, is_cross_validation, val_splitter_list, test_splitter_list
-    )
-    generator = DatasetGenerator(epochs, config)
-    for i in range(len(datasets)):
-        if not isinstance(datasets[i], Dataset):
-            datasets[i] = datasets[i](epochs)
-    generator.datasets = datasets
-
-    with patch.object(generator, "generate"):
-        if has_error:
-            with pytest.raises(ValueError):
-                generator.prepare_result()
-        else:
-            generator.prepare_result()
-            assert generator.is_clean()

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from scripts.dev import resource_calibration_contract as contract
+from scripts.validation import resource_calibration_contract as contract
 
 
 def _source_identity(source_digest: str, **overrides: object) -> dict:
@@ -213,7 +213,7 @@ def test_strict_contract_detects_source_content_staleness(monkeypatch, tmp_path)
         ("dirty_count", 1, "dirty_count is stale"),
         (
             "relevant_dirty_paths",
-            ["scripts/dev/resource_calibration_contract.py"],
+            ["scripts/validation/resource_calibration_contract.py"],
             "relevant_dirty_paths is stale",
         ),
     ),

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from XBrainLab.backend.data_manager import DataManager
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 
 
 # ---------------------------------------------------------------------------
@@ -80,38 +80,30 @@ class TestSetLoadedDataList:
 # ---------------------------------------------------------------------------
 # Backup / restore
 # ---------------------------------------------------------------------------
-class TestBackup:
-    def test_backup_and_reset(self, dm, raw_data):
-        dm.set_loaded_data_list(raw_data, force_update=True)
-        dm.backup_loaded_data()
-        assert dm.backup_loaded_data_list is not None
+@pytest.mark.parametrize("replace_loaded", [False, True])
+def test_incompatible_epochs_preserve_the_complete_previous_dataset(
+    dm, epoch_data, replace_loaded
+):
+    dm.set_loaded_data_list(epoch_data)
+    dm.lock_dataset()
+    dm.backup_loaded_data_list = list(epoch_data)
+    previous = vars(dm).copy()
+    incompatible = epoch_data[0].copy()
+    incompatible.get_mne().rename_channels({"Cz": "Fz"})
+    replace = (
+        dm.set_loaded_data_list if replace_loaded else dm.set_preprocessed_data_list
+    )
+    with pytest.raises(ValueError, match="channel"):
+        replace([epoch_data[0], incompatible], force_update=True)
+    assert all(getattr(dm, key) is value for key, value in previous.items())
 
-        dm.reset_preprocess(force_update=True)
-        assert dm.backup_loaded_data_list is None
-        assert len(dm.loaded_data_list) == 1
 
-    def test_backup_empty_is_none(self, dm):
-        dm.backup_loaded_data()
-        assert dm.backup_loaded_data_list is None
-
-    def test_replacing_raw_data_invalidates_old_undo_backup(self, dm, raw_data):
-        dm.set_loaded_data_list(raw_data, force_update=True)
-        dm.backup_loaded_data()
-        replacement = Raw(
-            "replacement.fif",
-            mne.io.RawArray(
-                np.zeros((1, 256)),
-                mne.create_info(["Pz"], sfreq=256, ch_types="eeg"),
-                verbose="ERROR",
-            ),
-        )
-
-        dm.set_loaded_data_list([replacement], force_update=True)
-        dm.reset_preprocess(force_update=True)
-
-        assert dm.loaded_data_list == [replacement]
-        assert dm.preprocessed_data_list == [replacement]
-        assert dm.backup_loaded_data_list is None
+def test_replacement_clears_channel_selection_backup(dm, raw_data):
+    dm.backup_loaded_data_list = [raw_data[0].copy()]
+    dm.set_loaded_data_list(raw_data, force_update=True)
+    assert dm.backup_loaded_data_list is None
+    dm.reset_preprocess(force_update=True)
+    assert dm.loaded_data_list == raw_data
 
 
 # ---------------------------------------------------------------------------
@@ -167,12 +159,12 @@ class TestCleaning:
     def test_guard_clean_raw_data(self, dm, raw_data):
         dm.set_loaded_data_list(raw_data, force_update=True)
         with pytest.raises(ValueError):
-            dm._guard_clean_raw_data()
+            dm.clean_raw_data(force_update=False)
 
     def test_guard_clean_datasets(self, dm):
         dm.datasets = [MagicMock()]
         with pytest.raises(ValueError):
-            dm._guard_clean_datasets()
+            dm.clean_datasets(force_update=False)
 
 
 # ---------------------------------------------------------------------------
@@ -180,8 +172,8 @@ class TestCleaning:
 # ---------------------------------------------------------------------------
 class TestLocking:
     def test_lock_unlock(self, dm):
-        assert dm.is_locked() is False
+        assert dm.dataset_locked is False
         dm.lock_dataset()
-        assert dm.is_locked() is True
+        assert dm.dataset_locked is True
         dm.unlock_dataset()
-        assert dm.is_locked() is False
+        assert dm.dataset_locked is False

@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -33,7 +32,9 @@ from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
 )
 from XBrainLab.backend.application.resource_preflight import ResourcePreflightView
-from XBrainLab.backend.application.saliency_policy import normalize_saliency_params
+from XBrainLab.backend.application.saliency_state import (
+    VisualizationStateService,
+)
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
     ActiveTrainingSnapshot,
@@ -50,16 +51,14 @@ from XBrainLab.backend.application.state import (
     VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
-from XBrainLab.backend.services.visualization_state_service import (
-    VisualizationStateService,
-)
-from XBrainLab.backend.training_manager import (
+from XBrainLab.backend.saliency.policy import normalize_saliency_params
+from XBrainLab.backend.training.manager import (
     PostTrainingSaliencyTarget,
     TrainingManager,
     current_post_training_saliency_target,
     post_training_saliency_target,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
     PostTrainingSaliencyScheduleOutcome,
@@ -234,9 +233,6 @@ class _VisualizationController:
         self.averaged_record_calls = 0
         self.saliency_set_calls = 0
 
-    def get_trainers(self) -> list[str]:
-        return ["trainer-a"]
-
     def get_averaged_record(self, trainer: Any) -> str:
         self.averaged_record_calls += 1
         return f"{trainer}-average"
@@ -270,11 +266,6 @@ class _SchedulingVisualizationController(_VisualizationController):
                 status=status,
             )
         )
-
-
-class _BrokenVisualizationController(_VisualizationController):
-    def get_trainers(self) -> list[str]:
-        raise RuntimeError("visualization query failed")
 
 
 class _LossySaliencyController(_VisualizationController):
@@ -454,7 +445,13 @@ def test_analysis_service_publishes_only_admitted_cross_fold_runs() -> None:
             self.epoch_data = epoch_data
             self.config = config
             self.cross_validation_cohort_id = "cohort-1"
-            self.test_mask = np.asarray(mask, dtype=bool)
+            self._test_mask = np.asarray(mask, dtype=bool)
+            self.mask_reads = 0
+
+        @property
+        def test_mask(self):
+            self.mask_reads += 1
+            return self._test_mask
 
         def get_epoch_data(self):
             return self.epoch_data
@@ -509,6 +506,25 @@ def test_analysis_service_publishes_only_admitted_cross_fold_runs() -> None:
             "sample_count": 2,
         }
     ]
+
+    for plan in plans:
+        plan.dataset.mask_reads = 0
+    _message, visualization = _expect_payload(
+        service.handle_visualize(VisualizeCommand(view="summary"))
+    )
+    assert visualization["trainer_count"] == 2
+    assert visualization["saliency_cross_fold_choices"] == []
+    assert visualization["evaluation_cross_fold_choices"] == [
+        {
+            **diagnostics["cross_fold_choices"][0],
+            "saliency_available": False,
+            "saliency_reason": (
+                "Saliency has not been computed for this Fold Set. "
+                "Use Compute Saliency to continue."
+            ),
+        }
+    ]
+    assert [plan.dataset.mask_reads for plan in plans] == [1, 1]
 
 
 def test_analysis_service_keeps_appended_fold_round_summaries_independent() -> None:
@@ -644,27 +660,14 @@ def test_analysis_service_reports_no_results_without_facade() -> None:
     assert diagnostics["plans"] == []
 
 
-def test_analysis_service_does_not_turn_evaluation_failure_into_empty_success() -> None:
-    service, _visualization = _service(
-        training_runtime=_BrokenTrainingRuntime([]),
-    )
-
+@pytest.mark.parametrize("command", [EvaluateCommand(), VisualizeCommand()])
+def test_catalog_propagates_training_read_failure(command) -> None:
+    service, _visualization = _service(training_runtime=_BrokenTrainingRuntime([]))
     with pytest.raises(RuntimeError, match="evaluation query failed"):
-        service.handle_evaluate(EvaluateCommand(target="latest"))
-
-
-def test_analysis_service_does_not_turn_visualization_failure_into_empty_success() -> (
-    None
-):
-    visualization = _BrokenVisualizationController()
-    service = AnalysisCommandService(
-        training_runtime=_TrainingRuntime([]),
-        visualization=visualization,
-        get_state=_state,
-    )
-
-    with pytest.raises(RuntimeError, match="visualization query failed"):
-        service.handle_visualize(VisualizeCommand(view="summary"))
+        if isinstance(command, EvaluateCommand):
+            service.handle_evaluate(command)
+        else:
+            service.handle_visualize(command)
 
 
 def test_analysis_service_rejects_stale_model_summary_identity() -> None:
@@ -674,9 +677,7 @@ def test_analysis_service_rejects_stale_model_summary_identity() -> None:
     )
 
     with pytest.raises(PreconditionError, match="no longer available"):
-        service.handle_evaluate(
-            EvaluateCommand(summary_identity=stale_identity),
-        )
+        service.prepare_evaluate(stale_identity)
 
 
 @pytest.mark.parametrize("finished", [False, True], ids=["pending", "unavailable"])
@@ -694,8 +695,8 @@ def test_terminal_summary_revalidation_refreshes_catalog_but_rejects_removed_run
             run=EvaluationRunIdentity(plan=plan_identity, run_index=0),
         )
     )
-    _, preparation = service.prepare_evaluate(command)
-    assert preparation is not None
+    assert command.summary_identity is not None
+    preparation = service.prepare_evaluate(command.summary_identity)
     assert preparation.terminal == EvaluationModelSummary(
         status="unavailable" if finished else "pending"
     )
@@ -763,43 +764,6 @@ def test_analysis_service_never_returns_ui_evaluation_objects() -> None:
         "plan_index": 0,
         "run_index": 0,
     }
-
-
-def test_analysis_service_targets_requested_model_summary_only(monkeypatch) -> None:
-    plan_a = _Plan("Plan A", [_Run(finished=True), _Run(finished=True)])
-    plan_b = _Plan("Plan B", [_Run(finished=True)])
-    runtime = _TrainingRuntime([plan_a, plan_b])
-    service, _visualization = _service(training_runtime=runtime)
-    identity = EvaluationSummaryIdentity(
-        plan=EvaluationPlanIdentity(plan_index=1),
-        run=EvaluationRunIdentity(
-            plan=EvaluationPlanIdentity(plan_index=1),
-            run_index=0,
-        ),
-    )
-    summary_builder = MagicMock(
-        return_value=EvaluationModelSummary(
-            status="ready",
-            text="Plan B summary run",
-        )
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.analysis_service.build_evaluation_model_summary_result",
-        summary_builder,
-    )
-
-    _message, diagnostics = _expect_payload(
-        service.handle_evaluate(
-            EvaluateCommand(summary_identity=identity),
-        ),
-    )
-
-    assert diagnostics["model_summary"] == {
-        "identity": {"plan_index": 1, "run_index": 0},
-        "status": "ready",
-        "text": "Plan B summary run",
-    }
-    summary_builder.assert_called_once_with(runtime, identity)
 
 
 def test_analysis_service_catalog_is_summary_only() -> None:
@@ -1551,7 +1515,7 @@ def test_analysis_service_keeps_pending_position_blocks_in_preparing_state() -> 
 
 def test_analysis_service_returns_only_detached_visualization_summary() -> None:
     state = _state(saliency_available=True, saliency_configured=True, finished_runs=1)
-    service, visualization = _service(state=state)
+    service, visualization = _service(state=state, plans=[_Plan("Plan A", [])])
 
     _message, diagnostics = _expect_payload(
         service.handle_visualize(VisualizeCommand(view="summary")),

@@ -171,17 +171,6 @@ class EventValueDecisionEditor(QWidget):
             key=str.casefold,
         )
 
-    def coverage_text(self, raw_value: str) -> str:
-        matching = [
-            str(
-                row.coverage_label.property("fullCoverageText")
-                or row.coverage_label.text()
-            )
-            for row in self._rows
-            if row.raw_value == str(raw_value)
-        ]
-        return " · ".join(matching)
-
     def set_advanced_visible(self, visible: bool) -> None:
         """Show backend role and source evidence only on explicit request."""
         self._advanced_visible = bool(visible)
@@ -239,26 +228,6 @@ class EventValueDecisionEditor(QWidget):
                 )
         return changed
 
-    def evidence_rows(self) -> list[dict[str, Any]]:
-        """Return the semantic choices currently shown by the visible editor."""
-        evidence: list[dict[str, Any]] = []
-        for row in self._rows:
-            semantics = self._current_semantics(row)
-            evidence.append(
-                {
-                    "event_value": row.raw_value,
-                    "event_role": str(semantics["role"] or ""),
-                    "keep_event": semantics["keep_event"],
-                    "use_as_class": semantics["use_as_class"],
-                    "class_name": str(semantics["class_name"] or ""),
-                    "sources": sorted(
-                        {item.carrier_key for item in row.occurrences},
-                        key=str.casefold,
-                    ),
-                }
-            )
-        return evidence
-
     def _build_row(self, occurrences: tuple[_Occurrence, ...]) -> _DecisionRow:
         representative = occurrences[0].decision
         role_selector = QComboBox(self)
@@ -307,7 +276,6 @@ class EventValueDecisionEditor(QWidget):
         full_coverage_text = f"{count} occurrences · {file_count}/{total_files} files"
         coverage_label = QLabel(f"{count} · {file_count}/{total_files}")
         coverage_label.setObjectName("DataImportValueDecisionCoverage")
-        coverage_label.setProperty("fullCoverageText", full_coverage_text)
         coverage_label.setToolTip(full_coverage_text)
         coverage_label.setWordWrap(True)
         coverage_label.setSizePolicy(

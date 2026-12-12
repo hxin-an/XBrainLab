@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from PyQt6 import QtWidgets
 from PyQt6.QtWidgets import QMainWindow
 
 from XBrainLab.backend.application import ErrorType, ReloadInterpretationRecipeCommand
@@ -23,7 +24,6 @@ from XBrainLab.ui.components.user_error_presentation import (
     present_unexpected_error,
 )
 from XBrainLab.ui.interaction_outcome import InteractionStatus
-from XBrainLab.ui.panels.dataset import actions
 from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _PublishedInterpretationReview,
@@ -96,16 +96,6 @@ def _training_widget(qtbot) -> TrainingSidebar:
     panel = MagicMock()
     panel.main_window = None
     widget = TrainingSidebar(panel, parent=None)
-    qtbot.addWidget(widget)
-    return widget
-
-
-def _preprocess_widget(qtbot) -> PreprocessSidebar:
-    panel = MagicMock()
-    panel.import_is_finishing.return_value = False
-    panel.main_window = QMainWindow()
-    qtbot.addWidget(panel.main_window)
-    widget = PreprocessSidebar(panel)
     qtbot.addWidget(widget)
     return widget
 
@@ -331,12 +321,13 @@ def test_recipe_reload_worker_failure_is_private_and_logged(
         user_error_presentation, "show_alert", _record_shared_alert(critical)
     )
     monkeypatch.setattr(
-        actions,
-        "get_command_capability",
-        lambda *_args: SimpleNamespace(enabled=True, reasons=[]),
+        "XBrainLab.ui.application_capabilities.get_command_review_context",
+        lambda *_args: SimpleNamespace(
+            capability=SimpleNamespace(enabled=True), publication_generation=1
+        ),
     )
     monkeypatch.setattr(
-        actions.QFileDialog,
+        QtWidgets.QFileDialog,
         "getOpenFileName",
         lambda *_args: ("/selected/import-recipe.json", ""),
     )
@@ -352,7 +343,10 @@ def test_recipe_reload_worker_failure_is_private_and_logged(
         )
         return True
 
-    monkeypatch.setattr(actions, "execute_application_command_async", dispatch)
+    monkeypatch.setattr(
+        "XBrainLab.ui.application_capabilities.execute_application_command_async",
+        dispatch,
+    )
 
     with _capture_public_xbrainlab_logs(caplog):
         outcome = handler.reload_interpretation_recipe()

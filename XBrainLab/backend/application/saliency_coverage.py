@@ -6,7 +6,10 @@ from collections.abc import Iterable
 from importlib import import_module
 from typing import Any, cast
 
-from XBrainLab.backend.saliency_methods import SALIENCY_METHOD_STORE_NAMES
+from XBrainLab.backend.saliency.methods import (
+    SALIENCY_METHOD_STORE_NAMES,
+    has_saliency_data,
+)
 
 from .state import (
     SaliencyClassCoverageSnapshot,
@@ -145,7 +148,7 @@ def _saliency_method_coverage(
     method_reason = record_reason
     if method_reason is None:
         for store_item in resolved_items:
-            if store_item is None or not _has_nonempty_saliency_value(store_item[1]):
+            if store_item is None or not has_saliency_data(store_item[1]):
                 continue
             method_reason = _saliency_payload_unavailability_reason(
                 store_item[1],
@@ -166,7 +169,7 @@ def _saliency_method_coverage(
         available = (
             method_reason is None
             and store_item is not None
-            and _has_nonempty_saliency_value(value)
+            and has_saliency_data(value)
         )
         reason = None
         if not available:
@@ -325,7 +328,7 @@ def _describe_saliency_array(
     require_finite_float: bool,
 ) -> dict[str, object]:
     provenance = import_module(
-        "XBrainLab.backend.training.saliency_provenance",
+        "XBrainLab.backend.saliency.provenance",
     )
     describe = cast(Any, provenance).describe_saliency_array
     return cast(
@@ -402,13 +405,6 @@ def _saliency_identity_equal(left: object, right: object) -> bool:
     if isinstance(left, (str, int)) and isinstance(right, (str, int)):
         return str(left).strip() == str(right).strip()
     return False
-
-
-def _has_nonempty_saliency_value(value: Any) -> bool:
-    try:
-        return len(value) > 0
-    except TypeError:
-        return False
 
 
 __all__ = [

@@ -130,19 +130,19 @@ def test_failed_runtime_initialization_is_not_cached_and_can_retry(monkeypatch):
     assert application_service_initialized(study) is True
 
 
-def test_close_and_concurrent_lookup_publish_one_open_replacement() -> None:
+def test_close_and_concurrent_lookup_publish_one_open_replacement(monkeypatch) -> None:
     study = Study()
     closing = get_application_service(study)
     cleanup_started = Event()
     release_cleanup = Event()
-    original_finalizer = closing.publication_lifecycle.observer_finalizer
+    original_close = closing.publication_lifecycle.close
 
-    def blocked_finalizer() -> None:
+    def blocked_close() -> None:
         cleanup_started.set()
         assert release_cleanup.wait(timeout=2.0)
-        original_finalizer()
+        original_close()
 
-    closing.publication_lifecycle.observer_finalizer = blocked_finalizer
+    monkeypatch.setattr(closing.publication_lifecycle, "close", blocked_close)
 
     with (
         ThreadPoolExecutor(

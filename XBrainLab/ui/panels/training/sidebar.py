@@ -7,7 +7,6 @@ from typing import Any, cast
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
-    QFrame,
     QGroupBox,
     QPushButton,
     QVBoxLayout,
@@ -25,9 +24,6 @@ from XBrainLab.backend.application import (
     SaveDatasetSplitCommand,
     StopTrainingCommand,
     TrainCommand,
-)
-from XBrainLab.backend.application.dataset_split_preview import (
-    DatasetSplitSpecification,
 )
 from XBrainLab.backend.application.resource_guard import (
     RISK_BLOCKING,
@@ -53,6 +49,7 @@ from XBrainLab.backend.application.training_resource_preview_coordinator import 
 from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
+from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
@@ -69,6 +66,7 @@ from XBrainLab.ui.application_capabilities import (
     get_command_review_context,
     get_dataset_split_dialog_binding,
     is_stale_publication_result,
+    published_capability,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
 from XBrainLab.ui.components.modal_presentation import (
@@ -229,25 +227,6 @@ class TrainingSidebar(QWidget):
             runtime=cast(ApplicationUiRuntime, publication_port),
         )
 
-    @staticmethod
-    def _published_capability(
-        publication: Any,
-        command_name: CommandName,
-    ) -> CommandCapability | None:
-        """Read an optional capability without trusting a partial policy."""
-        capabilities = getattr(publication, "effective_capabilities", None)
-        lookup = getattr(capabilities, "get", None)
-        if not callable(lookup):
-            return None
-        for key in (command_name, command_name.value):
-            try:
-                candidate = lookup(key)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if isinstance(candidate, CommandCapability):
-                return candidate
-        return None
-
     def _execute_action(self, command, **kwargs):
         action_port = self._panel_port("_action_port")
         if action_port is None:
@@ -284,17 +263,9 @@ class TrainingSidebar(QWidget):
         layout = self.scroll_area.content_layout
 
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         layout.addWidget(self.info_panel)
 
-        layout.addSpacing(10)
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFrameShadow(QFrame.Shadow.Sunken)
-        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        layout.addSpacing(10)
+        self.scroll_area.add_separator()
 
         # Group 1: Configuration
         config_group = QGroupBox("CONFIGURATION")
@@ -388,7 +359,7 @@ class TrainingSidebar(QWidget):
         self._sync_clear_history_presentation(publication)
         train_capability: CommandCapability | None = None
         if publication is not None and bool(getattr(publication, "usable", False)):
-            train_capability = self._published_capability(
+            train_capability = published_capability(
                 publication,
                 CommandName.TRAIN,
             )
@@ -411,13 +382,11 @@ class TrainingSidebar(QWidget):
 
     def _sync_clear_history_presentation(self, publication: Any) -> None:
         """Project the published clear-history capability onto its button."""
-        if publication is None:
-            return
         if not bool(getattr(publication, "usable", False)):
             self.btn_clear.setEnabled(False)
             self.btn_clear.setToolTip("Training state is unavailable right now.")
             return
-        clear_capability = self._published_capability(
+        clear_capability = published_capability(
             publication,
             CommandName.CLEAR_TRAINING_HISTORY,
         )
@@ -560,15 +529,10 @@ class TrainingSidebar(QWidget):
         self,
         fallback_message: str,
         *,
-        review_context: Any | None = None,
-        context_resolved: bool = False,
+        review_context: Any | None,
     ) -> bool:
         """Return whether training configuration edits should be blocked."""
-        configure_capability = (
-            getattr(review_context, "capability", None)
-            if context_resolved
-            else self._command_capability(CommandName.CONFIGURE_TRAINING)
-        )
+        configure_capability = getattr(review_context, "capability", None)
         if configure_capability is not None and not configure_capability.enabled:
             show_warning(
                 self,
@@ -597,7 +561,7 @@ class TrainingSidebar(QWidget):
         """
         publication = self._application_publication()
         generate_capability = (
-            self._published_capability(publication, CommandName.CONFIGURE_DATASET_SPLIT)
+            published_capability(publication, CommandName.CONFIGURE_DATASET_SPLIT)
             if publication is not None
             else None
         )
@@ -836,7 +800,6 @@ class TrainingSidebar(QWidget):
         if self._configuration_blocked(
             "Cannot change model while training is running.",
             review_context=review_context,
-            context_resolved=True,
         ):
             return InteractionOutcome.blocked(
                 "The model cannot be changed while training is running."
@@ -878,7 +841,6 @@ class TrainingSidebar(QWidget):
         if self._configuration_blocked(
             "Cannot change training configuration while training is running.",
             review_context=review_context,
-            context_resolved=True,
         ):
             return InteractionOutcome.blocked(
                 "Training configuration cannot be changed while training is running."
@@ -963,7 +925,6 @@ class TrainingSidebar(QWidget):
         if self._configuration_blocked(
             "Cannot change training settings while training is running.",
             review_context=review_context,
-            context_resolved=True,
         ):
             return InteractionOutcome.blocked(
                 "Training settings cannot be changed while training is running."
@@ -1579,15 +1540,8 @@ class TrainingSidebar(QWidget):
         """Schedule resource validation and plan construction off the GUI thread."""
         try:
             review_context = self._command_review_context(CommandName.TRAIN)
-            if review_context is None:
-                show_warning(
-                    self,
-                    "Start Training Blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                return
             train_capability = getattr(review_context, "capability", None)
-            if train_capability is None:
+            if review_context is None or train_capability is None:
                 show_warning(
                     self,
                     "Start Training Blocked",
@@ -1651,23 +1605,14 @@ class TrainingSidebar(QWidget):
                 stage="Preparing training",
             )
 
-        if expected_publication_generation is None:
-            started = self._execute_action_async(
-                command,
-                on_result=_handle_result,
-                on_error=_handle_error,
-                busy_target=self,
-                on_operation_started=operation_callback,
-            )
-        else:
-            started = self._execute_action_async(
-                command,
-                on_result=_handle_result,
-                on_error=_handle_error,
-                busy_target=self,
-                expected_publication_generation=expected_publication_generation,
-                on_operation_started=operation_callback,
-            )
+        started = self._execute_action_async(
+            command,
+            on_result=_handle_result,
+            on_error=_handle_error,
+            busy_target=self,
+            expected_publication_generation=expected_publication_generation,
+            on_operation_started=operation_callback,
+        )
         if started:
             return True
         show_warning(
@@ -1844,7 +1789,7 @@ class TrainingSidebar(QWidget):
                     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
                 )
                 return
-            clear_capability = self._published_capability(
+            clear_capability = published_capability(
                 publication,
                 CommandName.CLEAR_TRAINING_HISTORY,
             )

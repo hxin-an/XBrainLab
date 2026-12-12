@@ -15,7 +15,6 @@ from PyQt6.QtCore import QObject, Qt, pyqtSignal, pyqtSlot
 
 CONTROLLER_SOURCE = Path(__file__).parents[4] / "XBrainLab/llm/agent/controller.py"
 WORKER_SOURCE = Path(__file__).parents[4] / "XBrainLab/llm/agent/worker.py"
-CONTROLLER_INTEGRATION_TEST = Path(__file__).with_name("test_controller_integration.py")
 
 
 class _WorkerThreadBlocker(QObject):
@@ -79,48 +78,6 @@ class _DeferredRagLifecycle:
 
     def permit_final_cleanup(self) -> None:
         self._close_outcomes[:] = [True]
-
-
-def _controller_integration_tree() -> ast.Module:
-    return ast.parse(CONTROLLER_INTEGRATION_TEST.read_text(encoding="utf-8"))
-
-
-def test_controller_integration_does_not_replace_the_qobject_worker() -> None:
-    """Keep integration coverage on the real QObject/QThread ownership path."""
-    tree = _controller_integration_tree()
-    patched_targets = {
-        node.args[0].value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "patch"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and isinstance(node.args[0].value, str)
-    }
-
-    assert "XBrainLab.llm.agent.controller.AgentWorker" not in patched_targets
-
-
-def test_controller_integration_fixture_owns_exception_safe_shutdown() -> None:
-    """Keep native thread cleanup in fixture teardown, even after a failed assertion."""
-    tree = _controller_integration_tree()
-    fixture = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "controller"
-    )
-    yield_node = next(node for node in ast.walk(fixture) if isinstance(node, ast.Yield))
-    teardown_close_calls = [
-        node
-        for node in ast.walk(fixture)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "close"
-        and node.lineno > yield_node.lineno
-    ]
-
-    assert teardown_close_calls
 
 
 def test_assistant_shutdown_source_forbids_nested_loops_and_blocking_waits() -> None:

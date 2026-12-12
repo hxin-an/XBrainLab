@@ -1,6 +1,6 @@
 # XBrainLab 目標架構
 
-最後更新：`2026-07-03`
+最後更新：`2026-12-07`
 
 這頁描述目標態，不代表目前已完成。現況請看 [目前架構](../architecture/README.md)。
 
@@ -29,8 +29,12 @@ Focused command services
   v
 Study / DataManager / TrainingManager
   |
-  v
-MNE / PyTorch / filesystem / runtime diagnostics
+  +-- load_data / dataset / preprocessor
+  +-- splitting / model_base / training
+  +-- evaluation / saliency / visualization
+
+ApplicationViewPublication -> Qt panels
+CommandResult -> UI / Assistant / Session
 ```
 
 ## 核心 contract
@@ -93,5 +97,4 @@ MCP 已從 active target 與 executable source 退役。舊探索只存在Git hi
 
 - 這是目標，不是 current truth。
 - controller 不需要全部消失，但 product path 不應繞過 command spine。
-- Phase 1A 不是只做 audit，而是要清 legacy product path、UI refresh truth 和 test truth。
-- formal thesis benchmark 要等 product surface 穩定後再刷新。
+- 可重播的 Python 由已提交的研究狀態產生。前處理、切分與評估規則由各自的領域模組負責。

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.dev.run_app_polish_ui_dpi_gate import (
+from scripts.validation.run_app_polish_ui_dpi_gate import (
     DPI_APP_POLISH_SURFACES,
     REQUIRED_SCALE_FACTORS,
     _capture_scale,
@@ -85,22 +85,24 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(
-        "scripts.dev.run_app_polish_ui_dpi_gate.subprocess.run",
+        "scripts.validation.run_app_polish_ui_dpi_gate.subprocess.run",
         fake_run,
     )
     monkeypatch.setattr(
-        "scripts.dev.run_app_polish_ui_dpi_gate.load_app_polish_evidence",
+        "scripts.validation.run_app_polish_ui_dpi_gate.load_app_polish_evidence",
         lambda _path: {
+            "source_identity": {"source_digest": "a" * 64},
+            "capture_scope": {"selected_surfaces": [DPI_APP_POLISH_SURFACES[0]]},
             "capture_environment": {
                 "requested_scale_factor": 1.25,
                 "observed_device_pixel_ratio": 1.25,
                 "platform_system": "Windows",
                 "qt_platform": "windows",
-            }
+            },
         },
     )
     monkeypatch.setattr(
-        "scripts.dev.run_app_polish_ui_dpi_gate.validate_app_polish_evidence",
+        "scripts.validation.run_app_polish_ui_dpi_gate.validate_app_polish_evidence",
         lambda *_args, **_kwargs: (True, ""),
     )
 
@@ -116,3 +118,11 @@ def test_capture_scale_forces_native_windows_qt_and_exact_scale(monkeypatch, tmp
     assert observed["command"].count("--only") == len(DPI_APP_POLISH_SURFACES)
     assert record["qt_platform"] == "windows"
     assert record["evidence_valid"] is True
+
+    payload = build_dpi_gate_manifest(
+        captures=[_capture(1.0), record, _capture(1.5)],
+        source_identity={"source_digest": "a" * 64},
+    )
+    ok, reason = validate_dpi_gate_manifest(payload, expected_source_digest="a" * 64)
+    assert not ok
+    assert "incomplete" in reason

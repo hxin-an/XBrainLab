@@ -1,26 +1,27 @@
 from __future__ import annotations
 
-import ast
-import inspect
-import textwrap
+from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
 
 import pytest
 
+from tests.unit.backend.application.preprocess_test_support import (
+    _minimal_raw,
+    _write_reviewed_epoch_fixture,
+)
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
     EvaluateCommand,
     PreprocessCommand,
     PreprocessOperation,
+    PreviewInterpretationCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
     ScanSourceCommand,
     StopTrainingCommand,
     TrainCommand,
-)
-from XBrainLab.backend.application.data_interpretation_service import (
-    DataInterpretationCommandService,
+    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -33,9 +34,8 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult, ErrorType
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.services.dataset_state_service import DatasetStateService
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingOutcomeState,
@@ -92,141 +92,107 @@ def test_owned_work_registry_publishes_identity_progress_and_terminal_state() ->
     assert registry.wait_for_idle(timeout=0.0)
 
 
-def test_apply_is_the_exact_cancellable_import_materialization_operation() -> None:
-    service = ApplicationService(Study())
-
-    apply_operation = service.begin_owned_operation(
-        ApplyInterpretationCommand(confirmed=True)
-    )
-    assert apply_operation.kind is OwnedWorkKind.IMPORT_APPLY
-    assert apply_operation.cancellable is True
-
-
-def test_apply_materialization_source_keeps_checkpoints_and_final_admission() -> None:
-    dataset_tree = ast.parse(
-        textwrap.dedent(
-            inspect.getsource(DatasetStateService.prepare_replacement_import)
+@pytest.fixture
+def reviewed_import(tmp_path: Path, request):
+    path = tmp_path / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(path)
+    study = Study()
+    previous = _minimal_raw(tmp_path / "previous.fif")
+    study.set_loaded_data_list([previous], force_update=True)
+    service = ApplicationService(study)
+    request.addfinalizer(service.close)
+    assert service.execute(ScanSourceCommand(source_path=str(path))).ok
+    preview = service.execute(
+        PreviewInterpretationCommand(
+            choices={"selected_eeg_files": [str(path)], "skip_labels": True}
         )
     )
-    import_calls = [
-        node for node in ast.walk(dataset_tree) if isinstance(node, ast.Call)
-    ]
-    load_call = next(
-        node
-        for node in import_calls
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "load"
-    )
-    import_checkpoint_lines = [
-        node.lineno
-        for node in import_calls
-        if isinstance(node.func, ast.Name) and node.func.id == "owned_work_checkpoint"
-    ]
-
-    assert any(line < load_call.lineno for line in import_checkpoint_lines)
-    assert any(line > load_call.lineno for line in import_checkpoint_lines)
-    assert not any(
-        isinstance(node.func, ast.Attribute) and node.func.attr == "apply"
-        for node in import_calls
+    assert preview.ok
+    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
+    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    return (
+        service,
+        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
+        previous,
     )
 
-    apply_tree = ast.parse(
-        textwrap.dedent(
-            inspect.getsource(
-                DataInterpretationCommandService.prepare_apply_interpretation
-            )
-        )
-    )
-    apply_calls = [node for node in ast.walk(apply_tree) if isinstance(node, ast.Call)]
-    checkpoint_stages = {
-        str(node.args[0].value)
-        for node in apply_calls
-        if isinstance(node.func, ast.Name)
-        and node.func.id == "owned_work_checkpoint"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-    }
-    assert {
+
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "Loading EEG recording 1 of 1",
+        "Loaded EEG recording 1 of 1",
         "Binding reviewed source identity",
         "Applying reviewed channel metadata",
         "Recording interpreted dataset state",
         "Applying reviewed recording metadata",
         "Applying reviewed label carriers",
         "Recording reviewed epoch hints",
-    } <= checkpoint_stages
-    label_verification = next(
-        node
-        for node in apply_calls
-        if isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_ensure_label_apply_succeeded"
-    )
-    prepared_result = next(
-        node
-        for node in apply_calls
-        if isinstance(node.func, ast.Name)
-        and node.func.id == "PreparedInterpretationApply"
-    )
-    assert label_verification.lineno < prepared_result.lineno
-    assert not any(
-        isinstance(node.func, ast.Name) and node.func.id == "owned_work_commit_boundary"
-        for node in apply_calls
-    )
-
-    commit_tree = ast.parse(
-        textwrap.dedent(
-            inspect.getsource(
-                DataInterpretationCommandService.commit_prepared_apply_interpretation
-            )
-        )
-    )
-    commit_calls = [
-        node for node in ast.walk(commit_tree) if isinstance(node, ast.Call)
-    ]
-    commit_admission = next(
-        node
-        for node in commit_calls
-        if isinstance(node.func, ast.Name)
-        and node.func.id == "owned_work_commit_boundary"
-    )
-    pipeline_commit = next(
-        node
-        for node in commit_calls
-        if isinstance(node.func, ast.Attribute)
-        and node.func.attr == "commit_pipeline_replacement"
-    )
-    assert commit_admission.lineno < pipeline_commit.lineno
-
-
-@pytest.mark.parametrize(
-    ("method_name", "first_publish_call"),
-    [
-        ("handle_scan_source", "_record_prepared_scan"),
-        ("handle_review_interpretation", "_record_prepared_review"),
-        ("handle_preview_interpretation", "_record_prepared_preview"),
-        ("handle_validate_interpretation", "_record_prepared_validation"),
     ],
 )
-def test_cancellable_interpretation_mutators_close_cancel_before_publication(
-    method_name: str,
-    first_publish_call: str,
+def test_cancelling_at_import_progress_preserves_reviewed_study(
+    reviewed_import, monkeypatch, stage
 ) -> None:
-    method = getattr(DataInterpretationCommandService, method_name)
-    tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    commit_lines = [
-        node.lineno
-        for node in calls
-        if isinstance(node.func, ast.Name)
-        and node.func.id == "owned_work_commit_boundary"
-    ]
-    publish_lines = [
-        node.lineno
-        for node in calls
-        if isinstance(node.func, ast.Attribute) and node.func.attr == first_publish_call
-    ]
+    service, command, previous = reviewed_import
+    original = service.get_view_publication()
+    operation = service.begin_owned_operation(command)
+    publish_progress = service.owned_work.update
+    stages = []
+    cancellations = []
 
-    assert commit_lines
-    assert publish_lines
-    assert min(commit_lines) < min(publish_lines)
+    def cancel_on_progress(operation_id, **progress):
+        snapshot = publish_progress(operation_id, **progress)
+        if operation_id == operation.operation_id:
+            stages.append(snapshot.stage)
+            if snapshot.stage == stage:
+                cancellations.append(service.cancel_owned_operation(operation_id))
+        return snapshot
+
+    monkeypatch.setattr(service.owned_work, "update", cancel_on_progress)
+    result = service.execute(command, operation_id=operation.operation_id)
+
+    assert cancellations == [True]
+    assert stages[-1] == stage
+    assert result.error_type is ErrorType.CANCELLED
+    assert result.changed_state == ChangedState()
+    assert (
+        service.get_owned_operation(operation.operation_id).phase
+        is OwnedWorkPhase.CANCELLED
+    )
+    assert service.study.data_manager.loaded_data_list == [previous]
+    assert service.get_view_publication() == original
+
+
+def test_import_rejects_cancellation_when_replacement_starts(
+    reviewed_import, monkeypatch
+) -> None:
+    service, command, previous = reviewed_import
+    operation = service.begin_owned_operation(command)
+    assert operation.kind is OwnedWorkKind.IMPORT_APPLY
+    assert operation.cancellable is True
+    publish_recordings = service.dataset.commit_prepared_import
+    cancellations = []
+
+    def attempt_cancel_then_publish(prepared):
+        cancellations.append(service.cancel_owned_operation(operation.operation_id))
+        publish_recordings(prepared)
+
+    monkeypatch.setattr(
+        service.dataset, "commit_prepared_import", attempt_cancel_then_publish
+    )
+    result = service.execute(command, operation_id=operation.operation_id)
+
+    assert cancellations == [False]
+    assert result.ok
+    assert (
+        service.get_owned_operation(operation.operation_id).phase
+        is OwnedWorkPhase.COMPLETED
+    )
+    loaded = service.study.data_manager.loaded_data_list
+    assert len(loaded) == 1 and loaded[0] is not previous
+    assert (
+        service.get_view_publication().state.interpretation.has_applied_interpretation
+    )
 
 
 def test_cancellation_is_lock_independent_and_reaches_bound_operation() -> None:
@@ -260,14 +226,22 @@ def test_cancellation_is_lock_independent_and_reaches_bound_operation() -> None:
     assert cancelled.is_set()
 
 
-def test_non_cancellable_and_terminal_operations_reject_cancel() -> None:
-    registry = OwnedWorkRegistry()
-    fixed = registry.begin(OwnedWorkKind.TRAINING, cancellable=False)
-    done = registry.begin(OwnedWorkKind.EVALUATION, cancellable=True)
-    registry.complete(done.operation_id)
+def test_stop_cannot_be_cancelled_and_completed_work_rejects_cancellation() -> None:
+    service = ApplicationService(Study())
+    start = service.begin_owned_operation(TrainCommand())
+    stop = service.begin_owned_operation(StopTrainingCommand())
+    try:
+        assert start.kind is stop.kind is OwnedWorkKind.TRAINING
+        assert service.cancel_owned_operation(stop.operation_id) is False
+        assert service.cancel_owned_operation(start.operation_id) is True
 
-    assert registry.cancel(fixed.operation_id) is False
-    assert registry.cancel(done.operation_id) is False
+        done = service.begin_owned_operation(EvaluateCommand())
+        service.owned_work.complete(done.operation_id)
+        assert service.cancel_owned_operation(done.operation_id) is False
+    finally:
+        service.owned_work.finish_cancelled(start.operation_id)
+        service.owned_work.complete(stop.operation_id)
+        service.close()
 
 
 def test_commit_boundary_rejects_prior_cancel_and_closes_cancel_admission() -> None:

@@ -4,7 +4,7 @@ import json
 import sys
 from unittest.mock import MagicMock
 
-from scripts.dev import calibrate_resource_guard as calibration
+from scripts.validation import calibrate_resource_guard as calibration
 
 
 def _ram_status() -> dict[str, int]:
@@ -65,7 +65,7 @@ def test_calibration_report_uses_resource_checker_and_exposes_thresholds(
 
     report = calibration.build_calibration_report(
         run_cuda_probe=False,
-        command=[sys.executable, "scripts/dev/calibrate_resource_guard.py"],
+        command=[sys.executable, "scripts/validation/calibrate_resource_guard.py"],
     )
 
     assert report["ram"] == _ram_status()
@@ -79,7 +79,7 @@ def test_calibration_report_uses_resource_checker_and_exposes_thresholds(
     assert report["schema_version"] == calibration.RESOURCE_CALIBRATION_SCHEMA_VERSION
     assert report["expected_models"] == ["EEGNet", "SCCNet", "ShallowConvNet"]
     assert report["source_identity"]["source_digest"] == "c" * 64
-    assert report["command"][-1] == "scripts/dev/calibrate_resource_guard.py"
+    assert report["command"][-1] == "scripts/validation/calibrate_resource_guard.py"
     assert report["environment"]["python"]
     assert report["environment"]["torch"]
 
@@ -170,7 +170,11 @@ def _strict_report(*, probe_status: str = "measured") -> dict:
             "source_paths": list(calibration.CALIBRATION_SOURCE_PATHS),
             "source_digest": "c" * 64,
         },
-        "command": ["python", "scripts/dev/calibrate_resource_guard.py", "--strict"],
+        "command": [
+            "python",
+            "scripts/validation/calibrate_resource_guard.py",
+            "--strict",
+        ],
         "environment": {
             "python": "3.12.0",
             "torch": "2.0.0",

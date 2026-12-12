@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from XBrainLab.llm.agent.confirmation import AgentConfirmationRisk
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
@@ -15,25 +13,6 @@ from XBrainLab.llm.tools.application_surface import (
     ToolAvailabilityContext,
 )
 from XBrainLab.llm.tools.base import BaseTool
-from XBrainLab.llm.tools.result_contract import ToolCommandResult, UiRequest
-
-
-class _Tool(BaseTool):
-    @property
-    def name(self) -> str:
-        return "confirmation_probe"
-
-    @property
-    def description(self) -> str:
-        return "Run the requested action."
-
-    @property
-    def parameters(self) -> dict[str, Any]:
-        return {"type": "object", "properties": {}}
-
-    def execute(self, study: Any, **kwargs: Any) -> ToolCommandResult | UiRequest:
-        del study, kwargs
-        raise AssertionError("Confirmation request tests do not execute tools.")
 
 
 def _request_for(
@@ -52,7 +31,7 @@ def _request_for(
         command_name=tool_name,
         params={},
         context=context,
-        tool=_Tool(),
+        tool=BaseTool("confirmation_probe", "Run the requested action."),
         confirmation_kind=confirmation_kind,
     )
     return ToolAttemptCoordinator.build_confirmation_request(decision)

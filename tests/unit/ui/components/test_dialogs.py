@@ -1,9 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QAbstractButton,
     QAbstractSpinBox,
     QCheckBox,
     QDialogButtonBox,
@@ -13,8 +11,9 @@ from PyQt6.QtWidgets import (
     QRadioButton,
 )
 
+from tests.unit.ui.button_pixels import button_contains_color
 from XBrainLab.backend.application.epoch_context import build_epoching_context
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.ui.dialogs.dataset import ChannelSelectionDialog
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
 from XBrainLab.ui.dialogs.preprocess import (
@@ -25,24 +24,6 @@ from XBrainLab.ui.dialogs.preprocess import (
     ResampleDialog,
 )
 from XBrainLab.ui.styles.theme import Theme
-
-
-def _button_contains_color(button: QAbstractButton, color: str) -> bool:
-    image = button.grab().toImage()
-    expected = QColor(color)
-    matching = 0
-    sampled = 0
-    for x in range(4, max(image.width() - 4, 4)):
-        for y in range(4, max(image.height() - 4, 4)):
-            sampled += 1
-            pixel = image.pixelColor(x, y)
-            if (
-                abs(pixel.red() - expected.red()) <= 3
-                and abs(pixel.green() - expected.green()) <= 3
-                and abs(pixel.blue() - expected.blue()) <= 3
-            ):
-                matching += 1
-    return sampled > 0 and matching / sampled >= 0.2
 
 
 def test_channel_selection_dialog(qtbot):
@@ -145,12 +126,12 @@ def test_epoching_dialog_init(qtbot):
         # Accept
         dialog.accept()
 
-        # Verify get_params
-        params = dialog.get_params()
+        # Verify get_result
+        params = dialog.get_result()
         # (baseline, selected_events, tmin, tmax)
         # Default baseline check is False ? Let's Assume default config or
         # check UI state
-        # But we just verified get_params returns what accepts sets.
+        # But we just verified get_result returns what accepts sets.
 
         assert params is not None
         assert params[1] == ["Event1"]
@@ -196,7 +177,7 @@ def test_resample_dialog_init(qtbot):
     dialog.sfreq_spin.setValue(250)
     dialog.accept()
 
-    assert dialog.get_params() == 250
+    assert dialog.get_result() == 250
 
 
 def test_resample_dialog_hides_empty_native_stepper_strip(qtbot):
@@ -222,7 +203,7 @@ def test_filtering_dialog_init(qtbot):
 
     dialog.accept()
     # (l_freq, h_freq, notch_freqs)
-    params = dialog.get_params()
+    params = dialog.get_result()
     assert params == (1.0, 40.0, 60.0)
 
 
@@ -271,22 +252,22 @@ def test_filtering_switches_show_checked_state_and_preserve_validation(qtbot):
     assert abs(bandpass.width() - notch.width()) <= 1
     assert bandpass.height() == notch.height()
     assert bandpass.height() <= 30
-    assert _button_contains_color(bandpass, Theme.BLUE_PRIMARY)
-    assert not _button_contains_color(notch, Theme.BLUE_PRIMARY)
+    assert button_contains_color(bandpass, Theme.BLUE_PRIMARY)
+    assert not button_contains_color(notch, Theme.BLUE_PRIMARY)
 
     bandpass.click()
     qtbot.waitUntil(lambda: not dialog.ok_button.isEnabled())
     assert not bandpass.isChecked()
     assert not dialog.l_freq_spin.isEnabled()
     assert not dialog.h_freq_spin.isEnabled()
-    assert not _button_contains_color(bandpass, Theme.BLUE_PRIMARY)
+    assert not button_contains_color(bandpass, Theme.BLUE_PRIMARY)
     assert dialog.validation_label.text() == "Enable at least one filter."
 
     notch.click()
     qtbot.waitUntil(lambda: dialog.ok_button.isEnabled())
     assert notch.isChecked()
     assert dialog.notch_mode_combo.isEnabled()
-    assert _button_contains_color(notch, Theme.BLUE_PRIMARY)
+    assert button_contains_color(notch, Theme.BLUE_PRIMARY)
 
 
 def test_filtering_dialog_preserves_values_when_sections_are_disabled(qtbot):
@@ -334,7 +315,7 @@ def test_rereference_dialog_default(qtbot):
         "Cz",
     ]
     dialog.accept()
-    assert dialog.get_params() == "average"
+    assert dialog.get_result() == "average"
 
 
 def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
@@ -369,7 +350,7 @@ def test_rereference_dialog_custom(qtbot):
     item.setSelected(True)
 
     dialog.accept()
-    assert dialog.get_params() == ["C3"]
+    assert dialog.get_result() == ["C3"]
 
 
 def test_normalize_dialog_init(qtbot):
@@ -381,7 +362,7 @@ def test_normalize_dialog_init(qtbot):
     dialog.zscore_radio.setChecked(True)
     dialog.accept()
 
-    assert dialog.get_params() == "z score"
+    assert dialog.get_result() == "z score"
     assert dialog.section_title.text() == "Normalization method"
     assert dialog.zscore_radio.isEnabled()
     assert dialog.minmax_radio.isEnabled()

@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 
-from .training_runtime import StudyTrainingRuntime, TrainingPipelineMutationPort
+from .errors import ApplicationError, map_exception
+from .training_runtime import (
+    StudyTrainingRuntime,
+    TrainingPipelineMutationPort,
+    is_stale_pipeline_boundary_error,
+)
 
 
 @dataclass(frozen=True)
@@ -22,7 +29,6 @@ class PipelineStateSnapshot:
     datasets: tuple[Any, ...]
     dataset_generator: Any | None
     dataset_locked: bool
-    dataset_sequence: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,7 +42,6 @@ class PipelineStateIdentity:
     datasets: tuple[int, ...]
     dataset_generator: int | None
     dataset_locked: bool
-    dataset_sequence: int
 
     @classmethod
     def from_snapshot(cls, snapshot: PipelineStateSnapshot) -> PipelineStateIdentity:
@@ -56,7 +61,6 @@ class PipelineStateIdentity:
                 else id(snapshot.dataset_generator)
             ),
             dataset_locked=snapshot.dataset_locked,
-            dataset_sequence=snapshot.dataset_sequence,
         )
 
 
@@ -67,7 +71,6 @@ class DatasetPublicationSnapshot:
     datasets: tuple[Any, ...]
     dataset_generator: Any | None
     dataset_locked: bool
-    dataset_sequence: int
     epoch_data: Any | None
 
 
@@ -87,7 +90,6 @@ class PipelineStateTransaction:
         data_manager = self._study.data_manager
         backup = getattr(data_manager, "backup_loaded_data_list", None)
         epoch_data = getattr(data_manager, "epoch_data", None)
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
 
         return PipelineStateSnapshot(
             loaded_data=tuple(getattr(data_manager, "loaded_data_list", []) or []),
@@ -99,18 +101,10 @@ class PipelineStateTransaction:
             datasets=tuple(getattr(data_manager, "datasets", []) or []),
             dataset_generator=getattr(data_manager, "dataset_generator", None),
             dataset_locked=bool(getattr(data_manager, "dataset_locked", False)),
-            dataset_sequence=int(Dataset.SEQ),
         )
 
     def restore(self, snapshot: PipelineStateSnapshot) -> None:
         """Restore previously captured data without rewriting training runtime."""
-        self.replace_recordings(snapshot)
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
-
-        Dataset.SEQ = snapshot.dataset_sequence
-
-    def replace_recordings(self, snapshot: PipelineStateSnapshot) -> None:
-        """Install study data while preserving the global dataset sequence."""
         data_manager = self._study.data_manager
         data_manager.loaded_data_list = list(snapshot.loaded_data)
         data_manager.backup_loaded_data_list = (
@@ -124,41 +118,29 @@ class PipelineStateTransaction:
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
 
-    def publish_datasets(self, datasets: list[Any], generator: Any) -> None:
-        """Publish already-generated datasets without touching training runtime."""
-        data_manager = self._study.data_manager
-        setter = getattr(data_manager, "set_datasets", None)
-        if callable(setter):
-            setter(list(datasets), force_update=True)
-        else:
-            data_manager.datasets = list(datasets)
-        data_manager.dataset_generator = generator
-
     def publish_dataset_candidate(
         self,
         snapshot: DatasetPublicationSnapshot,
     ) -> None:
-        """Publish one prepared split with its dataset sequence."""
+        """Publish the prepared split for its original epoch data."""
         data_manager = self._study.data_manager
         if getattr(data_manager, "epoch_data", None) is not snapshot.epoch_data:
             raise RuntimeError(
                 "Epoch data changed before the prepared dataset split was published."
             )
-        self.publish_datasets(list(snapshot.datasets), snapshot.dataset_generator)
+        data_manager.set_datasets(list(snapshot.datasets), force_update=True)
+        data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
-        self._restore_dataset_sequence(snapshot)
 
     def capture_dataset_publication(self) -> DatasetPublicationSnapshot:
         """Capture dataset identities without copying epochs, masks, or history."""
         data_manager = self._study.data_manager
         epoch_data = getattr(data_manager, "epoch_data", None)
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
 
         return DatasetPublicationSnapshot(
             datasets=tuple(getattr(data_manager, "datasets", []) or []),
             dataset_generator=getattr(data_manager, "dataset_generator", None),
             dataset_locked=bool(getattr(data_manager, "dataset_locked", False)),
-            dataset_sequence=int(Dataset.SEQ),
             epoch_data=epoch_data,
         )
 
@@ -175,14 +157,6 @@ class PipelineStateTransaction:
         data_manager.datasets = list(snapshot.datasets)
         data_manager.dataset_generator = snapshot.dataset_generator
         data_manager.dataset_locked = snapshot.dataset_locked
-        self._restore_dataset_sequence(snapshot)
-
-    @staticmethod
-    def _restore_dataset_sequence(snapshot: DatasetPublicationSnapshot) -> None:
-        """Restore the dataset naming sequence."""
-        from XBrainLab.backend.dataset.dataset import Dataset  # noqa: PLC0415
-
-        Dataset.SEQ = snapshot.dataset_sequence
 
     def commit_dataset_replacement(
         self,
@@ -224,11 +198,48 @@ class PipelineStateTransaction:
         expected: TrainingPipelineMutationBoundary,
         *,
         publish: Callable[[], None],
+        training_snapshot: Any,
+        pipeline_snapshot: PipelineStateSnapshot,
+        restore_session: Callable[[], None] | None = None,
     ) -> bool:
-        """Publish prepared raw state under the training-runtime mutation lease."""
-        if not callable(publish):
-            raise TypeError("publish must be callable")
-        return self._training_runtime.commit_pipeline_replacement(
-            expected,
-            publish=publish,
-        )
+        """Publish a prepared replacement, restoring captured owners on failure."""
+        try:
+            return self._training_runtime.commit_pipeline_replacement(
+                expected,
+                publish=publish,
+            )
+        except BaseException as exc:
+            if is_stale_pipeline_boundary_error(exc):
+                raise  # The newer generation owns the state now.
+            restores: list[Callable[[], None]] = [
+                partial(self.restore_training_startup_snapshot, training_snapshot)
+            ]
+            if restore_session is not None:
+                restores.append(restore_session)
+            restores.append(partial(self.restore, pipeline_snapshot))
+            if not isinstance(exc, Exception):
+                for restore in restores:
+                    with suppress(BaseException):
+                        restore()
+                raise
+
+            errors = []
+            for restore in restores:
+                try:
+                    restore()
+                except Exception as rollback_exc:
+                    errors.append(map_exception(rollback_exc).message)
+            if errors:
+                mapped = map_exception(exc)
+                raise ApplicationError(
+                    message=mapped.message,
+                    error_type=mapped.error_type,
+                    recoverable=mapped.recoverable,
+                    diagnostics={
+                        **mapped.diagnostics,
+                        "state_preserved": False,
+                        "rollback_failed": True,
+                        "rollback_errors": errors,
+                    },
+                ) from exc
+            raise

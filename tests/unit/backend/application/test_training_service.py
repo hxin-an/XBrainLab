@@ -69,7 +69,7 @@ from XBrainLab.backend.model_base import model_catalog as model_catalog_module
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training import option as training_option_module
 from XBrainLab.backend.training.option import ClassWeightMode, class_map_fingerprint
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -99,25 +99,6 @@ class _TrainingController:
             run=TrainingRunIdentity(trainer_id="test-trainer", run_id=1),
         )
 
-    def set_model_holder(self, holder: Any) -> None:
-        self.model_holder = holder
-
-    def set_training_option(self, option: Any) -> None:
-        self.training_option = option
-
-    def apply_configuration(
-        self,
-        *,
-        model_holder: Any | None,
-        training_option: Any | None,
-        update_model: bool,
-        update_option: bool,
-    ) -> None:
-        if update_model:
-            self.model_holder = model_holder
-        if update_option:
-            self.training_option = training_option
-
     def start_training(self, *, append: bool = True, interactive: bool = True) -> int:
         self.started = True
         self.start_count += 1
@@ -138,6 +119,12 @@ class _TrainingController:
 class _TrainingRuntime:
     def __init__(self, training: _TrainingController) -> None:
         self.training = training
+
+    def apply_configuration(self, *, model_holder, training_option) -> None:
+        if model_holder is not None:
+            self.training.model_holder = model_holder
+        if training_option is not None:
+            self.training.training_option = training_option
 
     def resource_context(self) -> TrainingRuntimeContext:
         context = self.training.resource_context or {}
@@ -1536,15 +1523,15 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
     token = raised.value.diagnostics["resource_preflight"]["confirmation_token"]
 
     authority = service._resource_receipts
-    original_matching = authority._matching
+    original_matching = authority.peek
 
-    def delayed_matching(token_value, preflight):
-        receipt = original_matching(token_value, preflight)
+    def delayed_matching(token_value, **scope):
+        receipt = original_matching(token_value, **scope)
         if receipt is not None:
             sleep(0.01)
         return receipt
 
-    monkeypatch.setattr(authority, "_matching", delayed_matching)
+    monkeypatch.setattr(authority, "peek", delayed_matching)
     worker_count = 8
     ready = Barrier(worker_count)
 

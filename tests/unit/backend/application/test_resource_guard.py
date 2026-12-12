@@ -12,13 +12,14 @@ import pandas as pd
 import pytest
 
 from XBrainLab.backend.application import resource_guard
-from XBrainLab.backend.application import resource_label_estimation as label_estimation
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedWorkKind,
     OwnedWorkPhase,
     OwnedWorkRegistry,
 )
+from XBrainLab.backend.load_data import import_resource_estimation
+from XBrainLab.backend.load_data import resource_label_estimation as label_estimation
 
 
 class _ArrayLike:
@@ -238,8 +239,8 @@ def test_brainvision_dependencies_do_not_duplicate_waveform_memory(
     tmp_path: Path,
 ) -> None:
     header, signal, marker = _write_brainvision_fixture(tmp_path)
-    header_only = resource_guard.ResourceChecker.estimate_dataset_ram([str(header)])
-    full = resource_guard.ResourceChecker.estimate_dataset_ram(
+    header_only = import_resource_estimation.estimate_dataset_ram([str(header)])
+    full = import_resource_estimation.estimate_dataset_ram(
         [str(header), str(signal), str(marker)]
     )
     assert header_only["raw_eeg_bytes"] == full["raw_eeg_bytes"] == 2 * 1_000 * 8
@@ -255,11 +256,11 @@ def test_brainvision_dependencies_do_not_duplicate_waveform_memory(
     }
     orphan = tmp_path / "unreferenced.eeg"
     orphan.write_bytes(b"\0" * 4_096)
-    extra = resource_guard.ResourceChecker.estimate_dataset_ram(
+    extra = import_resource_estimation.estimate_dataset_ram(
         [str(header), str(signal), str(marker), str(orphan)]
     )
     assert extra["raw_eeg_bytes"] == full["raw_eeg_bytes"] + int(
-        4_096 * resource_guard.IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER
+        4_096 * import_resource_estimation.IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER
     )
 
 
@@ -273,7 +274,7 @@ def test_brainvision_dependency_accounting_resolves_paths_linearly(
         copy = tmp_path / f"run-{index}.vhdr"
         copy.write_bytes(header.read_bytes())
         paths.append(str(copy))
-    original = resource_guard._path_key
+    original = import_resource_estimation.resolved_path_identity
     calls = 0
 
     def counted(path):
@@ -281,8 +282,8 @@ def test_brainvision_dependency_accounting_resolves_paths_linearly(
         calls += 1
         return original(path)
 
-    monkeypatch.setattr(resource_guard, "_path_key", counted)
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram(paths)
+    monkeypatch.setattr(import_resource_estimation, "resolved_path_identity", counted)
+    estimate = import_resource_estimation.estimate_dataset_ram(paths)
     assert estimate["raw_eeg_bytes"] == 16 * 2 * 1_000 * 8
     assert estimate["eeg_path_count"] == 16
     assert calls <= 10 * len(paths), calls
@@ -326,16 +327,16 @@ def test_embedded_eeglab_set_preflight_never_invokes_mne_reader(
 
     monkeypatch.setattr(mne.io, "read_raw_eeglab", _materializing_reader)
 
-    real_import_module = resource_guard.import_module
+    real_import_module = import_resource_estimation.import_module
 
     def _reject_mne_import(name: str):
         if name == "mne":
             pytest.fail("EEGLAB RAM preflight attempted to invoke the MNE reader")
         return real_import_module(name)
 
-    monkeypatch.setattr(resource_guard, "import_module", _reject_mne_import)
+    monkeypatch.setattr(import_resource_estimation, "import_module", _reject_mne_import)
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram([str(set_path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
 
     [detail] = estimate["files"]
     assert detail["estimate_source"] == "eeglab_mat_header_embedded"
@@ -371,7 +372,7 @@ def test_compressed_embedded_eeglab_uses_signal_shape_instead_of_fixed_floor(
         do_compression=True,
     )
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram([str(set_path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
 
     [detail] = estimate["files"]
     assert detail["estimate_source"] == "eeglab_mat_header_embedded"
@@ -497,7 +498,7 @@ def test_eeglab_preflight_discovers_arbitrary_external_fdt_reference(
         do_compression=True,
     )
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram([str(set_path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
 
     set_detail = next(row for row in estimate["files"] if row["path"] == str(set_path))
     assert set_detail["estimate_source"] == "eeglab_mat_header_external_fdt"
@@ -578,14 +579,15 @@ def test_eeglab_preflight_accounts_for_conventional_fdt_sidecar(
         do_compression=False,
     )
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram([str(set_path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(set_path)])
 
     detail = next(row for row in estimate["files"] if row["path"] == str(set_path))
     assert detail["estimate_source"] == "eeglab_mat_header_external_fdt"
     assert detail["associated_data_file"] == str(fdt_path)
     assert detail["associated_data_file_bytes"] == fdt_path.stat().st_size
     assert detail["estimated_raw_bytes"] == (
-        fdt_path.stat().st_size * resource_guard.EEGLAB_FDT_TO_FLOAT64_MULTIPLIER
+        fdt_path.stat().st_size
+        * import_resource_estimation.EEGLAB_FDT_TO_FLOAT64_MULTIPLIER
     )
 
 
@@ -604,11 +606,9 @@ def test_dataset_ram_thresholds_use_strict_greater_than_semantics(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
-        resource_guard.ResourceChecker,
+        import_resource_estimation,
         "estimate_dataset_ram",
-        staticmethod(
-            lambda _paths: {"estimated_ram_working_set_bytes": required_bytes}
-        ),
+        lambda _paths: {"estimated_ram_working_set_bytes": required_bytes},
     )
     monkeypatch.setattr(
         resource_guard.ResourceChecker,
@@ -670,7 +670,7 @@ def test_dataset_ram_estimate_includes_deduplicated_external_label_carriers(
     tsv_path.write_bytes(b"t" * 20)
     mat_path.write_bytes(b"m" * 30)
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram(
+    estimate = import_resource_estimation.estimate_dataset_ram(
         [
             str(eeg_path),
             str(tsv_path),
@@ -702,7 +702,10 @@ def test_dataset_ram_estimate_includes_deduplicated_external_label_carriers(
     assert estimate["label_carrier_working_set_bytes"] == expected_label_working_set
     assert estimate["path_count"] == 3
     assert estimate["raw_import_dtype"] == "float64"
-    assert estimate["raw_import_dtype_bytes"] == resource_guard.RAW_IMPORT_DTYPE_BYTES
+    assert (
+        estimate["raw_import_dtype_bytes"]
+        == import_resource_estimation.RAW_IMPORT_DTYPE_BYTES
+    )
     assert "preprocessing_intermediate" in estimate["ram_formula"]
     label_details = [
         item for item in estimate["files"] if item["resource_kind"] == "label_carrier"
@@ -736,7 +739,7 @@ def test_mat_label_estimate_uses_uncompressed_matrix_size_from_bounded_header(
     )
     assert mat_path.stat().st_size < labels.nbytes
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram([str(mat_path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(mat_path)])
 
     [detail] = estimate["files"]
     assert detail["estimate_source"] == "mat_header_or_file_size_multiplier"
@@ -896,7 +899,7 @@ def test_dataset_ram_check_warns_for_external_label_working_set(
     eeg_path.write_bytes(b"e" * 10)
     label_path.write_bytes(b"t" * 100_000)
     paths = [str(eeg_path), str(label_path)]
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram(paths)
+    estimate = import_resource_estimation.estimate_dataset_ram(paths)
     required = estimate["estimated_ram_working_set_bytes"]
     available = int(required / 0.70)
     monkeypatch.setattr(
@@ -925,7 +928,7 @@ def test_large_txt_label_estimate_covers_measured_eager_loader_peak(
     label_path = tmp_path / "large-labels.txt"
     label_path.write_bytes((b"1 " * 1_000_000) + b"\n")
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram([str(label_path)])
+    estimate = import_resource_estimation.estimate_dataset_ram([str(label_path)])
 
     assert label_path.stat().st_size == 2_000_001
     assert estimate["estimated_ram_working_set_bytes"] >= 40_993_719
@@ -940,7 +943,7 @@ def test_many_tiny_csv_labels_share_one_sequential_parser_transient(
         path.write_text("label\n1\n", encoding="utf-8")
         paths.append(str(path))
 
-    estimate = resource_guard.ResourceChecker.estimate_dataset_ram(paths)
+    estimate = import_resource_estimation.estimate_dataset_ram(paths)
 
     assert estimate["label_carrier_count"] == 300
     assert estimate["estimated_ram_working_set_bytes"] < 100 * 1024 * 1024
@@ -1065,7 +1068,7 @@ def test_import_resource_preflight_publishes_truthful_per_resource_progress(
         }
 
     monkeypatch.setattr(
-        resource_guard,
+        import_resource_estimation,
         "_estimate_eeg_file_from_header",
         _blocked_header,
     )
@@ -1151,7 +1154,7 @@ def test_import_resource_preflight_cancellation_stops_before_next_resource(
         }
 
     monkeypatch.setattr(
-        resource_guard,
+        import_resource_estimation,
         "_estimate_eeg_file_from_header",
         _blocked_header,
     )
@@ -1228,7 +1231,7 @@ def test_training_preflight_model_and_dataset_work(
     import numpy as np
     import torch
 
-    from XBrainLab.backend.training import ModelHolder
+    from XBrainLab.backend.training.model_holder import ModelHolder
 
     constructions = []
     data_reads = []
@@ -1694,6 +1697,64 @@ def test_cuda_oom_detection_matches_common_runtime_errors(monkeypatch) -> None:
     resource_guard.release_cuda_cache()
 
     assert calls == ["empty"]
+
+
+@pytest.mark.parametrize("batch_size", [4, 64])
+def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
+    monkeypatch, batch_size
+):
+    import numpy as np
+    import torch
+
+    from XBrainLab.backend.training.model_holder import ModelHolder
+
+    context = resource_guard.TrainingResourcePreviewContext(
+        input_shape=(2, 32), sample_count=9, class_count=3, sampling_frequency=128.0
+    )
+    model_args = {"channels": 2, "samples": 32, "n_classes": 3, "sfreq": 128.0}
+    calls = []
+
+    def model_factory(**kwargs):
+        calls.append(kwargs)
+        return torch.nn.Linear(kwargs["samples"], kwargs["n_classes"])
+
+    class Epoch(_EpochData):
+        def get_model_args(self):
+            return model_args
+
+    holder = ModelHolder(model_factory, {})
+    dataset = _Dataset(Epoch(np.zeros((9, 2, 32)), np.arange(9) % 3))
+    dataset.train_mask = [True] * 9
+    dataset.val_mask = dataset.test_mask = [False] * 9
+    estimate = resource_guard.estimate_training_resources(
+        [dataset, dataset],
+        SimpleNamespace(bs=batch_size, repeat_num=5, optim="Adam"),
+        model_holder=holder,
+    )
+    request = resource_guard.TrainingResourcePreviewRequest(
+        request_generation=1,
+        publication_generation=2,
+        model_name=None,
+        model_params={},
+        device="cuda:0",
+        batch_size=batch_size,
+        optimizer="Adam",
+    )
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker,
+        "get_gpu_vram_status",
+        lambda _: _gpu_status(available_bytes=10**12),
+    )
+    preview = resource_guard.preview_training_resources(
+        request, context, model_holder=holder
+    )
+
+    assert calls == [model_args, model_args]
+    assert preview.model_parameter_estimate_reliable
+    assert (
+        preview.estimated_vram_bytes
+        == estimate["estimated_gpu_batch_working_set_bytes"]
+    )
 
 
 def test_draft_training_preview_keeps_batch_and_warning_empty_when_vram_unknown(

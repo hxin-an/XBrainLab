@@ -90,10 +90,6 @@ Git／CI identity、exit code、counts、widget可見／enabled、geometry與pix
 
 ## Evidence levels
 
-Assistant 的兩種決策／三層離線判分入口見
-[Benchmark scorer calibration](assistant_benchmark_calibration.md)。它只校準 agent-authored
-Development 合成觀察，不執行模型／工具，也不取代本頁的單輪 candidate gate 或產品驗收。
-
 Harness changes that claim fresh-agent readiness need native new-session evidence, without inherited
 chat or a prompt containing the intended answer. Check instruction/config/skill discovery, task takeover
 and validation selection; for substantial workflow changes also replay one bounded real repair in an
@@ -168,7 +164,7 @@ checks and normal CI; this requirement does not mean retraining every dataset or
 corpus in CI. Existing source-diverse training gates remain independently required where applicable.
 
 The executable membership authority is
-`scripts/dev/moabb_user_journeys/data/moabb-import-catalog-v1.json`: all 147 pinned MOABB 1.5.0 exports,
+`scripts/validation/moabb_user_journeys/data/moabb-import-catalog-v1.json`: all 147 pinned MOABB 1.5.0 exports,
 including aggregate/subset variants. The [human inventory](moabb-inventory.md) describes that boundary.
 Required cases must all execute successfully; deferred rights and unresolved blockers stay visible
 but do not become passing cases. Removing an already passing required entry is a baseline regression,
@@ -176,7 +172,7 @@ not a way to achieve a green campaign. Source-BIDS-only and retained-conversion 
 their provenance limitations; neither means a fresh full-cohort conversion or benchmark replication.
 
 `moabb-import-conformance` is registered in the existing handoff gate registry and full release
-profiles. Its runner is `scripts/dev/run_moabb_import_conformance.py`; the existing
+profiles. Its runner is `scripts/validation/run_moabb_import_conformance.py`; the existing
 `XBRAINLAB_DATA_DIR` resolver or explicit `--data-root` selects the retained data root. Each required
 case binds a content-hashed manifest, portable input paths, hashes, explicit label choices and
 independent expectations. The runner uses actual Scan/Preview/Validate/Apply and fresh-service recipe
@@ -272,58 +268,11 @@ applicable evidence；同一clean/explained exact commit全部通過才可稱`ha
 產品PR仍須上述手測及批准，所有merge也都先通知；範圍不明、必要檢查未成功或新外部權限
 未取得時不可用通知代替確認。追蹤與停止條件見`.agents/workflows/handoff-candidate.md`。
 
-### Historical Assistant baseline evidence
-
-PR #71 的 bounded baseline 與 v16 以前 81-case 報告保留原 source、schema、題目、
-分母及失敗；它們涵蓋現已移除的七條跨輪累積路徑，不能重標為新單輪契約通過。
-旧 `desktop-source` 的限定失敗 allowance 也不能用來放行新的候選。
-其他與 Assistant 無關的 PR 可沿用已接受版本的已知限制，但不能宣稱舊報告在新 SHA 重跑。
-
 ### Single-turn Assistant candidate
 
-#### 2026-10-10 有界多物件修復試驗與安全回退
+單輪工具決策依當前 source 的原始輸出、參數、後端狀態和實際副作用分別驗證。一般格式錯誤最多修復一次，多個 JSON 物件要求使用者選一件並終止。Host 拒絕錯誤操作不能增加模型分數。Restart 或 Qt lifecycle 的更動另須同版本的 queued、thread 及原生桌面證據。
 
-使用者核准撤回R3提示移植，正常首答維持原產品A；多JSON一次格式修復候選亦依已核准
-停止條件撤回。Seeded repair雖修好7份歷史action＋reply，兩個真雙操作probe卻被修成
-第一個action，新增部分操作風險；不以7/9當自然準確率，也不無限調prompt。
-決策prompt／catalog／parser／recovery回復原A：一般FORMAT_ERROR一次修復、多JSON直接choose-one零執行。
-後續另修Restart舊snapshot接收競態；此lifecycle差異須有新source的queued／thread／native證據，
-不能宣稱全部product bytes仍與A相同。原A/B/C/D保留；
-不改歷史研究輸入／分數；研究8個格式錯例只作已知回歸，
-不稱新holdout。原20核心、6英文與74廣度案例及tool-decision判分保持；首答／repair後、
-准入與實際副作用分列，Host擋錯不能救分。新候選不得挪用舊Development例外跳過gate。
-一般重試成功仍需schema／來源／capability／confirmation與publication檢查；多物件不得抽取執行。
-Scorer不得把Host的choose-one當作模型答對；合法reply漏操作屬tool_selection而非output_format。
-完整輸入獨立覆核、真模型證據及Windows正常ChatPanel流程須針對同一最終產品source。
-RAG內容／檢索設定固定，配對只比較on/off，不調參追分；推論配額與施工狀態只由Now擁有。
-
-#### 本輪Development候選交付例外（2026-09-29）
-
-使用者在已知74題工具決策65/74首答、66/74最終，以及錯誤提案可能通過Host准入的
-說明後，明確接受保留限制的Development候選版手測，並重申開發目標不包含複合需求。
-本輪交付以完整、單一英文要求為範圍；不要求新增複合操作支援，不追加模型／prompt／
-RAG調整。下列可靠基線gate的歷史失敗保留，不能改成通過、縮小舊分母或宣稱Stable。
-除複合要求部分執行外，Reset漏執行、空資料epoch誤切panel、不可用工具提案也保留為
-已接受的Development限制；不操作指引及既有backend保護不變，Host擋錯仍不救模型分數。
-
-允許在既有source獨立覆核、基本20＋6題tool-decision證據、真模型Windows journey及
-confirmation／cancel證據可追溯，且最終head全部適用non-skipped CI成功後，交限定範圍
-Windows手測。模型與native原始證據仍綁定原source；僅文件變動可沿用，parser診斷修理
-須連同既有132份capture前後等價覆核說明，不冒稱新head重新推論。
-手測用可丟棄的working data，核對單一操作、參數、確認／取消、可見結果及GUI狀態；
-不是重新測量準確率或要求使用者替已知失敗背書。手測接受及merge仍需各自明示批准。
-此為本輪已知限制的交付例外，不是未來版本略過新缺陷或必要工程gate的通用授權。
-
-#### 原可靠基線gate與歷史證據
-
-2026-09-28 使用者批准完整單輪操作基線：缺值需說明缺項並請完整重述，不保存／合併
-跨輪草稿。此節取代舊五欄提案、draft admission 與七條 continuation 的 active gate；
-不是把失敗標為成功。正式模型回覆契約由 [Agent target](../target/agent.md) 擁有。
-
-2026-09-28後續使用者明確將本輪驗收限於tool-call正確性，不審回答品質。以下第3項依
-此授權更新：歷史完整回答語意成績與raw證據保留原判定；不把它們改標為模型全對。
-版本v17報告仍保留原content screening／semantic-review欄位與claim，不能把其總分直接
-重標為純tool-call準確率；以同份capture的獨立tool-decision覆核說明當前範圍。
+歷史 81 題包含七個已移除的跨輪需求，應保留原始分母與失敗。2026-09-29 的 Development 例外只適用當時版本；2026-10-10 多物件修復試驗因雙操作被修成單一動作而撤回。歷史 artifact、評分方式、適用版本、原始失敗及批准範圍均可由[定版驗證紀錄](https://github.com/hxin-an/XBrainLab/blob/f20ed706129a3cbd956d88c559e446aa82add399/docs/validation/README.md#historical-assistant-baseline-evidence)核對。現行模型契約見 [Agent target](../target/agent.md)。
 
 候選須在同一 clean/explained exact source 閉合以下證據：
 
@@ -332,7 +281,7 @@ Windows手測。模型與native原始證據仍綁定原source；僅文件變動�
    數值由模型解析並驗schema／range，不要求原句阿拉伯數字membership；方法來源仍驗當輪原文。
    缺值後只給裸數字不能沿用舊值；完整重述須能經真 Command 執行。Mock 生成不證明模型理解。
 2. `run_stable_assistant_model_eval.py` v17 預設固定 20 題，題目／oracle 由
-   `scripts/dev/stable_assistant_single_turn_cases_v1.json` 與程式內固定 SHA 擁有：
+   `scripts/validation/stable_assistant_single_turn_cases_v1.json` 與程式內固定 SHA 擁有：
    五種 direct 操作各完整／缺值／否定，共 15；兩種 GUI 開窗；兩個說明；E01 7–30 Hz。
    每題允許產品既有的一次格式修復，修復後模型選擇與參數須 20/20；first raw 另報，
    不回填分數。語意選錯不是格式錯誤，不追加 semantic retry；Host 擋錯也不能救模型分數。
@@ -421,31 +370,31 @@ transport不建立或載入Granite。JSON profile是executable step sequence aut
 Response Presentation：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/response-presentation.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/response-presentation.json
 ```
 
 Contract Failures：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/contract-failures.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/contract-failures.json
 ```
 
 GUI Cancellation Recovery：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/gui-cancellation.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/gui-cancellation.json
 ```
 
 Complete Workflow：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/complete-workflow.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/complete-workflow.json
 ```
 
 Lifecycle / Routing：
 
 ```bash
-poetry run python run.py --tool-debug scripts/dev/agent_tool_walkthrough/lifecycle-routing.json
+poetry run python run.py --tool-debug scripts/validation/agent_tool_walkthrough/lifecycle-routing.json
 ```
 
 開啟XBrainLab Assistant後，每次只送出目前step一次。Dialog、confirmation、navigation或

@@ -6,21 +6,26 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.moabb_user_journeys.cli import build_parser
-from scripts.dev.moabb_user_journeys.registry import load_registry
-from scripts.dev.moabb_user_journeys.storage import (
+from scripts.validation.moabb_user_journeys.cli import build_parser
+from scripts.validation.moabb_user_journeys.registry import load_registry
+from scripts.validation.moabb_user_journeys.storage import (
     build_plan,
     load_validated_plan,
+    validate_cached_file,
     validate_plan_cache,
     write_json_atomic,
 )
 
 
-def test_plan_is_no_download_serial_and_below_cap() -> None:
+def test_plan_is_no_download_serial_and_below_cap(tmp_path, monkeypatch) -> None:
     registry = load_registry()
+    monkeypatch.setattr(
+        "scripts.validation.moabb_user_journeys.storage.REPO_ROOT", tmp_path
+    )
 
     plan = build_plan(registry)
 
+    assert list(tmp_path.iterdir()) == []
     assert plan["validated"] is True
     assert plan["serial_downloads"] is True
     assert plan["expected_download_bytes"] == 979_833_042
@@ -113,3 +118,38 @@ def test_one_time_fetch_command_is_not_available() -> None:
 
     assert exc.value.code == 2
     assert "fetch" not in parser.format_help()
+
+
+@pytest.mark.parametrize("algorithm", ["md5", "sha256"])
+def test_published_file_digest_matches_the_bytes_that_passed_source_verification(
+    recording_replaced_on_read, algorithm
+):
+    cached, original, _replacement = recording_replaced_on_read()
+    checked = validate_cached_file(
+        {
+            "cache_path": str(cached),
+            "url": "fixture",
+            "size_bytes": len(original),
+            "checksum": {
+                "algorithm": algorithm,
+                "value": hashlib.new(algorithm, original).hexdigest(),
+            },
+        }
+    )
+    assert checked["sha256"] == hashlib.sha256(original).hexdigest()
+
+
+def test_source_size_must_match_the_bytes_that_were_hashed(recording_replaced_on_read):
+    cached, original, replacement = recording_replaced_on_read(1, b"other bytes")
+    with pytest.raises(ValueError, match="Cached size mismatch"):
+        validate_cached_file(
+            {
+                "cache_path": str(cached),
+                "url": "fixture",
+                "size_bytes": len(original),
+                "checksum": {
+                    "algorithm": "sha256",
+                    "value": hashlib.sha256(replacement).hexdigest(),
+                },
+            }
+        )

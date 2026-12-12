@@ -44,39 +44,55 @@ def _run_import_probe(code: str) -> str:
     }
     result = subprocess.run(  # noqa: S603 - subprocess isolates import side effects.
         [sys.executable, "-c", textwrap.dedent(code)],
-        check=True,
+        check=False,
         capture_output=True,
         env=env,
         text=True,
         timeout=60,
     )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     return result.stdout
 
 
-def _bad_roots_literal() -> str:
-    return repr(_BAD_DATASET_IMPORT_ROOTS)
+def loaded_bad_modules(*, standalone_panel: bool = False) -> list[str]:
+    """Allow the relocated state owners, while rejecting their heavy siblings."""
+    allowed = {
+        "XBrainLab.backend.dataset",
+        "XBrainLab.backend.dataset.state",
+        "XBrainLab.backend.preprocessor",
+        "XBrainLab.backend.preprocessor.state",
+        "XBrainLab.backend.training",
+        "XBrainLab.backend.training.input_contract",
+        "XBrainLab.backend.training.state",
+        "XBrainLab.backend.training.manager",
+        "XBrainLab.backend.training.lifecycle",
+    }
+    roots = set(_BAD_DATASET_IMPORT_ROOTS)
+    if not standalone_panel:
+        roots.difference_update(
+            {
+                "XBrainLab.backend.application.service",
+                "XBrainLab.backend.application.runtime",
+                "XBrainLab.backend.application.preprocess_service",
+                "XBrainLab.backend.controller",
+            }
+        )
+    return sorted(
+        module
+        for module in sys.modules
+        if module not in allowed
+        and any(module == root or module.startswith(root + ".") for root in roots)
+    )
 
 
 def test_dataset_panel_import_and_empty_creation_do_not_load_heavy_stacks() -> None:
     """The Dataset page shell must not import dialogs/training/data IO stacks."""
     output = _run_import_probe(
-        f"""
-        import sys
-
-        bad_roots = {_bad_roots_literal()}
-
-        def loaded_bad_modules():
-            return sorted(
-                module
-                for module in sys.modules
-                if any(
-                    module == root or module.startswith(root + ".")
-                    for root in bad_roots
-                )
-            )
+        """
+        from tests.unit.ui.dataset.test_import_latency import loaded_bad_modules
 
         import XBrainLab.ui.panels.dataset.panel
-        assert not loaded_bad_modules(), ("after import", loaded_bad_modules())
+        assert not loaded_bad_modules(standalone_panel=True), ("after import", loaded_bad_modules(standalone_panel=True))
 
         from PyQt6.QtWidgets import QApplication
         from XBrainLab.ui.panels.dataset.panel import DatasetPanel
@@ -85,7 +101,7 @@ def test_dataset_panel_import_and_empty_creation_do_not_load_heavy_stacks() -> N
         panel = DatasetPanel(parent=None)
         panel.show()
         app.processEvents()
-        assert not loaded_bad_modules(), ("after creation", loaded_bad_modules())
+        assert not loaded_bad_modules(standalone_panel=True), ("after creation", loaded_bad_modules(standalone_panel=True))
         print("PASS")
         """,
     )
@@ -144,7 +160,7 @@ def test_application_errors_import_does_not_load_label_data_stack() -> None:
             "numpy",
             "mne",
             "XBrainLab.backend.load_data",
-            "XBrainLab.backend.services.label_import_service",
+            "XBrainLab.backend.load_data.label_import",
         )
         loaded = sorted(
             module
@@ -171,39 +187,7 @@ def test_main_window_dataset_first_open_does_not_load_training_or_dialog_stack()
 
         from PyQt6.QtWidgets import QApplication
 
-        bad_roots = (
-            "torch",
-            "sklearn",
-            "mne",
-            "matplotlib",
-            "numpy",
-            "pandas",
-            "pyvista",
-            "pyvistaqt",
-            "vtk",
-            "scipy",
-            "XBrainLab.backend.load_data",
-            "XBrainLab.backend.preprocessor",
-            "XBrainLab.backend.application.training_service",
-            "XBrainLab.backend.application.analysis_service",
-            "XBrainLab.backend.application.dataset_generation_service",
-            "XBrainLab.backend.application.data_interpretation_service",
-            "XBrainLab.backend.training",
-            "XBrainLab.backend.model_base",
-            "XBrainLab.backend.visualization",
-            "XBrainLab.backend.dataset",
-            "XBrainLab.ui.dialogs.dataset",
-        )
-
-        def loaded_bad_modules():
-            return sorted(
-                module
-                for module in sys.modules
-                if any(
-                    module == root or module.startswith(root + ".")
-                    for root in bad_roots
-                )
-            )
+        from tests.unit.ui.dataset.test_import_latency import loaded_bad_modules
 
         assert not loaded_bad_modules(), ("after QApplication import", loaded_bad_modules())
 
@@ -247,39 +231,7 @@ def test_main_window_default_startup_prepares_dataset_without_heavy_stacks() -> 
 
         from PyQt6.QtWidgets import QApplication
 
-        bad_roots = (
-            "torch",
-            "sklearn",
-            "mne",
-            "matplotlib",
-            "numpy",
-            "pandas",
-            "pyvista",
-            "pyvistaqt",
-            "vtk",
-            "scipy",
-            "XBrainLab.backend.load_data",
-            "XBrainLab.backend.preprocessor",
-            "XBrainLab.backend.application.training_service",
-            "XBrainLab.backend.application.analysis_service",
-            "XBrainLab.backend.application.dataset_generation_service",
-            "XBrainLab.backend.application.data_interpretation_service",
-            "XBrainLab.backend.training",
-            "XBrainLab.backend.model_base",
-            "XBrainLab.backend.visualization",
-            "XBrainLab.backend.dataset",
-            "XBrainLab.ui.dialogs.dataset",
-        )
-
-        def loaded_bad_modules():
-            return sorted(
-                module
-                for module in sys.modules
-                if any(
-                    module == root or module.startswith(root + ".")
-                    for root in bad_roots
-                )
-            )
+        from tests.unit.ui.dataset.test_import_latency import loaded_bad_modules
 
         from XBrainLab.backend.study import Study
         from XBrainLab.ui.main_window import MainWindow

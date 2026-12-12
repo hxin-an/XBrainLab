@@ -9,43 +9,39 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, NoReturn, cast
 
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
-    SplitByType,
-    SplitUnit,
-    TrainingType,
-    ValSplitByType,
+from XBrainLab.backend.splitting.audit import (
     audit_dataset_splits,
-)
-from XBrainLab.backend.dataset.split_audit import (
     blocking_split_audit_issues,
     materialization_digest,
     split_preview_rows,
     split_protocols_for_config,
 )
-from XBrainLab.backend.exceptions import StaleTrainingPipelineMutationError
-from XBrainLab.backend.training_state_contract import TrainingPipelineMutationBoundary
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
+    SplitByType,
+    SplitUnit,
+    TrainingType,
+    ValSplitByType,
+)
+from XBrainLab.backend.training.state import TrainingPipelineMutationBoundary
 from XBrainLab.backend.utils.logger import logger
 
+from ..splitting.specification import DatasetSplitSpecification
 from .commands import (
     ClearDatasetsCommand,
     Command,
     SaveDatasetSplitCommand,
 )
-from .dataset_split_preview import (
-    DatasetSplitPreviewReceipt,
-    DatasetSplitSpecification,
-)
+from .dataset_split_preview import DatasetSplitPreviewReceipt
 from .errors import ApplicationError, PreconditionError, map_exception
 from .pipeline_transaction import (
     DatasetPublicationSnapshot,
     PipelineStateTransaction,
 )
-from .results import ErrorType
-from .state import DatasetSplitLifecycle
+from .results import ErrorType, HandlerResult
+from .state import DatasetSplitLifecycle, DatasetStateSnapshot
+from .training_runtime import is_stale_pipeline_boundary_error
 
-HandlerResult = str | tuple[str, dict[str, Any]]
 _UNOBSERVED_EPOCH = object()
 _MAX_FAILED_AUDIT_ISSUES = 20
 _MAX_FAILED_AUDIT_INDICES = 10
@@ -178,7 +174,6 @@ class DatasetGenerationCommandService:
         ):
             self._prepared_candidate = None
         self._last_split_attempt = {}
-        self._notify_dataset_generation()
         return (
             "Data splitting specification saved.",
             {
@@ -254,27 +249,12 @@ class DatasetGenerationCommandService:
             if replacement_required
             else _DatasetReplacementMode.CREATE
         )
-        speculative_snapshot = self._pipeline_transaction.capture()
         candidate_publication: DatasetPublicationSnapshot | None = None
         self._materializing_key = (epoch_revision, saved.fingerprint)
         try:
             config = saved.specification.to_config()
             generator = self.study.get_datasets_generator(config)
             datasets = self._prepare_datasets(generator)
-            expected_digest = str(
-                saved.preview_summary.get("materialization_digest") or ""
-            )
-            actual_digest = materialization_digest(datasets)
-            if expected_digest and expected_digest != actual_digest:
-                raise PreconditionError(  # noqa: TRY301
-                    "Dataset split materialization differs from its reviewed preview. "
-                    "Review the split again before training.",
-                    diagnostics={
-                        "expected_materialization_digest": expected_digest,
-                        "actual_materialization_digest": actual_digest,
-                        "state_preserved": True,
-                    },
-                )
             protocols = split_protocols_for_config(config)
             protocol = protocols["test"]
             self._require_preview_evidence_matches(
@@ -287,15 +267,11 @@ class DatasetGenerationCommandService:
                 protocol=protocol,
                 protocols=protocols,
             )
-            required_empty_splits = {"train", "test"}
-            if saved.specification.val_splitters:
-                required_empty_splits.add("validation")
             blocking_issues = blocking_split_audit_issues(
-                audit,
-                required_empty_splits=required_empty_splits,
+                audit, validation_enabled=bool(saved.specification.val_splitters)
             )
             candidate_publication = replace(
-                self._pipeline_transaction.capture_dataset_publication(),
+                previous_publication,
                 datasets=tuple(datasets),
                 dataset_generator=generator,
             )
@@ -308,7 +284,6 @@ class DatasetGenerationCommandService:
             )
         finally:
             self._materializing_key = None
-            self._pipeline_transaction.restore(speculative_snapshot)
 
         if blocking_issues:
             bounded_audit = self._bounded_audit(audit)
@@ -428,7 +403,7 @@ class DatasetGenerationCommandService:
             )
         except Exception as exc:
             rollback_errors: list[str] = []
-            stale_boundary = self._is_stale_pipeline_boundary_error(exc)
+            stale_boundary = is_stale_pipeline_boundary_error(exc)
             if not stale_boundary:
                 try:
                     self._pipeline_transaction.restore_training_startup_snapshot(
@@ -483,21 +458,11 @@ class DatasetGenerationCommandService:
         )
         self._prepared_candidate = None
         self._last_split_attempt = {}
-        self._notify_dataset_generation()
         return self._preparation_diagnostics(
             candidate,
             materialized=True,
             cache_reused=False,
             trainer_retired=trainer_retired,
-        )
-
-    @staticmethod
-    def _is_stale_pipeline_boundary_error(exc: Exception) -> bool:
-        if isinstance(exc, StaleTrainingPipelineMutationError):
-            return True
-        return bool(
-            isinstance(exc, PreconditionError)
-            and exc.diagnostics.get("code") == "training_pipeline_boundary_changed"
         )
 
     def discard_prepared_split(self) -> bool:
@@ -526,7 +491,6 @@ class DatasetGenerationCommandService:
         self._prepared_candidate = None
         self._materializing_key = None
         self._last_split_attempt = {}
-        self._notify_dataset_generation()
 
     def handle_clear_datasets(self, command: Command) -> HandlerResult:
         if not isinstance(command, ClearDatasetsCommand):
@@ -591,21 +555,9 @@ class DatasetGenerationCommandService:
             "split_summary": deepcopy(candidate.summary),
         }
 
-    def _notify_dataset_generation(self) -> None:
-        notify = getattr(self.training, "notify", None)
-        if not callable(notify):
-            return
-        try:
-            notify("config_changed")
-        except Exception:
-            logger.debug("Dataset generation notification failed", exc_info=True)
-
     @staticmethod
     def _prepare_datasets(generator: Any) -> list[Any]:
-        prepare_result = getattr(generator, "prepare_result", None)
-        if not callable(prepare_result):
-            raise RuntimeError("Dataset generator cannot prepare a speculative result.")
-        prepared = prepare_result()
+        prepared = generator.generate()
         if not isinstance(prepared, list):
             raise RuntimeError("Dataset generator returned an invalid prepared result.")
         return list(prepared)
@@ -650,22 +602,14 @@ class DatasetGenerationCommandService:
             return {}
         return deepcopy(active.summary)
 
-    def dataset_split_state(self, datasets: list[Any]) -> dict[str, Any]:
+    def dataset_split_state(self, datasets: list[Any]) -> DatasetStateSnapshot:
         """Return detached saved/materialized state for ApplicationService snapshots."""
         epoch_revision = self._observe_epoch()
         saved = self._saved_split
         if saved is None or saved.epoch_revision != epoch_revision:
-            return {
-                "split_spec_saved": False,
-                "split_specification": {},
-                "split_specification_fingerprint": None,
-                "split_epoch_revision": None,
-                "split_preview_summary": {},
-                "split_lifecycle": DatasetSplitLifecycle.UNCONFIGURED,
-                "split_materialized": False,
-                "active_split_summary": self.active_split_summary(datasets),
-                "last_split_attempt": {},
-            }
+            return DatasetStateSnapshot(
+                active_split_summary=self.active_split_summary(datasets)
+            )
         materialized = self._active_matches(
             fingerprint=saved.fingerprint,
             epoch_revision=saved.epoch_revision,
@@ -678,17 +622,17 @@ class DatasetGenerationCommandService:
             lifecycle = DatasetSplitLifecycle.FAILED
         elif materialized:
             lifecycle = DatasetSplitLifecycle.VERIFIED
-        return {
-            "split_spec_saved": True,
-            "split_specification": saved.specification.to_payload(),
-            "split_specification_fingerprint": saved.fingerprint,
-            "split_epoch_revision": saved.epoch_revision,
-            "split_preview_summary": deepcopy(saved.preview_summary),
-            "split_lifecycle": lifecycle,
-            "split_materialized": materialized,
-            "active_split_summary": self.active_split_summary(datasets),
-            "last_split_attempt": deepcopy(self._last_split_attempt),
-        }
+        return DatasetStateSnapshot(
+            split_spec_saved=True,
+            split_specification=saved.specification.to_payload(),
+            split_specification_fingerprint=saved.fingerprint,
+            split_epoch_revision=saved.epoch_revision,
+            split_preview_summary=deepcopy(saved.preview_summary),
+            split_lifecycle=lifecycle,
+            split_materialized=materialized,
+            active_split_summary=self.active_split_summary(datasets),
+            last_split_attempt=deepcopy(self._last_split_attempt),
+        )
 
     def _specification_from_command(
         self,
@@ -736,7 +680,7 @@ class DatasetGenerationCommandService:
                 "Dataset split preview receipt lacks a canonical materialization "
                 "digest. Review the split again."
             )
-        return deepcopy(receipt.summary_payload())
+        return receipt.summary_payload()
 
     def _observe_epoch(self) -> int:
         epoch = getattr(getattr(self.study, "data_manager", None), "epoch_data", None)
@@ -918,17 +862,26 @@ class DatasetGenerationCommandService:
         datasets: list[Any],
         config: DataSplittingConfig,
     ) -> None:
+        expected_digest = preview_summary.get("materialization_digest")
+        if expected_digest:
+            actual_digest = materialization_digest(datasets)
+            if expected_digest != actual_digest:
+                raise PreconditionError(
+                    "Dataset split materialization differs from its reviewed preview. "
+                    "Review the split again before training.",
+                    diagnostics={
+                        "expected_materialization_digest": expected_digest,
+                        "actual_materialization_digest": actual_digest,
+                        "state_preserved": True,
+                    },
+                )
         expected_rows = preview_summary.get("rows")
         if not expected_rows:
             return
-        test_rule = next(rule for rule in config.test_splitter_list if rule.is_option)
-        validation_rule = next(
-            (rule for rule in config.val_splitter_list if rule.is_option), None
-        )
         actual_rows = split_preview_rows(
             datasets,
-            test_rule=test_rule,
-            validation_rule=validation_rule,
+            test_rule=config.test_rule,
+            validation_rule=config.validation_rule,
         )
         actual_summary = {
             "total_count": len(actual_rows),

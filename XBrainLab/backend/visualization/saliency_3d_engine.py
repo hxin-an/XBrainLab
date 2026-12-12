@@ -11,10 +11,11 @@ import numpy as np
 import pyvista as pv
 
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
+from XBrainLab.backend.saliency.methods import has_saliency_data
 from XBrainLab.backend.utils.logger import logger
 
 from .base import SaliencyClassIdentity, resolve_saliency_class_identities
-from .saliency_semantics import saliency_color_scale
+from .saliency_semantics import mean_saliency_over_trials, saliency_color_scale
 
 
 @dataclass(frozen=True)
@@ -194,11 +195,13 @@ class Saliency3DEngine:
             scaling = np.ones(3) * self.mesh_scale_scalar
             head_scaled = cast(
                 pv.PolyData,
-                head_mesh.copy().scale(scaling, inplace=False),
+                head_mesh.scale(scaling, inplace=False),
             )
             brain_scaled = cast(
                 pv.PolyData,
-                brain_mesh.copy().scale(scaling * 0.001, inplace=False).triangulate(),
+                brain_mesh.scale(scaling * 0.001, inplace=False).triangulate(
+                    inplace=True
+                ),
             )
             assets = _StaticMeshAssets(
                 head_mesh=head_mesh,
@@ -211,18 +214,6 @@ class Saliency3DEngine:
                 self._mesh_cache.popitem(last=False)
             logger.info("3D Models loaded successfully.")
             return assets
-
-    @classmethod
-    def _clear_mesh_cache(cls) -> None:
-        """Release process-local static mesh references (used by lifecycle tests)."""
-        with cls._mesh_cache_lock:
-            cls._mesh_cache.clear()
-
-    @classmethod
-    def _clear_interpolation_cache(cls) -> None:
-        """Release process-local interpolation arrays (used by lifecycle tests)."""
-        with cls._interpolation_cache_lock:
-            cls._interpolation_cache.clear()
 
     def process_data(
         self,
@@ -268,17 +259,13 @@ class Saliency3DEngine:
             class_items=render_data.class_map,
         )
         saliency_raw = np.asarray(saliency_store[label_key])
-        if not self._has_saliency_data(saliency_raw):
+        if not has_saliency_data(saliency_raw):
             raise KeyError(
                 "No saliency samples are available for EEG event "
                 f"{selected_event_name!r}. Select another trained class or "
                 "regenerate saliency after training.",
             )
-        if absolute:
-            saliency_raw = np.abs(saliency_raw)
-        # Preserve the previous float64 accumulator without first duplicating
-        # the complete epoch tensor as float64.
-        saliency = saliency_raw.mean(axis=0, dtype=np.float64)
+        saliency = mean_saliency_over_trials(saliency_raw, absolute=absolute)
 
         ch_pos = render_data.get_montage_position()
         electrode = render_data.get_channel_names()
@@ -350,7 +337,6 @@ class Saliency3DEngine:
 
         if self.head_mesh is None or self.brain_mesh is None:
             raise RuntimeError("Meshes not loaded")
-        self._ensure_scaled_meshes()
         self.saliency_cap = cast(
             pv.PolyData,
             channel_convex_hull(self.pos_on_3d).scale(
@@ -365,22 +351,6 @@ class Saliency3DEngine:
         self._prepare_interpolation_weights(neighbor=3)
 
         return self.saliency.shape[0]  # Number of channels
-
-    def _ensure_scaled_meshes(self) -> None:
-        """Prepare static meshes when tests or callers inject uncached assets."""
-        scaling = np.ones(3) * self.mesh_scale_scalar
-        if self.head_scaled is None:
-            if self.head_mesh is None:
-                raise RuntimeError("Head mesh not loaded")
-            self.head_scaled = self.head_mesh.copy().scale(scaling, inplace=False)
-        if self.brain_scaled is None:
-            if self.brain_mesh is None:
-                raise RuntimeError("Brain mesh not loaded")
-            self.brain_scaled = (
-                self.brain_mesh.copy()
-                .scale(scaling * 0.001, inplace=False)
-                .triangulate()
-            )
 
     @staticmethod
     def _build_time_axis_seconds(epoch_data, *, sample_count: int) -> np.ndarray:
@@ -474,7 +444,7 @@ class Saliency3DEngine:
             )
         if matches:
             resolved_key = matches[0].saliency_key
-            if Saliency3DEngine._has_saliency_data(saliency_store[resolved_key]):
+            if has_saliency_data(saliency_store[resolved_key]):
                 return resolved_key
             raise KeyError(
                 f"No saliency for selected class {selected_event_name!r}. "
@@ -510,13 +480,6 @@ class Saliency3DEngine:
             return list(range(len(saliency_store)))
         except TypeError:
             return []
-
-    @staticmethod
-    def _has_saliency_data(value) -> bool:
-        try:
-            return len(value) > 0
-        except TypeError:
-            return False
 
     def update_scalars(self, sample_index, neighbor=3):
         """Update scalar values on the saliency cap for a given time point.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from PyQt6.QtWidgets import (
     QFrame,
@@ -11,22 +11,18 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-if TYPE_CHECKING:
-    from XBrainLab.ui.dialogs.dataset.wizard_host_protocol import (
-        DataImportWizardStepHostProtocol,
-    )
-else:
-
-    class DataImportWizardStepHostProtocol:
-        pass
+from XBrainLab.backend.event_semantics import (
+    event_code_sort_key,
+    internal_event_code_from_row,
+)
+from XBrainLab.ui.dialogs.dataset.wizard_state import WizardStepHost
 
 
-class InternalEventStepMixin(DataImportWizardStepHostProtocol):
+class InternalEventStepMixin(WizardStepHost):
     """Render and model helpers for labels stored inside EEG files."""
 
     _NO_SOURCE_EVIDENCE = "No source evidence was provided by the import preview."
@@ -39,7 +35,6 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         self._event_detail_widgets.append(group_title)
 
         candidate_rows = self._internal_candidate_label_event_rows()
-        not_used_rows = self._internal_not_used_event_rows()
 
         summary = QLabel(self._internal_event_summary_text())
         summary.setObjectName("DataImportInternalSummaryLine")
@@ -143,15 +138,13 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             if column == 5:
                 self._register_match_advanced_widget(label)
 
-        item_by_code = {code: item for item, code, _original in self._class_map_items}
         for row_index, row in enumerate(rows, start=1):
             code = str(row.get("code") or "").strip()
             self._grid_text(grid, row_index, 0, code, primary=True)
             self._grid_text(grid, row_index, 1, "Training class")
             self._grid_text(grid, row_index, 2, str(row.get("coverage") or ""))
-            item = item_by_code.get(code)
-            if item is not None:
-                selector = self._clone_class_map_selector(item, table)
+            if code in self._original_class_names:
+                selector = self._class_name_editor(code, table)
                 selector.setMinimumHeight(28)
                 grid.addWidget(selector, row_index, 3)
             else:
@@ -291,21 +284,13 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         code = str(code).strip()
         if not code:
             return
-        self._remember_internal_class_name_edits()
+        self._internal_class_name_edits.update(self._current_class_names())
         self._internal_event_user_roles[code] = role
         self._refresh_event_detail_view()
         if hasattr(self, "event_group"):
             self.event_group.setVisible(True)
-        if hasattr(self, "rule_status_label"):
-            self.rule_status_label.setText(self._label_rule_status_text())
         self._sync_apply_state()
         self._sync_scroll_policy()
-
-    def _remember_internal_class_name_edits(self) -> None:
-        for tree_item, code, _original in self._class_map_items:
-            value = self._class_map_item_text(tree_item).strip()
-            if value:
-                self._internal_class_name_edits[code] = value
 
     def _internal_event_selection_preview_text(
         self,
@@ -395,28 +380,12 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         return self._is_bids_source() and bool(self._bids_event_carriers())
 
     def _bids_event_carriers(self) -> list[dict[str, Any]]:
-        carriers: list[dict[str, Any]] = []
-        preview_carriers = self.preview.get("label_carrier_preview") or []
-        if isinstance(preview_carriers, list):
-            carriers.extend(
-                dict(item)
-                for item in preview_carriers
-                if isinstance(item, dict)
-                and str(item.get("format") or "") == "BIDS events"
-            )
-        carriers.extend(
-            dict(original)
-            for _item, original in self._label_carrier_items
-            if str(original.get("format") or "") == "BIDS events"
-        )
-        unique: dict[str, dict[str, Any]] = {}
-        for carrier in carriers:
-            key = str(carrier.get("path") or carrier.get("name") or "").strip()
-            if key and self._is_label_carrier_excluded(key):
-                continue
-            if key and key not in unique:
-                unique[key] = carrier
-        return list(unique.values())
+        return [
+            row
+            for row in self._label_sources.visible_carriers()
+            if row.get("format") == "BIDS events"
+            and (row.get("path") or row.get("name"))
+        ]
 
     def _event_rules_table(
         self,
@@ -472,7 +441,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
                 "Use Refresh label preview to read events from the selected EEG "
                 "files, then confirm which events become training labels."
             )
-        if self._event_role_items or self._class_map_items:
+        if self._event_role_items or self._original_class_names:
             return (
                 "Detected event or class information inside the EEG import preview. "
                 "Use the confirmation rows below to keep the choices and names clear."
@@ -485,7 +454,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
 
     def _internal_event_summary_text(self) -> str:
         payload = self._internal_event_preview_payload()
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         parts = [
             f"{file_count} EEG file(s) selected"
             if file_count
@@ -496,7 +465,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             parts.append(pattern_status)
         elif self._internal_candidate_label_event_rows():
             parts.append("Event pattern ready for review")
-        elif self._event_role_items or self._class_map_items:
+        elif self._event_role_items or self._original_class_names:
             parts.append("Internal event information available")
         else:
             parts.append("No internal label events detected yet")
@@ -506,30 +475,21 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
 
     def _internal_candidate_label_event_rows(self) -> list[dict[str, str]]:
         payload = self._internal_event_preview_payload()
-        raw_rows = payload.get("candidate_label_events") or payload.get(
-            "candidate_events"
-        )
         rows: list[dict[str, str]] = []
-        if isinstance(raw_rows, list):
-            for raw in raw_rows:
-                if not isinstance(raw, dict):
-                    continue
-                code = self._internal_event_code_from_row(raw)
-                if not code:
-                    continue
-                if self._internal_event_user_roles.get(code) == "not a label":
-                    continue
-                rows.append(
-                    {
-                        "code": code,
-                        "use_as": str(raw.get("use_as") or "Class label"),
-                        "coverage": self._event_coverage_text(raw),
-                        "class_name": self._internal_event_class_name(raw, payload),
-                        "evidence": self._event_evidence_text(raw),
-                    }
-                )
-        for row in self._base_not_used_event_rows():
-            code = str(row.get("code") or "").strip()
+        for code, raw in self._preview_event_rows(payload, candidates=True):
+            if self._internal_event_user_roles.get(code) == "not a label":
+                continue
+            rows.append(
+                {
+                    "code": code,
+                    "use_as": str(raw.get("use_as") or "Class label"),
+                    "coverage": self._event_coverage_text(raw),
+                    "class_name": self._internal_event_class_name(code, raw, payload),
+                    "evidence": self._event_evidence_text(raw),
+                }
+            )
+        for row in self._base_not_used_event_rows(payload):
+            code = row["code"]
             if self._internal_event_user_roles.get(code) != "class label":
                 continue
             rows.append(
@@ -564,103 +524,70 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         return []
 
     def _internal_not_used_event_rows(self) -> list[dict[str, str]]:
-        rows = []
-        for row in self._base_not_used_event_rows():
-            code = str(row.get("code") or "").strip()
-            if self._internal_event_user_roles.get(code) == "class label":
-                continue
-            rows.append(row)
-        for row in self._base_candidate_label_event_rows():
-            code = str(row.get("code") or "").strip()
-            if self._internal_event_user_roles.get(code) != "not a label":
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "use_as": "Not used",
-                    "reason": "Changed by user",
-                    "coverage": str(row.get("coverage") or ""),
-                }
-            )
+        payload = self._internal_event_preview_payload()
+        rows = [
+            row
+            for row in self._base_not_used_event_rows(payload)
+            if self._internal_event_user_roles.get(row["code"]) != "class label"
+        ]
+        for code, raw in self._preview_event_rows(payload, candidates=True):
+            if self._internal_event_user_roles.get(code) == "not a label":
+                rows.append(
+                    {
+                        "code": code,
+                        "use_as": "Not used",
+                        "reason": "Changed by user",
+                        "coverage": self._event_coverage_text(raw),
+                    }
+                )
         return sorted(rows, key=self._event_code_sort_key)
 
     @staticmethod
     def _event_code_sort_key(item: dict[str, str]) -> tuple[int, int | str]:
         code = str(item.get("code") or "").strip()
-        return (0, int(code)) if code.isdigit() else (1, code.casefold())
+        return event_code_sort_key(code)
 
-    def _base_candidate_label_event_rows(self) -> list[dict[str, str]]:
-        payload = self._internal_event_preview_payload()
-        raw_rows = payload.get("candidate_label_events") or payload.get(
-            "candidate_events"
-        )
-        rows: list[dict[str, str]] = []
-        if not isinstance(raw_rows, list):
-            return rows
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
-            code = self._internal_event_code_from_row(raw)
-            if not code:
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "coverage": self._event_coverage_text(raw),
-                }
+    @staticmethod
+    def _preview_event_rows(
+        payload: dict[str, Any], *, candidates: bool
+    ) -> Iterable[tuple[str, dict[str, Any]]]:
+        """Use the same source codes for both sides of a role change."""
+        if candidates:
+            rows = payload.get("candidate_label_events") or payload.get(
+                "candidate_events"
             )
-        return rows
+        else:
+            rows = (
+                payload.get("not_used_events")
+                or payload.get("non_label_events")
+                or payload.get("excluded_events")
+            )
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            if isinstance(row, dict):
+                code = internal_event_code_from_row(row)
+                if code:
+                    yield code, row
 
-    def _base_not_used_event_rows(self) -> list[dict[str, str]]:
-        payload = self._internal_event_preview_payload()
-        raw_rows = (
-            payload.get("not_used_events")
-            or payload.get("non_label_events")
-            or payload.get("excluded_events")
-            or []
-        )
-        rows: list[dict[str, str]] = []
-        if not isinstance(raw_rows, list):
-            return rows
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
-            code = self._internal_event_code_from_row(raw)
-            if not code:
-                continue
-            rows.append(
-                {
-                    "code": code,
-                    "use_as": str(raw.get("use_as") or raw.get("role") or "Ignore"),
-                    "reason": str(raw.get("reason") or raw.get("meaning") or ""),
-                    "coverage": self._event_coverage_text(raw),
-                }
-            )
-        return rows
+    def _base_not_used_event_rows(
+        self, payload: dict[str, Any]
+    ) -> list[dict[str, str]]:
+        return [
+            {
+                "code": code,
+                "use_as": str(raw.get("use_as") or raw.get("role") or "Ignore"),
+                "reason": str(raw.get("reason") or raw.get("meaning") or ""),
+                "coverage": self._event_coverage_text(raw),
+            }
+            for code, raw in self._preview_event_rows(payload, candidates=False)
+        ]
 
     def _internal_event_preview_payload(self) -> dict[str, Any]:
         payload = self.preview.get("internal_event_preview") or self.preview.get(
             "inside_eeg_events"
         )
         return dict(payload) if isinstance(payload, dict) else {}
-
-    @staticmethod
-    def _internal_event_code_from_row(row: dict[str, Any]) -> str:
-        for key in (
-            "event_code",
-            "original_event_code",
-            "original_code",
-            "original_label",
-            "value",
-            "raw_value",
-            "code",
-            "label",
-            "event_label",
-        ):
-            value = str(row.get(key) or "").strip()
-            if value:
-                return value
-        return ""
 
     def _event_coverage_text(self, row: dict[str, Any]) -> str:
         coverage = str(row.get("coverage") or "").strip()
@@ -669,7 +596,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             return f"{event_count} · {coverage}"
         if coverage:
             return coverage
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         present = row.get("present_files")
         total = row.get("total_files")
         if isinstance(present, int) and isinstance(total, int) and total > 0:
@@ -715,7 +642,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         rows = self._target_eeg_event_rows()
         choices: list[tuple[str, str]] = []
         for row in sorted(rows, key=self._target_event_sort_key):
-            code = self._internal_event_code_from_row(row)
+            code = internal_event_code_from_row(row)
             if not code:
                 continue
             count = self._event_count_text(row)
@@ -739,7 +666,7 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         if not target:
             return {}
         for row in self._target_eeg_event_rows():
-            if self._internal_event_code_from_row(row) == target:
+            if internal_event_code_from_row(row) == target:
                 return row
         return {}
 
@@ -756,18 +683,18 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
             rank = 3
         else:
             rank = 2
-        return (rank, self._internal_event_code_from_row(row).casefold())
+        return (rank, internal_event_code_from_row(row).casefold())
 
     def _default_event_coverage_text(self) -> str:
-        file_count = len(self._selected_eeg_file_names())
+        file_count = len(self._recording_keys)
         return f"{file_count}/{file_count} files" if file_count else ""
 
     def _internal_event_class_name(
         self,
+        code: str,
         row: dict[str, Any],
         payload: dict[str, Any],
     ) -> str:
-        code = self._internal_event_code_from_row(row)
         if code in self._internal_class_name_edits:
             return self._internal_class_name_edits[code]
         if payload.get("names_reliable") is False:
@@ -783,25 +710,14 @@ class InternalEventStepMixin(DataImportWizardStepHostProtocol):
         self,
         rows: list[dict[str, str]],
     ) -> None:
-        if self._class_map_items:
+        if self._original_class_names:
             return
         # Replacing the event tree destroys its embedded role selectors. Clear
         # the matching Python registries first so later review serialization
         # cannot retain deleted Qt wrappers.
         self._event_role_items.clear()
         self._event_role_widgets.clear()
-        self._class_map_widgets.clear()
         self.event_tree.clear()
-        staged_class_map = self._staged_class_map()
-        for row in rows:
-            code = str(row.get("code") or "").strip()
-            if not code:
-                continue
-            class_name = str(row.get("class_name") or "").strip()
-            tree_item = QTreeWidgetItem([code, "class name", class_name])
-            self._class_map_items.append((tree_item, code, class_name))
-            self.event_tree.addTopLevelItem(tree_item)
-            self._install_class_map_selector(
-                tree_item,
-                staged_class_map.get(code, class_name),
-            )
+        self._original_class_names.update(
+            (row["code"], str(row.get("class_name") or "").strip()) for row in rows
+        )

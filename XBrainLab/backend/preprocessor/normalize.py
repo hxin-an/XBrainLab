@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..application.owned_work import owned_work_checkpoint
-from ..load_data import Raw
 from .base import PreprocessBase
 
 NORMALIZATION_RUNTIME_KEY = "normalization"
@@ -98,6 +99,22 @@ class Normalize(PreprocessBase):
                 requested_on="epochs",
             ),
         )
+
+    @classmethod
+    def apply_pending_to_epochs(cls, recordings: list[Raw]) -> list[Raw]:
+        """Apply deferred normalization after epoch creation with cancellation."""
+        total = len(recordings)
+        for index, recording in enumerate(recordings):
+            owned_work_checkpoint(
+                "Applying queued EEG epoch normalization", completed=index, total=total
+            )
+            cls.apply_pending_epoch_normalization(recording)
+            owned_work_checkpoint(
+                "Applying queued EEG epoch normalization",
+                completed=index + 1,
+                total=total,
+            )
+        return recordings
 
     @classmethod
     def apply_pending_epoch_normalization(cls, preprocessed_data: Raw) -> bool:

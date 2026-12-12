@@ -277,8 +277,5 @@ class FilteringDialog(BaseDialog):
         self.params = (lower, upper, notch)
         super().accept()
 
-    def get_params(self):
-        return self.params
-
     def get_result(self):
-        return self.get_params()
+        return self.params

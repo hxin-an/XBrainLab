@@ -9,8 +9,8 @@ Select evidence proportional to the declared scope and claim.
 
 ## Authority
 
-Read `docs/validation/README.md` for applicable evidence. Reuse same-head CI checks/artifacts before
-running equivalent local work. Explicit full dossiers use `scripts/dev/handoff_gate_spec.py` through
+Read the [validation contract](../../../docs/validation/README.md). Reuse same-head CI evidence before
+running equivalent local work. Explicit full dossiers use the [registry](../../../scripts/dev/handoff_gate_spec.py) through
 the canonical manifest runner; do not invent a reduced full-dossier profile.
 
 ## Workflow
@@ -22,7 +22,7 @@ the canonical manifest runner; do not invent a reduced full-dossier profile.
    changed UI design/anomalies visually; unchanged screenshots do not require another model pass.
 5. Distinguish scope-complete work from checkpoint and handoff-ready; do not escalate one into the
    next evidence tier automatically. A checkpoint does not end authorized work; follow
-   `../../workflows/handoff-candidate.md` for CI tracking, real blockers and pre-merge notification.
+   [the handoff workflow](../../workflows/handoff-candidate.md) for CI, blockers and pre-merge notification.
 
 ## Interpretation
 

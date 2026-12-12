@@ -35,8 +35,9 @@ def ensure_command_allowed(
         if reasons:
             raise PreconditionError("; ".join(reasons))
     if (
-        capability.confirmation_required or capability.requires_confirmation
-    ) and getattr(command, "confirmed", False) is not True:
+        capability.requires_confirmation
+        and getattr(command, "confirmed", False) is not True
+    ):
         raise ConfirmationRequiredError(f"{name.value} requires confirmation.")
 
 

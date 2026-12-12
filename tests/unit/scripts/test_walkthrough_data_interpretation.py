@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QTableWidget,
+    QTableWidgetItem,
+    QWidget,
+)
+
+from scripts.validation.capture_human_like_product_walkthrough import (
+    RECIPE_ARTIFACT,
+    _redact_capture_source,
+    sanitize_path,
+    walkthrough_recipe_source,
+)
+from scripts.validation.human_like_walkthrough.data_interpretation import (
+    apply_review_choices,
+    pairing_rows,
+    review_summary_rows,
+    source_event_field_matches,
+    table_state,
+    tree_rows,
+    write_synthetic_raw_fif,
+)
+from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
+    DataInterpretationPreviewDialog,
+)
+
+
+def test_overlapping_captures_preserve_only_the_saved_recipes_inputs(tmp_path):
+    ready = Barrier(2, timeout=30)
+
+    def capture(label, keep_recipe):
+        with walkthrough_recipe_source(tmp_path / "capture") as source_dir:
+            eeg = write_synthetic_raw_fif(source_dir, (f"0.1\t0.2\t{label}",))
+            ready.wait()
+            assert (
+                (source_dir / "events.tsv").read_text().splitlines()[-1].endswith(label)
+            )
+            if keep_recipe:
+                (source_dir.parent / RECIPE_ARTIFACT).write_text(
+                    json.dumps({"source_path": str(eeg)})
+                )
+            return eeg
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        kept = pool.submit(capture, "left", True)
+        transient = pool.submit(capture, "right", False)
+        left, right = kept.result(), transient.result()
+    assert left.parent != right.parent
+    assert not right.parent.parent.exists()
+    recipe = json.loads((left.parent.parent / RECIPE_ARTIFACT).read_text())
+    assert Path(recipe["source_path"]).is_file()
+    assert (left.parent / "events.tsv").read_text().splitlines()[-1].endswith("left")
+
+
+def test_source_projection_preserves_artifact_paths_and_scrubs_nested_fixture_keys(
+    tmp_path,
+):
+    with walkthrough_recipe_source(tmp_path / "capture") as source_dir:
+        eeg = source_dir / "one_raw.fif"
+        screenshot = str(tmp_path / "capture" / "screen.png")
+        payload = {
+            "screenshots": {"screen": screenshot},
+            "review": {sanitize_path(str(eeg)): eeg.as_posix()},
+            "failure_reason": f"failed copying {source_dir.parent / 'recipe.tmp'} for {eeg}",
+        }
+        clean = _redact_capture_source(payload, source_dir)
+        assert clean["screenshots"]["screen"] == screenshot
+        assert source_dir.parent.name not in json.dumps(clean)
+        assert list(clean["review"].values()) == ["<walkthrough_source>/one_raw.fif"]
+        assert "<walkthrough_source>" in clean["failure_reason"]
+        assert "<walkthrough_recipe_bundle>" in clean["failure_reason"]
+
+
+@pytest.mark.parametrize("only_second_selected", [False, True])
+def test_apply_review_choices_only_changes_visible_matching_controls(
+    qtbot,
+    only_second_selected,
+) -> None:
+    dialog = DataInterpretationPreviewDialog(
+        parent=None,
+        scan_result={
+            "source_path": "/tmp/source",
+            "eeg_files": [
+                "/tmp/source/sub-01_task-mi_run-1_raw.fif",
+                "/tmp/source/sub-01_task-mi_run-2_raw.fif",
+            ],
+            "label_carriers": ["/tmp/source/events.tsv"],
+        },
+        preview={
+            **(
+                {"selected_eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"]}
+                if only_second_selected
+                else {}
+            ),
+            "event_roles": {"trial_type": "class label candidate"},
+        },
+        validation_decision={"decision": "needs_confirmation"},
+    )
+    qtbot.addWidget(dialog)
+
+    role_item = None
+    for index in range(dialog.event_tree.topLevelItemCount()):
+        item = dialog.event_tree.topLevelItem(index)
+        if item is not None and source_event_field_matches(item, "trial_type"):
+            role_item = item
+            break
+    assert role_item is not None
+    assert role_item.text(0) == "Trial type"
+    role_selector = dialog.event_tree.itemWidget(role_item, 2)
+    assert isinstance(role_selector, QComboBox)
+    assert role_selector.currentData() == "class label candidate"
+
+    apply_review_choices(dialog)
+
+    visible_selector = dialog._eeg_label_widgets["sub-01_task-mi_run-2_raw.fif"]
+    assert isinstance(visible_selector, QComboBox)
+    assert visible_selector.currentData() == "/tmp/source/events.tsv"
+    expected_rows = [["sub-01_task-mi_run-2_raw.fif", "events.tsv", "Needs setup"]]
+    if not only_second_selected:
+        expected_rows.insert(
+            0, ["sub-01_task-mi_run-1_raw.fif", "Choose label file", "Needs label"]
+        )
+    assert pairing_rows(dialog) == expected_rows
+    label_choice = dialog.get_result()["choices"]["label_carrier_choices"][
+        "/tmp/source/events.tsv"
+    ]
+    if only_second_selected:
+        assert "target_file" not in label_choice
+    else:
+        assert Path(label_choice["target_file"]).name == "sub-01_task-mi_run-2_raw.fif"
+    assert dialog.get_result()["choices"].get("selected_eeg_files") is None
+    replay_choices = apply_review_choices(dialog)
+    if only_second_selected:
+        assert replay_choices["selected_eeg_files"] == [
+            "/tmp/source/sub-01_task-mi_run-2_raw.fif"
+        ]
+    assert role_selector.currentData() == "class label candidate"
+    assert ["Trial type", "event use", "Class label candidate"] in tree_rows(
+        dialog.event_tree
+    )
+    assert dialog.get_result()["choices"].get("event_roles", {}) == {}
+
+
+def test_apply_review_choices_completes_observed_label_values(qtbot) -> None:
+    decisions = {
+        value: {
+            "role": "unknown",
+            "keep_event": None,
+            "use_as_class": None,
+            "suggested_name": name,
+            "decision": "unresolved",
+            "count": 3,
+        }
+        for value, name in (("left", "Left hand"), ("right", "Right hand"))
+    }
+    dialog = DataInterpretationPreviewDialog(
+        parent=None,
+        scan_result={
+            "source_path": "/tmp/source",
+            "eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"],
+            "label_carriers": ["/tmp/source/events.tsv"],
+        },
+        preview={
+            "selected_eeg_files": ["/tmp/source/sub-01_task-mi_run-2_raw.fif"],
+            "label_carrier_preview": [
+                {
+                    "path": "/tmp/source/events.tsv",
+                    "name": "events.tsv",
+                    "format": "TSV",
+                    "selected_label_field": "trial_type",
+                    "role": "class cue labels",
+                    "value_decisions": decisions,
+                    "unresolved_values": ["left", "right"],
+                }
+            ],
+        },
+        validation_decision={"decision": "blocked"},
+    )
+    qtbot.addWidget(dialog)
+
+    replay_choices = apply_review_choices(dialog)
+
+    value_decisions = replay_choices["label_carrier_choices"]["/tmp/source/events.tsv"][
+        "value_decisions"
+    ]
+    assert {
+        value: {
+            "role": payload["role"],
+            "keep_event": payload["keep_event"],
+            "use_as_class": payload["use_as_class"],
+            "class_name": payload["class_name"],
+        }
+        for value, payload in value_decisions.items()
+    } == {
+        "left": {
+            "role": "stimulus",
+            "keep_event": True,
+            "use_as_class": True,
+            "class_name": "Left hand",
+        },
+        "right": {
+            "role": "stimulus",
+            "keep_event": True,
+            "use_as_class": True,
+            "class_name": "Right hand",
+        },
+    }
+
+
+def test_table_state_records_rows_and_resize_modes(qtbot) -> None:
+    table = QTableWidget(2, 3)
+    qtbot.addWidget(table)
+    table.setHorizontalHeaderLabels(["File", "Subject", "Events"])
+    header = table.horizontalHeader()
+    assert header is not None
+    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+    header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+    table.setItem(0, 0, table_item("sub-01.fif"))
+    table.setItem(0, 1, table_item("S01"))
+    table.setItem(0, 2, table_item("Events (6)"))
+    table.setItem(1, 0, table_item("sub-02.fif"))
+    table.setItem(1, 1, table_item("S02"))
+    table.setItem(1, 2, table_item("Labels (4)"))
+
+    state = table_state(table)
+
+    assert state["headers"] == ["File", "Subject", "Events"]
+    assert state["rows"] == [
+        ["sub-01.fif", "S01", "Events (6)"],
+        ["sub-02.fif", "S02", "Labels (4)"],
+    ]
+    assert state["resize_modes"] == [
+        "Stretch",
+        "ResizeToContents",
+        "ResizeToContents",
+    ]
+    assert state["stretch_last_section"] is False
+    assert state["header_length"] > 0
+    assert state["viewport_width"] > 0
+
+
+def test_table_state_records_main_panel_fill_gap(qtbot) -> None:
+    panel = QWidget()
+    qtbot.addWidget(panel)
+    layout = QHBoxLayout(panel)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    table = QTableWidget(1, 2, panel)
+    sidebar = QWidget(panel)
+    sidebar.setFixedWidth(160)
+    layout.addWidget(table, stretch=1)
+    layout.addWidget(sidebar, stretch=0)
+    panel.resize(760, 360)
+    panel.show()
+    qtbot.wait(0)
+
+    state = table_state(table, panel=panel, right_boundary=sidebar)
+
+    assert state["panel_width"] == panel.width()
+    assert state["right_boundary_x"] == sidebar.x()
+    assert abs(state["right_gap_to_boundary"]) <= 2
+    assert state["widget_width"] > state["viewport_width"]
+
+
+def test_replay_records_visible_six_row_import_review(qtbot) -> None:
+    dialog = DataInterpretationPreviewDialog(
+        parent=None,
+        scan_result={
+            "source_path": "/tmp/source",
+            "eeg_files": ["/tmp/source/sub-01_task-mi_run-01.fif"],
+            "label_carriers": ["/tmp/source/sub-01_task-mi_run-01_events.tsv"],
+        },
+        preview={
+            "label_carrier_preview": [
+                {
+                    "path": "/tmp/source/sub-01_task-mi_run-01_events.tsv",
+                    "name": "sub-01_task-mi_run-01_events.tsv",
+                    "format": "BIDS events",
+                    "label_candidates": ["trial_type"],
+                    "anchor_candidates": ["onset"],
+                    "selected_label_field": "trial_type",
+                    "selected_anchor": "onset",
+                    "time_model": "seconds",
+                    "granularity": "trial",
+                    "role": "class cue labels",
+                },
+            ],
+            "event_roles": {"trial_type": "class cue"},
+            "recipe_trace": ["scan:scan-1", "candidate:candidate-1"],
+        },
+        validation_decision={
+            "decision": "needs_confirmation",
+            "action_items": [
+                {
+                    "target_step": "Review and Import",
+                    "issue": "Import assumptions need review",
+                    "impact": "Check the inferred timing before applying.",
+                    "next_action": "Check the timing.",
+                    "severity": "needs_confirmation",
+                }
+            ],
+        },
+    )
+    qtbot.addWidget(dialog)
+    dialog.resize(760, 720)
+    dialog.show()
+    qtbot.wait(0)
+    _show_dialog_step(dialog, "Review and Import", qtbot)
+    rows = review_summary_rows(dialog)
+    assert [row[0] for row in rows] == [
+        "EEG data",
+        "Metadata",
+        "Label source",
+        "Label placement",
+        "Resource check",
+        "Recipe",
+    ]
+    assert rows[-1][1] == "Not saved"
+    flat_rows = " ".join(" ".join(row) for row in rows)
+    assert "Source scan" not in flat_rows
+    assert "Interpretation candidate" not in flat_rows
+    assert "scan:scan-1" not in flat_rows
+    assert "candidate:candidate-1" not in flat_rows
+
+
+def table_item(text: str) -> QTableWidgetItem:
+    return QTableWidgetItem(text)
+
+
+def _show_dialog_step(dialog, step_title: str, qtbot) -> None:
+    dialog._go_to_step(dialog._step_titles.index(step_title))
+    qtbot.wait(0)

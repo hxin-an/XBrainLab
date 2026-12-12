@@ -5,21 +5,14 @@ import mne
 import pytest
 import torch
 
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DatasetGenerator,
-    DataSplittingConfig,
-    TrainingType,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.trainer import Trainer
 
 
 @pytest.fixture
@@ -95,45 +88,19 @@ def test_study_get_datasets_generator(loaded_epoch_data_list):
     assert isinstance(study.get_datasets_generator(config), DatasetGenerator)
 
 
-def _test_study_set_datasets_raise(study, dataset, force_update):
-    if force_update:
-        study.set_datasets([dataset], force_update)
-    else:
-        with pytest.raises(ValueError):
-            study.set_datasets([dataset], force_update)
-        study.clean_datasets()
-        study.set_datasets([dataset], force_update)
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-@pytest.mark.parametrize(
-    "loaded_data_list_target", ["loaded_data_list", "loaded_epoch_data_list"]
-)
-@pytest.mark.parametrize(
-    "test_hook",
-    [
-        _test_study_set_loaded_data_list_raise,
-        _test_study_set_preprocessed_data_list_raise,
-    ],
-)
-def test_study_set_datasets(
-    loaded_data_list_target, force_update, loaded_epoch_data_list, test_hook, request
-):
-    loaded_data_list = request.getfixturevalue(loaded_data_list_target)
-    config = DataSplittingConfig(
-        TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[],
-        test_splitter_list=[],
-    )
+def test_invalid_epoch_replacement_preserves_existing_trainer(loaded_epoch_data_list):
     study = Study()
     study.set_loaded_data_list(loaded_epoch_data_list)
-    assert study.epoch_data is not None
-    dataset = Dataset(study.epoch_data, config)
-
-    study.set_datasets([dataset], force_update)
-    _test_study_set_datasets_raise(study, dataset, force_update)
-    test_hook(study, loaded_data_list, force_update)
+    trainer = Trainer([])
+    study.training_manager.trainer = trainer
+    incompatible = loaded_epoch_data_list[0].copy()
+    incompatible.get_mne().rename_channels({"test": "other"})
+    with pytest.raises(ValueError, match="channel"):
+        study.set_loaded_data_list(
+            [*loaded_epoch_data_list, incompatible], force_update=True
+        )
+    assert study.trainer is trainer
+    assert study.loaded_data_list is loaded_epoch_data_list
 
 
 class FakeTrainer:
@@ -165,135 +132,22 @@ class FakeTrainer:
 @pytest.fixture
 def trainer_study():
     study = Study()
-    cast(Any, study).trainer = FakeTrainer()
+    cast(Any, study).training_manager.trainer = FakeTrainer()
     return study
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-def test_study_set_training_option(trainer_study, force_update):
-    option = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        1,
-        1,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-
-    trainer_study.set_training_option(option, force_update)
-
-    published = trainer_study.training_option
-    assert published is not None
-    assert published is not option
-    assert published.epoch == option.epoch
-
-
-def test_study_set_training_option_rejects_mutated_invalid_option():
-    study = Study()
-    existing = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        0.001,
-        0,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-    invalid = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        0.001,
-        0,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-    cast(Any, invalid).repeat_num = 1.5
-    study.set_training_option(existing)
-
-    with pytest.raises(ValueError):
-        study.set_training_option(invalid)
-
-    published = study.training_option
-    assert published is not None
-    assert published.epoch == existing.epoch
-
-
-def test_study_compatibility_property_rejects_invalid_training_option():
-    study = Study()
-    existing = TrainingOption(
-        "test",
-        torch.optim.Adam,
-        {},
-        True,
-        None,
-        1,
-        1,
-        0.001,
-        0,
-        TrainingEvaluation.VAL_ACC,
-        1,
-    )
-    study.set_training_option(existing)
-
-    with pytest.raises(TypeError):
-        cast(Any, study).training_option = object()
-
-    published = study.training_option
-    assert published is not None
-    assert published.epoch == 1
-
-
-def test_study_compatibility_property_rejects_invalid_model_holder():
-    study = Study()
-    holder = ModelHolder(int, {})
-    study.set_model_holder(holder)
-
-    with pytest.raises(TypeError):
-        cast(Any, study).model_holder = object()
-
-    published = study.model_holder
-    assert published is not None
-    assert published is not holder
-    assert published.target_model is holder.target_model
-
-
-@pytest.mark.parametrize("force_update", [True, False])
-def test_study_set_model_holder(trainer_study, force_update):
-    holder = ModelHolder(int, {})
-
-    trainer_study.set_model_holder(holder, force_update)
-
-    published = trainer_study.model_holder
-    assert published is not None
-    assert published is not holder
-    assert published.target_model is holder.target_model
 
 
 @pytest.mark.parametrize("force_update", [True, False])
 def test_study_generate_plan(trainer_study, force_update):
     with (
         patch(
-            "XBrainLab.backend.training.TrainingPlanHolder.__init__", return_value=None
+            "XBrainLab.backend.training.training_plan.TrainingPlanHolder.__init__",
+            return_value=None,
         ) as holder_mock,
         patch(
-            "XBrainLab.backend.training.Trainer.__init__", return_value=None
+            "XBrainLab.backend.training.trainer.Trainer.__init__", return_value=None
         ) as trainer_mock,
     ):
-        cast(Any, trainer_study).datasets = [1, 2, 3]
+        cast(Any, trainer_study).data_manager.datasets = [1, 2, 3]
         option = TrainingOption(
             "test",
             torch.optim.Adam,
@@ -308,8 +162,9 @@ def test_study_generate_plan(trainer_study, force_update):
             1,
         )
         holder = ModelHolder(int, {})
-        trainer_study.set_training_option(option)
-        trainer_study.set_model_holder(holder)
+        trainer_study.training_manager.apply_configuration(
+            training_option=option, model_holder=holder
+        )
         if force_update:
             trainer_study.generate_plan(force_update=force_update)
         else:
@@ -329,39 +184,6 @@ def test_study_generate_plan(trainer_study, force_update):
             assert called_args[3] is None  # saliency_params
 
         trainer_mock.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    "missing_part, complain",
-    [
-        ["datasets", "dataset"],
-        ["training_option", "training option"],
-        ["model_holder", "model holder"],
-    ],
-)
-def test_study_generate_plan_missing_options(missing_part, complain):
-    study = Study()
-    cast(Any, study).datasets = [1, 2, 3]
-    study.set_training_option(
-        TrainingOption(
-            "test",
-            torch.optim.Adam,
-            {},
-            True,
-            None,
-            1,
-            1,
-            0.001,
-            0,
-            TrainingEvaluation.VAL_ACC,
-            1,
-        )
-    )
-    study.set_model_holder(ModelHolder(int, {}))
-    setattr(study, missing_part, None)
-
-    with pytest.raises(ValueError, match=rf".*{complain}.*"):
-        study.generate_plan()
 
 
 def test_study_training(trainer_study):
@@ -397,7 +219,7 @@ def test_study_set_channels():
 
     study = Study()
     fake_epoch_data = FakeEpochData()
-    cast(Any, study).epoch_data = fake_epoch_data
+    cast(Any, study).data_manager.epoch_data = fake_epoch_data
     study.set_channels(["Cz"], [(0.0, 0.0, 1.0)])
     assert fake_epoch_data.channels == ["Cz"]
     assert fake_epoch_data.channel_types == [(0.0, 0.0, 1.0)]
@@ -422,8 +244,8 @@ def test_study_blocks_channel_identity_change_after_dataset_generation():
 
     study = Study()
     fake_epoch_data = FakeEpochData()
-    cast(Any, study).epoch_data = fake_epoch_data
-    cast(Any, study).datasets = [object()]
+    cast(Any, study).data_manager.epoch_data = fake_epoch_data
+    cast(Any, study).data_manager.datasets = [object()]
 
     with pytest.raises(ValueError, match="before generating datasets"):
         study.set_channels(["C3"], [(0.0, 0.0, 1.0)])
@@ -446,27 +268,10 @@ def test_study_allows_position_update_for_same_channels_after_training():
 
     study = Study()
     fake_epoch_data = FakeEpochData()
-    cast(Any, study).epoch_data = fake_epoch_data
-    cast(Any, study).datasets = [object()]
+    cast(Any, study).data_manager.epoch_data = fake_epoch_data
+    cast(Any, study).data_manager.datasets = [object()]
     positions = [(0.0, 0.0, 1.0), (0.1, 0.0, 0.9)]
 
     study.set_channels(["C3", "C4"], positions)
 
     assert fake_epoch_data.positions == positions
-
-
-def test_study_saliency_params():
-    study = Study()
-    params = {"method": {"param": 1}}
-    study.set_saliency_params(params)
-    assert study.training_manager.get_saliency_params() == params
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.train_record_list = []
-    holder._state_tracker = None
-    holder.saliency_params = {}
-    study.trainer = Trainer([holder])
-
-    study.set_saliency_params(params)
-
-    assert holder.saliency_params == params

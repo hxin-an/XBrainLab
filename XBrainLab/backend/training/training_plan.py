@@ -16,16 +16,22 @@ import numpy as np
 import torch
 import torch.utils.data as torch_data
 
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.utils.cuda_errors import (
     is_cuda_oom_error,
     release_cuda_cache,
 )
 from XBrainLab.backend.utils.logger import logger
 
-# ... (Previous imports remain, but remove captum/sklearn if unused locally)
-# Actually, maintain clean imports:
-from ..dataset import Dataset
+from ..dataset.dataset import Dataset
 from ..exceptions import StaleSaliencyUpdateError
+from ..saliency.provenance import (
+    SaliencyContextError,
+    SaliencyProducerIdentity,
+    fingerprint_saliency_epoch_data,
+    fingerprint_saliency_model_state,
+    fingerprint_saliency_split_mask,
+)
 from ..utils import set_seed, validate_type
 from .evaluator import Evaluator
 from .model_holder import ModelHolder
@@ -36,13 +42,6 @@ from .option import (
     resolve_class_weighting,
 )
 from .record import EvalRecord, RecordKey, TrainRecord
-from .saliency_provenance import (
-    SaliencyContextError,
-    SaliencyProducerIdentity,
-    fingerprint_saliency_epoch_data,
-    fingerprint_saliency_model_state,
-    fingerprint_saliency_split_mask,
-)
 
 if TYPE_CHECKING:
     from .state_tracker import TrainingStateTracker
@@ -1143,7 +1142,7 @@ class TrainingPlanHolder:
                         evaluation_split=evaluation_split,
                         sealed_epoch_data_fingerprint=epoch_fingerprint,
                     )
-                    eval_record = Evaluator.evaluate_with_saliency(
+                    eval_record = attribution.evaluate_with_saliency(
                         target,
                         target_loader,
                         plan.saliency_params,
@@ -1159,7 +1158,7 @@ class TrainingPlanHolder:
                         producer_identity=producer_identity,
                         _sealed_epoch_data_fingerprint=epoch_fingerprint,
                     )
-                    recomputed_methods = Evaluator._selected_saliency_methods(
+                    recomputed_methods = attribution.selected_saliency_methods(
                         plan.saliency_params
                     )
                     eval_record.retain_compatible_saliency_methods(
@@ -1341,15 +1340,6 @@ class TrainingPlanHolder:
                 return i
         return max(self.option.repeat_num - 1, 0)
 
-    def get_training_epoch(self) -> int:
-        """Return the current epoch of the active training repetition.
-
-        Returns:
-            The epoch count for the current repetition.
-
-        """
-        return self.train_record_list[self.get_training_repeat()].get_epoch()
-
     def is_finished(self) -> bool:
         """Check whether all training repetitions have completed.
 
@@ -1358,15 +1348,3 @@ class TrainingPlanHolder:
 
         """
         return self.train_record_list[-1].is_finished()
-
-    def get_epoch_progress_text(self) -> str:
-        """Return a progress string showing completed vs. total epochs.
-
-        Returns:
-            A string formatted as ``'completed / total'``.
-
-        """
-        total = 0
-        for train_record in self.train_record_list:
-            total += train_record.get_epoch()
-        return f"{total} / {self.option.epoch * self.option.repeat_num}"

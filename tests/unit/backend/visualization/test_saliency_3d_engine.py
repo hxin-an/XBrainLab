@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
@@ -104,85 +105,35 @@ def _render_data(epoch_data, values):
     )
 
 
-def test_3d_static_mesh_assets_are_loaded_and_scaled_once(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
+def test_3d_assets_share_exact_geometry_and_reload_when_files_change(
+    monkeypatch, tmp_path
+):
+    pv = saliency_3d_module.pv
     monkeypatch.setattr(Saliency3DEngine, "_load_models", lambda _self: None)
+    monkeypatch.setattr(Saliency3DEngine, "_mesh_cache", OrderedDict())
     head_path = tmp_path / "head.ply"
-    brain_path = tmp_path / "brain.ply"
-    head_path.write_bytes(b"head")
-    brain_path.write_bytes(b"brain")
+    pv.Cube().save(head_path)
+    pv.Sphere().save(tmp_path / "brain.ply")
 
-    head_mesh = MagicMock(name="head_mesh")
-    brain_mesh = MagicMock(name="brain_mesh")
-    head_scaled = MagicMock(name="head_scaled")
-    brain_scaled_input = MagicMock(name="brain_scaled_input")
-    brain_scaled = MagicMock(name="brain_scaled")
-    head_mesh.copy.return_value.scale.return_value = head_scaled
-    brain_mesh.copy.return_value.scale.return_value = brain_scaled_input
-    brain_scaled_input.triangulate.return_value = brain_scaled
+    first = Saliency3DEngine(mesh_scale_scalar=0.8)
+    first._init_meshes(str(tmp_path))
+    second = Saliency3DEngine(mesh_scale_scalar=0.8)
+    second._init_meshes(str(tmp_path))
+    assert first.head_mesh is second.head_mesh
+    assert first.head_scaled is second.head_scaled
+    assert first.brain_scaled is second.brain_scaled
+    np.testing.assert_allclose(
+        first.head_scaled.points, pv.read(head_path).points * 0.8
+    )
+    np.testing.assert_allclose(
+        first.brain_scaled.points, first.brain_mesh.points * 0.0008, atol=1e-9
+    )
 
-    Saliency3DEngine._clear_mesh_cache()
-    try:
-        with patch.object(
-            saliency_3d_module.pv,
-            "read",
-            side_effect=[head_mesh, brain_mesh],
-        ) as read:
-            first = Saliency3DEngine(mesh_scale_scalar=0.8)
-            first._init_meshes(str(tmp_path))
-            second = Saliency3DEngine(mesh_scale_scalar=0.8)
-            second._init_meshes(str(tmp_path))
-
-        assert read.call_count == 2
-        assert first.head_mesh is second.head_mesh is head_mesh
-        assert first.brain_mesh is second.brain_mesh is brain_mesh
-        assert first.head_scaled is second.head_scaled is head_scaled
-        assert first.brain_scaled is second.brain_scaled is brain_scaled
-        head_mesh.copy.assert_called_once()
-        brain_mesh.copy.assert_called_once()
-        assert len(Saliency3DEngine._mesh_cache) == 1
-    finally:
-        Saliency3DEngine._clear_mesh_cache()
-
-
-def test_3d_mesh_cache_reloads_changed_assets_and_remains_bounded(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(Saliency3DEngine, "_load_models", lambda _self: None)
-    head_path = tmp_path / "head.ply"
-    brain_path = tmp_path / "brain.ply"
-    head_path.write_bytes(b"head")
-    brain_path.write_bytes(b"brain")
-
-    first_head = MagicMock(name="first_head")
-    first_brain = MagicMock(name="first_brain")
-    second_head = MagicMock(name="second_head")
-    second_brain = MagicMock(name="second_brain")
-    for mesh in (first_head, first_brain, second_head, second_brain):
-        mesh.copy.return_value.scale.return_value.triangulate.return_value = MagicMock()
-
-    Saliency3DEngine._clear_mesh_cache()
-    try:
-        with patch.object(
-            saliency_3d_module.pv,
-            "read",
-            side_effect=[first_head, first_brain, second_head, second_brain],
-        ) as read:
-            first = Saliency3DEngine()
-            first._init_meshes(str(tmp_path))
-            head_path.write_bytes(b"changed-head")
-            second = Saliency3DEngine()
-            second._init_meshes(str(tmp_path))
-
-        assert read.call_count == 4
-        assert second.head_mesh is second_head
-        assert second.head_mesh is not first.head_mesh
-        assert len(Saliency3DEngine._mesh_cache) == 1
-    finally:
-        Saliency3DEngine._clear_mesh_cache()
+    pv.Sphere(theta_resolution=8).save(head_path)
+    second._init_meshes(str(tmp_path))
+    assert first.head_mesh is not second.head_mesh
+    assert first.head_mesh.n_points != second.head_mesh.n_points
+    assert len(Saliency3DEngine._mesh_cache) == 1
 
 
 def test_3d_saliency_key_resolution_does_not_confuse_one_based_event_codes_with_class_keys() -> (
@@ -440,95 +391,85 @@ def test_3d_interpolation_weights_are_reused_for_exact_geometry_and_stay_correct
     )
     second_saliency = first_saliency * 0.25
 
-    Saliency3DEngine._clear_interpolation_cache()
-    try:
-        first = _engine_with_interpolation_geometry(
-            monkeypatch,
-            cap_points=cap_points,
-            channel_positions=channel_positions,
-            saliency=first_saliency,
-        )
-        second = _engine_with_interpolation_geometry(
-            monkeypatch,
-            cap_points=cap_points.copy(),
-            channel_positions=channel_positions.copy(),
-            saliency=second_saliency,
-        )
-        original_norm = np.linalg.norm
-        norm_calls = 0
+    monkeypatch.setattr(Saliency3DEngine, "_interpolation_cache", OrderedDict())
+    first = _engine_with_interpolation_geometry(
+        monkeypatch,
+        cap_points=cap_points,
+        channel_positions=channel_positions,
+        saliency=first_saliency,
+    )
+    second = _engine_with_interpolation_geometry(
+        monkeypatch,
+        cap_points=cap_points.copy(),
+        channel_positions=channel_positions.copy(),
+        saliency=second_saliency,
+    )
+    original_norm = np.linalg.norm
+    norm_calls = 0
 
-        def tracked_norm(*args, **kwargs):
-            nonlocal norm_calls
-            norm_calls += 1
-            return original_norm(*args, **kwargs)
+    def tracked_norm(*args, **kwargs):
+        nonlocal norm_calls
+        norm_calls += 1
+        return original_norm(*args, **kwargs)
 
-        monkeypatch.setattr(saliency_3d_module.np.linalg, "norm", tracked_norm)
+    monkeypatch.setattr(saliency_3d_module.np.linalg, "norm", tracked_norm)
 
-        first._prepare_interpolation_weights(neighbor=3)
-        first_output = first.update_scalars(0, neighbor=3)
-        second._prepare_interpolation_weights(neighbor=3)
-        second_output = second.update_scalars(1, neighbor=3)
+    first._prepare_interpolation_weights(neighbor=3)
+    first_output = first.update_scalars(0, neighbor=3)
+    second._prepare_interpolation_weights(neighbor=3)
+    second_output = second.update_scalars(1, neighbor=3)
 
-        scaled_channels = channel_positions * first.mesh_scale_scalar
-        distances = original_norm(
-            cap_points[:, None, :] - scaled_channels[None, :, :],
-            axis=2,
-        )
-        nearest = np.argpartition(distances, 2, axis=1)[:, :3]
-        nearest_distances = np.take_along_axis(distances, nearest, axis=1)
-        expected_weights = 1 / (nearest_distances + 1e-8)
-        expected_weights /= expected_weights.sum(axis=1, keepdims=True)
-        expected_first = (expected_weights * first_saliency[:, 0][nearest]).sum(axis=1)
-        expected_second = (expected_weights * second_saliency[:, 1][nearest]).sum(
-            axis=1
-        )
+    scaled_channels = channel_positions * first.mesh_scale_scalar
+    distances = original_norm(
+        cap_points[:, None, :] - scaled_channels[None, :, :],
+        axis=2,
+    )
+    nearest = np.argpartition(distances, 2, axis=1)[:, :3]
+    nearest_distances = np.take_along_axis(distances, nearest, axis=1)
+    expected_weights = 1 / (nearest_distances + 1e-8)
+    expected_weights /= expected_weights.sum(axis=1, keepdims=True)
+    expected_first = (expected_weights * first_saliency[:, 0][nearest]).sum(axis=1)
+    expected_second = (expected_weights * second_saliency[:, 1][nearest]).sum(axis=1)
 
-        assert norm_calls == 1
-        np.testing.assert_allclose(first_output, expected_first)
-        np.testing.assert_allclose(second_output, expected_second)
-    finally:
-        Saliency3DEngine._clear_interpolation_cache()
+    assert norm_calls == 1
+    np.testing.assert_allclose(first_output, expected_first)
+    np.testing.assert_allclose(second_output, expected_second)
 
 
 def test_3d_interpolation_cache_distinguishes_geometry_and_is_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    Saliency3DEngine._clear_interpolation_cache()
-    try:
-        for offset in range(Saliency3DEngine._MAX_INTERPOLATION_CACHE_ENTRIES + 2):
-            engine = _engine_with_interpolation_geometry(
-                monkeypatch,
-                cap_points=np.array([[float(offset), 0.0, 0.0]]),
-                channel_positions=np.array(
-                    [
-                        [0.0, 0.0, 0.0],
-                        [0.1 + offset, 0.0, 0.0],
-                        [0.0, 0.1, 0.0],
-                    ]
-                ),
-                saliency=np.ones((3, 1)),
-            )
-            engine._prepare_interpolation_weights(neighbor=3)
-
-        assert len(Saliency3DEngine._interpolation_cache) == (
-            Saliency3DEngine._MAX_INTERPOLATION_CACHE_ENTRIES
-        )
-
-        changed = _engine_with_interpolation_geometry(
+    monkeypatch.setattr(Saliency3DEngine, "_interpolation_cache", OrderedDict())
+    for offset in range(Saliency3DEngine._MAX_INTERPOLATION_CACHE_ENTRIES + 2):
+        engine = _engine_with_interpolation_geometry(
             monkeypatch,
-            cap_points=np.array([[999.0, 0.0, 0.0]]),
+            cap_points=np.array([[float(offset), 0.0, 0.0]]),
             channel_positions=np.array(
-                [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]]
+                [
+                    [0.0, 0.0, 0.0],
+                    [0.1 + offset, 0.0, 0.0],
+                    [0.0, 0.1, 0.0],
+                ]
             ),
             saliency=np.ones((3, 1)),
         )
-        with patch.object(
-            saliency_3d_module.np.linalg,
-            "norm",
-            wraps=np.linalg.norm,
-        ) as norm:
-            changed._prepare_interpolation_weights(neighbor=3)
+        engine._prepare_interpolation_weights(neighbor=3)
 
-        norm.assert_called_once()
-    finally:
-        Saliency3DEngine._clear_interpolation_cache()
+    assert len(Saliency3DEngine._interpolation_cache) == (
+        Saliency3DEngine._MAX_INTERPOLATION_CACHE_ENTRIES
+    )
+
+    changed = _engine_with_interpolation_geometry(
+        monkeypatch,
+        cap_points=np.array([[999.0, 0.0, 0.0]]),
+        channel_positions=np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]]),
+        saliency=np.ones((3, 1)),
+    )
+    with patch.object(
+        saliency_3d_module.np.linalg,
+        "norm",
+        wraps=np.linalg.norm,
+    ) as norm:
+        changed._prepare_interpolation_weights(neighbor=3)
+
+    norm.assert_called_once()

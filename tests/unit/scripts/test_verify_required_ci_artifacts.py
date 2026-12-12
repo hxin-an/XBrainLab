@@ -1,20 +1,25 @@
 from __future__ import annotations
 
 import json
+import shlex
+from pathlib import Path
 
 import pytest
+import yaml
+from PIL import Image
 
 from scripts.dev import verify_required_ci_artifacts as verifier
-from scripts.dev.run_app_polish_ui_dpi_gate import (
-    DPI_APP_POLISH_SURFACES,
-    REQUIRED_SCALE_FACTORS,
-    build_dpi_gate_manifest,
+from scripts.validation import run_app_polish_ui_dpi_gate as dpi
+from scripts.validation.app_polish_capture_contract import (
+    APP_POLISH_SURFACES,
+    build_app_polish_evidence,
 )
+from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
 
 
 @pytest.fixture
-def public_smoke_artifact(tmp_path, monkeypatch):
-    from scripts.dev import run_public_cross_source_training_smoke as smoke
+def public_smoke_artifact(monkeypatch):
+    from scripts.validation import run_public_cross_source_training_smoke as smoke
 
     def passed_result(fixture, protocol):
         return smoke.SmokeResult(
@@ -37,8 +42,11 @@ def public_smoke_artifact(tmp_path, monkeypatch):
         lambda fixture: passed_result(fixture, "import-preprocess-only"),
     )
     payload = smoke.build_snapshot()
-    # Files and the provenance consumer are real; only expensive EEG execution is
-    # replaced because these tests protect the report admission boundary.
+    return payload
+
+
+@pytest.fixture
+def verify(tmp_path):
     provenance = tmp_path / "provenance.json"
     provenance.write_text(
         json.dumps(
@@ -63,7 +71,20 @@ def public_smoke_artifact(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-    return payload, tmp_path / "public.json", provenance
+
+    def verify_files(files, **expected):
+        arguments = {
+            "expected_job_key": "public-dataset-gate",
+            "expected_github_job": "public-dataset-gate",
+            "expected_runner_os": "Linux",
+        }
+        return verifier.verify_required_ci_artifacts(
+            required_artifacts=files,
+            provenance_path=provenance,
+            **(arguments | expected),
+        )
+
+    return verify_files
 
 
 @pytest.mark.parametrize(
@@ -85,10 +106,15 @@ def public_smoke_artifact(tmp_path, monkeypatch):
         "malformed-reload",
         "unconfigured",
         "extra-result",
+        "swapped-source",
+        "missing-source",
     ],
 )
-def test_public_ci_consumer_checks_actual_cases(public_smoke_artifact, damage):
-    payload, result_path, provenance_path = public_smoke_artifact
+def test_public_ci_consumer_checks_actual_cases(
+    public_smoke_artifact, tmp_path, verify, damage
+):
+    payload = public_smoke_artifact
+    result_path = tmp_path / "public.json"
     if damage == "absent":
         payload.pop("results")
     elif damage == "empty":
@@ -113,17 +139,16 @@ def test_public_ci_consumer_checks_actual_cases(public_smoke_artifact, damage):
         payload["results"][0]["artifacts_reloaded"] = "yes"
     elif damage == "unconfigured":
         payload["summary"]["configured_case_ids"] = []
+    elif damage == "swapped-source":
+        for key in ("filename", "source_family"):
+            payload["results"][1][key] = payload["results"][0][key]
+    elif damage == "missing-source":
+        del payload["results"][1]["source_family"]
     elif damage == "extra-result":
         payload["results"].append({**payload["results"][0], "name": "unregistered"})
     result_path.write_text(json.dumps(payload), encoding="utf-8")
 
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("public-cross-source", result_path)],
-        provenance_path=provenance_path,
-        expected_job_key="public-dataset-gate",
-        expected_github_job="public-dataset-gate",
-        expected_runner_os="Linux",
-    )
+    failures = verify([("public-cross-source", result_path)])
 
     if damage is None:
         assert failures == ()
@@ -132,8 +157,8 @@ def test_public_ci_consumer_checks_actual_cases(public_smoke_artifact, damage):
         assert "failed 'public-cross-source'" in failures[0]
 
 
-def _dpi_payload():
-    return build_dpi_gate_manifest(
+def _dpi_payload(identity):
+    return dpi.build_dpi_gate_manifest(
         captures=[
             {
                 "requested_scale_factor": scale,
@@ -141,20 +166,20 @@ def _dpi_payload():
                 "platform_system": "Windows",
                 "qt_platform": "windows",
                 "evidence_valid": True,
-                "selected_surfaces": list(DPI_APP_POLISH_SURFACES),
+                "selected_surfaces": list(dpi.DPI_APP_POLISH_SURFACES),
                 "evidence_path": (
                     f"scale-{round(scale * 100):03d}/app-polish-evidence.json"
                 ),
             }
-            for scale in REQUIRED_SCALE_FACTORS
+            for scale in dpi.REQUIRED_SCALE_FACTORS
         ],
-        source_identity={"source_digest": "a" * 64},
+        source_identity=identity,
     )
 
 
 @pytest.mark.parametrize("damage", ["nonfinite", "missing-scale", "offscreen"])
-def test_ci_dpi_consumer_rejects_invalid_matrix_file(monkeypatch, tmp_path, damage):
-    payload = _dpi_payload()
+def test_ci_dpi_consumer_rejects_invalid_matrix_file(verify, tmp_path, damage):
+    payload = _dpi_payload(dpi.collect_source_identity())
     if damage == "nonfinite":
         payload["captures"][0]["observed_device_pixel_ratio"] = "NaN"
     elif damage == "missing-scale":
@@ -163,234 +188,154 @@ def test_ci_dpi_consumer_rejects_invalid_matrix_file(monkeypatch, tmp_path, dama
         payload["captures"][0]["qt_platform"] = "offscreen"
     result = tmp_path / "dpi-gate.json"
     result.write_text(json.dumps(payload), encoding="utf-8")
-    monkeypatch.setattr(
-        verifier, "validate_ci_source_provenance", lambda *_args, **_kwargs: ({}, None)
-    )
-
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("windows-dpi", result)],
-        provenance_path=tmp_path / "provenance.json",
-        expected_job_key="ui-windows-dpi",
-        expected_github_job="ui-windows-dpi",
-        expected_runner_os="Windows",
-    )
+    failures = verify([("windows-dpi", result)])
 
     assert len(failures) == 1
     assert "failed 'windows-dpi'" in failures[0]
 
 
-def test_required_ci_artifacts_reject_provenance_without_primary_result(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    provenance = tmp_path / "provenance.json"
-    provenance.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        verifier,
-        "validate_ci_source_provenance",
-        lambda *_args, **_kwargs: ({}, None),
-    )
-
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("sharded-pytest", tmp_path / "result.json")],
-        provenance_path=provenance,
-        expected_job_key="platform",
-        expected_github_job="platform-test",
-        expected_runner_os="Windows",
-    )
-
-    assert failures == (
-        f"Required CI JSON is missing: {(tmp_path / 'result.json').as_posix()}",
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [(None, "missing"), ("not-json", "malformed")],
+)
+def test_required_ci_rejects_unreadable_artifact(verify, tmp_path, contents, message):
+    path = tmp_path / "public-bids-visible-ui.json"
+    if contents is not None:
+        path.write_text(contents, encoding="utf-8")
+    assert verify([("required-pytest", path)]) == (
+        f"Required CI JSON is {message}: {path.as_posix()}",
     )
 
 
-def test_required_ci_artifacts_reject_malformed_primary_result(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    result = tmp_path / "result.json"
-    provenance = tmp_path / "provenance.json"
-    result.write_text("not-json", encoding="utf-8")
-    provenance.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        verifier,
-        "validate_ci_source_provenance",
-        lambda *_args, **_kwargs: ({}, None),
-    )
-
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("sharded-pytest", result)],
-        provenance_path=provenance,
-        expected_job_key="platform",
-        expected_github_job="platform-test",
-        expected_runner_os="Windows",
-    )
-
-    assert failures == (f"Required CI JSON is malformed: {result.as_posix()}",)
-
-
-def test_required_ci_artifacts_bind_producer_and_runner(monkeypatch, tmp_path) -> None:
-    result = tmp_path / "result.json"
-    provenance = tmp_path / "provenance.json"
-    result.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "runner": verifier.SHARDED_PYTEST_RUNNER_ID,
-                "completed": True,
-                "exit_code": 0,
-                "command_args": ["platform-core-contracts"],
-                "counts": {
-                    "collected": 1,
-                    "executed": 1,
-                    "passed": 1,
-                    "failed": 0,
-                    "errors": 0,
-                    "skipped": 0,
-                    "xfailed": 0,
-                    "xpassed": 0,
-                    "deselected": 0,
-                },
-                "outcomes": {"tests/test_example.py::test_example": "passed"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    provenance.write_text("{}", encoding="utf-8")
-    captured: dict[str, object] = {}
-
-    def validate(path, **kwargs):
-        captured["path"] = path
-        captured.update(kwargs)
-        return {}, None
-
-    monkeypatch.setattr(verifier, "validate_ci_source_provenance", validate)
-
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("sharded-pytest", result)],
-        provenance_path=provenance,
-        expected_job_key="windows-platform",
-        expected_github_job="platform-test",
-        expected_runner_os="Windows",
-    )
-
-    assert failures == ()
-    assert captured == {
-        "path": provenance,
-        "expected_job_key": "windows-platform",
-        "expected_github_job": "platform-test",
-        "expected_runner_os": "Windows",
+def _pytest_result(outcome="passed"):
+    return {
+        "schema_version": 2,
+        "runner": verifier.REQUIRED_PYTEST_RUNNER_ID,
+        "completed": True,
+        "exit_code": 0,
+        "command_args": [
+            "--capture=sys",
+            "tests/integration/ui/test_data_import_wizard_format_matrix.py",
+            "-q",
+        ],
+        "counts": {
+            "collected": 1,
+            "executed": 1,
+            "passed": 1,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "xfailed": 0,
+            "xpassed": 0,
+            "deselected": 0,
+        },
+        "outcomes": {
+            "tests/integration/ui/test_data_import_wizard_format_matrix.py::test_example": outcome
+        },
     }
 
 
-def test_required_ci_artifacts_reject_forged_failed_pytest_outcome(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    result = tmp_path / "result.json"
-    provenance = tmp_path / "provenance.json"
-    result.write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "runner": verifier.SHARDED_PYTEST_RUNNER_ID,
-                "completed": True,
-                "exit_code": 0,
-                "command_args": ["platform-core-contracts"],
-                "counts": {
-                    "collected": 1,
-                    "executed": 1,
-                    "passed": 1,
-                    "failed": 0,
-                    "errors": 0,
-                    "skipped": 0,
-                    "xfailed": 0,
-                    "xpassed": 0,
-                    "deselected": 0,
-                },
-                "outcomes": {"tests/test_example.py::test_example": "failed"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    provenance.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        verifier,
-        "validate_ci_source_provenance",
-        lambda *_args, **_kwargs: ({}, None),
-    )
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"expected_job_key": "other"},
+        {"expected_github_job": "other"},
+        {"expected_runner_os": "Windows"},
+    ],
+)
+def test_required_ci_binds_each_producer_field(verify, tmp_path, override):
+    path = tmp_path / "public-bids-visible-ui.json"
+    path.write_text(json.dumps(_pytest_result()), encoding="utf-8")
+    failures = verify([("required-pytest", path)], **override)
+    assert bool(failures) == bool(override)
 
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("sharded-pytest", result)],
-        provenance_path=provenance,
-        expected_job_key="platform",
-        expected_github_job="platform-test",
-        expected_runner_os="Windows",
-    )
 
+def test_required_ci_artifacts_reject_forged_failed_pytest_outcome(verify, tmp_path):
+    path = tmp_path / "public-bids-visible-ui.json"
+    path.write_text(json.dumps(_pytest_result("failed")), encoding="utf-8")
+    failures = verify([("required-pytest", path)])
     assert len(failures) == 1
     assert "outcomes do not match counts" in failures[0]
 
 
-def test_required_ci_artifacts_reject_empty_wrong_type_and_failed_results(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    provenance = tmp_path / "provenance.json"
-    provenance.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        verifier,
-        "validate_ci_source_provenance",
-        lambda *_args, **_kwargs: ({}, None),
+@pytest.mark.parametrize(
+    ("runner", "outcome", "accepted"),
+    [
+        ("required-pytest", "skipped", False),
+        ("sharded-pytest", "skipped", True),
+        ("sharded-pytest", "xpassed", False),
+        ("sharded-pytest", "xfailed", False),
+        ("required-pytest", "deselected", False),
+    ],
+)
+def test_attested_outcomes_must_satisfy_runner_policy(runner, outcome, accepted):
+    result = _pytest_result()
+    result["runner"] = (
+        verifier.REQUIRED_PYTEST_RUNNER_ID
+        if runner == "required-pytest"
+        else verifier.SHARDED_PYTEST_RUNNER_ID
     )
-    cases = (
-        ("empty.json", {}, "dataset-validation"),
-        ("wrong-type.json", [], "dataset-validation"),
-        ("failed.json", {"strict_validation": {"ok": False}}, "dataset-validation"),
+    file = "tests/integration/ui/test_data_import_wizard_format_matrix.py"
+    result["outcomes"][file + "::test_second"] = outcome
+    result["counts"]["collected"] += 1
+    result["counts"]["executed"] += int(outcome != "deselected")
+    result["counts"][outcome] += 1
+    failure = verifier._pytest_failure(
+        result,
+        expected_runner=result["runner"],
+        expected_args=("--capture=sys", file, "-q"),
+        selectors=(file,),
     )
+    assert (failure is None) is accepted
+
+
+def test_public_pytest_gate_rejects_a_renamed_receipt_and_borrowed_outcomes(
+    verify, tmp_path
+):
+    workflow = yaml.safe_load(
+        Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    )
+    steps = workflow["jobs"]["public-dataset-gate"]["steps"]
+    io_step = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Run required public dataset integration tests"
+    )
+    tokens = shlex.split(io_step.replace("\\\n", " "))
+    producer_args = tokens[tokens.index("--", tokens.index("--result-json")) + 1 :]
+    result = _pytest_result()
+    path = tmp_path / "required-public-io.json"
+    path.write_text(json.dumps(result), encoding="utf-8")
+    assert "arguments do not match" in verify([("required-pytest", path)])[0]
+
+    result["command_args"] = producer_args
+    path.write_text(json.dumps(result), encoding="utf-8")
+    assert "no terminal evidence" in verify([("required-pytest", path)])[0]
+
+
+def test_required_ci_collects_all_invalid_results(verify, tmp_path):
     required = []
-    for filename, payload, contract in cases:
-        path = tmp_path / filename
+    for index, payload in enumerate(({}, [], {"strict_validation": {"ok": False}})):
+        path = tmp_path / f"{index}.json"
         path.write_text(json.dumps(payload), encoding="utf-8")
-        required.append((contract, path))
-
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=required,
-        provenance_path=provenance,
-        expected_job_key="public",
-        expected_github_job="public-dataset-gate",
-        expected_runner_os="Linux",
-    )
-
+        required.append(("dataset-validation", path))
+    failures = verify(required)
     assert len(failures) == 3
     assert "failed 'dataset-validation'" in failures[0]
     assert "is not an object" in failures[1]
     assert "strict validation is missing or failed" in failures[2]
 
 
-def test_required_ci_artifacts_reject_unknown_contract(monkeypatch, tmp_path) -> None:
-    provenance = tmp_path / "provenance.json"
-    provenance.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        verifier,
-        "validate_ci_source_provenance",
-        lambda *_args, **_kwargs: ({}, None),
+def test_required_ci_artifacts_reject_unknown_contract(verify, tmp_path):
+    assert verify([("unknown", tmp_path / "unused.json")]) == (
+        "Unknown required CI artifact contract: unknown",
     )
-
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[("unknown", tmp_path / "unused.json")],
-        provenance_path=provenance,
-        expected_job_key="job",
-        expected_github_job="job",
-        expected_runner_os="Linux",
-    )
-
-    assert failures == ("Unknown required CI artifact contract: unknown",)
 
 
 @pytest.mark.parametrize(
     ("contract", "payload"),
-    (
+    [
         (
             "human-like",
             {
@@ -407,72 +352,85 @@ def test_required_ci_artifacts_reject_unknown_contract(monkeypatch, tmp_path) ->
                 "passed": True,
             },
         ),
-        (
-            "windows-dpi",
-            _dpi_payload(),
-        ),
-        ("dataset-validation", {"strict_validation": {"ok": True}}),
-        ("data-interpretation-format", {"strict_validation": {"ok": True}}),
-    ),
+    ],
 )
-def test_required_ci_artifact_contract_accepts_successful_payload(
-    monkeypatch,
-    tmp_path,
-    contract,
-    payload,
-) -> None:
-    result = tmp_path / f"{contract}.json"
-    provenance = tmp_path / "provenance.json"
+def test_visual_artifacts_cannot_pass_with_only_success_flags(
+    verify, tmp_path, contract, payload
+):
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert verify([(contract, path)])
+
+
+@pytest.fixture
+def dpi_artifacts(tmp_path, monkeypatch):
+    # Keep real PNG and app-polish validation with two generic surfaces per scale.
+    surfaces = dpi.DPI_APP_POLISH_SURFACES[:2]
+    monkeypatch.setattr(dpi, "DPI_APP_POLISH_SURFACES", surfaces)
+    identity = dpi.collect_source_identity()
+    payload = _dpi_payload(identity)
+    for capture in payload["captures"]:
+        path = tmp_path / capture["evidence_path"]
+        path.parent.mkdir()
+        scale = capture["requested_scale_factor"]
+        contracts = {}
+        for filename in surfaces:
+            Image.new("RGB", (20, 12), (40, 80, 120)).save(path.parent / filename)
+            contracts[filename] = {
+                "contract_version": 1,
+                "passed": True,
+                "verified_controls": ["Primary action"],
+                "frame_readiness": stable_frame_readiness("Primary action"),
+            }
+        evidence = build_app_polish_evidence(
+            path.parent,
+            expected_surfaces=APP_POLISH_SURFACES,
+            selected_surfaces=surfaces,
+            surface_contracts=contracts,
+            source_identity=identity,
+            qt_platform="windows",
+            platform_system="Windows",
+            requested_scale_factor=scale,
+            observed_device_pixel_ratio=scale,
+        )
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+    result = tmp_path / "dpi-gate.json"
     result.write_text(json.dumps(payload), encoding="utf-8")
-    provenance.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        verifier,
-        "validate_ci_source_provenance",
-        lambda *_args, **_kwargs: ({}, None),
-    )
+    return result
 
-    failures = verifier.verify_required_ci_artifacts(
-        required_artifacts=[(contract, result)],
-        provenance_path=provenance,
-        expected_job_key="job",
-        expected_github_job="job",
-        expected_runner_os="Linux",
-    )
 
-    assert failures == ()
+def test_windows_dpi_artifact_requires_current_source(verify, dpi_artifacts):
+    assert verify([("windows-dpi", dpi_artifacts)]) == ()
+    payload = json.loads(dpi_artifacts.read_text(encoding="utf-8"))
+    payload["source_identity"]["source_digest"] = "0" * 64
+    dpi_artifacts.write_text(json.dumps(payload), encoding="utf-8")
+
+    failures = verify([("windows-dpi", dpi_artifacts)])
+    assert len(failures) == 1 and "stale" in failures[0]
+
+
+@pytest.mark.parametrize("scale", ["100", "125", "150"])
+@pytest.mark.parametrize("damage", ["missing-manifest", "tampered-png", "wrong-dpr"])
+def test_windows_dpi_requires_matching_scale_files(
+    verify, dpi_artifacts, scale, damage
+):
+    directory = dpi_artifacts.parent / f"scale-{scale}"
+    manifest = directory / "app-polish-evidence.json"
+    if damage == "missing-manifest":
+        manifest.unlink()
+    elif damage == "tampered-png":
+        (directory / dpi.DPI_APP_POLISH_SURFACES[-1]).write_bytes(b"invalid")
+    else:
+        evidence = json.loads(manifest.read_text(encoding="utf-8"))
+        evidence["capture_environment"]["observed_device_pixel_ratio"] += 0.01
+        manifest.write_text(json.dumps(evidence), encoding="utf-8")
+
+    failures = verify([("windows-dpi", dpi_artifacts)])
+    assert len(failures) == 1 and "failed 'windows-dpi'" in failures[0]
 
 
 @pytest.mark.parametrize(
-    "payload",
-    (
-        {
-            "schema_version": 1,
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": True,
-        },
-        {
-            "schema_version": 3,
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": True,
-        },
-        {
-            "schema_version": "2",
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": True,
-        },
-        {
-            "schema_version": 2,
-            "artifact_type": "xbrainlab.ui_visual_baseline",
-            "passed": False,
-        },
-        {
-            "schema_version": 2,
-            "artifact_type": "wrong-artifact-type",
-            "passed": True,
-        },
-    ),
+    "contract", ["dataset-validation", "data-interpretation-format"]
 )
-def test_ui_baseline_contract_fails_closed_for_noncanonical_payload(payload) -> None:
-    assert verifier._ui_baseline_failure(payload) == (
-        "UI baseline is not a passed canonical result"
-    )
+def test_dataset_evidence_requires_rows_beyond_the_success_flag(contract):
+    assert verifier._ARTIFACT_VALIDATORS[contract]({"strict_validation": {"ok": True}})

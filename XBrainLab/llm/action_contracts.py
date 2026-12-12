@@ -20,7 +20,6 @@ class AgentExecutionKind(str, Enum):
 
     APPLICATION_COMMAND = "application_command"
     UI_REQUEST = "ui_request"
-    READ_ONLY = "read_only"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +32,6 @@ class AgentActionContract:
     execution_kind: AgentExecutionKind = AgentExecutionKind.APPLICATION_COMMAND
     capability_command: CommandName | None = None
     ui_decision_fields: tuple[str, ...] = ()
-    model_facing: bool = True
 
     def __post_init__(self) -> None:
         if self.capability_command is None and isinstance(self.action, CommandName):
@@ -84,14 +82,6 @@ class AgentActionContractRegistry:
                     f"{contract.canonical_tool}"
                 )
             if (
-                contract.execution_kind is AgentExecutionKind.READ_ONLY
-                and contract.capability_command is not None
-            ):
-                raise ValueError(
-                    "Read-only direct tools cannot declare a mutation capability: "
-                    f"{contract.canonical_tool}"
-                )
-            if (
                 contract.ui_decision_fields
                 and contract.execution_kind is not AgentExecutionKind.UI_REQUEST
             ):
@@ -113,14 +103,6 @@ class AgentActionContractRegistry:
         """Return every canonical tool name exposed by this registry."""
         return frozenset(contract.canonical_tool for contract in self.contracts)
 
-    def model_tool_names(self) -> frozenset[str]:
-        """Return the canonical tools that may be published to the model."""
-        return frozenset(
-            contract.canonical_tool
-            for contract in self.contracts
-            if contract.model_facing
-        )
-
     def contract_for(self, tool_name: str) -> AgentActionContract | None:
         """Return the canonical contract for ``tool_name`` when registered."""
         return next(
@@ -132,17 +114,6 @@ class AgentActionContractRegistry:
             None,
         )
 
-    def contracts_for_kind(
-        self,
-        execution_kind: AgentExecutionKind,
-    ) -> tuple[AgentActionContract, ...]:
-        """Return contracts executed through one explicit runtime boundary."""
-        return tuple(
-            contract
-            for contract in self.contracts
-            if contract.execution_kind is execution_kind
-        )
-
     def tool_names_for_kind(
         self,
         execution_kind: AgentExecutionKind,
@@ -150,7 +121,8 @@ class AgentActionContractRegistry:
         """Return canonical tools assigned to ``execution_kind``."""
         return frozenset(
             contract.canonical_tool
-            for contract in self.contracts_for_kind(execution_kind)
+            for contract in self.contracts
+            if contract.execution_kind is execution_kind
         )
 
     def taxonomy(self) -> dict[str, str]:

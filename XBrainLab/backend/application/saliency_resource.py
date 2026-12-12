@@ -8,17 +8,17 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from threading import RLock
 from typing import Any, cast
 
 from XBrainLab.backend.utils.logger import logger
 
+from ..saliency.policy import (
+    ADVANCED_SALIENCY_METHODS,
+    selected_saliency_methods_from_params,
+)
 from .commands import CommandName, SaliencyCommand
 from .resource_guard import (
-    DEFAULT_ACTIVATION_FACTOR,
-    MODEL_ACTIVATION_FACTORS,
     RAM_BLOCKING_RATIO,
-    RAM_SAFETY_MARGIN,
     RAM_WARNING_RATIO,
     RISK_BLOCKING,
     RISK_SAFE,
@@ -31,21 +31,18 @@ from .resource_guard import (
     VRAM_WARNING_RATIO,
     ResourceChecker,
     ResourceCheckResult,
-    ResourceConfirmationRequiredError,
     ResourcePreflightResult,
-    enforce_resource_preflight,
+    model_activation_factor,
+    read_optional_resource_input,
+    training_gpu_index,
 )
+from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
-    ResourceReceiptAuthority,
-    ResourceReceiptRecord,
+    PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
-)
-from .saliency_policy import (
-    ADVANCED_SALIENCY_METHODS,
-    selected_saliency_methods_from_params,
 )
 
 SALIENCY_RUNTIME_WORKSPACE_BYTES = TRAINING_RUNTIME_WORKSPACE_BYTES
@@ -74,10 +71,7 @@ class _ModelMemoryEstimate:
     source: str
 
 
-_SaliencyPreflightReceipt = ResourceReceiptRecord[ResourcePreflightResult]
-
-
-class SaliencyResourceAdmission:
+class SaliencyResourceAdmission(PreflightReceiptAuthority):
     """Authorize one exact saliency recomputation before evaluator mutation."""
 
     def __init__(
@@ -85,13 +79,12 @@ class SaliencyResourceAdmission:
         *,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._authority = ResourceReceiptAuthority[ResourcePreflightResult](
+        super().__init__(
             command_name=CommandName.SALIENCY.value,
             ttl_seconds=SALIENCY_PREFLIGHT_RECEIPT_TTL_SECONDS,
             max_receipts=SALIENCY_PREFLIGHT_RECEIPT_LIMIT,
             clock=clock or time.monotonic,
         )
-        self._lock = RLock()
 
     def authorize(
         self,
@@ -101,46 +94,13 @@ class SaliencyResourceAdmission:
     ) -> ResourcePreflightResult:
         """Consume a matching receipt or raise a backend-issued challenge."""
         annotated = self._annotate(params, preflight)
-        token = command.resource_preflight_token
-        with self._lock:
-            if annotated.blocking:
-                self._authority.discard(token)
-                enforce_resource_preflight(annotated, confirmed=False)
-
-            if not annotated.requires_confirmation:
-                self._authority.discard(token)
-                enforce_resource_preflight(annotated, confirmed=False)
-                return _with_diagnostics(
-                    annotated,
-                    confirmation_receipt_reused=False,
-                )
-
-            receipt = self._matching(token, annotated)
-            if receipt is not None:
-                if not command.resource_preflight_confirmed:
-                    raise self._confirmation_error(receipt)
-                enforce_resource_preflight(annotated, confirmed=True)
-                consumed = self._authority.consume(
-                    receipt.challenge.challenge_id,
-                    scope_fingerprint=receipt.challenge.scope_fingerprint,
-                    configuration_fingerprint=(
-                        receipt.challenge.configuration_fingerprint
-                    ),
-                    preflight_fingerprint=receipt.challenge.preflight_fingerprint,
-                )
-                if consumed is None:
-                    raise self._confirmation_error(self._issue(annotated))
-                return _with_diagnostics(
-                    annotated,
-                    confirmation_receipt_reused=True,
-                )
-
-            if token:
-                self._authority.discard(token)
-            receipt = None
-            if not command.resource_preflight_confirmed:
-                receipt = self._pending(annotated)
-            raise self._confirmation_error(receipt or self._issue(annotated))
+        reused = self.authorize_preflight(
+            annotated,
+            token=command.resource_preflight_token,
+            confirmed=command.resource_preflight_confirmed,
+            reuse_pending=not command.resource_preflight_confirmed,
+        )
+        return _with_diagnostics(annotated, confirmation_receipt_reused=reused)
 
     @staticmethod
     def _annotate(
@@ -175,51 +135,6 @@ class SaliencyResourceAdmission:
             configuration_fingerprint=configuration_fingerprint,
             preflight_fingerprint=preflight_fingerprint,
             scope_fingerprint=scope_fingerprint,
-        )
-
-    def _matching(
-        self,
-        token: str | None,
-        preflight: ResourcePreflightResult,
-    ) -> _SaliencyPreflightReceipt | None:
-        diagnostics = preflight.diagnostics
-        return self._authority.peek(
-            token,
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    def _pending(
-        self,
-        preflight: ResourcePreflightResult,
-    ) -> _SaliencyPreflightReceipt | None:
-        diagnostics = preflight.diagnostics
-        return self._authority.pending(
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    def _issue(
-        self,
-        preflight: ResourcePreflightResult,
-    ) -> _SaliencyPreflightReceipt:
-        diagnostics = preflight.diagnostics
-        return self._authority.issue(
-            scope_fingerprint=str(diagnostics["scope_fingerprint"]),
-            payload=preflight,
-            configuration_fingerprint=str(diagnostics["configuration_fingerprint"]),
-            preflight_fingerprint=str(diagnostics["preflight_fingerprint"]),
-        )
-
-    @staticmethod
-    def _confirmation_error(
-        receipt: _SaliencyPreflightReceipt,
-    ) -> ResourceConfirmationRequiredError:
-        return ResourceConfirmationRequiredError(
-            receipt.payload,
-            challenge=receipt.challenge,
         )
 
 
@@ -273,7 +188,11 @@ def estimate_saliency_resources(
         )
     includes_cpu_work = any(bool(option.use_cpu) for option in execution_options)
     gpu_indices = sorted(
-        {_gpu_index(option) or 0 for option in execution_options if not option.use_cpu}
+        {
+            training_gpu_index(option) or 0
+            for option in execution_options
+            if not option.use_cpu
+        }
     )
     uses_cpu = not gpu_indices
     model_estimate = _estimate_model_memory(
@@ -292,8 +211,8 @@ def estimate_saliency_resources(
     peak_record_attribution_bytes = 0
     method_count = len(selected_methods)
     for index, dataset in enumerate(dataset_list):
-        epoch_data = _call(dataset, "get_epoch_data")
-        data = _call(epoch_data, "get_data") if epoch_data is not None else None
+        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+        data = read_optional_resource_input(epoch_data, "get_data")
         if data is None and epoch_data is not None:
             data = getattr(epoch_data, "data", None)
         shape = _epoch_shape(data, dataset_index=index)
@@ -344,9 +263,9 @@ def estimate_saliency_resources(
     )
     tensor_workspace_bytes = expanded_batch_bytes * tensor_copy_count
     activation_factor = (
-        max(_activation_factor(holder.model_holder) for holder in retained_holders)
+        max(model_activation_factor(holder.model_holder) for holder in retained_holders)
         if retained_holders
-        else _activation_factor(model_holder)
+        else model_activation_factor(model_holder)
     )
     activation_bytes = int(expanded_batch_bytes * activation_factor)
     device_before_margin_bytes = int(
@@ -479,7 +398,7 @@ def check_saliency_resource_preflight(
         results.append(vram_result)
         vram_results.append(vram_result)
 
-    vram_result = max(
+    worst_vram = max(
         vram_results,
         key=lambda result: (RISK_SAFE, RISK_UNKNOWN, RISK_WARNING, RISK_BLOCKING).index(
             result.risk_level
@@ -487,33 +406,16 @@ def check_saliency_resource_preflight(
         default=None,
     )
 
-    issues: list[str] = []
-    warnings: list[str] = []
-    unknowns: list[str] = []
-    for result in results:
-        if result.blocking:
-            issues.append(result.message)
-        elif result.warning:
-            warnings.append(result.message)
-        elif result.risk_level == RISK_UNKNOWN:
-            unknowns.append(result.message)
     diagnostics = {
         **estimate,
         "ram_risk_level": ram_result.risk_level,
         "ram": ram_result.to_diagnostics(),
-        "vram_risk_level": (
-            RISK_SAFE if vram_result is None else vram_result.risk_level
-        ),
-        "vram": None if vram_result is None else vram_result.to_diagnostics(),
+        "vram_risk_level": RISK_SAFE if worst_vram is None else worst_vram.risk_level,
+        "vram": None if worst_vram is None else worst_vram.to_diagnostics(),
         "vram_checks": [result.to_diagnostics() for result in vram_results],
         "suggestions": list(SALIENCY_MEMORY_SUGGESTIONS),
     }
-    return ResourcePreflightResult(
-        issues=tuple(issues),
-        diagnostics=diagnostics,
-        warnings=tuple(warnings),
-        unknowns=tuple(unknowns),
-    )
+    return ResourcePreflightResult.from_checks(diagnostics, *results)
 
 
 def _noise_partition_details(
@@ -624,7 +526,7 @@ def _estimate_model_memory(
 ) -> _ModelMemoryEstimate:
     largest_bytes: int | None = None
     for holder in training_plan_holders:
-        records = _call(holder, "get_plans")
+        records = read_optional_resource_input(holder, "get_plans")
         if records is None:
             continue
         try:
@@ -653,8 +555,8 @@ def _estimate_model_memory(
         )
     model_args: dict[str, Any] = {}
     for dataset in datasets:
-        epoch_data = _call(dataset, "get_epoch_data")
-        candidate = _call(epoch_data, "get_model_args")
+        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+        candidate = read_optional_resource_input(epoch_data, "get_model_args")
         if isinstance(candidate, dict):
             model_args = dict(candidate)
             break
@@ -787,33 +689,6 @@ def _mask_count(
             f"{label} split for dataset {dataset_index + 1}."
         )
     return count
-
-
-def _activation_factor(model_holder: Any) -> float:
-    target_model = getattr(model_holder, "target_model", None)
-    name = str(getattr(target_model, "__name__", "") or "").lower()
-    for key, factor in MODEL_ACTIVATION_FACTORS.items():
-        if key in name:
-            return factor
-    return DEFAULT_ACTIVATION_FACTOR
-
-
-def _gpu_index(option: Any) -> int | None:
-    value = getattr(option, "gpu_idx", None)
-    try:
-        return None if value is None else int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _call(obj: Any, method_name: str) -> Any:
-    method = getattr(obj, method_name, None)
-    if not callable(method):
-        return None
-    try:
-        return method()
-    except Exception:
-        return None
 
 
 def _optional_non_negative_int(value: Any) -> int | None:

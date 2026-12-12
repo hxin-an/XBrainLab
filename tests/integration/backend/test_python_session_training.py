@@ -19,7 +19,7 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.training.record import EvalRecord
 
 
@@ -99,7 +99,7 @@ def test_python_training_metrics_and_saliency_match_persisted_eegnet_run(
         def fail_evaluation(*_args, **_kwargs):
             raise RuntimeError("injected evaluator failure")
 
-        monkeypatch.setattr(Evaluator, "evaluate_with_saliency", fail_evaluation)
+        monkeypatch.setattr(attribution, "evaluate_with_saliency", fail_evaluation)
         with pytest.raises(ApplicationError):
             session.compute_saliency(methods=["SmoothGrad"])
         assert session.evaluation_metrics() == expected

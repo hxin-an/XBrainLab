@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.python_script import EMPTY_SESSION_SCRIPT
+from XBrainLab.scripting.render import EMPTY_SESSION_SCRIPT
 from XBrainLab.ui.components.modal_presentation import AlertSeverity, ask_confirmation
 from XBrainLab.ui.dialogs.common import (
     dark_dialog_stylesheet,
@@ -55,6 +55,15 @@ _SCRIPT_ENCODINGS = {
     *(f"cp{n}" for n in range(1250, 1259)),
     *(f"iso8859_{n}" for n in range(2, 17) if n != 12),
 }
+
+
+def _choose_file(picker: QFileDialog) -> str | None:
+    try:
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            return next(iter(picker.selectedFiles()), None)
+        return None
+    finally:
+        picker.deleteLater()
 
 
 def _read_python_source(path: Path) -> str:
@@ -281,7 +290,9 @@ class PythonScriptDialog(QDialog):
         if self._discard_changes(dirty):
             super().reject()
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def closeEvent(self, event: QCloseEvent | None) -> None:  # noqa: N802
+        if event is None:
+            return
         if self._busy:
             event.ignore()
         else:
@@ -291,12 +302,10 @@ class PythonScriptDialog(QDialog):
         picker = QFileDialog(self, "Open Python script")
         picker.setFileMode(QFileDialog.FileMode.ExistingFile)
         picker.setNameFilter("Python scripts (*.py)")
-        try:
-            if picker.exec() != QDialog.DialogCode.Accepted:
-                return
-            path = Path(picker.selectedFiles()[0])
-        finally:
-            picker.deleteLater()
+        selected = _choose_file(picker)
+        if not selected:
+            return
+        path = Path(selected)
 
         try:
             source = _read_python_source(path)
@@ -454,12 +463,9 @@ class PythonScriptDialog(QDialog):
         picker.setNameFilter("Python scripts (*.py)")
         picker.setDefaultSuffix("py")
         picker.selectFile(str(suggested) if suggested else "study.py")
-        try:
-            if picker.exec() != QDialog.DialogCode.Accepted:
-                return
-            destination = picker.selectedFiles()[0]
-        finally:
-            picker.deleteLater()
+        destination = _choose_file(picker)
+        if not destination:
+            return
 
         source = self._active_text()
         try:

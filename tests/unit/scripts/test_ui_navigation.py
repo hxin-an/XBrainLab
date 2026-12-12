@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from PyQt6.QtCore import QTimer
 
-from scripts.dev.ui_navigation import open_workflow_panel
+from scripts.validation.ui_navigation import open_workflow_panel
 
 
 def test_open_workflow_panel_returns_an_already_materialized_panel(qapp) -> None:

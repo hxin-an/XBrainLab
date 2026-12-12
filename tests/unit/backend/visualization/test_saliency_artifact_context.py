@@ -16,13 +16,13 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.backend.training.record.eval import EvalRecord
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
     SaliencyProducerIdentity,
 )
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.record.eval import EvalRecord
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.visualization.base import Visualizer
 
 

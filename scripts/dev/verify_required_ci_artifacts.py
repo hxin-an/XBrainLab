@@ -6,13 +6,20 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from scripts.dev.ci_source_provenance import validate_ci_source_provenance
+from scripts.dev.handoff_gate_spec import (
+    COMPLETE_REGRESSION_OUTCOME,
+    HANDOFF_GATE_SPECS,
+    OutcomePolicy,
+)
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
     SHARDED_PYTEST_RUNNER_ID,
+    required_outcome_failure,
     validate_attestation_payload,
 )
 
@@ -23,81 +30,250 @@ def _pytest_failure(
     payload: Mapping[str, Any],
     *,
     expected_runner: str,
+    expected_args: tuple[str, ...],
+    selectors: tuple[str, ...],
 ) -> str | None:
-    command_args = payload.get("command_args")
-    if not isinstance(command_args, list) or any(
-        not isinstance(item, str) for item in command_args
-    ):
-        return "pytest completion arguments are missing or malformed"
     validated, failure = validate_attestation_payload(
         payload,
         expected_runner=expected_runner,
-        expected_args=command_args,
+        expected_args=expected_args,
         expected_exit_code=0,
     )
     if failure is not None or validated is None:
         return failure or "pytest completion attestation is invalid"
-    counts = validated["counts"]
-    outcomes = validated["outcomes"]
-    if counts["executed"] <= 0 or not outcomes:
-        return "pytest completion did not execute any tests"
-    if any(counts.get(name) != 0 for name in ("failed", "errors")):
-        return "pytest completion contains a failed or error outcome"
-    return None
+    policy = (
+        OutcomePolicy.pytest_strict()
+        if expected_runner == REQUIRED_PYTEST_RUNNER_ID
+        else COMPLETE_REGRESSION_OUTCOME
+    )
+    failures = policy.pytest_failures(validated["counts"])
+    if failures:
+        return " ".join(failures)
+    return required_outcome_failure(
+        validated,
+        selectors,
+        allow_skipped=expected_runner == SHARDED_PYTEST_RUNNER_ID,
+        require_exact_scope=True,
+    )
 
 
-def _sharded_pytest_failure(payload: Mapping[str, Any]) -> str | None:
-    return _pytest_failure(payload, expected_runner=SHARDED_PYTEST_RUNNER_ID)
+def _pytest_validator(
+    contract: str, path: Path, *, job_key: str, github_job: str, runner_os: str
+) -> ArtifactValidator | None:
+    if contract == "required-pytest":
+        gate_id = {
+            "public-bids-visible-ui.json": "wizard-format-matrix",
+            "required-public-io.json": "required-public-io",
+        }.get(path.name)
+        if gate_id is None or (job_key, github_job, runner_os) != (
+            "public-dataset-gate",
+            "public-dataset-gate",
+            "Linux",
+        ):
+            return None
+        invocation = HANDOFF_GATE_SPECS[gate_id].pytest_attestation_contract()
+        if invocation is None:
+            return None
+        runner, args = invocation
+        if gate_id == "required-public-io":
+            # CI also checks the two JSONs that the public-fixture job just produced.
+            args = (
+                *args[:-1],
+                "tests/unit/scripts/captured_public_matrices.py",
+                args[-1],
+            )
+        selectors = tuple(arg for arg in args if arg.startswith("tests/"))
+    else:
+        from scripts.dev.run_tests import platform_ci_groups
+
+        runner_label = {"Windows": "windows-latest", "macOS": "macos-latest"}.get(
+            runner_os
+        )
+        profile = path.stem
+        shards = platform_ci_groups(windows=runner_os == "Windows").get(profile)
+        if (
+            runner_label is None
+            or github_job != "platform-test"
+            or not shards
+            or path.suffix != ".json"
+            or job_key != f"{runner_label}-{profile}-py311"
+        ):
+            return None
+        runner, args = SHARDED_PYTEST_RUNNER_ID, (profile,)
+        selectors = tuple(selector for _, files in shards for selector in files)
+    return partial(
+        _pytest_failure, expected_runner=runner, expected_args=args, selectors=selectors
+    )
 
 
-def _required_pytest_failure(payload: Mapping[str, Any]) -> str | None:
-    return _pytest_failure(payload, expected_runner=REQUIRED_PYTEST_RUNNER_ID)
+def _dpi_gate_failure(payload: Mapping[str, Any], *, directory: Path) -> str | None:
+    from scripts.validation import run_app_polish_ui_dpi_gate as dpi
 
-
-def _human_like_failure(payload: Mapping[str, Any]) -> str | None:
-    summary = payload.get("pass_fail_summary")
-    artifact_run = payload.get("artifact_run")
-    if (
-        payload.get("status") != "passed"
-        or not isinstance(summary, Mapping)
-        or summary.get("passed") is not True
-        or not isinstance(artifact_run, Mapping)
-        or artifact_run.get("schema_version") != 2
+    source = dpi.collect_source_identity(dpi.ROOT, refresh=True)
+    valid, reason = dpi.validate_dpi_gate_manifest(
+        payload, expected_source_digest=source["source_digest"]
+    )
+    if not valid:
+        return reason
+    if payload["source_identity"] != source:
+        return "Windows DPI source identity does not match the checkout"
+    for scale, declared in zip(
+        dpi.REQUIRED_SCALE_FACTORS, payload["captures"], strict=True
     ):
-        return "human-like walkthrough is not a passed canonical result"
+        try:
+            observed = dpi.read_scale_capture(
+                scale=scale, output_dir=directory, source_identity=source
+            )
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            return f"Cannot read Windows DPI evidence at {scale:g}x: {error}"
+        if not observed["evidence_valid"]:
+            return f"Windows DPI evidence failed at {scale:g}x: {observed['validation_reason']}"
+        for key, value in observed.items():
+            if key != "validation_reason" and declared.get(key) != value:
+                return f"Windows DPI {key} disagrees with evidence at {scale:g}x"
     return None
 
 
-def _ui_baseline_failure(payload: Mapping[str, Any]) -> str | None:
-    if (
-        payload.get("schema_version") != 2
-        or payload.get("artifact_type") != "xbrainlab.ui_visual_baseline"
-        or payload.get("passed") is not True
-    ):
-        return "UI baseline is not a passed canonical result"
-    return None
-
-
-def _dpi_gate_failure(payload: Mapping[str, Any]) -> str | None:
-    from scripts.dev.run_app_polish_ui_dpi_gate import validate_dpi_gate_manifest
-
-    source = payload.get("source_identity")
-    digest = source.get("source_digest") if isinstance(source, Mapping) else None
-    if not isinstance(digest, str) or not digest:
-        return "Windows DPI source identity is missing"
-    valid, reason = validate_dpi_gate_manifest(payload, expected_source_digest=digest)
-    return None if valid else reason
-
-
-def _strict_validation_failure(payload: Mapping[str, Any]) -> str | None:
+def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str | None:
     strict = payload.get("strict_validation")
     if not isinstance(strict, Mapping) or strict.get("ok") is not True:
         return "strict validation is missing or failed"
+    workflow = payload.get(workflow_field)
+    if not isinstance(workflow, Mapping) or not isinstance(workflow.get("cases"), list):
+        return "real workflow evidence is missing"
+
+    from scripts.validation.report_data_interpretation_format_matrix import (
+        GENERATED_CONTRACT_CASES,
+        PUBLIC_FIXTURE_FACT_CONTRACTS,
+        REAL_WORKFLOW_CASES,
+        WORKFLOW_STAGES,
+        public_fixture_fact_mismatches,
+        summarize_real_workflow_results,
+        workflow_case_contract,
+        workflow_expectation_mismatches,
+    )
+
+    cases = workflow["cases"]
+    try:
+        expected_cases = {
+            case.case_id: case
+            for case in (*REAL_WORKFLOW_CASES, *GENERATED_CONTRACT_CASES)
+        }
+        if {case["case_id"] for case in cases} != expected_cases.keys():
+            return "real workflow case inventory is incomplete or unexpected"
+        if any(
+            case["stages"][stage]["ok"] is not True
+            for case in cases
+            for stage in WORKFLOW_STAGES
+        ):
+            return "a required real workflow stage failed"
+        for row in cases:
+            definition = expected_cases[row["case_id"]]
+            if any(
+                row.get(key) != value
+                for key, value in workflow_case_contract(definition).items()
+            ):
+                return "real workflow case does not match the configured source and expectations"
+            manifest = row["fixture_evidence"]
+            if definition.fixture_group:
+                expected_status = "verified"
+            elif definition.evidence_scope == "generated_contract":
+                expected_status = "generated"
+            else:
+                expected_status = "not_applicable"
+            if manifest.get("status") != expected_status or manifest.get(
+                "manifest_verified"
+            ) is not bool(definition.fixture_group):
+                return (
+                    f"fixture manifest evidence contradicts case {definition.case_id}"
+                )
+            facts = row["fixture_facts"]
+            contract = PUBLIC_FIXTURE_FACT_CONTRACTS.get(definition.case_id)
+            if (
+                facts.get("case_id") != definition.case_id
+                or facts.get("status") != ("passed" if contract else "not_applicable")
+                or facts.get("mismatches") != []
+                or (contract and public_fixture_fact_mismatches(contract, facts))
+                or row["observations"].get("fixture_facts_verified") is not True
+            ):
+                return f"fixture facts contradict case {definition.case_id}"
+            if row.get("failed_stage") or workflow_expectation_mismatches(
+                definition, row["observations"]
+            ):
+                return "real workflow observations do not satisfy the case expectations"
+        summary = summarize_real_workflow_results(cases)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return "real workflow records are malformed"
+    if not summary["all_required_passed"] or workflow.get("summary") != summary:
+        return "real workflow results do not support the recorded summary"
+    return None
+
+
+def _dataset_matrix_failure(payload: Mapping[str, Any]) -> str | None:
+    if failure := _matrix_failure(
+        payload, workflow_field="data_interpretation_workflows"
+    ):
+        return failure
+    from scripts.validation.report_dataset_validation_matrix import (
+        expected_complete_matrix,
+    )
+
+    expected = expected_complete_matrix(payload["data_interpretation_workflows"])
+    if any(payload.get(key) != value for key, value in expected.items()):
+        return "dataset rows or requirements contradict the complete fixture inventory"
+    return None
+
+
+def _format_matrix_failure(payload: Mapping[str, Any]) -> str | None:
+    if failure := _matrix_failure(payload, workflow_field="real_workflows"):
+        return failure
+    from scripts.validation.report_data_interpretation_format_matrix import (
+        FORMAT_CASES,
+        summarize_format_rows,
+    )
+
+    rows = payload.get("rows")
+    expected = [
+        (case, capability)
+        for case in FORMAT_CASES
+        for capability in case.expected_capabilities
+    ]
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        return "format capability row inventory is incomplete or unexpected"
+    for row, (case, capability) in zip(rows, expected, strict=True):
+        if not isinstance(row, Mapping) or not (
+            row.get("case_id") == case.case_id
+            and row.get("coverage_label") == capability.coverage_label
+            and row.get("source_fixture") == capability.filename
+            and row.get("validation_decision") == case.expected_validation
+            and row.get("observed") is True
+            and row.get("matches_expected") is True
+            and capability.matches(row)
+        ):
+            return "format capability row does not meet its expected contract"
+    summary = summarize_format_rows(rows)
+    case_rows = payload.get("cases")
+    if not isinstance(case_rows, list) or len(case_rows) != len(FORMAT_CASES):
+        return "format case inventory is incomplete or unexpected"
+    for case, row in zip(FORMAT_CASES, case_rows, strict=True):
+        if not isinstance(row, Mapping) or (
+            row.get("case_id") != case.case_id
+            or row.get("source_entry") != case.source_entry
+            or row.get("source_hint") != case.source_hint
+            or row.get("validation_decision") != case.expected_validation
+        ):
+            return "format case does not match its observed capability rows"
+    if payload.get("summary") != summary or payload["strict_validation"] != {
+        "ok": True,
+        "synthetic_capabilities_match": True,
+        "real_workflows_pass": True,
+    }:
+        return "format matrix summary contradicts the observed capabilities"
     return None
 
 
 def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
-    from scripts.dev.run_public_cross_source_training_smoke import (
+    from scripts.validation.run_public_cross_source_training_smoke import (
         summarize_public_smoke_results,
     )
 
@@ -119,15 +295,36 @@ def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
 
 
 _ARTIFACT_VALIDATORS: dict[str, ArtifactValidator] = {
-    "data-interpretation-format": _strict_validation_failure,
-    "dataset-validation": _strict_validation_failure,
-    "human-like": _human_like_failure,
+    "data-interpretation-format": _format_matrix_failure,
+    "dataset-validation": _dataset_matrix_failure,
     "public-cross-source": _public_cross_source_failure,
-    "required-pytest": _required_pytest_failure,
-    "sharded-pytest": _sharded_pytest_failure,
-    "ui-baseline": _ui_baseline_failure,
-    "windows-dpi": _dpi_gate_failure,
 }
+
+
+def _validator_for(contract: str, directory: Path) -> ArtifactValidator | None:
+    if contract == "windows-dpi":
+        return partial(_dpi_gate_failure, directory=directory)
+    if contract == "human-like":
+        from scripts.validation.capture_human_like_product_walkthrough import (
+            validate_walkthrough_payload,
+        )
+
+        def human_like(payload: Mapping[str, Any]) -> str | None:
+            valid, reason = validate_walkthrough_payload(
+                dict(payload), artifact_dir=directory
+            )
+            return None if valid else reason
+
+        return human_like
+    if contract == "ui-baseline":
+        from scripts.validation.capture_ui_baseline import validate_ui_baseline_evidence
+
+        def visual_baseline(payload: Mapping[str, Any]) -> str | None:
+            valid, reason = validate_ui_baseline_evidence(payload, output_dir=directory)
+            return None if valid else reason
+
+        return visual_baseline
+    return _ARTIFACT_VALIDATORS.get(contract)
 
 
 def verify_required_ci_artifacts(
@@ -141,10 +338,24 @@ def verify_required_ci_artifacts(
     """Return failures for each missing/failed result and its source binding."""
     failures: list[str] = []
     for contract, path in required_artifacts:
-        validator = _ARTIFACT_VALIDATORS.get(contract)
-        if validator is None:
-            failures.append(f"Unknown required CI artifact contract: {contract}")
-            continue
+        if contract in {"required-pytest", "sharded-pytest"}:
+            validator = _pytest_validator(
+                contract,
+                path,
+                job_key=expected_job_key,
+                github_job=expected_github_job,
+                runner_os=expected_runner_os,
+            )
+            if validator is None:
+                failures.append(
+                    f"Unexpected pytest artifact for {expected_job_key}: {path.name}"
+                )
+                continue
+        else:
+            validator = _validator_for(contract, path.parent)
+            if validator is None:
+                failures.append(f"Unknown required CI artifact contract: {contract}")
+                continue
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except OSError:

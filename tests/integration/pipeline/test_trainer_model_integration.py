@@ -6,31 +6,31 @@ command workflow.
 """
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import mne
 import numpy as np
 import pytest
 import torch
 
-from scripts.dev.training_evidence_fixture import verify_real_training_artifacts
+from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
     EvaluationRunIdentity,
     EvaluationSummaryIdentity,
-    build_evaluation_model_summary_result,
+    build_prepared_evaluation_model_summary,
+    prepare_evaluation_model_summary,
 )
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
-from XBrainLab.backend.model_base import EEGNet
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import RecordKey
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 def _make_synthetic_dataset():
@@ -64,9 +64,9 @@ def _make_synthetic_dataset():
     dataset.remaining_mask[:] = False
 
     split_indices = (
-        set(dataset.get_training_indices()),
-        set(dataset.get_val_indices()),
-        set(dataset.get_test_indices()),
+        set(np.flatnonzero(dataset.train_mask)),
+        set(np.flatnonzero(dataset.val_mask)),
+        set(np.flatnonzero(dataset.test_mask)),
     )
     assert split_indices[0].isdisjoint(split_indices[1])
     assert split_indices[0].isdisjoint(split_indices[2])
@@ -143,20 +143,21 @@ class TestTrainerModelIntegration:
         verify_real_training_artifacts(Path(record.target_path))
 
         plan_identity = EvaluationPlanIdentity(plan_index=0)
-        summary = build_evaluation_model_summary_result(
-            SimpleNamespace(training_plan_holders=lambda: (plan,)),
+        preparation = prepare_evaluation_model_summary(
+            [plan],
             EvaluationSummaryIdentity(
                 plan=plan_identity,
                 run=EvaluationRunIdentity(plan=plan_identity, run_index=0),
             ),
         )
+        summary = build_prepared_evaluation_model_summary(preparation)
         assert "=== Run: Repeat-0 ===" in summary.text
         assert "EEGNet" in summary.text
         assert "Total params" in summary.text
 
     def test_sccnet_model(self, synthetic_dataset, tmp_path):
         """Pipeline also works with SCCNet model."""
-        from XBrainLab.backend.model_base import SCCNet
+        from XBrainLab.backend.model_base.SCCNet import SCCNet
 
         dataset, _n_classes, _n_channels, _n_samples = synthetic_dataset
 

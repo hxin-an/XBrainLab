@@ -5,7 +5,8 @@ from __future__ import annotations
 import mne
 import numpy as np
 
-from ..load_data import Raw
+from XBrainLab.backend.dataset.recording import Raw
+
 from .base import PreprocessBase
 
 

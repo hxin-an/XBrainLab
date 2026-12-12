@@ -15,7 +15,7 @@ from XBrainLab.backend.application import (
     ErrorType,
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingTerminalOutcome,
 )
@@ -76,6 +76,51 @@ def _history_row(*, status="Running", epochs=(0.7,), run_index=0):
             "train": {"accuracy": list(epochs), "loss": [1 - value for value in epochs]}
         },
     }
+
+
+def test_training_history_requires_a_publication(qtbot):
+    query = MagicMock()
+    panel = TrainingPanel(
+        query_port=query,
+        publication_port=None,
+        action_port=MagicMock(),
+        transient_port=Observable(),
+    )
+    qtbot.addWidget(panel)
+
+    assert panel._history_for_render() is None
+    query.query_training_history.assert_not_called()
+
+
+def test_history_button_tracks_its_own_decision_and_publication_loss(qtbot):
+    ports = _typed_training_ports()
+    panel = _panel(ports)
+    qtbot.addWidget(panel)
+    initial = ports.get_view_publication()
+    clear = CommandName.CLEAR_TRAINING_HISTORY.value
+    for revision, (included, verified, expected) in enumerate(
+        [
+            (True, True, True),
+            (False, True, False),
+            (True, True, True),
+            (True, False, False),
+        ],
+        start=1,
+    ):
+        decisions = dict(initial.capabilities.capabilities)
+        if included:
+            decisions[clear] = CommandCapability(command_name=clear, enabled=True)
+        publication = replace(
+            initial,
+            revision=revision,
+            capabilities=CapabilityPolicy(decisions),
+            verified=verified,
+        )
+        ports.get_view_publication.return_value = publication
+        assert panel._on_application_view_publication_changed(publication)
+        qtbot.waitUntil(lambda rev=revision: panel._last_application_revision == rev)
+        assert panel.sidebar.btn_clear.isEnabled() is expected
+        assert not panel.sidebar.btn_start.isEnabled()
 
 
 def test_training_panel_acknowledges_unrelated_publication_without_redraw(qtbot):
@@ -515,8 +560,8 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
         assert message in panel.log_text.toPlainText()
     panel.update_loop(log_epochs=True)
     assert (message in panel.log_text.toPlainText()) is (not pinned_history)
-    # The delayed command reconciliation path must obey the same selection.
-    panel.refresh_terminal_publication()
+    # Repainting the terminal publication must preserve the selected history.
+    panel.update_panel()
     log = panel.log_text.toPlainText()
     assert panel.history_table.item(0, 3).text() == "Completed early"
     assert panel.history_table.item(1, 3).text() == "Pending"

@@ -4,12 +4,13 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from typing import Any
 
+from XBrainLab.backend.dataset.recording import Raw
+
 from ..application.owned_work import (
     bind_captured_owned_work,
     capture_owned_work,
     owned_work_checkpoint,
 )
-from ..load_data import Raw
 from ..utils import validate_list_type
 
 
@@ -40,10 +41,14 @@ class PreprocessBase:
             ValueError: If the list is empty.
 
         """
+        recordings = list(preprocessed_data_list)
+        if not recordings:
+            raise ValueError("No valid data is loaded")
+        validate_list_type(recordings, Raw, "preprocessed_data_list")
         self.preprocessed_data_list: list[Raw] = []
-        total = len(preprocessed_data_list)
+        total = len(recordings)
         memo: dict[int, Any] = {}
-        for index, preprocessed_data in enumerate(preprocessed_data_list):
+        for index, preprocessed_data in enumerate(recordings):
             owned_work_checkpoint(
                 "Preparing working EEG recordings",
                 completed=index,
@@ -55,20 +60,6 @@ class PreprocessBase:
                 completed=index + 1,
                 total=total,
             )
-        self.check_data()
-
-    def check_data(self) -> None:
-        """Check if the data is valid.
-
-        Raises:
-            TypeError: If the data contains items that are
-                        not instances of :class:`XBrainLab.backend.load_data.Raw`.
-            ValueError: If the data is empty.
-
-        """
-        if not self.preprocessed_data_list:
-            raise ValueError("No valid data is loaded")
-        validate_list_type(self.preprocessed_data_list, Raw, "preprocessed_data_list")
 
     def get_preprocessed_data_list(self) -> list[Raw]:
         """Get the preprocessed data list."""
@@ -116,6 +107,10 @@ class PreprocessBase:
             return self._data_preprocess_serial(*args, **kwargs)
         return self._data_preprocess_parallel(*args, **kwargs)
 
+    def _process_recording(self, recording: Raw, *args, **kwargs) -> None:
+        self._data_preprocess(recording, *args, **kwargs)
+        recording.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
+
     def _data_preprocess_serial(self, *args, **kwargs) -> list[Raw]:
         total = len(self.preprocessed_data_list)
         for index, preprocessed_data in enumerate(self.preprocessed_data_list):
@@ -124,8 +119,7 @@ class PreprocessBase:
                 completed=index,
                 total=total,
             )
-            self._data_preprocess(preprocessed_data, *args, **kwargs)
-            preprocessed_data.add_preprocess(self.get_preprocess_desc(*args, **kwargs))
+            self._process_recording(preprocessed_data, *args, **kwargs)
             owned_work_checkpoint(
                 "Preprocessing EEG recordings",
                 completed=index + 1,
@@ -147,10 +141,7 @@ class PreprocessBase:
                     completed=completed,
                     total=total,
                 )
-                self._data_preprocess(preprocessed_data, *args, **kwargs)
-                preprocessed_data.add_preprocess(
-                    self.get_preprocess_desc(*args, **kwargs)
-                )
+                self._process_recording(preprocessed_data, *args, **kwargs)
 
         pending = iter(self.preprocessed_data_list)
         with ThreadPoolExecutor(

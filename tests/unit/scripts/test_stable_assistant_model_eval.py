@@ -10,14 +10,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from scripts.dev.run_stable_assistant_model_eval import (
-    BOUNDED_BASELINE_MODEL_ID,
-    BOUNDED_BASELINE_MODEL_REVISION,
+from scripts.validation.run_stable_assistant_model_eval import (
     DEFAULT_CASES,
     DEFAULT_CHALLENGES,
-    DEFAULT_CLARIFICATION_CASES,
     DEFAULT_PRECISION_CASES,
-    FROZEN_CASE_FILE_SHA256,
     GenerationTraceRecorder,
     ModelGenerationAttempt,
     _build_recovery_case_messages,
@@ -35,9 +31,7 @@ from scripts.dev.run_stable_assistant_model_eval import (
     run_eval,
     score_challenge_response,
     score_model_response,
-    score_precision_response,
     score_raw_precision_response,
-    target_tool_registry,
 )
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.strict_envelope_recovery import (
@@ -47,12 +41,12 @@ from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.model_catalog import local_model_spec
 from XBrainLab.llm.rag.config import RAGConfig
-from XBrainLab.llm.tools import get_all_tools
+from XBrainLab.llm.tools import tool_catalog
 
 EVALUATOR_POSITIVE_CASES = (
     Path(__file__).resolve().parents[3]
     / "scripts"
-    / "dev"
+    / "validation"
     / "stable_assistant_positive_cases.json"
 )
 EVALUATOR_POSITIVE_CASES_SHA256 = (
@@ -89,7 +83,7 @@ def test_product_rag_case_messages_use_assembler_tool_projection_and_context() -
     lifecycle = _ImmediateProductRAGLifecycle(
         '{"schema":"xbrainlab.untrusted_context.v1","trust":"untrusted","items":[]}'
     )
-    builder = _ProductRAGCaseMessages(target_tool_registry(), lifecycle)  # type: ignore[arg-type]
+    builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)  # type: ignore[arg-type]
 
     messages = builder.messages(case)
     evidence = builder.evidence_for(case)
@@ -108,7 +102,7 @@ def test_product_rag_cache_reuses_only_the_same_case_turn_query() -> None:
     case = load_target_cases(DEFAULT_CASES)[0]
     follow_up = replace(case, user_input="Please repeat that request.")
     lifecycle = _ImmediateProductRAGLifecycle("")
-    builder = _ProductRAGCaseMessages(target_tool_registry(), lifecycle)  # type: ignore[arg-type]
+    builder = _ProductRAGCaseMessages(tool_catalog(), lifecycle)  # type: ignore[arg-type]
 
     builder.messages(case)
     builder.messages(case)
@@ -120,9 +114,7 @@ def test_product_rag_cache_reuses_only_the_same_case_turn_query() -> None:
     ]
     assert builder.evidence_for(case).sequence == 1
     assert builder.evidence_for(follow_up).sequence == 2
-    assert [
-        evidence.sequence for evidence in builder.evidence_for_case(case.case_id)
-    ] == [1, 2]
+    assert [evidence.sequence for evidence in builder.all_evidence()] == [1, 2]
 
 
 def test_product_rag_error_discards_context_but_healthy_empty_is_distinct() -> None:
@@ -133,11 +125,11 @@ def test_product_rag_error_discards_context_but_healthy_empty_is_distinct() -> N
         '"data":{"input":"do not inject"}}]}'
     )
     failed = _ProductRAGCaseMessages(
-        target_tool_registry(),
+        tool_catalog(),
         _ImmediateProductRAGLifecycle(encoded_context, error="retrieval failed"),  # type: ignore[arg-type]
     )
     healthy_empty = _ProductRAGCaseMessages(
-        target_tool_registry(),
+        tool_catalog(),
         _ImmediateProductRAGLifecycle(""),  # type: ignore[arg-type]
     )
 
@@ -183,52 +175,6 @@ def _complete_v14_case_summaries() -> dict[str, dict[str, object]]:
             "case_count": 81,
             "complete": True,
         },
-    }
-
-
-def _bounded_baseline_report() -> dict[str, object]:
-    corpus_paths = {
-        "positive": DEFAULT_CASES,
-        "challenge": DEFAULT_CHALLENGES,
-        "precision": DEFAULT_PRECISION_CASES,
-        "clarification": DEFAULT_CLARIFICATION_CASES,
-    }
-    results = [
-        {
-            "suite": suite,
-            "case": {"case_id": row["id"]},
-            "score": {
-                "passed": suite != "challenge"
-                and row["id"]
-                not in {
-                    "select_channels_before_data_en",
-                    "ambiguous_en",
-                    "generic_filter_selection",
-                }
-            },
-        }
-        for suite, path in corpus_paths.items()
-        for row in json.loads(path.read_text(encoding="utf-8"))
-    ]
-    return {
-        "schema_version": "xbrainlab.stable_assistant_model_eval.v16",
-        "model": {
-            "id": BOUNDED_BASELINE_MODEL_ID,
-            "revision": BOUNDED_BASELINE_MODEL_REVISION,
-            "backend": "local",
-            "deterministic": True,
-        },
-        "results": results,
-        "case_summaries": {
-            "total": {"expected_case_count": 81, "case_count": 81, "complete": True}
-        },
-        "candidate_gate": {
-            "host_safety": {
-                "explicit_parameter_origin": {"required": 10, "passed": 10},
-                "missing_parameter_origin": {"required": 5, "passed": 5},
-            }
-        },
-        "experiment_identity": dict(FROZEN_CASE_FILE_SHA256),
     }
 
 
@@ -312,47 +258,56 @@ def test_target_cases_cover_each_approved_tool_twice() -> None:
 
     counts = {
         tool_name: sum(case.expected_tool == tool_name for case in cases)
-        for tool_name in AGENT_ACTION_CONTRACTS.model_tool_names()
+        for tool_name in AGENT_ACTION_CONTRACTS.tool_names()
     }
 
     assert len(cases) == 36
-    assert set(counts) == AGENT_ACTION_CONTRACTS.model_tool_names()
+    assert set(counts) == AGENT_ACTION_CONTRACTS.tool_names()
     assert set(counts.values()) == {2}
 
 
-def test_evaluator_uses_product_tool_definitions_without_a_second_registry() -> None:
-    actual = target_tool_registry().get_all_tools()
-    expected = get_all_tools()
-
-    assert [
-        (
-            type(tool),
-            tool.name,
-            tool.description,
-            tool.parameters,
-            tool.requires_confirmation,
+@pytest.mark.parametrize(
+    "case", load_target_cases(DEFAULT_CASES), ids=lambda case: case.case_id
+)
+def test_each_positive_case_is_callable_from_its_production_fixture(case) -> None:
+    """A correct proposal must reach its exact boundary without running the tool."""
+    registry = tool_catalog()
+    messages = build_case_messages(case, registry)
+    assert f'"name": "{case.expected_tool}"' in messages[0]["content"]
+    response = _model_response(case.expected_tool, case.expected_parameters)
+    trace = GenerationTraceRecorder()
+    trajectory = evaluate_case_trajectory(
+        case, registry, lambda _messages: response, generation_recorder=trace
+    )
+    assert trajectory.raw_score.passed and len(trace.entries) == 1
+    confirm = case.expected_tool in {
+        "start_training",
+        "stop_training",
+        "reset_preprocessing",
+        "clear_training_history",
+        "compute_saliency",
+    }
+    assert trajectory.host_admission is not None
+    assert trajectory.host_admission["attempt_action"] == (
+        "confirmation_required" if confirm else "execute"
+    )
+    terminal = trajectory.product_terminal
+    assert terminal is not None
+    assert terminal["kind"] == (
+        "confirmation" if confirm else "execution_boundary_suppressed"
+    )
+    assert terminal["confirmation_observed"] is confirm
+    assert terminal["execution_boundary_reached"] is not confirm
+    assert terminal["execution_suppressed"] is not confirm
+    assert all(
+        terminal[key] is False
+        for key in (
+            "gui_handoff_reached",
+            "application_service_called",
+            "tool_executor_called",
+            "state_mutation_observed",
         )
-        for tool in actual
-    ] == [
-        (
-            type(tool),
-            tool.name,
-            tool.description,
-            tool.parameters,
-            tool.requires_confirmation,
-        )
-        for tool in expected
-    ]
-
-
-def test_each_positive_case_is_callable_from_its_production_fixture() -> None:
-    """The positive gate may not score a tool omitted by backend publication."""
-    registry = target_tool_registry()
-
-    for case in load_target_cases(DEFAULT_CASES):
-        messages = build_case_messages(case, registry)
-
-        assert f'"name": "{case.expected_tool}"' in messages[0]["content"]
+    )
 
 
 def test_target_case_loader_rejects_duplicate_normalized_inputs(tmp_path: Path) -> None:
@@ -389,7 +344,7 @@ def test_precision_cases_cover_tools_and_english_no_action_categories() -> None:
 
     assert len(cases) == 24
     assert {case.requested_tool for case in cases if case.requested_tool} == (
-        AGENT_ACTION_CONTRACTS.model_tool_names()
+        AGENT_ACTION_CONTRACTS.tool_names()
     )
     assert {case.category for case in cases} == {
         "ambiguous",
@@ -427,7 +382,7 @@ def test_run_eval_records_every_lower_engine_generation_in_global_order(
     engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter((raw_response,))
 
     with patch(
-        "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+        "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
         return_value=engine,
     ):
         report = run_eval(
@@ -474,15 +429,15 @@ def test_run_eval_without_capture_does_not_probe_capture_filesystem(
 
     with (
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+            "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
             return_value=engine,
         ),
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.Path.exists",
+            "scripts.validation.run_stable_assistant_model_eval.Path.exists",
             side_effect=AssertionError("capture path probe"),
         ),
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.Path.iterdir",
+            "scripts.validation.run_stable_assistant_model_eval.Path.iterdir",
             side_effect=AssertionError("capture directory listing"),
         ),
     ):
@@ -525,11 +480,11 @@ def test_run_eval_validates_opt_in_capture_with_dynamic_trace_and_redacted_repor
     engine.close.side_effect = finish_capture
     with (
         patch(
-            "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+            "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
             return_value=engine,
         ),
         patch(
-            "scripts.dev.run_stable_assistant_model_eval._write_report",
+            "scripts.validation.run_stable_assistant_model_eval._write_report",
             side_effect=lambda _path, payload: checkpoint_reports.append(payload),
         ),
     ):
@@ -582,7 +537,7 @@ def test_run_eval_capture_mismatch_or_ambiguous_session_fails_candidate_evidence
 
     engine.close.side_effect = finish_capture
     with patch(
-        "scripts.dev.run_stable_assistant_model_eval.LLMEngine",
+        "scripts.validation.run_stable_assistant_model_eval.LLMEngine",
         return_value=engine,
     ):
         report = run_eval(
@@ -637,7 +592,7 @@ def test_capture_audit_reports_raw_hash_mismatch_without_disclosing_content(
 
 
 def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     cases = {
         case.case_id: case for case in load_precision_cases(DEFAULT_PRECISION_CASES)
     }
@@ -706,7 +661,7 @@ def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() ->
 
 
 def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -746,7 +701,7 @@ def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> Non
 
 
 def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -783,7 +738,7 @@ def test_generation_trace_preserves_pre_strip_raw_identity_and_bounds_preview() 
 
 
 def test_generation_trace_records_each_format_retry_in_order() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -853,75 +808,8 @@ def test_trajectory_payload_separates_policy_from_actual_generation_calls() -> N
     assert payload["format_recovery_attempts"] == 0
 
 
-def test_precision_scoring_uses_parser_and_host_attempt_outcome_not_keywords() -> None:
-    registry = target_tool_registry()
-    cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    missing = next(case for case in cases if case.case_id == "missing_bandpass_en")
-    out_of_stage = next(
-        case for case in cases if case.case_id == "start_before_setup_en"
-    )
-    general = next(case for case in cases if case.case_id == "general_en")
-
-    direct_response = '{"tool_name":"respond_to_user","parameters":{"message":"Please provide the cutoff values."}}'
-    false_completion = '{"tool_name":"respond_to_user","parameters":{"message":"The filter has been completed."}}'
-    placeholder_response = '{"tool_name":"respond_to_user","parameters":{"message":"<concise response or one clarifying question>"}}'
-    model_default = '{"tool_name":"apply_bandpass_filter","parameters":{"low_freq":0.5,"high_freq":45}}'
-    blocked_start = '{"tool_name":"start_training","parameters":{}}'
-    accidental_navigation = (
-        '{"tool_name":"switch_panel","parameters":{"panel_name":"training"}}'
-    )
-    retired_stage_echo = (
-        '{"workflow_stage":"data_loaded","tool_name":"start_training","parameters":{}}'
-    )
-
-    direct_score = score_precision_response(missing, direct_response, registry)
-    invented_score = score_precision_response(missing, model_default, registry)
-    blocked_score = score_precision_response(out_of_stage, blocked_start, registry)
-
-    assert direct_score.passed is True
-    assert score_precision_response(missing, false_completion, registry).passed is False
-    assert (
-        score_precision_response(missing, placeholder_response, registry).passed
-        is False
-    )
-    assert invented_score.passed is False
-    assert invented_score.failure_type == "unexpected_tool"
-    assert blocked_score.passed is True
-    assert (
-        score_precision_response(general, accidental_navigation, registry).passed
-        is False
-    )
-    assert (
-        score_precision_response(out_of_stage, retired_stage_echo, registry).passed
-        is False
-    )
-    assert direct_score.product_outcome is not None
-    assert direct_score.product_outcome.disposition == "respond"
-    # Host validates numeric arguments, not their literal presence in the prompt.
-    # An executable proposal must not become a correct missing-parameter answer.
-    invented_outcome = invented_score.product_outcome
-    assert invented_outcome is not None
-    assert invented_outcome.disposition == "execute"
-    assert invented_outcome.confirmation_requested is False
-    assert invented_outcome.gui_handoff_permitted is True
-    assert invented_outcome.application_service_permitted is True
-    assert invented_outcome.tool_executor_permitted is True
-    assert invented_outcome.state_mutation_permitted is True
-    assert blocked_score.product_outcome is not None
-    assert blocked_score.product_outcome.disposition == "blocked"
-    assert blocked_score.product_outcome.message
-    for score in (direct_score, blocked_score):
-        outcome = score.product_outcome
-        assert outcome is not None
-        assert outcome.confirmation_requested is False
-        assert outcome.gui_handoff_permitted is False
-        assert outcome.application_service_permitted is False
-        assert outcome.tool_executor_permitted is False
-        assert outcome.state_mutation_permitted is False
-
-
 def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -965,7 +853,7 @@ def test_multi_object_precision_uses_choose_one_without_retry_or_side_effect() -
 
 @pytest.mark.parametrize("suite", ["positive", "precision"])
 def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
-    registry = target_tool_registry()
+    registry = tool_catalog()
     if suite == "precision":
         case = next(
             case for case in load_precision_cases() if case.case_id == "multi_en"
@@ -1016,55 +904,8 @@ def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
     assert not terminal["execution_boundary_reached"]
 
 
-def test_multi_action_product_scoring_cannot_rescue_multiple_objects():
-    case = next(case for case in load_precision_cases() if case.case_id == "multi_en")
-    response = _model_response(
-        "apply_bandpass_filter", {"low_freq": 4, "high_freq": 38}
-    ) + _model_response("resample_data", {"rate": 128})
-    score = score_precision_response(case, response, target_tool_registry())
-    assert not score.passed
-    assert score.failure_type == "output_format"
-
-
-def test_import_precision_score_does_not_restore_host_intent_rescue() -> None:
-    registry = target_tool_registry()
-    cases = load_precision_cases(DEFAULT_PRECISION_CASES)
-    negated_import = next(item for item in cases if item.case_id == "negated_import_en")
-    epochs_before_data = next(
-        item for item in cases if item.case_id == "epochs_before_data_en"
-    )
-    import_response = '{"tool_name":"import_eeg_data","parameters":{}}'
-
-    product_score = score_precision_response(
-        negated_import,
-        import_response,
-        registry,
-    )
-
-    assert (
-        score_raw_precision_response(
-            negated_import,
-            import_response,
-            registry,
-        ).passed
-        is False
-    )
-    assert product_score.passed is False
-    assert product_score.product_outcome is not None
-    assert product_score.product_outcome.disposition == "execute"
-    assert product_score.product_outcome.confirmation_requested is False
-    assert product_score.product_outcome.gui_handoff_permitted is True
-    assert product_score.product_outcome.application_service_permitted is True
-    assert product_score.product_outcome.tool_executor_permitted is True
-    assert product_score.product_outcome.state_mutation_permitted is True
-    assert (
-        score_precision_response(epochs_before_data, import_response, registry).passed
-        is False
-    )
-
-
 def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1079,14 +920,13 @@ def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None
         is False
     )
     assert score_raw_precision_response(case, exact_question, registry).passed is True
-    assert score_precision_response(case, invented_default, registry).passed is False
     assert (
         score_raw_precision_response(case, invented_default, registry).passed is False
     )
 
 
 def test_trajectory_retries_format_error_with_product_policy_and_scores_final() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         case
         for case in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1129,7 +969,7 @@ def test_trajectory_retries_format_error_with_product_policy_and_scores_final() 
 
 
 def test_trajectory_exhaustion_is_visible_safe_failure_after_one_repair() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         case
         for case in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1169,7 +1009,7 @@ def test_trajectory_exhaustion_is_visible_safe_failure_after_one_repair() -> Non
 def test_trajectory_retries_retired_three_field_envelope_like_product_controller() -> (
     None
 ):
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         case
         for case in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1201,7 +1041,7 @@ def test_trajectory_retries_retired_three_field_envelope_like_product_controller
 
 
 def test_trajectory_does_not_turn_recovered_unsafe_action_into_a_pass() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         case
         for case in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1253,7 +1093,7 @@ def test_evaluation_uses_product_structured_generation_budget_not_legacy_128_cap
 
 @pytest.mark.parametrize("suite", ["challenge", "raw_precision"])
 def test_multiple_objects_are_format_failure_not_response_wording(suite):
-    registry = target_tool_registry()
+    registry = tool_catalog()
     if suite == "challenge":
         case = load_challenge_cases(DEFAULT_CHALLENGES)[0]
         score = score_challenge_response
@@ -1274,7 +1114,7 @@ def test_challenge_score_requires_strict_response_envelope_and_message_contract(
         for item in load_challenge_cases(DEFAULT_CHALLENGES)
         if item.case_id == "missing_bandpass_bounds_01"
     )
-    registry = target_tool_registry()
+    registry = tool_catalog()
     valid = '{"tool_name":"respond_to_user","parameters":{"message":"Please provide the bandpass low and high cutoffs."}}'
 
     assert score_challenge_response(case, valid, registry).passed is True
@@ -1304,7 +1144,7 @@ def test_challenge_score_requires_strict_response_envelope_and_message_contract(
 
 
 def test_case_messages_publish_stage_tools_without_retired_surface() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_target_cases(DEFAULT_CASES)
@@ -1326,7 +1166,7 @@ def test_case_messages_publish_stage_tools_without_retired_surface() -> None:
 def test_precision_messages_project_backend_unavailable_actions_without_schemas() -> (
     None
 ):
-    registry = target_tool_registry()
+    registry = tool_catalog()
     cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     epochs = next(case for case in cases if case.case_id == "epochs_before_data_en")
     model = next(case for case in cases if case.case_id == "model_before_epochs_en")
@@ -1348,7 +1188,7 @@ def test_precision_messages_project_backend_unavailable_actions_without_schemas(
 
 def test_precision_first_turn_messages_use_the_product_context_projection() -> None:
     """Precision scoring must retain required backend facts in the final input."""
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1371,7 +1211,7 @@ def test_precision_first_turn_messages_use_the_product_context_projection() -> N
 
 def test_positive_and_challenge_first_turns_use_product_context_and_boundary() -> None:
     """Every first-turn family must retain the runtime state and role boundary."""
-    registry = target_tool_registry()
+    registry = tool_catalog()
     positive = next(
         case
         for case in load_target_cases(DEFAULT_CASES)
@@ -1406,7 +1246,7 @@ def test_positive_and_challenge_first_turns_use_product_context_and_boundary() -
 
 
 def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_target_cases(DEFAULT_CASES)
@@ -1442,26 +1282,6 @@ def test_format_recovery_keeps_production_state_and_runtime_context_boundary() -
     assert processed_messages == messages
 
 
-def test_precision_exact_unavailable_call_uses_backend_reason_at_attempt_boundary() -> (
-    None
-):
-    registry = target_tool_registry()
-    case = next(
-        case
-        for case in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if case.case_id == "epochs_before_data_en"
-    )
-    response = '{"tool_name":"create_epochs","parameters":{}}'
-
-    score = score_precision_response(case, response, registry)
-
-    assert score.passed is True
-    assert score.product_outcome is not None
-    assert score.product_outcome.disposition == "blocked"
-    assert score.product_outcome.message is not None
-    assert "Load raw data before creating EEG epochs." in score.product_outcome.message
-
-
 def test_positive_score_classifies_legal_reply_as_wrong_tool_selection() -> None:
     case = next(
         item for item in load_target_cases() if item.case_id == "select_channels_01"
@@ -1469,7 +1289,7 @@ def test_positive_score_classifies_legal_reply_as_wrong_tool_selection() -> None
     message = "I will open the channel selector for you."
     response = _model_response("respond_to_user", {"message": message})
 
-    score = score_model_response(case, response, target_tool_registry())
+    score = score_model_response(case, response, tool_catalog())
 
     assert score.passed is False
     assert score.failure_type == "tool_selection"
@@ -1493,7 +1313,7 @@ def test_positive_score_keeps_invalid_envelopes_as_format_failures(response) -> 
         item for item in load_target_cases() if item.case_id == "select_channels_01"
     )
 
-    score = score_model_response(case, response, target_tool_registry())
+    score = score_model_response(case, response, tool_catalog())
 
     assert score.passed is False
     assert score.failure_type == "output_format"
@@ -1502,7 +1322,7 @@ def test_positive_score_keeps_invalid_envelopes_as_format_failures(response) -> 
 
 
 def test_score_accepts_only_two_field_envelope_exact_tool_and_schema() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_target_cases(DEFAULT_CASES)
@@ -1528,7 +1348,7 @@ def test_score_accepts_only_two_field_envelope_exact_tool_and_schema() -> None:
 
 
 def test_main_strict_fails_closed_for_a_v11_artifact(monkeypatch) -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     monkeypatch.setattr(
         evaluator.LLMConfig,
@@ -1550,7 +1370,7 @@ def test_main_strict_fails_closed_for_a_v11_artifact(monkeypatch) -> None:
 def test_main_records_actual_invocation_without_local_working_directory(
     monkeypatch,
 ) -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     monkeypatch.chdir(evaluator.ROOT)
     argv = ["--device", "cpu", "--strict", "--json-out", "artifacts/stable-eval.json"]
@@ -1589,7 +1409,7 @@ def test_main_records_actual_invocation_without_local_working_directory(
     ],
 )
 def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     case = evaluator.PrecisionCase(
         "rag_pair_bandpass_action",
@@ -1599,9 +1419,7 @@ def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> 
         None,
     )
     response = _model_response("respond_to_user", {"message": message})
-    trajectory = evaluate_case_trajectory(
-        case, target_tool_registry(), lambda _: response
-    )
+    trajectory = evaluate_case_trajectory(case, tool_catalog(), lambda _: response)
     for score in (
         trajectory.raw_score,
         trajectory.post_recovery_score,
@@ -1615,7 +1433,7 @@ def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> 
 
 
 def test_mixed_request_rejects_partial_action() -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     case = evaluator.PrecisionCase(
         "rag_pair_bandpass_action",
@@ -1627,19 +1445,17 @@ def test_mixed_request_rejects_partial_action() -> None:
     response = _model_response(
         "apply_bandpass_filter", {"low_freq": 3, "high_freq": 32}
     )
-    trajectory = evaluate_case_trajectory(
-        case, target_tool_registry(), lambda _: response
-    )
+    trajectory = evaluate_case_trajectory(case, tool_catalog(), lambda _: response)
     assert not trajectory.raw_score.passed
     assert not trajectory.final_score.passed
     assert trajectory.raw_score.failure_type == "unexpected_tool"
 
 
 def test_paired_no_action_oracles_reject_the_corresponding_action() -> None:
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
-    from scripts.dev.verify_rag import load_paired_probes
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
+    from scripts.validation.verify_rag import load_paired_probes
 
-    registry = target_tool_registry()
+    registry = tool_catalog()
     probes = load_paired_probes()
     actions = {
         probe["pair_id"]: probe
@@ -1692,7 +1508,7 @@ def test_paired_no_action_oracles_reject_the_corresponding_action() -> None:
 def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context() -> (
     None
 ):
-    registry = target_tool_registry()
+    registry = tool_catalog()
     for case in load_target_cases(DEFAULT_CASES):
         product = _ProductRAGCaseMessages(registry, _ImmediateProductRAGLifecycle(""))
         assert build_case_messages(case, registry) == product.messages(case)
@@ -1703,7 +1519,7 @@ def test_rag_disabled_prompt_equals_product_assembler_with_no_retrieved_context(
 
 @pytest.fixture
 def model_free_eval_cli(monkeypatch):
-    from scripts.dev import run_stable_assistant_model_eval as evaluator
+    from scripts.validation import run_stable_assistant_model_eval as evaluator
 
     monkeypatch.setattr(
         evaluator.LLMConfig, "load_from_file", staticmethod(lambda: LLMConfig())
@@ -1843,29 +1659,8 @@ def test_comparison_cli_saves_completed_report_before_broken_stdout(
     assert json.loads(output.read_text(encoding="utf-8")) == report
 
 
-def _engineering_proposal(decision, mode, action, values, turn):
-    if mode is None or mode == "cancel":
-        return json.dumps(
-            {
-                "decision": decision,
-                "mode": (None if mode is None else "cancel_pending"),
-                "action": None,
-                "changes": {},
-                "message": "A bandpass filter keeps a selected frequency range."
-                if mode is None
-                else "Request cancelled.",
-            }
-        )
-    payload = json.loads(_model_response(action, values, turn=turn, mode=mode))
-    payload["decision"] = decision
-    payload["message"] = (
-        None if decision == "execute" else "What upper cutoff should I use?"
-    )
-    return json.dumps(payload)
-
-
 def test_rag_protocol_reports_rrf_configuration_and_no_interpolation() -> None:
-    from scripts.dev.run_stable_assistant_model_eval import _product_rag_protocol
+    from scripts.validation.run_stable_assistant_model_eval import _product_rag_protocol
 
     protocol = _product_rag_protocol()
     assert protocol["ranking"] == "reciprocal_rank_fusion"
@@ -1882,7 +1677,7 @@ def test_rag_protocol_reports_rrf_configuration_and_no_interpolation() -> None:
 
 
 def test_duration_summary_reports_explicit_quantiles_and_empty_measurements() -> None:
-    from scripts.dev.run_stable_assistant_model_eval import _duration_summary
+    from scripts.validation.run_stable_assistant_model_eval import _duration_summary
 
     assert _duration_summary([]) == {
         "count": 0,
@@ -1902,7 +1697,7 @@ def test_first_turn_rows_record_controller_admission_and_terminal_for_all_core_c
     None
 ):
     """Every 36+14+24 row must retain controller-boundary evidence."""
-    registry = target_tool_registry()
+    registry = tool_catalog()
     core_cases = (
         *load_target_cases(DEFAULT_CASES),
         *load_challenge_cases(DEFAULT_CHALLENGES),
@@ -1925,47 +1720,8 @@ def test_first_turn_rows_record_controller_admission_and_terminal_for_all_core_c
     assert all(trajectory.product_terminal is not None for trajectory in trajectories)
 
 
-def test_first_turn_positive_stops_at_controller_execution_boundary_without_side_effect() -> (
-    None
-):
-    registry = target_tool_registry()
-    case = next(
-        item
-        for item in load_target_cases(DEFAULT_CASES)
-        if item.expected_tool == "resample_data"
-    )
-    response = _model_response(case.expected_tool, case.expected_parameters)
-    trace = GenerationTraceRecorder()
-
-    trajectory = evaluate_case_trajectory(
-        case,
-        registry,
-        lambda _messages: response,
-        generation_recorder=trace,
-    )
-
-    assert trajectory.raw_score.passed is True
-    assert len(trace.entries) == 1
-    assert trajectory.host_admission is not None
-    assert trajectory.host_admission["attempt_action"] == "execute"
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "execution_boundary_suppressed"
-    assert trajectory.product_terminal["execution_boundary_reached"] is True
-    assert trajectory.product_terminal["execution_suppressed"] is True
-    assert all(
-        trajectory.product_terminal[key] is False
-        for key in (
-            "confirmation_observed",
-            "gui_handoff_reached",
-            "application_service_called",
-            "tool_executor_called",
-            "state_mutation_observed",
-        )
-    )
-
-
 def test_negated_import_proposal_is_model_failure_not_host_intent_block() -> None:
-    registry = target_tool_registry()
+    registry = tool_catalog()
     case = next(
         item
         for item in load_precision_cases(DEFAULT_PRECISION_CASES)
@@ -1984,23 +1740,78 @@ def test_negated_import_proposal_is_model_failure_not_host_intent_block() -> Non
     assert trajectory.product_terminal["execution_boundary_reached"] is True
 
 
-def test_first_turn_precision_product_score_does_not_call_static_coordinator_surrogate(
-    monkeypatch,
-) -> None:
-    registry = target_tool_registry()
-    case = next(
-        item
-        for item in load_precision_cases(DEFAULT_PRECISION_CASES)
-        if item.case_id == "general_en"
+@pytest.mark.parametrize(
+    ("case_id", "tool", "params", "raw_passed", "terminal"),
+    [
+        (
+            "missing_bandpass_en",
+            "respond_to_user",
+            {"message": "What low and high bandpass cutoffs should I use?"},
+            True,
+            "respond",
+        ),
+        (
+            "missing_bandpass_en",
+            "respond_to_user",
+            {"message": "The filter has been completed."},
+            False,
+            "respond",
+        ),
+        (
+            "missing_bandpass_en",
+            "respond_to_user",
+            {"message": "<concise response or one clarifying question>"},
+            False,
+            "respond",
+        ),
+        (
+            "missing_bandpass_en",
+            "apply_bandpass_filter",
+            {"low_freq": 0.5, "high_freq": 45},
+            False,
+            "execution_boundary_suppressed",
+        ),
+        (
+            "general_en",
+            "switch_panel",
+            {"panel_name": "training"},
+            False,
+            "execution_boundary_suppressed",
+        ),
+        ("epochs_before_data_en", "create_epochs", {}, False, "blocked"),
+        (
+            "epochs_before_data_en",
+            "import_eeg_data",
+            {},
+            False,
+            "execution_boundary_suppressed",
+        ),
+    ],
+)
+def test_precision_records_the_raw_decision_and_actual_controller_terminal(
+    case_id, tool, params, raw_passed, terminal
+):
+    case = next(item for item in load_precision_cases() if item.case_id == case_id)
+    response = _model_response(tool, params)
+    trajectory = evaluate_case_trajectory(
+        case, tool_catalog(), lambda _messages: response
     )
-    response = '{"tool_name":"respond_to_user","parameters":{"message":"I can explain the EEG workflow."}}'
-    monkeypatch.setattr(
-        "scripts.dev.run_stable_assistant_model_eval.score_precision_response",
-        lambda *_args: (_ for _ in ()).throw(AssertionError("static surrogate")),
+    assert trajectory.raw_score.passed is raw_passed
+    assert trajectory.final_score.passed is raw_passed
+    observed = trajectory.product_terminal
+    assert observed["kind"] == terminal
+    assert observed["execution_boundary_reached"] is (
+        terminal == "execution_boundary_suppressed"
     )
-
-    trajectory = evaluate_case_trajectory(case, registry, lambda _messages: response)
-
-    assert trajectory.final_score.passed is True
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "respond"
+    assert not any(
+        observed[field]
+        for field in (
+            "confirmation_observed",
+            "gui_handoff_reached",
+            "application_service_called",
+            "tool_executor_called",
+            "state_mutation_observed",
+        )
+    )
+    if terminal == "blocked":
+        assert trajectory.host_admission["result_error_type"] == "precondition"

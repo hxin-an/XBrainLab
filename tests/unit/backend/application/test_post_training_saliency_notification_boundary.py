@@ -10,7 +10,7 @@ from XBrainLab.backend.application.post_training_saliency import (
     PostCommandSaliencyNotificationBoundary,
     SaliencyTerminalNotification,
 )
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
@@ -217,7 +217,7 @@ def test_timer_constructor_failure_uses_autonomous_thread_fallback(
 
     boundary = PostCommandSaliencyNotificationBoundary(fail_once)
     monkeypatch.setattr(
-        "XBrainLab.backend.application.post_training_saliency.Timer",
+        "XBrainLab.backend.training.lifecycle.Timer",
         _TimerConstructorFailure,
     )
 
@@ -263,11 +263,11 @@ def test_retry_owner_constructor_matrix_fails_closed_without_losing_queue(
     boundary = PostCommandSaliencyNotificationBoundary(fail_once)
     with monkeypatch.context() as retry_faults:
         retry_faults.setattr(
-            "XBrainLab.backend.application.post_training_saliency.Timer",
+            "XBrainLab.backend.training.lifecycle.Timer",
             _TimerFailure,
         )
         retry_faults.setattr(
-            "XBrainLab.backend.application.post_training_saliency.Thread",
+            "XBrainLab.backend.training.lifecycle.Thread",
             _ThreadFailure,
         )
 

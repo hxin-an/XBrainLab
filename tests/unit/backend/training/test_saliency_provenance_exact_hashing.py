@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from XBrainLab.backend.training import saliency_provenance as provenance
-from XBrainLab.backend.training.saliency_provenance import (
+from XBrainLab.backend.saliency import provenance
+from XBrainLab.backend.saliency.provenance import (
     SALIENCY_CONTEXT_SCHEMA_VERSION,
     SALIENCY_PRODUCER_SCHEMA_VERSION,
     SaliencyArtifactContext,

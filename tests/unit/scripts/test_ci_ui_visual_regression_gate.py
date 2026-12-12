@@ -1,3 +1,4 @@
+import shlex
 from pathlib import Path
 
 import yaml
@@ -6,16 +7,36 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_ci_routes_ui_changes_to_default_and_windows_dpi_gates():
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-
-    assert "ui_visual: ${{ steps.scope.outputs.ui_visual }}" in workflow
-    assert "python scripts/dev/ci_change_scope.py" in workflow
-    assert "UI Default Visual Regression" in workflow
-    assert "scripts/dev/capture_ui_baseline.py" in workflow
-    assert "UI Windows DPI Regression" in workflow
-    assert "scripts/dev/run_app_polish_ui_dpi_gate.py" in workflow
-    for factor in ("1.0", "1.25", "1.5"):
-        assert factor in workflow
+    jobs = yaml.safe_load(
+        (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    )["jobs"]
+    assert (
+        jobs["changes"]["outputs"]["ui_visual"]
+        == "${{ steps.scope.outputs.ui_visual }}"
+    )
+    scope = next(step for step in jobs["changes"]["steps"] if step.get("id") == "scope")
+    assert 'python scripts/dev/ci_change_scope.py >> "$GITHUB_OUTPUT"' in scope["run"]
+    for job_name, platform, runner in (
+        ("ui-default-visual", "ubuntu", "capture_ui_baseline.py"),
+        ("ui-windows-dpi", "windows", "run_app_polish_ui_dpi_gate.py"),
+    ):
+        job = jobs[job_name]
+        assert "changes" in job["needs"]
+        assert job["if"] == "needs.changes.outputs.ui_visual == 'true'"
+        assert job["runs-on"].startswith(platform)
+        script = f"scripts/validation/{runner}"
+        commands = [
+            shlex.split(step["run"].replace("\\\n", " "), comments=True)
+            for step in job["steps"]
+            if script in step.get("run", "")
+        ]
+        assert len(commands) == 1
+        command = commands[0]
+        assert command[:5] == ["poetry", "run", "--", "python", script]
+        if job_name == "ui-windows-dpi":
+            assert [
+                command[i + 1] for i, arg in enumerate(command) if arg == "--scale"
+            ] == ["1.0", "1.25", "1.5"]
 
 
 def test_ci_routes_agent_guidance_to_a_focused_contract_job() -> None:

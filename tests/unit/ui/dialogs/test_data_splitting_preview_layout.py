@@ -14,9 +14,8 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
     DatasetSplitPreviewRow,
 )
-from XBrainLab.backend.dataset import (
-    DataSplitter,
-    DataSplittingConfig,
+from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
     ValSplitByType,

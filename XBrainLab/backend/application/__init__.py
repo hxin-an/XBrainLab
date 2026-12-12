@@ -8,8 +8,9 @@ the Dataset panel does not import training, torch, sklearn, or visualization.
 
 from __future__ import annotations
 
-from importlib import import_module
 from typing import Any
+
+from XBrainLab import _load_export
 
 _EXPORT_MODULES: dict[str, str] = {
     # commands
@@ -76,8 +77,8 @@ _EXPORT_MODULES: dict[str, str] = {
     "DatasetSplitPreviewReceipt": ".dataset_split_preview",
     "DatasetSplitPreviewRequest": ".dataset_split_preview",
     "DatasetSplitPreviewRow": ".dataset_split_preview",
-    "DatasetSplitRule": ".dataset_split_preview",
-    "DatasetSplitSpecification": ".dataset_split_preview",
+    "DatasetSplitRule": "..splitting.specification",
+    "DatasetSplitSpecification": "..splitting.specification",
     # typed visualization render publication
     "SaliencyCrossFoldIdentity": ".saliency_render",
     "SaliencyPlanIdentity": ".saliency_render",
@@ -120,15 +121,15 @@ _EXPORT_MODULES: dict[str, str] = {
     "TrainingRecommendationValues": ".training_recommendation",
     "TrainingSettingProvenance": ".training_recommendation",
     # data interpretation value objects
-    "AppliedInterpretation": ".data_interpretation",
-    "FileMetadataResolution": ".data_interpretation",
-    "ImportRecipe": ".data_interpretation",
-    "InterpretationCandidate": ".data_interpretation",
-    "InterpretationDecision": ".data_interpretation",
-    "InterpretationPreview": ".data_interpretation",
-    "MetadataFieldResolution": ".data_interpretation",
-    "ScanResult": ".data_interpretation",
-    "ValidationDecision": ".data_interpretation",
+    "AppliedInterpretation": "XBrainLab.backend.load_data.applied",
+    "FileMetadataResolution": "XBrainLab.backend.load_data.metadata",
+    "ImportRecipe": "XBrainLab.backend.load_data.recipe",
+    "InterpretationCandidate": "XBrainLab.backend.load_data.candidate",
+    "InterpretationDecision": "XBrainLab.backend.load_data.applied",
+    "InterpretationPreview": "XBrainLab.backend.load_data.review",
+    "MetadataFieldResolution": "XBrainLab.backend.load_data.metadata",
+    "ScanResult": "XBrainLab.backend.load_data.scan",
+    "ValidationDecision": "XBrainLab.backend.load_data.review",
     # runtime exports stay lazy to keep command-contract imports lightweight
     "ApplicationService": ".service",
     "get_application_service": ".runtime",
@@ -140,10 +141,6 @@ __all__.sort()
 
 def __getattr__(name: str) -> Any:
     """Load public exports on demand without broad startup imports."""
-    module_name = _EXPORT_MODULES.get(name)
-    if module_name is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = import_module(module_name, __name__)
-    value = getattr(module, name)
+    value = _load_export(name, __name__, _EXPORT_MODULES)
     globals()[name] = value
     return value

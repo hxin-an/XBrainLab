@@ -10,6 +10,7 @@ import mne
 import numpy as np
 import pytest
 
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -25,18 +26,6 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.epoch_context import build_epoching_context
 from XBrainLab.backend.application.results import ErrorType
-
-
-def _class_value_decisions(*values: str) -> dict[str, dict[str, object]]:
-    return {
-        value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": value,
-        }
-        for value in values
-    }
 
 
 def _write_exact_end_bids_run(
@@ -117,9 +106,8 @@ def _apply_duration_review_bids_run(
                         "duration_field": "duration",
                         "time_model": "seconds",
                         "placement_method": "interval",
-                        "value_decisions": _class_value_decisions(
-                            "short_event",
-                            "long_event",
+                        "value_decisions": class_value_decisions(
+                            {"short_event": "short_event", "long_event": "long_event"}
                         ),
                     }
                 },
@@ -356,9 +344,8 @@ def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
                         "duration_field": "duration",
                         "time_model": "seconds",
                         "placement_method": "interval",
-                        "value_decisions": _class_value_decisions(
-                            "early_event",
-                            "late_event",
+                        "value_decisions": class_value_decisions(
+                            {"early_event": "early_event", "late_event": "late_event"}
                         ),
                     }
                     for events_path in (first_events, second_events)
@@ -482,9 +469,8 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
                         "duration_field": "duration",
                         "time_model": "seconds",
                         "placement_method": "interval",
-                        "value_decisions": _class_value_decisions(
-                            "early_event",
-                            "late_event",
+                        "value_decisions": class_value_decisions(
+                            {"early_event": "early_event", "late_event": "late_event"}
                         ),
                     }
                 },
@@ -567,9 +553,8 @@ def test_bids_exact_end_manual_inclusive_tmax_is_not_silently_rewritten(
                         "duration_field": "duration",
                         "time_model": "seconds",
                         "placement_method": "interval",
-                        "value_decisions": _class_value_decisions(
-                            "early_event",
-                            "late_event",
+                        "value_decisions": class_value_decisions(
+                            {"early_event": "early_event", "late_event": "late_event"}
                         ),
                     }
                 },

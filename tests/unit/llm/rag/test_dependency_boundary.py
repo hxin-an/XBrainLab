@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 from tomllib import loads
 
@@ -12,6 +14,22 @@ def _main_dependency_names(pyproject: dict[str, object]) -> set[str]:
     dependencies = project["dependencies"]
     assert isinstance(dependencies, list)
     return {Requirement(raw).name for raw in dependencies}
+
+
+def test_rag_corpus_inspection_runs_without_training_runtime() -> None:
+    subprocess.run(  # noqa: S603 - fixed probe in the current interpreter
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "sys.modules['XBrainLab.backend.training'] = None\n"
+            "from XBrainLab.llm.rag import RAGConfig\n"
+            "assert RAGConfig.get_gold_set_path().is_file()\n",
+        ],
+        cwd=REPO_ROOT,
+        check=True,
+        timeout=30,
+    )
 
 
 def test_rag_uses_maintained_langchain_partner_packages() -> None:

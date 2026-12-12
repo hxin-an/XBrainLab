@@ -23,10 +23,7 @@ from XBrainLab.backend.application.owned_work import (
     current_owned_operation_id,
     owned_work_checkpoint,
 )
-from XBrainLab.backend.training_state_contract import (
-    TrainingReadBoundary,
-    TrainingStateToken,
-)
+from XBrainLab.backend.training.state import TrainingReadBoundary, TrainingStateToken
 
 
 def _request(generation: int = 3) -> EvaluationRenderRequest:

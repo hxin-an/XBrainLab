@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from XBrainLab.backend.services.dataset_state_service import DatasetDetachedReadPort
+from XBrainLab.backend.dataset.state import DatasetDetachedReadPort
 
 from .commands import Command, QueryStateCommand
 from .errors import PreconditionError
+from .pipeline_stage import pipeline_stage_readiness_summary
+from .results import ChangedState, CommandResult, ErrorType, HandlerResult
 from .state import ApplicationStateSnapshot
 
 if TYPE_CHECKING:
     from .state_service import StateSnapshotService
-
-HandlerResult = str | tuple[str, dict[str, Any]]
+    from .view_publication import ApplicationViewPublication
 
 
 class QueryStateCommandService:
@@ -25,25 +25,81 @@ class QueryStateCommandService:
         *,
         dataset: DatasetDetachedReadPort,
         state_builder: StateSnapshotService,
-        get_state: Callable[[], ApplicationStateSnapshot],
     ) -> None:
         self.dataset = dataset
         self.state_builder = state_builder
-        self.get_state = get_state
+
+    def published_result(
+        self, command: QueryStateCommand, publication: ApplicationViewPublication
+    ) -> CommandResult:
+        """Project an admitted revision without reading mutable study data."""
+        state = publication.state
+        # The public serializer spends a shared node budget in insertion order.
+        # Keep the state and capabilities ahead of publication metadata.
+        if command.query == "state":
+            diagnostics: dict[str, Any] = {
+                "state": state.to_dict(),
+                "capabilities": publication.effective_capabilities.to_dict(),
+                "publication_generation": publication.generation,
+                "publication_revision": publication.revision,
+                "state_reliable": state.state_reliable,
+                "view_verified": publication.verified,
+                "view_stale": publication.stale,
+            }
+            if publication.refresh_error is not None:
+                diagnostics["view_refresh_error"] = publication.refresh_error
+            unavailable = "Application state could not be verified. Retry shortly."
+        elif command.query == "data_summary":
+            diagnostics = {
+                "query": command.query,
+                "publication_generation": publication.generation,
+                "publication_revision": publication.revision,
+                "view_verified": publication.verified,
+                "view_stale": publication.stale,
+            }
+            unavailable = "Dataset summary is temporarily unavailable. Retry shortly."
+        else:
+            raise ValueError(f"Unknown published query: {command.query}")
+
+        if not publication.usable:
+            message = publication.unavailable_reason or unavailable
+            return CommandResult.failure_result(
+                command_name=command.name.value,
+                message=message,
+                state=state,
+                changed_state=ChangedState(state_unknown=True),
+                error_type=ErrorType.PRECONDITION,
+                recoverable=True,
+                error_message=message,
+                diagnostics=diagnostics,
+            )
+
+        if command.query == "data_summary":
+            message = "Dataset summary ready."
+            diagnostics = self.state_builder.data_summary_from_published_state(state)
+        else:
+            message = pipeline_stage_readiness_summary(state)
+        return CommandResult.success_result(
+            command_name=command.name.value,
+            message=message,
+            state=state,
+            changed_state=ChangedState(),
+            diagnostics=diagnostics,
+        )
 
     def handle_query_state(
         self,
         command: Command,
         *,
-        state: ApplicationStateSnapshot | None = None,
+        state: ApplicationStateSnapshot,
     ) -> HandlerResult:
         if not isinstance(command, QueryStateCommand):
             raise TypeError("Invalid command for query_state")
 
         query = str(command.query or "state").lower()
-        if query == "state":
+        if query in {"state", "data_summary"}:
             raise PreconditionError(
-                "State queries must use ApplicationService publication routing.",
+                "Published queries must use ApplicationService publication routing.",
             )
         if query == "data_lists":
             loaded_rows = self.dataset.get_loaded_data_rows()
@@ -84,13 +140,7 @@ class QueryStateCommandService:
                     "targets": rows,
                 },
             )
-        if query == "data_summary":
-            state = state if state is not None else self.get_state()
-            return "Dataset summary ready.", self.state_builder.data_summary_from_state(
-                state,
-            )
         if query == "preprocess_diagnostics":
-            state = state if state is not None else self.get_state()
             return (
                 "Preprocess diagnostics ready.",
                 dict(state.preprocessed.diagnostics),

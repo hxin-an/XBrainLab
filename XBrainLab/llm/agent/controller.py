@@ -22,7 +22,7 @@ from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
 )
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
-from XBrainLab.llm.tools import AVAILABLE_TOOLS
+from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
     APPLICATION_COMMAND_TOOLS,
     ToolAvailabilityContext,
@@ -34,7 +34,6 @@ from XBrainLab.llm.tools.result_contract import (
     redact_public_text,
     safe_unexpected_failure,
 )
-from XBrainLab.llm.tools.tool_registry import ToolRegistry
 from XBrainLab.product_language import ASSISTANT_CANCELLED_MESSAGE
 
 from .assembler import ContextAssembler, PromptToolPublication
@@ -273,15 +272,11 @@ class LLMController(QObject):
         self._turn_orchestrator = AssistantTurnOrchestrator()
         self._tool_attempt_session = AssistantToolAttemptSession()
 
-        # Initialize Tool Registry & Assembler
-        self.registry = ToolRegistry()
-        for tool in AVAILABLE_TOOLS:
-            self.registry.register(tool)
-
+        self.registry = tool_catalog()
         self.assembler = ContextAssembler(self.registry, self.study)
         self.verifier = VerificationLayer(
             tool_schemas={
-                tool.name: tool.parameters for tool in self.registry.get_all_tools()
+                tool.name: tool.parameters for tool in self.registry.values()
             },
         )
 
@@ -489,18 +484,37 @@ class LLMController(QObject):
         """Start one host-correlated request without replacing an active turn."""
         if not isinstance(payload, AssistantTurnRequest):
             raise TypeError("Assistant user turn must use AssistantTurnRequest.")
+        return self._deliver_host_turn(payload)
+
+    def _deliver_host_turn(
+        self,
+        payload: AssistantTurnRequest | AssistantDebugToolRequest,
+    ) -> AssistantTurnDeliveryAcknowledgement:
         try:
             rejection = self._reject_unavailable_host_turn(payload)
             if rejection is not None:
                 return rejection
-            self._turn_orchestrator.bind_host_turn(payload)
-            self._handle_admitted_user_input(payload.text)
+            self._turn_orchestrator.bind_correlation(payload.correlation)
+            if isinstance(payload, AssistantTurnRequest):
+                self._handle_admitted_user_input(payload.text)
+            else:
+                self._execute_admitted_debug_tool(
+                    payload.tool_name,
+                    payload.to_params(),
+                    confirmed=payload.confirmed,
+                    authorization_text=payload.authorization_text,
+                )
         except Exception as exc:
+            debug = isinstance(payload, AssistantDebugToolRequest)
             failure = safe_unexpected_failure(
                 logger,
                 exc,
-                boundary="assistant_turn_controller",
-                operation="deliver_host_turn",
+                boundary="assistant_debug_controller"
+                if debug
+                else "assistant_turn_controller",
+                operation=payload.tool_name
+                if isinstance(payload, AssistantDebugToolRequest)
+                else "deliver_host_turn",
             )
             self._finish_turn_delivery_error(payload)
             return AssistantTurnDeliveryAcknowledgement(
@@ -2089,7 +2103,7 @@ class LLMController(QObject):
                 self.status_update.emit("Stopping...")
                 self._publish_activity(AssistantTurnActivityPhase.STOPPING)
                 self.metrics.finish_turn()
-            if self._turn_orchestrator.waiting_for_rag:
+            if self._turn_orchestrator.active_rag_turn_id is not None:
                 self._invalidate_pending_rag_turn()
                 self._complete_cancelled_turn()
                 return
@@ -2196,34 +2210,7 @@ class LLMController(QObject):
         """Execute one host-correlated diagnostic tool request."""
         if not isinstance(payload, AssistantDebugToolRequest):
             raise TypeError("Assistant debug turns must use AssistantDebugToolRequest.")
-        try:
-            rejection = self._reject_unavailable_host_turn(payload)
-            if rejection is not None:
-                return rejection
-            self._turn_orchestrator.bind_correlation(payload.correlation)
-            self._execute_admitted_debug_tool(
-                payload.tool_name,
-                payload.to_params(),
-                confirmed=payload.confirmed,
-                authorization_text=payload.authorization_text,
-            )
-        except Exception as exc:
-            failure = safe_unexpected_failure(
-                logger,
-                exc,
-                boundary="assistant_debug_controller",
-                operation=payload.tool_name,
-            )
-            self._finish_turn_delivery_error(payload)
-            return AssistantTurnDeliveryAcknowledgement(
-                correlation=payload.correlation,
-                phase=AssistantTurnDeliveryPhase.ERROR,
-                message=failure.message,
-            )
-        return AssistantTurnDeliveryAcknowledgement(
-            correlation=payload.correlation,
-            phase=AssistantTurnDeliveryPhase.ACCEPTED,
-        )
+        return self._deliver_host_turn(payload)
 
     def _execute_admitted_debug_tool(
         self,
@@ -2281,11 +2268,8 @@ class LLMController(QObject):
             return
 
         context = self._tool_attempt_coordinator.context_for(tool_name)
-        state = context.state if isinstance(context.state, dict) else {}
-        workflow_stage = str(state.get("pipeline_stage") or "unavailable")
         publication = PromptToolPublication(
             tool_names=frozenset({tool_name}),
-            workflow_stage=workflow_stage,
             backend_generation=context.generation,
             training_run=(
                 running_training_identity(context.state)

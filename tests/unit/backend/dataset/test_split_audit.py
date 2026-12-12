@@ -11,16 +11,12 @@ import numpy as np
 import pytest
 
 import XBrainLab.backend.dataset.epochs as epochs_module
-from XBrainLab.backend.dataset import (
-    Dataset,
-    DataSplittingConfig,
-    Epochs,
-    TrainingType,
-)
-from XBrainLab.backend.dataset.split_audit import (
-    audit_dataset_splits,
-)
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.splitting.audit import audit_dataset_splits
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 
 
 class _EpochData:
@@ -52,7 +48,6 @@ def _dataset(train, val, test, name="split_0") -> Dataset:
             train_mask=train_mask,
             val_mask=val_mask,
             test_mask=test_mask,
-            is_selected=True,
             get_name=lambda: name,
             get_train_len=lambda: int(train_mask.sum()),
             get_val_len=lambda: int(val_mask.sum()),
@@ -158,7 +153,6 @@ def test_audit_dataset_splits_rejects_one_class_supervised_data() -> None:
             train_mask=train_mask,
             val_mask=val_mask,
             test_mask=test_mask,
-            is_selected=True,
             get_name=lambda: "one-class",
             get_train_len=lambda: 2,
             get_val_len=lambda: 2,

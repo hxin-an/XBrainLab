@@ -190,11 +190,11 @@ def test_reserved_response_profile_uses_real_chat_path_without_granite(
     tmp_path,
 ):
     """A reserved response finishes visibly and leaves the next step dispatchable."""
-    from XBrainLab.backend.controller.chat_controller import (
-        ChatMessagePresentationKind,
-    )
     from XBrainLab.backend.study import Study
     from XBrainLab.llm.agent.controller import LLMController
+    from XBrainLab.ui.chat.controller import (
+        ChatMessagePresentationKind,
+    )
     from XBrainLab.ui.components.agent_manager import AgentManager
     from XBrainLab.ui.components.assistant_runtime_lifecycle import (
         AssistantRuntimeLifecycle,
@@ -272,18 +272,18 @@ def test_reserved_response_profile_uses_real_chat_path_without_granite(
 
 def test_contract_failure_profile_advances_only_on_real_terminals(qtbot):
     """The empty-state profile runs through the real no-model frontend boundary."""
-    from XBrainLab.backend.controller.chat_controller import (
-        ChatMessagePresentationKind,
-    )
     from XBrainLab.backend.study import Study
     from XBrainLab.llm.agent.controller import LLMController
+    from XBrainLab.ui.chat.controller import (
+        ChatMessagePresentationKind,
+    )
     from XBrainLab.ui.components.agent_manager import AgentManager
     from XBrainLab.ui.components.assistant_runtime_lifecycle import (
         AssistantRuntimeLifecycle,
         AssistantRuntimeLifecycleState,
     )
 
-    profile = "scripts/dev/agent_tool_walkthrough/contract-failures.json"
+    profile = "scripts/validation/agent_tool_walkthrough/contract-failures.json"
     app = QApplication.instance()
     assert isinstance(app, QApplication)
     app.setProperty("tool_debug_script", profile)

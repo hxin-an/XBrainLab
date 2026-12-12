@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .utils.check import validate_list_type
 from .utils.logger import logger
 
 if TYPE_CHECKING:
-    from .dataset import Dataset, DatasetGenerator, Epochs
-    from .load_data import Raw
+    from .dataset.dataset import Dataset
+    from .dataset.epochs import Epochs
+    from .dataset.recording import Raw
+    from .splitting.allocation import DatasetGenerator
 
 
 class DataManager:
@@ -47,73 +49,51 @@ class DataManager:
         self,
         loaded_data_list: list[Raw],
         force_update: bool = False,
+        *,
+        before_publish: Callable[[], None] | None = None,
     ) -> None:
-        """Set the loaded raw data list and propagate changes.
-
-        Args:
-            loaded_data_list (list[Raw]): List of loaded raw data objects.
-            force_update (bool, optional): Whether to force update and clear
-                downstream data. Defaults to False.
-
-        """
-        from .load_data import Raw  # noqa: PLC0415
+        """Validate replacement EEG before releasing associated training results."""
+        from .dataset.recording import Raw  # noqa: PLC0415
 
         validate_list_type(loaded_data_list, Raw, "loaded_data_list")
-        # Note: clean_raw_data is internal or called by Study facade if needed.
-        # Here we assume manager logic.
-        self.clean_raw_data(force_update)
-
-        # Keep initial preprocessing state as references. Individual preprocessing
-        # operations already copy before mutation, so this avoids an expensive
-        # eager MNE data clone during import/startup.
-        self.set_preprocessed_data_list(
-            preprocessed_data_list=list(loaded_data_list),
-            force_update=force_update,
-        )
+        if not force_update:
+            self.require_empty_raw_data()
+        processed = list(loaded_data_list)
+        epochs = self._assemble_epochs(processed)
+        if before_publish is not None:
+            before_publish()
+        self._publish_preprocessed(processed, epochs)
         self.loaded_data_list = loaded_data_list
+        self.backup_loaded_data_list = None
+        self.unlock_dataset()
         logger.info("Loaded %s raw data files", len(loaded_data_list))
 
-    def backup_loaded_data(self) -> None:
-        """Backup the currently loaded data list to allow undoing changes
-        (e.g., channel selection).
-        """
-        if self.loaded_data_list:
-            self.backup_loaded_data_list = deepcopy(self.loaded_data_list)
-            logger.info("Backed up loaded data list")
+    @staticmethod
+    def _assemble_epochs(rows: list[Raw]) -> Epochs | None:
+        if not rows or any(row.is_raw() for row in rows):
+            return None
+        from .dataset.epochs import Epochs  # noqa: PLC0415
 
-    # --- Preprocessing ---
+        return Epochs(rows)
+
+    def _publish_preprocessed(self, rows: list[Raw], epochs: Epochs | None) -> None:
+        self.clean_datasets(force_update=True)
+        self.preprocessed_data_list = rows
+        self.epoch_data = epochs
+        logger.info("Set preprocessed data list with %s items", len(rows))
+
     def set_preprocessed_data_list(
         self,
         preprocessed_data_list: list[Raw],
         force_update: bool = False,
     ) -> None:
-        """Set the preprocessed data list and generate epochs if possible.
-
-        Args:
-            preprocessed_data_list (list[Raw]): List of preprocessed data objects.
-            force_update (bool, optional): Whether to force update and clear
-                downstream data. Defaults to False.
-
-        """
-        from .load_data import Raw  # noqa: PLC0415
+        from .dataset.recording import Raw  # noqa: PLC0415
 
         validate_list_type(preprocessed_data_list, Raw, "preprocessed_data_list")
-        self.clean_datasets(force_update=force_update)
-
-        self.preprocessed_data_list = preprocessed_data_list
-        logger.info(
-            f"Set preprocessed data list with {len(preprocessed_data_list)} items",
-        )
-
-        # Check if we should generate epochs
-        if not preprocessed_data_list or any(
-            row.is_raw() for row in preprocessed_data_list
-        ):
-            self.epoch_data = None
-            return
-        from .dataset import Epochs  # noqa: PLC0415
-
-        self.epoch_data = Epochs(preprocessed_data_list)
+        if not force_update:
+            self.require_empty_datasets()
+        epochs = self._assemble_epochs(preprocessed_data_list)
+        self._publish_preprocessed(preprocessed_data_list, epochs)
 
     def reset_preprocess(self, force_update=False) -> None:
         """Reset preprocessing to the original loaded data state.
@@ -122,18 +102,13 @@ class DataManager:
             force_update (bool, optional): Whether to force update. Defaults to False.
 
         """
-        # Restore backup
+        source = self.backup_loaded_data_list or self.loaded_data_list
+        if source:
+            self.set_preprocessed_data_list(list(source), force_update)
         if self.backup_loaded_data_list:
-            logger.info("Restoring loaded data from backup (Undoing Channel Selection)")
-            self.loaded_data_list = self.backup_loaded_data_list
+            self.loaded_data_list = source
             self.backup_loaded_data_list = None
             self.unlock_dataset()
-
-        if self.loaded_data_list:
-            self.set_preprocessed_data_list(
-                list(self.loaded_data_list),
-                force_update=force_update,
-            )
         logger.info("Reset preprocess to loaded data")
 
     # --- Datasets ---
@@ -145,7 +120,7 @@ class DataManager:
             force_update (bool, optional): Whether to force update. Defaults to False.
 
         """
-        from .dataset import Dataset  # noqa: PLC0415
+        from .dataset.dataset import Dataset  # noqa: PLC0415
 
         validate_list_type(datasets, Dataset, "datasets")
         self.clean_datasets(force_update=force_update)
@@ -167,12 +142,12 @@ class DataManager:
         """
         return bool(self.datasets)
 
-    def _guard_clean_raw_data(self) -> None:
+    def require_empty_raw_data(self) -> None:
         """Raise if raw data or datasets exist (interactive guard)."""
         if self.has_raw_data():
             raise ValueError("This step has already been done… clean_raw_data first.")
 
-    def _guard_clean_datasets(self) -> None:
+    def require_empty_datasets(self) -> None:
         """Raise if datasets exist (interactive guard)."""
         if self.has_datasets():
             raise ValueError("This step has already been done… clean_datasets first.")
@@ -185,7 +160,7 @@ class DataManager:
 
         """
         if not force_update:
-            self._guard_clean_raw_data()
+            self.require_empty_raw_data()
         self.clean_datasets(force_update=force_update)
         self.loaded_data_list = []
         self.backup_loaded_data_list = None
@@ -202,7 +177,7 @@ class DataManager:
 
         """
         if not force_update:
-            self._guard_clean_datasets()
+            self.require_empty_datasets()
         self.datasets = []
         self.dataset_generator = None
 
@@ -216,12 +191,3 @@ class DataManager:
         """Unlock the dataset to allow modification."""
         self.dataset_locked = False
         logger.info("Dataset unlocked")
-
-    def is_locked(self) -> bool:
-        """Check if the dataset is locked.
-
-        Returns:
-            bool: True if locked, False otherwise.
-
-        """
-        return self.dataset_locked

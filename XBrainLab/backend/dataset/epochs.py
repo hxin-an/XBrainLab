@@ -13,8 +13,8 @@ import mne
 import numpy as np
 import pandas as pd
 
-from ..load_data import Raw
 from ..utils import validate_list_type
+from .recording import Raw
 
 
 @dataclass(frozen=True)
@@ -115,8 +115,8 @@ def _build_atomic_trial_groups(
     # Unverified source coordinates cannot safely imply relationships. Keeping
     # each such epoch independent avoids fabricating overlap groups; the
     # trial-wise split audit blocks this provenance state.
-    for index in np.flatnonzero(group_ids < 0):
-        group_ids[index] = next_group_id
+    for unverified in np.flatnonzero(group_ids < 0):
+        group_ids[unverified] = next_group_id
         next_group_id += 1
     return group_ids
 
@@ -742,15 +742,6 @@ class Epochs:
         """
         return self.label[mask]
 
-    def get_idx_list_by_mask(self, mask: np.ndarray) -> np.ndarray:
-        """Return list of epoch index of each epoch by mask.
-
-        Args:
-            mask: Mask to filter out remaining epochs. 1D np.ndarray of bool.
-
-        """
-        return self.idx[mask]
-
     def get_epoch_window_provenance(
         self,
     ) -> tuple[EpochWindowProvenance, ...]:
@@ -789,15 +780,6 @@ class Epochs:
 
         """
         return self.session_map[idx]
-
-    def get_label_name(self, idx: int) -> str:
-        """Return label name by label index.
-
-        Args:
-            idx: Label index.
-
-        """
-        return self.label_map[idx]
 
     ## get map
     def get_subject_map(self) -> dict:

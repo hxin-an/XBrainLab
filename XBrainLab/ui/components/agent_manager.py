@@ -1,8 +1,11 @@
 """Qt composition and presentation adapter for the in-app assistant."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
+from weakref import ref
 
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QObject,
     Qt,
@@ -14,9 +17,6 @@ from PyQt6.QtWidgets import QDockWidget
 from XBrainLab.backend.application import (
     ApplicationService,
     get_application_service,
-)
-from XBrainLab.backend.controller.chat_controller import (
-    ChatController,
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.debug.tool_debug_mode import ToolDebugMode
@@ -59,6 +59,9 @@ from XBrainLab.llm.tools.result_contract import (
     safe_unexpected_failure,
 )
 from XBrainLab.ui.chat.assistant_dock import AssistantDockView
+from XBrainLab.ui.chat.controller import (
+    ChatController,
+)
 from XBrainLab.ui.chat.panel import ChatPanel
 from XBrainLab.ui.chat.presentation import (
     ChatTurnPresentation,
@@ -67,6 +70,7 @@ from XBrainLab.ui.chat.presentation import (
 from XBrainLab.ui.chat.turn_state import (
     AssistantUiTurnPhase,
     AssistantUiTurnStateMachine,
+    AssistantUiTurnSubmission,
 )
 from XBrainLab.ui.components.agent_presentation_service import (
     AgentPresentationService,
@@ -590,58 +594,7 @@ class AgentManager(QObject):
     def _wire_assistant_controller(self, controller) -> None:
         """Connect one newly created runtime controller to product UI slots."""
         self._validate_assistant_controller_contract(controller)
-        controller.response_presentation_ready.connect(self._on_controller_response)
-        controller.status_update.connect(self._on_controller_status)
-        controller.activity_changed.connect(self._on_controller_activity)
-        controller.confirmation_requested.connect(self._on_controller_confirmation)
-        controller.panel_navigation_requested.connect(self._on_controller_navigation)
-        controller.workflow_ui_handoff_requested.connect(self._on_controller_handoff)
-        controller.application_command_completed.connect(
-            self._on_controller_command_completed
-        )
-        controller.application_command_started.connect(
-            self._on_controller_command_started
-        )
-
-    @pyqtSlot(object)
-    def _on_controller_response(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._handle_response_presentation(payload)
-
-    @pyqtSlot(str)
-    def _on_controller_status(self, message: str) -> None:
-        if self._controller_signal_is_current():
-            self.on_agent_status_update(message)
-
-    @pyqtSlot(object)
-    def _on_controller_activity(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.on_assistant_activity_changed(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_confirmation(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._show_action_confirmation(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_navigation(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.handle_panel_navigation(payload)
-
-    @pyqtSlot(object)
-    def _on_controller_handoff(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self.handle_workflow_ui_handoff(payload)
-
-    @pyqtSlot()
-    def _on_controller_command_started(self) -> None:
-        if self._controller_signal_is_current():
-            self._on_application_command_started()
-
-    @pyqtSlot(object)
-    def _on_controller_command_completed(self, payload: object) -> None:
-        if self._controller_signal_is_current():
-            self._on_application_command_completed(payload)
+        _ControllerUiBinding(self, controller)
 
     def _on_application_command_started(self) -> None:
         """Mark one Assistant command as in flight and render its activity."""
@@ -667,15 +620,6 @@ class AgentManager(QObject):
         """Release command ownership and track asynchronous training completion."""
         self._application_command_in_flight = False
         self._begin_assistant_training_watch(result)
-
-    def _controller_signal_is_current(self) -> bool:
-        """Reject retired or destroyed Qt senders; direct helpers remain separate."""
-        sender = self.sender()
-        return sender is not None and (
-            sender is self.agent_controller
-            and self._assistant_runtime.initialized
-            and not self.assistant_restart_in_progress
-        )
 
     def _begin_assistant_training_watch(self, result: object) -> None:
         """Track only an asynchronous training run started by this Assistant."""
@@ -718,39 +662,15 @@ class AgentManager(QObject):
             text,
             generation=submission.generation,
         )
-        if not isinstance(admission, RuntimeCommandAdmissionResult):
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant runtime returned an invalid admission result")
-            self._reject_user_submission(
-                text,
-                "The assistant could not accept this request. Try again.",
-            )
-            return AssistantTurnAdmissionResult()
-        if not admission.accepted:
-            self._assistant_turn_state.reject_admission(submission)
-            self._reject_user_submission(text, admission.message)
-            return AssistantTurnAdmissionResult()
-
-        correlation = admission.correlation
-        if correlation is None:
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant admission is missing exact turn correlation")
-            self._reject_user_submission(
-                text,
-                "The assistant could not correlate this request. Try again.",
-            )
-            return AssistantTurnAdmissionResult()
-
-        if not self._assistant_turn_state.complete_admission(
+        correlation = self._finish_submission(
             submission,
-            correlation,
-        ):
-            self._reject_user_submission(
-                text,
-                "The assistant could not correlate this request. Try again.",
-            )
+            admission,
+            lambda message: self._reject_user_submission(text, message),
+            invalid="The assistant could not accept this request. Try again.",
+            mismatched="The assistant could not correlate this request. Try again.",
+        )
+        if correlation is None:
             return AssistantTurnAdmissionResult()
-        self._prepare_admitted_transcript_turn()
         self.chat_controller.add_user_message(text)
         if self.chat_panel is not None:
             self.chat_panel.accept_composer_submission(text)
@@ -765,11 +685,7 @@ class AgentManager(QObject):
     ) -> None:
         """Admit one debug-script action through the normal correlated turn lease."""
         if self.agent_controller is None:
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The assistant runtime must be ready before running diagnostics."
-                )
-            self._show_low_priority_notice(
+            self._reject_debug_step(
                 "The assistant runtime must be ready before running diagnostics."
             )
             return
@@ -784,48 +700,48 @@ class AgentManager(QObject):
             dict(params),
             **debug_options,
         )
-        if not isinstance(admission, RuntimeCommandAdmissionResult):
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant debug runtime returned an invalid admission result")
-            self._show_low_priority_notice(
-                "The diagnostic action could not be started. Try again."
-            )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be started. Try again."
-                )
-            return
-        if not admission.accepted:
-            self._assistant_turn_state.reject_admission(submission)
-            self._show_low_priority_notice(admission.message)
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(admission.message)
-            return
-        correlation = admission.correlation
-        if correlation is None:
-            self._assistant_turn_state.reject_admission(submission)
-            logger.error("Assistant debug admission is missing exact turn correlation")
-            self._show_low_priority_notice(
-                "The diagnostic action could not be correlated. Try again."
-            )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be correlated. Try again."
-                )
-            return
-        if not self._assistant_turn_state.complete_admission(
+        self._finish_submission(
             submission,
-            correlation,
-        ):
-            self._show_low_priority_notice(
-                "The diagnostic action could not be correlated. Try again."
+            admission,
+            self._reject_debug_step,
+            invalid="The diagnostic action could not be started. Try again.",
+            mismatched="The diagnostic action could not be correlated. Try again.",
+        )
+
+    def _reject_debug_step(self, message: str) -> None:
+        self._show_low_priority_notice(message)
+        if self.chat_panel:
+            self.chat_panel.reject_debug_step(message)
+
+    def _finish_submission(
+        self,
+        submission: AssistantUiTurnSubmission,
+        admission: object,
+        reject: Callable[[str], None],
+        *,
+        invalid: str,
+        mismatched: str,
+    ) -> AssistantTurnCorrelation | None:
+        if not isinstance(admission, RuntimeCommandAdmissionResult):
+            logger.error("Assistant runtime returned an invalid admission result")
+            message = invalid
+        elif not admission.accepted:
+            message = admission.message
+        elif (
+            admission.correlation is None
+            or not self._assistant_turn_state.complete_admission(
+                submission, admission.correlation
             )
-            if self.chat_panel:
-                self.chat_panel.reject_debug_step(
-                    "The diagnostic action could not be correlated. Try again."
-                )
-            return
-        self._prepare_admitted_transcript_turn()
+        ):
+            logger.error("Assistant admission does not match the submitted turn")
+            message = mismatched
+        else:
+            self._prepare_admitted_transcript_turn()
+            return admission.correlation
+        # Rejecting an obsolete submission preserves a newer in-flight request.
+        self._assistant_turn_state.reject_admission(submission)
+        reject(message)
+        return None
 
     def _prepare_admitted_transcript_turn(self) -> None:
         """Establish one bounded transcript budget after runtime admission."""
@@ -1528,3 +1444,75 @@ class AgentManager(QObject):
                     redact_public_text(view_mode),
                     target_tab_index,
                 )
+
+
+class _ControllerUiBinding(QObject):
+    """GUI-thread slots bound to one controller for its native Qt lifetime."""
+
+    def __init__(self, manager: AgentManager, controller: LLMController) -> None:
+        super().__init__(manager)
+        self._controller = ref(controller)
+        controller.response_presentation_ready.connect(self.response)
+        controller.status_update.connect(self.status)
+        controller.activity_changed.connect(self.activity)
+        controller.confirmation_requested.connect(self.confirmation)
+        controller.panel_navigation_requested.connect(self.navigation)
+        controller.workflow_ui_handoff_requested.connect(self.handoff)
+        controller.application_command_completed.connect(self.command_completed)
+        controller.application_command_started.connect(self.command_started)
+        controller.destroyed.connect(self.deleteLater)
+
+    def _current_manager(self) -> AgentManager | None:
+        # A queued event can outlive its native sender. Check the bound Python
+        # identity without asking Qt to reconstruct the destroyed QObject.
+        manager = cast(AgentManager, self.parent())
+        controller = self._controller()
+        if (
+            controller is not None
+            and controller is manager.agent_controller
+            and not sip.isdeleted(controller)
+            and manager.agent_initialized
+            and not manager.assistant_restart_in_progress
+        ):
+            return manager
+        return None
+
+    @pyqtSlot(object)
+    def response(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._handle_response_presentation(payload)
+
+    @pyqtSlot(str)
+    def status(self, message: str) -> None:
+        if manager := self._current_manager():
+            manager.on_agent_status_update(message)
+
+    @pyqtSlot(object)
+    def activity(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.on_assistant_activity_changed(payload)
+
+    @pyqtSlot(object)
+    def confirmation(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._show_action_confirmation(payload)
+
+    @pyqtSlot(object)
+    def navigation(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.handle_panel_navigation(payload)
+
+    @pyqtSlot(object)
+    def handoff(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager.handle_workflow_ui_handoff(payload)
+
+    @pyqtSlot(object)
+    def command_completed(self, payload: object) -> None:
+        if manager := self._current_manager():
+            manager._on_application_command_completed(payload)
+
+    @pyqtSlot()
+    def command_started(self) -> None:
+        if manager := self._current_manager():
+            manager._on_application_command_started()

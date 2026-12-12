@@ -8,15 +8,16 @@ from unittest.mock import patch
 
 import pytest
 
-from scripts.dev.inspect_local_assistant_runtime import (
+from scripts.dev.sensitive_path_redaction import contains_sensitive_path
+from scripts.validation.inspect_local_assistant_runtime import (
     classify_runtime,
     main,
     render_markdown,
     run_prompt_smoke,
     run_structured_output_smoke,
 )
-from scripts.dev.sensitive_path_redaction import contains_sensitive_path
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.generation import GenerationProfile
 from XBrainLab.llm.core.model_catalog import local_model_spec
 
 
@@ -157,7 +158,7 @@ def test_runtime_cli_redacts_cache_aliases_from_nested_diagnostics(
     with (
         patch.object(LLMConfig, "load_from_file", return_value=config),
         patch(
-            "scripts.dev.inspect_local_assistant_runtime.classify_runtime",
+            "scripts.validation.inspect_local_assistant_runtime.classify_runtime",
             return_value=classified,
         ),
     ):
@@ -185,25 +186,14 @@ def test_runtime_markdown_does_not_expose_cache_path(tmp_path: Path) -> None:
     assert "cache identity" in rendered
 
 
-def test_prompt_smoke_skips_when_local_runtime_unavailable(tmp_path: Path):
+@pytest.mark.parametrize("run_smoke", [run_prompt_smoke, run_structured_output_smoke])
+def test_smoke_skips_when_local_runtime_unavailable(tmp_path: Path, run_smoke):
     config = LLMConfig()
     config.inference_mode = "local"
     config.active_mode = "local"
     config.cache_dir = str(tmp_path / "models")
 
-    result = run_prompt_smoke(config)
-
-    assert result["status"] == "skipped"
-    assert "Local runtime unavailable" in result["message"]
-
-
-def test_structured_smoke_skips_when_local_runtime_unavailable(tmp_path: Path):
-    config = LLMConfig()
-    config.inference_mode = "local"
-    config.active_mode = "local"
-    config.cache_dir = str(tmp_path / "models")
-
-    result = run_structured_output_smoke(config)
+    result = run_smoke(config)
 
     assert result["status"] == "skipped"
     assert "Local runtime unavailable" in result["message"]
@@ -215,13 +205,20 @@ def test_prompt_smoke_always_closes_loaded_engine():
 
     with (
         patch.object(LLMConfig, "local_backend_ready", return_value=True),
-        patch("scripts.dev.inspect_local_assistant_runtime.LLMEngine") as engine_type,
+        patch(
+            "scripts.validation.inspect_local_assistant_runtime.LLMEngine"
+        ) as engine_type,
     ):
         engine_type.return_value.generate_stream.return_value = iter(["READY"])
 
-        result = run_prompt_smoke(config)
+        result = run_prompt_smoke(config, prompt="Ready?")
 
     assert result["status"] == "passed"
+    assert result["response"] == "READY"
+    assert config.max_new_tokens == 32
+    call = engine_type.return_value.generate_stream.call_args
+    assert call.args[0][-1]["content"] == "Ready?"
+    assert call.kwargs["profile"] is GenerationProfile.INFORMATIONAL_TEXT
     engine_type.return_value.close.assert_called_once_with()
 
 
@@ -231,7 +228,9 @@ def test_structured_smoke_closes_engine_when_generation_fails():
 
     with (
         patch.object(LLMConfig, "local_backend_ready", return_value=True),
-        patch("scripts.dev.inspect_local_assistant_runtime.LLMEngine") as engine_type,
+        patch(
+            "scripts.validation.inspect_local_assistant_runtime.LLMEngine"
+        ) as engine_type,
     ):
         engine_type.return_value.generate_stream.side_effect = RuntimeError("failed")
 
@@ -252,7 +251,9 @@ def test_structured_smoke_accepts_only_the_product_proposal():
 
     with (
         patch.object(LLMConfig, "local_backend_ready", return_value=True),
-        patch("scripts.dev.inspect_local_assistant_runtime.LLMEngine") as engine_type,
+        patch(
+            "scripts.validation.inspect_local_assistant_runtime.LLMEngine"
+        ) as engine_type,
     ):
         engine_type.return_value.generate_stream.return_value = iter([_proposal()])
 
@@ -260,7 +261,9 @@ def test_structured_smoke_accepts_only_the_product_proposal():
 
     assert result["status"] == "passed"
     assert config.max_new_tokens == 256
-    messages = engine_type.return_value.generate_stream.call_args.args[0]
+    call = engine_type.return_value.generate_stream.call_args
+    assert call.kwargs["profile"] is GenerationProfile.STRUCTURED_DECISION
+    messages = call.args[0]
     assert _proposal() in messages[-1]["content"]
     engine_type.return_value.close.assert_called_once_with()
 
@@ -288,7 +291,9 @@ def test_structured_smoke_rejects_non_target_tool_call(response: str):
 
     with (
         patch.object(LLMConfig, "local_backend_ready", return_value=True),
-        patch("scripts.dev.inspect_local_assistant_runtime.LLMEngine") as engine_type,
+        patch(
+            "scripts.validation.inspect_local_assistant_runtime.LLMEngine"
+        ) as engine_type,
     ):
         engine_type.return_value.generate_stream.return_value = iter([response])
 
@@ -318,7 +323,7 @@ def test_structured_smoke_rejects_legacy_arguments_and_prose_wrapped_code():
         with (
             patch.object(LLMConfig, "local_backend_ready", return_value=True),
             patch(
-                "scripts.dev.inspect_local_assistant_runtime.LLMEngine"
+                "scripts.validation.inspect_local_assistant_runtime.LLMEngine"
             ) as engine_type,
         ):
             engine_type.return_value.generate_stream.return_value = iter([response])
@@ -347,11 +352,11 @@ def test_json_main_suppresses_product_info_logs(capsys):
         with (
             patch.object(LLMConfig, "load_from_file", return_value=config),
             patch(
-                "scripts.dev.inspect_local_assistant_runtime.classify_runtime",
+                "scripts.validation.inspect_local_assistant_runtime.classify_runtime",
                 return_value=runtime,
             ),
             patch(
-                "scripts.dev.inspect_local_assistant_runtime.run_prompt_smoke",
+                "scripts.validation.inspect_local_assistant_runtime.run_prompt_smoke",
                 side_effect=_prompt_smoke,
             ),
         ):
@@ -370,11 +375,11 @@ def test_strict_main_fails_when_requested_smoke_fails(capsys):
     with (
         patch.object(LLMConfig, "load_from_file", return_value=config),
         patch(
-            "scripts.dev.inspect_local_assistant_runtime.classify_runtime",
+            "scripts.validation.inspect_local_assistant_runtime.classify_runtime",
             return_value={"classification": "gpu-ready"},
         ),
         patch(
-            "scripts.dev.inspect_local_assistant_runtime.run_structured_output_smoke",
+            "scripts.validation.inspect_local_assistant_runtime.run_structured_output_smoke",
             return_value={"status": "failed", "message": "bad", "response": ""},
         ),
     ):

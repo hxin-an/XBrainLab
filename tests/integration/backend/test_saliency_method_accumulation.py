@@ -14,19 +14,19 @@ from XBrainLab.backend.application import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.backend.dataset import Dataset, DataSplittingConfig, Epochs, TrainingType
-from XBrainLab.backend.load_data import Raw
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
+from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.model_base.EEGNet import EEGNet
+from XBrainLab.backend.saliency import attribution
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import (
-    ModelHolder,
-    Trainer,
-    TrainingEvaluation,
-    TrainingOption,
-    TrainingPlanHolder,
-)
-from XBrainLab.backend.training.evaluator import Evaluator
+from XBrainLab.backend.training.model_holder import ModelHolder
+from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.record import EvalRecord
+from XBrainLab.backend.training.trainer import Trainer
+from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 
 @pytest.fixture
@@ -70,8 +70,9 @@ def real_saliency_service(tmp_path, request):
     trainer.run(interact=False)
     assert all(holder.get_plans()[0].is_finished() for holder in holders)
     study = Study()
-    study.training_manager.set_model_holder(model_holder)
-    study.training_manager.set_training_option(option)
+    study.training_manager.apply_configuration(
+        model_holder=model_holder, training_option=option
+    )
     study.training_manager.trainer = trainer
     service = ApplicationService(study)
     try:
@@ -99,7 +100,7 @@ def test_real_commands_accumulate_methods_and_keep_last_success_after_failure(
     baseline_records = []
     requested_method_sets: list[set[str]] = []
     fresh_method_sets: list[set[str]] = []
-    original_evaluate = Evaluator.evaluate_with_saliency
+    original_evaluate = attribution.evaluate_with_saliency
 
     def observe_requested_methods(*args, **kwargs):
         saliency_params = (
@@ -111,7 +112,7 @@ def test_real_commands_accumulate_methods_and_keep_last_success_after_failure(
         return fresh
 
     monkeypatch.setattr(
-        Evaluator,
+        attribution,
         "evaluate_with_saliency",
         observe_requested_methods,
     )
@@ -195,7 +196,7 @@ def test_real_commands_accumulate_methods_and_keep_last_success_after_failure(
         return evaluate(*args, **kwargs)
 
     with monkeypatch.context() as failure:
-        failure.setattr(Evaluator, "evaluate_with_saliency", fail_second_fold)
+        failure.setattr(attribution, "evaluate_with_saliency", fail_second_fold)
         failed = compute("SmoothGrad", {"methods": ["SmoothGrad"], "nt_samples": 5})
     assert failed.state.visualization.post_training_saliency.phase.value == "failed"
     assert [
@@ -233,7 +234,7 @@ def test_cancel_inside_real_attribution_stops_later_work_and_allows_retry(
 
     compute("Gradient")
     previous = [holder.get_plans()[0].get_saliency_eval_record() for holder in holders]
-    evaluate = Evaluator.evaluate_with_saliency
+    evaluate = attribution.evaluate_with_saliency
     forward_count = 0
 
     def cancel_from_forward(_model, _inputs, _output):
@@ -252,7 +253,9 @@ def test_cancel_inside_real_attribution_stops_later_work_and_allows_retry(
             hook.remove()
 
     with monkeypatch.context() as cancellation:
-        cancellation.setattr(Evaluator, "evaluate_with_saliency", evaluate_with_cancel)
+        cancellation.setattr(
+            attribution, "evaluate_with_saliency", evaluate_with_cancel
+        )
         compute("SmoothGrad")
     assert manager.get_post_training_saliency_status().phase.value == "cancelled"
     assert forward_count == cancel_after_forward
@@ -284,14 +287,14 @@ def test_running_saliency_rejects_recompute_or_cancels_without_losing_results(
     previous = [holder.get_plans()[0].get_saliency_eval_record() for holder in holders]
     entered = Event()
     release = Event()
-    evaluate = Evaluator.evaluate_with_saliency
+    evaluate = attribution.evaluate_with_saliency
 
     def paused_evaluate(*args, **kwargs):
         entered.set()
         assert release.wait(timeout=10)
         return evaluate(*args, **kwargs)
 
-    monkeypatch.setattr(Evaluator, "evaluate_with_saliency", paused_evaluate)
+    monkeypatch.setattr(attribution, "evaluate_with_saliency", paused_evaluate)
     first = service.execute(
         SaliencyCommand(method="SmoothGrad", params={"nt_samples": 2})
     )

@@ -5,7 +5,6 @@ from typing import Any
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QFrame,
     QGroupBox,
     QLabel,
     QPushButton,
@@ -35,6 +34,7 @@ from XBrainLab.ui.application_capabilities import (
     get_epoch_dialog_context,
     has_real_application_context,
     is_stale_publication_result,
+    published_capability,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel, SidebarScrollArea
 from XBrainLab.ui.components.modal_presentation import (
@@ -127,7 +127,6 @@ class PreprocessSidebar(QWidget):
 
         # 1. Aggregate Info
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         layout.addWidget(self.info_panel)
 
         self.import_finishing_label = QLabel(_IMPORT_FINISHING_MESSAGE)
@@ -137,14 +136,7 @@ class PreprocessSidebar(QWidget):
         layout.addWidget(self.import_finishing_label)
 
         # Separator
-        layout.addSpacing(10)
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFrameShadow(QFrame.Shadow.Sunken)
-        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        layout.addSpacing(10)
+        self.scroll_area.add_separator()
 
         # 2. Operations Group
         ops_group = QGroupBox("OPERATIONS")
@@ -579,7 +571,7 @@ class PreprocessSidebar(QWidget):
             sampling_rate_hz=self._current_sampling_rate_hz(),
         )
         if dialog.exec():
-            params = dialog.get_params()
+            params = dialog.get_result()
             if params:
                 l_freq, h_freq, notch_freqs = params
                 command = (
@@ -646,7 +638,7 @@ class PreprocessSidebar(QWidget):
 
         dialog = ResampleDialog(self)
         if dialog.exec():
-            sfreq = dialog.get_params()
+            sfreq = dialog.get_result()
             if sfreq:
                 rate = int(sfreq)
                 self._execute_preprocess_command(
@@ -683,7 +675,7 @@ class PreprocessSidebar(QWidget):
             return
         dialog = RereferenceDialog(self, channel_names)
         if dialog.exec():
-            ref_channels = dialog.get_params()
+            ref_channels = dialog.get_result()
             if ref_channels:
                 self._execute_preprocess_command(
                     PreprocessCommand(
@@ -717,7 +709,7 @@ class PreprocessSidebar(QWidget):
 
         dialog = NormalizeDialog(self)
         if dialog.exec():
-            method = dialog.get_params()
+            method = dialog.get_result()
             if method:
                 self._execute_preprocess_command(
                     PreprocessCommand(
@@ -785,7 +777,7 @@ class PreprocessSidebar(QWidget):
         dialog = EpochingDialog(self, **dialog_kwargs)
         if not dialog.exec():
             return InteractionOutcome.cancelled("Creating EEG epochs was cancelled.")
-        params = dialog.get_params()
+        params = dialog.get_result()
         if not params:
             return InteractionOutcome.accepted(
                 "The EEG epoch dialog was accepted without an applicable change."
@@ -810,17 +802,18 @@ class PreprocessSidebar(QWidget):
         if self._guard_import_finishing():
             return
         publication = get_application_view_publication(self)
-        if publication is None:
+        reset_capability = published_capability(
+            publication, CommandName.RESET_PREPROCESS
+        )
+        if reset_capability is None:
             show_warning(
                 self,
                 "Reset Blocked",
                 _RESET_PREPROCESS_AVAILABILITY_UNAVAILABLE,
             )
             return
-        reset_capability = publication.effective_capabilities.get(
-            CommandName.RESET_PREPROCESS
-        )
-        if reset_capability is not None and not reset_capability.enabled:
+
+        if not reset_capability.enabled:
             show_warning(
                 self,
                 "Reset Blocked",
@@ -831,19 +824,7 @@ class PreprocessSidebar(QWidget):
             )
             return
 
-        if reset_capability is None:
-            show_warning(
-                self,
-                "Reset Blocked",
-                _RESET_PREPROCESS_AVAILABILITY_UNAVAILABLE,
-            )
-            return
-
-        needs_confirmation = reset_capability is None or (
-            reset_capability.confirmation_required
-            or reset_capability.requires_confirmation
-        )
-        if needs_confirmation and not ask_confirmation(
+        if reset_capability.requires_confirmation and not ask_confirmation(
             self,
             severity=AlertSeverity.WARNING,
             title="Confirm Reset",

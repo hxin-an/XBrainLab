@@ -158,7 +158,6 @@ def rendered_dataset(qtbot, monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(panel_module, "execute_application_command", execute)
-    monkeypatch.setattr(actions, "get_application_view_publication", get_publication)
     monkeypatch.setattr(actions, "get_command_review_context", get_review_context)
     monkeypatch.setattr(actions, "execute_application_command", execute)
 

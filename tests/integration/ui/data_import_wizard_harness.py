@@ -79,43 +79,6 @@ def build_dataset_panel(qtbot: Any) -> tuple[DatasetHost, DatasetPanel, Any]:
     return host, panel, runtime
 
 
-def build_dataset_panel_for_runner() -> tuple[
-    QApplication, DatasetHost, DatasetPanel, Any
-]:
-    app = QApplication.instance() or QApplication([])
-    host = DatasetHost(Study())
-    panel = DatasetPanel(parent=host)
-    host.dataset_panel = panel
-    host.stack.addWidget(panel)
-    host.resize(1180, 760)
-    host.show()
-    panel.update_panel()
-    app.processEvents()
-    runtime = application_ui_runtime(panel)
-    assert runtime is not None
-    return app, host, panel, runtime
-
-
-@dataclass
-class Heartbeat:
-    timer: QTimer = field(default_factory=QTimer)
-    ticks: list[float] = field(default_factory=list)
-
-    def start(self, interval_ms: int = 50) -> None:
-        self.timer.setInterval(interval_ms)
-        self.timer.timeout.connect(self._record)
-        self._record()
-        self.timer.start()
-
-    def stop(self) -> list[float]:
-        if self.timer.isActive():
-            self.timer.stop()
-        return list(self.ticks)
-
-    def _record(self) -> None:
-        self.ticks.append(time.perf_counter())
-
-
 def select_combo_data(combo: QComboBox, value: str) -> None:
     index = combo.findData(value)
     if index < 0:
@@ -180,9 +143,7 @@ def complete_required_metadata(dialog: DataInterpretationPreviewDialog) -> None:
             item.setText(1, f"subject-{index + 1:02d}")
         if not item.text(3).strip():
             item.setText(3, "rest")
-    missing = dialog._metadata_required_missing_fields(
-        dialog._metadata_completion_counts()[1]
-    )
+    missing = dialog.file_tree.has_missing_subject()
     if missing:
         raise AssertionError(f"Required metadata remains incomplete: {missing!r}")
 
@@ -242,73 +203,6 @@ def complete_bbci_internal_event_choices(
     QApplication.processEvents()
     if not dialog.next_button.isEnabled():
         raise AssertionError("Complete BBCI Match Labels did not enable Next.")
-
-
-@dataclass
-class BbciWizardDriver:
-    modal_getter: Any
-    timer: QTimer = field(default_factory=QTimer)
-    phase: int = 0
-    errors: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
-
-    def start(self) -> None:
-        self.timer.setInterval(20)
-        self.timer.timeout.connect(self._poll)
-        self.timer.start()
-
-    def stop(self) -> None:
-        self.timer.stop()
-
-    def _fail(self, message: str, modal: QWidget | None) -> None:
-        self.errors.append(message)
-        self.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
-
-    def _poll(self) -> None:
-        modal = self.modal_getter()
-        if isinstance(modal, EegSourceChooserDialog):
-            QTest.mouseClick(modal.choose_files_button, Qt.MouseButton.LeftButton)
-            button = modal.button_box.button(QDialogButtonBox.StandardButton.Ok)
-            if button is None or not button.isEnabled():
-                self._fail("Import Data did not retain the selected BBCI file.", modal)
-                return
-            self.chooser_accepted_at = time.perf_counter()
-            QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-            return
-        if not isinstance(modal, DataInterpretationPreviewDialog):
-            return
-        try:
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
-            if modal.step_stack.currentIndex() != self.phase:
-                return
-            if self.phase == 0:
-                self.phase = 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 1:
-                self.phase = 2
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 2:
-                complete_required_metadata(modal)
-                self.phase = 3
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 3:
-                complete_bbci_internal_event_choices(modal)
-                self.phase = 4
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-            elif self.phase == 4:
-                if not modal.apply_button.isEnabled():
-                    self._fail("Reviewed BBCI import did not enable Apply.", modal)
-                    return
-                self.apply_clicked_at = time.perf_counter()
-                self.phase = 5
-                QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
-        except Exception as exc:
-            self._fail(f"{type(exc).__name__}: {exc}", modal)
 
 
 @dataclass
@@ -412,6 +306,41 @@ class SuggestedLabelWizardDriver:
             self._fail(f"{type(exc).__name__}: {exc}", modal)
 
 
+def complete_event_values(
+    dialog: DataInterpretationPreviewDialog,
+    decisions: dict[str, tuple[str, str, str]],
+    *,
+    ordered: bool = False,
+    scroll_to_use: bool = False,
+) -> None:
+    """Exercise one visible role, use and class editor for each expected raw value."""
+    editor = dialog.event_value_editor
+    assert editor is not None and editor.isVisibleTo(dialog)
+    values = [
+        decision_value_text(label)
+        for label in editor.findChildren(QLabel, "DataImportValueDecisionValue")
+    ]
+    if ordered:
+        assert values == list(decisions)
+    else:
+        assert sorted(values) == sorted(decisions)
+
+    roles = editor.findChildren(QComboBox, "EventValueRoleSelector")
+    uses = editor.findChildren(QComboBox, "EventValueUseSelector")
+    names = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
+    assert len(roles) == len(uses) == len(names) == len(values)
+    for code, role_box, use_box, name_edit in zip(
+        values, roles, uses, names, strict=True
+    ):
+        role, use, name = decisions[code]
+        dialog.scroll_area.ensureWidgetVisible(use_box if scroll_to_use else role_box)
+        select_combo_data(role_box, role)
+        select_combo_data(use_box, use)
+        if name:
+            replace_line_edit_text(name_edit, name)
+    assert editor.is_complete(), editor.unresolved_values()
+
+
 def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> None:
     if dialog.label_source_mode_combo.currentData() != "loaded_label_files":
         select_combo_data(dialog.label_source_mode_combo, "loaded_label_files")
@@ -433,26 +362,6 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
             "OpenNeuro value preview did not refresh to the selected `value` "
             f"column: {editor.unresolved_values()!r}"
         )
-    values = [
-        decision_value_text(label)
-        for label in editor.findChildren(QLabel)
-        if label.objectName() == "DataImportValueDecisionValue"
-    ]
-    role_selectors = editor.findChildren(QComboBox, "EventValueRoleSelector")
-    use_selectors = editor.findChildren(QComboBox, "EventValueUseSelector")
-    class_editors = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
-    if not (
-        len(values)
-        == len(role_selectors)
-        == len(use_selectors)
-        == len(class_editors)
-        == len(expected)
-    ):
-        raise AssertionError(
-            "OpenNeuro value controls are incomplete: "
-            f"values={values!r}, roles={len(role_selectors)}, "
-            f"uses={len(use_selectors)}, classes={len(class_editors)}."
-        )
     decisions = {
         raw_value: (
             ("response", "ignore", "")
@@ -463,22 +372,7 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
         )
         for raw_value in expected
     }
-    for raw_value, role_selector, use_selector, class_editor in zip(
-        values, role_selectors, use_selectors, class_editors, strict=True
-    ):
-        if raw_value not in decisions:
-            raise AssertionError(f"Unexpected OpenNeuro event value: {raw_value}")
-        role, use, class_name = decisions[raw_value]
-        dialog.scroll_area.ensureWidgetVisible(role_selector)
-        select_combo_data(role_selector, role)
-        select_combo_data(use_selector, use)
-        if class_name:
-            replace_line_edit_text(class_editor, class_name)
-    if not editor.is_complete():
-        raise AssertionError(
-            "OpenNeuro event-value decisions remain incomplete: "
-            f"{editor.unresolved_values()!r}"
-        )
+    complete_event_values(dialog, decisions)
     capture_teacher_ui(dialog, "openneuro-match-labels-dialog.png")
     value_table = editor.findChild(QFrame, "DataImportValueDecisionTable")
     if value_table is None:

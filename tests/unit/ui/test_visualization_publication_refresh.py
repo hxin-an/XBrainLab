@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from threading import Event
-from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtCore import QTimer, pyqtSignal
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.application import (
@@ -29,7 +28,7 @@ from XBrainLab.backend.application.view_publication import (
     ApplicationViewPublication,
     ApplicationViewStore,
 )
-from XBrainLab.backend.training_state_contract import TrainingReadBoundary
+from XBrainLab.backend.training.state import TrainingReadBoundary
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.interaction_outcome import (
@@ -168,67 +167,15 @@ class _VisualizationApplicationPort(Observable):
         super().unsubscribe(event_name, callback)
 
 
-class _SaliencyWidgetStub(QWidget):
-    class_selected = pyqtSignal(object)
-
-
-def _widget_factory(parent=None):
-    widget = cast(Any, _SaliencyWidgetStub(parent))
-    widget.show_error = MagicMock()
-    widget.show_message = MagicMock()
-    widget.set_saliency_coverage = MagicMock()
-    widget.update_plot = MagicMock()
-    widget.select_class_key = MagicMock()
-    widget.invalidate_render_publication = MagicMock()
-    widget.begin_render_shutdown = MagicMock()
-    widget.cancel_render_shutdown = MagicMock()
-    widget.native_render_work_idle = MagicMock(return_value=True)
-    widget.finalize_native_render_resources = MagicMock(return_value=True)
-    widget.native_render_resources_finalized = MagicMock(return_value=True)
-    return widget
-
-
-class _SidebarStub(QWidget):
-    def __init__(self, *args, **kwargs):
-        super().__init__()
-        self.update_info = MagicMock()
-        self.refresh_view_controls = MagicMock()
-
-
 def _panel(
     qtbot,
     port: _VisualizationApplicationPort,
     *,
     parent: QWidget | None = None,
 ) -> VisualizationPanel:
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.ControlSidebar",
-            _SidebarStub,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencySpectrogramWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.SaliencyTopographicMapWidget",
-            side_effect=_widget_factory,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.panel.Saliency3DPlotWidget",
-            side_effect=_widget_factory,
-        ),
-    ):
-        panel = VisualizationPanel(
-            parent=parent,
-            query_port=port,
-            publication_port=port,
-            action_port=port,
-        )
+    panel = VisualizationPanel(
+        parent=parent, query_port=port, publication_port=port, action_port=port
+    )
     qtbot.addWidget(panel)
     return panel
 
@@ -277,19 +224,45 @@ def test_visualization_renders_from_explicit_application_ports(
     )
 
 
-def test_visualization_renders_once_for_one_new_application_revision(qtbot) -> None:
+@pytest.mark.parametrize(
+    "redeliver", [False, True], ids=["single", "duplicate-and-stale"]
+)
+def test_visualization_renders_once_for_one_new_application_revision(
+    qtbot, redeliver
+) -> None:
     port = _VisualizationApplicationPort()
     panel = _panel(qtbot, port)
     _prime_panel(panel, qtbot)
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
+    qtbot.waitUntil(
+        lambda: panel._last_application_revision == 4
+        and application_command_registry().active_count(panel) == 0
+    )
+    port.commands.clear()
     port.publication = _publication(generation=5, revision=5)
 
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    if redeliver:
+        port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+        port.notify(
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            _publication(generation=3, revision=3),
+        )
 
-    assert renders == []
-    qtbot.waitUntil(lambda: renders == [5])
-    assert renders == [5]
+    # A mocked update_panel never acknowledges the revision, so it measures
+    # timer retries instead of the one completed render.
+    assert panel._last_application_revision == 4
+    qtbot.waitUntil(
+        lambda: panel._last_application_revision == 5
+        and application_command_registry().active_count(panel) == 0
+    )
+    assert panel._application_render_ledger.pending_publication is None
+    assert not panel._application_refresh_timer.isActive()
+    assert (
+        panel.last_application_query.diagnostics["visualization_publication_generation"]
+        == 5
+    )
+    assert sum(isinstance(command, VisualizeCommand) for command in port.commands) == 1
+    assert sum(isinstance(command, SaliencyCommand) for command in port.commands) == 1
 
 
 def test_visualization_discards_a_summary_crossed_by_terminal_publication(
@@ -435,9 +408,9 @@ def test_visualization_summary_start_refusal_settles_once_publicly(
     assert panel.last_application_query is not None
     assert panel.last_application_query.failed
     assert panel._application_summary_dirty is False
-    current_widget = panel.tabs.currentWidget()
-    assert current_widget is not None
-    current_widget.show_message.assert_called()
+    assert panel.tabs.currentWidget() is panel.tab_map
+    assert not panel.tab_map.error_label.isHidden()
+    assert panel.tab_map.error_label.text() == panel.last_application_query.message
     qtbot.wait(100)
     assert attempts == 1
 
@@ -471,9 +444,9 @@ def test_visualization_summary_worker_error_settles_once_publicly(
         and panel.last_application_query.failed
         and panel._application_summary_dirty is False,
     )
-    current_widget = panel.tabs.currentWidget()
-    assert current_widget is not None
-    current_widget.show_message.assert_called()
+    assert panel.tabs.currentWidget() is panel.tab_map
+    assert not panel.tab_map.error_label.isHidden()
+    assert panel.tab_map.error_label.text() == panel.last_application_query.message
     qtbot.wait(100)
     assert attempts == 1
 
@@ -603,26 +576,6 @@ def test_visualization_retries_cross_fold_summary_after_terminal_publication(
     task = requested.call_args.args[0]
     assert task.request.run == selected
     assert task.request.publication_generation == 5
-
-
-def test_visualization_ignores_duplicate_and_stale_application_revisions(qtbot) -> None:
-    port = _VisualizationApplicationPort()
-    panel = _panel(qtbot, port)
-    _prime_panel(panel, qtbot)
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(generation=5, revision=5)
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    port.notify(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        _publication(generation=3, revision=3),
-    )
-
-    assert renders == []
-    qtbot.waitUntil(lambda: renders == [5])
-    assert renders == [5]
 
 
 def test_visualization_ignores_irrelevant_application_revision(qtbot) -> None:

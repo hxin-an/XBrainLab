@@ -1,52 +1,62 @@
+from dataclasses import replace
 from pathlib import Path
 
 import mne
 import numpy as np
+import pytest
 
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
 )
-from XBrainLab.backend.application.data_interpretation_candidate import (
+from XBrainLab.backend.application.label_resource_admission import admit_label_resources
+from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
+from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.load_data.candidate import (
     InterpretationCandidate,
 )
-from XBrainLab.backend.application.data_interpretation_label_carriers import (
-    build_label_carrier_plan,
+from XBrainLab.backend.load_data.label_carriers import (
+    review_label_carriers,
 )
-from XBrainLab.backend.application.label_resource_admission import (
-    LabelResourceSpec,
-    session_from_resource_preflight,
+from XBrainLab.backend.load_data.label_resource_reader import LabelResourceSpec
+from XBrainLab.backend.load_data.metadata import metadata_for_file
+
+
+@pytest.mark.parametrize(
+    "reviewed_file, expected",
+    [
+        ("sub-02/recording.fif", ["0", "02"]),
+        ("sub-03/recording.fif", ["0", "0"]),
+        ("recording.fif", ["0", "0"]),
+    ],
 )
-from XBrainLab.backend.application.resource_guard import check_import_resource_preflight
-from XBrainLab.backend.load_data.raw import Raw
-from XBrainLab.backend.services.label_import_service import (
-    LabelImportService,
-    LabelPayload,
-)
-
-
-class _RealLabelDataset:
-    def __init__(self, loaded: list[Raw]) -> None:
-        self.loaded = loaded
-        self.label_import = LabelImportService()
-
-    def get_loaded_data_list(self) -> list[Raw]:
-        return self.loaded
-
-    def apply_labels_batch(
-        self,
-        target_files: list[Raw],
-        label_map: dict[str, LabelPayload],
-        file_mapping: dict[str, str],
-        mapping: dict[object, str],
-        selected_event_names: set[str] | None = None,
-    ) -> int:
-        return self.label_import.apply_labels_batch_checked(
-            target_files,
-            label_map,
-            file_mapping,
-            mapping,
-            selected_event_names,
-        )
+def test_apply_metadata_never_crosses_recordings_with_the_same_basename(
+    tmp_path: Path, reviewed_file: str, expected: list[str]
+) -> None:
+    paths = [tmp_path / folder / "recording.fif" for folder in ("sub-01", "sub-02")]
+    signals = mne.io.RawArray(
+        np.zeros((1, 16)), mne.create_info(["Cz"], 100, "eeg"), verbose=False
+    )
+    recordings = [Raw(str(path), signals) for path in paths]
+    metadata = metadata_for_file(paths[1], tmp_path, "bids")
+    metadata = replace(
+        metadata,
+        file=str(tmp_path / reviewed_file) if "/" in reviewed_file else reviewed_file,
+    )
+    candidate = InterpretationCandidate(
+        candidate_id="candidate-1",
+        scan_id="scan-1",
+        source_path=str(tmp_path),
+        source_kind="bids",
+        selected_eeg_files=list(map(str, paths)),
+        metadata=[metadata],
+    )
+    service = DataInterpretationApplyService(
+        recordings,
+        data_filepath=lambda row: row.get_filepath(),
+        record_label_import=lambda **_kwargs: None,
+    )
+    service.apply_candidate_metadata_to_loaded_data(candidate)
+    assert [row.get_subject_name() for row in recordings] == expected
 
 
 def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_events(
@@ -93,14 +103,13 @@ def test_generic_timestamp_apply_keeps_semantic_annotations_and_class_only_event
         str(eeg),
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
-    dataset = _RealLabelDataset([raw])
     service = DataInterpretationApplyService(
-        dataset,
+        [raw],
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
 
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(labels),
@@ -147,13 +156,13 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         "granularity": "event",
         "target_file": str(eeg),
     }
-    preview_plan = build_label_carrier_plan(
+    (preview_plan,), _, _ = review_label_carriers(
         [str(events)],
         {str(events): carrier_choices},
-    )[0]
+    )
     observed_values = list(preview_plan["value_decisions"])
     assert observed_values == ["0.0", "1.0"]
-    reviewed_plan = build_label_carrier_plan(
+    (reviewed_plan,), _, _ = review_label_carriers(
         [str(events)],
         {
             str(events): {
@@ -164,7 +173,7 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
                 },
             }
         },
-    )[0]
+    )
     assert reviewed_plan["run_class_map"] == {
         "0.0": "Class 0.0",
         "1.0": "Class 1.0",
@@ -186,11 +195,11 @@ def test_numeric_bids_preview_decisions_apply_through_admitted_pandas_reader(
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
     service = DataInterpretationApplyService(
-        _RealLabelDataset([raw]),
+        [raw],
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(events),
@@ -229,12 +238,12 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
         "granularity": "event",
         "target_file": str(eeg),
     }
-    preview_plan = build_label_carrier_plan(
+    (preview_plan,), _, _ = review_label_carriers(
         [str(events)],
         {str(events): carrier_choices},
-    )[0]
+    )
     assert set(preview_plan["value_decisions"]) == {"None", "#N/A"}
-    reviewed_plan = build_label_carrier_plan(
+    (reviewed_plan,), _, _ = review_label_carriers(
         [str(events)],
         {
             str(events): {
@@ -245,7 +254,7 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
                 },
             }
         },
-    )[0]
+    )
     reviewed_plan["placement_review"] = {"status": "ready"}
     candidate = InterpretationCandidate(
         candidate_id="candidate-na-like",
@@ -263,11 +272,11 @@ def test_bids_apply_preserves_na_like_categories_and_excludes_canonical_na(
         mne.io.RawArray(np.zeros((1, 300)), info, verbose=False),
     )
     service = DataInterpretationApplyService(
-        _RealLabelDataset([raw]),
+        [raw],
         data_filepath=lambda item: item.get_filepath(),
         record_label_import=lambda **_kwargs: None,
     )
-    label_resources = session_from_resource_preflight(
+    label_resources = admit_label_resources(
         [
             LabelResourceSpec(
                 path=str(events),
@@ -375,39 +384,47 @@ def test_bids_epoch_duration_evidence_counts_only_selected_class_rows() -> None:
     }
 
 
-def test_sequence_label_plan_requires_eeg_event_placement_and_target() -> None:
+@pytest.mark.parametrize(
+    "placement, codes, reason",
+    [
+        ("eeg_event", ["768"], "admitted bounded reader"),
+        ("event_code", ["768"], "No reviewed label carrier"),
+        ("eeg_event", [], "Label placement is not ready"),
+    ],
+)
+def test_sequence_label_application_requires_eeg_event_placement_and_target(
+    placement, codes, reason
+) -> None:
     plan = {
         "format": "MAT labels",
-        "placement_method": "eeg_event",
+        "placement_review": {"status": "ready"},
+        "placement_method": placement,
         "selected_label_field": "classlabel",
-        "selected_target_event_codes": ["768"],
+        "selected_target_event_codes": codes,
         "time_model": "trial_order",
         "granularity": "trial",
     }
-    class_map = {"1": "Left hand", "2": "Right hand"}
-
-    assert (
-        DataInterpretationApplyService._is_auto_applicable_sequence_label_plan(
-            plan,
-            class_map,
-        )
-        is True
+    candidate = InterpretationCandidate(
+        candidate_id="candidate",
+        scan_id="scan",
+        source_path=".",
+        source_kind="folder",
+        label_carrier_plan=[plan],
+        class_map={"1": "Left hand", "2": "Right hand"},
     )
-
-    assert (
-        DataInterpretationApplyService._is_auto_applicable_sequence_label_plan(
-            {**plan, "placement_method": "event_code"},
-            class_map,
-        )
-        is False
+    service = DataInterpretationApplyService(
+        [],
+        data_filepath=lambda row: row.get_filepath(),
+        record_label_import=lambda **_kwargs: None,
     )
-    assert (
-        DataInterpretationApplyService._is_auto_applicable_sequence_label_plan(
-            {**plan, "selected_target_event_codes": []},
-            class_map,
-        )
-        is False
-    )
+    # Only an admissible sequence may reach the reader, never an unresolved target.
+    if placement == "eeg_event" and codes:
+        with pytest.raises(ValueError, match=reason):
+            service.apply_label_carriers(candidate)
+    else:
+        result = service.apply_label_carriers(candidate)
+        assert result["status"] == "failed"
+        assert reason in result["reason"]
 
 
 def _decision(

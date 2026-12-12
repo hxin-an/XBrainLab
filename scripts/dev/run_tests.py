@@ -34,6 +34,7 @@ from scripts.dev.run_required_pytest_gate import OPTIONAL_PUBLIC_FIXTURE_SKIP_MA
 from scripts.dev.test_runtime_paths import (
     configure_test_temp_root,
     create_owned_pytest_temp_root,
+    explicit_basetemp,
     matplotlib_cache_root,
     remove_owned_pytest_temp_root,
 )
@@ -103,15 +104,17 @@ INTEGRATION_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 REGRESSION_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("regression", ("tests/regression",)),
 )
-PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+_PLATFORM_COMMON_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "portability-contracts",
         (
             "tests/regression/test_test_temp_location.py",
             "tests/unit/test_config.py",
+            "tests/unit/backend/application/test_application_interpretation_preparation.py",
             "tests/unit/backend/application/test_import_boundaries.py",
             "tests/unit/backend/application/test_label_resource_admission.py",
-            "tests/unit/backend/application/test_data_interpretation_parsed_cache.py",
+            "tests/unit/backend/load_data/test_parsed_cache.py",
+            "tests/unit/backend/load_data/test_resource_reader.py",
             "tests/unit/backend/training/record/test_output_path_policy.py",
             "tests/unit/backend/training/record/test_safe_artifact_store.py",
             "tests/unit/backend/utils/test_filesystem_identity.py",
@@ -142,11 +145,6 @@ PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/unit/scripts/test_run_ui_native_render_stress.py",
             "tests/unit/scripts/test_test_runtime_paths.py",
             "tests/unit/scripts/test_wsl_launcher_privacy.py",
-            *(
-                ("tests/unit/scripts/test_windows_daily_launcher.py",)
-                if sys.platform == "win32"
-                else ()
-            ),
         ),
     ),
     (
@@ -155,11 +153,17 @@ PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tests/unit/ui/chat/test_chat_panel.py",
             "tests/unit/ui/chat/test_message_bubble.py",
             "tests/unit/ui/components/test_info_panel.py",
+            "tests/unit/ui/dataset/test_data_interpretation_ui_payload.py",
             "tests/unit/ui/dataset/test_interpretation_async_flow.py",
             "tests/unit/ui/dataset/test_import_latency.py",
             "tests/unit/ui/dataset/test_panel.py",
             "tests/unit/ui/dataset/test_smart_parser.py",
-            "tests/unit/ui/dialogs/dataset/test_data_interpretation_preview_dialog.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_events.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_navigation.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_pairing.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_placement.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_review.py",
+            "tests/unit/ui/dialogs/dataset/import_wizard/test_sources.py",
             "tests/unit/ui/preprocess/test_preview_presentation.py",
             "tests/unit/ui/test_data_splitting.py",
             "tests/unit/ui/test_evaluation_panel_redesign.py",
@@ -198,10 +202,26 @@ PLATFORM_SHARDS: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("tests/integration/pipeline/test_braindecode_catalog_matrix.py",),
     ),
 )
-PLATFORM_CI_GROUPS: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
-    ("platform-core-contracts", PLATFORM_SHARDS[:2]),
-    ("platform-product-lifecycle", PLATFORM_SHARDS[2:]),
-)
+
+
+def platform_ci_groups(
+    *, windows: bool
+) -> dict[str, tuple[tuple[str, tuple[str, ...]], ...]]:
+    """Return the producer's declared shard selector sets for the target runner."""
+    shards = tuple(
+        (name, (*paths, "tests/unit/scripts/test_windows_daily_launcher.py"))
+        if windows and name == "process-and-launcher-contracts"
+        else (name, paths)
+        for name, paths in _PLATFORM_COMMON_SHARDS
+    )
+    return {
+        "platform-core-contracts": shards[:2],
+        "platform-product-lifecycle": shards[2:],
+    }
+
+
+PLATFORM_CI_GROUPS = tuple(platform_ci_groups(windows=sys.platform == "win32").items())
+PLATFORM_SHARDS = tuple(shard for _, shards in PLATFORM_CI_GROUPS for shard in shards)
 PLATFORM_CI_COMMANDS = tuple(command for command, _shards in PLATFORM_CI_GROUPS)
 LINUX_CI_GROUPS: tuple[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], ...] = (
     ("linux-unit-backend", (("backend", ("tests/unit/backend",)),)),
@@ -347,13 +367,11 @@ def run_pytest_attested(args: Sequence[str]) -> AttestedPytestRun:
     prlimit = shutil.which("prlimit") if os.name == "posix" else None
     cmd = [prlimit, "--core=0", "--", *python_cmd] if prlimit else python_cmd
     print(f"Running: {' '.join(cmd)}")
-    explicit_basetemp = any(
-        argument == "--basetemp" or argument.startswith("--basetemp=")
-        for argument in args
-    )
     test_temp_root = configure_test_temp_root(ROOT)
     owned_temp_root = (
-        None if explicit_basetemp else create_owned_pytest_temp_root(test_temp_root)
+        None
+        if explicit_basetemp(args)
+        else create_owned_pytest_temp_root(test_temp_root)
     )
     environment = _shard_diagnostic_env()
     if owned_temp_root is not None:

@@ -32,7 +32,8 @@ dependencies = [
     "psutil (>=5.9.0,<6.0.0)",
     "typing-extensions (>=4.6.0)",
     "torchinfo (>=1.8.0,<2.0.0)",
-    "pyqt6 (>=6.10.2,<7.0.0)",
+    # Qt 6.11 fixes Windows title-bar retention and supports loading torch after Qt.
+    "pyqt6 (>=6.11.0,<7.0.0)",
     "pyqtgraph (>=0.14.0,<0.15.0)",
     "vtk (==9.3.1)",
     "pyvista (>=0.43.0,<0.45.0)",
@@ -107,8 +108,6 @@ optional = true
 [tool.poetry.group.docs.dependencies]
 mkdocs = "^1.6.1"
 mkdocs-material = "^9.6.0"
-mkdocstrings = "^0.29.0"
-mkdocstrings-python = "^1.16.0"
 
 [[tool.poetry.source]]
 name = "pytorch-cpu"
@@ -162,7 +161,7 @@ select = [
 "run.py" = ["E402", "PLC0415"]
 "scripts/**/*.py" = ["E402", "E501", "SIM102", "N806", "C414", "PERF", "PLR5501", "E722", "PLC0415"]
 "tests/**/*.py" = ["E402", "S101", "N", "E501", "F841", "PLC0415", "S108"]
-"XBrainLab/backend/dataset/dataset_generator.py" = ["PLC0415"]
+"XBrainLab/backend/splitting/allocation.py" = ["PLC0415"]
 "XBrainLab/backend/load_data/data_loader.py" = ["PLC0415"]
 "XBrainLab/backend/training/training_plan.py" = ["PLC0415"]
 "XBrainLab/llm/rag/retriever.py" = ["PLC0415"]
@@ -253,8 +252,6 @@ exclude_lines = [
 [tool.poe.tasks]
 # Development
 run = "python run.py"
-quality-dashboard = "python scripts/dev/update_quality_dashboard.py"
-quality-dashboard-full = "python scripts/dev/update_quality_dashboard.py --include-slow-checks"
 
 # Testing
 test-unit = "python scripts/dev/run_tests.py unit"

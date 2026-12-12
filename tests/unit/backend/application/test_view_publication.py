@@ -15,16 +15,17 @@ from XBrainLab.backend.application.state import ApplicationStateSnapshot
 from XBrainLab.backend.application.view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewCoordinator,
+    ApplicationViewPublication,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training import Trainer
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
     TrainingRunIdentity,
     TrainingStateToken,
 )
+from XBrainLab.backend.training.trainer import Trainer
 
 THREAD_WATCHDOG_SECONDS = 2.0
 
@@ -248,7 +249,7 @@ def test_strict_failure_self_heals_on_the_next_safe_publication_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = ApplicationService(Study())
-    delivered = []
+    delivered: list[ApplicationViewPublication] = []
     service.subscribe(
         APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         delivered.append,
@@ -423,8 +424,10 @@ def test_unreliable_recovery_snapshot_remains_fail_closed() -> None:
     assert publication.refresh_error == "training snapshot changed"
 
 
+@pytest.mark.parametrize("query", ["state", "data_summary"])
 def test_published_state_query_reads_only_the_committed_fail_closed_view(
     monkeypatch: pytest.MonkeyPatch,
+    query: str,
 ) -> None:
     service = ApplicationService(Study())
     initial = service._committed_view_publication()
@@ -433,13 +436,23 @@ def test_published_state_query_reads_only_the_committed_fail_closed_view(
     monkeypatch.setattr(service.state_snapshot, "build", build_state)
     service._view_coordinator.mark_stale("transient query read failure")
 
-    result = service.execute(QueryStateCommand(query="state"))
+    result = service.execute(QueryStateCommand(query=query))
 
     assert result.failed is True
     assert result.state.state_reliable is False
     assert result.diagnostics["view_verified"] is False
     assert result.diagnostics["view_stale"] is True
     assert result.diagnostics["publication_generation"] == initial.generation
+    if query == "state":
+        assert result.diagnostics["state_reliable"] is False
+        # Larger studies exhaust the serializer budget in this order.
+        assert list(result.to_public_dict()["diagnostics"])[:2] == [
+            "state",
+            "capabilities",
+        ]
+    else:
+        assert result.diagnostics["query"] == "data_summary"
+        assert "state" not in result.diagnostics
     build_state.assert_not_called()
 
 

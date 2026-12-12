@@ -29,17 +29,23 @@ from XBrainLab.backend.utils import set_seed
 from XBrainLab.backend.utils.filesystem_identity import filesystem_safe_identity
 
 
-def test_train_record(
+def test_cpu_record_can_pause_and_resume_without_opening_cuda(
     dataset,  # noqa: F811
     training_option,  # noqa: F811
     model_holder,  # noqa: F811
+    monkeypatch,
 ):
-    repeat = 0
-    seed = set_seed(0)
     model = model_holder.get_model({})
-    with patch.object(TrainRecord, "init_dir") as init_dir_mock:
-        TrainRecord(repeat, dataset, model, training_option, seed)
-        init_dir_mock.assert_called_once()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "get_rng_state_all", lambda: pytest.fail("CPU run opened CUDA")
+    )
+    record = TrainRecord(0, dataset, model, training_option, seed=0)
+    assert Path(record.target_path).is_dir()
+    record.pause()
+    expected = torch.rand(3)
+    record.resume()
+    assert torch.equal(torch.rand(3), expected)
 
 
 def test_train_record_does_not_implicitly_load_existing_output(
@@ -49,16 +55,20 @@ def test_train_record_does_not_implicitly_load_existing_output(
 ):
     seed = set_seed(0)
     model = model_holder.get_model({})
-    with (
-        patch.object(TrainRecord, "init_dir"),
-        patch.object(TrainRecord, "load") as load_mock,
-    ):
-        TrainRecord(0, dataset, model, training_option, seed, plan_id="fresh-plan")
+    with patch.object(TrainRecord, "load") as load:
+        first = TrainRecord(
+            0, dataset, model, training_option, seed, plan_id="fresh-plan"
+        )
+        assert first.get_epoch() == 0
+        assert Path(first.target_path).is_dir()
+        with pytest.raises(FileExistsError, match="implicit resume"):
+            TrainRecord(0, dataset, model, training_option, seed, plan_id="fresh-plan")
 
-    load_mock.assert_not_called()
+    load.assert_not_called()
 
 
 def test_train_record_getter(
+    eval_record,
     export_mocker,  # noqa: F811
     dataset,  # noqa: F811
     training_option,  # noqa: F811
@@ -81,7 +91,7 @@ def test_train_record_getter(
         assert record.get_epoch() == i + 1
         assert record.is_finished() is False
     assert record.is_finished() is False
-    record.set_eval_record("test")
+    record.set_evaluation_records({"test": eval_record}, primary_split="test")
     assert record.is_finished()
 
 
@@ -146,54 +156,23 @@ def test_train_record_update_train_fills_missing_epochs(train_record):
 
 
 @pytest.mark.parametrize(
-    "test_result_key, expected_key",
+    ("metric", "best", "improving", "worsening"),
     [
-        (TrainRecordKey.LOSS, "best_val_loss"),
+        (TrainRecordKey.LOSS, "best_val_loss", [0.7, 0.5, 0.3], [0.4, 0.6]),
+        (TrainRecordKey.ACC, "best_val_accuracy", [45, 60, 75], [70, 55]),
+        (TrainRecordKey.AUC, "best_val_auc", [0.62, 0.71, 0.87], [0.81, 0.67]),
     ],
 )
-def test_train_record_update_smaller(train_record, test_result_key, expected_key):
-    for i in range(10):
-        v = 0.1 / (i + 1)
-        train_record.update_validation({test_result_key: v})
+def test_validation_keeps_the_best_epoch(
+    train_record, metric, best, improving, worsening
+):
+    for epoch, value in enumerate(improving + worsening):
+        train_record.update_validation({metric: value})
         train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == v
-        assert train_record.best_record[expected_key + "_epoch"] == i
-
-    expected_value = v
-    for i in range(10):
-        v = i + 1
-        train_record.update_validation({test_result_key: v})
-        train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == expected_value
-        assert train_record.best_record[expected_key + "_epoch"] == 9
-
-
-@pytest.mark.parametrize(
-    "test_result_key, expected_key",
-    [
-        (TrainRecordKey.ACC, "best_val_accuracy"),
-        (TrainRecordKey.AUC, "best_val_auc"),
-    ],
-)
-def test_train_record_update_larger(train_record, test_result_key, expected_key):
-    for i in range(10):
-        v = i + 1
-        train_record.update_validation({test_result_key: v})
-        train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == v
-        assert train_record.best_record[expected_key + "_epoch"] == i
-
-    expected_value = v
-    for i in range(10):
-        v = 0.1 / (i + 1)
-        train_record.update_validation({test_result_key: v})
-        train_record.step()
-        assert train_record.val[test_result_key][-1] == v
-        assert train_record.best_record[expected_key] == expected_value
-        assert train_record.best_record[expected_key + "_epoch"] == 9
+        expected = min(epoch, len(improving) - 1)
+        assert train_record.val[metric][-1] == value
+        assert train_record.best_record[best] == improving[expected]
+        assert train_record.best_record[best + "_epoch"] == expected
 
 
 def test_train_record_does_not_rank_undefined_auc(train_record):
@@ -206,9 +185,17 @@ def test_train_record_does_not_rank_undefined_auc(train_record):
 
 
 def test_train_record_update_validation(train_record):
-    with patch.object(train_record, "_update_validation_metrics") as update_mock:
-        train_record.update_validation("testing")
-        update_mock.assert_called_once_with("testing")
+    train_record.update_validation({RecordKey.LOSS: 0.4, RecordKey.ACC: 70.0})
+    original = train_record.model.fc.weight.detach().clone()
+    with torch.no_grad():
+        train_record.model.fc.weight.add_(1)
+    train_record.step()
+    train_record.update_validation({RecordKey.LOSS: 0.5, RecordKey.ACC: 80.0})
+
+    assert train_record.val[RecordKey.LOSS] == [0.4, 0.5]
+    assert train_record.val[RecordKey.ACC] == [70.0, 80.0]
+    assert torch.equal(train_record.best_val_loss_model["fc.weight"], original)
+    assert torch.equal(train_record.best_val_accuracy_model["fc.weight"], original + 1)
 
 
 def test_train_record_has_no_writable_per_epoch_test_api(train_record):
@@ -246,12 +233,6 @@ def eval_record():
     output[0][1] = 10
     gradient = {}
     return EvalRecord(label, output, gradient, {}, {}, {}, {})
-
-
-def test_train_record_eval_record_getter(train_record, eval_record):
-    assert train_record.get_eval_record() is None
-    train_record.set_eval_record(eval_record)
-    assert train_record.get_eval_record() is eval_record
 
 
 @pytest.mark.parametrize("key", list(RecordKey()))

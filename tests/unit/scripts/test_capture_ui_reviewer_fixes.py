@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import inspect
 import json
-from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,7 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-import scripts.dev.capture_ui_reviewer_fixes as capture_script
+import scripts.validation.capture_ui_reviewer_fixes as capture_script
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
     PreprocessSignalState,
@@ -65,12 +63,25 @@ def _identity() -> dict[str, object]:
     }
 
 
-def test_dispose_widget_tolerates_an_already_deleted_qt_wrapper(qapp) -> None:
-    class DeletedWidget:
-        def close(self) -> None:
-            raise RuntimeError("wrapped C/C++ object of type QWidget has been deleted")
+def test_dispose_widget_deletes_a_real_widget_and_allows_repeat_cleanup(qapp) -> None:
+    widget = QWidget()
+    assert not sip.isdeleted(widget)
+    capture_script._dispose_widget(qapp, widget)
+    assert sip.isdeleted(widget)
+    capture_script._dispose_widget(qapp, widget)
 
-    capture_script._dispose_widget(qapp, DeletedWidget())  # type: ignore[arg-type]
+
+def test_dispose_widget_propagates_errors_from_a_live_widget(qapp) -> None:
+    class FailedClose(QWidget):
+        def close(self) -> bool:
+            raise RuntimeError("a different widget has been deleted")
+
+    widget = FailedClose()
+    try:
+        with pytest.raises(RuntimeError, match="different widget"):
+            capture_script._dispose_widget(qapp, widget)
+    finally:
+        sip.delete(widget)
 
 
 def test_surface_capture_can_skip_scroll_clipped_child_references(
@@ -97,45 +108,6 @@ def test_surface_capture_can_skip_scroll_clipped_child_references(
         )
     finally:
         _dispose(qapp, surface)
-
-
-def test_surface_inventory_preserves_capture_artifacts_in_order() -> None:
-    assert capture_script.REVIEWER_FIX_SURFACES == (
-        "preprocess-no-data.png",
-        "preprocess-loaded.png",
-        "preprocess-loaded-psd.png",
-        "preprocess-locked.png",
-        "preprocess-unavailable.png",
-        "preprocessing-history-no-data.png",
-        "preprocessing-history-locked.png",
-        "preprocess-filtering-dialog.png",
-        "preprocess-filtering-toggled.png",
-        "preprocess-filtering-invalid.png",
-        "preprocess-rereference-average.png",
-        "preprocess-rereference-selected.png",
-        "preprocess-rereference-selection-required.png",
-        "preprocess-normalize-dialog.png",
-        "preprocess-resample-dialog.png",
-        "training-history-empty.png",
-        "training-setting-100-percent.png",
-        "training-setting-125-percent.png",
-        "training-setting-150-percent.png",
-        "training-setting-100-percent-resource-preview.png",
-        "training-setting-125-percent-resource-preview.png",
-        "training-setting-150-percent-resource-preview.png",
-        "smart-parser-simple.png",
-        "smart-parser-regex.png",
-        "smart-parser-folder.png",
-        "smart-parser-fixed.png",
-        "import-review-ready.png",
-        "import-review-will-save.png",
-        "import-review-loaded-recipe.png",
-        "saliency-setting-empty.png",
-        "saliency-setting-single-method.png",
-        "saliency-setting-multi-method.png",
-        "data-splitting-step-2-ratio.png",
-        "data-splitting-step-2-cross-validation.png",
-    )
 
 
 @pytest.mark.parametrize(
@@ -195,10 +167,12 @@ def test_data_splitting_step_two_capture_factory_builds_representative_states(
     try:
         _settle(qapp, dialog)
         assert dialog.tree is not None
-        assert [
-            dialog.tree.topLevelItem(row).text(0)
-            for row in range(dialog.tree.topLevelItemCount())
-        ] == expected_split_labels
+        labels = []
+        for row in range(dialog.tree.topLevelItemCount()):
+            item = dialog.tree.topLevelItem(row)
+            assert item is not None
+            labels.append(item.text(0))
+        assert labels == expected_split_labels
         assert dialog.test_widgets[0][0].currentText() == expected_test_unit
         assert dialog.btn_confirm is not None and dialog.btn_confirm.isEnabled()
         assert dialog.rect().contains(
@@ -246,7 +220,7 @@ def test_split_capture_timeout_waits_for_real_worker_before_deleting_dialog(
 ):
     from threading import Event
 
-    from scripts.dev import training_evidence_fixture as fixture
+    from scripts.validation import training_evidence_fixture as fixture
 
     dialog_type = capture_script.DataSplittingPreviewDialog
     initialize = dialog_type.__init__
@@ -388,13 +362,6 @@ def test_real_fixture_preview_passes_detached_publication_to_plotter(
         _dispose(qapp, preview)
 
 
-def test_real_fixture_preview_uses_only_detached_plotter_api() -> None:
-    source = inspect.getsource(capture_script._real_fixture_preview)
-
-    for removed_api in ("controller=", "data_list=", "original_data_list="):
-        assert removed_api not in source
-
-
 def test_loaded_preview_plot_guard_rejects_a_blank_curve(qapp) -> None:
     preview, _fixture_evidence = capture_script._real_fixture_preview(FIXTURE)
     try:
@@ -405,13 +372,14 @@ def test_loaded_preview_plot_guard_rejects_a_blank_curve(qapp) -> None:
         _dispose(qapp, preview)
 
 
-def test_loaded_capture_path_has_no_synthetic_signal_fallback() -> None:
-    source = inspect.getsource(capture_script._capture_preprocess_states)
-
-    assert "_real_fixture_preview" in source
-    assert "preprocess-loaded-psd.png" in source
-    assert "np.sin" not in source
-    assert "np.linspace" not in source
+def test_loaded_capture_rejects_missing_fixture_without_publishing_plots(
+    qapp, tmp_path
+):
+    with pytest.raises(RuntimeError, match="fixture is missing"):
+        capture_script._capture_preprocess_states(
+            qapp, tmp_path, tmp_path / "missing.gdf"
+        )
+    assert not list(tmp_path.glob("preprocess-loaded*.png"))
 
 
 def test_preprocess_dialog_capture_records_filter_toggle_and_rereference_states(
@@ -551,11 +519,15 @@ def test_training_setting_scrollbar_clearance_survives_wide_native_scrollbar(
         assert check["scrollbar"]["geometry"][2] == scrollbar_width
 
 
-def test_training_setting_bounds_inflated_native_combo_size_hint(qapp) -> None:
+def test_training_setting_bounds_inflated_native_combo_size_hint(
+    qapp, monkeypatch
+) -> None:
     dialog = capture_script._training_setting_dialog()
     try:
         assert dialog.evaluation_combo is not None
-        dialog.evaluation_combo.sizeHint = lambda: QSize(1200, 36)
+        monkeypatch.setattr(
+            dialog.evaluation_combo, "sizeHint", lambda: QSize(1200, 36)
+        )
         dialog._fit_dialog_to_content()
         _settle(qapp, dialog)
         dialog.resize(dialog.width() + 32, dialog.height())
@@ -640,6 +612,7 @@ def test_training_setting_geometry_guard_rejects_overlap(qapp) -> None:
             for label in dialog.findChildren(QLabel, "TrainingSettingLabel")
             if label.text() == "Checkpoint interval (training epochs)"
         )
+        assert dialog.checkpoint_entry is not None
         input_top_left = dialog.checkpoint_entry.mapTo(dialog, QPoint(0, 0))
         checkpoint_label.setGeometry(
             QRect(
@@ -720,6 +693,7 @@ def test_training_setting_geometry_guard_rejects_hidden_early_stop(qapp) -> None
     dialog = capture_script._training_setting_dialog()
     try:
         _settle(qapp, dialog)
+        assert dialog.early_stopping_check is not None
         dialog.early_stopping_check.hide()
         with pytest.raises(RuntimeError, match="Early stopping"):
             capture_script._observe_training_setting_geometry(dialog, font_scale=1.0)
@@ -727,53 +701,36 @@ def test_training_setting_geometry_guard_rejects_hidden_early_stop(qapp) -> None
         _dispose(qapp, dialog)
 
 
-def test_manifest_records_fixture_source_qt_and_observed_checks(tmp_path) -> None:
+@pytest.fixture
+def reviewer_evidence(tmp_path):
     for filename in capture_script.REVIEWER_FIX_SURFACES:
         Image.new("RGB", (80, 60), (35, 70, 105)).save(tmp_path / filename)
-    fixture_evidence = capture_script._fixture_evidence(FIXTURE)
-    geometry_checks = [
-        {
-            "font_scale_percent": percent,
-            "passed": True,
-            "overlap_count": 0,
-            "clipped_text_count": 0,
-            "rows": [],
-        }
-        for percent in (100, 125, 150)
-    ]
-    plot_checks = [
-        {
-            "surface": "preprocess-loaded.png",
-            "plot": "time",
-            "passed": True,
-            "curve_color_pixel_count": 20,
-        },
-        {
-            "surface": "preprocess-loaded-psd.png",
-            "plot": "psd",
-            "passed": True,
-            "curve_color_pixel_count": 20,
-        },
-    ]
-    started = _identity()
-    completed = deepcopy(started)
-    generated_at = datetime(2026, 7, 30, 10, 30, tzinfo=UTC)
+    return {
+        "output_dir": tmp_path,
+        "source_identity_at_start": _identity(),
+        "source_identity_at_end": _identity(),
+        "fixture_evidence": capture_script._fixture_evidence(FIXTURE),
+        "geometry_checks": [
+            {"font_scale_percent": percent, "passed": True}
+            for percent in (100, 125, 150)
+        ],
+        "plot_checks": [
+            {"surface": "preprocess-loaded.png", "plot": "time", "passed": True},
+            {"surface": "preprocess-loaded-psd.png", "plot": "psd", "passed": True},
+        ],
+        "generated_at": datetime(2026, 7, 30, 10, 30, tzinfo=UTC),
+        "qt_platform": "xcb",
+    }
 
-    capture_script._write_evidence_manifest(
-        output_dir=tmp_path,
-        source_identity_at_start=started,
-        source_identity_at_end=completed,
-        fixture_evidence=fixture_evidence,
-        geometry_checks=geometry_checks,
-        plot_checks=plot_checks,
-        generated_at=generated_at,
-        qt_platform="xcb",
-    )
 
+def test_manifest_records_fixture_source_qt_and_observed_checks(
+    tmp_path, reviewer_evidence
+):
+    capture_script._write_evidence_manifest(**reviewer_evidence)
     payload = json.loads(
         (tmp_path / capture_script.EVIDENCE_FILENAME).read_text(encoding="utf-8")
     )
-    assert payload["generated_at"] == generated_at.isoformat()
+    assert payload["generated_at"] == reviewer_evidence["generated_at"].isoformat()
     assert payload["qt_platform"] == "xcb"
     assert payload["source_capture"] == {
         "source_digest_at_start": "e" * 64,
@@ -781,91 +738,81 @@ def test_manifest_records_fixture_source_qt_and_observed_checks(tmp_path) -> Non
         "commit_sha": "a" * 40,
         "head_tree_sha": "b" * 40,
     }
-    assert payload["fixture"] == fixture_evidence
-    assert payload["observed_geometry_checks"]["training_setting"] == geometry_checks
-    assert payload["observed_plot_checks"] == plot_checks
+    assert payload["fixture"] == reviewer_evidence["fixture_evidence"]
+    assert (
+        payload["observed_geometry_checks"]["training_setting"]
+        == reviewer_evidence["geometry_checks"]
+    )
+    assert payload["observed_plot_checks"] == reviewer_evidence["plot_checks"]
     assert payload["passed"] is True
+    assert set(payload["screenshots"]) == set(payload["required_surfaces"])
+    assert tuple(payload["required_surfaces"]) == (
+        "preprocess-no-data.png",
+        "preprocess-loaded.png",
+        "preprocess-loaded-psd.png",
+        "preprocess-locked.png",
+        "preprocess-unavailable.png",
+        "preprocessing-history-no-data.png",
+        "preprocessing-history-locked.png",
+        "preprocess-filtering-dialog.png",
+        "preprocess-filtering-toggled.png",
+        "preprocess-filtering-invalid.png",
+        "preprocess-rereference-average.png",
+        "preprocess-rereference-selected.png",
+        "preprocess-rereference-selection-required.png",
+        "preprocess-normalize-dialog.png",
+        "preprocess-resample-dialog.png",
+        "training-history-empty.png",
+        "training-setting-100-percent.png",
+        "training-setting-125-percent.png",
+        "training-setting-150-percent.png",
+        "training-setting-100-percent-resource-preview.png",
+        "training-setting-125-percent-resource-preview.png",
+        "training-setting-150-percent-resource-preview.png",
+        "smart-parser-simple.png",
+        "smart-parser-regex.png",
+        "smart-parser-folder.png",
+        "smart-parser-fixed.png",
+        "import-review-ready.png",
+        "import-review-will-save.png",
+        "import-review-loaded-recipe.png",
+        "saliency-setting-empty.png",
+        "saliency-setting-single-method.png",
+        "saliency-setting-multi-method.png",
+        "data-splitting-step-2-ratio.png",
+        "data-splitting-step-2-cross-validation.png",
+    )
 
 
-def test_manifest_rejects_failed_geometry_or_changed_source(tmp_path) -> None:
-    for filename in capture_script.REVIEWER_FIX_SURFACES:
-        Image.new("RGB", (80, 60), (35, 70, 105)).save(tmp_path / filename)
-    started = _identity()
-    completed = deepcopy(started)
-    failed_geometry = [
-        {
-            "font_scale_percent": 150,
-            "passed": False,
-            "overlap_count": 1,
-            "clipped_text_count": 0,
-            "rows": [],
-        }
-    ]
-    kwargs = {
-        "output_dir": tmp_path,
-        "source_identity_at_start": started,
-        "source_identity_at_end": completed,
-        "fixture_evidence": capture_script._fixture_evidence(FIXTURE),
-        "geometry_checks": failed_geometry,
-        "plot_checks": [{"surface": "loaded", "passed": True}],
-        "generated_at": datetime(2026, 7, 30, 10, 30, tzinfo=UTC),
-        "qt_platform": "xcb",
-    }
-
-    with pytest.raises(RuntimeError, match="geometry check failed"):
-        capture_script._write_evidence_manifest(**kwargs)
-
-    kwargs["geometry_checks"] = [
-        {
-            "font_scale_percent": 150,
-            "passed": True,
-            "overlap_count": 0,
-            "clipped_text_count": 0,
-            "rows": [],
-        }
-    ]
-    changed = deepcopy(completed)
-    changed["source_digest"] = "f" * 64
-    kwargs["source_identity_at_end"] = changed
-    with pytest.raises(RuntimeError, match="source changed"):
-        capture_script._write_evidence_manifest(**kwargs)
-
-
-def test_manifest_rejects_failed_plot_check(tmp_path) -> None:
-    for filename in capture_script.REVIEWER_FIX_SURFACES:
-        Image.new("RGB", (80, 60), (35, 70, 105)).save(tmp_path / filename)
-    identity = _identity()
-
-    with pytest.raises(RuntimeError, match="plot check failed"):
-        capture_script._write_evidence_manifest(
-            output_dir=tmp_path,
-            source_identity_at_start=identity,
-            source_identity_at_end=deepcopy(identity),
-            fixture_evidence=capture_script._fixture_evidence(FIXTURE),
-            geometry_checks=[
-                {
-                    "font_scale_percent": percent,
-                    "passed": True,
-                    "overlap_count": 0,
-                    "clipped_text_count": 0,
-                    "rows": [],
-                }
-                for percent in (100, 125, 150)
-            ],
-            plot_checks=[
-                {
-                    "surface": "preprocess-loaded.png",
-                    "plot": "time",
-                    "passed": False,
-                    "curve_color_pixel_count": 0,
-                },
-                {
-                    "surface": "preprocess-loaded-psd.png",
-                    "plot": "psd",
-                    "passed": True,
-                    "curve_color_pixel_count": 20,
-                },
-            ],
-            generated_at=datetime(2026, 7, 30, 10, 30, tzinfo=UTC),
-            qt_platform="xcb",
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("geometry", "geometry check failed"),
+        ("plot", "plot check failed"),
+        ("source", "source changed"),
+        ("font scale", "font scales"),
+        ("psd", "time and PSD"),
+        ("screenshot", "missing or unreadable"),
+    ],
+)
+def test_incomplete_reviewer_evidence_cannot_publish(
+    tmp_path, reviewer_evidence, damage, reason
+):
+    if damage == "geometry":
+        reviewer_evidence["geometry_checks"][-1].update(passed=False, overlap_count=1)
+    elif damage == "plot":
+        reviewer_evidence["plot_checks"][0].update(
+            passed=False, curve_color_pixel_count=0
         )
+    elif damage == "source":
+        reviewer_evidence["source_identity_at_end"]["source_digest"] = "f" * 64
+    elif damage == "font scale":
+        reviewer_evidence["geometry_checks"].pop()
+    elif damage == "psd":
+        reviewer_evidence["plot_checks"].pop()
+    else:
+        (tmp_path / "import-review-ready.png").unlink()
+
+    with pytest.raises(RuntimeError, match=reason):
+        capture_script._write_evidence_manifest(**reviewer_evidence)
+    assert not (tmp_path / capture_script.EVIDENCE_FILENAME).exists()

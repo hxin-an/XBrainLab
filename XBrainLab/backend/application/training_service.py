@@ -10,26 +10,28 @@ import numpy as np
 import torch
 
 from XBrainLab.backend.model_base.model_catalog import get_model_spec
-from XBrainLab.backend.training import ModelHolder, TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.input_contract import (
     normalize_non_negative_integer,
     normalize_positive_integer,
     normalize_training_input,
 )
+from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import (
     ClassWeightMode,
+    TrainingEvaluation,
+    TrainingOption,
     class_map_fingerprint,
     normalize_class_weight_mode,
     resolve_class_weighting,
     validate_custom_class_weight_names,
 )
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingTerminalOutcome,
+)
 from XBrainLab.backend.training.utils import (
     get_optimizer_classes,
     instantiate_optimizer,
-)
-from XBrainLab.backend.training_state_contract import (
-    TrainingOutcomeState,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.utils.logger import logger
 
@@ -52,7 +54,7 @@ from .resource_guard import (
     check_training_resource_preflight,
     preview_training_resources,
 )
-from .results import ErrorType
+from .results import ErrorType, HandlerResult
 from .state import ApplicationStateSnapshot
 from .training_recommendation import TrainingRecommendationService
 from .training_resource_receipt import (
@@ -78,8 +80,6 @@ from .training_submission import (
 
 if TYPE_CHECKING:
     from .dataset_generation_service import DatasetGenerationCommandService
-
-HandlerResult = str | tuple[str, dict[str, Any]]
 
 
 class TrainingCommandService:
@@ -189,14 +189,12 @@ class TrainingCommandService:
                 signal_context=self._model_signal_context(),
             )
 
-        self.training.apply_configuration(
+        self.training_runtime.apply_configuration(
             model_holder=holder,
             training_option=option,
-            update_model=holder is not None,
-            update_option=option is not None,
         )
         if option is not None and self._recommendation is not None:
-            refinements = ()
+            refinements: tuple[TrainingResourceRefinement, ...] = ()
             if (
                 self._resource_refinement_provider is not None
                 and training_submission_resource_preview_receipt(command) is not None
@@ -544,11 +542,6 @@ class TrainingCommandService:
                 },
             )
         return run.trainer_id
-
-    def get_resource_preflight(self) -> ResourcePreflightResult:
-        """Check the current application-owned training configuration."""
-        context = self._resource_preflight_context()
-        return self._build_resource_preflight(TrainCommand(), context)
 
     def get_resource_preview(
         self,

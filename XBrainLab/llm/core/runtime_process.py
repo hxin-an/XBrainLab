@@ -296,7 +296,6 @@ class LocalRuntimeProcessOwner:
         self._event_connection: Any | None = None
         self._cancel_connection: Any | None = None
         self._state_lock = threading.Lock()
-        self._generation_active = threading.Event()
         self._generation_done = threading.Event()
         self._loading = threading.Event()
         self._transport_ready = threading.Event()
@@ -306,7 +305,6 @@ class LocalRuntimeProcessOwner:
         self._initialized = False
         self._closed = False
         self._restart_required = False
-        self._last_terminated_pid: int | None = None
 
     @property
     def active_backend(self) -> LocalRuntimeProcessOwner | None:
@@ -332,18 +330,6 @@ class LocalRuntimeProcessOwner:
     def pid(self) -> int | None:
         process = self._process
         return None if process is None else process.pid
-
-    @property
-    def last_terminated_pid(self) -> int | None:
-        return self._last_terminated_pid
-
-    def wait_until_generation_active(self, timeout: float) -> bool:
-        """Wait for the parent-side turn lease; intended for lifecycle tests."""
-        return self._generation_active.wait(max(0.0, float(timeout)))
-
-    def wait_until_process_started(self, timeout: float) -> bool:
-        """Wait for the owned transport to start; intended for lifecycle tests."""
-        return self._transport_ready.wait(max(0.0, float(timeout)))
 
     def load_model(self) -> None:
         if self._restart_required:
@@ -485,13 +471,14 @@ class LocalRuntimeProcessOwner:
             and not process.is_alive()
             and getattr(process, "exitcode", None) == 0
         )
-        if process.is_alive():
+        forced = process.is_alive()
+        if forced:
             self._terminate_owned_process(restart_required=False)
         self._initialized = False
         self._closed = True
         self._dispose_connections()
         return not self.is_alive and (
-            clean or clean_exit_without_event or self._last_terminated_pid is not None
+            clean or clean_exit_without_event or (forced and event is None)
         )
 
     def _create_transport(self) -> None:
@@ -543,7 +530,6 @@ class LocalRuntimeProcessOwner:
             generation_id = self._generation_sequence
             self._active_generation_id = generation_id
             self._generation_done.clear()
-            self._generation_active.set()
             return generation_id
 
     def _finish_generation(self, generation_id: int) -> None:
@@ -551,7 +537,6 @@ class LocalRuntimeProcessOwner:
             if self._active_generation_id != generation_id:
                 return
             self._active_generation_id = None
-            self._generation_active.clear()
             self._generation_done.set()
 
     def _next_generation_event(self, generation_id: int) -> _RuntimeEvent:
@@ -608,14 +593,11 @@ class LocalRuntimeProcessOwner:
         if process is None:
             self._generation_done.set()
             return
-        pid = process.pid
         if process.is_alive():
-            self._last_terminated_pid = pid
             with contextlib.suppress(BaseException):
                 process.terminate()
             process.join(timeout=self._termination_timeout)
         if process.is_alive():
-            self._last_terminated_pid = pid
             kill = getattr(process, "kill", None)
             if callable(kill):
                 with contextlib.suppress(BaseException):

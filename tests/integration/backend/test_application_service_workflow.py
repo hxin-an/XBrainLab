@@ -14,6 +14,7 @@ from scipy.io import savemat
 from tests.integration.data_interpretation_support import (
     import_recording_through_interpretation,
 )
+from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -44,19 +45,21 @@ from XBrainLab.backend.application import (
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
     VisualizeCommand,
-    data_interpretation_bids,
-    data_interpretation_label_carriers,
-    data_interpretation_metadata,
     resource_guard,
 )
 from XBrainLab.backend.application import (
     data_interpretation_service as service_module,
 )
-from XBrainLab.backend.application.data_interpretation_parsed_cache import (
-    default_parsed_content_cache,
+from XBrainLab.backend.load_data import bids as data_interpretation_bids
+from XBrainLab.backend.load_data import (
+    label_carriers as data_interpretation_label_carriers,
 )
 from XBrainLab.backend.load_data import label_loader
-from XBrainLab.backend.training import Trainer
+from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
+from XBrainLab.backend.load_data.parsed_cache import (
+    default_parsed_content_cache,
+)
+from XBrainLab.backend.training.trainer import Trainer
 
 EXPECTED_SYNTHETIC_SPLIT_25_25_SUMMARY = {
     "count": 1,
@@ -83,20 +86,6 @@ EXPECTED_SYNTHETIC_SPLIT_20_20_SUMMARY = {
         "truncated_issue_count": 0,
     },
 }
-
-
-def _class_value_decisions(
-    class_names: dict[str, str],
-) -> dict[str, dict[str, object]]:
-    return {
-        raw_value: {
-            "role": "stimulus",
-            "keep_event": True,
-            "use_as_class": True,
-            "class_name": class_name,
-        }
-        for raw_value, class_name in class_names.items()
-    }
 
 
 def _write_synthetic_raw_fif(tmp_path):
@@ -558,7 +547,7 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
                     "placement_method": "eeg_event",
                     "time_model": "trial_order",
                     "granularity": "trial",
-                    "value_decisions": _class_value_decisions(
+                    "value_decisions": class_value_decisions(
                         {"1": "left", "2": "right"}
                     ),
                 }
@@ -1456,7 +1445,7 @@ def test_product_smoke_bids_import_apply_create_epoch(tmp_path, service_factory)
                         "duration_field": "duration",
                         "time_model": "seconds",
                         "placement_method": "interval",
-                        "value_decisions": _class_value_decisions(
+                        "value_decisions": class_value_decisions(
                             {"left": "Left hand", "right": "Right hand"}
                         ),
                     }
@@ -1566,7 +1555,7 @@ def test_data_summary_stays_available_during_optional_montage_commit(tmp_path):
                             "duration_field": "duration",
                             "time_model": "seconds",
                             "placement_method": "interval",
-                            "value_decisions": _class_value_decisions(
+                            "value_decisions": class_value_decisions(
                                 {"left": "Left hand", "right": "Right hand"}
                             ),
                         }
@@ -1656,7 +1645,7 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
                             "duration_field": "duration",
                             "time_model": "seconds",
                             "placement_method": "interval",
-                            "value_decisions": _class_value_decisions(
+                            "value_decisions": class_value_decisions(
                                 {"left": "Left hand", "right": "Right hand"}
                             ),
                         }
@@ -1823,7 +1812,7 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_fa
         str(old_events): str(new_events),
     }
     choices["label_carrier_choices"][str(old_events)]["value_decisions"] = (
-        _class_value_decisions({"left": "Remapped left"})
+        class_value_decisions({"left": "Remapped left"})
     )
 
     preview_result = service.execute(

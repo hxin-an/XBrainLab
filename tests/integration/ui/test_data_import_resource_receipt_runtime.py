@@ -12,7 +12,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QWidget
 
-from scripts.dev.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
@@ -116,7 +116,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
-            "scripts/dev/fetch_public_eeg_fixtures.py first."
+            "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
     study = Study()
@@ -140,7 +140,7 @@ def _build_runtime(qtbot) -> _ImportRuntime:
     review_state = handler._data_interpretation._review_state_from_review_result(
         review_result
     )
-    candidate_id = review_state.candidate_id
+    candidate_id = review_state.identity.candidate_id
     assert candidate_id
 
     host.resize(640, 480)

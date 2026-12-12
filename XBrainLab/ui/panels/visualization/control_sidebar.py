@@ -2,7 +2,6 @@
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
-    QFrame,
     QGroupBox,
     QPushButton,
     QVBoxLayout,
@@ -12,8 +11,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     CommandName,
     SaliencyCommand,
-    SaliencyCrossFoldIdentity,
-    SaliencyRunIdentity,
 )
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
@@ -75,17 +72,9 @@ class ControlSidebar(QWidget):
 
         # 1. Data Summary
         self.info_panel = AggregateInfoPanel(self.main_window)
-        self.info_panel.setStyleSheet(Stylesheets.GROUP_BOX_MINIMAL)
         layout.addWidget(self.info_panel)
 
-        layout.addSpacing(10)
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setFrameShadow(QFrame.Shadow.Sunken)
-        line.setStyleSheet(Stylesheets.SEPARATOR_HORIZONTAL)
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        layout.addSpacing(10)
+        self.scroll_area.add_separator()
 
         # Group 1: Configuration
         config_group = QGroupBox("CONFIGURATION")
@@ -265,38 +254,20 @@ class ControlSidebar(QWidget):
             )
         dialog_params = self._saliency_dialog_params(query_result)
 
-        reviewed_target: (
-            tuple[
-                int,
-                SaliencyRunIdentity | SaliencyCrossFoldIdentity,
-                str,
-            ]
-            | None
-        ) = None
-        target_reader = getattr(self.panel, "saliency_settings_target", None)
-        if reviewed_generation is not None:
-            candidate_target = target_reader() if callable(target_reader) else None
-            if (
-                not isinstance(candidate_target, tuple)
-                or len(candidate_target) != 3
-                or candidate_target[0] != reviewed_generation
-                or not isinstance(
-                    candidate_target[1],
-                    (SaliencyRunIdentity, SaliencyCrossFoldIdentity),
-                )
-                or not isinstance(candidate_target[2], str)
-            ):
-                message = (
-                    "Visualization results or the selected run changed. "
-                    "Refresh Visualization, then review Saliency Settings again."
-                )
-                show_warning(
-                    self,
-                    "Review Saliency Settings Again",
-                    message,
-                )
-                return InteractionOutcome.blocked(message)
-            reviewed_target = candidate_target
+        if (
+            reviewed_generation is not None
+            and self.panel.saliency_settings_generation() != reviewed_generation
+        ):
+            message = (
+                "Visualization results or the selected run changed. "
+                "Refresh Visualization, then review Saliency Settings again."
+            )
+            show_warning(
+                self,
+                "Review Saliency Settings Again",
+                message,
+            )
+            return InteractionOutcome.blocked(message)
 
         win = SaliencySettingDialog(
             self,
@@ -309,22 +280,9 @@ class ControlSidebar(QWidget):
             return InteractionOutcome.accepted(
                 "The saliency dialog was accepted without an applicable change."
             )
-        stage_params = getattr(self.panel, "stage_saliency_params", None)
-        if not callable(stage_params):
-            self._show_unavailable_warning("Saliency blocked")
-            return InteractionOutcome.blocked(
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-            )
-        if reviewed_target is None:
-            staged = stage_params(dict(params))
-        else:
-            target_generation, run_identity, model_name = reviewed_target
-            staged = stage_params(
-                dict(params),
-                publication_generation=target_generation,
-                run_identity=run_identity,
-                model_name=model_name,
-            )
+        staged = self.panel.stage_saliency_params(
+            params, reviewed_generation=reviewed_generation
+        )
         if staged is False:
             message = (
                 "Visualization results or the selected run changed while settings "

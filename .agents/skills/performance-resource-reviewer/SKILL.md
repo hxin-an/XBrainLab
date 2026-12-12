@@ -16,11 +16,11 @@ Measure the bottleneck before recommending optimization.
 4. Separate cold start, warm cache, steady state, cancellation, and repeated-run behavior.
 5. Identify the dominant cost and choose the smallest safe intervention.
 6. Re-run the same workload and compare quality/correctness as well as resource metrics.
-7. Add a regression budget or observability hook when the metric is stable enough.
+7. Recommend a regression budget or observability hook only for a stable metric.
 
 ## Decision rules
 
-- Remove measured redundant work in existing owners first; add caches, workers or native rewrites
+- Prefer removing measured redundant work in existing owners. Recommend caches, workers or native rewrites
   only when the workload and lifecycle justify them.
 - Do not move work off the UI thread without defining publication and shutdown ownership.
 - Include model/dataset cache location and cleanup in resource claims.

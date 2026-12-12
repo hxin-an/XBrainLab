@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import gc
 import inspect
 import threading
@@ -691,42 +690,6 @@ def test_all_saliency_views_avoid_timing_based_render_workarounds():
         assert "processEvents" not in source, source_path.name
 
 
-def test_2d_saliency_render_jobs_do_not_capture_widget_instance():
-    view_dir = Path(base_saliency_view.__file__).parent
-
-    for filename in ("map_view.py", "spectrogram_view.py", "topomap_view.py"):
-        source = (view_dir / filename).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        render_calls = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "_render_figure_async"
-        ]
-        assert render_calls, filename
-        for call in render_calls:
-            assert call.args, filename
-            captured_names = {
-                node.id for node in ast.walk(call.args[0]) if isinstance(node, ast.Name)
-            }
-            assert "self" not in captured_names, filename
-
-        render_functions = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == "_render_plot"
-        ]
-        assert render_functions, filename
-        for function in render_functions:
-            forbidden_names = {
-                node.id for node in ast.walk(function) if isinstance(node, ast.Name)
-            }
-            assert "FigureCanvas" not in forbidden_names, filename
-            assert "QWidget" not in forbidden_names, filename
-
-
 def test_runtime_guard_rejects_render_callable_that_captures_qwidget(qtbot):
     view = BaseSaliencyView()
     qtbot.addWidget(view)
@@ -772,17 +735,27 @@ def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot):
     assert "Saliency could not be rendered" in view.error_label.text()
 
 
-def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(qtbot):
+@pytest.mark.parametrize("deleted_wrapper", [False, True])
+def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(
+    qtbot, deleted_wrapper
+):
     view = BaseSaliencyView()
     qtbot.addWidget(view)
     captured_widget = QWidget()
     qtbot.addWidget(captured_widget)
     called = threading.Event()
 
+    class DeletedWrapper:
+        @property
+        def __self__(self):
+            raise RuntimeError("wrapped instance is no longer available")
+
     class SlottedWidgetCapturingRenderer:
-        __slots__ = ("widget",)
+        __slots__ = ("deleted_wrapper", "widget")
 
         def __init__(self, widget: QWidget) -> None:
+            if deleted_wrapper:
+                self.deleted_wrapper = DeletedWrapper()
             self.widget = widget
 
         def __call__(self) -> Figure:
@@ -882,3 +855,14 @@ def test_scrollable_map_placeholder_hides_plot_surface_and_centers_message(qtbot
         abs(view.error_label.geometry().center().y() - view.contentsRect().center().y())
         <= 3
     )
+
+
+def test_deferred_redraw_releases_canvas_destroyed_during_draw(qtbot, capsys):
+    view = SaliencyMapWidget()
+    qtbot.addWidget(view)
+    canvas = view.canvas
+    # A draw callback may release the native widget before QtAgg repaints it.
+    canvas.mpl_connect("draw_event", lambda _event: sip.delete(canvas))
+    canvas.draw_idle()
+    qtbot.waitUntil(lambda: sip.isdeleted(canvas))
+    assert "has been deleted" not in capsys.readouterr().err

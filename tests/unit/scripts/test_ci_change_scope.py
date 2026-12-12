@@ -97,9 +97,9 @@ def test_ui_paths_continue_to_select_visual_regression() -> None:
 
 def test_ui_visual_capture_helpers_select_visual_regression() -> None:
     for path in (
-        "scripts/dev/chatpanel_guided_boundary/artifact_integrity.py",
-        "scripts/dev/human_like_walkthrough/readiness.py",
-        "scripts/dev/ui_navigation.py",
+        "scripts/validation/capture_artifacts.py",
+        "scripts/validation/human_like_walkthrough/readiness.py",
+        "scripts/validation/ui_navigation.py",
     ):
         assert classify_changed_paths((path,)) == ChangeScope(
             product=True,

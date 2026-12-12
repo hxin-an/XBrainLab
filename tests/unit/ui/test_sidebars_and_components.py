@@ -8,25 +8,42 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtWidgets import QDialog, QGroupBox, QMainWindow
+from PyQt6.QtWidgets import QBoxLayout, QDialog, QGroupBox, QMainWindow
 
+from tests.unit.ui.data_split_test_support import split_config_payload
 from XBrainLab.backend.application import CommandCapability, CommandName
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     CommandReviewContext,
+    execute_application_command,
 )
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
-from XBrainLab.ui.interaction_outcome import InteractionOutcome, InteractionStatus
+from XBrainLab.ui.interaction_outcome import InteractionStatus
 
 
 def _command_result(**diagnostics):
-    from types import SimpleNamespace
-
     return SimpleNamespace(
         ok=True,
         failed=False,
         message="ok",
         diagnostics=diagnostics,
+    )
+
+
+def _stale_publication_result(command: CommandName, *, state=None):
+    from XBrainLab.backend.application import ChangedState, CommandResult, ErrorType
+
+    return CommandResult.failure_result(
+        command_name=command.value,
+        message=(
+            "Workflow state changed while this confirmed action was pending. "
+            "Review the action again before continuing."
+        ),
+        state=state,
+        changed_state=ChangedState(),
+        error_type=ErrorType.PRECONDITION,
+        recoverable=True,
+        diagnostics={"stale_publication": True},
     )
 
 
@@ -49,56 +66,17 @@ def _usable_epoch_dialog_context(
     )
 
 
-def _split_config_payload() -> dict[str, object]:
-    return {
-        "train_type": "Individual",
-        "is_cross_validation": False,
-        "val_splitters": [
-            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
-        ],
-        "test_splitters": [
-            {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"},
-        ],
-    }
+def _command_failure(command: CommandName, message: str):
+    from XBrainLab.backend.application import ChangedState, CommandResult, ErrorType
 
-
-def _dataset_split_dialog_binding(*, generation: int = 1):
-    from XBrainLab.backend.application.dataset_split_preview import DatasetSplitContext
-    from XBrainLab.ui.application_capabilities import DatasetSplitDialogBinding
-
-    return DatasetSplitDialogBinding(
-        split_context=DatasetSplitContext(
-            epoch_available=True,
-            subject_count=2,
-            session_count=1,
-            label_count=2,
-            trial_count=12,
-        ),
-        publication_generation=generation,
-        preview_provider=MagicMock(name="preview_provider"),
-        preview_canceller=MagicMock(name="preview_canceller"),
+    return CommandResult.failure_result(
+        command_name=command.value,
+        message=message,
+        state=None,
+        changed_state=ChangedState(),
+        error_type=ErrorType.RUNTIME,
+        recoverable=False,
     )
-
-
-def _published_split_capability(*, generation: int = 1) -> SimpleNamespace:
-    """Concrete committed publication used by split-action unit contracts."""
-    capability = CommandCapability(
-        command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-        enabled=True,
-    )
-    return SimpleNamespace(
-        generation=generation,
-        effective_capabilities={CommandName.CONFIGURE_DATASET_SPLIT: capability},
-    )
-
-
-def _usable_training_epoch_data() -> MagicMock:
-    epoch_data = MagicMock()
-    epoch_data.epoch_count = 6
-    epoch_data.event_id = {"left": 0, "right": 1}
-    epoch_data.data = SimpleNamespace(shape=(6, 4, 33))
-    epoch_data.sfreq = 128.0
-    return epoch_data
 
 
 def _make_panel_mock():
@@ -113,14 +91,34 @@ def _make_panel_mock():
 
 def _running_trainer():
     """Return a contract-valid trainer whose liveness reads as active."""
-    from XBrainLab.backend.training import Trainer
+    from XBrainLab.backend.training.trainer import Trainer
 
     trainer = Trainer([])
     cast(Any, trainer).is_running = MagicMock(return_value=True)
     return trainer
 
 
-# ============ PreprocessSidebar ============
+@pytest.fixture
+def loaded_publication(sidebar):
+    import mne
+    import numpy as np
+
+    from XBrainLab.backend.application import get_application_service
+    from XBrainLab.backend.dataset.recording import Raw
+    from XBrainLab.backend.study import Study
+
+    study = Study()
+    sidebar.panel.main_window.study = study
+    info = mne.create_info(["Cz", "Fz", "Pz"], sfreq=128, ch_types="eeg")
+    recording = Raw(
+        "sub-01_task-mi_raw.fif",
+        mne.io.RawArray(np.zeros((3, 128)), info, verbose=False),
+    )
+    service = get_application_service(study)
+    study.data_manager.loaded_data_list = [recording]
+    service.get_state()
+    yield service.get_view_publication()
+    service.close()
 
 
 class TestPreprocessSidebar:
@@ -172,15 +170,13 @@ class TestPreprocessSidebar:
             ControlSidebar,
         ):
             panel = _make_panel_mock()
-            panel.action_handler = MagicMock()
-            panel.action_handler._data_interpretation.is_busy = False
             sidebar = sidebar_class(panel)
             qtbot.addWidget(sidebar)
             sidebars.append(sidebar)
 
         for sidebar in sidebars:
             layout = sidebar.layout()
-            assert layout is not None
+            assert isinstance(layout, QBoxLayout)
             assert layout.stretch(0) == 0
             groups = sidebar.findChildren(QGroupBox)
             primary_group = next(
@@ -216,69 +212,38 @@ class TestPreprocessSidebar:
 
         assert runtime.publication_reads == 1
 
-    def test_open_filtering_uses_async_for_real_study(self, sidebar):
+    def test_open_filtering_dispatches_reviewed_parameters_asynchronously(
+        self, sidebar, loaded_publication
+    ):
         from XBrainLab.backend.application import PreprocessCommand
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-        study.data_manager.loaded_data_list = [raw]
-        sidebar.panel.main_window.study = study
-        async_calls = []
+        from XBrainLab.backend.application.commands import PreprocessOperation
 
         with (
-            patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as MockDlg,
+            patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
             patch(
                 "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
-                side_effect=lambda *args, **kwargs: async_calls.append(
-                    (args, kwargs),
-                )
-                or True,
-            ),
+                return_value=True,
+            ) as dispatch,
             patch(
                 "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
             ) as sync_execute,
         ):
-            MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (1.0, 40.0, [50.0])
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.get_result.return_value = (1.0, 40.0, [50.0])
             sidebar.open_filtering()
 
-        assert len(async_calls) == 1
-        command = async_calls[0][0][1]
-        assert isinstance(command, PreprocessCommand)
-        sync_execute.assert_not_called()
-
-    def test_open_filtering_binds_dialog_to_reviewed_publication(self, sidebar):
-        from XBrainLab.backend.application import CommandCapability
-        from XBrainLab.ui.application_capabilities import CommandReviewContext
-
-        review_context = CommandReviewContext(
-            capability=CommandCapability(
-                command_name="preprocess",
-                enabled=True,
-            ),
-            publication_generation=61,
+        dispatch.assert_called_once()
+        assert dispatch.call_args.args[1] == PreprocessCommand(
+            operation=PreprocessOperation.BANDPASS,
+            low_freq=1.0,
+            high_freq=40.0,
+            notch_freq=[50.0],
         )
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_command_review_context",
-                return_value=review_context,
-            ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
-                side_effect=lambda *_args, **kwargs: (
-                    kwargs["on_result"](_command_result()) or True
-                ),
-            ) as execute_async,
-        ):
-            dialog.return_value.exec.return_value = True
-            dialog.return_value.get_params.return_value = (1.0, 40.0, [50.0])
-
-            sidebar.open_filtering()
-
-        assert execute_async.call_args.kwargs["expected_publication_generation"] == 61
+        assert (
+            dispatch.call_args.kwargs["expected_publication_generation"]
+            == loaded_publication.generation
+        )
+        sync_execute.assert_not_called()
 
     def test_open_rereference_binds_query_and_apply_to_reviewed_publication(
         self,
@@ -332,7 +297,7 @@ class TestPreprocessSidebar:
             ),
         ):
             dialog.return_value.exec.return_value = True
-            dialog.return_value.get_params.return_value = ["Cz"]
+            dialog.return_value.get_result.return_value = ["Cz"]
 
             sidebar.open_rereference()
 
@@ -341,34 +306,26 @@ class TestPreprocessSidebar:
         assert isinstance(execute_async.call_args.args[1], PreprocessCommand)
         assert execute_async.call_args.kwargs["expected_publication_generation"] == 62
 
-    def test_open_epoching_without_command_service_fails_closed(
-        self,
-        sidebar,
-    ):
+    def test_open_epoching_without_command_service_fails_closed(self, sidebar):
+        window = sidebar.panel.main_window
+        window.update_info_panel = MagicMock()
+        window.agent_manager = SimpleNamespace(refresh_backend_status=MagicMock())
         with (
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as MockDlg,
+            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
             patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
-                return_value=None,
-            ) as mock_execute,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.show_warning"
-            ) as mock_warning,
+                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command"
+            ) as execute,
+            patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
         ):
-            MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (
-                (None, 0),
-                ["left", "right"],
-                -0.5,
-                1.0,
-            )
             outcome = sidebar.open_epoching()
 
         assert outcome.status is InteractionStatus.BLOCKED
-        mock_execute.assert_not_called()
-        MockDlg.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Create EEG Epochs Blocked"
+        execute.assert_not_called()
+        dialog.assert_not_called()
+        warning.assert_called_once()
+        assert warning.call_args.args[1] == "Create EEG Epochs Blocked"
+        window.update_info_panel.assert_not_called()
+        window.agent_manager.refresh_backend_status.assert_not_called()
 
     def test_open_epoching_dialog_rejection_returns_cancelled(self, sidebar):
         with (
@@ -382,40 +339,6 @@ class TestPreprocessSidebar:
             outcome = sidebar.open_epoching()
 
         assert outcome.status is InteractionStatus.CANCELLED
-
-    def test_open_epoching_async_dispatch_reports_scheduled_without_completion(
-        self,
-        sidebar,
-    ):
-        busy_targets: list[object] = []
-
-        def schedule(*_args, **kwargs):
-            busy_targets.append(kwargs["busy_target"])
-            return True
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
-                return_value=_usable_epoch_dialog_context(),
-            ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar."
-                "execute_application_command_async",
-                side_effect=schedule,
-            ),
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_params.return_value = (
-                None,
-                ["left"],
-                -0.5,
-                1.0,
-            )
-            outcome = sidebar.open_epoching()
-
-        assert outcome.status is InteractionStatus.ACCEPTED
-        assert busy_targets == [sidebar]
 
     def test_preprocess_busy_surface_keeps_visible_cancel_enabled(self, sidebar):
         protected_controls = (
@@ -435,7 +358,7 @@ class TestPreprocessSidebar:
         assert sidebar.btn_cancel_operation.isEnabled() is True
         assert all(control.isEnabled() is False for control in protected_controls)
 
-    def test_open_epoching_nonrecoverable_command_failure_returns_failed(
+    def test_open_epoching_accepts_schedule_then_reports_nonrecoverable_failure(
         self,
         sidebar,
     ):
@@ -444,12 +367,6 @@ class TestPreprocessSidebar:
             recoverable=False,
             message="epoch command failed",
         )
-        callbacks = []
-
-        def schedule(*_args, **kwargs):
-            callbacks.append(kwargs["on_result"])
-            return True
-
         with (
             patch(
                 "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
@@ -459,50 +376,24 @@ class TestPreprocessSidebar:
             patch(
                 "XBrainLab.ui.panels.preprocess.sidebar."
                 "execute_application_command_async",
-                side_effect=schedule,
-            ),
+                return_value=True,
+            ) as schedule,
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_error"),
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_params.return_value = (
+            dialog.return_value.get_result.return_value = (
                 None,
                 ["left"],
                 -0.5,
                 1.0,
             )
             outcome = sidebar.open_epoching()
-            terminal_outcome = callbacks[0](failure)
+            assert outcome.status is InteractionStatus.ACCEPTED
+            schedule.assert_called_once()
+            assert schedule.call_args.kwargs["busy_target"] is sidebar
+            terminal_outcome = schedule.call_args.kwargs["on_result"](failure)
 
-        assert outcome.status is InteractionStatus.ACCEPTED
         assert terminal_outcome.status is InteractionStatus.FAILED
-
-    def test_open_epoching_without_command_service_skips_shared_status(self, sidebar):
-        sidebar.panel.main_window.update_info_panel = MagicMock()
-        sidebar.panel.main_window.agent_manager = SimpleNamespace(
-            refresh_backend_status=MagicMock(),
-        )
-
-        with (
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning"),
-        ):
-            MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (
-                (None, 0),
-                ["left", "right"],
-                -0.5,
-                1.0,
-            )
-            sidebar.open_epoching()
-
-        sidebar.panel.main_window.update_info_panel.assert_not_called()
-        (
-            sidebar.panel.main_window.agent_manager.refresh_backend_status.assert_not_called()
-        )
 
     def test_open_epoching_uses_detached_context(
         self,
@@ -527,7 +418,7 @@ class TestPreprocessSidebar:
             ) as mock_warning,
         ):
             MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_params.return_value = (
+            MockDlg.return_value.get_result.return_value = (
                 (None, 0),
                 ["left", "right"],
                 -0.5,
@@ -596,37 +487,11 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from dataclasses import replace
-
-        from XBrainLab.backend.application import (
-            ChangedState,
-            CommandName,
-            CommandResult,
-            ErrorType,
-        )
-
         dialog_context = replace(
             _usable_epoch_dialog_context(),
             publication_generation=23,
         )
-        stale_result = CommandResult.failure_result(
-            command_name=CommandName.CREATE_EPOCH.value,
-            message=(
-                "Workflow state changed while this confirmed action was pending. "
-                "Review the action again before continuing."
-            ),
-            state=None,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            diagnostics={"stale_publication": True},
-        )
-        callback_outcomes = []
-
-        def fake_async(_context, _command, *, on_result, **kwargs):
-            assert kwargs["expected_publication_generation"] == 23
-            callback_outcomes.append(on_result(stale_result))
-            return True
+        stale_result = _stale_publication_result(CommandName.CREATE_EPOCH)
 
         with (
             patch(
@@ -637,14 +502,14 @@ class TestPreprocessSidebar:
             patch(
                 "XBrainLab.ui.panels.preprocess.sidebar."
                 "execute_application_command_async",
-                side_effect=fake_async,
-            ),
+                return_value=True,
+            ) as schedule,
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
             patch("XBrainLab.ui.panels.preprocess.sidebar.show_error") as critical,
             patch.object(sidebar, "_handle_epoch_command_success") as success,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_params.return_value = (
+            dialog.return_value.get_result.return_value = (
                 None,
                 ["left"],
                 -0.5,
@@ -652,8 +517,13 @@ class TestPreprocessSidebar:
             )
             outcome = sidebar.open_epoching()
 
+            schedule.assert_called_once()
+            dispatch = schedule.call_args.kwargs
+            assert dispatch["expected_publication_generation"] == 23
+            terminal = dispatch["on_result"](stale_result)
+
         assert outcome.status is InteractionStatus.ACCEPTED
-        assert callback_outcomes[0].status is InteractionStatus.BLOCKED
+        assert terminal.status is InteractionStatus.BLOCKED
         warning.assert_called_once_with(
             sidebar,
             "Review EEG Epoch Setup Again",
@@ -743,13 +613,7 @@ class TestPreprocessSidebar:
         self,
         sidebar,
     ):
-        from XBrainLab.backend.application import (
-            ChangedState,
-            CommandName,
-            CommandResult,
-            ErrorType,
-            get_application_service,
-        )
+        from XBrainLab.backend.application import get_application_service
         from XBrainLab.backend.study import Study
 
         study = Study()
@@ -759,17 +623,8 @@ class TestPreprocessSidebar:
         study.data_manager.preprocessed_data_list = [raw]
         sidebar.panel.main_window.study = study
         publication = get_application_service(study).get_view_publication()
-        stale_result = CommandResult.failure_result(
-            command_name=CommandName.RESET_PREPROCESS.value,
-            message=(
-                "Workflow state changed while this confirmed action was pending. "
-                "Review the action again before continuing."
-            ),
-            state=publication.state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            diagnostics={"stale_publication": True},
+        stale_result = _stale_publication_result(
+            CommandName.RESET_PREPROCESS, state=publication.state
         )
 
         with (
@@ -807,9 +662,9 @@ class TestPreprocessSidebar:
         study = Study()
         raw_data = MagicMock()
         raw_data.is_raw.return_value = True
-        study.loaded_data_list = [raw_data]
-        study.preprocessed_data_list = [MagicMock()]
-        study.epoch_data = MagicMock()
+        study.data_manager.loaded_data_list = [raw_data]
+        study.data_manager.preprocessed_data_list = [MagicMock()]
+        study.data_manager.epoch_data = MagicMock()
         sidebar.panel.main_window.study = study
         with (
             patch(
@@ -883,845 +738,270 @@ class TestTrainingSidebar:
         qtbot.addWidget(sb)
         return sb
 
-    def test_model_selection_dialog_canonicalizes_only_existing_initial_model(
-        self,
-        qtbot,
+    @pytest.mark.parametrize(
+        ("suggestion", "model_id"),
+        [("sccnet", "xbrainlab.sccnet"), ("not-a-real-model", "braindecode.eegnet")],
+    )
+    def test_model_selection_confirms_a_catalog_model(
+        self, qtbot, suggestion, model_id
     ):
-        from XBrainLab.backend.model_base.model_catalog import (
-            BraindecodeProviderStatus,
-        )
+        from XBrainLab.backend.model_base.model_catalog import BraindecodeProviderStatus
         from XBrainLab.ui.dialogs.training import ModelSelectionDialog
 
-        provider_status = BraindecodeProviderStatus(True, "1.6.1", "", True)
-
-        selected = ModelSelectionDialog(
+        dialog = ModelSelectionDialog(
             None,
-            initial_model_name="sccnet",
-            provider_status=provider_status,
+            initial_model_name=suggestion,
+            provider_status=BraindecodeProviderStatus(True, "1.6.1", "", True),
         )
-        qtbot.addWidget(selected)
-        assert selected._selected_model_id == "xbrainlab.sccnet"
+        qtbot.addWidget(dialog)
+        dialog.accept()
+        selected = dialog.get_result()
+        assert selected is not None
+        assert selected.model_id == model_id
+        assert "not-a-real-model" not in {spec.model_id for spec in dialog.model_specs}
 
-        unknown = ModelSelectionDialog(
-            None,
-            initial_model_name="not-a-real-model",
-            provider_status=provider_status,
-        )
-        qtbot.addWidget(unknown)
-        assert unknown._selected_model_id == "braindecode.eegnet"
-        assert "not-a-real-model" not in {spec.model_id for spec in unknown.model_specs}
+    def test_check_ready_to_train_uses_published_blockers(self, sidebar):
+        sidebar.btn_start.setEnabled(True)
+        sidebar.btn_start.setToolTip("Start Training")
+        sidebar.check_ready_to_train()
 
-    def test_check_ready_to_train_uses_published_blockers(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        with patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            return_value=None,
-        ):
-            sidebar.check_ready_to_train()
-
-        assert sidebar.btn_start.isEnabled() is False
+        assert not sidebar.btn_start.isEnabled()
         assert "Load raw data before training" in sidebar.btn_start.toolTip()
         assert "state is unavailable" not in sidebar.btn_start.toolTip()
 
-    def test_split_data_without_command_service_fails_closed(
-        self,
-        sidebar,
+    @pytest.fixture
+    def split_service(self, sidebar):
+        from tests.split_data import split_epochs
+        from XBrainLab.backend.application import get_application_service
+
+        study = sidebar.panel.main_window.study
+        service = get_application_service(study)
+        study.data_manager.epoch_data = split_epochs(stride=64)
+        service.get_state()
+        return service
+
+    @pytest.mark.parametrize(
+        ("accepted", "status"),
+        [(False, InteractionStatus.CANCELLED), (True, InteractionStatus.BLOCKED)],
+        ids=["rejected", "missing-preview-receipt"],
+    )
+    def test_split_data_requires_confirmation_and_preview(
+        self, sidebar, split_service, accepted, status
     ):
-        generator = _split_config_payload()
+        suggestions = {"training_mode": "individual", "split_strategy": "subject"}
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            MockDlg.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            MockDlg.return_value.get_result.return_value = generator
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-
-    def test_split_data_dialog_rejection_returns_cancelled(self, sidebar):
-        suggestions = {
-            "training_mode": "individual",
-            "split_strategy": "subject",
-        }
-        with (
-            patch.object(sidebar, "_data_splitting_blocked", return_value=False),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=SimpleNamespace(enabled=True, reasons=[]),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(),
-            ),
             patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
+            ) as dispatch,
         ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            dialog.return_value.exec.return_value = accepted
+            dialog.return_value.get_result.return_value = split_config_payload()
+            dialog.return_value.get_preview_receipt.return_value = None
             outcome = sidebar.split_data(suggested_values=suggestions)
 
-        assert outcome.status is InteractionStatus.CANCELLED
+        assert outcome.status is status
         assert dialog.call_args.kwargs["initial_values"] == suggestions
+        dispatch.assert_not_called()
+        assert not split_service.get_state().dataset.split_spec_saved
 
-    def test_split_data_binds_reviewed_generation_and_stale_result_is_recoverable(
-        self,
-        sidebar,
+    def test_split_data_saves_reviewed_preview_without_replacing_training_data(
+        self, sidebar, split_service
     ):
-        from XBrainLab.backend.application import (
-            ChangedState,
-            CommandCapability,
-            CommandName,
-            CommandResult,
-            ErrorType,
+        from tests.split_data import materialized_dataset
+        from XBrainLab.backend.application import SaveDatasetSplitCommand
+        from XBrainLab.backend.application.dataset_split_preview import (
+            DatasetSplitContext,
+            DatasetSplitPreviewRequest,
         )
+        from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
+        from XBrainLab.backend.training.trainer import Trainer
 
-        generation = 31
-        capability = CommandCapability(
-            command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-            enabled=True,
-        )
-        publication = SimpleNamespace(
-            generation=generation,
-            effective_capabilities=SimpleNamespace(
-                get=lambda command_name: (
-                    capability
-                    if command_name
-                    in {
-                        CommandName.CONFIGURE_DATASET_SPLIT,
-                        CommandName.CONFIGURE_DATASET_SPLIT.value,
-                    }
-                    else None
-                )
-            ),
-        )
-        stale_result = CommandResult.failure_result(
-            command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-            message=(
-                "Workflow state changed while this confirmed action was pending. "
-                "Review the action again before continuing."
-            ),
-            state=None,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            diagnostics={"stale_publication": True},
-        )
-        callback_outcomes = []
+        study = split_service.study
+        dataset = materialized_dataset(study.data_manager.epoch_data)
+        generator = study.get_datasets_generator(dataset.config)
+        trainer = Trainer([])
+        study.data_manager.datasets = [dataset]
+        study.data_manager.dataset_generator = generator
+        study.training_manager.trainer = trainer
+        split_service.get_state()
+        generation = split_service.get_view_publication().generation
+        config = split_config_payload()
+        spec = DatasetSplitSpecification.from_payload(config)
+        request = DatasetSplitPreviewRequest("sidebar", generation, spec)
+        receipt = None
 
-        def fake_async(_context, _command, *, on_result, **kwargs):
-            assert kwargs["expected_publication_generation"] == generation
-            callback_outcomes.append(on_result(stale_result))
-            return True
+        def preview():
+            nonlocal receipt
+            arguments = dialog.call_args.kwargs
+            context = arguments["split_context"]
+            assert isinstance(context, DatasetSplitContext)
+            assert context.epoch_available and context.trial_count == 12
+            assert arguments["publication_generation"] == generation
+            assert arguments["initial_specification"] is None
+            assert arguments["initial_values"] == {}
+            assert (
+                arguments["preview_canceller"]
+                == sidebar.panel._query_port.cancel_dataset_split_preview
+            )
+            receipt = arguments["preview_provider"](request).receipt
+            return receipt
 
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=publication,
-                create=True,
-            ) as get_publication,
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(generation=generation),
-            ) as dialog_context,
             patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar."
-                "execute_application_command_async",
-                side_effect=fake_async,
-            ),
-            patch.object(sidebar, "_show_message_box") as message_box,
-            patch.object(sidebar, "_show_status") as show_status,
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = _split_config_payload()
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.ACCEPTED
-        assert callback_outcomes[0].status is InteractionStatus.BLOCKED
-        get_publication.assert_called_once_with(
-            sidebar,
-            runtime=sidebar.panel._publication_port,
-        )
-        dialog_context.assert_called_once_with(
-            expected_publication_generation=generation,
-            initial_specification=None,
-        )
-        message_box.assert_called_once_with(
-            AlertSeverity.WARNING,
-            "Review Data Splitting Again",
-            stale_result.message,
-        )
-        show_status.assert_not_called()
-
-    def test_clear_history_binds_confirmation_generation_and_reviews_stale_result(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import (
-            ChangedState,
-            CommandCapability,
-            CommandName,
-            CommandResult,
-            ErrorType,
-        )
-
-        generation = 43
-        capability = CommandCapability(
-            command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-            enabled=True,
-            destructive=True,
-            confirmation_required=True,
-        )
-        publication = SimpleNamespace(
-            generation=generation,
-            effective_capabilities=SimpleNamespace(
-                get=lambda command_name: (
-                    capability
-                    if command_name
-                    in {
-                        CommandName.CLEAR_TRAINING_HISTORY,
-                        CommandName.CLEAR_TRAINING_HISTORY.value,
-                    }
-                    else None
-                )
-            ),
-        )
-        stale_result = CommandResult.failure_result(
-            command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-            message=(
-                "Workflow state changed while this confirmed action was pending. "
-                "Review the action again before continuing."
-            ),
-            state=None,
-            changed_state=ChangedState(),
-            error_type=ErrorType.PRECONDITION,
-            recoverable=True,
-            diagnostics={"stale_publication": True},
-        )
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=publication,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=stale_result,
-            ) as execute,
+            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as confirm,
             patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch.object(sidebar, "_show_status") as show_status,
-        ):
-            sidebar.clear_history()
-
-        assert execute.call_args.kwargs["expected_publication_generation"] == generation
-        warning.assert_called_once_with(
-            sidebar,
-            "Review Clear History Again",
-            stale_result.message,
-        )
-        show_status.assert_not_called()
-
-    def test_split_data_nonrecoverable_command_failure_returns_failed(self, sidebar):
-        failure = SimpleNamespace(
-            failed=True,
-            recoverable=False,
-            message="generation failed",
-        )
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=_published_split_capability(),
-            ),
-            patch.object(sidebar, "_data_splitting_blocked", return_value=False),
             patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=SimpleNamespace(enabled=True, reasons=[]),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(),
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
+                "XBrainLab.ui.panels.training.sidebar.get_command_capability"
+            ) as requery,
             patch(
-                "XBrainLab.ui.panels.training.sidebar."
-                "execute_application_command_async",
-                return_value=False,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning"),
-            patch.object(sidebar, "_show_message_box"),
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = _split_config_payload()
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-
-    def test_split_data_service_success_dispatches_typed_command(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import (
-            CommandCapability,
-            CommandName,
-            SaveDatasetSplitCommand,
-        )
-
-        generation = 21
-        generator = _split_config_payload()
-        capability = CommandCapability(
-            command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-            enabled=True,
-            destructive=False,
-            confirmation_required=False,
-            requires_confirmation=False,
-        )
-        publication = SimpleNamespace(
-            generation=generation,
-            effective_capabilities={CommandName.CONFIGURE_DATASET_SPLIT: capability},
-        )
-        binding = _dataset_split_dialog_binding(generation=generation)
-        preview_receipt = MagicMock(name="preview_receipt")
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=True),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=publication,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",
-                return_value=binding,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute_sync,
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as sync,
             patch(
                 "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
                 return_value=True,
-            ) as mock_execute_async,
+            ) as dispatch,
         ):
-            MockDlg.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            MockDlg.return_value.get_result.return_value = generator
-            MockDlg.return_value.get_preview_receipt.return_value = preview_receipt
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.get_result.return_value = config
+            dialog.return_value.get_preview_receipt.side_effect = preview
             outcome = sidebar.split_data()
 
         assert outcome.status is InteractionStatus.ACCEPTED
-        mock_execute_async.assert_called_once()
-        async_commands = [call.args[1] for call in mock_execute_async.call_args_list]
-        mock_execute_sync.assert_not_called()
-        command = async_commands[0]
+        dispatch.assert_called_once()
+        confirm.assert_not_called()
+        warning.assert_not_called()
+        requery.assert_not_called()
+        sync.assert_not_called()
+        command = dispatch.call_args.args[1]
+        callbacks = dispatch.call_args.kwargs
         assert isinstance(command, SaveDatasetSplitCommand)
-        assert command.split_config == generator
-        assert command.preview_receipt is preview_receipt
+        assert command.split_config == config
+        assert command.preview_receipt is receipt and receipt is not None
+        assert callbacks["expected_publication_generation"] == generation
+        assert callbacks["runtime"] is sidebar.panel._action_port
+        sidebar.panel.show_status_message.assert_not_called()
+        result = callbacks["runtime"].execute(
+            command, expected_publication_generation=generation
+        )
+        assert result.ok, result.message
+        assert callbacks["on_result"](result).status is InteractionStatus.COMPLETED
+        sidebar.panel.show_status_message.assert_called_once_with(
+            "Data splitting configuration saved"
+        )
+        saved = split_service.get_state().dataset
+        assert saved.split_specification == spec.to_payload()
+        assert (
+            saved.split_preview_summary["materialization_digest"]
+            == receipt.materialization_digest
+        )
+        assert study.data_manager.datasets == [dataset]
+        assert study.data_manager.dataset_generator is generator
+        assert study.training_manager.trainer is trainer
 
-    def test_split_data_uses_backend_generate_capability_before_dialog(
-        self,
-        sidebar,
+    @pytest.mark.parametrize("failure", ["not-started", "stale", "failed"])
+    def test_split_data_reports_dispatch_and_terminal_failures(
+        self, sidebar, split_service, failure
     ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
+        generation = split_service.get_view_publication().generation
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=True),
+            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
             patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
+                return_value=failure != "not-started",
+            ) as dispatch,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as sync,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as alert,
         ):
-            sidebar.split_data()
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.get_result.return_value = split_config_payload()
+            dialog.return_value.get_preview_receipt.return_value = object()
+            outcome = sidebar.split_data()
+            dispatch.assert_called_once()
+            callbacks = dispatch.call_args.kwargs
+            assert callbacks["expected_publication_generation"] == generation
+            if failure == "not-started":
+                assert outcome.status is InteractionStatus.BLOCKED
+                warning.assert_called_once_with(
+                    sidebar,
+                    "Data Splitting Blocked",
+                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+                )
+                alert.assert_not_called()
+            else:
+                assert outcome.status is InteractionStatus.ACCEPTED
+                if failure == "stale":
+                    result = _stale_publication_result(
+                        CommandName.CONFIGURE_DATASET_SPLIT
+                    )
+                    status = InteractionStatus.BLOCKED
+                    severity, title = (
+                        AlertSeverity.WARNING,
+                        "Review Data Splitting Again",
+                    )
+                else:
+                    result = _command_failure(
+                        CommandName.CONFIGURE_DATASET_SPLIT, "generation failed"
+                    )
+                    status = InteractionStatus.FAILED
+                    severity, title = AlertSeverity.CRITICAL, "Data Splitting Failed"
+                terminal = callbacks["on_result"](result)
+                assert terminal.status is status
+                alert.assert_called_once_with(
+                    sidebar, severity=severity, title=title, message=result.message
+                )
+                warning.assert_not_called()
+        sync.assert_not_called()
+        sidebar.panel.show_status_message.assert_not_called()
 
-        mock_dialog.assert_not_called()
-        mock_warning.assert_called_once_with(
+    def test_split_data_requires_epochs_before_dialog(self, sidebar):
+        with (
+            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        ):
+            outcome = sidebar.split_data()
+
+        assert outcome.status is InteractionStatus.BLOCKED
+        dialog.assert_not_called()
+        warning.assert_called_once_with(
             sidebar,
             "Data Splitting Blocked",
             "Create EEG epochs before building the training dataset.",
         )
 
-    def test_split_data_refuses_real_study_preflight_fallback(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
+    def test_split_data_refuses_missing_dialog_binding(self, sidebar, split_service):
+        generation = split_service.get_view_publication().generation
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.split_data()
-
-        mock_dialog.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_split_data_saves_spec_without_backend_replacement_boundary(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import (
-            SaveDatasetSplitCommand,
-        )
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        study.data_manager.datasets = [MagicMock()]
-        sidebar.panel.main_window.study = study
-        generator = _split_config_payload()
-        preview_receipt = MagicMock(name="preview_receipt")
-        async_commands = []
-
-        def fake_async(_panel, command, *, on_result, **_kwargs):
-            async_commands.append(command)
-            on_result(_command_result())
-            return True
-
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=_published_split_capability(),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=SimpleNamespace(
-                    enabled=True,
-                    reasons=["This wording may change without changing policy."],
-                    requires_confirmation=False,
-                    decision_boundary=None,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                side_effect=fake_async,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            mock_dialog.return_value.get_preview_receipt.return_value = preview_receipt
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.ACCEPTED
-        mock_warning.assert_not_called()
-        mock_execute.assert_not_called()
-        assert len(async_commands) == 1
-        command = async_commands[0]
-        assert isinstance(command, SaveDatasetSplitCommand)
-        assert command.split_config == generator
-        assert command.preview_receipt is preview_receipt
-
-    def test_split_data_save_skips_replacement_prompt_and_preserves_backend_state(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import CommandCapability, CommandName
-        from XBrainLab.backend.study import Study
-
-        old_datasets = [MagicMock(name="existing_dataset")]
-        old_generator = MagicMock(name="existing_generator")
-        old_trainer = MagicMock(name="existing_trainer")
-        study = Study()
-        sidebar.panel.main_window.study = study
-        study.data_manager.datasets = cast(Any, old_datasets)
-        study.data_manager.dataset_generator = old_generator
-        study.training_manager.trainer = old_trainer
-        generate_capability = CommandCapability(
-            command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-            enabled=True,
-            reasons=["Display copy is not policy."],
-            requires_confirmation=False,
-            decision_boundary=None,
-        )
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=SimpleNamespace(
-                    generation=41,
-                    effective_capabilities={
-                        CommandName.CONFIGURE_DATASET_SPLIT: generate_capability,
-                    },
-                ),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(generation=41),
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=False,
-            ) as question,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as execute_sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as execute_async,
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = _split_config_payload()
-            outcome = sidebar.split_data()
-
-        assert outcome.status is InteractionStatus.ACCEPTED
-        question.assert_not_called()
-        execute_sync.assert_not_called()
-        execute_async.assert_called_once()
-        assert study.data_manager.datasets == old_datasets
-        assert study.data_manager.dataset_generator is old_generator
-        assert study.training_manager.trainer is old_trainer
-
-    def test_split_data_skips_replacement_boundary_from_saved_state(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import (
-            SaveDatasetSplitCommand,
-        )
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        study.data_manager.datasets = [MagicMock()]
-        sidebar.panel.main_window.study = study
-        generator = _split_config_payload()
-        preview_receipt = MagicMock(name="preview_receipt")
-        async_commands = []
-
-        def fake_async(_panel, command, *, on_result, **_kwargs):
-            async_commands.append(command)
-            on_result(_command_result())
-            return True
-
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=_published_split_capability(),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ) as mock_question,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                side_effect=fake_async,
-            ) as mock_execute_async,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute_sync,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            mock_dialog.return_value.get_preview_receipt.return_value = preview_receipt
-            sidebar.split_data()
-
-        mock_warning.assert_not_called()
-        mock_question.assert_not_called()
-        mock_execute_sync.assert_not_called()
-        mock_execute_async.assert_called_once()
-        assert isinstance(async_commands[0], SaveDatasetSplitCommand)
-        command = mock_execute_async.call_args.args[1]
-        assert isinstance(command, SaveDatasetSplitCommand)
-        assert command.split_config == generator
-        assert command.preview_receipt is preview_receipt
-
-    def test_split_data_passes_detached_service_context_and_callbacks_to_dialog(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import SaveDatasetSplitCommand
-        from XBrainLab.backend.application.dataset_split_preview import (
-            DatasetSplitContext,
-        )
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        study.data_manager.dataset_generator = MagicMock(name="service_generator")
-        sidebar.panel.main_window.study = study
-        generator = _split_config_payload()
-
-        def fake_async(_panel, command, *, on_result, **_kwargs):
-            assert isinstance(command, SaveDatasetSplitCommand)
-            on_result(_command_result())
-            return True
-
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=_published_split_capability(),
-            ),
-            patch.object(
-                sidebar,
-                "_data_splitting_dialog_context",
-                return_value=_dataset_split_dialog_binding(),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                side_effect=AssertionError(
-                    "split dialog launch must not execute a state query",
-                ),
-            ) as mock_execute,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                side_effect=fake_async,
-            ) as mock_async,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            sidebar.split_data()
-
-        mock_warning.assert_not_called()
-        dialog_kwargs = mock_dialog.call_args.kwargs
-        assert set(dialog_kwargs) == {
-            "split_context",
-            "publication_generation",
-            "preview_provider",
-            "preview_canceller",
-            "initial_values",
-            "initial_specification",
-        }
-        assert isinstance(dialog_kwargs["split_context"], DatasetSplitContext)
-        assert dialog_kwargs["split_context"].epoch_available is True
-        assert isinstance(dialog_kwargs["publication_generation"], int)
-        assert dialog_kwargs["publication_generation"] > 0
-        assert callable(dialog_kwargs["preview_provider"])
-        assert callable(dialog_kwargs["preview_canceller"])
-        assert dialog_kwargs["initial_values"] == {}
-        assert dialog_kwargs["initial_specification"] is None
-        mock_execute.assert_not_called()
-        assert isinstance(mock_async.call_args.args[1], SaveDatasetSplitCommand)
-
-    def test_split_data_refuses_real_study_missing_typed_dialog_binding(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import CommandCapability, CommandName
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        generation = 51
-        publication = SimpleNamespace(
-            generation=generation,
-            effective_capabilities={
-                CommandName.CONFIGURE_DATASET_SPLIT: CommandCapability(
-                    command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-                    enabled=True,
-                ),
-            },
-        )
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=publication,
-            ),
             patch(
                 "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",
                 return_value=None,
             ) as get_binding,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
+            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
         ):
-            sidebar.split_data()
+            outcome = sidebar.split_data()
 
-        mock_dialog.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
+        assert outcome.status is InteractionStatus.BLOCKED
+        dialog.assert_not_called()
+        warning.assert_called_once_with(
+            sidebar,
+            "Data Splitting Blocked",
+            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+        )
         get_binding.assert_called_once_with(
             sidebar,
             runtime=sidebar.panel._query_port,
             publication_generation=generation,
         )
 
-    def test_split_data_refuses_missing_generate_capability(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        sidebar.panel.main_window.study = study
-        generator = _split_config_payload()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                side_effect=AssertionError(
-                    "real Study dataset generation must not fall back to sync",
-                ),
-            ) as execute_sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            sidebar.split_data()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        assert "Create EEG epochs" in mock_warning.call_args.args[2]
-        execute_sync.assert_not_called()
-
-    def test_split_data_refuses_sync_fallback_when_replacement_dispatch_fails(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        raw = MagicMock()
-        raw.is_raw.return_value = True
-        study.data_manager.loaded_data_list = [raw]
-        study.data_manager.preprocessed_data_list = [raw]
-        study.data_manager.epoch_data = _usable_training_epoch_data()
-        study.data_manager.datasets = [MagicMock(name="existing_dataset")]
-        sidebar.panel.main_window.study = study
-        generator = _split_config_payload()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                side_effect=AssertionError(
-                    "real Study replacement must not fall back to sync execution",
-                ),
-            ) as execute_sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = generator
-            sidebar.split_data()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Data Splitting Blocked"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        assert "Create EEG epochs" in mock_warning.call_args.args[2]
-        execute_sync.assert_not_called()
-
     def test_select_model_dialog_rejection_returns_cancelled_and_passes_suggestion(
         self,
         sidebar,
     ):
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
             patch(
                 "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
             ) as dialog,
@@ -1736,15 +1016,46 @@ class TestTrainingSidebar:
             query_port=sidebar.panel._query_port,
         )
 
-    def test_configure_training_handoff_second_dialog_cancel_is_atomic(self, sidebar):
-        model_holder = MagicMock()
-        model_holder.target_model.__name__ = "EEGNet"
-        model_holder.model_params_map = {"dropout": 0.25}
-        model_holder.pretrained_weight_path = None
+    @pytest.fixture
+    def training_option(self):
+        import torch
 
+        from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+
+        return TrainingOption(
+            output_dir="./snapshot-output",
+            optim=torch.optim.Adam,
+            optim_params={},
+            use_cpu=True,
+            gpu_idx=None,
+            epoch=7,
+            bs=16,
+            lr=0.002,
+            checkpoint_epoch=2,
+            evaluation_option=TrainingEvaluation.LAST_EPOCH,
+            repeat_num=3,
+        )
+
+    def test_configure_training_handoff_cancel_preserves_real_study_state(
+        self, sidebar, training_option
+    ):
+        import torch
+
+        from XBrainLab.backend.application import get_application_service
+        from XBrainLab.backend.model_base.EEGNet import EEGNet
+        from XBrainLab.backend.training.model_holder import ModelHolder
+
+        study = sidebar.panel.main_window.study
+        existing_model = ModelHolder(
+            torch.nn.Linear,
+            {"in_features": 2, "out_features": 2},
+        )
+        study.training_manager.apply_configuration(
+            model_holder=existing_model, training_option=training_option
+        )
+        service = get_application_service(study)
+        before = service.get_state().training
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(sidebar, "_training_option_snapshot", return_value={}),
             patch(
                 "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
             ) as model_dialog,
@@ -1753,98 +1064,34 @@ class TestTrainingSidebar:
             ) as setting_dialog,
             patch(
                 "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as execute_command,
+            ) as execute,
         ):
             model_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            model_dialog.return_value.get_result.return_value = model_holder
+            model_dialog.return_value.get_result.return_value = ModelHolder(EEGNet, {})
             setting_dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
-
             outcome = sidebar.configure_training(
-                suggested_model="EEGNet",
-                suggested_values={"batch_size": "32"},
+                suggested_model="EEGNet", suggested_values={"batch_size": "32"}
             )
 
         assert outcome.status is InteractionStatus.CANCELLED
-        execute_command.assert_not_called()
-
-    def test_configure_training_handoff_cancel_preserves_real_study_state(
-        self,
-        sidebar,
-    ):
-        import torch
-
-        from XBrainLab.backend.study import Study
-        from XBrainLab.backend.training import (
-            ModelHolder,
-            TrainingEvaluation,
-            TrainingOption,
+        execute.assert_not_called()
+        assert setting_dialog.call_args.kwargs["initial_option"]["epoch"] == 7
+        assert service.get_state().training == before
+        assert (
+            study.training_manager.model_holder.target_model
+            is existing_model.target_model
         )
-
-        study = Study()
-        existing_model = ModelHolder(
-            torch.nn.Linear,
-            {"in_features": 2, "out_features": 2},
+        assert (
+            study.training_manager.model_holder.model_params_map
+            == existing_model.model_params_map
         )
-        existing_option = TrainingOption(
-            "./existing-output",
-            torch.optim.Adam,
-            {},
-            True,
-            None,
-            4,
-            8,
-            0.001,
-            0,
-            TrainingEvaluation.LAST_EPOCH,
-            1,
-        )
-        study.training_manager.model_holder = existing_model
-        study.training_manager.training_option = existing_option
-        before_model = study.training_manager.model_holder
-        before_option = study.training_manager.training_option
-        sidebar.panel.main_window.study = study
-
-        model_holder = MagicMock()
-        model_holder.target_model.__name__ = "EEGNet"
-        model_holder.model_params_map = {}
-        model_holder.pretrained_weight_path = None
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(sidebar, "_training_option_snapshot", return_value={}),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as model_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as setting_dialog,
-        ):
-            model_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            model_dialog.return_value.get_result.return_value = model_holder
-            setting_dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
-
-            outcome = sidebar.configure_training()
-
-        assert outcome.status is InteractionStatus.CANCELLED
-        after_model = study.training_manager.model_holder
-        after_option = study.training_manager.training_option
-        assert after_model is not None and before_model is not None
-        assert after_model.target_model is before_model.target_model
-        assert after_model.model_params_map == before_model.model_params_map
-        assert after_model.pretrained_weight_path == before_model.pretrained_weight_path
-        assert after_option is not None and before_option is not None
-        assert after_option.output_dir == before_option.output_dir
-        assert after_option.epoch == before_option.epoch
-        assert after_option.bs == before_option.bs
-        assert after_option.lr == before_option.lr
-        assert after_option.evaluation_option is before_option.evaluation_option
 
     def test_configure_training_handoff_commits_both_choices_once(self, sidebar):
         from XBrainLab.backend.application import ConfigureTrainingCommand
+        from XBrainLab.backend.model_base.EEGNet import EEGNet
+        from XBrainLab.backend.training.model_holder import ModelHolder
 
-        model_holder = MagicMock()
-        model_holder.target_model.__name__ = "EEGNet"
-        model_holder.model_params_map = {"dropout": 0.25}
-        model_holder.pretrained_weight_path = "/tmp/eegnet.pt"
+        model_holder = ModelHolder(EEGNet, {"dropout": 0.25}, "/tmp/eegnet.pt")
         option = SimpleNamespace(
             epoch=12,
             bs=32,
@@ -1860,8 +1107,6 @@ class TestTrainingSidebar:
         )
 
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(sidebar, "_training_option_snapshot", return_value={}),
             patch(
                 "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
             ) as model_dialog,
@@ -1906,7 +1151,6 @@ class TestTrainingSidebar:
         sidebar,
     ):
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
             patch(
                 "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
             ) as dialog,
@@ -1920,503 +1164,362 @@ class TestTrainingSidebar:
             query_port=sidebar.panel._query_port,
         )
 
-    def test_select_model_without_command_service_fails_closed(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import ConfigureTrainingCommand
-
-        mock_holder = MagicMock()
-        mock_holder.target_model.__name__ = "EEGNet"
-        mock_holder.model_params_map = {"channels": 8}
-        mock_holder.pretrained_weight_path = None
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=None,
+    @pytest.mark.parametrize(
+        ("action", "dialog_name", "title", "success"),
+        [
+            (
+                "select_model",
+                "ModelSelectionDialog",
+                "Model Selection",
+                "Model selected: EEGNet.",
             ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_result.return_value = mock_holder
-            outcome = sidebar.select_model()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        command = mock_execute.call_args.args[1]
-        assert isinstance(command, ConfigureTrainingCommand)
-        assert command.model_name == "EEGNet"
-        assert command.model_params == {"channels": 8}
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Model Selection Blocked"
-        mock_info.assert_not_called()
-
-    def test_select_model_service_success_dispatches_typed_command(
-        self,
-        sidebar,
+            (
+                "training_setting",
+                "TrainingSettingDialog",
+                "Training Settings",
+                "Training settings saved",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "status",
+        [
+            InteractionStatus.COMPLETED,
+            InteractionStatus.BLOCKED,
+            InteractionStatus.FAILED,
+        ],
+    )
+    def test_configuration_dispatch_and_result(
+        self, sidebar, training_option, action, dialog_name, title, success, status
     ):
-        from XBrainLab.backend.application import ConfigureTrainingCommand
+        from copy import copy
 
-        mock_holder = MagicMock()
-        mock_holder.target_model.__name__ = "EEGNet"
-        mock_holder.model_params_map = {"channels": 8}
-        mock_holder.pretrained_weight_path = None
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-        ):
-            mock_dialog.return_value.exec.return_value = True
-            mock_dialog.return_value.get_result.return_value = mock_holder
-            outcome = sidebar.select_model()
-
-        assert outcome.status is InteractionStatus.COMPLETED
-        assert outcome.message == "Model selected: EEGNet."
-        command = mock_execute.call_args.args[1]
-        assert isinstance(command, ConfigureTrainingCommand)
-        assert command.model_name == "EEGNet"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        sidebar.panel.show_status_message.assert_called_with("Model selected: EEGNet.")
-
-    def test_select_model_nonrecoverable_command_failure_returns_failed(
-        self,
-        sidebar,
-    ):
-        failure = SimpleNamespace(
-            failed=True,
-            recoverable=False,
-            message="model configuration failed",
+        from XBrainLab.backend.application import (
+            ConfigureTrainingCommand,
+            get_application_service,
         )
-        mock_holder = MagicMock()
-        mock_holder.target_model.__name__ = "EEGNet"
-        mock_holder.model_params_map = {}
-        mock_holder.pretrained_weight_path = None
+        from XBrainLab.backend.model_base.EEGNet import EEGNet
+        from XBrainLab.backend.training.model_holder import ModelHolder
+
+        study = sidebar.panel.main_window.study
+        service = get_application_service(study)
+        if action == "training_setting":
+            study.training_manager.apply_configuration(training_option=training_option)
+            service.get_state()
+            selection = copy(training_option)
+            selection.epoch = 12
+        else:
+            selection = ModelHolder(EEGNet, {"f1": 8})
+        publication = service.get_view_publication()
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as dialog,
+            patch(f"XBrainLab.ui.panels.training.sidebar.{dialog_name}") as dialog,
             patch(
                 "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=failure,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_error"),
+                wraps=execute_application_command,
+            ) as execute,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch("XBrainLab.ui.panels.training.sidebar.show_error") as error,
+            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as alert,
         ):
+            if status is InteractionStatus.BLOCKED:
+                execute.return_value = None
+            elif status is InteractionStatus.FAILED:
+                execute.return_value = _command_failure(
+                    CommandName.CONFIGURE_TRAINING, "configuration failed"
+                )
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = mock_holder
-            outcome = sidebar.select_model()
+            dialog.return_value.get_result.return_value = selection
+            outcome = getattr(sidebar, action)()
 
-        assert outcome.status is InteractionStatus.FAILED
-
-    def test_select_model_refuses_missing_command_capability(self, sidebar):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        mock_holder = MagicMock()
-        mock_holder.target_model.__name__ = "EEGNet"
-        mock_holder.model_params_map = {"channels": 8}
-        mock_holder.pretrained_weight_path = None
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=SimpleNamespace(enabled=True, reasons=[]),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            mock_dialog.return_value.exec.return_value = True
-            mock_dialog.return_value.get_result.return_value = mock_holder
-            outcome = sidebar.select_model()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Model Selection Blocked"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_select_model_uses_backend_configure_capability_before_dialog(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        study.training_manager.trainer = _running_trainer()
-        sidebar.panel.main_window.study = study
-
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=True),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            outcome = sidebar.select_model()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        mock_dialog.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_select_model_refuses_real_study_configuration_fallback(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=SimpleNamespace(
-                    generation=1,
-                    effective_capabilities={
-                        CommandName.CLEAR_TRAINING_HISTORY: CommandCapability(
-                            command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-                            enabled=True,
-                        )
-                    },
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog",
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.select_model()
-
-        mock_dialog.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Training Configuration Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_stop_training(self, sidebar):
-        with patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning:
-            sidebar.stop_training()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Stop Training Blocked"
-
-    def test_stop_training_uses_backend_capability(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import StopTrainingCommand
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        study.training_manager.trainer = _running_trainer()
-        sidebar.panel.main_window.study = study
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute,
-            patch.object(
-                sidebar,
-                "_command_capability",
-                return_value=CommandCapability(
-                    command_name=CommandName.STOP_TRAINING.value,
-                    enabled=True,
-                ),
-            ),
-        ):
-            sidebar.stop_training()
-
-        assert isinstance(mock_execute.call_args.args[1], StopTrainingCommand)
-        assert sidebar.btn_stop.isEnabled() is False
-
-    def test_stop_training_refuses_missing_command_capability(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        study = Study()
-        study.training_manager.trainer = _running_trainer()
-        sidebar.panel.main_window.study = study
-
-        with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=SimpleNamespace(
-                    generation=1,
-                    effective_capabilities={
-                        CommandName.CLEAR_TRAINING_HISTORY: CommandCapability(
-                            command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-                            enabled=True,
-                        )
-                    },
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.stop_training()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Stop Training Blocked"
-        assert "No training run is active" in mock_warning.call_args.args[2]
-
-    def test_stop_training_refuses_real_study_preflight_fallback(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.stop_training()
-
-        mock_execute.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Stop Training Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_stop_training_blocked_by_backend_capability_before_command(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.stop_training()
-
-        mock_execute.assert_not_called()
-        mock_warning.assert_called_once_with(
-            sidebar,
-            "Stop Training Blocked",
-            "No training run is active.",
+        execute.assert_called_once()
+        command = execute.call_args.args[1]
+        assert isinstance(command, ConfigureTrainingCommand)
+        assert execute.call_args.kwargs["runtime"] is sidebar.panel._action_port
+        assert (
+            execute.call_args.kwargs["expected_publication_generation"]
+            == publication.generation
         )
+        if action == "select_model":
+            assert command.model_name == "EEGNet"
+            assert command.model_params == {"f1": 8}
+        else:
+            initial = dialog.call_args.kwargs["initial_option"]
+            assert initial["epoch"] == 7
+            assert command.epoch == 12
+            assert initial["batch_size"] == command.batch_size == 16
 
-    def test_clear_history(self, sidebar):
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.clear_history()
+        assert outcome.status is status, outcome.message
+        alert.assert_not_called()
+        if status is InteractionStatus.BLOCKED:
+            warning.assert_called_once_with(
+                sidebar,
+                f"{title} Blocked",
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+            )
+            error.assert_not_called()
+        elif status is InteractionStatus.FAILED:
+            warning.assert_not_called()
+            error.assert_called_once_with(
+                sidebar, f"{title} Failed", "configuration failed"
+            )
+        else:
+            warning.assert_not_called()
+            error.assert_not_called()
+            assert outcome.message == success
+            sidebar.panel.show_status_message.assert_called_once_with(success)
+        if status is not InteractionStatus.COMPLETED:
+            sidebar.panel.show_status_message.assert_not_called()
+            assert service.get_state().training == publication.state.training
+        elif action == "training_setting":
+            assert study.training_manager.training_option.epoch == 12
+        else:
+            assert study.training_manager.model_holder.model_params_map["f1"] == 8
 
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Clear History Blocked"
-
-    def test_clear_history_service_success_dispatches_typed_command(
-        self,
-        sidebar,
+    @pytest.mark.parametrize(
+        ("action", "dialog_name"),
+        [
+            ("select_model", "ModelSelectionDialog"),
+            ("training_setting", "TrainingSettingDialog"),
+            ("configure_training", "ModelSelectionDialog"),
+        ],
+    )
+    def test_running_study_blocks_configuration_before_dialog(
+        self, sidebar, action, dialog_name
     ):
-        from XBrainLab.backend.application import ClearTrainingHistoryCommand
+        from XBrainLab.backend.application.runtime import get_application_service
 
+        study = sidebar.panel.main_window.study
+        study.training_manager.trainer = _running_trainer()
+        assert get_application_service(study).get_state().active_training.is_running
         with (
-            patch.object(
-                sidebar,
-                "_application_publication",
-                return_value=SimpleNamespace(
-                    generation=1,
-                    effective_capabilities={
-                        CommandName.CLEAR_TRAINING_HISTORY: CommandCapability(
-                            command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-                            enabled=True,
-                        )
-                    },
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute,
-        ):
-            sidebar.clear_history()
-
-        assert isinstance(mock_execute.call_args.args[1], ClearTrainingHistoryCommand)
-
-    def test_clear_history_uses_backend_capability_before_confirm(self, sidebar):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation"
-            ) as mock_question,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.clear_history()
-
-        mock_question.assert_not_called()
-        mock_warning.assert_called_once_with(
-            sidebar,
-            "Clear History Blocked",
-            "No training history is available to clear.",
-        )
-
-    def test_clear_history_refuses_missing_command_capability(self, sidebar):
-        from XBrainLab.backend.application.capabilities import CommandCapability
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=CommandCapability(
-                    command_name="clear_training_history",
-                    enabled=True,
-                    destructive=True,
-                    confirmation_required=True,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.clear_history()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Clear History Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_clear_history_refuses_real_study_preflight_fallback(self, sidebar):
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation"
-            ) as mock_question,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.clear_history()
-
-        mock_question.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Clear History Blocked"
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_training_setting_while_training(self, sidebar):
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=True),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning"),
-        ):
-            outcome = sidebar.training_setting()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-
-    def test_training_setting_dialog_rejection_returns_cancelled(self, sidebar):
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(sidebar, "_training_option_snapshot", return_value={}),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as dialog,
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
-            outcome = sidebar.training_setting()
-
-        assert outcome.status is InteractionStatus.CANCELLED
-
-    def test_training_setting_stops_when_state_snapshot_is_unavailable(self, sidebar):
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(
-                sidebar,
-                "_training_option_snapshot",
-                return_value=InteractionOutcome.blocked(
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as dialog,
+            patch(f"XBrainLab.ui.panels.training.sidebar.{dialog_name}") as dialog,
             patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
         ):
-            outcome = sidebar.training_setting({"batch_size": "32"})
+            outcome = getattr(sidebar, action)()
 
         assert outcome.status is InteractionStatus.BLOCKED
         dialog.assert_not_called()
-        # The typed snapshot boundary already owns its failure presentation;
-        # the dialog must not open or mutate configuration.
-        warning.assert_not_called()
+        warning.assert_called_once_with(
+            sidebar,
+            "Training Configuration Blocked",
+            "Stop training before changing training configuration.",
+        )
+
+    @pytest.mark.parametrize(
+        ("action", "dialog_name", "title"),
+        [
+            ("split_data", "DataSplittingDialog", "Data Splitting Blocked"),
+            ("select_model", "ModelSelectionDialog", "Training Configuration Blocked"),
+            (
+                "training_setting",
+                "TrainingSettingDialog",
+                "Training Configuration Blocked",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "partial", [False, True], ids=["missing-publication", "missing-key"]
+    )
+    def test_configuration_requires_published_capability(
+        self, sidebar, action, dialog_name, title, partial
+    ):
+        from XBrainLab.backend.application.capabilities import CapabilityPolicy
+
+        if partial:
+            publication = replace(
+                sidebar.panel._publication_port.get_view_publication(),
+                capabilities=CapabilityPolicy({}),
+            )
+            sidebar.panel._publication_port = SimpleNamespace(
+                get_view_publication=lambda: publication
+            )
+        else:
+            sidebar.panel._publication_port = SimpleNamespace(
+                get_view_publication=lambda: None
+            )
+        with (
+            patch(f"XBrainLab.ui.panels.training.sidebar.{dialog_name}") as dialog,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as sync,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
+            ) as dispatch,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        ):
+            outcome = getattr(sidebar, action)()
+
+        assert outcome.status is InteractionStatus.BLOCKED
+        warning.assert_called_once_with(
+            sidebar, title, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+        )
+        dialog.assert_not_called()
+        sync.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_stop_training_uses_backend_capability(self, sidebar):
+        from XBrainLab.backend.application import StopTrainingCommand
+        from XBrainLab.backend.application.runtime import get_application_service
+
+        study = sidebar.panel.main_window.study
+        study.training_manager.trainer = _running_trainer()
+        assert get_application_service(study).get_state().active_training.is_running
+        sidebar.on_training_started()
+        assert sidebar.btn_stop.isEnabled()
+        with patch(
+            "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+            return_value=_command_result(),
+        ) as execute:
+            sidebar.btn_stop.click()
+
+        execute.assert_called_once()
+        assert isinstance(execute.call_args.args[1], StopTrainingCommand)
+        sidebar.panel.show_status_message.assert_called_once_with(
+            "Training stop requested"
+        )
+        sidebar.on_training_stopped()
+        assert not sidebar.btn_stop.isEnabled()
+
+    @pytest.mark.parametrize("partial", [False, True])
+    @pytest.mark.parametrize(
+        ("action", "title"),
+        [
+            ("stop_training", "Stop Training Blocked"),
+            ("clear_history", "Clear History Blocked"),
+        ],
+    )
+    def test_training_controls_require_their_published_capability(
+        self, sidebar, partial, action, title
+    ):
+        from XBrainLab.backend.application.capabilities import CapabilityPolicy
+
+        publication = (
+            replace(
+                sidebar.panel._publication_port.get_view_publication(),
+                capabilities=CapabilityPolicy({}),
+            )
+            if partial
+            else None
+        )
+        sidebar.panel._publication_port = SimpleNamespace(
+            get_view_publication=lambda: publication
+        )
+        with (
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as execute,
+            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as confirm,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        ):
+            getattr(sidebar, action)()
+
+        warning.assert_called_once_with(
+            sidebar, title, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+        )
+        execute.assert_not_called()
+        confirm.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("action", "title", "reason"),
+        [
+            ("stop_training", "Stop Training Blocked", "No training run is active."),
+            (
+                "clear_history",
+                "Clear History Blocked",
+                "No training history is available to clear.",
+            ),
+        ],
+    )
+    def test_empty_study_blocks_training_controls_before_confirmation(
+        self, sidebar, action, title, reason
+    ):
+        with (
+            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as confirm,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as execute,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        ):
+            getattr(sidebar, action)()
+
+        confirm.assert_not_called()
+        execute.assert_not_called()
+        warning.assert_called_once_with(sidebar, title, reason)
+
+    @pytest.mark.parametrize("response", ["cancelled", "stale", "cleared"])
+    def test_clear_history_requires_confirmation_for_reviewed_generation(
+        self, sidebar, response
+    ):
+        from XBrainLab.backend.application import ClearTrainingHistoryCommand
+        from XBrainLab.backend.application.capabilities import CapabilityPolicy
+
+        command_name = CommandName.CLEAR_TRAINING_HISTORY
+        capability = CommandCapability(
+            command_name=command_name.value,
+            enabled=True,
+            destructive=True,
+            confirmation_required=True,
+        )
+        publication = replace(
+            sidebar.panel._publication_port.get_view_publication(),
+            generation=43,
+            capabilities=CapabilityPolicy({command_name: capability}),
+        )
+        sidebar.panel._publication_port = SimpleNamespace(
+            get_view_publication=lambda: publication
+        )
+        result = (
+            _stale_publication_result(command_name)
+            if response == "stale"
+            else _command_result()
+        )
+        with (
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
+                return_value=response != "cancelled",
+            ) as confirm,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+                return_value=result,
+            ) as execute,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        ):
+            sidebar.clear_history()
+
+        confirm.assert_called_once()
+        assert confirm.call_args.kwargs["destructive"]
+        if response == "cancelled":
+            execute.assert_not_called()
+        else:
+            execute.assert_called_once()
+            assert execute.call_args.args[1] == ClearTrainingHistoryCommand(
+                confirmed=True
+            )
+            assert (
+                execute.call_args.kwargs["expected_publication_generation"]
+                == publication.generation
+            )
+        if response == "stale":
+            warning.assert_called_once_with(
+                sidebar, "Review Clear History Again", result.message
+            )
+        else:
+            warning.assert_not_called()
+        if response == "cleared":
+            sidebar.panel.show_status_message.assert_called_once_with(
+                "Training history cleared"
+            )
+        else:
+            sidebar.panel.show_status_message.assert_not_called()
 
     @pytest.mark.parametrize(
         ("recoverable", "expected_status", "expected_title"),
         [
+            (None, InteractionStatus.BLOCKED, "Training Settings Blocked"),
             (True, InteractionStatus.BLOCKED, "Training Settings Blocked"),
             (False, InteractionStatus.FAILED, "Training Settings Failed"),
         ],
+        ids=["missing-snapshot", "recoverable", "nonrecoverable"],
     )
     def test_training_setting_stops_when_state_snapshot_query_fails(
         self,
@@ -2425,31 +1528,36 @@ class TestTrainingSidebar:
         expected_status,
         expected_title,
     ):
-        failure = SimpleNamespace(
-            failed=True,
-            recoverable=recoverable,
-            message="Training state is unavailable.",
-        )
+        failure = None
+        expected_message = CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+        suggestions = {"batch_size": "32"} if recoverable is None else None
+        if recoverable is not None:
+            expected_message = "Training state is unavailable."
+            failure = SimpleNamespace(
+                failed=True,
+                recoverable=recoverable,
+                message=expected_message,
+                diagnostics={},
+            )
+        query = MagicMock(return_value=failure)
+        sidebar.panel._query_port = SimpleNamespace(query_training_state=query)
         with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(
-                sidebar,
-                "_training_option_snapshot",
-                return_value=InteractionOutcome(
-                    expected_status,
-                    "Training state is unavailable.",
-                ),
-            ),
             patch(
                 "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
             ) as dialog,
             patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch(
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
+            ) as execute,
         ):
-            outcome = sidebar.training_setting()
+            outcome = sidebar.training_setting(suggestions)
 
+        query.assert_called_once()
+        execute.assert_not_called()
         assert outcome.status is expected_status
+        assert outcome.message == expected_message
         dialog.assert_not_called()
-        warning.assert_not_called()
+        warning.assert_called_once_with(sidebar, expected_title, expected_message)
 
     def test_training_setting_merges_snapshot_with_allowed_suggestions(
         self,
@@ -2478,17 +1586,14 @@ class TestTrainingSidebar:
             "output_dir": "./suggested-output",
             "training_algorithm": "replacement",
         }
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(
-                sidebar,
-                "_training_option_snapshot",
-                return_value=snapshot,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as dialog,
-        ):
+        sidebar.panel._query_port = SimpleNamespace(
+            query_training_state=lambda **_: _command_result(
+                state={"training": {"training_option": snapshot}}
+            )
+        )
+        with patch(
+            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
+        ) as dialog:
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.training_setting(suggestions)
 
@@ -2509,445 +1614,74 @@ class TestTrainingSidebar:
         }
         assert snapshot["epoch"] == 7
 
-    def test_training_setting_nonrecoverable_command_failure_returns_failed(
-        self,
-        sidebar,
-    ):
-        failure = SimpleNamespace(
-            failed=True,
-            recoverable=False,
-            message="training settings failed",
-        )
-        option = SimpleNamespace(use_cpu=True)
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=False),
-            patch.object(sidebar, "_training_option_snapshot", return_value={}),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=failure,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_error"),
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = option
-            outcome = sidebar.training_setting()
-
-        assert outcome.status is InteractionStatus.FAILED
-
-    def test_training_setting_without_command_service_fails_closed(
-        self,
-        sidebar,
+    def test_start_training_reports_real_empty_study_blocker_before_dispatch(
+        self, sidebar
     ):
         with (
-            patch.object(
-                sidebar,
-                "_training_option_snapshot",
-                return_value=InteractionOutcome.blocked(
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-                ),
-            ),
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch("XBrainLab.ui.panels.training.sidebar.show_error") as error,
             patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=None,
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            outcome = sidebar.training_setting()
-
-        assert outcome.status is InteractionStatus.BLOCKED
-        assert mock_execute.call_count == 0
-        MockDlg.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_training_setting_uses_state_snapshot_defaults(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import ConfigureTrainingCommand
-
-        query_result = _command_result(
-            state={
-                "training": {
-                    "training_option": {
-                        "epoch": 7,
-                        "batch_size": 16,
-                        "learning_rate": 0.002,
-                        "repeat": 3,
-                        "device": "cpu",
-                        "optimizer": "Adam",
-                        "checkpoint_epoch": 2,
-                        "output_dir": "./snapshot-output",
-                    },
-                },
-            },
-        )
-        save_result = _command_result()
-        option = SimpleNamespace(
-            epoch=7,
-            bs=16,
-            lr=0.002,
-            repeat_num=3,
-            use_cpu=True,
-            gpu_idx=None,
-            optim=None,
-            optim_params={},
-            checkpoint_epoch=2,
-            output_dir="./snapshot-output",
-            evaluation_option=SimpleNamespace(value="val_acc"),
-        )
-
-        with (
-            patch.object(
-                sidebar,
-                "_training_option_snapshot",
-                return_value=query_result.diagnostics["state"]["training"][
-                    "training_option"
-                ],
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                return_value=save_result,
-            ) as mock_execute,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = option
-            outcome = sidebar.training_setting()
-
-        assert outcome.status is InteractionStatus.COMPLETED
-        assert dialog.call_args.kwargs["initial_option"]["epoch"] == 7
-        assert dialog.call_args.kwargs["initial_option"]["batch_size"] == 16
-        commands = [call.args[1] for call in mock_execute.call_args_list]
-        assert len(commands) == 1
-        assert isinstance(commands[0], ConfigureTrainingCommand)
-        mock_info.assert_not_called()
-        sidebar.panel.show_status_message.assert_called_with("Training settings saved")
-
-    def test_training_setting_refuses_missing_command_capability(self, sidebar):
-        from XBrainLab.backend.application import (
-            ConfigureTrainingCommand,
-            QueryStateCommand,
-        )
-        from XBrainLab.backend.study import Study
-
-        sidebar.panel.main_window.study = Study()
-        option = SimpleNamespace(
-            epoch=7,
-            bs=16,
-            lr=0.002,
-            repeat_num=3,
-            use_cpu=True,
-            gpu_idx=None,
-            optim=None,
-            optim_params={},
-            checkpoint_epoch=2,
-            output_dir="./snapshot-output",
-            evaluation_option=SimpleNamespace(value="val_acc"),
-        )
-
-        def execute_for(
-            _,
-            command,
-            refresh=True,
-            expected_publication_generation=None,
-            runtime=None,
-        ):
-            assert runtime is sidebar.panel._action_port
-            assert expected_publication_generation == 1
-            if isinstance(command, QueryStateCommand):
-                assert refresh is False
-                return _command_result(state={"training": {}})
-            if isinstance(command, ConfigureTrainingCommand):
-                return None
-            raise AssertionError(f"unexpected command: {command!r}")
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-                return_value=SimpleNamespace(
-                    capability=SimpleNamespace(enabled=True, reasons=[]),
-                    publication_generation=1,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-                side_effect=execute_for,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as mock_info,
-        ):
-            mock_dialog.return_value.exec.return_value = True
-            mock_dialog.return_value.get_result.return_value = option
-            sidebar.training_setting()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Training Settings Blocked"
-        mock_critical.assert_not_called()
-        mock_info.assert_not_called()
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_training_setting_uses_backend_configure_capability_before_dialog(
-        self,
-        sidebar,
-    ):
-        with (
-            patch.object(sidebar, "_configuration_blocked", return_value=True),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-        ):
-            sidebar.training_setting()
-
-        mock_dialog.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_start_training_without_command_service_fails_closed(
-        self,
-        sidebar,
-    ):
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
+                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
+            ) as execute,
         ):
             sidebar.start_training_ui_action()
 
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Training Not Ready"
+        warning.assert_called_once()
+        assert warning.call_args.args[1] == "Training Not Ready"
+        assert "Load raw data before training" in warning.call_args.args[2]
+        error.assert_not_called()
+        execute.assert_not_called()
 
-    def test_start_training_button_click_confirms_long_running_command(
-        self,
-        sidebar,
+    @pytest.mark.parametrize("scheduled", [True, False])
+    def test_reviewed_start_dispatches_exactly_once_without_second_prompt(
+        self, sidebar, scheduled
     ):
         from XBrainLab.backend.application import TrainCommand
 
-        capability = SimpleNamespace(
-            enabled=True,
-            reasons=[],
-            requires_confirmation=True,
-            confirmation_required=False,
+        review = CommandReviewContext(
+            capability=CommandCapability(
+                command_name=CommandName.TRAIN.value,
+                enabled=True,
+                requires_confirmation=True,
+            ),
+            publication_generation=17,
         )
+
+        def dispatch(*args, on_result, **kwargs):
+            if scheduled:
+                on_result(_command_result())
+            return scheduled
 
         with (
             patch(
                 "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-                return_value=SimpleNamespace(
-                    capability=capability,
-                    publication_generation=1,
-                ),
+                return_value=review,
             ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=False,
-            ) as mock_question,
+            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as prompt,
             patch(
                 "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=True,
-            ) as mock_execute,
+                side_effect=dispatch,
+            ) as execute,
+            patch.object(sidebar, "check_ready_to_train") as check_ready,
+            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch("XBrainLab.ui.panels.training.sidebar.show_error") as error,
         ):
             sidebar.start_training_ui_action()
 
-        mock_question.assert_not_called()
-        assert isinstance(mock_execute.call_args.args[1], TrainCommand)
-        assert mock_execute.call_args.args[1].confirmed is True
-
-    def test_start_training_service_success_dispatches_typed_command(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import TrainCommand
-
-        capability = SimpleNamespace(
-            enabled=True,
-            reasons=[],
-            requires_confirmation=True,
-            confirmation_required=False,
-        )
-
-        with (
-            patch.object(
-                sidebar,
-                "_command_review_context",
-                return_value=CommandReviewContext(
-                    capability=CommandCapability(
-                        command_name=CommandName.TRAIN.value, enabled=True
-                    ),
-                    publication_generation=1,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=capability,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as mock_execute,
-        ):
-            mock_execute.side_effect = lambda *_args, on_result, **_kwargs: (
-                on_result(_command_result()) or True
-            )
-            sidebar.start_training_ui_action()
-
-        assert isinstance(mock_execute.call_args.args[1], TrainCommand)
-        assert mock_execute.call_args.args[1].confirmed is True
-
-    def test_start_training_refuses_missing_command_capability(self, sidebar):
-        from XBrainLab.backend.study import Study
-
-        capability = SimpleNamespace(
-            enabled=True,
-            reasons=[],
-            requires_confirmation=False,
-            confirmation_required=False,
-        )
-        sidebar.panel.main_window.study = Study()
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-                return_value=SimpleNamespace(
-                    capability=capability,
-                    publication_generation=1,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-                return_value=False,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-        ):
-            sidebar.start_training_ui_action()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Start Training Blocked"
-        mock_critical.assert_not_called()
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_start_training_uses_backend_capability(
-        self,
-        sidebar,
-    ):
-        from XBrainLab.backend.application import TrainCommand
-
-        capability = SimpleNamespace(
-            enabled=True,
-            reasons=[],
-            requires_confirmation=False,
-            confirmation_required=False,
-        )
-
-        with (
-            patch.object(
-                sidebar,
-                "_command_review_context",
-                return_value=CommandReviewContext(
-                    capability=CommandCapability(
-                        command_name=CommandName.TRAIN.value, enabled=True
-                    ),
-                    publication_generation=1,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=capability,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-        ):
-            mock_execute.side_effect = lambda *_args, on_result, **_kwargs: (
-                on_result(_command_result()) or True
-            )
-            sidebar.start_training_ui_action()
-
-        assert isinstance(mock_execute.call_args.args[1], TrainCommand)
-        mock_critical.assert_not_called()
-
-    def test_start_training_service_success_uses_coordinator_for_readiness(
-        self,
-        sidebar,
-    ):
-        capability = SimpleNamespace(
-            enabled=True,
-            reasons=[],
-            requires_confirmation=True,
-            confirmation_required=False,
-        )
-
-        with (
-            patch.object(
-                sidebar,
-                "_command_review_context",
-                return_value=CommandReviewContext(
-                    capability=CommandCapability(
-                        command_name=CommandName.TRAIN.value, enabled=True
-                    ),
-                    publication_generation=1,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=capability,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-                return_value=True,
-            ),
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as mock_execute,
-            patch.object(sidebar, "check_ready_to_train") as mock_check_ready,
-        ):
-            mock_execute.side_effect = lambda *_args, on_result, **_kwargs: (
-                on_result(_command_result()) or True
-            )
-            sidebar.start_training_ui_action()
-
-        mock_check_ready.assert_not_called()
-
-    def test_start_training_without_command_service_blocks_before_action_error(
-        self,
-        sidebar,
-    ):
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as mock_critical,
-        ):
-            sidebar.start_training_ui_action()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Training Not Ready"
-        mock_critical.assert_not_called()
+        execute.assert_called_once()
+        command = execute.call_args.args[1]
+        assert isinstance(command, TrainCommand)
+        assert command.confirmed is True
+        assert execute.call_args.kwargs["expected_publication_generation"] == 17
+        prompt.assert_not_called()
+        error.assert_not_called()
+        check_ready.assert_not_called()
+        if scheduled:
+            warning.assert_not_called()
+        else:
+            warning.assert_called_once()
+            assert warning.call_args.args[1] == "Start Training Blocked"
+            assert "could not safely complete" in warning.call_args.args[2]
 
 
 # ============ DatasetSidebar ============
@@ -2959,263 +1693,111 @@ class TestDatasetSidebar:
         from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
 
         panel = _make_panel_mock()
-        panel.action_handler = MagicMock()
-        panel.action_handler._data_interpretation.is_busy = False
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
-        return sb
+        sidebar = DatasetSidebar(panel)
+        qtbot.addWidget(sidebar)
+        return sidebar
 
-    def test_update_sidebar_prefers_backend_capabilities_over_stale_lock(
-        self,
-        qtbot,
+    def test_update_sidebar_restores_published_import_actions(
+        self, sidebar, loaded_publication
     ):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
+        sidebar.import_btn.setToolTip("Unavailable")
+        sidebar.reload_recipe_btn.setToolTip("Unavailable")
+        sidebar.update_sidebar()
 
-        study = Study()
-        raw = MagicMock()
-        raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-        study.data_manager.loaded_data_list = [raw]
-        panel = _make_panel_mock()
-        panel.main_window.study = study
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
-
-        sb.update_sidebar()
-
-        assert sb.import_btn.toolTip() == (
+        assert sidebar.import_btn.toolTip() == (
             "Choose EEG files or a folder, review metadata and labels, then import"
         )
-        assert sb.reload_recipe_btn.toolTip() == (
+        assert sidebar.reload_recipe_btn.toolTip() == (
             "Review a saved import recipe before applying it"
         )
 
-    def test_open_channel_selection_uses_backend_preprocess_capability(self, qtbot):
+    @pytest.mark.parametrize(
+        ("missing_port", "message"),
+        [
+            (False, "Load raw data before preprocessing."),
+            (True, "Channel selection availability is unavailable right now."),
+        ],
+    )
+    def test_channel_selection_blocks_before_dialog(
+        self, sidebar, missing_port, message
+    ):
         from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
 
-        panel = _make_panel_mock()
-        panel.main_window.study = Study()
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
-
+        if not missing_port:
+            sidebar.panel.main_window.study = Study()
         with (
             patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as mock_warning,
+                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog"
+            ) as dialog,
+            patch(
+                "XBrainLab.ui.panels.dataset.sidebar.execute_application_command"
+            ) as execute,
+            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
         ):
-            outcome = sb.open_channel_selection()
+            outcome = sidebar.open_channel_selection()
 
-        mock_dialog.assert_not_called()
         assert outcome.status is InteractionStatus.BLOCKED
-        mock_warning.assert_called_once()
-        assert "Load raw data before preprocessing." in mock_warning.call_args.args[2]
+        assert outcome.message == message
+        warning.assert_called_once_with(sidebar, "Channel Selection Blocked", message)
+        dialog.assert_not_called()
+        execute.assert_not_called()
 
-    def test_open_channel_selection_uses_backend_capability(
-        self,
-        qtbot,
+    @pytest.mark.parametrize(
+        "available", [True, False], ids=["saved", "missing-action-port"]
+    )
+    def test_channel_selection_dispatches_only_reviewed_channels(
+        self, sidebar, loaded_publication, available
     ):
         from XBrainLab.backend.application import PreprocessCommand
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
-
-        study = Study()
-        raw = MagicMock()
-        raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-        study.data_manager.loaded_data_list = [raw]
-        panel = _make_panel_mock()
-        panel.main_window.study = study
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
+        from XBrainLab.backend.application.commands import PreprocessOperation
 
         with (
             patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-            ) as mock_dialog,
+                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog"
+            ) as dialog,
             patch(
                 "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-                return_value=_command_result(),
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as mock_warning,
+                wraps=execute_application_command,
+            ) as execute,
+            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
+            patch("XBrainLab.ui.panels.dataset.sidebar.show_error") as error,
         ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = ["Cz", "Pz"]
-            outcome = sb.open_channel_selection()
+            if not available:
+                execute.return_value = None
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog.return_value.get_result.return_value = ["Cz", "Pz"]
+            outcome = sidebar.open_channel_selection()
 
-        mock_dialog.assert_called_once()
-        assert outcome.status is InteractionStatus.COMPLETED
-        assert isinstance(mock_execute.call_args.args[1], PreprocessCommand)
-        panel.update_panel.assert_not_called()
-        mock_warning.assert_not_called()
-
-    def test_open_channel_selection_uses_publication_data(
-        self,
-        qtbot,
-    ):
-        from XBrainLab.backend.application import (
-            PreprocessCommand,
-            get_application_service,
+        dialog.assert_called_once_with(sidebar, ["Cz", "Fz", "Pz"])
+        execute.assert_called_once()
+        command = execute.call_args.args[1]
+        assert isinstance(command, PreprocessCommand)
+        assert command.operation is PreprocessOperation.SELECT_CHANNELS
+        assert command.channels == ["Cz", "Pz"]
+        kwargs = execute.call_args.kwargs
+        assert (
+            kwargs["expected_publication_generation"] == loaded_publication.generation
         )
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
-
-        study = Study()
-        raw = MagicMock()
-        raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-        channels = ["Cz", "Pz"]
-        study.data_manager.loaded_data_list = [raw]
-        panel = _make_panel_mock()
-        panel.main_window.study = study
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
-        publication = get_application_service(study).get_view_publication()
-        publication = replace(
-            publication,
-            state=replace(
-                publication.state,
-                raw=replace(publication.state.raw, channels=channels),
-            ),
-        )
-
-        def execute_for(
-            _,
-            command,
-            refresh=True,
-            expected_publication_generation=None,
-            reviewed_preprocess_boundary=None,
-        ):
-            assert expected_publication_generation == publication.generation
-            if isinstance(command, PreprocessCommand):
-                assert reviewed_preprocess_boundary is not None
-                assert reviewed_preprocess_boundary.state == publication.state
-                return _command_result()
-            raise AssertionError(f"unexpected command: {command!r}")
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-                return_value=publication,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-                side_effect=execute_for,
-            ) as mock_execute,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as mock_warning,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = ["Cz", "Pz"]
-            sb.open_channel_selection()
-
-        mock_dialog.assert_called_once_with(sb, channels)
-        mock_execute.assert_called_once()
-        assert isinstance(mock_execute.call_args.args[1], PreprocessCommand)
-        mock_warning.assert_not_called()
-
-    def test_open_channel_selection_refuses_missing_action_port(
-        self,
-        qtbot,
-    ):
-        from XBrainLab.backend.application import (
-            PreprocessCommand,
-            get_application_service,
-        )
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
-
-        study = Study()
-        raw = MagicMock()
-        raw.get_filename.return_value = "sub-01_task-mi_raw.fif"
-        channels = ["Cz", "Pz"]
-        study.data_manager.loaded_data_list = [raw]
-        panel = _make_panel_mock()
-        panel.main_window.study = study
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
-        publication = get_application_service(study).get_view_publication()
-        publication = replace(
-            publication,
-            state=replace(
-                publication.state,
-                raw=replace(publication.state.raw, channels=channels),
-            ),
-        )
-
-        def execute_for(
-            _,
-            command,
-            refresh=True,
-            expected_publication_generation=None,
-            reviewed_preprocess_boundary=None,
-        ):
-            assert expected_publication_generation == publication.generation
-            if isinstance(command, PreprocessCommand):
-                assert reviewed_preprocess_boundary is not None
-                assert reviewed_preprocess_boundary.state == publication.state
-                return None
-            raise AssertionError(f"unexpected command: {command!r}")
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-                return_value=publication,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-            ) as mock_dialog,
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-                side_effect=execute_for,
-            ),
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as mock_warning,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_error") as mock_critical,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            mock_dialog.return_value.get_result.return_value = ["Cz", "Pz"]
-            sb.open_channel_selection()
-
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[1] == "Channel Selection Blocked"
-        mock_critical.assert_not_called()
-        assert "could not safely complete" in mock_warning.call_args.args[2]
-
-    def test_open_channel_selection_refuses_missing_query_port(
-        self,
-        qtbot,
-    ):
-        from XBrainLab.backend.study import Study
-        from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
-
-        panel = _make_panel_mock()
-        panel.main_window.study = Study()
-        sb = DatasetSidebar(panel)
-        qtbot.addWidget(sb)
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.get_application_view_publication",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog",
-            ) as mock_dialog,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as mock_warning,
-        ):
-            sb.open_channel_selection()
-
-        mock_dialog.assert_not_called()
-        mock_warning.assert_called_once()
-        assert mock_warning.call_args.args[2] == (
-            "Channel selection availability is unavailable right now."
-        )
+        boundary = kwargs["reviewed_preprocess_boundary"]
+        assert boundary.publication_generation == loaded_publication.generation
+        assert boundary.publication_revision == loaded_publication.revision
+        assert boundary.state == loaded_publication.state
+        sidebar.panel.update_panel.assert_not_called()
+        error.assert_not_called()
+        study = sidebar.panel.main_window.study
+        if available:
+            assert outcome.status is InteractionStatus.COMPLETED, outcome.message
+            assert study.loaded_data_list[0].get_mne().ch_names == ["Cz", "Pz"]
+            assert study.preprocessed_data_list[0].get_mne().ch_names == ["Cz", "Pz"]
+            backup = study.data_manager.backup_loaded_data_list
+            assert backup[0].get_mne().ch_names == ["Cz", "Fz", "Pz"]
+            warning.assert_not_called()
+        else:
+            assert outcome.status is InteractionStatus.FAILED
+            assert study.loaded_data_list[0].get_mne().ch_names == ["Cz", "Fz", "Pz"]
+            assert not study.preprocessed_data_list
+            warning.assert_called_once_with(
+                sidebar,
+                "Channel Selection Blocked",
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
+            )

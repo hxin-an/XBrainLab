@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QHeaderView,
     QLabel,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -38,7 +39,7 @@ class BidsSubjectSelectionDialog(BaseDialog):
         ]
         self.subject_table: QTableWidget
         self.selection_summary: QLabel
-        self.continue_button = None
+        self.continue_button: QPushButton | None = None
         super().__init__(parent, title="Choose BIDS Subjects")
         self.fit_to_content(minimum_width=780, maximum_width=780, maximum_height=520)
 

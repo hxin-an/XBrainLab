@@ -287,6 +287,16 @@ def build_docs_portal(output_dir: Path = DEFAULT_OUTPUT) -> PortalValidation:
         user_site = build_root / "user"
         _build_mkdocs(DEVELOPER_CONFIG, developer_site)
         _build_mkdocs(USER_CONFIG, user_site)
+        subprocess.run(  # noqa: S603 - read-only check of the just-built guide
+            [
+                sys.executable,
+                str(ROOT / "scripts/dev/validate_user_site.py"),
+                "--built-dir",
+                str(user_site),
+            ],
+            cwd=ROOT,
+            check=True,
+        )
         return assemble_portal(developer_site, user_site, output_dir)
 
 

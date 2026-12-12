@@ -24,14 +24,14 @@ from PyQt6.QtWidgets import (
 
 from XBrainLab.backend import model_base
 from XBrainLab.backend.model_base.model_catalog import (
+    DEFAULT_MODEL_ID,
     BraindecodeProviderStatus,
     ModelSpec,
     braindecode_provider_status,
-    default_model_id,
     discover_model_specs,
     get_model_spec,
 )
-from XBrainLab.backend.training import ModelHolder
+from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.ui.application_capabilities import (
     TrainingQueryPort,
     get_training_model_signal_context,
@@ -120,8 +120,7 @@ class ModelSelectionDialog(BaseDialog):
 
     def _canonical_model_id(self, model_name: str | None) -> str | None:
         if not isinstance(model_name, str):
-            default_id = default_model_id()
-            return default_id if default_id in self._spec_by_id else None
+            return DEFAULT_MODEL_ID if DEFAULT_MODEL_ID in self._spec_by_id else None
         requested_name = model_name.strip().casefold()
         if requested_name.startswith(("braindecode.", "legacy.braindecode.")):
             return requested_name
@@ -133,8 +132,7 @@ class ModelSelectionDialog(BaseDialog):
                 factory_name,
             }:
                 return spec.model_id
-        default_id = default_model_id()
-        return default_id if default_id in self._spec_by_id else None
+        return DEFAULT_MODEL_ID if DEFAULT_MODEL_ID in self._spec_by_id else None
 
     def init_ui(self):
         """Initialize the searchable model catalog."""
@@ -581,8 +579,10 @@ class ModelSelectionDialog(BaseDialog):
     def eventFilter(  # noqa: N802
         self,
         watched: QObject | None,
-        event: QEvent,
+        event: QEvent | None,
     ) -> bool:
+        if event is None:
+            return False
         if (
             watched is self.search_input
             and isinstance(event, QKeyEvent)

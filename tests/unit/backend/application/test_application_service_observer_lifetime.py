@@ -69,6 +69,40 @@ def test_runtime_service_cache_releases_only_after_explicit_close() -> None:
     assert _observer_count(saliency_events, _SALIENCY_TERMINAL_EVENT) == 0
 
 
+def test_dropping_study_detaches_service_from_a_surviving_saliency_source() -> None:
+    study = Study()
+    saliency_events = study.training_manager._saliency_lifecycle_events
+    service = get_application_service(study)
+    study_ref, service_ref = ref(study), ref(service)
+    assert _observer_count(saliency_events, _SALIENCY_TERMINAL_EVENT) == 1
+
+    del study, service
+    gc.collect()
+
+    assert study_ref() is None
+    assert service_ref() is None
+    assert _observer_count(saliency_events, _SALIENCY_TERMINAL_EVENT) == 0
+
+
+def test_failed_saliency_subscription_rolls_back_all_registered_callbacks(monkeypatch):
+    study = Study()
+    saliency_events = study.training_manager._saliency_lifecycle_events
+    subscribe = saliency_events.subscribe
+
+    def fail_after_registration(event_name, callback):
+        subscribe(event_name, callback)
+        raise RuntimeError("registration interrupted")
+
+    monkeypatch.setattr(saliency_events, "subscribe", fail_after_registration)
+    with pytest.raises(RuntimeError, match="registration interrupted"):
+        get_application_service(study)
+
+    assert _observer_count(saliency_events, _SALIENCY_TERMINAL_EVENT) == 0
+    for event in ("training_started", "training_updated", "training_stopped"):
+        assert _observer_count(study.training_state_service, event) == 0
+    assert not application_service_initialized(study)
+
+
 def test_close_releases_runtime_cache_for_a_fresh_service() -> None:
     study = Study()
     service = get_application_service(study)

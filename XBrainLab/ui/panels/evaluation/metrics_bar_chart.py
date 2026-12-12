@@ -6,13 +6,17 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
-from PyQt6.QtWidgets import QFrame, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.ui.panels.evaluation.confusion_matrix import _ResponsiveFigureCanvas
 from XBrainLab.ui.styles.theme import Theme
+
+from .chart_canvas import (
+    EvaluationChartCanvas,
+    add_chart_placeholder,
+    clear_chart_layout,
+)
 
 
 class MetricsBarChartWidget(QWidget):
@@ -40,39 +44,13 @@ class MetricsBarChartWidget(QWidget):
 
     def init_ui(self):
         """Build the initial layout with a placeholder bar chart."""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # Plot Area
-        self.plot_container = QWidget()
-        self.plot_layout = QVBoxLayout(self.plot_container)
-        self.plot_layout.setContentsMargins(0, 0, 0, 0)
-
-        # Initial Placeholder
         figure = Figure(figsize=(5, 4), dpi=100)
-        canvas = _ResponsiveFigureCanvas(figure)
-        self.fig: Figure | None = figure
-        self.canvas: FigureCanvas | None = canvas
-        self.ax: Any = figure.add_subplot(111)
-
-        Theme.apply_matplotlib_dark_theme(self.fig, ax=self.ax)
-
-        self.ax.text(
-            0.5,
-            0.5,
-            "No Data Available",
-            color=Theme.TEXT_SECONDARY,
-            ha="center",
-            va="center",
+        self.plot_layout, canvas = add_chart_placeholder(
+            self, figure, "No Data Available"
         )
-        self.ax.axis("off")
-
-        self.plot_layout.addWidget(canvas)
-        scroll = QScrollArea()
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.plot_container)
-        layout.addWidget(scroll)
+        self.fig: Figure | None = figure
+        self.canvas: EvaluationChartCanvas | None = canvas
+        self.ax: Any = figure.axes[0]
 
     def update_plot(self, metrics, *, class_names: dict[int, str] | None = None):
         """Update the bar chart with metrics data.
@@ -85,10 +63,6 @@ class MetricsBarChartWidget(QWidget):
             if self.fig is None or self.canvas is None or self.ax is None:
                 return
             self.ax.clear()
-
-            # Theme applied later, but we need to set initial facecolor if clearing?
-            # Actually Theme.apply_matplotlib_dark_theme handles it.
-            # We will call apply at end.
 
             if not metrics:
                 self.ax.text(
@@ -194,38 +168,16 @@ class MetricsBarChartWidget(QWidget):
         if self.canvas is None:
             return
         with suppress(RuntimeError):
-            if isinstance(self.canvas, _ResponsiveFigureCanvas):
-                self.canvas.fit_layout()
-            else:
-                self.canvas.draw()
+            self.canvas.fit_layout()
 
-    def _release_canvas(self) -> None:
-        if self.canvas is None:
-            return
-        canvas = self.canvas
-        if hasattr(canvas, "_draw_pending"):
-            canvas._draw_pending = False
-        self.plot_layout.removeWidget(canvas)
-        # Avoid exposing a detached QTAgg canvas as a temporary top-level
-        # window while a queued paint callback still targets it.
-        canvas.setUpdatesEnabled(False)
-        canvas.hide()
-        with suppress(RuntimeError):
-            canvas.close()
-        canvas.setParent(None)
-        canvas.deleteLater()
+    def cleanup(self) -> None:
+        """Synchronously quiesce Qt canvases before their parent is destroyed."""
+        clear_chart_layout(self.plot_layout)
         self.canvas = None
-
-    def _close_current_figure(self) -> None:
         if self.fig is not None:
             plt.close(self.fig)
             self.fig = None
         self.ax = None
-
-    def cleanup(self) -> None:
-        """Synchronously quiesce Qt canvases before their parent is destroyed."""
-        self._release_canvas()
-        self._close_current_figure()
 
     def closeEvent(self, event):  # noqa: N802
         self.cleanup()

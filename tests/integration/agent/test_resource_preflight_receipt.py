@@ -25,7 +25,7 @@ from XBrainLab.backend.application.training_runtime import (
 )
 from XBrainLab.backend.application.training_service import TrainingCommandService
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training_state_contract import (
+from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -254,7 +254,7 @@ def test_agent_start_training_rejects_stale_receipt_before_execution(
         option = study.training_option
         assert option is not None
         option.epoch = 20
-        study.set_training_option(option)
+        study.training_manager.apply_configuration(training_option=option)
     else:
         probe.preflight_revision += 1
 
