@@ -206,14 +206,24 @@ class TestPickMontageInit:
             PickMontageDialog,
         )
 
+        errors = []
+        rejected = []
+
+        def record_error(dialog, title, message):
+            errors.append((title, message))
+            dialog.rejected.connect(lambda: rejected.append(dialog))
+
         with patch(
-            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.show_error"
+            "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.show_error",
+            record_error,
         ):
             rejected_dialog = PickMontageDialog(parent=None, channel_names=[])
         qtbot.addWidget(rejected_dialog)
 
         rejected_dialog._sync_apply_enabled()
 
+        assert errors == [("Error", "No valid channel name is provided")]
+        assert rejected == [rejected_dialog]
         assert rejected_dialog.button_box is None
         assert getattr(rejected_dialog, "apply_button", None) is None
 
@@ -1175,24 +1185,6 @@ class TestMontagePickerEdgeCases:
             "channel_schema": list(dialog.channel_names),
             "mapping": mapping,
         }
-
-    def test_empty_channel_names(self, qtbot):
-        with (
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.get_builtin_montages",
-                return_value=["standard_1020"],
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.show_error"
-            ) as mock_error,
-        ):
-            from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (
-                PickMontageDialog,
-            )
-
-            dlg = PickMontageDialog(parent=None, channel_names=[])
-            qtbot.addWidget(dlg)
-            mock_error.assert_called_once()
 
     def test_switch_to_unreadable_montage_clears_previous_mapping(self, dialog):
         dialog.montage_combo.setCurrentText("standard_1020")

@@ -114,8 +114,8 @@ def isolate_product_qt_settings(request, monkeypatch):
 
 def _unexpected_modal(*_args: Any, **_kwargs: Any) -> NoReturn:
     raise AssertionError(
-        "Unexpected blocking Qt modal. Request auto_accept_modals for a bounded "
-        "component test or allow_real_modals for a qtbot-driven modal test."
+        "Unexpected blocking Qt modal. Request allow_real_modals for a "
+        "qtbot-driven modal test."
     )
 
 
@@ -130,45 +130,6 @@ def guard_unexpected_modal_interactions(
     for method_name in ("information", "warning", "critical", "question", "exec"):
         monkeypatch.setattr(QMessageBox, method_name, _unexpected_modal)
     monkeypatch.setattr(QDialog, "exec", _unexpected_modal)
-
-
-@pytest.fixture
-def auto_accept_modals(
-    guard_unexpected_modal_interactions: None,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Opt into the former non-blocking accepted result for component tests."""
-    del guard_unexpected_modal_interactions
-    monkeypatch.setattr(
-        QMessageBox,
-        "information",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "warning",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "critical",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "question",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes,
-    )
-    monkeypatch.setattr(
-        QMessageBox,
-        "exec",
-        lambda *_args, **_kwargs: QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        QDialog,
-        "exec",
-        lambda *_args, **_kwargs: QDialog.DialogCode.Accepted,
-    )
 
 
 @pytest.fixture

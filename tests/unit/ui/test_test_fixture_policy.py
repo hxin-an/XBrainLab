@@ -86,18 +86,12 @@ def test_conftest_windows_offscreen_font_default_is_environment_scoped(
         )
 
 
-def test_undeclared_blocking_modal_fails_fast() -> None:
+def test_undeclared_blocking_modal_fails_fast(qtbot) -> None:
     with pytest.raises(AssertionError, match="Unexpected blocking Qt modal"):
         QMessageBox.information(None, "Title", "Message")
-
-
-def test_component_test_can_explicitly_accept_modals(
-    auto_accept_modals: None,
-    qtbot,
-) -> None:
-    del auto_accept_modals, qtbot
-    assert (
+    with pytest.raises(AssertionError, match="Unexpected blocking Qt modal"):
         QMessageBox.question(None, "Question", "Continue?")
-        == QMessageBox.StandardButton.Yes
-    )
-    assert QDialog().exec() == QDialog.DialogCode.Accepted
+    dialog = QDialog()
+    qtbot.addWidget(dialog)
+    with pytest.raises(AssertionError, match="Unexpected blocking Qt modal"):
+        dialog.exec()

@@ -22,10 +22,12 @@ from XBrainLab.llm.agent.turn import (
     AssistantGenerationStopRequest,
 )
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.model_catalog import LOWER_MEMORY_LOCAL_MODEL_ID
 from XBrainLab.llm.core.runtime_process import LocalRuntimeLoadError
 from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchResolver,
     AssistantRuntimeLaunchSpec,
+    AssistantRuntimeSelectionOutcome,
 )
 from XBrainLab.llm.tools.result_contract import SAFE_UNEXPECTED_FAILURE_MESSAGE
 
@@ -276,24 +278,40 @@ class TestInitializeAgent:
         assert engine.close_calls == 0
         worker.log.emit.assert_not_called()
 
-    def test_loads_model(self, owned_worker, qtbot):
-        spec = _launch_spec()
+    def test_initialize_agent_uses_frozen_spec_settings(self, owned_worker, qtbot):
+        spec = _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID)
         engine = _OwnedProcessEngine(spec.build_config())
         snapshots: list[AssistantRuntimeSnapshot] = []
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
-        with patch(
-            "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner", return_value=engine
+        with (
+            patch.object(LLMConfig, "load_from_file") as reload_settings,
+            patch(
+                "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
+                return_value=engine,
+            ) as factory,
         ):
             owned_worker.initialize_agent(spec)
             qtbot.waitUntil(
                 lambda: owned_worker.runtime_load_thread is None, timeout=2_000
             )
+        reload_settings.assert_not_called()
+        launch_config = factory.call_args.args[0]
+        assert launch_config is not spec.settings
+        assert launch_config.model_name == spec.model_id
+        assert launch_config.inference_mode == spec.backend_mode
+        assert launch_config.temperature == spec.settings.temperature
         assert engine.load_calls == 1
         assert owned_worker.engine is engine
         assert snapshots[0].phase is AssistantRuntimePhase.LOADING
-        assert snapshots[-1].phase is AssistantRuntimePhase.READY
-        assert snapshots[-1].initialized is True
-        assert snapshots[-1].model_id == spec.model_id
+        ready = snapshots[-1]
+        assert ready.phase is AssistantRuntimePhase.READY
+        assert ready.initialized is True
+        assert ready.model_id == spec.model_id
+        assert ready.requested_model_id == spec.requested_model_id
+        assert ready.selection_outcome is spec.outcome
+        assert ready.selection_detail == spec.selection_detail
+        assert ready.execution_device == spec.execution_device
+        assert ready.device_fallback_reason == spec.device_fallback_reason
 
     def test_runtime_snapshot_redacts_model_selection_details(self, worker):
         private_path = "/home/alice/private/models/local"
@@ -314,22 +332,6 @@ class TestInitializeAgent:
         assert "hf_super_secret" not in public_output
         assert "[REDACTED_PATH]" in public_output
         assert "[REDACTED_SECRET]" in public_output
-
-    def test_initialize_agent_uses_frozen_spec_settings(self, owned_worker, qtbot):
-        spec = _launch_spec()
-        engine = _OwnedProcessEngine(spec.build_config())
-        with patch(
-            "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner", return_value=engine
-        ) as factory:
-            owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
-
-        launch_config = factory.call_args.args[0]
-        assert launch_config is not spec.settings
-        assert launch_config.model_name == spec.model_id
-        assert launch_config.temperature == spec.settings.temperature
 
     def test_untyped_runtime_selection_fails_closed(self, worker):
         with patch("XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner") as engine:
@@ -672,23 +674,34 @@ class TestGenerateFromMessages:
         ("saved_mode", "saved_model"),
         [
             ("gemini", LLMConfig.default_local_model_id()),
+            ("local", LOWER_MEMORY_LOCAL_MODEL_ID),
             ("local", "microsoft/Phi-3.5-mini-instruct"),
             ("gemini", "microsoft/Phi-3.5-mini-instruct"),
         ],
     )
     def test_syncs_generation_settings_without_runtime_switch(
-        self, qtbot, saved_mode, saved_model
+        self, qtbot, monkeypatch, saved_mode, saved_model
     ):
         from XBrainLab.llm.agent.worker import AgentWorker
 
-        active_model = "microsoft/Phi-4-mini-instruct"
         engine = _StreamingEngine(("reply",))
-        engine.config.model_name = active_model
-        engine.config.temperature = 0.5
-        fresh = LLMConfig(device="cpu", model_name=saved_model, temperature=1.25)
+        fresh = LLMConfig(
+            device="cpu", model_name=saved_model, temperature=1.25, timeout=17
+        )
         # Simulate legacy settings after the constructor normalizes the mode.
         fresh.inference_mode = fresh.active_mode = saved_mode
-        worker = AgentWorker(generation_config_loader=lambda: fresh)
+        if saved_model == LOWER_MEMORY_LOCAL_MODEL_ID:
+            monkeypatch.setattr(LLMConfig, "load_from_file", lambda: fresh)
+            worker = AgentWorker()
+            active_spec = _launch_spec()
+            engine.config = active_spec.build_config()
+            worker._runtime_launch_spec = active_spec
+        else:
+            worker = AgentWorker(generation_config_loader=lambda: fresh)
+            engine.config.model_name = "microsoft/Phi-4-mini-instruct"
+        active_model = engine.config.model_name
+        original_timeout = engine.config.timeout
+        engine.config.temperature = 0.5
         worker.engine = engine  # type: ignore[assignment]
         completed = []
         worker.generation_finished.connect(
@@ -709,6 +722,7 @@ class TestGenerateFromMessages:
         assert engine.config.inference_mode == "local"
         assert engine.config.active_mode == "local"
         assert engine.config.model_name == active_model
+        assert engine.config.timeout == original_timeout
         assert engine.config.temperature == 1.25
 
     def test_fails_closed_when_generation_settings_reload_fails(self, worker):
@@ -889,13 +903,17 @@ class TestReinitializeAgent:
         assert snapshot.activation_id == 31
         assert "generation" in snapshot.error.lower()
 
+    @pytest.mark.parametrize("activation_id", [0, 32])
     def test_successful_switch_publishes_terminal_for_same_activation(
-        self, owned_worker, qtbot
+        self, owned_worker, qtbot, activation_id
     ):
-        initial_spec = _launch_spec(LLMConfig.default_local_model_id())
-        request = _activation_request(
-            LLMConfig.default_local_model_id(),
-            activation_id=32,
+        initial_spec = _launch_spec()
+        request = (
+            _launch_spec(LOWER_MEMORY_LOCAL_MODEL_ID)
+            if activation_id == 0
+            else _activation_request(
+                LOWER_MEMORY_LOCAL_MODEL_ID, activation_id=activation_id
+            )
         )
         engine = _OwnedProcessEngine(initial_spec.build_config())
         replacement = _OwnedProcessEngine(request.build_config())
@@ -905,24 +923,29 @@ class TestReinitializeAgent:
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
 
         with (
+            patch.object(LLMConfig, "load_from_file") as reload_settings,
             patch.object(LLMConfig, "save_to_file", return_value=True),
             patch(
                 "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
                 return_value=replacement,
-            ),
+            ) as factory,
         ):
             owned_worker.reinitialize_agent(request)
             qtbot.waitUntil(
                 lambda: owned_worker.runtime_load_thread is None, timeout=2_000
             )
 
+        reload_settings.assert_not_called()
+        assert factory.call_args.args[0].model_name == LOWER_MEMORY_LOCAL_MODEL_ID
         assert engine.close_calls == 1
         assert owned_worker.engine is replacement
         assert [snapshot.phase for snapshot in snapshots] == [
             AssistantRuntimePhase.LOADING,
             AssistantRuntimePhase.READY,
         ]
-        assert {snapshot.activation_id for snapshot in snapshots} == {32}
+        assert snapshots[-1].model_id == LOWER_MEMORY_LOCAL_MODEL_ID
+        assert snapshots[-1].selection_outcome is AssistantRuntimeSelectionOutcome.EXACT
+        assert {snapshot.activation_id for snapshot in snapshots} == {activation_id}
 
     def test_failed_switch_publishes_terminal_for_same_activation(self, worker):
         initial_spec = _launch_spec(LLMConfig.default_local_model_id())
@@ -986,42 +1009,32 @@ class TestReinitializeAgent:
         assert "previous model" not in snapshot.error
         assert len(errors) == 1
 
-    def test_legacy_remote_mode_is_rejected(self, worker):
-        engine = MagicMock()
-        engine.config = LLMConfig()
-        engine.config.active_mode = "local"
-        worker.engine = engine
-        with patch.object(engine.config, "save_to_file") as mock_save:
-            worker.reinitialize_agent("Gemini")
-        engine.close.assert_not_called()
-        mock_save.assert_not_called()
-        worker.error.emit.assert_called_once()
-        assert engine.config.active_mode == "local"
-        assert engine.config.inference_mode == "local"
-
-    def test_untyped_local_alias_is_rejected(self, worker):
-        engine = MagicMock()
-        engine.config = LLMConfig()
-        engine.config.active_mode = "gemini"
-        worker.engine = engine
-        with patch.object(engine.config, "save_to_file") as mock_save:
-            worker.reinitialize_agent("Local")
-        engine.close.assert_not_called()
-        mock_save.assert_not_called()
-        worker.error.emit.assert_called_once()
-        assert engine.config.active_mode == "gemini"
-        assert engine.config.inference_mode == "local"
-
-    def test_unknown_non_catalog_model_is_rejected(self, worker):
-        engine = MagicMock()
-        engine.config = LLMConfig()
-        worker.engine = engine
-        with patch.object(engine.config, "save_to_file") as mock_save:
-            worker.reinitialize_agent("gpt-4o")
-        engine.close.assert_not_called()
-        mock_save.assert_not_called()
-        worker.error.emit.assert_called_once()
-        assert engine.config.active_mode == "local"
+    @pytest.mark.parametrize(
+        ("selection", "active_mode"),
+        [
+            ("Gemini", "local"),
+            ("Local", "gemini"),
+            ("gpt-4o", "local"),
+            ("unknown/model", "local"),
+        ],
+    )
+    def test_untyped_switch_preserves_loaded_model(
+        self, owned_worker, selection, active_mode
+    ):
+        engine = _OwnedProcessEngine(_launch_spec().build_config())
+        engine.load_model()
+        engine.config.active_mode = active_mode
+        owned_worker.engine = engine
+        errors = []
+        owned_worker.error.connect(errors.append)
+        with patch.object(LLMConfig, "save_to_file") as save:
+            owned_worker.reinitialize_agent(selection)
+        assert owned_worker.engine is engine
+        assert engine.close_calls == 0
+        save.assert_not_called()
+        assert len(errors) == 1
+        assert "launch spec" in errors[0].lower()
+        assert engine.config.active_mode == active_mode
         assert engine.config.inference_mode == "local"
 
     def test_uninitialized_runtime_rejects_non_catalog_model(self, worker):
