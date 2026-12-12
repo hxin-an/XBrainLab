@@ -100,11 +100,6 @@ class WorkflowSurfaceOutcome:
     message: str
     request_id: str = ""
 
-    @property
-    def is_verified_completion(self) -> bool:
-        """Whether the product surface verified the requested state change."""
-        return self.status is WorkflowSurfaceStatus.COMPLETED
-
 
 class WorkflowSurfaceRouter:
     """Navigate and invoke host-injected workflow surface adapters.

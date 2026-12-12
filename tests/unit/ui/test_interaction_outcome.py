@@ -74,14 +74,12 @@ def test_async_acceptance_is_not_reported_as_completed():
     outcome = InteractionOutcome.accepted("Command scheduled.")
 
     assert outcome.status is InteractionStatus.ACCEPTED
-    assert outcome.is_completed is False
 
 
 def test_only_completed_outcome_reports_completed():
     outcome = InteractionOutcome.completed("Settings saved.")
 
     assert outcome.status is InteractionStatus.COMPLETED
-    assert outcome.is_completed is True
 
 
 def test_interaction_outcome_redacts_private_exception_context() -> None:

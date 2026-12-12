@@ -52,10 +52,6 @@ class InteractionOutcome:
             ),
         )
 
-    @property
-    def is_completed(self) -> bool:
-        return self.status is InteractionStatus.COMPLETED
-
     @classmethod
     def completed(cls, message: str = "") -> InteractionOutcome:
         return cls(InteractionStatus.COMPLETED, message)
