@@ -18,7 +18,6 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QLabel,
@@ -37,7 +36,10 @@ from scripts.validation.fetch_public_eeg_fixtures import (
 from tests.integration.ui.data_import_wizard_harness import (
     P300BidsWizardDriver,
     capture_teacher_ui,
+    choose_eeg_source,
     complete_event_values,
+    confirm_dataset_resources,
+    continue_bids_subjects,
 )
 from tests.integration.ui.data_import_wizard_harness import (
     build_dataset_panel as _build_dataset_panel,
@@ -200,9 +202,9 @@ PUBLIC_FOLDER_ACCEPTANCE_CASES = (
 )
 
 
-@dataclass
+@dataclass(kw_only=True)
 class _WizardDriver:
-    timer: QTimer
+    timer: QTimer = field(default_factory=QTimer, init=False)
     source_picker: str = "files"
     skip_labels: bool = False
     restore_labels: bool = False
@@ -221,22 +223,134 @@ class _WizardDriver:
     trace: list[str] = field(default_factory=list)
     blocked_reasons: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
-    heartbeat_count: int = 0
-    last_heartbeat_at: float = field(default_factory=time.monotonic)
-    max_heartbeat_gap_seconds: float = 0.0
     last_surface_key: tuple[int, int] | None = None
-    last_heartbeat_context: str = "driver startup"
-    max_heartbeat_gap_context: str = ""
     last_progress_at: float = field(default_factory=time.monotonic)
     last_progress_key: tuple[object, ...] | None = None
-    bbci_review_decisions: list[str] = field(default_factory=list)
-    bbci_fresh_action_items: list[tuple[str, str, str]] = field(default_factory=list)
-    bbci_pre_confirm_state: tuple[int, bool] | None = None
-    fresh_review_count: int = 0
+    initial_decision: str | None = None
     fresh_review_decisions: list[str] = field(default_factory=list)
     fresh_review_action_items: list[tuple[str, str, str]] = field(default_factory=list)
     fresh_pre_confirm_state: tuple[int, bool] | None = None
     runtime: Any | None = None
+
+    @property
+    def fresh_review_count(self) -> int:
+        return len(self.fresh_review_decisions)
+
+    def start(self) -> None:
+        # Leave an event-loop turn for popups, geometry and async delivery.
+        self.timer.timeout.connect(self._poll)
+        self.timer.start(25)
+
+    def run_until_blocked(
+        self, qtbot: Any, panel: DatasetPanel, started: Event
+    ) -> None:
+        """Pause automation at the test's blocking worker to let the test cancel."""
+        self.start()
+        try:
+            QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
+            qtbot.waitUntil(
+                lambda: bool(self.errors) or started.is_set(), timeout=45_000
+            )
+            assert self.errors == []
+        finally:
+            self.timer.stop()
+
+    def _poll(self) -> None:
+        modal = visible_modal_dialog()
+        try:
+            self._check_progress(modal)
+            if isinstance(modal, EegSourceChooserDialog):
+                choose_eeg_source(modal, self.source_picker)
+            elif isinstance(modal, BidsSubjectSelectionDialog):
+                continue_bids_subjects(modal, self.trace)
+            elif isinstance(modal, QMessageBox):
+                confirm_dataset_resources(modal, self.trace)
+            elif isinstance(modal, DataInterpretationPreviewDialog):
+                if modal is not self.dialog:
+                    self._observe_dialog(modal)
+                _advance_wizard(self, modal)
+        except Exception as exc:
+            self.errors.append(f"{type(exc).__name__}: {exc}")
+            self.timer.stop()
+            if isinstance(modal, QDialog):
+                modal.reject()
+
+    def _check_progress(self, modal: QWidget | None) -> None:
+        now = time.monotonic()
+        key = (
+            self.phase,
+            self.dialog_count,
+            self.awaiting_label_field_refresh,
+            type(modal).__name__,
+        )
+        if key != self.last_progress_key:
+            self.last_progress_key = key
+            self.last_progress_at = now
+        # Public EEGLAB reads have no row-level progress after Confirm.
+        limit = 240.0 if self.phase >= len(STEP_TITLES) else 60.0
+        if now - self.last_progress_at > limit:
+            raise AssertionError(
+                f"Wizard stalled for {limit:.0f}s at phase={self.phase}, "
+                f"dialog_count={self.dialog_count}, awaiting_refresh={self.awaiting_label_field_refresh}, "
+                f"modal={type(modal).__name__}, trace={self.trace!r}"
+            )
+
+    def _observe_dialog(self, modal: DataInterpretationPreviewDialog) -> None:
+        can_refresh_labels = (
+            self.resolve_openneuro_trial_types or self.resolve_bids_internal_events
+        )
+        if self.dialog is None:
+            self.initial_decision = str(modal.decision)
+        elif (
+            can_refresh_labels and self.phase == 3 and self.awaiting_label_field_refresh
+        ):
+            self.awaiting_label_field_refresh = False
+            self.trace.append("label field preview refreshed")
+        else:
+            # A second confirmation can follow a revised PhysioNet mapping.
+            review = len(STEP_TITLES) - 1
+            repeat_allowed = (
+                self.revised_physionet_review and self.fresh_review_count == 1
+            )
+            refreshed = can_refresh_labels and not self.awaiting_label_field_refresh
+            if not (
+                self.phase in {review, review + 1}
+                and (self.fresh_review_count == 0 or repeat_allowed)
+                and not self.expect_blocked
+                and modal.step_stack.currentIndex() == review
+                and (
+                    self.dialog_count == 1
+                    or (
+                        self.dialog_count == 2
+                        and (self.revised_physionet_review or refreshed)
+                    )
+                )
+            ):
+                raise AssertionError(
+                    f"Unexpected wizard at phase={self.phase}, fresh_review_count={self.fresh_review_count}, "
+                    f"expect_blocked={self.expect_blocked}, step={modal.step_stack.currentIndex()}, "
+                    f"dialog_count={self.dialog_count}"
+                )
+            self._record_review(modal)
+        self.dialog = modal
+        self.dialog_count += 1
+
+    def _record_review(self, modal: DataInterpretationPreviewDialog) -> None:
+        if self.phase == len(STEP_TITLES):
+            assert self.trace[-1] == "confirm and import"
+            self.trace[-1] = "confirm changed review"
+            self.phase -= 1
+        self.fresh_review_decisions.append(str(modal.decision))
+        self.fresh_review_action_items = [
+            (item.issue, item.severity, item.target_step)
+            for item in modal._validation_review.action_items
+        ]
+        if self.resolve_bbci_internal_events:
+            self.trace.append("fresh BBCI review")
+        elif self.resolve_bids_values or self.resolve_openneuro_trial_types:
+            self.trace.append("fresh BIDS review")
+        else:
+            self.trace.append("fresh review")
 
 
 def _require_manifest_group(group_name: str) -> None:
@@ -426,380 +540,130 @@ def _drive_match_labels(
     QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
 
 
-def _start_wizard_driver(
-    *,
-    source_picker: str = "files",
-    skip_labels: bool = False,
-    restore_labels: bool = False,
-    resolve_bids_values: bool = False,
-    resolve_openneuro_trial_types: bool = False,
-    resolve_bbci_internal_events: bool = False,
-    resolve_bids_internal_events: bool = False,
-    resolve_physionet_internal_events: bool = False,
-    revise_physionet_review: bool = False,
-    expect_blocked: bool = False,
-    runtime: Any | None = None,
-) -> _WizardDriver:
-    driver = _WizardDriver(
-        timer=QTimer(),
-        source_picker=source_picker,
-        skip_labels=skip_labels,
-        restore_labels=restore_labels,
-        resolve_bids_values=resolve_bids_values,
-        resolve_openneuro_trial_types=resolve_openneuro_trial_types,
-        resolve_bbci_internal_events=resolve_bbci_internal_events,
-        resolve_bids_internal_events=resolve_bids_internal_events,
-        resolve_physionet_internal_events=resolve_physionet_internal_events,
-        revise_physionet_review=revise_physionet_review,
-        expect_blocked=expect_blocked,
-        runtime=runtime,
-    )
-    # Human-scale actions must leave one event-loop turn for combo popups,
-    # geometry refreshes, and asynchronous command delivery to settle.
-    driver.timer.setInterval(25)
+def _advance_wizard(
+    driver: _WizardDriver, modal: DataInterpretationPreviewDialog
+) -> None:
+    if driver.phase >= len(STEP_TITLES):
+        return
+    _assert_step_surface(modal, driver.phase)
+    surface_key = (driver.dialog_count, driver.phase)
+    if driver.last_surface_key != surface_key:
+        driver.trace.append(STEP_TITLES[driver.phase])
+        driver.last_surface_key = surface_key
 
-    def _fail(message: str, modal: QWidget | None) -> None:
-        driver.errors.append(message)
-        driver.timer.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
-
-    def _poll() -> None:
-        heartbeat_at = time.monotonic()
-        heartbeat_gap = heartbeat_at - driver.last_heartbeat_at
-        if heartbeat_gap > driver.max_heartbeat_gap_seconds:
-            driver.max_heartbeat_gap_seconds = heartbeat_gap
-            driver.max_heartbeat_gap_context = driver.last_heartbeat_context
-        driver.last_heartbeat_at = heartbeat_at
-        driver.heartbeat_count += 1
-        modal = visible_modal_dialog()
-        progress_key = (
-            driver.phase,
-            driver.dialog_count,
-            driver.awaiting_label_field_refresh,
-            type(modal).__name__ if modal is not None else "None",
-        )
-        if progress_key != driver.last_progress_key:
-            driver.last_progress_key = progress_key
-            driver.last_progress_at = heartbeat_at
-        # Wizard interactions should advance promptly. Once Confirm and Import has
-        # handed a real public dataset to the background Application command, the
-        # outer workflow timeout owns the bounded wait because EEGLAB file reads do
-        # not expose row-level progress events.
-        stall_limit = 240.0 if driver.phase >= len(STEP_TITLES) else 60.0
-        if (
-            progress_key == driver.last_progress_key
-            and heartbeat_at - driver.last_progress_at > stall_limit
-        ):
-            _fail(
-                "Wizard driver made no visible progress for "
-                f"{stall_limit:.0f} seconds: "
-                f"phase={driver.phase}; dialog_count={driver.dialog_count}; "
-                f"awaiting_refresh={driver.awaiting_label_field_refresh}; "
-                f"modal={type(modal).__name__ if modal is not None else 'None'}; "
-                f"trace={driver.trace!r}",
-                modal,
-            )
+    if driver.phase == 3:
+        _drive_match_labels(driver, modal)
+    elif driver.phase == 4:
+        _drive_review(driver, modal)
+    else:
+        if driver.phase == 1 and (driver.skip_labels or driver.restore_labels):
+            driver.phase = 2
+            _drive_skip_labels(driver, modal)
             return
-        driver.last_heartbeat_context = (
-            f"phase={driver.phase}; dialog_count={driver.dialog_count}; "
-            f"modal={type(modal).__name__ if modal is not None else 'None'}; "
-            f"last_trace={driver.trace[-1] if driver.trace else 'none'}; "
+        if driver.phase == 2:
+            _complete_required_metadata(modal)
+        driver.phase += 1
+        QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+
+
+def _drive_skip_labels(
+    driver: _WizardDriver, modal: DataInterpretationPreviewDialog
+) -> None:
+    assert modal.skip_labels_btn.isVisibleTo(modal), "Missing Continue without labels"
+    QTEST.mouseClick(modal.skip_labels_btn, Qt.MouseButton.LeftButton)
+    assert modal.get_result()["choices"].get("skip_labels")
+    driver.trace.append("continue without labels")
+    if not driver.restore_labels:
+        return
+    _assert_step_surface(modal, 2)
+    QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
+    _assert_step_surface(modal, 1)
+    assert modal.skip_labels_btn.text() == "Use labels"
+    QTEST.mouseClick(modal.skip_labels_btn, Qt.MouseButton.LeftButton)
+    _assert_step_surface(modal, 1)
+    assert not modal.get_result()["choices"].get("skip_labels")
+    driver.trace.append("restore labels")
+    QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+
+
+def _drive_review(
+    driver: _WizardDriver, modal: DataInterpretationPreviewDialog
+) -> None:
+    if driver.expect_blocked:
+        assert not modal.apply_button.isEnabled(), (
+            f"Blocked BIDS review enabled Apply: facts={modal._submission_facts()!r}, "
+            f"choices={modal._edited_choices()!r}, actions={modal.preview.get('action_items')!r}"
         )
-        try:
-            if isinstance(modal, EegSourceChooserDialog):
-                picker = (
-                    modal.choose_folder_button
-                    if driver.source_picker == "folder"
-                    else modal.choose_files_button
-                )
-                QTEST.mouseClick(picker, Qt.MouseButton.LeftButton)
-                continue_button = modal.button_box.button(
-                    QDialogButtonBox.StandardButton.Ok
-                )
-                if continue_button is None or not continue_button.isEnabled():
-                    _fail("Import Data did not retain the selected source.", modal)
-                    return
-                QTEST.mouseClick(continue_button, Qt.MouseButton.LeftButton)
-                return
+        driver.blocked_reasons = [
+            str(reason)
+            for reason in modal.validation_decision.get("blocked_reasons", [])
+        ]
+        assert any("events.tsv" in reason for reason in driver.blocked_reasons), (
+            driver.blocked_reasons
+        )
+        driver.trace.append("cancel blocked review")
+        driver.phase = len(STEP_TITLES)
+        QTEST.mouseClick(modal.cancel_button, Qt.MouseButton.LeftButton)
+        return
+    if (
+        driver.revise_physionet_review
+        and driver.fresh_review_count == 1
+        and not driver.revised_physionet_review
+    ):
+        assert driver.runtime.get_view_publication().state.raw.count == 0
+        QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
+        assert modal.step_stack.currentIndex() == 3
+        table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
+        assert table is not None
+        selectors = [c for c in table.findChildren(QComboBox) if c.isEditable()]
+        assert [c.currentText() for c in selectors] == ["A", "B"]
+        for selector, name in zip(selectors, ("B", "A"), strict=True):
+            editor = selector.lineEdit()
+            assert editor is not None
+            modal.scroll_area.ensureWidgetVisible(editor)
+            _replace_line_edit_text(editor, name)
+            QTEST.keyClick(editor, Qt.Key.Key_Tab)
+        driver.revised_physionet_review = True
+        driver.trace.append("revise reviewed internal classes to B/A")
+        QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+        return
 
-            if isinstance(modal, BidsSubjectSelectionDialog):
-                selected_subjects = modal.get_result()
-                if not selected_subjects:
-                    _fail("BIDS subject selection has no default subject.", modal)
-                    return
-                if (
-                    modal.continue_button is None
-                    or not modal.continue_button.isEnabled()
-                ):
-                    _fail("BIDS subject selection cannot continue.", modal)
-                    return
-                driver.trace.append(
-                    "select BIDS subjects: " + ", ".join(selected_subjects)
-                )
-                QTEST.mouseClick(
-                    modal.continue_button,
-                    Qt.MouseButton.LeftButton,
-                )
-                return
-
-            if isinstance(modal, QMessageBox):
-                if modal.windowTitle() != "Dataset Resource Check":
-                    _fail(
-                        f"Unexpected message box: {modal.windowTitle()}: {modal.text()}",
-                        modal,
-                    )
-                    return
-                yes_button = modal.button(QMessageBox.StandardButton.Yes)
-                if yes_button is None:
-                    _fail("Dataset Resource Check did not expose Yes.", modal)
-                    return
-                driver.trace.append("confirm resource check")
-                QTEST.mouseClick(yes_button, Qt.MouseButton.LeftButton)
-                return
-
-            if not isinstance(modal, DataInterpretationPreviewDialog):
-                return
-            if driver.dialog is None:
-                driver.dialog = modal
-                driver.dialog_count = 1
-                if driver.resolve_bbci_internal_events:
-                    driver.bbci_review_decisions.append(str(modal.decision))
-            elif modal is not driver.dialog:
-                if (
-                    driver.resolve_openneuro_trial_types
-                    or driver.resolve_bids_internal_events
-                ) and (driver.phase == 3 and driver.awaiting_label_field_refresh):
-                    driver.dialog = modal
-                    driver.dialog_count += 1
-                    driver.awaiting_label_field_refresh = False
-                    driver.trace.append("label field preview refreshed")
-                elif (
-                    driver.phase in {len(STEP_TITLES) - 1, len(STEP_TITLES)}
-                    and (
-                        driver.fresh_review_count == 0
-                        or (
-                            driver.revised_physionet_review
-                            and driver.fresh_review_count == 1
-                        )
-                    )
-                    and not driver.expect_blocked
-                    and modal.step_stack.currentIndex() == len(STEP_TITLES) - 1
-                    and (
-                        driver.dialog_count == 1
-                        or (
-                            driver.revised_physionet_review and driver.dialog_count == 2
-                        )
-                        or (
-                            (
-                                driver.resolve_openneuro_trial_types
-                                or driver.resolve_bids_internal_events
-                            )
-                            and driver.dialog_count == 2
-                            and not driver.awaiting_label_field_refresh
-                        )
-                    )
-                ):
-                    if driver.phase == len(STEP_TITLES):
-                        assert driver.trace[-1] == "confirm and import"
-                        driver.trace[-1] = "confirm changed review"
-                        driver.phase = len(STEP_TITLES) - 1
-                    driver.dialog = modal
-                    driver.dialog_count += 1
-                    driver.fresh_review_count += 1
-                    driver.fresh_review_decisions.append(str(modal.decision))
-                    fresh_contract = modal._validation_review
-                    driver.fresh_review_action_items = [
-                        (item.issue, item.severity, item.target_step)
-                        for item in fresh_contract.action_items
-                    ]
-                    if driver.resolve_bbci_internal_events:
-                        driver.bbci_review_decisions.append(str(modal.decision))
-                        driver.bbci_fresh_action_items = list(
-                            driver.fresh_review_action_items
-                        )
-                        driver.trace.append("fresh BBCI review")
-                    elif (
-                        driver.resolve_bids_values
-                        or driver.resolve_openneuro_trial_types
-                    ):
-                        driver.trace.append("fresh BIDS review")
-                    else:
-                        driver.trace.append("fresh review")
-                else:
-                    _fail(
-                        "The acceptance flow unexpectedly opened a second wizard: "
-                        f"phase={driver.phase}; fresh_review_count="
-                        f"{driver.fresh_review_count}; expect_blocked="
-                        f"{driver.expect_blocked}; step="
-                        f"{modal.step_stack.currentIndex()}; dialog_count="
-                        f"{driver.dialog_count}.",
-                        modal,
-                    )
-                    return
-
-            if driver.phase >= len(STEP_TITLES):
-                return
-            _assert_step_surface(modal, driver.phase)
-            surface_key = (driver.dialog_count, driver.phase)
-            if driver.last_surface_key != surface_key:
-                driver.trace.append(STEP_TITLES[driver.phase])
-                driver.last_surface_key = surface_key
-
-            if driver.phase == 0:
-                driver.phase = 1
-                QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-
-            if driver.phase == 1:
-                driver.phase = 2
-                if driver.skip_labels or driver.restore_labels:
-                    if not modal.skip_labels_btn.isVisibleTo(modal):
-                        _fail(
-                            "Load Labels did not expose Continue without labels.", modal
-                        )
-                        return
-                    QTEST.mouseClick(
-                        modal.skip_labels_btn,
-                        Qt.MouseButton.LeftButton,
-                    )
-                    if not modal.get_result()["choices"].get("skip_labels"):
-                        _fail(
-                            "Continue without labels did not update wizard state.",
-                            modal,
-                        )
-                        return
-                    driver.trace.append("continue without labels")
-                    if driver.restore_labels:
-                        _assert_step_surface(modal, 2)
-                        QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
-                        _assert_step_surface(modal, 1)
-                        assert modal.skip_labels_btn.text() == "Use labels"
-                        QTEST.mouseClick(
-                            modal.skip_labels_btn, Qt.MouseButton.LeftButton
-                        )
-                        _assert_step_surface(modal, 1)
-                        assert not modal.get_result()["choices"].get("skip_labels")
-                        driver.trace.append("restore labels")
-                        QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                else:
-                    QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-
-            if driver.phase == 2:
-                _complete_required_metadata(modal)
-                driver.phase = 3
-                QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-
-            if driver.phase == 3:
-                _drive_match_labels(driver, modal)
-                return
-
-            if driver.expect_blocked:
-                if modal.apply_button.isEnabled():
-                    _fail(
-                        "Blocked BIDS review unexpectedly enabled Apply: "
-                        f"facts={modal._submission_facts()!r}, "
-                        f"choices={modal._edited_choices()!r}, "
-                        f"actions={modal.preview.get('action_items')!r}.",
-                        modal,
-                    )
-                    return
-                driver.blocked_reasons = [
-                    str(reason)
-                    for reason in modal.validation_decision.get("blocked_reasons", [])
-                ]
-                if not any("events.tsv" in reason for reason in driver.blocked_reasons):
-                    _fail(
-                        "Blocked BIDS review did not identify missing events.tsv: "
-                        f"{driver.blocked_reasons!r}",
-                        modal,
-                    )
-                    return
-                driver.trace.append("cancel blocked review")
-                driver.phase = 5
-                QTEST.mouseClick(modal.cancel_button, Qt.MouseButton.LeftButton)
-                return
-
-            if (
-                driver.revise_physionet_review
-                and driver.fresh_review_count == 1
-                and not driver.revised_physionet_review
-            ):
-                assert driver.runtime.get_view_publication().state.raw.count == 0
-                QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
-                assert modal.step_stack.currentIndex() == 3
-                table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
-                assert table is not None
-                selectors = [c for c in table.findChildren(QComboBox) if c.isEditable()]
-                assert [c.currentText() for c in selectors] == ["A", "B"]
-                for selector, name in zip(selectors, ("B", "A"), strict=True):
-                    editor = selector.lineEdit()
-                    assert editor is not None
-                    modal.scroll_area.ensureWidgetVisible(editor)
-                    _replace_line_edit_text(editor, name)
-                    QTEST.keyClick(editor, Qt.Key.Key_Tab)
-                driver.revised_physionet_review = True
-                driver.trace.append("revise reviewed internal classes to B/A")
-                QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-
-            if not modal.apply_button.isEnabled():
-                _fail(
-                    "Reviewed import did not enable Apply: "
-                    f"facts={modal._submission_facts()!r}, "
-                    f"decision={modal.validation_decision!r}.",
-                    modal,
-                )
-                return
-            if driver.fresh_review_count:
-                if driver.skip_labels:
-                    QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
-                    assert modal.step_stack.currentIndex() == 3
-                    assert modal.next_button.isEnabled()
-                    assert modal.next_button.text() == "Next: Review and Import"
-                    assert modal.get_result()["choices"]["skip_labels"]
-                    QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                    assert modal.step_stack.currentIndex() == 4
-                    driver.trace.append("return from no-label review without refresh")
-                if driver.resolve_bids_internal_events:
-                    capture_teacher_ui(modal, "bids-embedded-review.png")
-                if driver.resolve_physionet_internal_events:
-                    assert not modal.get_result()["choices"].get("run_event_mappings")
-                    capture_teacher_ui(modal, "physionet-shared-class-review.png")
-                if driver.runtime is not None:
-                    state_before_confirm = driver.runtime.get_view_publication().state
-                    driver.fresh_pre_confirm_state = (
-                        state_before_confirm.raw.count,
-                        state_before_confirm.interpretation.has_applied_interpretation,
-                    )
-                if driver.resolve_bbci_internal_events:
-                    driver.bbci_pre_confirm_state = driver.fresh_pre_confirm_state
-                if (
-                    driver.fresh_pre_confirm_state is not None
-                    and driver.fresh_pre_confirm_state != (0, False)
-                ):
-                    _fail(
-                        "Fresh Review mutated before Confirm: "
-                        f"{driver.fresh_pre_confirm_state!r}",
-                        modal,
-                    )
-                    return
-            driver.trace.append("confirm and import")
-            driver.phase = len(STEP_TITLES)
-            QTEST.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
-        except Exception as exc:
-            _fail(f"{type(exc).__name__}: {exc}", modal)
-
-    driver.timer.timeout.connect(_poll)
-    driver.timer.start()
-    return driver
+    assert modal.apply_button.isEnabled(), (
+        f"Reviewed import disabled Apply: facts={modal._submission_facts()!r}, "
+        f"decision={modal.validation_decision!r}"
+    )
+    if driver.fresh_review_count:
+        if driver.skip_labels:
+            QTEST.mouseClick(modal.back_button, Qt.MouseButton.LeftButton)
+            assert modal.step_stack.currentIndex() == 3
+            assert modal.next_button.isEnabled()
+            assert modal.next_button.text() == "Next: Review and Import"
+            assert modal.get_result()["choices"]["skip_labels"]
+            QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+            assert modal.step_stack.currentIndex() == 4
+            driver.trace.append("return from no-label review without refresh")
+        if driver.resolve_bids_internal_events:
+            capture_teacher_ui(modal, "bids-embedded-review.png")
+        if driver.resolve_physionet_internal_events:
+            assert not modal.get_result()["choices"].get("run_event_mappings")
+            capture_teacher_ui(modal, "physionet-shared-class-review.png")
+        if driver.runtime is not None:
+            state_before_confirm = driver.runtime.get_view_publication().state
+            driver.fresh_pre_confirm_state = (
+                state_before_confirm.raw.count,
+                state_before_confirm.interpretation.has_applied_interpretation,
+            )
+            assert driver.fresh_pre_confirm_state == (0, False), (
+                "Fresh Review mutated before Confirm"
+            )
+    driver.trace.append("confirm and import")
+    driver.phase = len(STEP_TITLES)
+    QTEST.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
 
 
 def _wait_for_applied_interpretation(
     qtbot: Any,
-    driver: _WizardDriver,
+    driver: _WizardDriver | P300BidsWizardDriver,
     runtime: Any,
     panel: DatasetPanel,
     *,
@@ -814,7 +678,8 @@ def _wait_for_applied_interpretation(
         )
     except QtBotTimeoutError:
         _fail_with_runtime_state(driver, panel, "apply timed out")
-    driver.timer.stop()
+    finally:
+        driver.timer.stop()
     assert driver.errors == []
     qtbot.waitUntil(
         lambda: application_command_registry().active_count(panel) == 0,
@@ -845,7 +710,8 @@ def _wait_for_blocked_cancel(
         )
     except QtBotTimeoutError:
         _fail_with_runtime_state(driver, panel, "blocked review cancel timed out")
-    driver.timer.stop()
+    finally:
+        driver.timer.stop()
     assert driver.errors == []
     qtbot.waitUntil(
         lambda: application_command_registry().active_count(panel) == 0,
@@ -854,7 +720,7 @@ def _wait_for_blocked_cancel(
 
 
 def _fail_with_runtime_state(
-    driver: _WizardDriver,
+    driver: _WizardDriver | P300BidsWizardDriver,
     panel: DatasetPanel,
     reason: str,
 ) -> None:
@@ -1008,11 +874,12 @@ def test_physionet_internal_classes_from_wizard_survive_epoch_and_recipe(
     )
     host, panel, runtime = _build_dataset_panel(qtbot)
     service = get_application_service(host.study)
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         resolve_physionet_internal_events=True,
         revise_physionet_review=revise_multiple,
         runtime=runtime,
     )
+    driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(
         qtbot, driver, runtime, panel, expected_rows=len(selected_files)
@@ -1150,10 +1017,11 @@ def test_bbci_subject_and_internal_event_review_republishes_safe_before_apply(
     assert before.raw.count == 0
     assert not before.interpretation.has_applied_interpretation
 
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         resolve_bbci_internal_events=True,
         runtime=runtime,
     )
+    driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(qtbot, driver, runtime, panel, timeout=60_000)
 
@@ -1163,9 +1031,10 @@ def test_bbci_subject_and_internal_event_review_republishes_safe_before_apply(
     assert driver.errors == []
     assert driver.dialog_count == 2
     assert driver.fresh_review_count == 1
-    assert driver.bbci_review_decisions == ["needs_confirmation", "safe"]
-    assert driver.bbci_fresh_action_items == []
-    assert driver.bbci_pre_confirm_state == (0, False)
+    assert driver.initial_decision == "needs_confirmation"
+    assert driver.fresh_review_decisions == ["safe"]
+    assert driver.fresh_review_action_items == []
+    assert driver.fresh_pre_confirm_state == (0, False)
     assert "fresh BBCI review" in driver.trace
     assert command_types.count(PreviewInterpretationCommand) == 1
     assert command_types.count(ValidateInterpretationCommand) == 1
@@ -1265,7 +1134,8 @@ def test_public_file_formats_run_five_steps_and_apply_without_labels(
     before = runtime.get_view_publication().state
     assert before.raw.count == 0
 
-    driver = _start_wizard_driver(skip_labels=True, runtime=runtime)
+    driver = _WizardDriver(skip_labels=True, runtime=runtime)
+    driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(qtbot, driver, runtime, panel)
 
@@ -1339,11 +1209,12 @@ def test_public_raw_folders_ignore_context_sidecars_and_apply_selected_eeg(
     )
     _host, panel, runtime = _build_dataset_panel(qtbot)
 
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         skip_labels=True,
         source_picker="folder",
         runtime=runtime,
     )
+    driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(
         qtbot,
@@ -1493,10 +1364,11 @@ def test_openneuro_p300_import_bids_trial_type_excludes_na_and_applies(
         ),
     )
     _host, panel, runtime = _build_dataset_panel(qtbot)
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         resolve_openneuro_trial_types=True,
         source_picker="folder",
     )
+    driver.start()
 
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(
@@ -1537,9 +1409,8 @@ def test_visible_bids_wizard_can_explicitly_import_without_labels(
         staticmethod(lambda _parent, _title, _directory, **_kwargs: str(source)),
     )
     host, panel, runtime = _build_dataset_panel(qtbot)
-    driver = _start_wizard_driver(
-        skip_labels=True, source_picker="folder", runtime=runtime
-    )
+    driver = _WizardDriver(skip_labels=True, source_picker="folder", runtime=runtime)
+    driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(qtbot, driver, runtime, panel)
 
@@ -1592,9 +1463,10 @@ def test_visible_bids_wizard_reviews_embedded_labels_with_or_without_sidecar(
         staticmethod(lambda *args, **kwargs: str(source)),
     )
     host, panel, runtime = _build_dataset_panel(qtbot)
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         source_picker="folder", resolve_bids_internal_events=True, runtime=runtime
     )
+    driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(qtbot, driver, runtime, panel)
     state = runtime.get_view_publication().state
@@ -1660,14 +1532,11 @@ def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     load_started, release_load, real_load_finished = _block_first_apply_raw_load(
         service
     )
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         resolve_bids_values=True,
         source_picker="folder",
     )
-
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(load_started.is_set, timeout=45_000)
-    driver.timer.stop()
+    driver.run_until_blocked(qtbot, panel, load_started)
 
     before = runtime.get_view_publication()
     review_before = runtime.get_interpretation_review()
@@ -1811,14 +1680,11 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     )
     host, panel, runtime = _build_dataset_panel(qtbot)
     service = get_application_service(host.study)
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         resolve_bids_values=True,
         source_picker="folder",
     )
-
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(revalidation_started.is_set, timeout=45_000)
-    driver.timer.stop()
+    driver.run_until_blocked(qtbot, panel, revalidation_started)
     publication_before = runtime.get_view_publication()
     assert driver.dialog is not None
     preview = driver.dialog.preview
@@ -1962,11 +1828,8 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     host, panel, runtime = _build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     before = runtime.get_view_publication()
-    driver = _start_wizard_driver(source_picker="folder")
-
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(metadata_read_started.is_set, timeout=45_000)
-    driver.timer.stop()
+    driver = _WizardDriver(source_picker="folder")
+    driver.run_until_blocked(qtbot, panel, metadata_read_started)
     loading = visible_modal_dialog()
     assert isinstance(loading, DataInterpretationLoadingDialog)
     operation_id = (
@@ -1997,10 +1860,11 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     assert host.study.loaded_data_list == []
     assert visible_modal_dialog() is None
 
-    retry_driver = _start_wizard_driver(
+    retry_driver = _WizardDriver(
         source_picker="folder",
         resolve_bids_values=True,
     )
+    retry_driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(
         qtbot,
@@ -2046,10 +1910,11 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
     before = runtime.get_view_publication().state
     before_non_interpretation_state = _non_interpretation_state(before)
 
-    blocked_driver = _start_wizard_driver(
+    blocked_driver = _WizardDriver(
         expect_blocked=True,
         source_picker="folder",
     )
+    blocked_driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_blocked_cancel(qtbot, blocked_driver, panel)
 
@@ -2068,12 +1933,13 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
     assert blocked_state.interpretation.has_applied_interpretation is False
     assert panel.table.rowCount() == 0
 
-    recovery_driver = _start_wizard_driver(
+    recovery_driver = _WizardDriver(
         resolve_bids_values=True,
         restore_labels=True,
         source_picker="folder",
         runtime=runtime,
     )
+    recovery_driver.start()
     QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
     _wait_for_applied_interpretation(qtbot, recovery_driver, runtime, panel)
 

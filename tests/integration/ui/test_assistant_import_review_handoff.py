@@ -107,8 +107,8 @@ def test_assistant_bids_handoff_completes_after_real_wizard_apply(
     from tests.integration.ui.test_data_import_wizard_real_fixture_acceptance import (
         PUBLIC_BIDS_ROOT,
         _require_manifest_group,
-        _start_wizard_driver,
         _wait_for_applied_interpretation,
+        _WizardDriver,
     )
 
     _require_manifest_group("mne-bids-tiny-eeg")
@@ -140,9 +140,10 @@ def test_assistant_bids_handoff_completes_after_real_wizard_apply(
         _deliver_resolution(resolution)
 
     controller.workflow_ui_handoff_requested.connect(_open_request)
-    driver = _start_wizard_driver(
+    driver = _WizardDriver(
         resolve_bids_values=True, source_picker="folder", runtime=runtime
     )
+    driver.start()
     try:
         acknowledgement = controller.execute_debug_tool(
             AssistantDebugToolRequest.from_params(

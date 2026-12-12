@@ -205,32 +205,53 @@ def complete_bbci_internal_event_choices(
         raise AssertionError("Complete BBCI Match Labels did not enable Next.")
 
 
+def choose_eeg_source(modal: EegSourceChooserDialog, source: str) -> None:
+    assert source in {"folder", "files"}
+    picker = (
+        modal.choose_folder_button if source == "folder" else modal.choose_files_button
+    )
+    QTest.mouseClick(picker, Qt.MouseButton.LeftButton)
+    button = modal.button_box.button(QDialogButtonBox.StandardButton.Ok)
+    assert button is not None and button.isEnabled(), (
+        "Import Data lost the selected EEG source"
+    )
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+
+def continue_bids_subjects(modal: BidsSubjectSelectionDialog, trace: list[str]) -> None:
+    selected = modal.get_result()
+    assert selected, "BIDS subject selection has no default subject"
+    button = modal.continue_button
+    assert button is not None and button.isEnabled(), (
+        "BIDS subject selection cannot continue"
+    )
+    trace.append("select BIDS subjects: " + ", ".join(selected))
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+
+def confirm_dataset_resources(modal: QMessageBox, trace: list[str]) -> None:
+    yes = modal.button(QMessageBox.StandardButton.Yes)
+    if modal.windowTitle() != "Dataset Resource Check" or yes is None:
+        raise AssertionError(
+            f"Unexpected message box: {modal.windowTitle()}: {modal.text()}"
+        )
+    trace.append("confirm resource check")
+    QTest.mouseClick(yes, Qt.MouseButton.LeftButton)
+
+
 @dataclass
 class SuggestedLabelWizardDriver:
-    """Drive the real suggested-label path for file or folder EEG sources.
-
-    This deliberately accepts the visible defaults instead of reconstructing
-    import choices.  It is shared by the external-label integration test and
-    the dev profiler so both exercise the same chooser, review, Apply, and
-    publication path.
-    """
+    """Accept visible file defaults. Unexpected prompts must fail the test."""
 
     modal_getter: Any
-    source_kind: str = "files"
     timer: QTimer = field(default_factory=QTimer)
     phase: int = 0
     errors: list[str] = field(default_factory=list)
     unexpected_messages: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
 
-    def start(self, interval_ms: int = 5) -> None:
-        if self.source_kind not in {"files", "folder"}:
-            raise ValueError(f"Unsupported EEG source kind: {self.source_kind!r}")
-        self.timer.setInterval(interval_ms)
+    def start(self) -> None:
         self.timer.timeout.connect(self._poll)
-        self.timer.start()
+        self.timer.start(5)
 
     def stop(self) -> None:
         self.timer.stop()
@@ -245,22 +266,7 @@ class SuggestedLabelWizardDriver:
         modal = self.modal_getter()
         try:
             if isinstance(modal, EegSourceChooserDialog):
-                button = (
-                    modal.choose_files_button
-                    if self.source_kind == "files"
-                    else modal.choose_folder_button
-                )
-                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
-                continue_button = modal.button_box.button(
-                    QDialogButtonBox.StandardButton.Ok
-                )
-                if continue_button is None or not continue_button.isEnabled():
-                    self._fail(
-                        "Import Data did not retain the selected EEG source.", modal
-                    )
-                    return
-                self.chooser_accepted_at = time.perf_counter()
-                QTest.mouseClick(continue_button, Qt.MouseButton.LeftButton)
+                choose_eeg_source(modal, "files")
                 return
             if isinstance(modal, QMessageBox):
                 self.unexpected_messages.append(
@@ -270,8 +276,6 @@ class SuggestedLabelWizardDriver:
                 return
             if not isinstance(modal, DataInterpretationPreviewDialog):
                 return
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
             if self.phase < 4:
                 if modal.step_stack.currentIndex() != self.phase:
                     return
@@ -299,7 +303,6 @@ class SuggestedLabelWizardDriver:
                     modal,
                 )
                 return
-            self.apply_clicked_at = time.perf_counter()
             self.phase = 5
             QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
         except Exception as exc:
@@ -391,19 +394,15 @@ class P300BidsWizardDriver:
     phase: int = 0
     errors: list[str] = field(default_factory=list)
     trace: list[str] = field(default_factory=list)
-    chooser_accepted_at: float | None = None
-    wizard_ready_at: float | None = None
-    apply_clicked_at: float | None = None
     dialog: DataInterpretationPreviewDialog | None = None
     fresh_review_count: int = 0
     max_heartbeat_gap_seconds: float = 0.0
     max_heartbeat_gap_context: str = "P300 shared modal driver"
     last_heartbeat_at: float = field(default_factory=time.monotonic)
 
-    def start(self, interval_ms: int = 20) -> None:
-        self.timer.setInterval(interval_ms)
+    def start(self) -> None:
         self.timer.timeout.connect(self._poll)
-        self.timer.start()
+        self.timer.start(20)
 
     def stop(self) -> None:
         self.timer.stop()
@@ -424,48 +423,16 @@ class P300BidsWizardDriver:
         modal = self.modal_getter()
         try:
             if isinstance(modal, EegSourceChooserDialog):
-                QTest.mouseClick(modal.choose_folder_button, Qt.MouseButton.LeftButton)
-                continue_button = modal.button_box.button(
-                    QDialogButtonBox.StandardButton.Ok
-                )
-                if continue_button is None or not continue_button.isEnabled():
-                    self._fail(
-                        "Import Data did not retain the selected P300 BIDS root.", modal
-                    )
-                    return
-                self.chooser_accepted_at = time.perf_counter()
-                QTest.mouseClick(continue_button, Qt.MouseButton.LeftButton)
+                choose_eeg_source(modal, "folder")
                 return
             if isinstance(modal, BidsSubjectSelectionDialog):
-                selected = modal.get_result()
-                if (
-                    not selected
-                    or modal.continue_button is None
-                    or not modal.continue_button.isEnabled()
-                ):
-                    self._fail("P300 BIDS subject selection cannot continue.", modal)
-                    return
-                self.trace.append("select BIDS subjects: " + ", ".join(selected))
-                QTest.mouseClick(modal.continue_button, Qt.MouseButton.LeftButton)
+                continue_bids_subjects(modal, self.trace)
                 return
             if isinstance(modal, QMessageBox):
-                yes_button = modal.button(QMessageBox.StandardButton.Yes)
-                if (
-                    modal.windowTitle() != "Dataset Resource Check"
-                    or yes_button is None
-                ):
-                    self._fail(
-                        f"Unexpected message box: {modal.windowTitle()}: {modal.text()}",
-                        modal,
-                    )
-                    return
-                self.trace.append("confirm resource check")
-                QTest.mouseClick(yes_button, Qt.MouseButton.LeftButton)
+                confirm_dataset_resources(modal, self.trace)
                 return
             if not isinstance(modal, DataInterpretationPreviewDialog):
                 return
-            if self.wizard_ready_at is None:
-                self.wizard_ready_at = time.perf_counter()
             if self.dialog is None:
                 self.dialog = modal
             elif modal is not self.dialog:
@@ -477,28 +444,19 @@ class P300BidsWizardDriver:
                 self.dialog = modal
                 self.fresh_review_count = 1
                 self.trace.append("fresh BIDS review")
-            if self.phase == 0:
-                self.trace.append("Choose EEG Data")
-                self.phase = 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 1:
-                self.trace.append("Load Labels")
-                self.phase = 2
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 2:
-                self.trace.append("Review Metadata")
-                complete_required_metadata(modal)
-                self.phase = 3
+            if self.phase < 3:
+                self.trace.append(
+                    ("Choose EEG Data", "Load Labels", "Review Metadata")[self.phase]
+                )
+                if self.phase == 2:
+                    complete_required_metadata(modal)
+                self.phase += 1
                 QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
                 return
             if self.phase == 3:
-                if modal.rule_label_field_combo.currentData() != "value":
-                    self._fail(
-                        "OpenNeuro value is not the recommended label field.", modal
-                    )
-                    return
+                assert modal.rule_label_field_combo.currentData() == "value", (
+                    "OpenNeuro value is not the recommended label field."
+                )
                 self.trace.append("Match Labels")
                 self.trace.append("accept recommended label field value")
                 QTest.mouseClick(
@@ -512,15 +470,12 @@ class P300BidsWizardDriver:
                 QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
                 return
             if self.phase == 4:
-                if not modal.apply_button.isEnabled():
-                    self._fail(
-                        "Reviewed OpenNeuro P300 import did not enable Apply.", modal
-                    )
-                    return
+                assert modal.apply_button.isEnabled(), (
+                    "Reviewed OpenNeuro P300 import did not enable Apply."
+                )
                 self.trace.append("Review and Import")
                 self.trace.append("confirm and import")
                 capture_teacher_ui(modal, "openneuro-review-and-import.png")
-                self.apply_clicked_at = time.perf_counter()
                 self.phase = 5
                 QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
         except Exception as exc:
