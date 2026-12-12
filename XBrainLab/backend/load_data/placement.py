@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from XBrainLab.backend.event_semantics import event_code_sort_key
 
+from .choices import carrier_targets, target_event_codes
 from .pairing import reviewed_target_paths
 from .path_identity import bind_file_choices, path_basename, resolved_path_identity
 
@@ -107,7 +107,9 @@ def _eeg_event_order_review(
     scanned_files: list[str],
 ) -> dict[str, Any]:
     label_rows = _positive_int(carrier.get("label_row_count"))
-    target_codes = _target_event_codes(carrier)
+    target_codes = target_event_codes(
+        carrier.get("selected_target_event_codes"), carrier.get("selected_anchor")
+    )
     review = _base_review("eeg_event", carrier)
     review["target_event"] = target_codes[0] if target_codes else ""
     review["target_events"] = target_codes
@@ -294,27 +296,6 @@ def _eeg_event_order_review(
         }
     )
     return review
-
-
-def _target_event_codes(carrier: dict[str, Any]) -> list[str]:
-    result: list[str] = []
-    raw_codes = carrier.get("selected_target_event_codes")
-    if isinstance(raw_codes, str):
-        values: Iterable[Any] = raw_codes.split(",")
-    elif isinstance(raw_codes, (list, tuple, set)):
-        values = raw_codes
-    else:
-        values = []
-    for value in values:
-        text = str(value).strip()
-        if text and text not in result:
-            result.append(text)
-    if result:
-        return result
-    target = str(carrier.get("selected_anchor") or "").strip()
-    if target and target != "trial order":
-        return [target]
-    return []
 
 
 def _time_field_review(carrier: dict[str, Any]) -> dict[str, Any]:
@@ -864,18 +845,11 @@ def _event_count_for_unscoped_carrier(
 
 
 def _selected_target_file_identities(carrier: dict[str, Any]) -> list[str]:
-    raw_targets = carrier.get("selected_target_files")
-    if isinstance(raw_targets, str):
-        values: Iterable[Any] = raw_targets.split(",")
-    elif isinstance(raw_targets, (list, tuple, set)):
-        values = raw_targets
-    else:
-        values = []
-    targets = [text for value in values if (text := str(value).strip())]
+    targets = carrier_targets(carrier.get("selected_target_files"))
     explicit = str(carrier.get("selected_target_file") or "").strip()
-    if explicit:
+    if explicit and explicit not in targets:
         targets.append(explicit)
-    return list(dict.fromkeys(targets))
+    return targets
 
 
 def event_counts_for_recordings(

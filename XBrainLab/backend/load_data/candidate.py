@@ -24,7 +24,12 @@ from .bids_resources import (
     bids_events_json_resource_paths,
 )
 from .brainvision_preflight import brainvision_parser_dependencies
-from .choices import nested_string_mapping, selected_event_roles, string_mapping
+from .choices import (
+    choice_strings,
+    nested_string_mapping,
+    selected_event_roles,
+    string_mapping,
+)
 from .content_identity import build_review_content_identity
 from .eeglab_set_preflight import eeglab_external_data_dependency
 from .event_values import derive_class_views
@@ -189,7 +194,7 @@ def resolve_interpretation_resource_scope(
     eeg_dependencies_by_file = _eeg_dependencies_by_file(materializable_files)
     active_label_carriers = (
         _exclude_paths(
-            scan.label_carriers, _string_list(choices.get("excluded_label_carriers"))
+            scan.label_carriers, choice_strings(choices.get("excluded_label_carriers"))
         )
         if _label_mode(choices) == "external"
         else []
@@ -292,7 +297,7 @@ def build_interpretation_candidate(
     confirmation_items: list[str] = []
     label_mode = _label_mode(choices)
     carrier_remap = string_mapping(choices.get("label_carrier_remap"))
-    required_carriers = _string_list(choices.get("required_label_carriers"))
+    required_carriers = choice_strings(choices.get("required_label_carriers"))
     known_eeg_files = list(selection) or scan.eeg_files
     # Reuse the admitted matches, including failed remaps before deduplication.
     eeg_matches = resource_scope.eeg_matches
@@ -782,8 +787,8 @@ def _internal_event_selection(
     candidates = internal_event_preview.get(
         "candidate_label_events"
     ) or internal_event_preview.get("candidate_events")
-    selected = _string_list(explicit.get("label_event_codes"))
-    not_label = _string_list(explicit.get("not_label_event_codes"))
+    selected = choice_strings(explicit.get("label_event_codes"))
+    not_label = choice_strings(explicit.get("not_label_event_codes"))
     class_map = string_mapping(explicit.get("class_map"))
     if "label_event_codes" not in explicit:
         selected = _internal_event_codes(candidates)
@@ -793,23 +798,24 @@ def _internal_event_selection(
             or internal_event_preview.get("non_label_events")
             or internal_event_preview.get("excluded_events")
         )
+    # Preserve review order when roles move a code between buckets.
+    labels = dict.fromkeys(selected)
+    excluded = dict.fromkeys(not_label)
     for code, role in event_roles.items():
         normalized_role = str(role).strip().lower()
         code_text = str(code).strip()
         if not code_text:
             continue
         if normalized_role == "class label":
-            if code_text not in selected:
-                selected.append(code_text)
-            not_label = [item for item in not_label if item != code_text]
+            labels[code_text] = None
+            excluded.pop(code_text, None)
         elif normalized_role == "not a label":
-            if code_text not in not_label:
-                not_label.append(code_text)
-            selected = [item for item in selected if item != code_text]
+            excluded[code_text] = None
+            labels.pop(code_text, None)
     if "class_map" not in explicit:
         class_map = _class_map_from_internal_event_rows(candidates)
-    selected = sorted_event_codes(selected)
-    not_label = [item for item in not_label if item not in selected]
+    selected = sorted_event_codes(labels)
+    not_label = [item for item in excluded if item not in labels]
     event_counts = _internal_event_counts(internal_event_preview)
     result: dict[str, Any] = {
         "label_event_codes": selected,
@@ -842,8 +848,8 @@ def _internal_event_selection_is_complete(
         _internal_event_codes(internal_event_preview.get("candidate_label_events"))
         + _internal_event_codes(internal_event_preview.get("not_used_events"))
     )
-    selected = set(_string_list(explicit_selection.get("label_event_codes")))
-    not_selected = set(_string_list(explicit_selection.get("not_label_event_codes")))
+    selected = set(choice_strings(explicit_selection.get("label_event_codes")))
+    not_selected = set(choice_strings(explicit_selection.get("not_label_event_codes")))
     if (
         not observed
         or bool(selected & not_selected)
@@ -1071,17 +1077,6 @@ def _mapped_path(path: str, remap: dict[str, str], *, known_paths: list[str]) ->
     return text
 
 
-def _string_list(payload: Any) -> list[str]:
-    if not isinstance(payload, list):
-        return []
-    result: list[str] = []
-    for item in payload:
-        text = str(item).strip()
-        if text and text not in result:
-            result.append(text)
-    return result
-
-
 def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:
     traces: list[str] = []
     mode = _label_mode(choices)
@@ -1095,14 +1090,14 @@ def _choice_recipe_trace(choices: dict[str, Any]) -> list[str]:
         traces.append("choices:event_roles")
     if mode == "external" and (
         _normalize_label_carrier_choices(choices.get("label_carrier_choices"))
-        or _string_list(choices.get("required_label_carriers"))
+        or choice_strings(choices.get("required_label_carriers"))
     ):
         traces.append("choices:label_carriers")
     if not skip_labels and str(choices.get("label_carrier") or "").strip():
         traces.append("choices:label_carrier")
-    if not skip_labels and _string_list(choices.get("label_sources")):
+    if not skip_labels and choice_strings(choices.get("label_sources")):
         traces.append("choices:label_sources")
-    if not skip_labels and _string_list(choices.get("excluded_label_carriers")):
+    if not skip_labels and choice_strings(choices.get("excluded_label_carriers")):
         traces.append("choices:excluded_label_carriers")
     if skip_labels:
         traces.append("choices:skip_labels")

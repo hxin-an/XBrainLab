@@ -9,6 +9,7 @@ from typing import Any
 
 from XBrainLab.backend.application.errors import PreconditionError
 
+from .choices import choice_strings
 from .content_identity import assert_review_content_unchanged
 from .path_identity import (
     ScanPathMatch,
@@ -248,8 +249,8 @@ def _build_action_items(candidate: Any) -> list[dict[str, str]]:
     skip_labels = bool(isinstance(choices, dict) and choices.get("skip_labels"))
     event_value_items = _event_value_decision_action_items(candidate)
     items.extend(event_value_items)
-    blocked_reasons = _unique_strings(getattr(candidate, "blocked_reasons", []))
-    confirmation_items = _unique_strings(getattr(candidate, "confirmation_items", []))
+    blocked_reasons = choice_strings(getattr(candidate, "blocked_reasons", []))
+    confirmation_items = choice_strings(getattr(candidate, "confirmation_items", []))
     if event_value_items:
         blocked_reasons = [
             reason
@@ -290,7 +291,7 @@ def _build_action_items(candidate: Any) -> list[dict[str, str]]:
                 target_step=target_step_for_interpretation_text(warning),
                 severity="warning",
             )
-            for warning in _unique_strings(getattr(candidate, "warnings", []))
+            for warning in choice_strings(getattr(candidate, "warnings", []))
         ]
     )
 
@@ -412,7 +413,7 @@ def _event_value_decision_action_items(candidate: Any) -> list[dict[str, str]]:
     for plan in plans:
         if not isinstance(plan, dict):
             continue
-        unresolved = _unique_strings(plan.get("unresolved_values", []))
+        unresolved = choice_strings(plan.get("unresolved_values", []))
         if not unresolved:
             continue
         carrier_name = str(
@@ -504,17 +505,6 @@ def target_step_for_interpretation_text(text: str) -> str:
     ):
         return "Review Metadata"
     return "Review and Import"
-
-
-def _unique_strings(values: Any) -> list[str]:
-    if not isinstance(values, list):
-        return []
-    result: list[str] = []
-    for value in values:
-        text = str(value).strip()
-        if text and text not in result:
-            result.append(text)
-    return result
 
 
 def _dedupe_action_items(items: list[dict[str, str]]) -> list[dict[str, str]]:

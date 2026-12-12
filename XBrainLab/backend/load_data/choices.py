@@ -19,6 +19,32 @@ CARRIER_CHOICE_FIELDS = {
 }
 
 
+def choice_strings(values: Any) -> list[str]:
+    """Keep the first occurrence of each nonblank entry in a saved list."""
+    if not isinstance(values, list):
+        return []
+    entries = (str(item).strip() for item in values)
+    return list(dict.fromkeys(entry for entry in entries if entry))
+
+
+def carrier_targets(values: Any) -> list[str]:
+    """Carrier targets also accept comma-separated text and legacy sequences."""
+    if isinstance(values, str):
+        values = values.split(",")
+    elif isinstance(values, (tuple, set)):
+        values = list(values)
+    return choice_strings(values)
+
+
+def target_event_codes(values: Any, anchor: Any) -> list[str]:
+    """A named EEG anchor is the fallback only when no codes were chosen."""
+    codes = carrier_targets(values)
+    if codes:
+        return codes
+    name = str(anchor or "").strip()
+    return [name] if name and name != "trial order" else []
+
+
 def selected_event_roles(selection: dict[str, Any]) -> dict[str, str]:
     """Translate the complete reviewed event buckets into command roles."""
     return {
