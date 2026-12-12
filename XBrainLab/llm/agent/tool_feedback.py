@@ -8,6 +8,7 @@ import unicodedata
 from typing import Any
 
 from XBrainLab.llm.tools.result_contract import (
+    PublicSafeResultProjection,
     ToolCommandResult,
     UiRequest,
     UiRequestKind,
@@ -46,6 +47,18 @@ def _require_exact_optional_feedback_text(
     return _require_exact_feedback_text(value, field_name=field_name)
 
 
+def _project_tool_feedback(result: ToolCommandResult) -> PublicSafeResultProjection:
+    """Apply the same redaction and size budget to chat and the internal trace."""
+    return public_safe_result_projection(
+        message=result.message,
+        blocked_reason=result.blocked_reason,
+        raw_result=result.raw_result,
+        state=result.state,
+        capability=result.capability,
+        diagnostics=result.diagnostics,
+    )
+
+
 def summarize_tool_result(
     command_name: str,
     success: bool,
@@ -61,22 +74,14 @@ def summarize_tool_result(
             return "I opened the requested workspace panel."
         return "The app needs input before this action can continue."
 
-    projection = public_safe_result_projection(
-        message=result.message,
-        blocked_reason=result.blocked_reason,
-        raw_result=result.raw_result,
-        state=result.state,
-        capability=result.capability,
-        diagnostics=result.diagnostics,
-    )
-    message = projection.message
+    projection = _project_tool_feedback(result)
     result_tool_name = _require_exact_feedback_text(
         result.tool_name,
         field_name="Tool result name",
     )
     tool_name = result_tool_name or command_name
     label = tool_action_label(tool_name)
-    text = message.strip()
+    text = projection.message.strip()
 
     if not success:
         reason = (projection.blocked_reason or projection.message or "").strip()
@@ -226,14 +231,7 @@ def compact_tool_payload(result: ToolCommandResult) -> dict[str, Any]:
         result.command_name,
         field_name="Tool result command name",
     )
-    projection = public_safe_result_projection(
-        message=result.message,
-        blocked_reason=result.blocked_reason,
-        raw_result=result.raw_result,
-        state=result.state,
-        capability=result.capability,
-        diagnostics=result.diagnostics,
-    )
+    projection = _project_tool_feedback(result)
     payload: dict[str, Any] = {
         "ok": result.ok,
         "tool_name": tool_name,

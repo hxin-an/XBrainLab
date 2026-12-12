@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -49,10 +48,16 @@ class _StreamingEngine:
     ) -> None:
         self._chunks = chunks
         self._error = error
-        self.config = SimpleNamespace(timeout=1)
+        self.config = LLMConfig(timeout=1, device="cpu")
         self.active_backend = self
+        self.close_calls = 0
         self.restart_required = False
         self.requests: list[tuple[list[dict[str, object]], object]] = []
+
+    def close(self, *, wait_timeout: float = 5.0) -> bool:
+        del wait_timeout
+        self.close_calls += 1
+        return True
 
     def generate_stream(self, messages, *, profile):
         self.requests.append((messages, profile))
@@ -261,8 +266,14 @@ def owned_worker(qtbot):
 
 class TestInitializeAgent:
     def test_noop_if_already_initialized(self, worker):
-        worker.engine = MagicMock()
-        worker.initialize_agent(_launch_spec())
+        spec = _launch_spec()
+        engine = _OwnedProcessEngine(spec.build_config())
+        engine.load_model()
+        worker.engine = engine
+        worker.initialize_agent(spec)
+        assert worker.engine is engine
+        assert engine.load_calls == 1
+        assert engine.close_calls == 0
         worker.log.emit.assert_not_called()
 
     def test_loads_model(self, owned_worker, qtbot):
@@ -352,7 +363,13 @@ class TestInitializeAgent:
             side_effect=RuntimeError("boom"),
         ):
             worker.initialize_agent(_launch_spec())
-            worker.error.emit.assert_called_once()
+
+        assert worker.engine is None
+        assert worker.runtime_load_thread is None
+        snapshot = worker.runtime_snapshot_changed.emit.call_args.args[0]
+        assert snapshot.phase is AssistantRuntimePhase.FAILED
+        assert "boom" not in snapshot.error
+        worker.error.emit.assert_called_once()
 
     def test_load_failure_releases_engine_and_retry_can_succeed(
         self, owned_worker, qtbot
@@ -431,6 +448,9 @@ class TestGenerateFromMessages:
         worker.initialize_agent = MagicMock()
         worker.generate_from_messages(_request())
         worker.initialize_agent.assert_called_once_with(spec)
+        worker.generation_error.emit.assert_called_once()
+        assert worker.generation_error.emit.call_args.args[0] == 1
+        assert worker.generation_thread is None
 
     def test_dispatch_and_stream_keep_request_id_without_logging_prompt(self, qtbot):
         from XBrainLab.backend.utils.logger import logger
@@ -648,110 +668,53 @@ class TestGenerateFromMessages:
         assert "still stopping" in message.lower()
         worker.generation_finished.emit.assert_not_called()
 
-    def test_syncs_generation_settings_without_runtime_switch(self, worker):
-        active_model = "microsoft/Phi-4-mini-instruct"
-        engine = MagicMock()
-        engine.config = MagicMock()
-        engine.config.inference_mode = "local"
-        engine.config.active_mode = "local"
-        engine.config.model_name = active_model
-        engine.config.timeout = 60
-        worker.engine = engine
-
-        fresh = LLMConfig()
-        fresh.inference_mode = "gemini"
-        fresh.active_mode = "gemini"
-        fresh.model_name = LLMConfig.default_local_model_id()
-        fresh.temperature = 1.25
-
-        with (
-            patch("XBrainLab.llm.agent.worker.GenerationThread"),
-            patch("XBrainLab.llm.agent.worker.QTimer"),
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=fresh,
-            ),
-        ):
-            worker.generate_from_messages(_request("test"))
-            engine.close.assert_not_called()
-            assert engine.config.model_name == active_model
-            assert engine.config.inference_mode == "local"
-            assert engine.config.temperature == 1.25
-
-    def test_model_id_change_in_settings_does_not_reload_backend(self, worker):
-        active_model = "microsoft/Phi-4-mini-instruct"
-        engine = MagicMock()
-        engine.config = MagicMock()
-        engine.config.inference_mode = "local"
-        engine.config.active_mode = "local"
-        engine.config.model_name = active_model
-        engine.config.timeout = 60
-        stale_backend = object()
-        engine.active_backend = stale_backend
-        worker.engine = engine
-
-        fresh = LLMConfig()
-        fresh.inference_mode = "local"
-        fresh.active_mode = "local"
-        fresh.model_name = "microsoft/Phi-3.5-mini-instruct"
-        fresh.timeout = 60
-
-        with (
-            patch("XBrainLab.llm.agent.worker.GenerationThread"),
-            patch("XBrainLab.llm.agent.worker.QTimer"),
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=fresh,
-            ),
-        ):
-            worker.generate_from_messages(_request("test"))
-
-        engine.close.assert_not_called()
-        assert engine.config.model_name == active_model
-        assert engine.active_backend is stale_backend
-
-    def test_backend_fields_in_settings_do_not_change_active_selection(
-        self,
-        worker,
+    @pytest.mark.parametrize(
+        ("saved_mode", "saved_model"),
+        [
+            ("gemini", LLMConfig.default_local_model_id()),
+            ("local", "microsoft/Phi-3.5-mini-instruct"),
+            ("gemini", "microsoft/Phi-3.5-mini-instruct"),
+        ],
+    )
+    def test_syncs_generation_settings_without_runtime_switch(
+        self, qtbot, saved_mode, saved_model
     ):
+        from XBrainLab.llm.agent.worker import AgentWorker
+
         active_model = "microsoft/Phi-4-mini-instruct"
-        engine = MagicMock()
-        engine.config = MagicMock()
-        engine.config.inference_mode = "local"
-        engine.config.active_mode = "local"
+        engine = _StreamingEngine(("reply",))
         engine.config.model_name = active_model
-        engine.config.timeout = 60
-        stale_backend = object()
-        engine.active_backend = stale_backend
-        worker.engine = engine
+        engine.config.temperature = 0.5
+        fresh = LLMConfig(device="cpu", model_name=saved_model, temperature=1.25)
+        # Simulate legacy settings after the constructor normalizes the mode.
+        fresh.inference_mode = fresh.active_mode = saved_mode
+        worker = AgentWorker(generation_config_loader=lambda: fresh)
+        worker.engine = engine  # type: ignore[assignment]
+        completed = []
+        worker.generation_finished.connect(
+            lambda uid, tools: completed.append((uid, tools))
+        )
+        request = _request("test", generation_id=31)
 
-        fresh = LLMConfig()
-        fresh.inference_mode = "gemini"
-        fresh.active_mode = "gemini"
-        fresh.model_name = "microsoft/Phi-3.5-mini-instruct"
-        fresh.timeout = 60
-        with (
-            patch("XBrainLab.llm.agent.worker.GenerationThread"),
-            patch("XBrainLab.llm.agent.worker.QTimer"),
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=fresh,
-            ),
-        ):
-            worker.generate_from_messages(_request("test"))
+        worker.generate_from_messages(request)
+        qtbot.waitUntil(lambda: worker.generation_thread is None, timeout=2_000)
 
-        engine.close.assert_not_called()
+        assert completed == [(31, [])]
+        assert engine.requests == [
+            (request.to_model_messages(), request.generation_profile)
+        ]
+        assert engine.close_calls == 0
+        assert worker.engine is engine
+        assert engine.active_backend is engine
         assert engine.config.inference_mode == "local"
         assert engine.config.active_mode == "local"
         assert engine.config.model_name == active_model
-        assert engine.active_backend is stale_backend
+        assert engine.config.temperature == 1.25
 
     def test_fails_closed_when_generation_settings_reload_fails(self, worker):
         engine = MagicMock()
-        engine.config = MagicMock()
-        engine.config.inference_mode = "local"
-        engine.config.active_mode = "local"
-        engine.config.timeout = 60
+        config = LLMConfig(device="cpu", timeout=60)
+        engine.config = config
         worker.engine = engine
 
         with (
@@ -764,7 +727,8 @@ class TestGenerateFromMessages:
         ):
             worker.generate_from_messages(_request("test", generation_id=31))
 
-        assert worker.engine.config is engine.config
+        assert worker.engine is engine
+        assert engine.config is config
         worker.error.emit.assert_not_called()
         worker.generation_error.emit.assert_called_once_with(
             31,
@@ -856,20 +820,6 @@ class TestOnGenerationFinished:
         worker.generation_error.emit.assert_not_called()
         assert worker._active_generation_id is None
 
-    def test_ignored_after_timeout(self, worker):
-        worker._is_timed_out = True
-        worker._active_generation_id = 52
-        worker._on_generation_finished(52)
-        worker.generation_finished.emit.assert_not_called()
-
-    def test_ignores_stale_generation_id(self, worker):
-        worker._active_generation_id = 53
-
-        worker._on_generation_finished(54)
-
-        worker.generation_finished.emit.assert_not_called()
-        assert worker._active_generation_id == 53
-
 
 class TestOnGenerationError:
     def test_normal(self, worker):
@@ -882,21 +832,25 @@ class TestOnGenerationError:
         worker.error.emit.assert_not_called()
         assert worker._active_generation_id is None
 
-    def test_ignored_after_timeout(self, worker):
-        worker._is_timed_out = True
-        worker._active_generation_id = 62
-        worker._on_generation_error(62, "oops")
-        worker.generation_error.emit.assert_not_called()
-        worker.error.emit.assert_not_called()
 
-    def test_ignores_stale_generation_id(self, worker):
-        worker._active_generation_id = 63
+@pytest.mark.parametrize("outcome", ["success", "error"])
+@pytest.mark.parametrize("timed_out", [True, False], ids=["timeout", "stale_id"])
+def test_late_generation_terminal_preserves_active_request(worker, outcome, timed_out):
+    worker._active_generation_id = 62
+    worker._is_timed_out = timed_out
+    worker.timeout_timer = MagicMock()
+    terminal_id = 62 if timed_out else 61
 
-        worker._on_generation_error(64, "oops")
+    if outcome == "success":
+        worker._on_generation_finished(terminal_id)
+    else:
+        worker._on_generation_error(terminal_id, "oops")
 
-        worker.generation_error.emit.assert_not_called()
-        worker.error.emit.assert_not_called()
-        assert worker._active_generation_id == 63
+    assert worker._active_generation_id == 62
+    worker.timeout_timer.stop.assert_not_called()
+    worker.generation_finished.emit.assert_not_called()
+    worker.generation_error.emit.assert_not_called()
+    worker.error.emit.assert_not_called()
 
 
 class TestReinitializeAgent:

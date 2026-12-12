@@ -24,6 +24,7 @@ from PyQt6.QtCore import (
     pyqtSlot,
 )
 from PyQt6.QtWidgets import (
+    QDockWidget,
     QMainWindow,
 )
 
@@ -2198,34 +2199,6 @@ class TestAgentManagerMethods:
         assert presentation.primary_status
         assert presentation.step
 
-    def test_typed_workflow_handoff_does_not_publish_manager_owned_activity(
-        self,
-        agent_mgr,
-    ):
-        agent_mgr.chat_panel = MagicMock()
-        request = WorkflowUiHandoffRequest.for_decision(
-            "create_epoch",
-            tool_name="create_epochs",
-            decision_fields=("epoch_window", "target_event"),
-        )
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock(
-            return_value=_handoff_resolution(
-                request,
-                WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
-            )
-        )
-        _publish_waiting_handoff_activity(agent_mgr, request)
-
-        agent_mgr.handle_workflow_ui_handoff(request)
-
-        agent_mgr.chat_panel.show_notice.assert_not_called()
-        agent_mgr._assistant_runtime.resolve_ui_handoff.assert_called_once_with(
-            _handoff_resolution(
-                request,
-                WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
-            )
-        )
-
     def test_saliency_action_handoff_accepts_matching_running_command_activity(
         self,
         agent_mgr,
@@ -2274,34 +2247,46 @@ class TestAgentManagerMethods:
         agent_mgr._open_assistant_panel_target.assert_called_once_with(
             AssistantPanelTarget.TRAINING
         )
+        agent_mgr.chat_panel.set_turn_activity.assert_not_called()
+        agent_mgr.chat_panel.show_notice.assert_not_called()
 
     @pytest.mark.parametrize(
-        "status",
+        ("status", "fields"),
         [
-            WorkflowUiHandoffResolutionStatus.COMPLETED,
-            WorkflowUiHandoffResolutionStatus.CANCELLED,
-            WorkflowUiHandoffResolutionStatus.BLOCKED,
-            WorkflowUiHandoffResolutionStatus.UNAVAILABLE,
-            WorkflowUiHandoffResolutionStatus.FAILED,
-            WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
+            (WorkflowUiHandoffResolutionStatus.COMPLETED, ()),
+            (WorkflowUiHandoffResolutionStatus.CANCELLED, ()),
+            (WorkflowUiHandoffResolutionStatus.BLOCKED, ()),
+            (WorkflowUiHandoffResolutionStatus.UNAVAILABLE, ()),
+            (WorkflowUiHandoffResolutionStatus.FAILED, ()),
+            (WorkflowUiHandoffResolutionStatus.COMMAND_PENDING, ()),
+            (
+                WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
+                ("epoch_window", "target_event"),
+            ),
         ],
     )
     def test_typed_handoff_outcome_resolves_controller_lifecycle_once(
-        self,
-        agent_mgr,
-        status,
+        self, agent_mgr, status, fields
     ):
         agent_mgr.chat_panel = MagicMock()
         request = WorkflowUiHandoffRequest.for_decision("create_epoch")
+        if fields:
+            request = WorkflowUiHandoffRequest.for_decision(
+                "create_epoch", tool_name="create_epochs", decision_fields=fields
+            )
         resolution = _handoff_resolution(request, status)
         agent_mgr._workflow_ui_handoff_host.open = MagicMock(return_value=resolution)
         _publish_waiting_handoff_activity(agent_mgr, request)
+        agent_mgr.chat_panel.set_turn_activity.reset_mock()
 
         agent_mgr.handle_workflow_ui_handoff(request)
 
         agent_mgr._assistant_runtime.resolve_ui_handoff.assert_called_once_with(
             resolution
         )
+        if status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING:
+            agent_mgr.chat_panel.show_notice.assert_not_called()
+            agent_mgr.chat_panel.set_turn_activity.assert_not_called()
 
     def test_async_handoff_terminal_callback_is_forwarded_after_pending_ack(
         self,
@@ -2544,6 +2529,7 @@ class TestAgentManagerMethods:
         agent_mgr._assistant_runtime.resolve_ui_handoff.assert_not_called()
 
     def test_mismatched_handoff_resolution_is_not_forwarded(self, agent_mgr):
+        agent_mgr.chat_panel = MagicMock()
         request = WorkflowUiHandoffRequest.for_decision("create_epoch")
         stale_request = WorkflowUiHandoffRequest.for_decision("create_epoch")
         agent_mgr._workflow_ui_handoff_host.open = MagicMock(
@@ -2556,18 +2542,30 @@ class TestAgentManagerMethods:
 
         agent_mgr.handle_workflow_ui_handoff(request)
 
+        agent_mgr._workflow_ui_handoff_host.open.assert_called_once()
         agent_mgr._assistant_runtime.resolve_ui_handoff.assert_not_called()
+        agent_mgr.chat_panel.show_notice.assert_called_once_with(
+            "The requested XBrainLab settings did not return a valid result."
+        )
 
     def test_stale_handoff_request_cannot_open_for_current_turn(self, agent_mgr):
         active_request = WorkflowUiHandoffRequest.for_decision("create_epoch")
         stale_request = WorkflowUiHandoffRequest.for_decision("create_epoch")
         _publish_waiting_handoff_activity(agent_mgr, active_request)
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock()
+        resolution = _handoff_resolution(
+            active_request, WorkflowUiHandoffResolutionStatus.COMPLETED
+        )
+        agent_mgr._workflow_ui_handoff_host.open = MagicMock(return_value=resolution)
 
         agent_mgr.handle_workflow_ui_handoff(stale_request)
-
         agent_mgr._workflow_ui_handoff_host.open.assert_not_called()
         agent_mgr._assistant_runtime.resolve_ui_handoff.assert_not_called()
+
+        agent_mgr.handle_workflow_ui_handoff(active_request)
+        agent_mgr._workflow_ui_handoff_host.open.assert_called_once()
+        agent_mgr._assistant_runtime.resolve_ui_handoff.assert_called_once_with(
+            resolution
+        )
 
     def test_untyped_panel_navigation_payload_is_rejected(
         self,
@@ -2588,37 +2586,30 @@ class TestAgentManagerMethods:
             "The requested XBrainLab view could not be opened."
         )
 
-    def test_open_settings_dialog(self, agent_mgr):
+    @pytest.mark.parametrize("accepted", [False, True])
+    def test_settings_activates_saved_selection_only_on_accept(
+        self, agent_mgr, accepted
+    ):
+        runtime = agent_mgr._assistant_runtime
+        runtime.activate_persisted.return_value = RuntimeActivationResult(
+            RuntimeActivationStatus.SWITCHING, model_id="new-model"
+        )
         with patch(
             "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-        ) as MockDlg:
-            MockDlg.return_value.exec.return_value = False
+        ) as dialog:
+            dialog.return_value.exec.return_value = accepted
             agent_mgr.open_settings_dialog()
 
-        MockDlg.assert_called_once_with(
+        dialog.assert_called_once_with(
             agent_mgr.main_window,
             agent_manager=agent_mgr,
             download_lifecycle=agent_mgr.model_download_lifecycle,
         )
-
-    def test_saved_local_model_selection_activates_through_runtime_owner(
-        self,
-        agent_mgr,
-    ):
-        agent_mgr._assistant_runtime.activate_persisted.return_value = (
-            RuntimeActivationResult(
-                RuntimeActivationStatus.SWITCHING,
-                model_id="new-model",
-            )
-        )
-
-        with patch(
-            "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
-        ) as MockDlg:
-            MockDlg.return_value.exec.return_value = True
-            agent_mgr.open_settings_dialog()
-
-        agent_mgr._assistant_runtime.activate_persisted.assert_called_once_with()
+        dialog.return_value.exec.assert_called_once_with()
+        if accepted:
+            runtime.activate_persisted.assert_called_once_with()
+        else:
+            runtime.activate_persisted.assert_not_called()
 
     @pytest.mark.parametrize("entry", ["toggle", "inline", "settings", "retry"])
     @pytest.mark.parametrize(
@@ -2827,31 +2818,28 @@ class TestAgentManagerMethods:
         assert len(presentations) == 2
         assert agent_mgr.close()
 
-    def test_toggle_first_open(self, agent_mgr):
-        agent_mgr._assistant_runtime.initialized = False
-        agent_mgr._assistant_runtime.needs_first_run.return_value = False
-        agent_mgr._assistant_runtime.activate.return_value = RuntimeActivationResult(
-            RuntimeActivationStatus.STARTED,
-            model_id="test-model",
+    @pytest.mark.parametrize("first_run", [True, False])
+    def test_toggle_first_open(self, agent_mgr, qtbot, first_run):
+        runtime = agent_mgr._assistant_runtime
+        runtime.initialized = False
+        runtime.needs_first_run.return_value = first_run
+        runtime.activate.return_value = RuntimeActivationResult(
+            RuntimeActivationStatus.STARTED, model_id="test-model"
         )
         agent_mgr.chat_panel = MagicMock()
-        agent_mgr.chat_dock = MagicMock()
-        agent_mgr.toggle()
-        agent_mgr.chat_dock.show.assert_called_once()
-        agent_mgr._assistant_runtime.activate.assert_called_once_with(
-            agent_mgr._assistant_runtime.load_config.return_value,
-        )
-
-    def test_first_open_setup_is_inline_and_does_not_activate(self, agent_mgr):
-        agent_mgr._assistant_runtime.initialized = False
-        agent_mgr._assistant_runtime.needs_first_run.return_value = True
-        agent_mgr.chat_panel = MagicMock()
-        agent_mgr.chat_dock = MagicMock()
+        dock = QDockWidget()
+        qtbot.addWidget(dock)
+        agent_mgr.chat_dock = dock
 
         agent_mgr.toggle()
 
-        agent_mgr._assistant_runtime.activate.assert_not_called()
-        agent_mgr.chat_panel.show_inline_setup.assert_called_once()
+        assert dock.isVisible()
+        if first_run:
+            runtime.activate.assert_not_called()
+            agent_mgr.chat_panel.show_inline_setup.assert_called_once()
+        else:
+            agent_mgr.chat_panel.show_inline_setup.assert_not_called()
+            runtime.activate.assert_called_once_with(runtime.load_config.return_value)
 
     def test_inline_setup_before_ui_initialization_is_noop(self, agent_mgr):
         agent_mgr.chat_panel = None
@@ -2932,16 +2920,18 @@ class TestAgentManagerMethods:
         assert "Assistant unavailable" in visible
         assert "assistant settings" in visible
 
-    def test_initialized_toggle_closes_then_reopens_dock(self, agent_mgr):
+    def test_initialized_toggle_closes_then_reopens_dock(self, agent_mgr, qtbot):
         agent_mgr._assistant_runtime.initialized = True
-        agent_mgr.chat_dock = MagicMock()
-        agent_mgr.chat_dock.isVisible.side_effect = [True, False]
+        dock = QDockWidget()
+        qtbot.addWidget(dock)
+        agent_mgr.chat_dock = dock
+        dock.show()
 
         agent_mgr.toggle()
+        assert not dock.isVisible()
         agent_mgr.toggle()
-
-        agent_mgr.chat_dock.close.assert_called_once_with()
-        agent_mgr.chat_dock.show.assert_called_once_with()
+        assert dock.isVisible()
+        agent_mgr._assistant_runtime.activate.assert_not_called()
 
     def test_settings_retry_ready_recovery_uses_runtime_publications(
         self,
@@ -3116,7 +3106,7 @@ class TestAgentManagerMethods:
         assert manager.chat_dock.isFloating() is False
         assert manager.chat_dock.allowedAreas() == Qt.DockWidgetArea.RightDockWidgetArea
 
-    def test_toggle_first_open_unavailable_keeps_panel_open(self, agent_mgr):
+    def test_toggle_first_open_unavailable_keeps_panel_open(self, agent_mgr, qtbot):
         agent_mgr._assistant_runtime.initialized = False
         agent_mgr._assistant_runtime.needs_first_run.return_value = False
         agent_mgr._assistant_runtime.activate.return_value = RuntimeActivationResult(
@@ -3124,14 +3114,16 @@ class TestAgentManagerMethods:
             message="Model cache not found.",
         )
         agent_mgr.chat_panel = MagicMock()
-        agent_mgr.chat_dock = MagicMock()
+        dock = QDockWidget()
+        qtbot.addWidget(dock)
+        agent_mgr.chat_dock = dock
         with patch(
             "XBrainLab.ui.components.agent_manager.ModelSettingsDialog"
         ) as MockDlg:
             agent_mgr.toggle()
 
         MockDlg.assert_not_called()
-        agent_mgr.chat_dock.show.assert_called_once()
+        assert dock.isVisible()
         agent_mgr.chat_panel.show_runtime_notice.assert_called_with(
             "**Assistant unavailable**: The selected local model is missing from "
             "the model cache. Open assistant settings to install or select a model."
