@@ -1,7 +1,7 @@
 import sys
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from PyQt6.QtWidgets import (
@@ -53,12 +53,16 @@ def test_sidebar_init(mock_panel, qtbot):
 
 
 def test_3d_controls_are_grouped_and_hidden_until_the_ready_3d_tab(mock_panel, qtbot):
+    from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
+        Saliency3DPlotWidget,
+    )
+
     tabs = QTabWidget()
+    qtbot.addWidget(tabs)
     regular = QWidget()
-    three_d = QWidget()
+    three_d = Saliency3DPlotWidget(parent=None)
     tabs.addTab(regular, "Map")
     tabs.addTab(three_d, "3D Plot")
-    three_d.scene_ready = False
     mock_panel.tabs = tabs
     mock_panel.tab_3d = three_d
     mock_panel.saliency_combo.currentData.return_value = None
@@ -75,42 +79,73 @@ def test_3d_controls_are_grouped_and_hidden_until_the_ready_3d_tab(mock_panel, q
     assert sidebar.btn_3d_head_surface.parentWidget() is group
 
     tabs.setCurrentWidget(three_d)
-    three_d.scene_ready = True
     sidebar.refresh_view_controls()
+    assert group.isHidden()
 
-    assert group.isVisible()
-    assert sidebar.btn_3d_electrodes.isVisible()
-    assert sidebar.btn_3d_head_surface.isVisible()
+    with patch.object(
+        Saliency3DPlotWidget, "scene_ready", PropertyMock(return_value=True)
+    ):
+        sidebar.refresh_view_controls()
+        assert group.isVisible()
+        assert sidebar.btn_3d_electrodes.isVisible()
+        assert sidebar.btn_3d_head_surface.isVisible()
+
+        tabs.setCurrentWidget(regular)
+        sidebar.refresh_view_controls()
+        assert group.isHidden()
 
 
-def test_sidebar_set_saliency_blocked_by_backend_capability(qtbot):
-    main_window = QMainWindow()
-    cast(Any, main_window).study = Study()
-    panel = MagicMock()
-    panel.main_window = main_window
-    sidebar = ControlSidebar(panel)
+@pytest.mark.parametrize(
+    ("has_epochs", "reason"),
+    [
+        pytest.param(
+            False,
+            "Create EEG epochs, build the training dataset, or select a model "
+            "and training settings before querying saliency readiness.",
+            id="query-unavailable",
+        ),
+        pytest.param(
+            True,
+            "Select a model and training settings before configuring saliency.",
+            id="configuration-unavailable",
+        ),
+    ],
+)
+def test_sidebar_set_saliency_uses_query_configuration_readiness(
+    qtbot, monkeypatch, has_epochs, reason
+):
+    from tests.unit.backend.application.application_test_support import (
+        _positive_epoch_data,
+    )
+    from XBrainLab.backend.application import get_application_service
+    from XBrainLab.ui.dialogs.visualization import SaliencySettingDialog
+
+    study = Study()
+    if has_epochs:
+        study.data_manager.epoch_data = _positive_epoch_data()
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "study", study, raising=False)
+    sidebar = ControlSidebar(
+        SimpleNamespace(main_window=window, pending_saliency_params=None)
+    )
     qtbot.addWidget(sidebar)
 
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
+    service = get_application_service(study)
+    try:
+        capability = service.get_view_publication().capabilities.get("saliency")
+        assert capability.enabled is has_epochs
+        with patch(
             "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as mock_warning,
-    ):
-        outcome = sidebar.set_saliency()
+        ) as warning:
+            outcome = sidebar.set_saliency()
 
-    assert outcome.status is InteractionStatus.BLOCKED
-    mock_dialog.assert_not_called()
-    mock_warning.assert_called_once_with(
-        sidebar,
-        "Saliency blocked",
-        (
-            "Create EEG epochs, build the training dataset, or select a model "
-            "and training settings before querying saliency readiness."
-        ),
-    )
+        assert outcome.status is InteractionStatus.BLOCKED
+        assert outcome.message == reason
+        assert not sidebar.findChildren(SaliencySettingDialog)
+        warning.assert_called_once_with(sidebar, "Saliency blocked", reason)
+    finally:
+        service.close()
 
 
 def test_sidebar_set_saliency_dialog_rejection_returns_cancelled(mock_panel, qtbot):
@@ -179,59 +214,6 @@ def test_sidebar_set_saliency_nonrecoverable_query_failure_returns_failed(
         outcome = sidebar.set_saliency()
 
     assert outcome.status is InteractionStatus.FAILED
-
-
-def test_sidebar_set_saliency_uses_query_configuration_readiness(qtbot):
-    main_window = QMainWindow()
-    cast(Any, main_window).study = Study()
-    panel = MagicMock()
-    panel.main_window = main_window
-    sidebar = ControlSidebar(panel)
-    qtbot.addWidget(sidebar)
-    query_result = CommandResult.success_result(
-        command_name="saliency",
-        message="Ready",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={
-            "payload_type": "saliency_summary",
-            "params": {},
-            "configure_available": False,
-            "configure_reasons": [
-                "Select a model and training settings before configuring saliency."
-            ],
-        },
-    )
-    capability = CommandCapability(command_name="saliency", enabled=True)
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar."
-            "get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=capability,
-                publication_generation=29,
-            ),
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.execute_application_command",
-            return_value=query_result,
-        ),
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.SaliencySettingDialog"
-        ) as mock_dialog,
-        patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as mock_warning,
-    ):
-        sidebar.set_saliency()
-
-    mock_dialog.assert_not_called()
-    mock_warning.assert_called_once_with(
-        sidebar,
-        "Saliency blocked",
-        "Select a model and training settings before configuring saliency.",
-    )
 
 
 def test_sidebar_set_saliency_refuses_missing_product_review(qtbot):

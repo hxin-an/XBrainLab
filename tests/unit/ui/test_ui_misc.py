@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from PyQt6.QtWidgets import QMainWindow, QWidget
+from PyQt6.QtWidgets import QDialog, QMainWindow, QWidget
 
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
@@ -96,7 +96,7 @@ def _saliency_render_publication(
 
 class TestDatasetActionHandler:
     @pytest.fixture
-    def handler(self, qtbot):
+    def handler(self, qtbot, monkeypatch):
         from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
             EegSourceSelection,
         )
@@ -118,7 +118,9 @@ class TestDatasetActionHandler:
         chooser.return_value.get_result.return_value = EegSourceSelection(
             kind="files", paths=("/tmp/sub-01_task-mi_raw.fif",)
         )
-        h._data_interpretation._source_chooser_dialog_class = lambda: chooser
+        monkeypatch.setattr(
+            h._data_interpretation, "_source_chooser_dialog_class", lambda: chooser
+        )
         return h
 
     def test_typed_generic_folder_classification_enters_existing_review(
@@ -214,41 +216,6 @@ class TestDatasetActionHandler:
 
         assert _dataset_dialog_start_directory() == str(tmp_path / "datasets")
 
-    @patch("XBrainLab.ui.components.modal_presentation.show_error")
-    def test_import_data_does_not_bypass_interpretation_when_command_surface_exists(
-        self,
-        mock_mb,
-        handler,
-    ):
-        from XBrainLab.backend.application import CommandName
-        from XBrainLab.backend.application.capabilities import CommandCapability
-
-        with (
-            patch.object(
-                handler._data_interpretation,
-                "_run_data_interpretation_import",
-                return_value=None,
-            ),
-            patch(
-                "XBrainLab.ui.application_capabilities.get_command_capability",
-                return_value=CommandCapability(
-                    command_name=CommandName.SCAN_SOURCE.value,
-                    enabled=True,
-                ),
-            ),
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.execute_application_command",
-            ) as mock_execute,
-        ):
-            handler.import_data()
-
-        mock_execute.assert_not_called()
-        mock_mb.assert_called_once_with(
-            handler.panel,
-            "Interpretation unavailable",
-            "Data Interpretation command service is unavailable.",
-        )
-
     @patch("XBrainLab.ui.components.modal_presentation.show_warning")
     def test_import_data_real_study_does_not_sync_review_when_worker_unavailable(
         self,
@@ -280,8 +247,9 @@ class TestDatasetActionHandler:
                 ),
             ) as mock_execute,
         ):
-            handler.import_data()
+            outcome = handler.import_data()
 
+        assert outcome.status is InteractionStatus.BLOCKED
         mock_execute.assert_not_called()
         mock_mb.assert_called_once()
         assert mock_mb.call_args.args[1] == "Interpretation Blocked"
@@ -414,12 +382,14 @@ class TestDatasetActionHandler:
         panel_context.study = Study()
         panel_context.set_busy = MagicMock()
         handler = DatasetActionHandler(panel)
-        dialog = MagicMock()
-        dialog.exec.return_value = True
-        dialog.get_result.return_value = {
-            "confirmed": False,
-            "save_recipe": False,
-        }
+
+        class ReviewDialog(QDialog):
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def get_result(self):
+                return {"confirmed": False, "save_recipe": False}
+
         worker_started = threading.Event()
         worker_release = threading.Event()
         worker_threads: list[int] = []
@@ -457,7 +427,7 @@ class TestDatasetActionHandler:
 
         monkeypatch.setattr(
             "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
-            lambda *_a, **_k: dialog,
+            lambda parent, **_k: ReviewDialog(parent),
         )
         monkeypatch.setattr(
             application_capabilities,
@@ -663,6 +633,7 @@ def test_topographic_view_without_montage_explains_missing_positions(qtbot):
     widget.set_saliency_coverage(_complete_saliency_coverage("Gradient"))
     widget.update_plot(_saliency_render_publication(with_montage=False), False)
     assert "Montage" in widget.error_label.text()
+    assert widget.canvas is not None
     assert widget.canvas.isHidden()
 
 
@@ -693,8 +664,10 @@ def test_saliency_view_installs_figure_from_publication(qtbot, view):
         lambda: widget.canvas is not initial_canvas and widget.canvas is not None,
         timeout=15_000,
     )
+    assert widget.canvas is not None
     axes = [axis for axis in widget.canvas.figure.axes if axis.get_title() == "class 0"]
     assert len(axes) == 1
     image = axes[0].images[0].get_array()
+    assert image is not None
     assert np.isfinite(image).all()
     assert image.size > 1

@@ -3,7 +3,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,7 +19,7 @@ from PyQt6.QtCore import (
     QTimer,
 )
 from PyQt6.QtGui import QCloseEvent
-from PyQt6.QtWidgets import QDockWidget, QWidget
+from PyQt6.QtWidgets import QDockWidget, QLabel, QWidget
 
 from XBrainLab.backend.application import StopTrainingCommand
 from XBrainLab.backend.application.capabilities import build_capability_policy
@@ -68,16 +68,6 @@ def main_window(mock_study, qtbot):
         panel.update_panel = MagicMock()
         setattr(window, f"{name}_panel", panel)
     return window
-
-
-def test_switch_page_checks_only_active_nav_button(main_window):
-    """Switching pages should keep nav button checked state in sync."""
-    main_window.switch_page(3)
-
-    checked_states = [btn.isChecked() for btn in main_window.nav_btns]
-
-    assert checked_states == [False, False, False, True, False]
-    assert main_window.compact_nav_combo.currentIndex() == 3
 
 
 def test_assistant_top_bar_action_reserves_full_label_width(main_window):
@@ -344,23 +334,35 @@ def test_product_shell_repeated_hide_show_keeps_fixed_right_dock_and_heartbeat(
     assert len(heartbeats) == 20
 
 
-@pytest.mark.parametrize("index", range(5))
-def test_switch_page_only_updates_target_panel(main_window, index):
-    """Only the selected panel should be refreshed for a page switch."""
-    panels = [
-        main_window.dataset_panel,
-        main_window.preprocess_panel,
-        main_window.training_panel,
-        main_window.evaluation_panel,
-        main_window.visualization_panel,
-    ]
+def test_navigation_refreshes_only_the_selected_materialized_panel(mock_study, qtbot):
+    """Each revisit must select, refresh and identify the same page."""
+    refreshed = []
 
-    main_window.switch_page(index)
+    class PanelProbe(QWidget):
+        def __init__(self, *, parent, **_ports):
+            super().__init__(parent)
 
-    target = panels[index]
-    target.update_panel.assert_called_once()
-    for panel in (p for p in panels if p is not target):
-        panel.update_panel.assert_not_called()
+        def update_panel(self):
+            refreshed.append(self)
+
+    with (
+        patch.object(MainWindow, "_schedule_startup_prewarm"),
+        patch.object(MainWindow, "_schedule_initial_panel_load"),
+        patch.object(MainWindow, "apply_vscode_theme"),
+    ):
+        window = MainWindow(mock_study)
+    qtbot.addWidget(window)
+    panels = [window._materialize_panel(i, panel_class=PanelProbe) for i in range(5)]
+    assert len(window.nav_btns) == len(panels)
+
+    for index in (1, 2, 3, 4, 0):
+        refreshed.clear()
+        assert window.switch_page(index) is True
+        assert window.stack.currentWidget() is panels[index]
+        assert refreshed == [panels[index]]
+        checked = [i for i, btn in enumerate(window.nav_btns) if btn.isChecked()]
+        assert checked == [index]
+        assert window.compact_nav_combo.currentIndex() == index
 
 
 def test_switch_page_preserves_revisioned_publication_status(main_window):
@@ -862,6 +864,14 @@ def test_close_attempt_fences_training_preview_before_waiting(main_window) -> No
     begin_shutdown.assert_called_once_with()
 
 
+def _successful_close_step(steps: list[str], name: str):
+    def complete(*_args: object) -> bool:
+        steps.append(name)
+        return True
+
+    return complete
+
+
 def test_close_finalizes_application_runtime_before_qt_close(main_window) -> None:
     event = QCloseEvent()
     call_order: list[str] = []
@@ -874,7 +884,7 @@ def test_close_finalizes_application_runtime_before_qt_close(main_window) -> Non
         patch.object(
             main_window,
             "_owned_ui_background_work_idle",
-            side_effect=lambda: call_order.append("background") or True,
+            side_effect=_successful_close_step(call_order, "background"),
         ),
         patch.object(
             main_window,
@@ -889,17 +899,17 @@ def test_close_finalizes_application_runtime_before_qt_close(main_window) -> Non
         patch.object(
             main_window,
             "_finalize_preprocess_native_plots_for_shutdown",
-            side_effect=lambda: call_order.append("preprocess") or True,
+            side_effect=_successful_close_step(call_order, "preprocess"),
         ),
         patch.object(main_window, "_close_assistant_for_shutdown", return_value=True),
         patch.object(
             main_window,
             "_finalize_application_publication_renderer_for_shutdown",
-            side_effect=lambda: call_order.append("renderer") or True,
+            side_effect=_successful_close_step(call_order, "renderer"),
         ),
         patch(
             "XBrainLab.ui.main_window.close_application_runtime",
-            side_effect=lambda _window: call_order.append("application") or True,
+            side_effect=_successful_close_step(call_order, "application"),
             create=True,
         ),
         patch.object(
@@ -910,7 +920,7 @@ def test_close_finalizes_application_runtime_before_qt_close(main_window) -> Non
         patch.object(
             main_window,
             "_delegate_close_event_if_alive",
-            side_effect=lambda _event: call_order.append("qt-close") or True,
+            side_effect=_successful_close_step(call_order, "qt-close"),
         ),
     ):
         main_window.closeEvent(event)
@@ -1148,7 +1158,7 @@ def test_close_finalizes_native_resources_after_workers_idle_before_accept(
         begin_native_render_shutdown=MagicMock(),
         native_render_work_idle=MagicMock(return_value=True),
         finalize_native_render_resources=MagicMock(
-            side_effect=lambda: call_order.append("finalize") or True,
+            side_effect=_successful_close_step(call_order, "finalize"),
         ),
     )
     main_window.visualization_panel = visualization_panel
@@ -1164,7 +1174,7 @@ def test_close_finalizes_native_resources_after_workers_idle_before_accept(
         patch.object(
             main_window,
             "_close_assistant_for_shutdown",
-            side_effect=lambda: call_order.append("assistant") or True,
+            side_effect=_successful_close_step(call_order, "assistant"),
         ),
         patch.object(
             main_window.window_geometry,
@@ -1174,7 +1184,7 @@ def test_close_finalizes_native_resources_after_workers_idle_before_accept(
         patch.object(
             main_window,
             "_delegate_close_event_if_alive",
-            side_effect=lambda _event: call_order.append("accept") or True,
+            side_effect=_successful_close_step(call_order, "accept"),
         ),
     ):
         main_window.closeEvent(event)
@@ -1348,27 +1358,27 @@ def test_cancelled_close_preserves_pending_panel_request(main_window):
 
 
 def test_close_disables_all_ui_before_training_check(main_window):
-    call_order = []
     main_window.agent_manager = MagicMock()
-    main_window.agent_manager.close.side_effect = (
-        lambda: call_order.append("assistant") or True
-    )
     dock = QDockWidget("Assistant", main_window)
     dock.setWidget(QWidget())
     main_window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+    enabled_at_stop = []
 
-    with patch.object(
-        main_window,
-        "_stop_training_for_close",
-        side_effect=lambda: call_order.append("training") or False,
-    ):
+    def stop_training():
+        enabled_at_stop.append(
+            (main_window.centralWidget().isEnabled(), dock.isEnabled())
+        )
+        return False
+
+    with patch.object(main_window, "_stop_training_for_close", stop_training):
         event = QCloseEvent()
         main_window.closeEvent(event)
 
-    assert event.isAccepted() is False
-    assert call_order == ["training"]
-    assert main_window.centralWidget().isEnabled() is False
-    assert dock.isEnabled() is False
+    assert not event.isAccepted()
+    assert enabled_at_stop == [(False, False)]
+    main_window.agent_manager.close.assert_not_called()
+    assert not main_window.centralWidget().isEnabled()
+    assert not dock.isEnabled()
 
 
 def test_close_coalesces_repeated_training_shutdown_retries(main_window):
@@ -1399,6 +1409,18 @@ def test_close_retry_from_worker_is_armed_on_the_gui_thread(main_window, qtbot):
     assert timer_threads == [main_window.thread()]
 
 
+class _PublicationPanel(QWidget):
+    def __init__(self, parent, publication_port=None):
+        super().__init__(parent)
+        self._publication_port = publication_port
+        self._application_render_ledger = ApplicationPublicationRenderLedger(
+            panel_name="Test panel",
+            render_publication=lambda _publication: None,
+            commit_publication=lambda _publication: None,
+            parent=self,
+        )
+
+
 def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     main_window,
 ):
@@ -1411,14 +1433,7 @@ def test_runtime_wrapper_panel_blocks_desktop_revision_until_ledger_commits(
     assert runtime is not None
     service = get_application_service(study)
     publication = service.get_view_publication()
-    panel = QWidget(main_window)
-    panel._publication_port = runtime
-    panel._application_render_ledger = ApplicationPublicationRenderLedger(
-        panel_name="Runtime wrapper fixture",
-        render_publication=lambda _publication: None,
-        commit_publication=lambda _publication: None,
-        parent=panel,
-    )
+    panel = _PublicationPanel(main_window, runtime)
     main_window.visualization_panel = panel
     main_window._loaded_panel_indices.add(4)
     main_window._application_publication_renderer = SimpleNamespace(
@@ -1457,14 +1472,8 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
         generation=first.generation + 1,
         revision=first.revision + 1,
     )
-    panel = QWidget(main_window)
-    ledger = ApplicationPublicationRenderLedger(
-        panel_name="MainWindow regression panel",
-        render_publication=lambda _publication: None,
-        commit_publication=lambda _publication: None,
-        parent=panel,
-    )
-    panel._application_render_ledger = ledger
+    panel = _PublicationPanel(main_window)
+    ledger = panel._application_render_ledger
     main_window.dataset_panel = panel
     main_window._loaded_panel_indices.add(0)
     main_window.info_service = InfoPanelService()
@@ -1474,13 +1483,17 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
         parent=main_window,
     )
     main_window._application_publication_renderer = renderer
-    acknowledge = MagicMock(wraps=service.acknowledge_view_publication_delivery)
-    service.acknowledge_view_publication_delivery = acknowledge
-
     try:
-        with patch(
-            "XBrainLab.ui.application_publication_renderer.logger.error"
-        ) as log_error:
+        with (
+            patch.object(
+                service,
+                "acknowledge_view_publication_delivery",
+                wraps=service.acknowledge_view_publication_delivery,
+            ) as acknowledge,
+            patch(
+                "XBrainLab.ui.application_publication_renderer.logger.error"
+            ) as log_error,
+        ):
             assert renderer._render_and_acknowledge(first) is not True
             for _ in range(DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS):
                 assert renderer._attempt_pending_render() is False
@@ -1513,8 +1526,12 @@ def test_desktop_renderer_recovers_from_long_panel_deferral_without_false_error(
 def test_materialized_panel_without_revision_ledger_blocks_desktop_revision(
     main_window,
 ):
-    panel = QWidget(main_window)
-    panel._publication_port = Observable()
+    class PanelWithoutLedger(QWidget):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self._publication_port = Observable()
+
+    panel = PanelWithoutLedger(main_window)
     main_window.visualization_panel = panel
     main_window._loaded_panel_indices.add(4)
     main_window._application_publication_renderer = SimpleNamespace(service=object())
@@ -1905,12 +1922,18 @@ def test_main_window_delegates_info_refresh_to_coordinator(mock_study, qtbot):
         data_summary_rows=({"is_raw": True, "n_channels": 22},),
     )
     assert window.info_service.render_publication(publication)
+
+    def summary_value(name: str) -> str:
+        item = panel.table.item(panel.row_map[name], 1)
+        assert item is not None
+        return item.text()
+
     panel.update_info(loaded_data_list=[], preprocessed_data_list=[])
-    assert panel.table.item(panel.row_map["Channels"], 1).text() != "22"
+    assert summary_value("Channels") != "22"
     window.update_info_panel()
 
-    assert panel.table.item(panel.row_map["EEG files"], 1).text() == "1"
-    assert panel.table.item(panel.row_map["Channels"], 1).text() == "22"
+    assert summary_value("EEG files") == "1"
+    assert summary_value("Channels") == "22"
     mock_study.get_controller.assert_not_called()
 
 
@@ -1919,31 +1942,27 @@ def test_init_panels_never_resolves_workflow_controllers(
     qtbot,
 ):
     """Lazy product panels must materialize only through typed ports."""
-    loaded_classes = []
-
     with (
         patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
         patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
         patch(
             "XBrainLab.ui.main_window._load_panel_class",
-            side_effect=lambda _module, class_name: (
-                loaded_classes.append(class_name) or (lambda *args, **kwargs: QWidget())
-            ),
+            return_value=lambda **kwargs: QWidget(kwargs["parent"]),
         ) as load_panel_class,
     ):
         window = MainWindow(mock_study)
-        assert loaded_classes == []
+        qtbot.addWidget(window)
+        load_panel_class.assert_not_called()
         window.switch_page(0)
-        ready_panels = []
+        ready_panels: list[QWidget] = []
         window.switch_page(2, on_ready=ready_panels.append)
         qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=1_000)
 
-    qtbot.addWidget(window)
     mock_study.get_controller.assert_not_called()
+    loaded_classes = [call.args[1] for call in load_panel_class.call_args_list]
     assert sorted(loaded_classes) == ["DatasetPanel", "TrainingPanel"]
     assert window.stack.count() == 5
-    assert load_panel_class.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -2001,6 +2020,12 @@ def test_materialized_panel_receives_its_declared_ports(
     resolve.assert_called_once_with(window)
     study.get_controller.assert_not_called()
 
+    # A mounted widget without an update_panel hook is still ready to open.
+    ready: list[QWidget] = []
+    assert window.switch_page(index, on_ready=ready.append) is True
+    assert window.stack.currentWidget() is panel
+    assert ready == [panel]
+
 
 def test_initial_panel_lazy_load_preserves_current_page(mock_study, qtbot):
     """Replacing the visible placeholder must not jump to the next panel."""
@@ -2034,76 +2059,31 @@ def test_initial_panel_lazy_load_preserves_current_page(mock_study, qtbot):
     assert window.nav_btns[0].isChecked()
 
 
-def test_default_startup_materializes_dataset_before_main_window_is_shown(
-    mock_study,
-    qtbot,
+def test_startup_prewarm_keeps_the_dataset_panel_created_before_first_show(
+    mock_study, qtbot
 ):
-    """The splash phase should prepare Dataset before the main window appears."""
-    controllers = SimpleNamespace(
-        dataset=object(),
-        preprocess=object(),
-        training=object(),
-        evaluation=object(),
-        visualization=object(),
-    )
-    loaded_classes = []
-
+    """Startup and the background prewarm result must share one Dataset widget."""
     with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=controllers,
-        ),
+        patch.object(MainWindow, "_schedule_startup_prewarm"),
+        patch.object(MainWindow, "apply_vscode_theme"),
         patch(
             "XBrainLab.ui.main_window._load_panel_class",
-            side_effect=lambda _module, class_name: (
-                loaded_classes.append(class_name) or (lambda *args, **kwargs: QWidget())
-            ),
-        ),
+            return_value=lambda **kwargs: QLabel("Ready", kwargs["parent"]),
+        ) as load_panel,
     ):
         window = MainWindow(mock_study)
+        qtbot.addWidget(window)
+        dataset = window.stack.currentWidget()
+        assert isinstance(dataset, QLabel)
+        assert dataset is getattr(window, "dataset_panel", None)
+        assert window.stack.currentIndex() == 0
+        assert window.nav_btns[0].isChecked()
 
-    qtbot.addWidget(window)
+        window._on_startup_prewarm_result({"loaded": [], "failed": []})
 
-    assert loaded_classes == ["DatasetPanel"]
-    assert window._loaded_panel_indices == {0}
-    assert window.dataset_panel.__class__.__name__ != "_LazyPanelPlaceholder"
-    assert window.stack.currentIndex() == 0
-    assert window.nav_btns[0].isChecked()
-
-
-def test_startup_prewarm_result_does_not_reload_dataset(mock_study, qtbot):
-    """Background prewarm completion should not re-materialize Dataset."""
-    controllers = SimpleNamespace(
-        dataset=object(),
-        preprocess=object(),
-        training=object(),
-        evaluation=object(),
-        visualization=object(),
-    )
-    loaded_classes = []
-
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=controllers,
-        ),
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            side_effect=lambda _module, class_name: (
-                loaded_classes.append(class_name) or (lambda *args, **kwargs: QWidget())
-            ),
-        ),
-    ):
-        window = MainWindow(mock_study)
-
-    qtbot.addWidget(window)
-    window._on_startup_prewarm_result({"loaded": [], "failed": []})
-
-    assert loaded_classes == ["DatasetPanel"]
+    load_panel.assert_called_once()
+    assert load_panel.call_args.args[1] == "DatasetPanel"
+    assert window.stack.currentWidget() is dataset
     assert window._loaded_panel_indices == {0}
 
 
@@ -2200,7 +2180,9 @@ def test_panel_prepare_start_failure_is_visible_and_retryable(mock_study, qtbot)
         window._request_panel_prepare(1)
 
     assert window._panel_prepare_workers == {}
-    assert "Could not open Preprocess" in window.statusBar().currentMessage()
+    status_bar = window.statusBar()
+    assert status_bar is not None
+    assert "Could not open Preprocess" in status_bar.currentMessage()
 
     accepting_pool = _AcceptingPool()
     with patch(
@@ -2276,9 +2258,12 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     assert 1 not in window._prepared_panel_classes
     assert 1 not in window._loaded_panel_indices
     assert window.stack.count() == 5
-    assert window.stack.widget(1) is window.preprocess_panel
-    assert window.preprocess_panel.__class__.__name__ == "_LazyPanelPlaceholder"
-    assert "Select it again to retry" in window.preprocess_panel.detail.text()
+    placeholder = window.stack.widget(1)
+    assert placeholder is not None
+    assert placeholder is getattr(window, "preprocess_panel", None)
+    detail = placeholder.findChild(QLabel, "LazyPanelPlaceholderDetail")
+    assert detail is not None
+    assert "Select it again to retry" in detail.text()
     if wrong_type_objects:
         assert sip.isdeleted(wrong_type_objects[0])
 
@@ -2297,7 +2282,8 @@ def test_prepared_panel_materialization_failure_rolls_back_and_can_retry(
     qtbot.waitUntil(lambda: 1 in window._loaded_panel_indices, timeout=1_000)
     retry_delivery.handle_finished()
 
-    assert isinstance(window.preprocess_panel, _RetryPanel)
+    assert isinstance(window.stack.widget(1), _RetryPanel)
+    assert window.stack.widget(1) is getattr(window, "preprocess_panel", None)
     assert window._prepared_panel_classes == {}
     assert window._panel_prepare_workers == {}
 
@@ -2374,136 +2360,83 @@ def test_main_window_background_worker_construction_failures_release_ownership(
 
     assert window._startup_prewarm_worker is None
     assert window._panel_prepare_workers == {}
-    assert "Could not open Preprocess" in window.statusBar().currentMessage()
+    status_bar = window.statusBar()
+    assert status_bar is not None
+    assert "Could not open Preprocess" in status_bar.currentMessage()
 
 
-@pytest.mark.parametrize("panel_index", [1, 2])
-def test_navigation_button_returns_before_slow_panel_prepare_and_builds_on_gui_thread(
-    mock_study,
-    qtbot,
-    panel_index,
+@pytest.mark.parametrize(
+    ("entry", "panel_index", "panel_name"),
+    [
+        ("button", 1, "PreprocessPanel"),
+        ("button", 2, "TrainingPanel"),
+        ("switch_page", 2, "TrainingPanel"),
+    ],
+)
+def test_navigation_refreshes_first_open_on_gui_thread_without_blocking(
+    mock_study, qtbot, entry, panel_index, panel_name
 ):
-    """A first click may show a placeholder, but it must never import on the GUI thread."""
-    controllers = SimpleNamespace(
-        dataset=object(),
-        preprocess=object(),
-        training=object(),
-        evaluation=object(),
-        visualization=object(),
-    )
+    """A slow import must yield to the GUI before the mounted panel is refreshed."""
     construction_threads: list[QThread] = []
     load_calls: list[str] = []
+    ready_panels = []
 
-    class _PreparedPanel(QWidget):
-        def __init__(self, *_args, **_kwargs):
-            super().__init__()
-            application = QCoreApplication.instance()
-            assert application is not None
-            construction_threads.append(QThread.currentThread())
+    class PreparedPanel(QLabel):
+        def __init__(self, *, parent, **_ports):
+            super().__init__("Waiting for refresh", parent)
+            current_thread = QThread.currentThread()
+            assert current_thread is not None
+            construction_threads.append(current_thread)
+
+        def update_panel(self):
+            self.setText("Refreshed")
 
     def slow_panel_load(_module: str, class_name: str):
         load_calls.append(class_name)
         time.sleep(0.18)
-        return _PreparedPanel
+        return PreparedPanel
+
+    def record_ready(panel):
+        ready_panels.append((panel, window.stack.currentWidget(), panel.text()))
 
     with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
+        patch.object(MainWindow, "_schedule_startup_prewarm"),
+        patch.object(MainWindow, "_schedule_initial_panel_load"),
+        patch.object(MainWindow, "apply_vscode_theme"),
         patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=controllers,
-        ),
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            side_effect=slow_panel_load,
+            "XBrainLab.ui.main_window._load_panel_class", side_effect=slow_panel_load
         ),
     ):
         window = MainWindow(mock_study)
         qtbot.addWidget(window)
 
         started_at = time.perf_counter()
-        window.nav_btns[panel_index].click()
-        click_elapsed = time.perf_counter() - started_at
+        if entry == "button":
+            window.nav_btns[panel_index].click()
+        else:
+            assert window.switch_page(panel_index, on_ready=record_ready) is False
 
-        assert click_elapsed < 0.05
+        assert time.perf_counter() - started_at < 0.05
         assert window.stack.currentIndex() == panel_index
-        assert panel_index not in window._loaded_panel_indices
-
-        # A second click while preparation is active must reuse the same job.
-        window.nav_btns[panel_index].click()
-        qtbot.waitUntil(
-            lambda: panel_index in window._loaded_panel_indices,
-            timeout=2_000,
-        )
-
-    application = QCoreApplication.instance()
-    assert application is not None
-    assert construction_threads == [application.thread()]
-    assert len(load_calls) == 1
-
-
-def test_public_switch_page_prepares_unloaded_panel_without_blocking_gui_thread(
-    mock_study,
-    qtbot,
-):
-    """Programmatic navigation must use the same async first-open path as a click."""
-    controllers = SimpleNamespace(
-        dataset=object(),
-        preprocess=object(),
-        training=object(),
-        evaluation=object(),
-        visualization=object(),
-    )
-    construction_threads: list[QThread] = []
-    load_calls: list[str] = []
-
-    class _PreparedPanel(QWidget):
-        def __init__(self, *_args, **_kwargs):
-            super().__init__()
-            construction_threads.append(QThread.currentThread())
-
-    def slow_panel_load(_module: str, class_name: str):
-        load_calls.append(class_name)
-        time.sleep(0.18)
-        return _PreparedPanel
-
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window.application_ui_runtime",
-            return_value=controllers,
-        ),
-        patch(
-            "XBrainLab.ui.main_window._load_panel_class",
-            side_effect=slow_panel_load,
-        ),
-    ):
-        window = MainWindow(mock_study)
-        qtbot.addWidget(window)
-
-        ready_panels = []
-        started_at = time.perf_counter()
-        materialized = window.switch_page(2, on_ready=ready_panels.append)
-        call_elapsed = time.perf_counter() - started_at
-
-        assert materialized is False
-        assert call_elapsed < 0.05
-        assert window.stack.currentIndex() == 2
         assert construction_threads == []
-
+        if entry == "button":
+            # A second click during preparation must reuse the same job.
+            window.nav_btns[panel_index].click()
         qtbot.waitUntil(
-            lambda: len(ready_panels) == 1,
+            lambda: isinstance(window.stack.currentWidget(), PreparedPanel),
             timeout=2_000,
         )
 
     application = QCoreApplication.instance()
     assert application is not None
-    assert ready_panels == [window.training_panel]
     assert construction_threads == [application.thread()]
-    assert load_calls == ["TrainingPanel"]
+    assert load_calls == [panel_name]
+    panel = window.stack.currentWidget()
+    assert isinstance(panel, PreparedPanel)
+    assert panel.text() == "Refreshed"
+    if entry == "switch_page":
+        assert panel is getattr(window, "training_panel", None)
+        assert ready_panels == [(panel, panel, "Refreshed")]
 
 
 def test_panel_prepare_result_is_dropped_after_window_deletion(mock_study, qtbot):
@@ -2626,27 +2559,28 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
 
     class _AgentManager:
         status_message_received = _Signal()
-        instances: ClassVar[list[Any]] = []
+        instances: ClassVar[list["_AgentManager"]] = []
 
         def __init__(self, main_window, _study, *, application_service):
             self.main_window = main_window
             self.application_service = application_service
             self.chat_panel = None
-            self.chat_dock = None
+            self.chat_dock: QDockWidget | None = None
             self.closed = False
             self.fail_init = not self.instances
             self.instances.append(self)
 
         def init_ui(self):
-            self.chat_dock = QDockWidget("Assistant", self.main_window)
-            self.chat_dock.setWidget(QWidget())
+            dock = QDockWidget("Assistant", self.main_window)
+            self.chat_dock = dock
+            dock.setWidget(QWidget())
             self.main_window.addDockWidget(
                 Qt.DockWidgetArea.RightDockWidgetArea,
-                self.chat_dock,
+                dock,
             )
             if self.fail_init:
                 raise RuntimeError("simulated first construction failure")
-            self.chat_dock.hide()
+            dock.hide()
 
         def toggle(self):
             assert self.chat_dock is not None
@@ -2682,6 +2616,7 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
         first_manager = _AgentManager.instances[0]
         assert window.agent_manager is None
         assert first_manager.closed is True
+        assert first_manager.chat_dock is not None
         assert first_manager.chat_dock.isVisible() is False
         assert window.ai_btn.isChecked() is False
         status_bar = window.statusBar()
@@ -2692,33 +2627,7 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
 
     assert len(_AgentManager.instances) == 2
     second_manager = _AgentManager.instances[1]
-    assert window.agent_manager is second_manager
+    assert second_manager.chat_dock is not None
     assert second_manager.chat_dock.isVisible() is True
+    assert window.agent_manager is second_manager
     assert window.ai_btn.isChecked() is True
-
-
-def test_switch_page_skips_panel_without_update_panel(mock_study, qtbot):
-    """Panels without update_panel should not break navigation refresh."""
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-    ):
-        window = MainWindow(mock_study)
-        cast(Any, window).dataset_panel = QWidget()
-        window.preprocess_panel = MagicMock(spec=QWidget)
-        window.preprocess_panel.update_panel = MagicMock()
-        window.training_panel = MagicMock(spec=QWidget)
-        window.training_panel.update_panel = MagicMock()
-        window.evaluation_panel = MagicMock(spec=QWidget)
-        window.evaluation_panel.update_panel = MagicMock()
-        window.visualization_panel = MagicMock(spec=QWidget)
-        window.visualization_panel.update_panel = MagicMock()
-
-        qtbot.addWidget(window)
-
-        window.switch_page(0)
-
-        assert window.nav_btns[0].isChecked()
