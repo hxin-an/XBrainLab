@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -2043,9 +2044,12 @@ def test_staged_method_waits_for_publication_through_failed_and_cancelled_retrie
         raise RuntimeError("Saliency computation failed")
 
     monkeypatch.setattr(runtime, "_execute_command", held_command)
+    draft: dict[str, Any] = deepcopy(params)
     assert panel.stage_saliency_params(
-        params, reviewed_generation=panel.saliency_settings_generation()
+        draft, reviewed_generation=panel.saliency_settings_generation()
     )
+    draft["methods"][0] = "SmoothGrad"
+    draft["VarGrad"]["nt_samples"] = 41
     assert not commands
     assert panel.method_combo.currentText() == "Gradient"
     assert panel.compute_saliency_btn.text() == "Recompute Saliency"
@@ -2585,9 +2589,15 @@ def test_terminal_saliency_publication_wins_over_late_schedule_receipt(qtbot):
     assert panel.compute_saliency_btn.text() == "Computing..."
 
 
+@pytest.mark.parametrize(
+    "summary_fields",
+    [{"params": {}, "finished_run_count": 1}, {}],
+    ids=["empty-settings", "missing-settings"],
+)
 def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
     qtbot,
     monkeypatch,
+    summary_fields,
 ):
     def fake_execute(_panel, command, **_kwargs):
         if isinstance(command, SaliencyCommand):
@@ -2598,10 +2608,9 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
                 changed_state=ChangedState(),
                 diagnostics={
                     "payload_type": "saliency_summary",
-                    "params": {},
                     "saliency_available": False,
                     "configure_available": True,
-                    "finished_run_count": 1,
+                    **summary_fields,
                 },
             )
         if isinstance(command, VisualizeCommand):
@@ -2614,6 +2623,7 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
     )
     async_commands = []
     async_results = []
+    generations = []
 
     def fake_execute_async(_panel, command, *, on_result, **_kwargs):
         if isinstance(command, VisualizeCommand):
@@ -2625,6 +2635,7 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
             )
         async_commands.append(command)
         async_results.append(on_result)
+        generations.append(_kwargs["expected_publication_generation"])
         return True
 
     monkeypatch.setattr(
@@ -2670,6 +2681,9 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
         "profile": "recommended",
         "methods": ["Gradient", "Gradient * Input"],
     }
+    publication = panel._application_view_publication
+    assert publication is not None
+    assert generations == [publication.generation]
     assert panel.compute_saliency_btn.text() == "Computing..."
 
     async_results[0](
@@ -2684,80 +2698,6 @@ def test_visualization_panel_unconfigured_saliency_requires_explicit_action(
     assert len(async_commands) == 1
     assert panel.compute_saliency_btn.text() == "Compute Saliency"
     current_widget.show_message.assert_called_with("Computing saliency...")
-
-
-def test_visualization_panel_compute_button_uses_recommended_profile(
-    qtbot,
-    monkeypatch,
-):
-    async_commands = []
-    async_kwargs = []
-
-    def fake_execute(_panel, command, **_kwargs):
-        if isinstance(command, SaliencyCommand):
-            return CommandResult.success_result(
-                command_name="saliency",
-                message="Saliency parameters are not configured yet.",
-                state={},
-                changed_state=ChangedState(),
-                diagnostics={
-                    "payload_type": "saliency_summary",
-                    "saliency_available": False,
-                    "configure_available": True,
-                },
-            )
-        if isinstance(command, VisualizeCommand):
-            return _visualization_summary()
-        raise AssertionError(f"unexpected command: {command!r}")
-
-    def fake_execute_async(_panel, command, *, on_result, **_kwargs):
-        if isinstance(command, VisualizeCommand):
-            return _schedule_visualize_result(
-                _panel,
-                command,
-                on_result=on_result,
-                result=fake_execute(_panel, command),
-            )
-        async_commands.append(command)
-        async_kwargs.append(_kwargs)
-        return True
-
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command",
-        fake_execute,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.ui.panels.visualization.panel.execute_application_command_async",
-        fake_execute_async,
-    )
-    _install_panel_publication_runtime(
-        monkeypatch,
-        _application_query_with_saliency_state(
-            PostTrainingSaliencyStatus.idle(),
-            SaliencyMethodCoverageSnapshot(method="Gradient"),
-        ),
-    )
-
-    panel = _make_panel(qtbot, parent=StudyHost())
-    panel.update_panel()
-    qtbot.waitUntil(lambda: panel.last_application_query is not None)
-
-    panel.compute_saliency_btn.click()
-
-    assert len(async_commands) == 1
-    command = async_commands[0]
-    assert isinstance(command, SaliencyCommand)
-    assert command.method == "Gradient"
-    assert command.params == {
-        "profile": "recommended",
-        "methods": ["Gradient", "Gradient * Input"],
-    }
-    publication = panel._application_view_publication
-    assert publication is not None
-    assert async_kwargs[0]["expected_publication_generation"] == (
-        publication.generation
-    )
-    assert panel.compute_saliency_btn.text() == "Computing..."
 
 
 def test_saliency_resource_preflight_safe_dispatches_once_without_confirmation(

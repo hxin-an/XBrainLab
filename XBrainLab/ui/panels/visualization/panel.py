@@ -1804,7 +1804,7 @@ class VisualizationPanel(BasePanel):
             return InteractionOutcome.blocked(_SALIENCY_SETTINGS_REVIEW_TITLE)
 
         params = self._effective_saliency_params()
-        method_name = self._saliency_compute_method_name()
+        method_name = self._saliency_compute_method_name(params)
         methods = params.get("methods")
         methods_key = tuple(methods) if isinstance(methods, (list, tuple, set)) else ()
         started = self._start_saliency_compute(
@@ -1851,7 +1851,7 @@ class VisualizationPanel(BasePanel):
                 current_widget=self._current_saliency_view(),
             )
             return False
-        self._pending_saliency_params = dict(params)
+        self._pending_saliency_params = deepcopy(params)
         self._pending_saliency_generation = reviewed_generation
         self._saliency_settings_review_required = False
         self._saliency_settings_review_detail = ""
@@ -2098,9 +2098,7 @@ class VisualizationPanel(BasePanel):
         current_widget,
         attempt_key: tuple[object, ...],
         expected_publication_generation: int | None,
-        resource_preflight_confirmed: bool = False,
         resource_preflight_token: str | None = None,
-        resource_confirmation_replayed: bool = False,
     ) -> bool:
         """Dispatch one initial or backend-receipt-authorized saliency command."""
         operation_id: str | None = None
@@ -2123,7 +2121,7 @@ class VisualizationPanel(BasePanel):
                 params=params,
                 method_name=method_name,
                 expected_publication_generation=expected_publication_generation,
-                resource_confirmation_replayed=resource_confirmation_replayed,
+                resource_confirmation_replayed=resource_preflight_token is not None,
             )
 
         def handle_error(error: tuple) -> None:
@@ -2147,7 +2145,7 @@ class VisualizationPanel(BasePanel):
                     # receive conflicting compute intent.
                     method=method_name,
                     params=dict(params),
-                    resource_preflight_confirmed=resource_preflight_confirmed,
+                    resource_preflight_confirmed=resource_preflight_token is not None,
                     resource_preflight_token=resource_preflight_token,
                 ),
                 on_result=handle_result,
@@ -2159,12 +2157,7 @@ class VisualizationPanel(BasePanel):
             )
         except Exception:
             logger.exception("Could not set up the saliency compute worker")
-            self._finish_saliency_compute_failure(
-                message=_SALIENCY_COMPUTE_START_FAILED_MESSAGE,
-                attempt_key=attempt_key,
-                current_widget=current_widget,
-            )
-            return False
+            started = False
         if not started:
             self._finish_saliency_compute_failure(
                 message=_SALIENCY_COMPUTE_START_FAILED_MESSAGE,
@@ -2400,12 +2393,11 @@ class VisualizationPanel(BasePanel):
         resource_confirmation_replayed: bool = False,
     ) -> InteractionOutcome:
         if not isinstance(result, CommandResult):
-            self._finish_saliency_compute_failure(
+            return self._finish_saliency_compute_failure(
                 message=_SALIENCY_COMPUTE_INVALID_RESULT_MESSAGE,
                 attempt_key=attempt_key,
                 current_widget=current_widget,
             )
-            return InteractionOutcome.failed(_SALIENCY_COMPUTE_INVALID_RESULT_MESSAGE)
 
         if result.ok and result.diagnostics.get("action") == "schedule":
             if self._active_saliency_operation_id is None:
@@ -2424,13 +2416,10 @@ class VisualizationPanel(BasePanel):
                 or minimum_generation is None
                 or generation < minimum_generation
             ):
-                self._finish_saliency_compute_failure(
+                return self._finish_saliency_compute_failure(
                     message=_SALIENCY_COMPUTE_INVALID_RESULT_MESSAGE,
                     attempt_key=attempt_key,
                     current_widget=current_widget,
-                )
-                return InteractionOutcome.failed(
-                    _SALIENCY_COMPUTE_INVALID_RESULT_MESSAGE
                 )
             self._active_saliency_generation = generation
             self._saliency_interaction_continuation = reserve_interaction_continuation()
@@ -2480,18 +2469,16 @@ class VisualizationPanel(BasePanel):
                     resource_preflight=resource_preflight,
                     params=params,
                     method_name=method_name,
-                    expected_publication_generation=(expected_publication_generation),
-                    resource_confirmation_replayed=(resource_confirmation_replayed),
+                    expected_publication_generation=expected_publication_generation,
+                    resource_confirmation_replayed=resource_confirmation_replayed,
                     attempt_key=attempt_key,
                     current_widget=current_widget,
                 )
-            message = _SALIENCY_COMPUTE_FAILED_MESSAGE
-            self._finish_saliency_compute_failure(
-                message=message,
+            return self._finish_saliency_compute_failure(
+                message=_SALIENCY_COMPUTE_FAILED_MESSAGE,
                 attempt_key=attempt_key,
                 current_widget=current_widget,
             )
-            return InteractionOutcome.failed(message)
         self._saliency_compute_in_progress = False
         self._clear_active_saliency_operation()
         self._set_saliency_action_busy(False)
@@ -2526,23 +2513,17 @@ class VisualizationPanel(BasePanel):
     ) -> InteractionOutcome:
         """Ask once, then replay only the exact backend-issued saliency receipt."""
         if resource_confirmation_replayed:
-            self._finish_saliency_compute_failure(
+            return self._finish_saliency_compute_failure(
                 message=_SALIENCY_RESOURCE_RECEIPT_REJECTED_MESSAGE,
                 attempt_key=attempt_key,
                 current_widget=current_widget,
             )
-            return InteractionOutcome.failed(
-                _SALIENCY_RESOURCE_RECEIPT_REJECTED_MESSAGE
-            )
 
         def invalid_outcome() -> InteractionOutcome:
-            self._finish_saliency_compute_failure(
+            return self._finish_saliency_compute_failure(
                 message=_SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE,
                 attempt_key=attempt_key,
                 current_widget=current_widget,
-            )
-            return InteractionOutcome.failed(
-                _SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE
             )
 
         if resource_preflight is None:
@@ -2577,23 +2558,14 @@ class VisualizationPanel(BasePanel):
             )
 
         if attempt_key is None:
-            self._finish_saliency_compute_failure(
-                message=_SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE,
-                attempt_key=None,
-                current_widget=current_widget,
-            )
-            return InteractionOutcome.failed(
-                _SALIENCY_RESOURCE_CONFIRMATION_INVALID_MESSAGE
-            )
+            return invalid_outcome()
         started = self._dispatch_saliency_compute_command(
             params=params,
             method_name=method_name,
             current_widget=current_widget,
             attempt_key=attempt_key,
             expected_publication_generation=expected_publication_generation,
-            resource_preflight_confirmed=True,
             resource_preflight_token=challenge.challenge_id,
-            resource_confirmation_replayed=True,
         )
         if not started:
             return InteractionOutcome.failed(_SALIENCY_COMPUTE_START_FAILED_MESSAGE)
@@ -2644,12 +2616,13 @@ class VisualizationPanel(BasePanel):
         message: str,
         attempt_key: tuple[object, ...] | None,
         current_widget,
-    ) -> None:
+    ) -> InteractionOutcome:
         """Restore a retryable, visibly failed saliency action."""
         self._restore_saliency_action("failed", message, attempt_key)
         if current_widget is not None:
             current_widget.show_error(message)
         show_status_message(self, message)
+        return InteractionOutcome.failed(message)
 
     def _finish_saliency_compute_cancelled(
         self,
@@ -2968,11 +2941,13 @@ class VisualizationPanel(BasePanel):
         configured = self._configured_saliency_params()
         return deepcopy(configured) if configured else baseline_saliency_params()
 
-    def _saliency_compute_method_name(self) -> str:
+    def _saliency_compute_method_name(
+        self, params: dict[str, object] | None = None
+    ) -> str:
         """Return a label for the configured compute selection only."""
-        configured_methods = selected_saliency_methods_from_params(
-            self._effective_saliency_params()
-        )
+        if params is None:
+            params = self._effective_saliency_params()
+        configured_methods = selected_saliency_methods_from_params(params)
         return next(
             (method for method in ALL_SALIENCY_METHODS if method in configured_methods),
             "Gradient",
@@ -3376,21 +3351,9 @@ class VisualizationPanel(BasePanel):
             # A successful catalog without its backend-owned generation cannot
             # be paired safely with the accepted coverage publication. Do not
             # retry this stable contract failure in a tight UI loop.
-            message = _SALIENCY_PUBLICATION_UNAVAILABLE_MESSAGE
-            self.last_application_query = CommandResult.failure_result(
-                command_name="visualize",
-                message=message,
-                state=(
-                    after_publication.state
-                    if after_publication is not None
-                    else publication.state
-                ),
-                changed_state=ChangedState(),
-                error_type=ErrorType.PRECONDITION,
-                recoverable=True,
-                error_message=message,
+            self._settle_application_query_failure(
+                after_publication if after_publication is not None else publication
             )
-            self._application_summary_dirty = False
             return True
         if after_publication.generation != summary_generation:
             # The summary can contain Fold Set placeholders from an older

@@ -281,7 +281,7 @@ class ControlSidebar(QWidget):
                 "The saliency dialog was accepted without an applicable change."
             )
         staged = self.panel.stage_saliency_params(
-            dict(params), reviewed_generation=reviewed_generation
+            params, reviewed_generation=reviewed_generation
         )
         if staged is False:
             message = (
