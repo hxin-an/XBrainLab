@@ -198,42 +198,35 @@ class TestMessageBubble:
         assert document is not None
         assert document.textWidth() == 384  # 420 - margins - guard
 
-    def test_https_link_opens_after_host_confirmation(self, qtbot):
-        bubble = MessageBubble("[Link](https://example.com)", is_user=False)
+    @pytest.mark.parametrize(
+        ("confirmed", "opened", "path"),
+        [(True, True, ""), (True, False, "/private"), (False, True, "/private")],
+    )
+    def test_https_link_opens_only_after_host_confirmation(
+        self, qtbot, confirmed, opened, path
+    ):
+        url = QUrl(f"https://example.com{path}")
+        bubble = MessageBubble(f"[Link]({url.toString()})", is_user=False)
         qtbot.addWidget(bubble)
 
         with (
             patch(
                 "XBrainLab.ui.chat.message_bubble.ask_confirmation",
-                return_value=True,
+                return_value=confirmed,
             ) as mock_confirmation,
             patch(
-                "XBrainLab.ui.chat.message_bubble.QDesktopServices.openUrl"
+                "XBrainLab.ui.chat.message_bubble.QDesktopServices.openUrl",
+                return_value=opened,
             ) as mock_open,
         ):
-            url = QUrl("https://example.com")
-            bubble._on_link_clicked(url)
-
-        assert "example.com" in mock_confirmation.call_args.kwargs["message"]
-        mock_open.assert_called_once_with(url)
-
-    def test_https_link_does_not_open_when_confirmation_is_declined(self, qtbot):
-        bubble = MessageBubble("[Link](https://example.com)", is_user=False)
-        qtbot.addWidget(bubble)
-        with (
-            patch(
-                "XBrainLab.ui.chat.message_bubble.ask_confirmation",
-                return_value=False,
-            ) as mock_confirmation,
-            patch(
-                "XBrainLab.ui.chat.message_bubble.QDesktopServices.openUrl"
-            ) as mock_open_url,
-        ):
-            url = QUrl("https://example.com/private")
-            bubble._on_link_clicked(url)
+            assert bubble._on_link_clicked(url) is (confirmed and opened)
 
         mock_confirmation.assert_called_once()
-        mock_open_url.assert_not_called()
+        assert "example.com" in mock_confirmation.call_args.kwargs["message"]
+        if confirmed:
+            mock_open.assert_called_once_with(url)
+        else:
+            mock_open.assert_not_called()
 
     @pytest.mark.parametrize(
         "target",
@@ -259,7 +252,7 @@ class TestMessageBubble:
                 "XBrainLab.ui.chat.message_bubble.QDesktopServices.openUrl"
             ) as mock_open_url,
         ):
-            bubble._on_link_clicked(QUrl(target))
+            assert bubble._on_link_clicked(QUrl(target)) is False
 
         mock_confirmation.assert_not_called()
         mock_open_url.assert_not_called()

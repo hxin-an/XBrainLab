@@ -876,14 +876,13 @@ class TestDataSplittingPreviewDialogSplitters:
             worker.join(timeout=1)
             assert not worker.is_alive()
 
-    def test_preview_close_callback_ignores_deleted_qt_wrapper(self, dlg):
-        with (
-            patch(
+    def test_preview_close_callback_only_closes_live_qt_wrapper(self, dlg):
+        with patch.object(dlg, "close") as close:
+            with patch(
                 "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.sip.isdeleted",
                 return_value=True,
-            ),
-            patch.object(dlg, "close") as close,
-        ):
+            ):
+                dlg._close_when_preview_worker_stops()
+            close.assert_not_called()
             dlg._close_when_preview_worker_stops()
-
-        close.assert_not_called()
+            close.assert_called_once_with()

@@ -2519,14 +2519,32 @@ class TestAgentManagerMethods:
         agent_mgr,
     ):
         agent_mgr.chat_panel = MagicMock()
-        agent_mgr._workflow_ui_handoff_host.open = MagicMock()
+        request = WorkflowUiHandoffRequest.for_decision("create_epoch")
+        _publish_waiting_handoff_activity(agent_mgr, request)
+        resolution = _handoff_resolution(
+            request, WorkflowUiHandoffResolutionStatus.COMPLETED
+        )
+        agent_mgr._workflow_ui_handoff_host.open = MagicMock(return_value=resolution)
 
         agent_mgr.handle_workflow_ui_handoff(
-            {"tool_name": "create_epoch", "command": "configure_dataset_split"}
+            {
+                "request_id": request.request_id,
+                "tool_name": request.tool_name,
+                "command": "configure_dataset_split",
+            }
         )
 
+        agent_mgr.chat_panel.show_notice.assert_called_once_with(
+            "The requested XBrainLab settings could not be opened."
+        )
         agent_mgr._workflow_ui_handoff_host.open.assert_not_called()
         agent_mgr._assistant_runtime.resolve_ui_handoff.assert_not_called()
+
+        agent_mgr.handle_workflow_ui_handoff(request)
+        agent_mgr._workflow_ui_handoff_host.open.assert_called_once()
+        agent_mgr._assistant_runtime.resolve_ui_handoff.assert_called_once_with(
+            resolution
+        )
 
     def test_mismatched_handoff_resolution_is_not_forwarded(self, agent_mgr):
         agent_mgr.chat_panel = MagicMock()
@@ -2841,13 +2859,6 @@ class TestAgentManagerMethods:
             agent_mgr.chat_panel.show_inline_setup.assert_not_called()
             runtime.activate.assert_called_once_with(runtime.load_config.return_value)
 
-    def test_inline_setup_before_ui_initialization_is_noop(self, agent_mgr):
-        agent_mgr.chat_panel = None
-
-        agent_mgr._show_inline_setup(MagicMock())
-
-        agent_mgr._assistant_runtime.preview_launch.assert_not_called()
-
     @pytest.mark.parametrize(
         ("failure", "cache_ready"), [(None, True), (object(), False)]
     )
@@ -2855,11 +2866,16 @@ class TestAgentManagerMethods:
         self, agent_mgr, failure, cache_ready
     ):
         config = MagicMock(model_name="ibm-granite/granite-4.0-micro")
-        agent_mgr._assistant_runtime.preview_launch.return_value.failure = failure
-        agent_mgr.chat_panel = MagicMock()
+        preview = agent_mgr._assistant_runtime.preview_launch
+        preview.return_value.failure = failure
+        agent_mgr.chat_panel = None
+        agent_mgr._show_inline_setup(config)
+        preview.assert_not_called()
 
+        agent_mgr.chat_panel = MagicMock()
         agent_mgr._show_inline_setup(config)
 
+        preview.assert_called_once_with(config)
         detail = agent_mgr.chat_panel.show_inline_setup.call_args.args[0]
         assert detail == "Granite 4.0 Micro 3B (Recommended)\nEstimated 8 GB VRAM"
         assert (

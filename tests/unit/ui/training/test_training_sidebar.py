@@ -692,7 +692,9 @@ def test_training_start_publishes_preparing_data_split_before_dispatch(sidebar):
 def test_train_result_after_running_publication_does_not_reapply_state(sidebar):
     sidebar.on_training_started(refresh_ready=False)
 
-    _deliver_start_ack(sidebar)
+    with patch.object(sidebar, "check_ready_to_train") as check_ready:
+        _deliver_start_ack(sidebar)
+    check_ready.assert_not_called()
     assert sidebar.btn_stop.isEnabled() is True
 
 
@@ -705,12 +707,21 @@ def test_duplicate_late_train_results_cannot_overwrite_terminal_publication(side
     assert sidebar.btn_stop.isEnabled() is False
 
 
-@pytest.mark.parametrize("is_terminal", [True, False], ids=["terminal", "running"])
+@pytest.mark.parametrize(
+    ("usable", "is_terminal", "expected"),
+    [
+        (True, True, []),
+        (True, False, [call("Training started")]),
+        (False, False, []),
+        (True, None, []),
+    ],
+    ids=["terminal", "running", "unusable", "missing"],
+)
 def test_train_ack_only_reports_started_for_nonterminal_publication(
-    sidebar, is_terminal
+    sidebar, usable, is_terminal, expected
 ):
     publication = SimpleNamespace(
-        usable=True,
+        usable=usable,
         state=SimpleNamespace(
             training=SimpleNamespace(
                 terminal_outcome=SimpleNamespace(is_terminal=is_terminal),
@@ -722,21 +733,14 @@ def test_train_ack_only_reports_started_for_nonterminal_publication(
         patch.object(
             sidebar,
             "_application_publication",
-            return_value=publication,
+            return_value=publication if is_terminal is not None else None,
         ),
         patch.object(sidebar, "_show_status") as show_status,
+        patch.object(sidebar, "check_ready_to_train") as check_ready,
     ):
         _deliver_start_ack(sidebar)
 
-    assert show_status.call_args_list == (
-        [] if is_terminal else [call("Training started")]
-    )
-
-
-def test_completed_command_ack_leaves_readiness_to_publication(sidebar):
-    with patch.object(sidebar, "check_ready_to_train") as check_ready:
-        _deliver_start_ack(sidebar)
-
+    assert show_status.call_args_list == expected
     check_ready.assert_not_called()
 
 

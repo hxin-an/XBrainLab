@@ -1337,17 +1337,6 @@ class TestHandleToolResultLogic:
         assert terminal.correlation == request.correlation
         assert terminal.outcome == "completed"
 
-    def test_switch_panel_rejects_stale_navigation_terminal(self, ctrl):
-        request = AssistantPanelNavigationRequest(
-            target=AssistantPanelTarget.TRAINING,
-            correlation=AssistantTurnCorrelation(generation=999, turn_id=999),
-        )
-
-        ctrl.on_panel_navigation_resolved(request, success=True)
-
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        ctrl.turn_finished.emit.assert_not_called()
-
     @pytest.mark.parametrize("success", [True, False])
     def test_switch_panel_terminal_finishes_active_metrics_turn(self, ctrl, success):
         turn = ctrl.metrics.start_turn()
@@ -1356,8 +1345,28 @@ class TestHandleToolResultLogic:
             correlation=ctrl._active_turn_correlation(),
         )
 
+        current = request.correlation
+        assert current is not None
+        for stale in (
+            replace(current, generation=current.generation + 1),
+            replace(current, turn_id=current.turn_id + 1),
+        ):
+            ctrl.on_panel_navigation_resolved(
+                replace(request, correlation=stale), success=True
+            )
+        ctrl.response_presentation_ready.emit.assert_not_called()
+        ctrl.turn_finished.emit.assert_not_called()
+        assert ctrl.metrics.current_turn is turn
+
         ctrl.on_panel_navigation_resolved(request, success=success)
 
+        ctrl.response_presentation_ready.emit.assert_called_once()
+        ctrl.turn_finished.emit.assert_called_once()
+        terminal = ctrl.turn_finished.emit.call_args.args[0]
+        assert terminal.correlation == current
+        assert terminal.outcome == (
+            "completed" if success else "panel_navigation_failed"
+        )
         assert ctrl.metrics.current_turn is None
         assert turn.end_time >= turn.start_time
 

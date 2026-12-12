@@ -65,9 +65,15 @@ def _blocked_generation(backend):
     backend.model = model
 
     threads: list[Thread] = []
+    joining = Event()
+
+    class ModelThread(Thread):
+        def join(self, timeout: float | None = None) -> None:
+            joining.set()
+            super().join(timeout)
 
     def thread_factory(*args: Any, **kwargs: Any) -> Thread:
-        thread = Thread(*args, **kwargs)
+        thread = ModelThread(*args, **kwargs)
         threads.append(thread)
         return thread
 
@@ -92,6 +98,9 @@ def _blocked_generation(backend):
         consumer.start()
         try:
             assert started.wait(timeout=1)
+            # The consumer must exhaust the streamer before we probe the lease.
+            assert joining.wait(timeout=1)
+            assert consumer.is_alive()
             yield release, consumer
         finally:
             release.set()
