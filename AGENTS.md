@@ -91,7 +91,7 @@ async lifecycle；DTO、parser、renderer、純函式不是 owner。
 ## 驗證與完成語意
 
 - `scope-complete`：使用者要求的 observable outcome 與直接相關驗證已完成。
-- `checkpoint`：in-scope 行為或 evidence 仍缺少；不是停止條件，依handoff workflow繼續追蹤。
+- `checkpoint`：仍缺行為或證據，續做可處理項。全面清理請測前依 handoff workflow 核對原範圍。
 - `blocked`：需要新的使用者決策或本環境無法取得的必要資源。
 - `handoff-ready`：只在 `.agents/workflows/handoff-candidate.md` 的所有 applicable gate 對同一
   clean/explained exact commit 通過後使用。

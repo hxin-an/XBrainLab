@@ -5,6 +5,11 @@ For authorized delivery/merge, follow `docs/validation/README.md`; no duplicate 
 ## 1. Scope and source
 
 Check Git/PR identity and dirty ownership; preserve unrelated edits. Record behavior, protection and evidence gaps.
+Before declaring deep cleanup complete, inviting acceptance, opening a candidate or sending final
+manual steps, reconcile the original scope per [refactor review](refactor-slice.md). For the active
+seven-package plan run `python scripts/dev/audit_agent_guidance.py check --cleanup`. Missing proof or
+review, unknowns and rejected findings block all four actions even on green CI. Continue the next
+open item. Ask only for a concrete missing decision once independent work is exhausted.
 
 ## 2. Focused local evidence
 

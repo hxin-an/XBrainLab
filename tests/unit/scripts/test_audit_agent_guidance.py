@@ -7,11 +7,71 @@ import pytest
 from scripts.dev.audit_agent_guidance import (
     AGENTS_MAX_BYTES,
     RETIRED_EVAL_FILES,
+    audit_cleanup,
     audit_guidance,
     build_parser,
+    main,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_cleanup_command_refuses_missing_plan(tmp_path: Path, capsys) -> None:
+    assert main(["check", "--root", str(tmp_path), "--cleanup"]) == 1
+    assert "Cannot establish cleanup scope" in capsys.readouterr().out
+
+
+@pytest.fixture
+def reviewed_plan() -> str:
+    rows = [
+        f"| {key} | 0 | AGENTS.md:1 核對第{key}項的故障輸入 | 通過 reviewer |"
+        for key in (*range(1, 8), "全局")
+    ]
+    return "\n".join(
+        [
+            "## 清理結案核對",
+            "目前為 **已核對**",
+            "| 工作包 | 未決數 | 證據 | 非作者覆核 |",
+            "| --- | ---: | --- | --- |",
+            *rows,
+            "覆核版本 " + "a" * 40,
+            "## 七個工作包",
+        ]
+    )
+
+
+def test_review_is_bound_to_source_and_scope(reviewed_plan: str) -> None:
+    """Check record structure only. Reviewers must still challenge the findings."""
+    tracked = {"AGENTS.md"}
+    assert audit_cleanup(REPO_ROOT, reviewed_plan, "a" * 40, tracked) == []
+    assert audit_cleanup(REPO_ROOT, reviewed_plan, "a" * 40, set())
+    assert audit_cleanup(REPO_ROOT, reviewed_plan, "b" * 40, tracked)
+    assert audit_cleanup(REPO_ROOT, "24 checks passed", "a" * 40, tracked)
+
+
+@pytest.mark.parametrize(
+    ("original", "broken"),
+    [
+        ("| 2 | 0", "| 2 | ?"),
+        ("| 4 | 0", "| 4 | 2"),
+        ("| 7 |", "| 6 |"),
+        ("| 全局 |", "全局"),
+        ("通過 reviewer", "退回"),
+        ("通過 reviewer", "通過"),
+        ("AGENTS.md:1", "CI PASS"),
+        ("AGENTS.md:1", "absent.py:1"),
+        ("AGENTS.md:1", "AGENTS.md:999999"),
+        ("AGENTS.md:1", "../AGENTS.md:1"),
+        ("覆核版本 ", "覆核版本 待核\n覆核版本 "),
+        ("已核對", "checkpoint"),
+    ],
+)
+def test_incomplete_cleanup_cannot_be_delivered(
+    reviewed_plan: str, original: str, broken: str
+) -> None:
+    assert audit_cleanup(
+        REPO_ROOT, reviewed_plan.replace(original, broken, 1), "a" * 40, {"AGENTS.md"}
+    )
 
 
 def test_current_repository_guidance_passes_the_public_audit() -> None:

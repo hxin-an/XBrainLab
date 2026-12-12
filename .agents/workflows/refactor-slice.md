@@ -15,5 +15,9 @@
 5. Check [test sensitivity](test-audit.md) and [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness)
    separately from regressions. Revisit similar sites if a review exposes a missed class of issues.
    Unread areas, unresolved decisions or unverified fixes keep the original scope open.
-6. For handoff, give the revision, supported commands, expected observations, actual results and
+6. Recompute candidates on the current source. Reconcile both directions with the prior list,
+   including additions, renamed and removed items. A passing run cannot prove fault sensitivity
+   or necessity. Have a non-author challenge coverage of the original scope and retention reasons
+   against actual evidence, including unchanged areas. Reopen all affected groups on a missed class.
+7. For handoff, give the revision, supported commands, expected observations, actual results and
    limits. Another maintainer must be able to check the claim without chat history or local logs.

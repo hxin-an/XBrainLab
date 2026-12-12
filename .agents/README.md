@@ -27,11 +27,11 @@
 
 核對使用者要求、目標工作樹、HEAD、未提交修改與該版本指引。若載入的是其他分支，
 先核對差異。對照 `docs/planning/now.md`、實際證據、進行中程序及阻礙，續做原範圍
-尚未完成的工作。保留交付階段的 PR、來源與 CI 身分。壓縮不改變授權或工作階段。
+尚未完成的工作。清理先查全表，續做下一個可處理項。保留 PR、來源與 CI 身分。壓縮不改變授權或工作階段。
 
 ## Model dispatch
 
-Repository defaults live in `.codex/config.toml`. Inherit session effort and parent worker settings.
+Defaults live in `.codex/config.toml`. Inherit unless the user specifies a model. Verify actual launches.
 At launch, check visible model, effort, instruction and skill discovery. Report overrides or unknowns.
 Do not infer runtime settings from defaults, silently substitute models or change global settings
 or permissions. Product Assistant settings are separate.
