@@ -10,7 +10,7 @@
 依[目標架構](../target/architecture.md)與[現況](../architecture/README.md)核對 GUI、英文 Assistant、
 Python Session → ApplicationService → 領域服務 → Study 與發布。沿用既有 owner。
 全部功能、UI 文字及互動、EEG 資料語意、公開 API、設定與舊資料、recipe 讀回、確認、取消、
-資料一致性及必要 gate 均需保留。沒有可見 UI 變更授權。不得更動研究封存、資料或共用環境。
+資料一致性及必要 gate 均需保留。僅授權下列兩項可見匯入修正。不得更動研究封存、資料或共用環境。
 小提交可逐一回退，單一整合例外不免除切片複雜度與高風險獨立審查。
 
 ## 本階段施工與結案條件
@@ -22,25 +22,22 @@ Python Session → ApplicationService → 領域服務 → Study 與發布。沿
 
 ## 清理結案核對
 
-目前為 **checkpoint**。`bc6536f7` 通過回歸，當時卻在未決項仍存在時請測。撤回這次
-集中請測。保留原定七包、未改檔及測試分母。從 `d234cd98` 恢復全面清理，沿用現有指引稽核和
-施工表。先追未用腳本與讀取端、共用 fixture 及資料領域重複判定，再核對服務、分析和桌面。
-以原入口、故障反例和改前後同一批測試比對，獨立挑戰每個保留理由。可見匯入修正待確認。
-不改研究封存或正式 gate。使用者指定本輪新 subagent 一律明確
-選 `gpt-6.3-astra`，不用未確認版本代替。已完成的舊審查不能冒充本輪全局覆核。
+目前為 **已核對**。涵蓋原定七包、未改檔及測試分母，採用原入口、故障反例及
+改前改後同一批測試。使用者指定本輪新 subagent 一律選 `gpt-6.3-astra`。
+此表記錄來源審查，交付另需同提交 CI、來源多樣性與桌面實物證據。
 
 | 工作包 | 未決數 | 下一步或已核對的反例與證據 | 非作者覆核 |
 | --- | ---: | --- | --- |
 | 1 | 0 | scripts/validation/data_import_capture_contract.py:50 第一頁曾接受跳頁及雙按鈕。兩個走讀器現在拒絕，移除重複比對，241 項通過。清除無使用者的開發型別依賴，Poetry 核對鎖檔通過 | 通過 review_tools |
 | 2 | 0 | tests/unit/backend/application/test_application_publication.py:1105 並行讀取曾無法發現寫入完全缺失，現驗最後版本及 stale。另以真 Trainer 驗替換、折順序、拒絕，驗 callback 次數，對帳 10,509 個案例與選跑紀錄 | 通過 review_core |
 | 3 | 0 | XBrainLab/backend/application/montage_capability.py:53 重讀座標可被替換成 NaN。改以同一批數值逐列驗證、檢查秩及保存，另以共用 epochs 的多折測試確認資源估算維持分折計算遮罩 | 通過 review_core |
-| 4 | 2 | 共用候選、標籤來源、位置與複核的清單及錨點規則。570 項、32 項實物走讀和 40,000 組行為對照通過。三欄 MAT 預覽及 Match Labels 既有行為仍待決策 | 部分通過 review_domains |
+| 4 | 0 | tests/unit/backend/load_data/test_label_carriers.py:1049 三欄事件表原顯示 9 值而載入 3 筆，改共用末欄選擇；實際 288 筆核對至 epochs 和 recipe。tests/unit/ui/dialogs/dataset/import_wizard/test_events.py:487 全排除會恢復舊類，現驗新增、換來源、舊表合併。後端 575 項、精靈與相鄰整合 453 項通過。review_domains、review_mat_final 及 review_match 分別覆核 | 通過 review_match |
 | 5 | 0 | tests/unit/backend/dataset/test_epochs.py:124 後一錄製事件碼衝突曾改寫前一錄製。雙來源真實 MNE 驗證失敗不殘留、成功聚合及回寫，兩處切分共用種子範圍，560 項綠燈並複驗成功回寫 | 通過 review_core |
 | 6 | 0 | XBrainLab/ui/core/figure_canvas.py:48 計時器建立中斷後可清除半建構畫布並保留舊圖，644 項通過。共用索引及跨折順序規則，2,928 組新舊結果及錯誤一致，16 組封存雜湊一致 | 通過 review_domains |
 | 7 | 0 | XBrainLab/llm/rag/retriever.py:176 模擬替換檔案曾令雙索引分別收到 161 和 1 筆。現在只讀一次，逐項核對兩路 161 筆一致。離線 13 項、相關測試 372 項通過，快取查詢由 1,251 次降為 52 次 | 通過 review_domains |
-| 全局 | ? | 原有 134 份千行檔與 83 個超標函式包含未改處。3D 以真實 VTK representation 檢查幾何，重建及無 renderer 兩路通過。重算 133 份千行檔與 71 個 C901 超過 15 的函式，待全局覆核、匯入決策與同版本驗證 | 待核 |
+| 全局 | 0 | tests/unit/ui/test_visualization.py:1341 真實 VTK 幾何取代複製實作，無 renderer 與重建均驗。原 134 份千行檔和 83 個高複雜函式逐項對帳，現 133 份和 71 個。複核新增匯入反例，確認舊版只有分類表時排除結果亦能送達 | 通過 integrated_review |
 
-覆核版本 7c195d6a3a2597ab25e2cea896dc7e35e6997d8e
+覆核版本 def97ca4877d8a8e6ab286ba5754f0196b0638b5
 
 工作包對照下方七包。數量未知記 `?`。每次恢復先選仍能做的項目更新此表。
 清零時填「相對檔名:行號 反例與結論」和「通過 覆核者代號」。最後由非作者重算範圍，
@@ -56,9 +53,10 @@ Python Session → ApplicationService → 領域服務 → Study 與發布。沿
 補測後再掃得 222 個候選，除上述推論測試，還需對上已更名且同時檢查有效與已刪除
 Qt 物件的 `test_preview_close_callback_only_closes_live_qt_wrapper`。未命中不代表已具故障敏感性。
 
-本輪從 `d234cd98` 的 7,032 個測試定義、222 個候選接續。合併後 7,024 個定義，
+本輪從 `d234cd98` 的 7,032 個測試定義、222 個候選接續。匯入修正前合併為 7,024 個定義，
 高 mock 154 個、無直接斷言且有 mock 互動 68 個、重疊 4 個，共 218 個候選。
 實收由 10,502 改為 10,509（+13 / −6），分批證據與同版全套分列。
+兩個匯入修正後 Windows 收集 10,519 例（新增 11、取代 1），原 218 個篩選候選不變。
 型別基線及另查的 28 份變更產品檔均無診斷。全產品 mypy 仍有 38 份固定來源
 共 186 項既有診斷，未改動上游模型或排除範圍。
 
@@ -69,8 +67,10 @@ Qt 物件的 `test_preview_close_callback_only_closes_live_qt_wrapper`。未命�
 覆核範圍包括未改檔，需找同類問題。所有有效發現修正後由非作者確認。
 未處置項、未驗修正、未解退回或缺乏具體理由的保留項均須歸零。
 
-保留 UI、資料語意、公開契約、研究及使用者設定。MAT 三欄預覽差異先確認現況，
-改變顯示要有使用者決策。第三方來源保留雜湊與授權，不排除診斷來製造綠燈。
+使用者已確認 `eeebe044` 重現的兩項匯入修正。三欄多列 MAT 標籤預覽同載入取末欄，
+保留單列、單欄、時間及事件錨點。Match Labels 尊重全排除，允許編輯新增類別並保留內部草稿。
+以真實 GDF、原始標籤向量及 MNE 事件獨立驗證三欄 MAT 讀取、剔除後 epochs 和重播。
+第三方來源保留雜湊與授權，不排除診斷來製造綠燈。
 集中手測待同版必要證據通過。僅在確需外部決策或資源且無其他可施工項時報阻擋。
 合併另需批准。恢復施工先讀此表、核對工作樹和未完成項，沿用有效證據。
 
@@ -169,6 +169,6 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 `PYVISTA_OFF_SCREEN=false` 執行 `python -m pytest tests/integration/ui/test_saliency_compute_entrypoints.py -k tab_3d`。
 本機驗證未涵蓋原生 macOS、跨主機共用磁碟和所有資料集。
 
-下一步從上表尚可處理的工作繼續。未決項歸零且通過全局覆核後，才核對同版正式交付證據。
+下一步核對同提交正式交付證據，完成後一次集中手測。若出現新反例，重開相關工作包並重驗。
 已授權更新單一整合 PR #169。未授權合併。舊 PR 的結果不能替代本版。未解決、未驗證或未逐項確認的項目
 不得填作已完成。研究封存、使用者設定與共用環境保持原狀。
