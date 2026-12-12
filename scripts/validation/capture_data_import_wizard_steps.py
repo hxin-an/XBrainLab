@@ -44,8 +44,10 @@ from PyQt6.QtWidgets import (
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
     inspect_screenshot_artifact,
-    is_nearly_black,
+    publish_capture_files,
     qt_reference_image,
+    replace_capture_directory,
+    save_capture_png,
     write_capture_manifest,
 )
 from scripts.validation.capture_data_import_match_label_placement_modes import (
@@ -139,23 +141,19 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_OUTPUT_DIR,
         help="Directory for canonical PNG evidence.",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--only",
         action="append",
         choices=[spec.filename for spec in specs],
         help="Capture only this artifact; repeat for multiple artifacts.",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--validate-only",
         action="store_true",
         help="Validate the existing complete manifest without capturing.",
     )
-    parser.add_argument(
-        "--placement-mode",
-        choices=tuple(PLACEMENT_MODE_SCREENSHOTS),
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
+    mode.add_argument(
         "--placement-batch",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -164,27 +162,16 @@ def main(argv: list[str] | None = None) -> int:
     expected_surfaces = [spec.filename for spec in specs]
     selected_set = set(args.only or expected_surfaces)
     output_dir = args.output_dir.expanduser().resolve()
-    if args.placement_mode or args.placement_batch:
+    if output_dir.exists() and not output_dir.is_dir():
+        parser.error("--output-dir must name a directory")
+    if args.placement_batch:
         if os.environ.get("XBRAINLAB_PLACEMENT_CAPTURE_CHILD") != "1":
             parser.error(
                 "placement capture options are reserved for isolated child capture"
             )
-        if args.placement_mode and args.placement_batch:
-            parser.error("placement mode and batch options are mutually exclusive")
-        selected = (
-            placement_specs
-            if args.placement_batch
-            else tuple(
-                spec
-                for spec in placement_specs
-                if spec.placement_mode == args.placement_mode
-            )
-        )
-        _capture_specs_in_process(selected, output_dir)
+        _capture_specs_in_process(placement_specs, output_dir)
         return 0
     if args.validate_only:
-        if args.only:
-            parser.error("--validate-only cannot be combined with --only")
         payload = load_data_import_capture_manifest(output_dir)
         ok, reason = _validate_generator_manifest(
             payload,
@@ -213,21 +200,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.only:
             _capture_specs_in_process(selected_specs, staging_dir)
         else:
-            _capture_specs_in_isolated_processes(selected_specs, staging_dir)
-            _capture_placement_specs_in_isolated_processes(
-                placement_specs,
-                staging_dir,
+            _capture_specs_in_isolated_processes(
+                selected_specs, staging_dir, placement_specs=placement_specs
             )
+        selected_surfaces = [spec.filename for spec in selected_specs]
+        qt_platform = QApplication.platformName() if args.only else "xcb"
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)
         manifest = build_data_import_capture_manifest(
             staging_dir,
             expected_surfaces=expected_surfaces,
-            selected_surfaces=[spec.filename for spec in selected_specs],
+            selected_surfaces=selected_surfaces,
             source_identity=source_identity_at_completion,
             source_identity_at_start=source_identity_at_start,
             capture_started_at=capture_started_at,
             generated_at=datetime.now(UTC),
-            qt_platform=QApplication.platformName() if args.only else "xcb",
+            qt_platform=qt_platform,
             session_id=session_id,
         )
         _bind_generator_manifest(
@@ -235,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             output_dir=staging_dir,
             canonical_specs=selected_specs,
             placement_specs=placement_specs if not args.only else (),
-            qt_platform=QApplication.platformName() if args.only else "xcb",
+            qt_platform=qt_platform,
         )
         ok, reason = _validate_generator_manifest(
             manifest,
@@ -247,15 +234,12 @@ def main(argv: list[str] | None = None) -> int:
         if not ok:
             raise RuntimeError(f"Data Import capture contract failed: {reason}")
         write_capture_manifest(staging_dir / MANIFEST_NAME, manifest)
-        _publish_capture(
-            staging_dir,
-            output_dir,
-            selected_surfaces=[
-                *(spec.filename for spec in selected_specs),
-                *(spec.filename for spec in placement_specs if not args.only),
-            ],
-            replace_complete=not bool(args.only),
-        )
+        if args.only:
+            publish_capture_files(
+                staging_dir, output_dir, selected_surfaces, manifest=MANIFEST_NAME
+            )
+        else:
+            replace_capture_directory(staging_dir, output_dir)
     return 0
 
 
@@ -286,20 +270,22 @@ def _bind_generator_manifest(
     manifest["capture_environment"] = environment
     manifest["claims"] = list(GENERATOR_CLAIMS)
     manifest["limitations"] = list(GENERATOR_LIMITATIONS)
-    placement_screenshots: dict[str, dict[str, Any]] = {}
-    for spec in placement_specs:
-        mode = str(spec.placement_mode or "")
-        metadata = inspect_screenshot_artifact(output_dir / spec.filename)
-        metadata.update(
-            {
-                "path": spec.filename,
-                "mode": mode,
-                "viewport": list(spec.expected_size),
-                "scale_factor": scale_factor,
-            }
-        )
-        placement_screenshots[mode] = metadata
-    manifest["placement_mode_screenshots"] = placement_screenshots
+    manifest["placement_mode_screenshots"] = {
+        spec.placement_mode: _placement_metadata(output_dir, spec, scale_factor)
+        for spec in placement_specs
+    }
+
+
+def _placement_metadata(
+    root: Path, spec: CanonicalCaptureSpec, scale_factor: str
+) -> dict[str, Any]:
+    return {
+        **inspect_screenshot_artifact(root / spec.filename),
+        "path": spec.filename,
+        "mode": spec.placement_mode,
+        "viewport": list(spec.expected_size),
+        "scale_factor": scale_factor,
+    }
 
 
 def _validate_generator_manifest(
@@ -324,39 +310,26 @@ def _validate_generator_manifest(
     )
     if not ok:
         return ok, reason
-    if (
-        payload.get("generator")
-        != "scripts/validation/capture_data_import_wizard_steps.py"
-    ):
-        return False, "Data Import generator binding is missing."
     if payload.get("claims") != list(GENERATOR_CLAIMS):
         return False, "Data Import claims are missing or unsupported."
     if payload.get("limitations") != list(GENERATOR_LIMITATIONS):
         return False, "Data Import limitations are missing or unsupported."
 
-    environment_value = payload.get("capture_environment")
-    environment = environment_value if isinstance(environment_value, Mapping) else {}
-    scope_value = payload.get("capture_scope")
-    scope = scope_value if isinstance(scope_value, Mapping) else {}
-    selected_value = scope.get("selected_surfaces")
-    selected = (
-        list(selected_value)
-        if isinstance(selected_value, list)
-        and all(isinstance(item, str) for item in selected_value)
-        else []
-    )
+    # The base contract has verified the selected paths and decoded metadata.
+    environment = payload["capture_environment"]
+    screenshots = dict(payload["screenshots"])
     expected_viewports = {
         spec.filename: list(spec.expected_size)
         for spec in (*canonical_specs, *placement_specs)
-        if spec.filename in selected or spec.placement_mode
+        if spec.filename in screenshots or spec.placement_mode
     }
     if (
-        environment.get("virtual_screen") != [1600, 1400]
+        environment.get("qt_platform") != "xcb"
+        or environment.get("virtual_screen") != [1600, 1400]
         or not str(environment.get("scale_factor") or "")
         or environment.get("surface_viewports") != expected_viewports
     ):
         return False, "Data Import environment/viewport/scale binding is incomplete."
-
     placement_value = payload.get("placement_mode_screenshots")
     placement = placement_value if isinstance(placement_value, Mapping) else {}
     expected_modes = {
@@ -369,22 +342,22 @@ def _validate_generator_manifest(
     root = output_dir.expanduser().resolve()
     scale_factor = str(environment.get("scale_factor") or "")
     for mode, spec in expected_modes.items():
-        recorded_value = placement.get(mode)
-        recorded = recorded_value if isinstance(recorded_value, Mapping) else {}
-        observed = inspect_screenshot_artifact(root / spec.filename)
-        observed.update(
-            {
-                "path": spec.filename,
-                "mode": mode,
-                "viewport": list(spec.expected_size),
-                "scale_factor": scale_factor,
-            }
-        )
-        if dict(recorded) != observed:
+        observed = _placement_metadata(root, spec, scale_factor)
+        if placement[mode] != observed:
             return (
                 False,
                 f"Data Import placement screenshot metadata/hash mismatch: {mode}.",
             )
+        screenshots[spec.filename] = observed
+
+    for name, metadata in screenshots.items():
+        if not metadata["readable"]:
+            return False, f"Data Import screenshot is missing or unreadable: {name}."
+        if (
+            metadata["format"] != "PNG"
+            or metadata["dimensions"] != expected_viewports[name]
+        ):
+            return False, f"Data Import PNG format or dimensions do not match: {name}."
     return True, ""
 
 
@@ -392,84 +365,66 @@ def _new_capture_session_id() -> str:
     return f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
 
 
-def _publish_capture(
-    staging_dir: Path,
-    output_dir: Path,
-    *,
-    selected_surfaces: list[str],
-    replace_complete: bool = False,
-) -> None:
-    """Publish settled PNGs first, then atomically replace the manifest last."""
-    if replace_complete:
-        publication_dir = output_dir.parent / f".{output_dir.name}-publish"
-        backup_dir = output_dir.parent / f".{output_dir.name}-backup"
-        for path in (publication_dir, backup_dir):
-            if path.exists():
-                shutil.rmtree(path)
-        shutil.copytree(staging_dir, publication_dir)
-        if output_dir.exists():
-            output_dir.replace(backup_dir)
-        try:
-            publication_dir.replace(output_dir)
-        except Exception:
-            if backup_dir.exists() and not output_dir.exists():
-                backup_dir.replace(output_dir)
-            raise
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        return
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for filename in selected_surfaces:
-        destination = output_dir / filename
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        (staging_dir / filename).replace(destination)
-    (staging_dir / MANIFEST_NAME).replace(output_dir / MANIFEST_NAME)
-
-
 def _capture_specs_in_isolated_processes(
     specs: Sequence[CanonicalCaptureSpec],
     staging_dir: Path,
+    *,
+    placement_specs: Sequence[CanonicalCaptureSpec],
 ) -> None:
-    """Capture each canonical scenario family in a fresh Qt/Xvfb boundary."""
-    script = Path(__file__).resolve()
+    """Capture each scenario family and the placement batch in fresh Xvfb sessions."""
     xvfb = shutil.which("Xvfb")
     if xvfb is None:
         raise RuntimeError("Complete Data Import capture requires Xvfb.")
+    for batch in _canonical_capture_batches(specs):
+        _capture_batch(xvfb, staging_dir, batch, placement=False)
+    _capture_batch(xvfb, staging_dir, placement_specs, placement=True)
+
+
+def _capture_batch(
+    xvfb: str,
+    staging_dir: Path,
+    batch: Sequence[CanonicalCaptureSpec],
+    *,
+    placement: bool,
+) -> None:
     child_environment = dict(os.environ)
     child_environment["QT_QPA_PLATFORM"] = "xcb"
-    for batch in _canonical_capture_batches(specs):
-        server, display = _start_xvfb(xvfb)
-        child_environment["DISPLAY"] = display
-        only_arguments = [
-            argument for spec in batch for argument in ("--only", spec.filename)
-        ]
-        try:
-            completed = subprocess.run(  # noqa: S603 - current Python executable.
-                [
-                    sys.executable,
-                    str(script),
-                    "--output-dir",
-                    str(staging_dir),
-                    *only_arguments,
-                ],
-                cwd=ROOT,
-                check=False,
-                env=child_environment,
-            )
-        finally:
-            _stop_xvfb(server)
-        if completed.returncode != 0:
-            raise RuntimeError(
-                "Data Import scenario-family capture failed: "
-                f"{', '.join(spec.filename for spec in batch)} "
-                f"(exit {completed.returncode})."
-            )
+    if placement:
         for spec in batch:
-            if not (staging_dir / spec.filename).is_file():
-                raise RuntimeError(
-                    f"Data Import child capture did not publish: {spec.filename}."
-                )
+            if not spec.placement_mode:
+                raise RuntimeError(f"Placement capture has no mode: {spec.filename}")
+        child_environment["XBRAINLAB_PLACEMENT_CAPTURE_CHILD"] = "1"
+        arguments = ["--placement-batch"]
+    else:
+        arguments = [arg for spec in batch for arg in ("--only", spec.filename)]
+    server, display = _start_xvfb(xvfb)
+    child_environment["DISPLAY"] = display
+    try:
+        completed = subprocess.run(  # noqa: S603 - current Python executable.
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--output-dir",
+                str(staging_dir),
+                *arguments,
+            ],
+            cwd=ROOT,
+            check=False,
+            env=child_environment,
+        )
+    finally:
+        _stop_xvfb(server)
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "Data Import scenario-family capture failed: "
+            f"{', '.join(spec.filename for spec in batch)} "
+            f"(exit {completed.returncode})."
+        )
+    for spec in batch:
+        if not (staging_dir / spec.filename).is_file():
+            raise RuntimeError(
+                f"Data Import child capture did not publish: {spec.filename}."
+            )
 
 
 def _canonical_capture_batches(
@@ -492,50 +447,6 @@ def _canonical_capture_batches(
     if len(flattened) != len(set(flattened)) or set(flattened) != set(expected):
         raise RuntimeError("Data Import scenario-family inventory is incomplete.")
     return nonempty
-
-
-def _capture_placement_specs_in_isolated_processes(
-    specs: Sequence[CanonicalCaptureSpec],
-    staging_dir: Path,
-) -> None:
-    """Capture placement modes in isolated xcb child processes."""
-    script = Path(__file__).resolve()
-    xvfb = shutil.which("Xvfb")
-    if xvfb is None:
-        raise RuntimeError("Complete Data Import capture requires Xvfb.")
-    child_environment = dict(os.environ)
-    child_environment["QT_QPA_PLATFORM"] = "xcb"
-    child_environment["XBRAINLAB_PLACEMENT_CAPTURE_CHILD"] = "1"
-    for spec in specs:
-        if not spec.placement_mode:
-            raise RuntimeError(f"Placement capture has no mode: {spec.filename}")
-    server, display = _start_xvfb(xvfb)
-    child_environment["DISPLAY"] = display
-    try:
-        completed = subprocess.run(  # noqa: S603 - current Python executable.
-            [
-                sys.executable,
-                str(script),
-                "--output-dir",
-                str(staging_dir),
-                "--placement-batch",
-            ],
-            cwd=ROOT,
-            check=False,
-            env=child_environment,
-        )
-    finally:
-        _stop_xvfb(server)
-    if completed.returncode != 0:
-        raise RuntimeError(
-            "Data Import placement-family capture failed "
-            f"(exit {completed.returncode})."
-        )
-    for spec in specs:
-        if not (staging_dir / spec.filename).is_file():
-            raise RuntimeError(
-                f"Data Import placement capture did not publish: {spec.filename}."
-            )
 
 
 def _start_xvfb(executable: str) -> tuple[subprocess.Popen[str], str]:
@@ -800,22 +711,12 @@ def _capture(
     first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
     for _attempt in range(3):
         try:
-            _settle_window_for_capture(widget)
-            _save_window_capture(_grab_window(widget), first_frame)
-            _assert_complete_capture_frame(
-                widget,
-                first_frame,
-                spec,
-                logical_name=spec.filename,
-            )
-            _settle_window_for_capture(widget)
-            _save_window_capture(_grab_window(widget), output_path)
-            _assert_complete_capture_frame(
-                widget,
-                output_path,
-                spec,
-                logical_name=spec.filename,
-            )
+            for frame in (first_frame, output_path):
+                _settle_window_for_capture(widget)
+                save_capture_png(_grab_window(widget), frame, optimize=True)
+                _assert_complete_capture_frame(
+                    widget, frame, spec, logical_name=spec.filename
+                )
             _assert_consecutive_complete_frames(first_frame, output_path)
         except RuntimeError as exc:
             last_error = exc
@@ -849,24 +750,6 @@ def _assert_complete_capture_frame(
     _assert_no_clipped_inline_actions(widget, screenshot)
     _assert_single_vertical_scroll_owner(widget, screenshot)
     _assert_required_capture_regions(widget, screenshot)
-
-
-def _save_window_capture(pixmap: QPixmap, output_path: Path) -> None:
-    if pixmap.isNull():
-        raise RuntimeError(f"Could not grab {output_path}.")
-    if not pixmap.save(str(output_path)):
-        raise RuntimeError(f"Could not save {output_path}.")
-    _normalize_png_for_artifact(output_path)
-    if is_nearly_black(output_path):
-        raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
-
-
-def _normalize_png_for_artifact(output_path: Path) -> None:
-    """Re-encode Qt captures as decoder-compatible RGB PNG artifacts."""
-    with Image.open(output_path) as captured:
-        normalized = captured.convert("RGB")
-        normalized.load()
-    normalized.save(output_path, format="PNG", optimize=True)
 
 
 def _grab_window(widget: QWidget) -> QPixmap:
@@ -959,7 +842,7 @@ def _assert_key_text_rendered(widget: QWidget, screenshot: Path) -> None:
     ]
     for name in ("cancel_button", "next_button", "apply_button"):
         control = getattr(widget, name, None)
-        if isinstance(control, QWidget) and control.isVisible():
+        if control is not None and isinstance(control, QWidget) and control.isVisible():
             controls.append(control)
     _assert_text_controls_rendered(
         widget,
@@ -1122,7 +1005,7 @@ def _canonical_text_controls(
     controls: list[QWidget] = [title_label]
     if not spec.has_wizard_chrome:
         close_button = getattr(widget, "close_button", None)
-        if not isinstance(close_button, QPushButton):
+        if close_button is None or not isinstance(close_button, QPushButton):
             raise RuntimeError(f"Missing Close action for {spec.filename}.")
         if close_button.text() != spec.primary_action or not close_button.isVisibleTo(
             widget
@@ -1157,7 +1040,8 @@ def _canonical_text_controls(
 
     cancel_button = getattr(widget, "cancel_button", None)
     if (
-        not isinstance(cancel_button, QPushButton)
+        cancel_button is None
+        or not isinstance(cancel_button, QPushButton)
         or cancel_button.text() != "Cancel"
         or not cancel_button.isVisibleTo(widget)
     ):
@@ -1169,7 +1053,8 @@ def _canonical_text_controls(
     )
     primary_button = getattr(widget, primary_name, None)
     if (
-        not isinstance(primary_button, QPushButton)
+        primary_button is None
+        or not isinstance(primary_button, QPushButton)
         or primary_button.text() != spec.primary_action
         or not primary_button.isVisibleTo(widget)
     ):

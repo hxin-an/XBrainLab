@@ -24,6 +24,7 @@ from PIL import Image, ImageStat
 from PyQt6.QtCore import (
     QCoreApplication,
     QEvent,
+    QModelIndex,
     QPoint,
     QRect,
     QSize,
@@ -60,10 +61,11 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
-    is_nearly_black,
+    publish_capture_files,
     qt_control_bounds,
     qt_control_text,
     qt_reference_image,
+    save_capture_png,
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
@@ -124,7 +126,6 @@ from XBrainLab.ui.panels.training.panel import TrainingPanel
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "app-polish"
-OUTPUT_DIR = DEFAULT_OUTPUT_DIR
 _T = TypeVar("_T")
 
 
@@ -145,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--only",
         action="append",
-        choices=[filename for filename, _factory in captures],
+        choices=capture_names,
         help="Capture only this filename; repeat for multiple surfaces.",
     )
     parser.add_argument(
@@ -186,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     with isolated_capture_config():
         instance = QApplication.instance()
         app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+        if not source_identity_at_start.get("source_digest"):
+            raise RuntimeError("App-polish capture requires an initial source digest.")
         _apply_capture_application_theme(app)
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(
@@ -214,12 +217,6 @@ def main(argv: list[str] | None = None) -> int:
                     app.processEvents()
             _write_readme(staging_dir, selected_surfaces)
             source_identity_at_end = collect_source_identity(ROOT, refresh=True)
-            if source_identity_at_start.get(
-                "source_digest"
-            ) != source_identity_at_end.get("source_digest"):
-                raise RuntimeError(
-                    "Product source changed during app-polish capture; discard this run."
-                )
             screen = app.primaryScreen()
             evidence = build_app_polish_evidence(
                 staging_dir,
@@ -244,10 +241,11 @@ def main(argv: list[str] | None = None) -> int:
             if not ok:
                 raise RuntimeError(f"App-polish evidence contract failed: {reason}")
             write_capture_manifest(staging_dir / MANIFEST_NAME, evidence)
-            _publish_capture(
+            publish_capture_files(
                 staging_dir,
                 output_dir,
-                selected_surfaces=selected_surfaces,
+                (*selected_surfaces, "README.md"),
+                manifest=MANIFEST_NAME,
             )
         return 0
 
@@ -257,22 +255,6 @@ def _apply_capture_application_theme(app: QApplication) -> None:
     app.setStyle("Fusion")
     app.setProperty("xbrainlab_capture_qt_style", "Fusion")
     app.setStyleSheet(Stylesheets.MAIN_WINDOW)
-
-
-def _publish_capture(
-    staging_dir: Path,
-    output_dir: Path,
-    *,
-    selected_surfaces: list[str],
-) -> None:
-    """Atomically replace accepted screenshots, then publish the manifest last."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for filename in selected_surfaces:
-        (staging_dir / filename).replace(output_dir / filename)
-    (staging_dir / "README.md").replace(output_dir / "README.md")
-    (staging_dir / "app-polish-evidence.json").replace(
-        output_dir / "app-polish-evidence.json"
-    )
 
 
 def _settle_chat_panel_capture(app: QApplication, panel: ChatPanel) -> None:
@@ -509,7 +491,7 @@ def _fit_dialog_to_native_layout(dialog: QWidget, minimum: QSize) -> None:
                 app.processEvents()
 
 
-def _data_splitting_dialog() -> QWidget:
+def _data_splitting_dialog() -> DataSplittingDialog:
     dialog = DataSplittingDialog(
         None,
         split_context=_data_split_capture_context(),
@@ -678,7 +660,7 @@ def _electrode_layout_bids_picker() -> QWidget:
     return _montage_dialog(bids_summary=True, expanded=True)
 
 
-def _evaluation_controls_panel() -> QWidget:
+def _evaluation_controls_panel() -> EvaluationPanel:
     panel = EvaluationPanel(parent=None)
     panel.model_combo.blockSignals(True)
     panel.run_combo.blockSignals(True)
@@ -900,31 +882,20 @@ def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:
         raise RuntimeError("App-polish capture requires a QApplication instance.")
     app = cast(QApplication, instance)
     first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
-    last_error: RuntimeError | None = None
-    for _attempt in range(3):
+    for attempt in range(3):
         try:
-            _settle_capture_widget(app, widget)
-            if isinstance(widget, FilteringDialog):
-                _assert_capture_geometry(output_path.name, widget)
-            _save_widget_grab(widget, first_frame)
-            required_regions, _first_matches = _assert_surface_pixels(
-                widget,
-                first_frame,
-            )
-            _settle_capture_widget(app, widget)
-            if isinstance(widget, FilteringDialog):
-                _assert_capture_geometry(output_path.name, widget)
-            _save_widget_grab(widget, output_path)
-            required_regions, reference_matches = _assert_surface_pixels(
-                widget,
-                output_path,
-            )
-            changed_ratio = assert_consecutive_complete_frames(
-                first_frame,
-                output_path,
-            )
-        except RuntimeError as error:
-            last_error = error
+            for frame in (first_frame, output_path):
+                _settle_capture_widget(app, widget)
+                if isinstance(widget, FilteringDialog):
+                    _assert_capture_geometry(output_path.name, widget)
+                save_capture_png(widget.grab(), frame, optimize=False)
+                required_regions, reference_matches = _assert_surface_pixels(
+                    widget, frame
+                )
+            changed_ratio = assert_consecutive_complete_frames(first_frame, output_path)
+        except RuntimeError:
+            if attempt == 2:
+                raise
             continue
         finally:
             first_frame.unlink(missing_ok=True)
@@ -935,8 +906,6 @@ def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:
         )
         payload["capture_method"] = "QWidget.grab"
         return payload
-    if last_error is not None:
-        raise last_error
     raise RuntimeError(f"Could not capture {output_path}.")
 
 
@@ -958,20 +927,6 @@ def _settle_capture_widget(app: QApplication, widget: QWidget) -> None:
             widget.repaint()
         time.sleep(0.04)
         app.processEvents()
-
-
-def _save_widget_grab(widget: QWidget, output_path: Path) -> None:
-    pixmap = widget.grab()
-    if pixmap.isNull():
-        raise RuntimeError(f"Could not grab {output_path}.")
-    if not pixmap.save(str(output_path)):
-        raise RuntimeError(f"Could not save {output_path}.")
-    with Image.open(output_path) as captured:
-        normalized = captured.convert("RGB")
-        normalized.load()
-    normalized.save(output_path, format="PNG")
-    if is_nearly_black(output_path):
-        raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
 
 
 def _assert_surface_pixels(
@@ -1099,15 +1054,15 @@ def _required_reference_controls(widget: QWidget) -> dict[str, QWidget]:
             }
         )
 
-    for index, control in enumerate(widget.findChildren(QAbstractItemView)):
-        if not control.isVisibleTo(widget):
+    for index, view in enumerate(widget.findChildren(QAbstractItemView)):
+        if not view.isVisibleTo(widget):
             continue
-        if not _control_is_fully_visible_in_capture(widget, control):
+        if not _control_is_fully_visible_in_capture(widget, view):
             # Scroll-area children can be intentionally clipped by their viewport;
             # comparing a full child grab with only its visible slice is invalid.
             continue
-        name = control.objectName() or type(control).__name__
-        required.setdefault(f"{name} content {index}", control)
+        name = view.objectName() or type(view).__name__
+        required.setdefault(f"{name} content {index}", view)
 
     text_controls: list[QWidget] = [
         *widget.findChildren(QLabel),
@@ -1312,8 +1267,8 @@ def _training_history_reference_regions(
             item = table.item(row, column)
             if item is None or not item.text().strip():
                 continue
-            index = model.index(row, column)
-            rect = table.visualRect(index)
+            cell_index = model.index(row, column)
+            rect = table.visualRect(cell_index)
             if rect.isEmpty() or not viewport_rect.contains(rect):
                 continue
             top_left = viewport.mapTo(panel, rect.topLeft())
@@ -1328,7 +1283,7 @@ def _training_history_reference_regions(
                         top_left.x() + rect.width(),
                         top_left.y() + rect.height(),
                     ),
-                    _render_item_reference(table, index, rect),
+                    _render_item_reference(table, cell_index, rect),
                 )
             )
     return references
@@ -1336,7 +1291,7 @@ def _training_history_reference_regions(
 
 def _render_item_reference(
     table: QTableWidget,
-    index,
+    index: QModelIndex,
     rect: QRect,
 ) -> Image.Image:
     viewport = _require_qt_value(table.viewport(), "Training History viewport")
@@ -1431,17 +1386,17 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
             raise RuntimeError(f"{filename} does not show its Confirm button.")
         if _extends_past_bottom_right(button, widget):
             raise RuntimeError(f"{filename} clips its Confirm button.")
-        for control in (
+        for setting in (
             widget.options_group,
             widget.train_type_combo,
             widget.test_combo,
             widget.val_combo,
             widget.cv_check,
         ):
-            if control is None or not control.isVisibleTo(widget):
+            if setting is None or not setting.isVisibleTo(widget):
                 raise RuntimeError(f"{filename} hides a core split setting.")
-            control_left = control.mapTo(viewport, QPoint(0, 0)).x()
-            if control_left < 0 or control_left + control.width() > viewport.width():
+            control_left = setting.mapTo(viewport, QPoint(0, 0)).x()
+            if control_left < 0 or control_left + setting.width() > viewport.width():
                 raise RuntimeError(
                     f"{filename} cannot reach a core split setting horizontally."
                 )
@@ -1466,12 +1421,12 @@ def _assert_capture_geometry(filename: str, widget: QWidget) -> None:
         scroll_bar = widget.verticalScrollBar()
         if last_item is None or table_viewport is None or scroll_bar is None:
             raise RuntimeError(f"{filename} has incomplete metrics geometry.")
-        last_row = widget.visualItemRect(last_item)
-        if not last_row.isValid() or not table_viewport.rect().contains(last_row):
+        last_rect = widget.visualItemRect(last_item)
+        if not last_rect.isValid() or not table_viewport.rect().contains(last_rect):
             raise RuntimeError(f"{filename} clips its final metrics row.")
         if widget.rowCount() <= widget.MAX_VISIBLE_ROWS and scroll_bar.isVisible():
             raise RuntimeError(f"{filename} scrolls a small metrics result.")
-        unused_height = table_viewport.height() - last_row.bottom()
+        unused_height = table_viewport.height() - last_rect.bottom()
         if unused_height > 4:
             raise RuntimeError(f"{filename} leaves an empty metrics viewport.")
 
@@ -1914,17 +1869,13 @@ def _visible_control_text(widget: QWidget) -> list[str]:
     controls = [
         *widget.findChildren(QLabel),
         *widget.findChildren(QAbstractButton),
+        *widget.findChildren(QComboBox),
     ]
     texts = [
-        " ".join(control.text().split())
+        text
         for control in controls
-        if control.isVisibleTo(widget) and control.text().strip()
+        if control.isVisibleTo(widget) and (text := qt_control_text(control))
     ]
-    texts.extend(
-        " ".join(combo.currentText().split())
-        for combo in widget.findChildren(QComboBox)
-        if combo.isVisibleTo(widget) and combo.currentText().strip()
-    )
     texts.extend(
         " ".join(group.title().split())
         for group in widget.findChildren(QGroupBox)

@@ -7,6 +7,7 @@ import pytest
 from PIL import Image
 
 import scripts.validation.capture_data_import_wizard_steps as capture_script
+from scripts.validation import capture_artifacts
 from scripts.validation.app_polish_capture_contract import SCHEMA_VERSION
 from scripts.validation.capture_artifacts import (
     ROOT,
@@ -186,56 +187,197 @@ def test_data_import_manifest_rejects_source_mutation_during_capture(tmp_path) -
         )
 
 
-def test_data_import_publication_replaces_manifest_after_every_png(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    staging_dir = tmp_path / "staging"
-    output_dir = tmp_path / "canonical"
-    staging_dir.mkdir()
-    filenames = ["01-choose-eeg-data.png", "05-review-and-import.png"]
-    for filename in filenames:
-        Image.new("RGB", (20, 12), (40, 80, 120)).save(staging_dir / filename)
-    (staging_dir / MANIFEST_NAME).write_text("{}\n", encoding="utf-8")
-    replaced: list[str] = []
-    original_replace = type(staging_dir).replace
+@pytest.fixture
+def wizard_capture(monkeypatch, tmp_path):
+    """Substitute Git and Xvfb only, keeping the real manifest and disk operations."""
+    identity = _source_identity()
 
-    def tracking_replace(source, target):
-        if source.name == MANIFEST_NAME:
-            assert all((output_dir / filename).is_file() for filename in filenames)
-        replaced.append(source.name)
-        return original_replace(source, target)
+    def current_source(_root, *, refresh):
+        return dict(identity)
 
-    monkeypatch.setattr(type(staging_dir), "replace", tracking_replace)
+    def capture(specs, staging, *, placement_specs=()):
+        for index, spec in enumerate((*specs, *placement_specs)):
+            path = staging / spec.filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", spec.expected_size, (35, 70, index)).save(path)
 
-    capture_script._publish_capture(
-        staging_dir,
-        output_dir,
-        selected_surfaces=filenames,
-    )
+    monkeypatch.setattr(capture_script, "collect_source_identity", current_source)
+    monkeypatch.setattr(capture_artifacts, "collect_source_identity", current_source)
+    monkeypatch.setattr(capture_script, "_capture_specs_in_process", capture)
+    monkeypatch.setattr(capture_script, "_capture_specs_in_isolated_processes", capture)
+    monkeypatch.setattr(capture_script.QApplication, "platformName", lambda: "xcb")
+    return tmp_path / "canonical", identity
 
-    assert replaced == [*filenames, MANIFEST_NAME]
-    assert (output_dir / MANIFEST_NAME).is_file()
+
+def test_capture_never_replaces_a_regular_file(wizard_capture):
+    output, _identity = wizard_capture
+    output.write_bytes(b"unrelated")
+
+    with pytest.raises(SystemExit) as error:
+        capture_script.main(["--output-dir", str(output)])
+
+    assert error.value.code == 2
+    assert output.read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [
+        ["--placement-batch", "--validate-only"],
+        ["--only", "01-choose-eeg-data.png", "--validate-only"],
+        ["--placement-batch", "--only", "01-choose-eeg-data.png"],
+    ],
+)
+def test_conflicting_capture_modes_never_write_even_in_child(
+    wizard_capture, monkeypatch, modes
+):
+    output, _identity = wizard_capture
+    monkeypatch.setenv("XBRAINLAB_PLACEMENT_CAPTURE_CHILD", "1")
+    with pytest.raises(SystemExit) as error:
+        capture_script.main(["--output-dir", str(output), *modes])
+    assert error.value.code == 2
+    assert not output.exists()
+
+
+def test_only_placement_child_can_capture_the_placement_batch(
+    wizard_capture, monkeypatch
+):
+    output, _identity = wizard_capture
+    args = ["--output-dir", str(output), "--placement-batch"]
+    monkeypatch.delenv("XBRAINLAB_PLACEMENT_CAPTURE_CHILD", raising=False)
+    with pytest.raises(SystemExit) as error:
+        capture_script.main(args)
+    assert error.value.code == 2
+    assert not output.exists()
+
+    monkeypatch.setenv("XBRAINLAB_PLACEMENT_CAPTURE_CHILD", "1")
+    assert capture_script.main(args) == 0
+    assert {
+        p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()
+    } == set(capture_script.PLACEMENT_MODE_SCREENSHOTS.values())
+
+
+def test_only_preserves_earlier_batches_and_publishes_manifest_last(
+    monkeypatch, wizard_capture
+):
+    output, _identity = wizard_capture
+    output.mkdir()
+    earlier = output / "03-review-metadata.png"
+    earlier.write_bytes(b"previous batch")
+    first, last = "01-choose-eeg-data.png", "05-review-and-import.png"
+    rename = type(output).replace
+
+    published = []
+
+    def track_manifest(source, target):
+        if target == output / MANIFEST_NAME:
+            published.append({p.name for p in output.glob("*.png")})
+        return rename(source, target)
+
+    monkeypatch.setattr(type(output), "replace", track_manifest)
+    args = ["--output-dir", str(output)]
+    assert capture_script.main([*args, "--only", first, "--only", last]) == 0
+    assert published == [{first, last, earlier.name}]
+    assert earlier.read_bytes() == b"previous batch"
+    assert set(load_data_import_capture_manifest(output)["screenshots"]) == {
+        first,
+        last,
+    }
+    assert capture_script.main([*args, "--validate-only"]) == 1
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_complete_capture_preserves_siblings_and_recovers_previous_output(
+    wizard_capture, monkeypatch, interrupted
+):
+    output, _identity = wizard_capture
+    output.mkdir()
+    (output / "old.png").write_bytes(b"old")
+    siblings = [
+        output.with_name(f".canonical-{suffix}") for suffix in ("backup", "publish")
+    ]
+    for sibling in siblings:
+        sibling.mkdir()
+        (sibling / "sentinel").write_bytes(b"unrelated")
+
+    args = ["--output-dir", str(output)]
+    if interrupted:
+        rename = type(output).replace
+
+        def interrupt_install(source, target):
+            if target == output and (source / MANIFEST_NAME).is_file():
+                raise KeyboardInterrupt
+            return rename(source, target)
+
+        monkeypatch.setattr(type(output), "replace", interrupt_install)
+        with pytest.raises(KeyboardInterrupt):
+            capture_script.main(args)
+        assert (output / "old.png").read_bytes() == b"old"
+        assert not (output / MANIFEST_NAME).exists()
+    else:
+        assert capture_script.main(args) == 0
+        assert capture_script.main([*args, "--validate-only"]) == 0
+        manifest = load_data_import_capture_manifest(output)
+        assert {
+            p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()
+        } == {
+            MANIFEST_NAME,
+            *manifest["screenshots"],
+            *capture_script.PLACEMENT_MODE_SCREENSHOTS.values(),
+        }
+    for sibling in siblings:
+        assert (sibling / "sentinel").read_bytes() == b"unrelated"
 
 
 def test_validate_only_returns_nonzero_for_stale_source_evidence(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    monkeypatch.setattr(
-        capture_script,
-        "load_data_import_capture_manifest",
-        lambda _output_dir: {"schema_version": SCHEMA_VERSION},
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "validate_data_import_capture_manifest",
-        lambda *_args, **_kwargs: (
-            False,
-            "Data Import capture source identity is stale (branch).",
-        ),
-    )
+    wizard_capture, capsys
+):
+    output, identity = wizard_capture
+    args = ["--output-dir", str(output)]
+    assert capture_script.main(args) == 0
+    identity["source_content_digest"] = "a" * 64
+    identity["source_digest"] = source_identity_digest(identity)
 
-    result = capture_script.main(["--output-dir", str(tmp_path), "--validate-only"])
+    assert capture_script.main([*args, "--validate-only"]) == 1
+    assert "stale (source_content_digest)" in capsys.readouterr().err
 
-    assert result == 1
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "offscreen",
+        "canonical_size",
+        "placement_size",
+        "canonical_format",
+        "placement_format",
+    ],
+)
+def test_validate_only_rejects_evidence_inconsistent_with_the_capture(
+    wizard_capture, change
+):
+    output, _identity = wizard_capture
+    args = ["--output-dir", str(output)]
+    assert capture_script.main(args) == 0
+    manifest = load_data_import_capture_manifest(output)
+    if change == "offscreen":
+        manifest["capture_environment"]["qt_platform"] = "offscreen"
+    else:
+        key = (
+            "screenshots"
+            if change.startswith("canonical")
+            else "placement_mode_screenshots"
+        )
+        metadata = next(iter(manifest[key].values()))
+        filename = metadata["path"]
+        path = output / filename
+        if change.endswith("_size"):
+            Image.new("RGB", (8, 8), "#eeeeee").save(path)
+        else:
+            Image.new("RGB", tuple(metadata["dimensions"]), "#eeeeee").save(
+                path, format="JPEG"
+            )
+        metadata.update(
+            capture_artifacts.inspect_screenshot_artifact(path), path=filename
+        )
+    write_capture_manifest(output / MANIFEST_NAME, manifest)
+    assert capture_script.main([*args, "--validate-only"]) == 1

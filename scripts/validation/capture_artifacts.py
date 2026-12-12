@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -106,6 +106,30 @@ def qt_reference_image(image: QImage | QPixmap, *, mode: str = "RGB") -> Image.I
         raise RuntimeError("Could not create a live Qt capture reference.")
     with fromqimage(image) as reference:
         return reference.convert(mode)
+
+
+def save_capture_png(pixmap: QPixmap, destination: Path, *, optimize: bool) -> None:
+    """Normalize a native or widget Qt grab to plain RGB before pixel checks."""
+    if pixmap.isNull():
+        raise RuntimeError(f"Could not grab {destination}.")
+    with qt_reference_image(pixmap) as normalized:
+        normalized.save(destination, format="PNG", optimize=optimize)
+    if is_nearly_black(destination):
+        raise RuntimeError(f"Screenshot is nearly black: {destination}.")
+
+
+def publish_capture_files(
+    staged: Path,
+    destination: Path,
+    filenames: Sequence[str],
+    *,
+    manifest: str,
+) -> None:
+    """Overlay selected files without removing other batches, manifest last."""
+    for filename in (*filenames, manifest):
+        target = destination / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        (staged / filename).replace(target)
 
 
 def write_capture_manifest(destination: Path, payload: Mapping[str, Any]) -> None:

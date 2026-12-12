@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import sys
 import time
 from collections.abc import Callable
@@ -20,6 +19,7 @@ if __name__ == "__main__" and not __package__:
 
 import numpy as np
 from PIL import Image, ImageStat
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QCoreApplication,
     QEvent,
@@ -48,9 +48,11 @@ from PyQt6.QtWidgets import (
 from scripts.validation.capture_artifacts import (
     collect_screenshot_artifacts,
     collect_source_identity,
+    publish_capture_files,
     qt_control_bounds,
     qt_control_text,
     qt_reference_image,
+    write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.readiness import (
@@ -101,7 +103,6 @@ from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.styles.theme import Theme
 
 DEFAULT_OUTPUT_DIR = ROOT / "build" / "dev-artifacts" / "ui-review-fixes"
-OUTPUT_DIR = DEFAULT_OUTPUT_DIR
 DEFAULT_FIXTURE = ROOT / "tests" / "fixtures" / "data" / "A01T.gdf"
 EVIDENCE_FILENAME = "ui-review-fixes-evidence.json"
 TRAINING_FONT_SCALES = (1.0, 1.25, 1.5)
@@ -205,26 +206,17 @@ def main(argv: list[str] | None = None) -> int:
             _capture_smart_parser_modes(app, staging_dir)
             _capture_extended_review_surfaces(app, staging_dir)
 
-            review = _ready_import_dialog()
-            review.resize(QSize(1100, 800))
-            review._go_to_step(review._step_titles.index("Review and Import"))
-            _capture(app, review, "import-review-ready.png", output_dir=staging_dir)
-
-            review = _ready_import_dialog()
-            review.resize(QSize(1100, 800))
-            review._go_to_step(review._step_titles.index("Review and Import"))
-            review.save_recipe_check.setChecked(True)
-            _capture(app, review, "import-review-will-save.png", output_dir=staging_dir)
-
-            review = _ready_import_dialog(recipe_loaded=True)
-            review.resize(QSize(1100, 800))
-            review._go_to_step(review._step_titles.index("Review and Import"))
-            _capture(
-                app,
-                review,
-                "import-review-loaded-recipe.png",
-                output_dir=staging_dir,
-            )
+            for filename, loaded, save in (
+                ("import-review-ready.png", False, False),
+                ("import-review-will-save.png", False, True),
+                ("import-review-loaded-recipe.png", True, False),
+            ):
+                review = _ready_import_dialog(recipe_loaded=loaded)
+                review.resize(QSize(1100, 800))
+                review._go_to_step(review._step_titles.index("Review and Import"))
+                if save:
+                    review.save_recipe_check.setChecked(True)
+                _capture(app, review, filename, output_dir=staging_dir)
 
             fixture_evidence_at_end = _fixture_evidence(fixture)
             if fixture_evidence_at_start != fixture_evidence_at_end:
@@ -244,7 +236,12 @@ def main(argv: list[str] | None = None) -> int:
                 generated_at=datetime.now(UTC),
                 qt_platform=QApplication.platformName(),
             )
-            _publish_capture(staging_dir, output_dir)
+            publish_capture_files(
+                staging_dir,
+                output_dir,
+                REVIEWER_FIX_SURFACES,
+                manifest=EVIDENCE_FILENAME,
+            )
         return 0
 
 
@@ -1281,12 +1278,7 @@ def _write_evidence_manifest(
         "screenshots": screenshots,
         "passed": True,
     }
-    temporary = output_dir / f".{EVIDENCE_FILENAME}.tmp"
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(output_dir / EVIDENCE_FILENAME)
+    write_capture_manifest(output_dir / EVIDENCE_FILENAME, payload)
 
 
 def _fixture_evidence(fixture: Path) -> dict[str, Any]:
@@ -1296,10 +1288,8 @@ def _fixture_evidence(fixture: Path) -> dict[str, Any]:
     byte_size = fixture.stat().st_size
     if byte_size <= 0:
         raise RuntimeError(f"Real EEG fixture is empty: {fixture}")
-    digest = hashlib.sha256()
     with fixture.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
+        digest = hashlib.file_digest(handle, "sha256")
     try:
         path = fixture.relative_to(ROOT).as_posix()
     except ValueError:
@@ -1309,13 +1299,6 @@ def _fixture_evidence(fixture: Path) -> dict[str, Any]:
         "sha256": digest.hexdigest(),
         "byte_size": byte_size,
     }
-
-
-def _publish_capture(staging_dir: Path, output_dir: Path) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for filename in REVIEWER_FIX_SURFACES:
-        (staging_dir / filename).replace(output_dir / filename)
-    (staging_dir / EVIDENCE_FILENAME).replace(output_dir / EVIDENCE_FILENAME)
 
 
 def _capture(
@@ -1328,43 +1311,28 @@ def _capture(
     loaded_plot: str | None = None,
     compare_child_references: bool = True,
 ) -> dict[str, Any]:
-    _settle_widget(app, widget)
     output = output_dir / filename
     first = output.with_name(f".{output.stem}-frame-1.png")
+    plot_check: dict[str, Any] = {}
     try:
-        _save_capture(widget, first)
-        _assert_reviewer_surface_pixels(
-            widget,
-            first,
-            compare_child_references=compare_child_references,
-        )
-        if loaded_plot is not None:
-            _observe_visible_plot_pixels(
-                cast(PreviewWidget, widget),
-                first,
-                plot_name=loaded_plot,
-                surface=filename,
+        _settle_widget(app, widget)
+        for frame in (first, output):
+            if frame == output:
+                app.processEvents()
+                widget.repaint()
+                time.sleep(0.04)
+                app.processEvents()
+            _save_capture(widget, frame)
+            _assert_reviewer_surface_pixels(
+                widget, frame, compare_child_references=compare_child_references
             )
-        app.processEvents()
-        widget.repaint()
-        time.sleep(0.04)
-        app.processEvents()
-        _save_capture(widget, output)
-        _assert_reviewer_surface_pixels(
-            widget,
-            output,
-            compare_child_references=compare_child_references,
-        )
-        plot_check = (
-            _observe_visible_plot_pixels(
-                cast(PreviewWidget, widget),
-                output,
-                plot_name=loaded_plot,
-                surface=filename,
-            )
-            if loaded_plot is not None
-            else {}
-        )
+            if loaded_plot is not None:
+                plot_check = _observe_visible_plot_pixels(
+                    cast(PreviewWidget, widget),
+                    frame,
+                    plot_name=loaded_plot,
+                    surface=filename,
+                )
         changed_ratio = assert_consecutive_complete_frames(first, output)
         if plot_check:
             plot_check["consecutive_frame_changed_pixel_ratio"] = float(changed_ratio)
@@ -1389,13 +1357,11 @@ def _settle_widget(app: QApplication, widget: QWidget) -> None:
 def _dispose_widget(app: QApplication, widget: QWidget) -> None:
     # PreviewWidget.closeEvent quiesces timers/proxies; Qt's parent tree owns
     # native PlotWidget and scene destruction.
-    try:
-        widget.close()
-        widget.deleteLater()
-    except RuntimeError as exc:
-        if "has been deleted" not in str(exc):
-            raise
+    if sip.isdeleted(widget):
         return
+    widget.close()
+    if not sip.isdeleted(widget):
+        widget.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
 
@@ -1457,11 +1423,7 @@ def _observe_visible_plot_pixels(
 
 
 def _save_capture(widget: QWidget, output: Path) -> None:
-    pixmap = widget.grab()
-    if pixmap.isNull() or not pixmap.save(str(output)):
-        raise RuntimeError(f"Could not capture {output}.")
-    with Image.open(output) as captured:
-        normalized = captured.convert("RGB")
+    with qt_reference_image(widget.grab()) as normalized:
         extrema = cast(tuple[float, float], normalized.convert("L").getextrema())
         if extrema[1] - extrema[0] < 12:
             raise RuntimeError(f"Capture is visually blank: {output}.")
