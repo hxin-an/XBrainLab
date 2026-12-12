@@ -2,7 +2,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from XBrainLab.backend.application.resource_guard import ResourceChecker
 from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.engine import LLMEngine
@@ -19,48 +18,19 @@ def mock_config():
     )
 
 
-@pytest.fixture
-def safe_cpu_model_load_ram(monkeypatch):
-    """Keep mocked model materialization independent of host memory pressure."""
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "total_bytes": 64 * 1024**3,
-                "available_bytes": 48 * 1024**3,
-                "used_bytes": 16 * 1024**3,
-            }
-        ),
-    )
-
-
-# --- Test LLMEngine Factory ---
-# Backend allocation is lazy; only load_model() creates it.
-
-
-def test_engine_init_local(mock_config):
-    """Test that engine can be initialized with local mode and load_model creates backend."""
-    mock_config.inference_mode = "local"
-    with patch("XBrainLab.llm.core.backends.local.LocalBackend") as MockBackend:
+@pytest.mark.parametrize("mode", ["local", "api"])
+def test_engine_lazily_loads_local_backend_for_current_and_legacy_modes(
+    mock_config, mode
+):
+    mock_config.inference_mode = mode
+    with patch.object(LocalBackend, "load", autospec=True) as load:
         engine = LLMEngine(mock_config)
-        # Lazy loading - backend not created yet
         assert engine.active_backend is None
-
-        # Call load_model to trigger backend creation
+        load.assert_not_called()
         engine.load_model()
-        assert engine.active_backend is not None
-        MockBackend.assert_called_once_with(mock_config)
-
-
-def test_engine_init_legacy_remote_request_uses_local(mock_config):
-    """Legacy remote mode requests are migrated to local backend creation."""
-    mock_config.inference_mode = "api"
-    with patch("XBrainLab.llm.core.backends.local.LocalBackend") as MockBackend:
-        engine = LLMEngine(mock_config)
-        engine.load_model()
-        MockBackend.assert_called_once_with(mock_config)
-        assert engine.active_backend is MockBackend.return_value
+        assert isinstance(engine.active_backend, LocalBackend)
+        assert engine.active_backend.config is mock_config
+        load.assert_called_once_with(engine.active_backend)
 
 
 def test_engine_close_unloads_once_and_can_load_after_release(mock_config):

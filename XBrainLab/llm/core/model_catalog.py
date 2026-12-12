@@ -651,6 +651,13 @@ def _directory_size_bytes(
     return total
 
 
+def _model_cache_bytes(cache_dir: str, repo_id: str) -> int:
+    return sum(
+        _directory_size_bytes(Path(path))
+        for path in model_cache_candidates(cache_dir, repo_id)
+    )
+
+
 def cache_usage_bytes(
     cache_dir: str,
     *,
@@ -759,10 +766,7 @@ def inspect_model_download_consumption(
         )
 
     try:
-        model_bytes = sum(
-            _directory_size_bytes(Path(path))
-            for path in model_cache_candidates(cache_dir, repo_id)
-        )
+        model_bytes = _model_cache_bytes(cache_dir, repo_id)
         total_bytes = cache_usage_bytes(cache_dir)
     except CacheInspectionError as exc:
         return _result(
@@ -821,77 +825,57 @@ def plan_model_download(
     max_single_bytes = _bytes_from_gb(max_single_model_gb)
     max_total_bytes = _bytes_from_gb(max_total_cache_gb)
     free_bytes = available_disk_bytes(cache_dir)
+
+    def preflight_failure(
+        message: str,
+        *,
+        current_bytes: int = 0,
+        cleanup: tuple[str, ...] = (),
+        estimate: int = 0,
+    ) -> DownloadPreflightResult:
+        # A failed inspection cannot establish a projected increase.
+        return DownloadPreflightResult(
+            ok=False,
+            model_id=repo_id,
+            message=message,
+            cache_dir=cache_dir,
+            estimated_download_bytes=estimate,
+            current_cache_bytes=current_bytes,
+            projected_cache_bytes=current_bytes,
+            max_single_model_bytes=max_single_bytes,
+            max_total_cache_bytes=max_total_bytes,
+            available_disk_bytes=free_bytes,
+            cleanup_candidates=cleanup,
+        )
+
     try:
         current_bytes = cache_usage_bytes(cache_dir)
         cleanup = tuple(disallowed_cache_candidates(cache_dir))
     except CacheInspectionError:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                "Local model cache usage could not be verified. Check cache "
-                "permissions and try again."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=0,
-            projected_cache_bytes=0,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
+        return preflight_failure(
+            "Local model cache usage could not be verified. Check cache "
+            "permissions and try again."
         )
 
-    if policy_error is not None:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=policy_error,
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
+    if policy_error is not None or spec is None:
+        return preflight_failure(
+            policy_error
+            if policy_error is not None
+            else f"Local model {repo_id} is not in the supported product catalog.",
+            current_bytes=current_bytes,
+            cleanup=cleanup,
         )
 
-    if spec is None:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=f"Local model {repo_id} is not in the supported product catalog.",
-            cache_dir=cache_dir,
-            estimated_download_bytes=0,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
-        )
     estimated_bytes = _bytes_from_gb(spec.estimated_download_gb)
     try:
-        target_cache_bytes = sum(
-            _directory_size_bytes(Path(path))
-            for path in model_cache_candidates(cache_dir, repo_id)
-        )
+        target_cache_bytes = _model_cache_bytes(cache_dir, repo_id)
     except CacheInspectionError:
-        return DownloadPreflightResult(
-            ok=False,
-            model_id=repo_id,
-            message=(
-                f"The cache for {repo_id} could not be verified. Check cache "
-                "permissions and try again."
-            ),
-            cache_dir=cache_dir,
-            estimated_download_bytes=estimated_bytes,
-            current_cache_bytes=current_bytes,
-            projected_cache_bytes=current_bytes,
-            max_single_model_bytes=max_single_bytes,
-            max_total_cache_bytes=max_total_bytes,
-            available_disk_bytes=free_bytes,
-            cleanup_candidates=cleanup,
+        return preflight_failure(
+            f"The cache for {repo_id} could not be verified. Check cache "
+            "permissions and try again.",
+            current_bytes=current_bytes,
+            cleanup=cleanup,
+            estimate=estimated_bytes,
         )
     cache_complete = model_cache_complete(cache_dir, repo_id)
     download_bytes = 0 if cache_complete else estimated_bytes

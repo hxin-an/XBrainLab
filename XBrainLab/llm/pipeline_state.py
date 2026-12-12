@@ -31,10 +31,12 @@ _PREPROCESS_TOOLS: list[str] = [
     "normalize_data",
 ]
 
-_SETUP_TOOLS: list[str] = [
+_TRAINING_TOOLS: list[str] = [
     "configure_dataset_split",
     "select_model",
     "configure_training",
+    "start_training",
+    "reset_preprocessing",
 ]
 
 
@@ -68,20 +70,10 @@ STAGE_CONFIG: dict[PipelineStage, dict[str, Any]] = {
         ],
     },
     PipelineStage.EPOCH_READY: {
-        "tools": [
-            *_SETUP_TOOLS,
-            "start_training",
-            "reset_preprocessing",
-            "switch_panel",
-        ],
+        "tools": [*_TRAINING_TOOLS, "switch_panel"],
     },
     PipelineStage.DATASET_READY: {
-        "tools": [
-            *_SETUP_TOOLS,
-            "start_training",
-            "reset_preprocessing",
-            "switch_panel",
-        ],
+        "tools": [*_TRAINING_TOOLS, "switch_panel"],
     },
     PipelineStage.TRAINING: {
         "tools": [
@@ -91,9 +83,7 @@ STAGE_CONFIG: dict[PipelineStage, dict[str, Any]] = {
     },
     PipelineStage.TRAINED: {
         "tools": [
-            *_SETUP_TOOLS,
-            "start_training",
-            "reset_preprocessing",
+            *_TRAINING_TOOLS,
             "clear_training_history",
             "compute_saliency",
             "switch_panel",

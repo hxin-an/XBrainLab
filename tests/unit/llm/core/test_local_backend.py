@@ -120,22 +120,6 @@ def _safe_gpu_status(gpu_index: int | None = None) -> dict[str, object]:
     }
 
 
-@pytest.fixture
-def safe_cpu_model_load_ram(monkeypatch):
-    """Keep mocked model materialization independent of host memory pressure."""
-    monkeypatch.setattr(
-        ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "total_bytes": 64 * 1024**3,
-                "available_bytes": 48 * 1024**3,
-                "used_bytes": 16 * 1024**3,
-            }
-        ),
-    )
-
-
 class TestLocalBackendInit:
     def test_init_defaults(self):
         from XBrainLab.llm.core.backends.local import LocalBackend
@@ -146,24 +130,6 @@ class TestLocalBackendInit:
         assert backend.model is None
         assert backend.tokenizer is None
         assert backend.is_loaded is False
-
-
-class TestGenerationOwnedEngineLifecycle:
-    def test_engine_retains_backend_when_generation_blocks_unload(self):
-        from XBrainLab.llm.core.engine import LLMEngine
-
-        config = LLMConfig(inference_mode="local")
-        engine = LLMEngine(config)
-        backend = MagicMock()
-        backend.unload.side_effect = [False, True]
-        with patch(
-            "XBrainLab.llm.core.backends.local.LocalBackend", return_value=backend
-        ):
-            engine.load_model()
-        assert engine.close() is False
-        assert engine.active_backend is None
-        assert engine.close() is True
-        assert backend.unload.call_count == 2
 
 
 class TestGenerationProfiles:
@@ -182,7 +148,7 @@ class TestGenerationProfiles:
             (ResolvedGenerationOptions(max_new_tokens=128, do_sample=False), False),
         ],
     )
-    def test_profile_controls_sampling_without_mutating_saved_config(
+    def test_profile_controls_sampling_without_truncating_input_or_mutating_config(
         self,
         options,
         expected_sampling,
@@ -199,38 +165,8 @@ class TestGenerationProfiles:
         model.device = "cpu"
         backend.tokenizer = tokenizer
         backend.model = model
-        streamer = MagicMock()
-        streamer.__iter__ = MagicMock(return_value=iter([]))
 
-        class ImmediateThread:
-            def __init__(self, target, **_kwargs):
-                self._target = target
-
-            def start(self):
-                self._target()
-
-            def join(self, timeout=0):
-                return None
-
-            def is_alive(self):
-                return False
-
-        with (
-            patch.dict(
-                "sys.modules",
-                {
-                    "transformers": MagicMock(
-                        StoppingCriteria=StoppingCriteria,
-                        StoppingCriteriaList=StoppingCriteriaList,
-                        TextIteratorStreamer=MagicMock(return_value=streamer),
-                    ),
-                },
-            ),
-            patch(
-                "XBrainLab.llm.core.backends.local.Thread",
-                ImmediateThread,
-            ),
-        ):
+        with patch("transformers.TextIteratorStreamer", return_value=_EmptyStreamer()):
             list(
                 backend.generate_stream(
                     [{"role": "user", "content": "hi"}],
@@ -247,55 +183,6 @@ class TestGenerationProfiles:
         else:
             assert "temperature" not in generation_kwargs
             assert "top_p" not in generation_kwargs
-
-    def test_tokenizer_input_never_uses_token_level_truncation(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        config = _make_config(model_name=GRANITE_MODEL_ID)
-        backend = LocalBackend(config)
-        backend.is_loaded = True
-        tokenizer = MagicMock()
-        tokenizer.apply_chat_template.return_value = "prompt text"
-        tokenizer.return_value = MagicMock(to=MagicMock(return_value={}))
-        model = MagicMock()
-        model.device = "cpu"
-        backend.tokenizer = tokenizer
-        backend.model = model
-        streamer = MagicMock()
-        streamer.__iter__ = MagicMock(return_value=iter([]))
-
-        class ImmediateThread:
-            def __init__(self, target, **_kwargs):
-                self._target = target
-
-            def start(self):
-                self._target()
-
-            def join(self, timeout=0):
-                return None
-
-            def is_alive(self):
-                return False
-
-        with (
-            patch.dict(
-                "sys.modules",
-                {
-                    "transformers": MagicMock(
-                        StoppingCriteria=StoppingCriteria,
-                        StoppingCriteriaList=StoppingCriteriaList,
-                        TextIteratorStreamer=MagicMock(return_value=streamer),
-                    ),
-                },
-            ),
-            patch("XBrainLab.llm.core.backends.local.Thread", ImmediateThread),
-        ):
-            list(
-                backend.generate_stream(
-                    [{"role": "user", "content": "hi"}],
-                    options=CONFIGURED_TEST_OPTIONS,
-                )
-            )
 
         tokenizer.assert_called_once_with(
             "prompt text",

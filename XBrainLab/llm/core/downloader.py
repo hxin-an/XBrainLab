@@ -584,52 +584,37 @@ class DownloadWorker(QObject):
             return self._release_reaped_process(process)
 
         self._child_start_confirmed = True
-        try:
-            process.terminate()
-        except Exception as exc:
-            self._publish_cleanup_exception("terminate", exc)
-            return False
-        if not self._join_process(
-            process,
-            PROCESS_TERMINATE_JOIN_TIMEOUT_SEC,
-            operation="join after terminate",
+        for operation, timeout in (
+            ("terminate", PROCESS_TERMINATE_JOIN_TIMEOUT_SEC),
+            ("kill", PROCESS_KILL_JOIN_TIMEOUT_SEC),
         ):
-            return False
-        alive = self._query_process_alive(
-            process,
-            operation="is_alive after terminate",
-        )
-        if alive is None:
-            return False
-        if not alive:
-            return self._release_reaped_process(process)
-
-        if not hasattr(process, "kill"):
-            self._publish_cleanup_retry(
-                "Child process is still alive and kill() is unavailable."
+            if operation == "kill" and not hasattr(process, "kill"):
+                self._publish_cleanup_retry(
+                    "Child process is still alive and kill() is unavailable."
+                )
+                return False
+            try:
+                if operation == "terminate":
+                    process.terminate()
+                else:
+                    process.kill()
+            except Exception as exc:
+                self._publish_cleanup_exception(operation, exc)
+                return False
+            if not self._join_process(
+                process, timeout, operation=f"join after {operation}"
+            ):
+                return False
+            alive = self._query_process_alive(
+                process, operation=f"is_alive after {operation}"
             )
-            return False
-        try:
-            process.kill()
-        except Exception as exc:
-            self._publish_cleanup_exception("kill", exc)
-            return False
-        if not self._join_process(
-            process,
-            PROCESS_KILL_JOIN_TIMEOUT_SEC,
-            operation="join after kill",
-        ):
-            return False
-        alive = self._query_process_alive(
-            process,
-            operation="is_alive after kill",
-        )
-        if alive is None:
-            return False
-        if alive:
-            self._publish_cleanup_retry("Child process is still alive after kill().")
-            return False
-        return self._release_reaped_process(process)
+            if alive is None:
+                return False
+            if not alive:
+                return self._release_reaped_process(process)
+
+        self._publish_cleanup_retry("Child process is still alive after kill().")
+        return False
 
     def _begin_cleanup_attempt(self) -> None:
         self._cleanup_attempts = int(getattr(self, "_cleanup_attempts", 0)) + 1

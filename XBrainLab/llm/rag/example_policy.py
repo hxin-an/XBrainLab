@@ -48,6 +48,18 @@ def _is_strict_json_value(value: Any) -> bool:
     return False
 
 
+def gold_set_metadata(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Preserve the original question and proposal for both search indexes."""
+    if "prior_turn" in item:
+        return None
+    return {
+        "id": item.get("id"),
+        "category": item.get("category"),
+        "proposal": json.dumps(item.get("expected_proposal")),
+        "source_text": item.get("input", ""),
+    }
+
+
 def prompt_proposal_from_metadata(
     metadata: dict[str, Any] | None,
 ) -> dict[str, Any] | None:

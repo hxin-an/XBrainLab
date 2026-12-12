@@ -32,7 +32,7 @@ from .bm25 import BM25Index
 from .config import RAGConfig
 from .example_policy import (
     example_decision_name,
-    prompt_proposal_from_metadata,
+    prompt_example_from_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -386,7 +386,7 @@ class RAGRetriever:
             if self._is_closed():
                 return ""
 
-            dense: list[tuple[float, str, str, dict]] = []
+            dense: list[tuple[float, str, dict]] = []
             for point in search_result:
                 score = float(point.score)
                 if not math.isfinite(score) or score < RAGConfig.SIMILARITY_THRESHOLD:
@@ -397,86 +397,28 @@ class RAGRetriever:
                     metadata, allowed_tool_names=allowed_tool_names
                 ):
                     continue
-                content = payload.get("page_content", "") or payload.get(
-                    "input",
-                    "",
-                )
-                dense.append((score, metadata["id"], content, metadata))
+                dense.append((score, metadata["id"], metadata))
 
             # Sparse eligibility is independent of the dense search result.
-            sparse: list[tuple[float, str, str, dict]] = []
+            sparse: list[tuple[float, str, dict]] = []
             if not lease.dense_only:
                 if lease.bm25_index is None:
                     raise RuntimeError("Hybrid retrieval requires a valid BM25 index")
                 sparse = [
-                    row
-                    for row in lease.bm25_index.query(
+                    (score, doc_id, metadata)
+                    for score, doc_id, _text, metadata in lease.bm25_index.query(
                         query,
                         k=RAGConfig.CANDIDATES_PER_BRANCH,
                         eligible=lambda metadata: self._example_is_allowed(
                             metadata, allowed_tool_names=allowed_tool_names
                         ),
                     )
-                    if math.isfinite(row[0]) and row[0] > 0
+                    if math.isfinite(score) and score > 0
                 ]
             if self._is_closed():
                 return ""
 
-            candidates: dict[str, tuple[str, dict]] = {}
-            fused_scores: dict[str, float] = {}
-            for branch in (dense, sparse):
-                seen: set[str] = set()
-                for _score, doc_id, content, metadata in sorted(
-                    branch, key=lambda row: (-row[0], row[1])
-                ):
-                    if doc_id in seen:
-                        continue
-                    seen.add(doc_id)
-                    candidates.setdefault(doc_id, (content, metadata))
-                    fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + 1.0 / (
-                        RAGConfig.RRF_RANK_CONSTANT + len(seen)
-                    )
-            ranked_ids = sorted(
-                candidates, key=lambda doc_id: (-fused_scores[doc_id], doc_id)
-            )
-
-            context_items: list[UntrustedContextItem] = []
-            encoded = ""
-            for doc_id in ranked_ids:
-                _content, meta = candidates[doc_id]
-                proposal = prompt_proposal_from_metadata(meta)
-                if proposal is None:
-                    continue
-                data = {"input": meta.get("source_text"), "expected_proposal": proposal}
-                candidate_items = [
-                    *context_items,
-                    UntrustedContextItem(
-                        item_type="rag_example",
-                        source=UntrustedContextSource(
-                            kind="xbrainlab_bundled_gold_set",
-                            id=doc_id,
-                            category=str(meta.get("category") or "uncategorized"),
-                        ),
-                        data=data,
-                    ),
-                ]
-                candidate_encoded = encode_untrusted_context(
-                    candidate_items,
-                    max_chars=RAGConfig.MAX_CONTEXT_CHARS,
-                    max_items=safe_k,
-                    max_string_chars=RAGConfig.MAX_EXAMPLE_CONTENT_CHARS,
-                )
-                # A proposal and its quoted source are an indivisible example.
-                # Redaction or clipping cannot publish a changed demonstration.
-                if decode_untrusted_context(candidate_encoded) != tuple(
-                    candidate_items
-                ):
-                    continue
-                context_items = candidate_items
-                encoded = candidate_encoded
-                if len(context_items) == safe_k:
-                    break
-            return encoded
+            return _encode_ranked_examples(dense, sparse, safe_k)
         finally:
             self._release_retrieval_lease()
 
@@ -494,3 +436,61 @@ class RAGRetriever:
         if allowed_tool_names is None:
             return True
         return decision_name in (allowed_tool_names | {MODEL_RESPONSE_TOOL_NAME})
+
+
+def _encode_ranked_examples(
+    dense: list[tuple[float, str, dict]],
+    sparse: list[tuple[float, str, dict]],
+    safe_k: int,
+) -> str:
+    """Fuse admitted ranks and encode only complete validated examples."""
+    candidates: dict[str, dict] = {}
+    fused_scores: dict[str, float] = {}
+    for branch in (dense, sparse):
+        seen: set[str] = set()
+        for _score, doc_id, metadata in sorted(
+            branch, key=lambda row: (-row[0], row[1])
+        ):
+            if doc_id in seen:
+                continue
+            seen.add(doc_id)
+            candidates.setdefault(doc_id, metadata)
+            fused_scores[doc_id] = fused_scores.get(doc_id, 0.0) + 1.0 / (
+                RAGConfig.RRF_RANK_CONSTANT + len(seen)
+            )
+    ranked_ids = sorted(candidates, key=lambda doc_id: (-fused_scores[doc_id], doc_id))
+
+    context_items: list[UntrustedContextItem] = []
+    encoded = ""
+    for doc_id in ranked_ids:
+        meta = candidates[doc_id]
+        data = prompt_example_from_metadata(meta)
+        if data is None:
+            continue
+        candidate_items = [
+            *context_items,
+            UntrustedContextItem(
+                item_type="rag_example",
+                source=UntrustedContextSource(
+                    kind="xbrainlab_bundled_gold_set",
+                    id=doc_id,
+                    category=str(meta.get("category") or "uncategorized"),
+                ),
+                data=data,
+            ),
+        ]
+        candidate_encoded = encode_untrusted_context(
+            candidate_items,
+            max_chars=RAGConfig.MAX_CONTEXT_CHARS,
+            max_items=safe_k,
+            max_string_chars=RAGConfig.MAX_EXAMPLE_CONTENT_CHARS,
+        )
+        # A proposal and its quoted source are an indivisible example.
+        # Redaction or clipping cannot publish a changed demonstration.
+        if decode_untrusted_context(candidate_encoded) != tuple(candidate_items):
+            continue
+        context_items = candidate_items
+        encoded = candidate_encoded
+        if len(context_items) == safe_k:
+            break
+    return encoded

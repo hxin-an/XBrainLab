@@ -417,7 +417,7 @@ def test_runtime_event_wait_drains_terminal_event_after_initial_empty_poll() -> 
     assert owner._event_connection.poll_count == 2
 
 
-def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> None:
+def _owner_exiting_zero(event_connection) -> LocalRuntimeProcessOwner:
     class _Process:
         pid = 123
         exitcode: int | None = None
@@ -437,14 +437,6 @@ def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> 
             assert command.kind == "close"
             self.process.alive = False
             self.process.exitcode = 0
-
-        def close(self) -> None:
-            return None
-
-    class _LateEventConnection:
-        def poll(self, timeout: float) -> bool:
-            time.sleep(timeout)
-            return False
 
         def close(self) -> None:
             return None
@@ -453,38 +445,28 @@ def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> 
     owner = LocalRuntimeProcessOwner(_config())
     owner._process = process
     owner._command_connection = _CommandConnection(process)
-    owner._event_connection = _LateEventConnection()
+    owner._event_connection = event_connection
     owner._transport_ready.set()
     owner._initialized = True
 
+    return owner
+
+
+def test_close_succeeds_when_process_exits_zero_before_terminal_pipe_event() -> None:
+    class _LateEventConnection:
+        def poll(self, timeout: float) -> bool:
+            time.sleep(timeout)
+            return False
+
+        def close(self) -> None:
+            return None
+
+    owner = _owner_exiting_zero(_LateEventConnection())
     assert owner.close(wait_timeout=0.01) is True
     assert owner.restart_required is False
 
 
 def test_explicit_close_error_is_not_masked_by_zero_process_exit() -> None:
-    class _Process:
-        pid = 123
-        exitcode: int | None = None
-        alive = True
-
-        def is_alive(self) -> bool:
-            return self.alive
-
-        def join(self, timeout: float) -> None:
-            del timeout
-
-    class _CommandConnection:
-        def __init__(self, process: _Process) -> None:
-            self.process = process
-
-        def send(self, command) -> None:
-            assert command.kind == "close"
-            self.process.alive = False
-            self.process.exitcode = 0
-
-        def close(self) -> None:
-            return None
-
     class _CloseErrorConnection:
         def poll(self, timeout: float) -> bool:
             del timeout
@@ -496,14 +478,7 @@ def test_explicit_close_error_is_not_masked_by_zero_process_exit() -> None:
         def close(self) -> None:
             return None
 
-    process = _Process()
-    owner = LocalRuntimeProcessOwner(_config())
-    owner._process = process
-    owner._command_connection = _CommandConnection(process)
-    owner._event_connection = _CloseErrorConnection()
-    owner._transport_ready.set()
-    owner._initialized = True
-
+    owner = _owner_exiting_zero(_CloseErrorConnection())
     assert owner.close(wait_timeout=0.01) is False
 
 

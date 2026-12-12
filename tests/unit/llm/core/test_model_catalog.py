@@ -699,3 +699,20 @@ def test_cache_scan_error_fails_closed_instead_of_assuming_zero(
     assert result.ok is False
     assert result.current_cache_bytes == 0
     assert "could not be verified" in result.message
+
+
+def test_failed_target_scan_retains_estimate_without_projecting_a_download(
+    tmp_path: Path,
+) -> None:
+    with patch.object(
+        model_catalog,
+        "_directory_size_bytes",
+        side_effect=[123, CacheInspectionError("unreadable target")],
+    ):
+        result = plan_model_download(PRIMARY_MODEL_ID, str(tmp_path))
+
+    assert not result.ok
+    assert result.cache_complete is None
+    assert result.estimated_download_bytes > 0
+    assert result.projected_cache_bytes == result.current_cache_bytes == 123
+    assert PRIMARY_MODEL_ID in result.message

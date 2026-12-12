@@ -1493,122 +1493,84 @@ class TestProcessToolCalls:
             is CommandName.APPLY_MONTAGE
         )
 
-    def test_workflow_executes_one_command_then_finishes_turn(self, ctrl):
-        context = _enabled_tool_context("first", generation=12)
-        context_reader = _set_context_reader(ctrl, return_value=context)
-        ctrl._execute_tool_no_loop = MagicMock(return_value=_tool_outcome("ok"))
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl._generate_response = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get.return_value.requires_confirmation = False
-
-        _publish_tool(ctrl, "first", context.generation)
-        ctrl._process_tool_call(
-            ("first", {}),
-            '{"tool_name":"first","parameters":{}}',
-        )
-
-        ctrl._execute_tool_no_loop.assert_called_once_with(
-            "first",
-            {},
-            context=context,
-        )
-        context_reader.assert_called_once_with("first")
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once_with()
-
-    def test_recoverable_failure_finishes_without_host_regeneration(self, ctrl):
-        _publish_tool(ctrl, "cmd")
-        failure = ToolCommandResult.failure(
-            "cmd",
-            "Temporary runtime failure",
-            state=ApplicationStateSnapshot.empty().to_dict(),
-            error_type="runtime",
-            recoverable=True,
-        )
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=ToolExecutionOutcome(False, failure)
-        )
-        ctrl._generate_response = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {}), '{"tool_name":"cmd"}')
-
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once_with("failed")
-
-    def test_success_does_not_open_host_selected_followup(self, ctrl):
-        ctrl._finalize_turn_after_tool = MagicMock()
-
-        ctrl._handle_tool_success(command_name="import_eeg_data")
-
-        ctrl.workflow_ui_handoff_requested.emit.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once_with()
-
-    def test_success_finalizes(self, ctrl):
-        _publish_tool(ctrl, "cmd")
-        ctrl._execute_tool_no_loop = MagicMock(return_value=_tool_outcome("ok"))
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {"a": 1}), '{"cmd": "cmd"}')
-        ctrl._finalize_turn_after_tool.assert_called_once()
-
-    def test_failure_without_reliable_state_finishes_without_retry(self, ctrl):
-        _publish_tool(ctrl, "cmd")
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=_tool_outcome("err", ok=False)
-        )
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._generate_response = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
-        ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
-        ctrl.registry.get.return_value.requires_confirmation = False
-
-        ctrl._process_tool_call(("cmd", {}), "json")
-
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once()
-
-    def test_nonrecoverable_unreliable_failure_finishes_turn_without_retry(
-        self,
-        ctrl,
+    @pytest.mark.parametrize(
+        ("command", "params", "outcome", "terminal"),
+        [
+            ("first", {}, _tool_outcome("ok"), "completed"),
+            ("cmd", {"a": 1}, _tool_outcome("ok"), "completed"),
+            (
+                "import_eeg_data",
+                {},
+                _tool_outcome("ok", tool_name="import_eeg_data"),
+                "completed",
+            ),
+            ("cmd", {}, _tool_outcome("err", ok=False), "failed"),
+            (
+                "cmd",
+                {},
+                ToolExecutionOutcome(
+                    False,
+                    ToolCommandResult.failure(
+                        "cmd",
+                        "Temporary runtime failure",
+                        state=ApplicationStateSnapshot.empty().to_dict(),
+                        error_type="runtime",
+                        recoverable=True,
+                    ),
+                ),
+                "failed",
+            ),
+            (
+                "cmd",
+                {},
+                ToolExecutionOutcome(
+                    False,
+                    ToolCommandResult.failure(
+                        "cmd",
+                        "Updated state could not be verified.",
+                        command_name="train",
+                        state={"state_reliable": False},
+                        error_type="internal",
+                        recoverable=False,
+                    ),
+                ),
+                "failed",
+            ),
+        ],
+        ids=[
+            "single",
+            "parameters",
+            "no-followup",
+            "missing-state",
+            "recoverable",
+            "unreliable",
+        ],
+    )
+    def test_one_command_finishes_the_correlated_turn_without_followup(
+        self, ctrl, command, params, outcome, terminal
     ):
-        context = _enabled_tool_context("cmd", generation=13)
+        context = _enabled_tool_context(command, generation=12)
         context_reader = _set_context_reader(ctrl, return_value=context)
-        failure = ToolCommandResult.failure(
-            "cmd",
-            "Updated state could not be verified.",
-            command_name="train",
-            state={"state_reliable": False},
-            error_type="internal",
-            recoverable=False,
-        )
-        ctrl._execute_tool_no_loop = MagicMock(
-            return_value=ToolExecutionOutcome(False, failure)
-        )
-        ctrl._handle_tool_result_logic = MagicMock(return_value=False)
-        ctrl._generate_response = MagicMock()
-        ctrl._finalize_turn_after_tool = MagicMock()
+        ctrl._execute_tool_no_loop = MagicMock(return_value=outcome)
         ctrl.verifier.verify_tool_call.return_value = MagicMock(is_valid=True)
         ctrl.registry.get.return_value.requires_confirmation = False
-
-        _publish_tool(ctrl, "cmd", context.generation)
-        ctrl._process_tool_call(("cmd", {}), "json")
+        correlation = ctrl._active_turn_correlation()
+        _publish_tool(ctrl, command, context.generation)
+        ctrl._process_tool_call(
+            (command, params), json.dumps({"tool_name": command, "parameters": params})
+        )
 
         ctrl._execute_tool_no_loop.assert_called_once_with(
-            "cmd",
-            {},
-            context=context,
+            command, params, context=context
         )
-        context_reader.assert_called_once_with("cmd")
-        ctrl._generate_response.assert_not_called()
-        ctrl._finalize_turn_after_tool.assert_called_once()
+        context_reader.assert_called_once_with(command)
+        ctrl.sig_generate.emit.assert_not_called()
+        ctrl.workflow_ui_handoff_requested.emit.assert_not_called()
+        ctrl.turn_finished.emit.assert_called_once_with(
+            AssistantTurnTerminal(correlation=correlation, outcome=terminal)
+        )
+        assert ctrl._active_turn_correlation() is None
+        assert not ctrl.is_processing
 
     def test_verification_rejected(self, ctrl):
         ctrl.verifier.verify_tool_call.return_value = MagicMock(

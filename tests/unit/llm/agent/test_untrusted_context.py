@@ -455,6 +455,27 @@ def test_encoder_keeps_labels_then_input_then_proposal_without_semantic_changes(
     assert len(alphabetical.encode("utf-8")) == len(encoded.encode("utf-8"))
 
 
+def test_encoder_preserves_sequence_order_and_omits_arbitrary_set_subsets() -> None:
+    encoded = encode_untrusted_context(
+        [
+            UntrustedContextItem(
+                item_type="runtime_context",
+                source=UntrustedContextSource(kind="retrieval"),
+                data={
+                    "ordered": ("gamma", "alpha"),
+                    "unordered": frozenset({"gamma", "alpha"}),
+                    "oversized": set(range(1000)),
+                },
+            )
+        ]
+    )
+    assert json.loads(encoded)["items"][0]["data"] == {
+        "ordered": ["gamma", "alpha"],
+        "unordered": ["alpha", "gamma"],
+        "oversized": ["...[truncated]"],
+    }
+
+
 def test_encoder_stops_cycles_and_shared_subtrees_deterministically() -> None:
     cycle: list[object] = []
     cycle.append(cycle)

@@ -45,18 +45,14 @@ def _metadata(example_id, action="start_training", text="Start training now."):
 
 def test_get_similar_examples_success(mock_retriever):
     """Test successful retrieval and formatting."""
-    # Mock query_points result
-    mock_point = MagicMock()
-    mock_point.id = "point_0"
-    mock_point.score = 0.95
-    mock_point.payload = {
-        "page_content": "User input",
-        "metadata": _metadata("example", "import_eeg_data", "User input"),
-    }
-
-    mock_result = MagicMock()
-    mock_result.points = [mock_point]
-    mock_retriever.client.query_points.return_value = mock_result
+    point = SimpleNamespace(
+        score=0.95,
+        payload={
+            "page_content": "Unverified search text",
+            "metadata": _metadata("example", "import_eeg_data", "User input"),
+        },
+    )
+    mock_retriever.client.query_points.return_value = SimpleNamespace(points=[point])
 
     result = mock_retriever.get_similar_examples("query")
 
@@ -72,6 +68,7 @@ def test_get_similar_examples_success(mock_retriever):
         example["data"]["expected_proposal"]
         == _metadata("example", "import_eeg_data")["proposal"]
     )
+    assert "Unverified search text" not in result
     assert "Assistant action:" not in result
     assert "```" not in result
 

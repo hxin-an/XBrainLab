@@ -1138,57 +1138,40 @@ class TestDownloadWorker:
         assert worker._process is None
         assert process.close_calls == 1
 
-    def test_check_queue_empty(self):
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            (("finished", "/path"), [("finished", "/path")]),
+            (("error", "boom"), [("failed", "boom")]),
+        ],
+    )
+    def test_queue_reports_progress_then_one_terminal_after_cleanup(
+        self, message, expected
+    ):
         worker = DownloadWorker("repo/id", "/cache")
-        worker._queue = MagicMock()
-        worker._queue.get_nowait.side_effect = stdlib_queue.Empty
+        events = stdlib_queue.Queue()
+        worker._queue = events
+        progress = []
+        terminals = []
+        worker.progress_update.connect(lambda pct, text: progress.append((pct, text)))
+        worker.download_finished.connect(
+            lambda path: terminals.append(("finished", path))
+        )
+        worker.download_failed.connect(
+            lambda error: terminals.append(("failed", error))
+        )
+
         assert worker._check_queue() is False
-
-    def test_check_queue_progress(self):
-        worker = DownloadWorker("repo/id", "/cache")
-        worker._queue = MagicMock()
-        progress = MagicMock()
-        worker.progress_update.connect(progress)
-        items = [("progress", (50, "half"))]
-
-        def side_effect():
-            if items:
-                return items.pop(0)
-            raise stdlib_queue.Empty
-
-        worker._queue.get_nowait.side_effect = side_effect
+        events.put(("progress", (50, "half")))
         assert worker._check_queue() is False
-        progress.assert_called_once_with(50, "half")
+        assert progress == [(50, "half")]
 
-    def test_check_queue_finished(self):
-        worker = DownloadWorker("repo/id", "/cache")
-        worker._queue = MagicMock()
-        items = [("finished", "/path")]
-
-        def side_effect():
-            if items:
-                return items.pop(0)
-            raise stdlib_queue.Empty
-
-        worker._queue.get_nowait.side_effect = side_effect
+        events.put(message)
         assert worker._check_queue() is True
-        assert worker._pending_terminal_kind == "finished"
-        assert worker._pending_terminal_payload == "/path"
-
-    def test_check_queue_error(self):
-        worker = DownloadWorker("repo/id", "/cache")
-        worker._queue = MagicMock()
-        items = [("error", "boom")]
-
-        def side_effect():
-            if items:
-                return items.pop(0)
-            raise stdlib_queue.Empty
-
-        worker._queue.get_nowait.side_effect = side_effect
-        assert worker._check_queue() is True
-        assert worker._pending_terminal_kind == "failed"
-        assert worker._pending_terminal_payload == "boom"
+        assert terminals == []
+        worker.retry_cleanup()
+        worker.retry_cleanup()
+        assert terminals == expected
 
     def test_check_queue_none(self):
         worker = DownloadWorker("repo/id", "/cache")
