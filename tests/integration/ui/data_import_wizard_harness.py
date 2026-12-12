@@ -306,6 +306,41 @@ class SuggestedLabelWizardDriver:
             self._fail(f"{type(exc).__name__}: {exc}", modal)
 
 
+def complete_event_values(
+    dialog: DataInterpretationPreviewDialog,
+    decisions: dict[str, tuple[str, str, str]],
+    *,
+    ordered: bool = False,
+    scroll_to_use: bool = False,
+) -> None:
+    """Exercise one visible role, use and class editor for each expected raw value."""
+    editor = dialog.event_value_editor
+    assert editor is not None and editor.isVisibleTo(dialog)
+    values = [
+        decision_value_text(label)
+        for label in editor.findChildren(QLabel, "DataImportValueDecisionValue")
+    ]
+    if ordered:
+        assert values == list(decisions)
+    else:
+        assert sorted(values) == sorted(decisions)
+
+    roles = editor.findChildren(QComboBox, "EventValueRoleSelector")
+    uses = editor.findChildren(QComboBox, "EventValueUseSelector")
+    names = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
+    assert len(roles) == len(uses) == len(names) == len(values)
+    for code, role_box, use_box, name_edit in zip(
+        values, roles, uses, names, strict=True
+    ):
+        role, use, name = decisions[code]
+        dialog.scroll_area.ensureWidgetVisible(use_box if scroll_to_use else role_box)
+        select_combo_data(role_box, role)
+        select_combo_data(use_box, use)
+        if name:
+            replace_line_edit_text(name_edit, name)
+    assert editor.is_complete(), editor.unresolved_values()
+
+
 def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> None:
     if dialog.label_source_mode_combo.currentData() != "loaded_label_files":
         select_combo_data(dialog.label_source_mode_combo, "loaded_label_files")
@@ -327,26 +362,6 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
             "OpenNeuro value preview did not refresh to the selected `value` "
             f"column: {editor.unresolved_values()!r}"
         )
-    values = [
-        decision_value_text(label)
-        for label in editor.findChildren(QLabel)
-        if label.objectName() == "DataImportValueDecisionValue"
-    ]
-    role_selectors = editor.findChildren(QComboBox, "EventValueRoleSelector")
-    use_selectors = editor.findChildren(QComboBox, "EventValueUseSelector")
-    class_editors = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
-    if not (
-        len(values)
-        == len(role_selectors)
-        == len(use_selectors)
-        == len(class_editors)
-        == len(expected)
-    ):
-        raise AssertionError(
-            "OpenNeuro value controls are incomplete: "
-            f"values={values!r}, roles={len(role_selectors)}, "
-            f"uses={len(use_selectors)}, classes={len(class_editors)}."
-        )
     decisions = {
         raw_value: (
             ("response", "ignore", "")
@@ -357,22 +372,7 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
         )
         for raw_value in expected
     }
-    for raw_value, role_selector, use_selector, class_editor in zip(
-        values, role_selectors, use_selectors, class_editors, strict=True
-    ):
-        if raw_value not in decisions:
-            raise AssertionError(f"Unexpected OpenNeuro event value: {raw_value}")
-        role, use, class_name = decisions[raw_value]
-        dialog.scroll_area.ensureWidgetVisible(role_selector)
-        select_combo_data(role_selector, role)
-        select_combo_data(use_selector, use)
-        if class_name:
-            replace_line_edit_text(class_editor, class_name)
-    if not editor.is_complete():
-        raise AssertionError(
-            "OpenNeuro event-value decisions remain incomplete: "
-            f"{editor.unresolved_values()!r}"
-        )
+    complete_event_values(dialog, decisions)
     capture_teacher_ui(dialog, "openneuro-match-labels-dialog.png")
     value_table = editor.findChild(QFrame, "DataImportValueDecisionTable")
     if value_table is None:

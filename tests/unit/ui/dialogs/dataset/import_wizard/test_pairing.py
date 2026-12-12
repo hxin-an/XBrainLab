@@ -112,9 +112,10 @@ def test_saved_target_outside_scope_requires_explicit_pairing(qtbot):
     selector = row.findChild(QComboBox)
     assert not selector.currentData()
     assert "0/1 EEG files paired" in dialog.pairing_status_label.text()
-    assert dialog._loaded_label_pairing_needs_review()
+    assert "0/1 EEG files paired" in dialog._review_label_placement_text()
     selector.setCurrentIndex(selector.findData(label))
-    assert not dialog._loaded_label_pairing_needs_review()
+    assert "1/1 EEG files paired" in dialog.pairing_status_label.text()
+    assert "need label" not in dialog._review_label_placement_text()
     assert (
         dialog.get_result()["choices"]["label_carrier_choices"][label]["target_file"]
         == "run.fif"

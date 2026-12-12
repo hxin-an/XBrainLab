@@ -941,8 +941,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         if status == PREVIEW_STATUS_IDLE:
             self._set_tree_message("Updating preview")
             self._set_preview_feedback("")
-            if self.btn_confirm is not None:
-                self.btn_confirm.setEnabled(False)
         elif status == PREVIEW_STATUS_FAILED:
             self._set_tree_message("Preview failed")
             self._set_preview_feedback(error or _PREVIEW_FAILURE_MESSAGE)
@@ -950,18 +948,15 @@ class DataSplittingPreviewDialog(BaseDialog):
                 item0 = tree.topLevelItem(0)
                 if item0 is not None:
                     item0.setToolTip(0, error)
-            if self.btn_confirm is not None:
-                self.btn_confirm.setEnabled(False)
         elif status == PREVIEW_STATUS_CANCELLED:
             self._set_tree_message("Preview cancelled")
             self._set_preview_feedback(
                 "The split preview was cancelled. Adjust the settings and try again.",
             )
-            if self.btn_confirm is not None:
-                self.btn_confirm.setEnabled(False)
-        elif rows:
+        else:
+            if not rows:
+                return
             self._set_preview_feedback("")
-            rows_changed = False
             item0 = tree.topLevelItem(0)
             if (
                 tree.topLevelItemCount() == 1
@@ -971,53 +966,58 @@ class DataSplittingPreviewDialog(BaseDialog):
                 tree.clear()
 
             current_count = tree.topLevelItemCount()
-            if current_count < len(rows):
-                rows_changed = True
-                for i in range(current_count, len(rows)):
-                    row = rows[i]
-                    item = QTreeWidgetItem(tree)
-                    item.setSizeHint(0, QSize(0, 28))
-                    row_name = str(row.name)
-                    fold_suffix = row_name.removeprefix("Fold_")
-                    display_name = (
-                        fold_display_label(int(fold_suffix), row_name)
-                        if fold_suffix.isdigit() and row_name.startswith("Fold_")
-                        else row_name
-                    )
-                    visible_info = (
-                        display_name,
-                        row.train_count,
-                        row.validation_count,
-                        row.test_count,
-                    )
-                    evidence = _preview_evidence_tooltip(row)
-                    for col, val in enumerate(visible_info):
-                        item.setText(col, str(val))
-                        item.setToolTip(col, evidence)
-                        for role in (
-                            Qt.ItemDataRole.AccessibleTextRole,
-                            Qt.ItemDataRole.AccessibleDescriptionRole,
-                        ):
-                            item.setData(col, role, evidence)
+            for i in range(current_count, len(rows)):
+                self._append_preview_row(tree, rows[i])
             self._clear_tree_current_item()
             self._resize_tree_to_rows()
-            if rows_changed and status == PREVIEW_STATUS_SUCCEEDED:
+            if status != PREVIEW_STATUS_SUCCEEDED:
+                return
+            if current_count < len(rows):
                 self._schedule_content_refit()
-            if (
-                status == PREVIEW_STATUS_SUCCEEDED
-                and self.btn_confirm is not None
-                and self._preview_pending_close_action is None
-            ):
-                self.btn_confirm.setProperty(
+            confirm = self.btn_confirm
+            if confirm is not None and self._preview_pending_close_action is None:
+                confirm.setProperty(
                     "splitConfiguration",
                     DatasetSplitSpecification.from_config(self.config).to_payload(),
                 )
                 receipt = self.get_preview_receipt()
-                self.btn_confirm.setProperty(
+                confirm.setProperty(
                     "splitSpecificationFingerprint",
                     receipt.specification_fingerprint if receipt is not None else "",
                 )
-                self.btn_confirm.setEnabled(True)
+                confirm.setEnabled(True)
+            return
+
+        if self.btn_confirm is not None:
+            self.btn_confirm.setEnabled(False)
+
+    @staticmethod
+    def _append_preview_row(tree: QTreeWidget, row: DatasetSplitPreviewRow) -> None:
+        """Expose the same split evidence on every cell and accessibility role."""
+        item = QTreeWidgetItem(tree)
+        item.setSizeHint(0, QSize(0, 28))
+        row_name = str(row.name)
+        fold_suffix = row_name.removeprefix("Fold_")
+        display_name = (
+            fold_display_label(int(fold_suffix), row_name)
+            if fold_suffix.isdigit() and row_name.startswith("Fold_")
+            else row_name
+        )
+        visible_info = (
+            display_name,
+            row.train_count,
+            row.validation_count,
+            row.test_count,
+        )
+        evidence = _preview_evidence_tooltip(row)
+        for col, val in enumerate(visible_info):
+            item.setText(col, str(val))
+            item.setToolTip(col, evidence)
+            for role in (
+                Qt.ItemDataRole.AccessibleTextRole,
+                Qt.ItemDataRole.AccessibleDescriptionRole,
+            ):
+                item.setData(col, role, evidence)
 
     def _set_tree_message(self, message: str) -> None:
         if self.tree is None:

@@ -37,6 +37,7 @@ from scripts.validation.fetch_public_eeg_fixtures import (
 from tests.integration.ui.data_import_wizard_harness import (
     P300BidsWizardDriver,
     capture_teacher_ui,
+    complete_event_values,
 )
 from tests.integration.ui.data_import_wizard_harness import (
     build_dataset_panel as _build_dataset_panel,
@@ -46,9 +47,6 @@ from tests.integration.ui.data_import_wizard_harness import (
 )
 from tests.integration.ui.data_import_wizard_harness import (
     complete_required_metadata as _complete_required_metadata,
-)
-from tests.integration.ui.data_import_wizard_harness import (
-    decision_value_text as _decision_value_text,
 )
 from tests.integration.ui.data_import_wizard_harness import (
     replace_line_edit_text as _replace_line_edit_text,
@@ -283,107 +281,30 @@ def _require_manifest_group(group_name: str) -> None:
     )
 
 
-def _complete_bids_event_values(dialog: DataInterpretationPreviewDialog) -> None:
-    if dialog.label_source_mode_combo.currentData() != "loaded_label_files":
-        _select_combo_data(dialog.label_source_mode_combo, "loaded_label_files")
-
-    editor = dialog.event_value_editor
-    if editor is None or not editor.isVisibleTo(dialog):
-        raise AssertionError("BIDS Match Labels did not expose event-value decisions.")
-    values = [
-        _decision_value_text(label)
-        for label in editor.findChildren(QLabel)
-        if label.objectName() == "DataImportValueDecisionValue"
-    ]
-    role_selectors = editor.findChildren(QComboBox, "EventValueRoleSelector")
-    use_selectors = editor.findChildren(QComboBox, "EventValueUseSelector")
-    class_editors = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
-    if not (
-        values == ["show_stimulus", "start_experiment"]
-        and len(role_selectors) == len(use_selectors) == len(class_editors) == 2
-    ):
-        raise AssertionError(
-            "Unexpected BIDS event-value controls: "
-            f"values={values!r}, roles={len(role_selectors)}, "
-            f"uses={len(use_selectors)}, classes={len(class_editors)}."
-        )
-
-    decisions = {
-        "show_stimulus": ("stimulus", "class", "show stimulus"),
-        "start_experiment": ("system", "ignore", ""),
-    }
-    for raw_value, role_selector, use_selector, class_editor in zip(
-        values,
-        role_selectors,
-        use_selectors,
-        class_editors,
-        strict=True,
-    ):
-        role, use, class_name = decisions[raw_value]
-        dialog.scroll_area.ensureWidgetVisible(role_selector)
-        _select_combo_data(role_selector, role)
-        _select_combo_data(use_selector, use)
-        if class_name:
-            _replace_line_edit_text(class_editor, class_name)
-
-    if not editor.is_complete():
-        raise AssertionError(
-            f"BIDS event-value decisions remain incomplete: {editor.unresolved_values()!r}"
-        )
-
-
-def _complete_openneuro_trial_types(
-    dialog: DataInterpretationPreviewDialog,
+def _use_internal_classes(
+    modal: DataInterpretationPreviewDialog,
+    codes: tuple[str, str],
+    names: tuple[str, str],
 ) -> None:
-    """Review the coarse BIDS trial_type field through visible controls."""
-    if dialog.rule_label_field_combo.currentData() != "trial_type":
-        raise AssertionError("OpenNeuro trial_type is not the selected label field.")
-    editor = dialog.event_value_editor
-    if editor is None or not editor.isVisibleTo(dialog):
-        raise AssertionError("OpenNeuro trial_type decisions are not visible.")
-    values = [
-        _decision_value_text(label)
-        for label in editor.findChildren(QLabel)
-        if label.objectName() == "DataImportValueDecisionValue"
-    ]
-    role_selectors = editor.findChildren(QComboBox, "EventValueRoleSelector")
-    use_selectors = editor.findChildren(QComboBox, "EventValueUseSelector")
-    class_editors = editor.findChildren(QLineEdit, "EventValueClassNameEditor")
-    if not (
-        set(values) == {"response", "stimulus"}
-        and len(values)
-        == len(role_selectors)
-        == len(use_selectors)
-        == len(class_editors)
-        == 2
-    ):
-        raise AssertionError(
-            "Unexpected OpenNeuro trial_type controls: "
-            f"values={values!r}, roles={len(role_selectors)}, "
-            f"uses={len(use_selectors)}, classes={len(class_editors)}."
+    for code in codes:
+        button = next(
+            button
+            for button in modal.findChildren(QPushButton)
+            if button.property("event_code") == code
+            and button.text() == "Use for training"
         )
-    decisions = {
-        "response": ("response", "ignore", ""),
-        "stimulus": ("stimulus", "class", "stimulus"),
-    }
-    for raw_value, role_selector, use_selector, class_editor in zip(
-        values,
-        role_selectors,
-        use_selectors,
-        class_editors,
-        strict=True,
-    ):
-        role, use, class_name = decisions[raw_value]
-        dialog.scroll_area.ensureWidgetVisible(use_selector)
-        _select_combo_data(role_selector, role)
-        _select_combo_data(use_selector, use)
-        if class_name:
-            _replace_line_edit_text(class_editor, class_name)
-    if not editor.is_complete():
-        raise AssertionError(
-            "OpenNeuro trial_type decisions remain incomplete: "
-            f"{editor.unresolved_values()!r}"
-        )
+        modal.scroll_area.ensureWidgetVisible(button)
+        QTEST.mouseClick(button, Qt.MouseButton.LeftButton)
+    table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
+    assert table is not None
+    selectors = [item for item in table.findChildren(QComboBox) if item.isEditable()]
+    assert len(selectors) == len(names)
+    for selector, name in zip(selectors, names, strict=True):
+        editor = selector.lineEdit()
+        assert editor is not None
+        modal.scroll_area.ensureWidgetVisible(editor)
+        _replace_line_edit_text(editor, name)
+        QTEST.keyClick(editor, Qt.Key.Key_Tab)
 
 
 def _visible_step_text(dialog: DataInterpretationPreviewDialog) -> str:
@@ -420,6 +341,89 @@ def _assert_step_surface(
             raise AssertionError("Review and Import did not expose Confirm and Import.")
     elif not dialog.next_button.isVisibleTo(dialog):
         raise AssertionError(f"{expected_title} did not expose Next.")
+
+
+def _drive_match_labels(
+    driver: _WizardDriver, modal: DataInterpretationPreviewDialog
+) -> None:
+    """Advance only after any source or column refresh has returned to this step."""
+    if driver.resolve_physionet_internal_events:
+        assert not modal.get_result()["choices"].get("run_event_mappings")
+        _use_internal_classes(modal, ("T1", "T2"), ("A", "B"))
+        choices = modal.get_result()["choices"]
+        assert choices["internal_event_selection"] == {
+            "label_event_codes": ["T1", "T2"],
+            "not_label_event_codes": ["T0"],
+            "class_map": {"T1": "A", "T2": "B"},
+        }
+        assert not choices.get("run_event_mappings")
+        driver.trace.append("review T1/T2 as A/B without run mappings")
+        capture_teacher_ui(modal, "physionet-shared-class-labels.png")
+    if driver.resolve_bids_internal_events:
+        if not modal._internal_event_preview_payload():
+            assert not driver.awaiting_label_field_refresh
+            _select_combo_data(modal.label_source_mode_combo, "internal_events")
+            assert modal.next_button.isEnabled(), (
+                "Internal source refresh is unreachable"
+            )
+            assert modal.next_button.text() == "Refresh label preview"
+            assert not modal._event_role_items, (
+                "External fields presented as internal events"
+            )
+            capture_teacher_ui(modal, "bids-internal-source-refresh.png")
+            driver.awaiting_label_field_refresh = True
+            driver.trace.append("refresh internal label source")
+            QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+            return
+        _use_internal_classes(
+            modal, ("Stimulus/S  1", "Stimulus/S  2"), ("alpha", "beta")
+        )
+        driver.trace.append("review BIDS internal events")
+        capture_teacher_ui(modal, "bids-embedded-labels.png")
+    if driver.resolve_bbci_internal_events:
+        _complete_bbci_internal_event_choices(modal)
+        driver.trace.append("review BBCI internal events")
+    if driver.resolve_openneuro_trial_types:
+        if (
+            driver.dialog_count == 1
+            and not driver.awaiting_label_field_refresh
+            and modal.rule_label_field_combo.currentData() != "trial_type"
+        ):
+            _select_combo_data(
+                modal.rule_label_field_combo,
+                "trial_type",
+            )
+            driver.awaiting_label_field_refresh = True
+            driver.trace.append("select label field trial_type")
+            QTEST.mouseClick(
+                modal.next_button,
+                Qt.MouseButton.LeftButton,
+            )
+            return
+        assert modal.rule_label_field_combo.currentData() == "trial_type"
+        complete_event_values(
+            modal,
+            {
+                "response": ("response", "ignore", ""),
+                "stimulus": ("stimulus", "class", "stimulus"),
+            },
+            scroll_to_use=True,
+        )
+        driver.trace.append("review OpenNeuro trial_type values")
+    if driver.resolve_bids_values:
+        if modal.label_source_mode_combo.currentData() != "loaded_label_files":
+            _select_combo_data(modal.label_source_mode_combo, "loaded_label_files")
+        complete_event_values(
+            modal,
+            {
+                "show_stimulus": ("stimulus", "class", "show stimulus"),
+                "start_experiment": ("system", "ignore", ""),
+            },
+            ordered=True,
+        )
+        driver.trace.append("review BIDS event values")
+    driver.phase = 4
+    QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
 
 
 def _start_wizard_driver(
@@ -689,112 +693,7 @@ def _start_wizard_driver(
                 return
 
             if driver.phase == 3:
-                if driver.resolve_physionet_internal_events:
-                    assert not modal.get_result()["choices"].get("run_event_mappings")
-                    for code in ("T1", "T2"):
-                        button = next(
-                            button
-                            for button in modal.findChildren(QPushButton)
-                            if button.property("event_code") == code
-                            and button.text() == "Use for training"
-                        )
-                        modal.scroll_area.ensureWidgetVisible(button)
-                        QTEST.mouseClick(button, Qt.MouseButton.LeftButton)
-                    table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
-                    assert table is not None
-                    selectors = [
-                        item
-                        for item in table.findChildren(QComboBox)
-                        if item.isEditable()
-                    ]
-                    assert len(selectors) == 2
-                    for selector, name in zip(selectors, ("A", "B"), strict=True):
-                        editor = selector.lineEdit()
-                        assert editor is not None
-                        modal.scroll_area.ensureWidgetVisible(editor)
-                        _replace_line_edit_text(editor, name)
-                        QTEST.keyClick(editor, Qt.Key.Key_Tab)
-                    choices = modal.get_result()["choices"]
-                    assert choices["internal_event_selection"] == {
-                        "label_event_codes": ["T1", "T2"],
-                        "not_label_event_codes": ["T0"],
-                        "class_map": {"T1": "A", "T2": "B"},
-                    }
-                    assert not choices.get("run_event_mappings")
-                    driver.trace.append("review T1/T2 as A/B without run mappings")
-                    capture_teacher_ui(modal, "physionet-shared-class-labels.png")
-                if driver.resolve_bids_internal_events:
-                    if not modal._internal_event_preview_payload():
-                        assert not driver.awaiting_label_field_refresh
-                        _select_combo_data(
-                            modal.label_source_mode_combo, "internal_events"
-                        )
-                        assert modal.next_button.isEnabled(), (
-                            "Internal source refresh is unreachable"
-                        )
-                        assert modal.next_button.text() == "Refresh label preview"
-                        assert not modal._event_role_items, (
-                            "External fields presented as internal events"
-                        )
-                        capture_teacher_ui(modal, "bids-internal-source-refresh.png")
-                        driver.awaiting_label_field_refresh = True
-                        driver.trace.append("refresh internal label source")
-                        QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                        return
-                    for code in ("Stimulus/S  1", "Stimulus/S  2"):
-                        button = next(
-                            button
-                            for button in modal.findChildren(QPushButton)
-                            if button.property("event_code") == code
-                            and button.text() == "Use for training"
-                        )
-                        modal.scroll_area.ensureWidgetVisible(button)
-                        QTEST.mouseClick(button, Qt.MouseButton.LeftButton)
-                    table = modal.findChild(QFrame, "DataImportInternalLabelsTable")
-                    assert table is not None
-                    selectors = [
-                        item
-                        for item in table.findChildren(QComboBox)
-                        if item.isEditable()
-                    ]
-                    assert len(selectors) == 2
-                    for selector, name in zip(
-                        selectors, ("alpha", "beta"), strict=True
-                    ):
-                        editor = selector.lineEdit()
-                        assert editor is not None
-                        modal.scroll_area.ensureWidgetVisible(editor)
-                        _replace_line_edit_text(editor, name)
-                        QTEST.keyClick(editor, Qt.Key.Key_Tab)
-                    driver.trace.append("review BIDS internal events")
-                    capture_teacher_ui(modal, "bids-embedded-labels.png")
-                if driver.resolve_bbci_internal_events:
-                    _complete_bbci_internal_event_choices(modal)
-                    driver.trace.append("review BBCI internal events")
-                if driver.resolve_openneuro_trial_types:
-                    if (
-                        driver.dialog_count == 1
-                        and not driver.awaiting_label_field_refresh
-                        and modal.rule_label_field_combo.currentData() != "trial_type"
-                    ):
-                        _select_combo_data(
-                            modal.rule_label_field_combo,
-                            "trial_type",
-                        )
-                        driver.awaiting_label_field_refresh = True
-                        driver.trace.append("select label field trial_type")
-                        QTEST.mouseClick(
-                            modal.next_button,
-                            Qt.MouseButton.LeftButton,
-                        )
-                        return
-                    _complete_openneuro_trial_types(modal)
-                    driver.trace.append("review OpenNeuro trial_type values")
-                if driver.resolve_bids_values:
-                    _complete_bids_event_values(modal)
-                    driver.trace.append("review BIDS event values")
-                driver.phase = 4
-                QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
+                _drive_match_labels(driver, modal)
                 return
 
             if driver.expect_blocked:

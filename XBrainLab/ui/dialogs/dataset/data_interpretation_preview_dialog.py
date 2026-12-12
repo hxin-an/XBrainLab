@@ -1287,19 +1287,19 @@ class DataInterpretationPreviewDialog(
         """Fit short pages to their content and restore the working height on return."""
         if not self.isVisible() or not hasattr(self, "scroll_area"):
             return
+        restore_height = self._working_step_height
         if (
             self.step_stack.currentIndex()
             == self._review_target_indices["Match Labels"]
         ):
-            if self._working_step_height is not None:
-                restore_height = self._working_step_height
+            if restore_height is not None:
                 self._working_step_height = None
                 self.resize_preserving_center(QSize(self.width(), restore_height))
             return
 
-        if self._working_step_height is None:
-            self._working_step_height = self.height()
-        restore_height = self._working_step_height
+        if restore_height is None:
+            restore_height = self.height()
+            self._working_step_height = restore_height
         current_page = self.step_stack.currentWidget()
         viewport = self.scroll_area.viewport()
         if current_page is None or viewport is None or viewport.height() <= 0:
@@ -2083,35 +2083,33 @@ class DataInterpretationPreviewDialog(
             or self._resume_step_after_accept == "Load Labels"
         ):
             return choices
-        internal_event_selection: dict[str, Any] = {}
-        using_internal_events = bool(
-            self._label_source_mode() == "internal_events"
-            and self._internal_event_preview_payload()
-        )
-        class_map = self._class_map_overrides()
-        if using_internal_events:
+        internal_event_selection = None
+        event_roles = self._event_role_overrides()
+        internal = self._label_source_mode() == "internal_events"
+        if internal and self._internal_event_preview_payload():
             internal_event_selection = self._current_internal_event_selection()
             class_map = dict(internal_event_selection["class_map"])
+            event_roles.update(selected_event_roles(internal_event_selection))
+        else:
+            class_map = self._class_map_overrides()
         if class_map:
             choices["class_map"] = class_map
-        event_roles = self._event_role_overrides()
-        if using_internal_events:
-            event_roles.update(selected_event_roles(internal_event_selection))
         if event_roles:
             choices["event_roles"] = event_roles
         if self._label_sources.excluded_carriers:
             choices["excluded_label_carriers"] = list(
                 self._label_sources.excluded_carriers
             )
-        label_carrier_source = self._label_carrier_source_choice()
-        if label_carrier_source:
-            choices["label_carrier"] = label_carrier_source
-            if using_internal_events:
+        if internal and (
+            internal_event_selection is not None or self._has_embedded_event_evidence()
+        ):
+            choices["label_carrier"] = "embedded_events"
+            if internal_event_selection is not None:
                 choices["internal_event_selection"] = internal_event_selection
             run_mappings = self._initial_choices.get("run_event_mappings")
             if isinstance(run_mappings, dict) and run_mappings:
                 choices["run_event_mappings"] = dict(run_mappings)
-        if label_carrier_source != "embedded_events":
+        else:
             required = self._initial_choices.get("required_label_carriers")
             if isinstance(required, list) and required:
                 choices["required_label_carriers"] = list(required)
@@ -2156,24 +2154,13 @@ class DataInterpretationPreviewDialog(
             "class_map": class_names,
         }
 
-    def _label_carrier_source_choice(self) -> str:
-        if self._label_sources.skip_labels:
-            return ""
-        if not hasattr(self, "label_source_mode_combo"):
-            return ""
-        mode = self._label_source_mode()
+    def _has_embedded_event_evidence(self) -> bool:
+        """Check for recording or role evidence without a selection table."""
         event_roles = self.preview.get("event_roles")
-        has_internal_evidence = (
-            bool(self._recording_keys)
-            or bool(self._internal_event_preview_payload())
-            or (
-                isinstance(event_roles, dict)
-                and "internal_events" in {str(key) for key in event_roles}
-            )
+        return bool(self._recording_keys) or (
+            isinstance(event_roles, dict)
+            and "internal_events" in {str(key) for key in event_roles}
         )
-        if mode == "internal_events" and has_internal_evidence:
-            return "embedded_events"
-        return ""
 
     def _class_map_overrides(self) -> dict[str, str]:
         names = self._current_class_names()

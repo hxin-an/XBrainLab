@@ -195,39 +195,27 @@ def choose_screen_index_for_rect(
     if not screens:
         return None
 
+    # A point inside any usable work area wins over a full-screen match.
+    bounds = (
+        [screen.available for screen in screens],
+        [screen.full for screen in screens],
+    )
     if candidate_rect is not None and candidate_rect.isValid():
-        center = candidate_rect.center()
-        for index, screen in enumerate(screens):
-            if screen.available.contains(center):
-                return index
-        for index, screen in enumerate(screens):
-            if screen.full.contains(center):
-                return index
-
-        available_intersection = _largest_intersection_index(
-            candidate_rect,
-            [screen.available for screen in screens],
-        )
-        if available_intersection is not None:
-            return available_intersection
-
-        full_intersection = _largest_intersection_index(
-            candidate_rect,
-            [screen.full for screen in screens],
-        )
-        if full_intersection is not None:
-            return full_intersection
+        centered = _screen_containing(candidate_rect.center(), bounds)
+        if centered is not None:
+            return centered
+        for rectangles in bounds:
+            intersection = _largest_intersection_index(candidate_rect, rectangles)
+            if intersection is not None:
+                return intersection
 
     if preferred_index is not None and 0 <= preferred_index < len(screens):
         return preferred_index
 
     if cursor_pos is not None:
-        for index, screen in enumerate(screens):
-            if screen.available.contains(cursor_pos):
-                return index
-        for index, screen in enumerate(screens):
-            if screen.full.contains(cursor_pos):
-                return index
+        under_cursor = _screen_containing(cursor_pos, bounds)
+        if under_cursor is not None:
+            return under_cursor
 
     if 0 <= primary_index < len(screens):
         return primary_index
@@ -415,6 +403,14 @@ def is_window_geometry_usable(
     return (
         min_x <= client_geometry.x() <= max_x and min_y <= client_geometry.y() <= max_y
     )
+
+
+def _screen_containing(point: QPoint, bounds: Sequence[Sequence[QRect]]) -> int | None:
+    for rectangles in bounds:
+        for index, rect in enumerate(rectangles):
+            if rect.contains(point):
+                return index
+    return None
 
 
 def _largest_intersection_index(rect: QRect, containers: Sequence[QRect]) -> int | None:

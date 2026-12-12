@@ -536,7 +536,8 @@ class ReviewImportStepMixin(WizardStepHost):
     def _label_placement_needs_review(self) -> bool:
         if self._label_sources.skip_labels:
             return False
-        if self._label_source_mode() == "internal_events":
+        mode = self._label_source_mode()
+        if mode == "internal_events":
             if not self._internal_event_preview_payload():
                 return not bool(self._original_class_names or self._event_role_items)
             selection = self._current_internal_event_selection()
@@ -549,12 +550,12 @@ class ReviewImportStepMixin(WizardStepHost):
                 or bool(selected & not_selected)
                 or not all(str(class_map.get(code) or "").strip() for code in selected)
             )
-        if self._label_source_mode() == "loaded_label_files":
-            if self._active_label_carrier_count() <= 0:
-                return True
-            if self._should_show_label_table_fallback():
-                return True
-            if self._loaded_label_pairing_needs_review():
+        if mode == "loaded_label_files":
+            if (
+                self._active_label_carrier_count() <= 0
+                or self._should_show_label_table_fallback()
+                or self._incomplete_label_pairing() is not None
+            ):
                 return True
             editor = self.event_value_editor
             if editor is not None and editor.has_rows():
@@ -581,9 +582,9 @@ class ReviewImportStepMixin(WizardStepHost):
             return not bool(self._combo_current_data(self.rule_time_model_combo))
         return placement_method not in {"event_code"}
 
-    def _loaded_label_pairing_needs_review(self) -> bool:
+    def _incomplete_label_pairing(self) -> LabelPairingResult | None:
         result = self._loaded_label_pairing_result()
-        return bool(self._recording_keys) and not result.complete
+        return result if self._recording_keys and not result.complete else None
 
     def _loaded_label_pairing_result(self) -> LabelPairingResult:
         plans = [
@@ -727,8 +728,7 @@ class ReviewImportStepMixin(WizardStepHost):
             return "No external labels selected"
         if self._should_show_label_table_fallback():
             return "Label format needs conversion before matching labels to EEG"
-        if self._loaded_label_pairing_needs_review():
-            pairing = self._loaded_label_pairing_result()
+        if pairing := self._incomplete_label_pairing():
             total = len(self._recording_keys)
             return (
                 f"{pairing.matched_count}/{total} EEG files paired · "

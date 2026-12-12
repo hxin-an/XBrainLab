@@ -2968,7 +2968,7 @@ def test_loading_dialog_is_not_disabled_with_the_busy_dataset_panel(qtbot):
     dialog = handler._data_interpretation._loading_session.dialog
     panel.setEnabled(False)
 
-    assert handler._data_interpretation._loading_dialog_is_active(token)
+    assert handler._data_interpretation._active_loading_dialog(token) is dialog
     assert dialog.parentWidget() is top_level
     assert dialog.isEnabled()
     assert dialog.cancel_button.isEnabled()
@@ -3032,44 +3032,6 @@ def test_cancelled_review_loading_does_not_reopen_wizard(qtbot, monkeypatch):
         def get_view_publication(self):
             return _review_publication(candidate_id="candidate-1")
 
-    class _Signal:
-        def __init__(self):
-            self.callback = None
-
-        def connect(self, callback):
-            self.callback = callback
-
-        def emit(self):
-            if self.callback is not None:
-                self.callback()
-
-    class _LoadingDialog:
-        def __init__(self, _parent, *, initial_step=""):
-            self.initial_step = initial_step
-            self.cancelled_by_user = False
-            self.stages: list[tuple[str, str]] = []
-            self.rejected = _Signal()
-            self.retry_requested = _Signal()
-
-        def show(self):
-            return None
-
-        def close(self):
-            return None
-
-        def accept(self):
-            return None
-
-        def deleteLater(self):
-            return None
-
-        def set_stage(self, _title, _detail):
-            self.stages.append((_title, _detail))
-
-        def show_error(self, _message, *, retry_available=True):
-            return None
-
-    _use_loading_dialog(monkeypatch, _LoadingDialog)
     _use_runtime_factory(monkeypatch, _Service)
 
     outcome = handler._data_interpretation._start_interpretation_review_async(
@@ -3085,8 +3047,9 @@ def test_cancelled_review_loading_does_not_reopen_wizard(qtbot, monkeypatch):
         assert application_command_registry().active_count(panel) == 1
         assert handler._data_interpretation._loading_session is not None
         loading = handler._data_interpretation._loading_session.dialog
-        loading.cancelled_by_user = True
-        loading.rejected.emit()
+        assert loading.cancel_button.isEnabled()
+        loading.cancel_button.click()
+        assert not loading.isVisible()
         assert cancelled_operations == ["review-operation-1"]
     finally:
         worker_release.set()

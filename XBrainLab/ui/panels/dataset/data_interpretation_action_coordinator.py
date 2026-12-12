@@ -176,7 +176,7 @@ class DataInterpretationActionCoordinator:
         self._loading_session = _LoadingSession(dialog=dialog, token=token)
         dialog.rejected.connect(lambda: self._cancel_loading_dialog(token))
         dialog.retry_requested.connect(
-            lambda: retry() if self._loading_dialog_is_active(token) else None
+            lambda: retry() if self._active_loading_dialog(token) is not None else None
         )
         dialog.show()
         return token
@@ -192,15 +192,15 @@ class DataInterpretationActionCoordinator:
             return None
         return top_level if top_level is not self.panel else None
 
-    def _loading_dialog_is_active(self, token: object) -> bool:
+    def _active_loading_dialog(self, token: object | None) -> Any | None:
+        """Return only the uncancelled dialog owned by this command."""
         session = self._loading_session
-        dialog = session.dialog if session is not None else None
-        return bool(
-            session is not None
-            and session.token is token
-            and dialog is not None
-            and not bool(getattr(dialog, "cancelled_by_user", False))
-        )
+        if session is None or session.token is not token:
+            return None
+        dialog = session.dialog
+        if dialog is None or getattr(dialog, "cancelled_by_user", False):
+            return None
+        return dialog
 
     def _cancel_loading_dialog(self, token: object) -> None:
         session = self._loading_session
@@ -343,10 +343,7 @@ class DataInterpretationActionCoordinator:
         *,
         retry_available: bool = True,
     ) -> None:
-        if not self._loading_dialog_is_active(token):
-            return
-        session = self._loading_session
-        dialog = session.dialog if session is not None else None
+        dialog = self._active_loading_dialog(token)
         if dialog is None:
             return
         dialog.show_error(
@@ -723,8 +720,8 @@ class DataInterpretationActionCoordinator:
         # A cancelled Validate can leave a newer preview without a decision.
         # Keep the last validated presentation and the user's edits visible,
         # but revalidate against that newer publication before any Apply.
-        comparison_choices = (
-            dict(validated_choices) if validated_choices is not None else dict(choices)
+        comparison_choices = dict(
+            choices if validated_choices is None else validated_choices
         )
         dialog_kwargs: dict[str, Any] = {
             "scan_result": review_state.scan,
@@ -760,7 +757,6 @@ class DataInterpretationActionCoordinator:
         dialog_result = (
             dict(raw_dialog_result) if isinstance(raw_dialog_result, dict) else {}
         )
-        import_confirmed = dialog_result.get("confirmed") is True
         raw_dialog_choices = dialog_result.get("choices")
         dialog_choices: dict[str, Any] = (
             {str(key): value for key, value in raw_dialog_choices.items()}
@@ -799,7 +795,7 @@ class DataInterpretationActionCoordinator:
                 )
 
             if str(review_state.decision.get("decision")) == "blocked":
-                if import_confirmed:
+                if dialog_result.get("confirmed") is True:
                     self._show_status(
                         "Dataset import blocked · Review the import settings"
                     )
@@ -840,7 +836,7 @@ class DataInterpretationActionCoordinator:
             ready = available()
         if not ready and not qt_object_deleted(dialog):
             dialog.deleteLater()
-        if loading_token is not None and self._loading_dialog_is_active(loading_token):
+        if self._active_loading_dialog(loading_token) is not None:
             self._close_loading_dialog(loading_token)
         if not ready:
             return InteractionOutcome.cancelled(
@@ -952,7 +948,10 @@ class DataInterpretationActionCoordinator:
             return False
         if isinstance(self.panel, QObject) and context_is_closing(self.panel):
             return False
-        return loading_token is None or self._loading_dialog_is_active(loading_token)
+        return (
+            loading_token is None
+            or self._active_loading_dialog(loading_token) is not None
+        )
 
     def _execute_interpretation_command_async(
         self,
@@ -1020,7 +1019,7 @@ class DataInterpretationActionCoordinator:
             return InteractionOutcome.accepted(
                 "Data interpretation command was scheduled."
             )
-        if loading_token is not None and self._loading_dialog_is_active(loading_token):
+        if self._active_loading_dialog(loading_token) is not None:
             self._close_loading_dialog(loading_token)
         if not available:
             return InteractionOutcome.cancelled("Dataset import cancelled")
@@ -1085,8 +1084,9 @@ class DataInterpretationActionCoordinator:
         loading_token: object | None = None
 
         def _handle_review_result(review_result) -> InteractionOutcome:
-            if loading_token is None or not self._loading_dialog_is_active(
-                loading_token
+            if (
+                loading_token is None
+                or self._active_loading_dialog(loading_token) is None
             ):
                 return InteractionOutcome.cancelled(
                     "Data interpretation review was cancelled."
@@ -1125,16 +1125,12 @@ class DataInterpretationActionCoordinator:
             )
 
         def _dispatch(token: str | None = None) -> InteractionOutcome:
-            if loading_token is not None and self._loading_dialog_is_active(
-                loading_token
-            ):
-                session = self._loading_session
-                dialog = session.dialog if session is not None else None
-                if dialog is not None:
-                    dialog.set_stage(
-                        "Preparing selected EEG data",
-                        "Scanning the selected EEG data and nearby label files.",
-                    )
+            dialog = self._active_loading_dialog(loading_token)
+            if dialog is not None:
+                dialog.set_stage(
+                    "Preparing selected EEG data",
+                    "Scanning the selected EEG data and nearby label files.",
+                )
             self._show_status("Preparing selected EEG data...")
             return self._execute_interpretation_command_async(
                 ReviewInterpretationCommand(
@@ -1341,8 +1337,9 @@ class DataInterpretationActionCoordinator:
         def _open_validated_review(
             validated_state: _InterpretationReviewState,
         ) -> InteractionOutcome:
-            if loading_token is None or not self._loading_dialog_is_active(
-                loading_token
+            if (
+                loading_token is None
+                or self._active_loading_dialog(loading_token) is None
             ):
                 return InteractionOutcome.cancelled(
                     "Data interpretation preview was cancelled."
@@ -1364,16 +1361,12 @@ class DataInterpretationActionCoordinator:
             )
 
         def _dispatch_preview() -> InteractionOutcome:
-            if loading_token is not None and self._loading_dialog_is_active(
-                loading_token
-            ):
-                session = self._loading_session
-                dialog = session.dialog if session is not None else None
-                if dialog is not None:
-                    dialog.set_stage(
-                        "Checking selected EEG data",
-                        "Checking the selected label values and EEG events.",
-                    )
+            dialog = self._active_loading_dialog(loading_token)
+            if dialog is not None:
+                dialog.set_stage(
+                    "Checking selected EEG data",
+                    "Checking the selected label values and EEG events.",
+                )
             return self._preview_and_validate_interpretation_async(
                 choices=choices,
                 review_state=pending_review_state or review_state,
