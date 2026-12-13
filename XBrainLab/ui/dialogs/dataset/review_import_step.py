@@ -1133,11 +1133,6 @@ class ReviewImportStepMixin(WizardStepHost):
                     labels[path] = path[start:]
         return labels
 
-    def _sync_edited_review(self) -> None:
-        render = self._review_render()
-        self._sync_apply_state(render)
-        self._refresh_review(render)
-
     def _refresh_review(self, render: _ReviewRender) -> None:
         recheck_kind = render.submission.recheck_kind
         if recheck_kind == "remap":

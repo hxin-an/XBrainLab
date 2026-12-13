@@ -53,7 +53,6 @@ from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
 )
 from XBrainLab.ui.dialogs.dataset.review_import_step import (
     ReviewImportStepMixin,
-    _ReviewRender,
 )
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
 from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
@@ -1202,9 +1201,7 @@ class DataInterpretationPreviewDialog(
         self._fit_all_tree_columns_to_viewport()
         self._fit_event_tree_height()
         if final_step:
-            render = self._review_render()
-            self._refresh_review(render)
-            self._sync_apply_state(render)
+            self._sync_edited_review()
         # Settle the final-step window size before returning to the event loop.
         # Deferring this resize paints one frame at the previous step's height.
         self._sync_step_dialog_geometry()
@@ -2252,21 +2249,26 @@ class DataInterpretationPreviewDialog(
         )
         return choice_count == option_count
 
-    def _sync_apply_state(self, render: _ReviewRender | None = None) -> None:
+    def _sync_edited_review(self) -> None:
+        self._sync_apply_state(refresh_review=True)
+
+    def _sync_apply_state(self, *, refresh_review: bool = False) -> None:
         if not hasattr(self, "apply_button"):
             self._sync_next_button_state()
             return
-        render = render or self._review_render()
+        render = self._review_render()
         self._sync_next_button_state(render.placement_needs_review)
         can_submit = render.submission.can_submit_for_backend_review
+        checked = can_submit and bool(self._save_recipe_preference)
+        with QSignalBlocker(self.save_recipe_check):
+            self.save_recipe_check.setChecked(checked)
+        self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
+        if refresh_review:
+            self._refresh_review(render)
+
+        # EnabledChange can synchronously edit a mapping and refresh both buttons.
         self.apply_button.setEnabled(can_submit)
-        if hasattr(self, "save_recipe_check"):
-            self.save_recipe_check.setEnabled(can_submit)
-            preferred = self._save_recipe_preference
-            checked = can_submit and (preferred if preferred is not None else False)
-            with QSignalBlocker(self.save_recipe_check):
-                self.save_recipe_check.setChecked(checked)
-            self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
+        self.save_recipe_check.setEnabled(self.apply_button.isEnabledTo(self))
 
     def _sync_next_button_state(self, needs_review: bool | None = None) -> None:
         if not hasattr(self, "next_button") or not hasattr(self, "step_stack"):

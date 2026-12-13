@@ -4,7 +4,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import QRect, Qt
+from PyQt6.QtCore import QEvent, QObject, QRect, Qt
 from PyQt6.QtGui import QScreen
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -1563,6 +1563,25 @@ def test_recipe_remap_selection_refreshes_every_visible_review_state(qtbot):
         )
     assert label_selector.currentData() == new_events
     assert not dialog.apply_button.isEnabled()
+
+    class ClearOnEnable(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.EnabledChange and watched.isEnabled():
+                watched.removeEventFilter(self)
+                eeg_selector.setCurrentIndex(0)
+            return False
+
+    observer = ClearOnEnable()
+    for button in (dialog.apply_button, dialog.save_recipe_check):
+        button.installEventFilter(observer)
+        eeg_selector.setCurrentIndex(1)
+        assert eeg_selector.currentIndex() == 0
+        assert not dialog.apply_button.isEnabled()
+        assert not dialog.save_recipe_check.isEnabled()
+        assert not dialog.save_recipe_check.isChecked()
+        assert "Replacement files selected" not in dialog.confirmation_label.text()
+        assert dialog.review_actions_panel.isVisibleTo(dialog)
+        assert not dialog.get_result()["confirmed"]
 
     eeg_selector.setCurrentIndex(eeg_selector.findData(second_eeg))
     qtbot.wait(20)
