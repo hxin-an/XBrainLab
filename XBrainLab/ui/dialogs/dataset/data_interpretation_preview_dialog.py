@@ -51,7 +51,10 @@ from XBrainLab.ui.dialogs.dataset.recording_metadata_table import RecordingMetad
 from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
     adapt_serialized_validation_decision,
 )
-from XBrainLab.ui.dialogs.dataset.review_import_step import ReviewImportStepMixin
+from XBrainLab.ui.dialogs.dataset.review_import_step import (
+    ReviewImportStepMixin,
+    _ReviewRender,
+)
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
 from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
 from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
@@ -519,9 +522,6 @@ class DataInterpretationPreviewDialog(
         self.save_recipe_check = QPushButton("Save recipe")
         self.save_recipe_check.setObjectName("DataImportReviewAction")
         self.save_recipe_check.setCheckable(True)
-        can_submit = self.can_submit_for_backend_review()
-        self.save_recipe_check.setChecked(False)
-        self.save_recipe_check.setEnabled(can_submit)
         self.save_recipe_check.clicked.connect(self._remember_save_recipe_preference)
         self.save_recipe_check.setToolTip(
             "Save the selected EEG files, metadata, label source, and label mapping."
@@ -540,7 +540,7 @@ class DataInterpretationPreviewDialog(
         self.review_actions_layout.setContentsMargins(0, 0, 0, 0)
         self.review_actions_layout.setSpacing(10)
         review_panel_layout.addWidget(self.review_actions_panel)
-        self._populate_review_action_cards()
+        self._populate_review_action_cards(self._review_render())
 
         self.import_review_card, import_review_layout = self._card("Import review")
         self._build_review_import_summary(import_review_layout)
@@ -590,7 +590,6 @@ class DataInterpretationPreviewDialog(
         )
         self.apply_button.setObjectName("DataImportConfirmButton")
         self.apply_button.setStyleSheet(self._primary_button_style())
-        self.apply_button.setEnabled(self.can_submit_for_backend_review())
         self.apply_button.clicked.connect(self.accept)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setObjectName("DataImportSecondaryButton")
@@ -708,9 +707,7 @@ class DataInterpretationPreviewDialog(
         self.label_source_mode_combo.currentIndexChanged.connect(
             self._handle_label_source_mode_changed
         )
-        self.label_source_mode_combo.activated.connect(
-            self._handle_label_source_mode_changed
-        )
+        self.label_source_mode_combo.activated.connect(self._restore_skipped_source)
 
     def _label_source_mode_choices(self) -> list[tuple[str, str]]:
         loaded_label = (
@@ -793,7 +790,13 @@ class DataInterpretationPreviewDialog(
         )
         self._sync_scroll_policy()
 
-    def _handle_label_source_mode_changed(self, *_args: Any) -> None:
+    def _restore_skipped_source(self) -> None:
+        # A user may choose the current item to undo Skip. A changed index
+        # has already rebuilt the editors and cleared Skip before activation.
+        if self._label_sources.skip_labels:
+            self._handle_label_source_mode_changed()
+
+    def _handle_label_source_mode_changed(self) -> None:
         if self._label_sources.skip_labels:
             self._set_skip_labels(False)
             if hasattr(self, "label_sources_label"):
@@ -1188,7 +1191,8 @@ class DataInterpretationPreviewDialog(
         self.next_button.setVisible(not final_step)
         if not final_step and current + 1 < total:
             self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
-        self._sync_next_button_state()
+        if not final_step:
+            self._sync_next_button_state()
         self.apply_button.setVisible(final_step)
         self.confirmation_label.setVisible(
             final_step and bool(self.confirmation_label.text())
@@ -1198,10 +1202,9 @@ class DataInterpretationPreviewDialog(
         self._fit_all_tree_columns_to_viewport()
         self._fit_event_tree_height()
         if final_step:
-            self._sync_review_status_copy()
-            self._refresh_review_action_cards()
-            self._refresh_review_import_summary()
-            self._sync_apply_state()
+            render = self._review_render()
+            self._refresh_review(render)
+            self._sync_apply_state(render)
         # Settle the final-step window size before returning to the event loop.
         # Deferring this resize paints one frame at the previous step's height.
         self._sync_step_dialog_geometry()
@@ -1437,8 +1440,8 @@ class DataInterpretationPreviewDialog(
                 scrollbar.setValue(0)
 
     def get_result(self) -> dict[str, Any]:
-        submission = self._submission_projection()
         choices = self._edited_choices()
+        submission = self._review_render(choices).submission
         if self._label_sources.skip_labels or self._initial_choices.get("skip_labels"):
             choices["skip_labels"] = self._label_sources.skip_labels
             if self._resume_step_after_accept and self._label_sources.excluded_carriers:
@@ -2230,16 +2233,13 @@ class DataInterpretationPreviewDialog(
         return [draft.reviewed for draft in self._carrier_plans.values()]
 
     def _handle_event_value_decisions_changed(self) -> None:
-        self._sync_apply_state()
         if (
-            not hasattr(self, "step_stack")
-            or self.step_stack.currentIndex() != self.step_stack.count() - 1
+            hasattr(self, "apply_button")
+            and self.step_stack.currentIndex() == self.step_stack.count() - 1
         ):
-            return
-        self._sync_review_status_copy()
-        if hasattr(self, "review_actions_layout"):
-            self._refresh_review_action_cards()
-        self._refresh_review_import_summary()
+            self._sync_edited_review()
+        else:
+            self._sync_apply_state()
 
     def _has_complete_remap_choices(self) -> bool:
         option_count = len(self._recipe_remap_options("eeg_file")) + len(
@@ -2252,11 +2252,13 @@ class DataInterpretationPreviewDialog(
         )
         return choice_count == option_count
 
-    def _sync_apply_state(self, *_args: Any) -> None:
-        self._sync_next_button_state()
+    def _sync_apply_state(self, render: _ReviewRender | None = None) -> None:
         if not hasattr(self, "apply_button"):
+            self._sync_next_button_state()
             return
-        can_submit = self.can_submit_for_backend_review()
+        render = render or self._review_render()
+        self._sync_next_button_state(render.placement_needs_review)
+        can_submit = render.submission.can_submit_for_backend_review
         self.apply_button.setEnabled(can_submit)
         if hasattr(self, "save_recipe_check"):
             self.save_recipe_check.setEnabled(can_submit)
@@ -2266,7 +2268,7 @@ class DataInterpretationPreviewDialog(
                 self.save_recipe_check.setChecked(checked)
             self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
 
-    def _sync_next_button_state(self) -> None:
+    def _sync_next_button_state(self, needs_review: bool | None = None) -> None:
         if not hasattr(self, "next_button") or not hasattr(self, "step_stack"):
             return
         if self.step_stack.currentIndex() != self._review_target_indices.get(
@@ -2277,7 +2279,8 @@ class DataInterpretationPreviewDialog(
             return
 
         needs_backend_refresh = self._label_preview_requires_backend_refresh()
-        needs_review = self._label_placement_needs_review()
+        if needs_review is None:
+            needs_review = self._label_placement_needs_review()
         self.next_button.setEnabled(not needs_review or needs_backend_refresh)
         if needs_backend_refresh:
             self.next_button.setText("Refresh label preview")

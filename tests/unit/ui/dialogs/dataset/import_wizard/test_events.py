@@ -99,7 +99,10 @@ def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
 
     internal_index = dialog.label_source_mode_combo.findData("internal_events")
     dialog.label_source_mode_combo.setCurrentIndex(internal_index)
+    editor = dialog.event_tree.itemWidget(dialog.event_tree.topLevelItem(0), 2)
+    assert isinstance(editor, QComboBox)
     dialog.label_source_mode_combo.activated.emit(internal_index)
+    assert dialog.event_tree.itemWidget(dialog.event_tree.topLevelItem(0), 2) is editor
     result = dialog.get_result()
 
     assert result["choices"]["label_carrier"] == "embedded_events"
@@ -1230,39 +1233,6 @@ def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
     }
 
 
-def test_event_value_edits_defer_hidden_review_rebuilds(qtbot, monkeypatch):
-    dialog = _make_dialog(
-        qtbot,
-        validation_decision={"decision": "needs_confirmation"},
-    )
-    _show_step(dialog, "Match Labels")
-    calls: list[str] = []
-    monkeypatch.setattr(
-        dialog,
-        "_sync_apply_state",
-        lambda: calls.append("apply"),
-    )
-    monkeypatch.setattr(
-        dialog,
-        "_sync_review_status_copy",
-        lambda: calls.append("status"),
-    )
-    monkeypatch.setattr(
-        dialog,
-        "_refresh_review_action_cards",
-        lambda: calls.append("actions"),
-    )
-    monkeypatch.setattr(
-        dialog,
-        "_refresh_review_import_summary",
-        lambda: calls.append("summary"),
-    )
-
-    dialog._handle_event_value_decisions_changed()
-
-    assert calls == ["apply"]
-
-
 def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(qtbot):
     events_path = "/tmp/source/sub-01_task-mi_events.tsv"
     dialog = _make_dialog(
@@ -1322,6 +1292,9 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
         ),
     )
 
+    _show_step(dialog, "Match Labels")
+    before = dialog._review_summary_value_labels["Label placement"]
+    assert not dialog.apply_button.isEnabled()
     assert dialog.event_value_editor is not None
     dialog.event_value_editor.set_value_decision(
         "left",
@@ -1333,7 +1306,11 @@ def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(
     assert dialog._event_value_decisions_ready_for_recheck() is True
     assert dialog._has_unresolved_required_decisions() is False
     assert dialog.can_submit_for_backend_review() is True
-    assert dialog._review_ready_for_recheck() is True
+    assert dialog._review_summary_value_labels["Label placement"] is before
+    assert dialog.apply_button.isEnabled()
+    _show_step(dialog, "Review and Import")
+    assert "reviewed" in dialog._review_summary_value_labels["Label placement"].text()
+    assert not dialog.confirmation_label.text()
     assert dialog.apply_button.isEnabled() is True
     assert dialog.get_result()["confirmed"] is True
 
