@@ -18,8 +18,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from types import MethodType
-from typing import TYPE_CHECKING, Any, Concatenate, Never, ParamSpec, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Never, TypeAlias
 
 if TYPE_CHECKING or __package__:
     from scripts.validation.active_checkout import assert_active_checkout_import
@@ -637,10 +636,6 @@ class _ObservedRecovery:
         return self.decision
 
 
-_PolicyArgs = ParamSpec("_PolicyArgs")
-_PolicyResult = TypeVar("_PolicyResult")
-
-
 class _EvaluatorControllerHarness:
     """Replay the controller's proposal policy without live Qt or RAG execution."""
 
@@ -679,25 +674,20 @@ class _EvaluatorControllerHarness:
     def _emit_processing_finished(self, _outcome: str = "completed") -> None:
         pass
 
-    def _replay(
-        self,
-        policy: Callable[Concatenate[LLMController, _PolicyArgs], _PolicyResult],
-        /,
-        *args: _PolicyArgs.args,
-        **kwargs: _PolicyArgs.kwargs,
-    ) -> _PolicyResult:
-        """Bind only the selected product method to the isolated replay fixtures.
-
-        Inheriting the controller would expose live execution methods and its
-        constructor starts a worker. Nested calls must resolve on this harness.
-        """
-        return MethodType(policy, self)(*args, **kwargs)
-
-    def _finish_ready_turn(self) -> None:
-        self._replay(LLMController._finish_ready_turn)
+    # Bind only the product's decision path. Inheriting LLMController would
+    # also expose live tools, Qt workers and the real execution callbacks.
+    _on_generation_finished = LLMController._on_generation_finished
+    _handle_tool_envelope_failure = LLMController._handle_tool_envelope_failure
+    _process_tool_call = LLMController._process_tool_call
+    _evaluate_tool_proposal = LLMController._evaluate_tool_proposal
+    _reset_user_turn_state = LLMController._reset_user_turn_state
+    _finish_ready_turn = LLMController._finish_ready_turn
+    _finish_error_activity = LLMController._finish_error_activity
+    _controller_finalize = LLMController._finalize_turn
+    _controller_boundary = LLMController._present_tool_attempt_boundary
 
     def _finalize_turn(self, response_text: str) -> None:
-        self._replay(LLMController._finalize_turn, response_text)
+        self._controller_finalize(response_text)
         self._record_terminal("respond")
 
     def _arbitrate_generation_terminal(self, generation_id: int, _phase: Any) -> bool:
@@ -713,18 +703,6 @@ class _EvaluatorControllerHarness:
             raise RuntimeError("Controller requested two retries for one generation.")
         self._requested_retry = self._tool_attempt_session.retry_count
         return True
-
-    def _handle_tool_envelope_failure(
-        self,
-        envelope: ToolEnvelopeParseResult,
-    ) -> bool:
-        return self._replay(
-            LLMController._handle_tool_envelope_failure,
-            envelope,
-        )
-
-    def _process_tool_call(self, command: ToolCommand, response_text: str) -> None:
-        self._replay(LLMController._process_tool_call, command, response_text)
 
     def replay_controller_generation(
         self, response: str, attempt_number: int
@@ -742,7 +720,7 @@ class _EvaluatorControllerHarness:
             attempt_number - 1
         )
         generation_id = self._turn_orchestrator.begin_generation()
-        self._replay(LLMController._on_generation_finished, generation_id, [])
+        self._on_generation_finished(generation_id, [])
         decision = observed.decision
         if decision is None or observed.envelope is None:
             raise RuntimeError("Missing controller envelope decision.")
@@ -794,32 +772,19 @@ class _EvaluatorControllerHarness:
         publication: PromptToolPublication,
     ) -> None:
         self._append_history("user", user_text)
-        self._replay(LLMController._reset_user_turn_state)
+        self._reset_user_turn_state()
         self._turn_orchestrator.active_publication = publication
-
-    def _evaluate_tool_proposal(
-        self,
-        command: tuple[str, dict[str, Any]],
-        response_text: str,
-    ) -> ToolAttemptDecision:
-        return self._replay(
-            LLMController._evaluate_tool_proposal, command, response_text
-        )
 
     def _handle_tool_attempt_blocked(self, *_args: Any, **_kwargs: Any) -> None:
         self._record_terminal("blocked")
 
     def _present_tool_attempt_boundary(self, decision: ToolAttemptDecision) -> bool:
         self._observed_decision = decision
-        return self._replay(
-            LLMController._present_tool_attempt_boundary,
-            decision,
-        )
+        return self._controller_boundary(decision)
 
     def _request_tool_confirmation(
         self,
         decision: ToolAttemptDecision,
-        _context: ToolAvailabilityContext | None = None,
     ) -> None:
         self._observed_terminal = {
             "kind": "confirmation",
@@ -1133,17 +1098,6 @@ def _assemble_messages(
             ),
         )
     return messages, evidence
-
-
-def build_case_messages(
-    case: _EvalCase,
-    registry: Mapping[str, BaseTool],
-    *,
-    format_recovery: bool = False,
-) -> list[dict[str, str]]:
-    """Assemble a first turn or a format retry without retrieval."""
-    assembler, _ = _case_assembler(case, registry)
-    return _assemble_messages(case, assembler, None, format_recovery=format_recovery)[0]
 
 
 def score_model_response(

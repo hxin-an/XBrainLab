@@ -23,7 +23,6 @@ from scripts.validation.run_stable_assistant_model_eval import (
     _ProductRAGCaseMessages,
     _stable_eval_config,
     _trajectory_payload,
-    build_case_messages,
     evaluate_case_trajectory,
     load_challenge_cases,
     load_precision_cases,
@@ -54,6 +53,14 @@ EVALUATOR_POSITIVE_CASES_SHA256 = (
     "5d60662ce3f43e36c346dbda238a23f7"  # pragma: allowlist secret
     "b22377c04043e1833a77296931546577"  # pragma: allowlist secret
 )
+
+
+def build_case_messages(case, registry, *, format_recovery=False):
+    assembler, _ = evaluator._case_assembler(case, registry)
+    messages, _ = evaluator._assemble_messages(
+        case, assembler, None, format_recovery=format_recovery
+    )
+    return messages
 
 
 def _model_response(tool_name, parameters):

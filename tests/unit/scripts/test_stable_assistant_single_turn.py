@@ -38,7 +38,8 @@ def test_manifest_corruption_fails_closed(tmp_path):
     "case", runner.load_single_turn_cases(), ids=lambda case: case.case_id
 )
 def test_all_twenty_publish_current_complete_input(case):
-    messages = runner.build_case_messages(case, tool_catalog())
+    assembler, _ = runner._case_assembler(case, tool_catalog())
+    messages, _ = runner._assemble_messages(case, assembler, None)
     assert case.user_input in messages[-1]["content"]
     assert "pending_request" not in messages[-1]["content"]
     assert "tool_name" in messages[0]["content"]
