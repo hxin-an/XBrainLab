@@ -1415,82 +1415,6 @@ def test_validate_visualization_payload_requires_orientation_binding_evidence(
     assert "orientation" in _rejection(payload).lower()
 
 
-def test_interactive_capture_grabs_framebuffer_before_tab_transition(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    calls: list[str] = []
-    plotter = SimpleNamespace(
-        render=lambda: None,
-        update=lambda: None,
-        repaint=lambda: None,
-    )
-    widget = SimpleNamespace(plotter_widget=plotter)
-    panel = SimpleNamespace(
-        tabs=SimpleNamespace(
-            setCurrentIndex=lambda _index: None,
-            currentWidget=lambda: widget,
-        )
-    )
-    window = SimpleNamespace(
-        visualization_panel=panel,
-        width=lambda: 1200,
-        height=lambda: 800,
-    )
-    terminal = {
-        "settled": True,
-        "outcome": "rendered",
-        "render_evidence": {
-            "ok": True,
-            "plotter_geometry": {"ok": True},
-            "plotter_created": True,
-            "plotter_visible": True,
-        },
-    }
-    monkeypatch.setattr(capture_script, "_find_tab_index", lambda *_args: 0)
-    monkeypatch.setattr(capture_script, "_process_events", lambda *_args: None)
-    monkeypatch.setattr(
-        capture_script,
-        "_wait_for_3d_capture_terminal_state",
-        lambda *_args, **_kwargs: terminal,
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_capture_qt_window",
-        lambda *_args, **_kwargs: calls.append("framebuffer") or 0,
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_capture_orientation_bindings",
-        lambda *_args, **_kwargs: (
-            calls.append("transitions")
-            or {
-                stage: {"ok": True}
-                for stage in capture_script._ORIENTATION_BINDING_STAGES
-            }
-        ),
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_screenshot_record",
-        lambda *_args, **_kwargs: {
-            "screenshot_sha256": "a" * 64,
-            "screenshot_region": {"ok": True},
-        },
-    )
-
-    result = capture_script._capture_3d_tab(
-        cast(Any, object()),
-        window,
-        tmp_path,
-        capture_script.THREE_D_TAB_SPECS[0],
-        blocked=False,
-    )
-
-    assert calls == ["framebuffer", "transitions"]
-    assert result["ok"] is True
-
-
 @pytest.mark.parametrize(
     ("overlay_viewport", "expected_ok"),
     [
@@ -1530,11 +1454,16 @@ def test_orientation_binding_measures_overlay_in_parent_viewport(
 
 
 @pytest.fixture
-def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch):
+def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch, tmp_path):
     """Keep real Qt geometry and replace only the external VTK metadata."""
 
     def run(
-        *, layout_delay_ms, timeout_ms=2000, invalid_overlay=False, engine_pending=False
+        *,
+        layout_delay_ms,
+        timeout_ms=2000,
+        invalid_overlay=False,
+        engine_pending=False,
+        capture=False,
     ):
         window = cast(Any, QMainWindow())
         tabs = QTabWidget(window)
@@ -1629,13 +1558,35 @@ def orientation_capture_with_delayed_layout(qapp, qtbot, monkeypatch):
             capture_script, "_orientation_binding_evidence", capture_binding
         )
         monkeypatch.setattr(capture_script, "_wait_for_3d_capture_terminal_state", wait)
-        evidence = capture_script._capture_orientation_bindings(
-            qapp,
-            SimpleNamespace(tabs=tabs),
-            widget,
-            window,
-            tab_index=1,
-        )
+        window.visualization_panel = SimpleNamespace(tabs=tabs)
+        if capture:
+            frames = []
+
+            def framebuffer(*, return_img):
+                frames.append((window.width(), widget.plotter_widget))
+                return np.random.default_rng(40).integers(
+                    0, 256, (80, 80, 3), dtype=np.uint8
+                )
+
+            plotters[0].screenshot = framebuffer
+            result = capture_script._capture_3d_tab(
+                qapp,
+                window,
+                tmp_path,
+                capture_script.THREE_D_TAB_SPECS[0],
+                blocked=False,
+            )
+            assert result["ok"], result["failure_reason"]
+            assert frames == [(1200, plotters[0])]
+            evidence = result["orientation_bindings"]
+        else:
+            evidence = capture_script._capture_orientation_bindings(
+                qapp,
+                window.visualization_panel,
+                widget,
+                window,
+                tab_index=1,
+            )
         return evidence, samples, plotters, wait_budgets, window
 
     return run
@@ -1647,6 +1598,7 @@ def test_orientation_capture_waits_for_delayed_layout_and_replacement_plotter(
     evidence, samples, plotters, _budgets, window = (
         orientation_capture_with_delayed_layout(
             layout_delay_ms=420,
+            capture=True,
         )
     )
     assert all(
@@ -1947,7 +1899,7 @@ def test_failed_capture_does_not_publish_an_older_screenshot(tmp_path):
     path.write_bytes(b"previous frame")
     record = _screenshot_record(
         path,
-        3,
+        lambda _frame: 3,
         {"ok": True, "x": 0, "y": 0, "width": 64, "height": 64},
         {"width": 64, "height": 64},
     )
@@ -1962,8 +1914,12 @@ def test_content_addressed_screenshot_path_changes_when_pixels_change(tmp_path):
     path = Path(sample["screenshot"])
 
     def capture():
+        def write(frame):
+            frame.write_bytes(path.read_bytes())
+            return 0
+
         record = _screenshot_record(
-            path, 0, sample["canvas_geometry"], sample["window_size"]
+            path, write, sample["canvas_geometry"], sample["window_size"]
         )
         assert record["screenshot_region"] == sample["screenshot_region"]
         return ROOT / record["screenshot"], record["screenshot_sha256"]
@@ -1971,6 +1927,7 @@ def test_content_addressed_screenshot_path_changes_when_pixels_change(tmp_path):
     with Image.open(path) as original:
         changed = original.copy()
     first_path, first_digest = capture()
+    assert capture() == (first_path, first_digest)
     changed.putpixel((0, 0), (20, 80, 160))
     changed.save(path)
     second_path, second_digest = capture()
@@ -1980,6 +1937,10 @@ def test_content_addressed_screenshot_path_changes_when_pixels_change(tmp_path):
     assert first_digest != second_digest
     assert first_digest[:12] in first_path.name
     assert second_digest[:12] in second_path.name
+    second_path.write_bytes(b"unrelated")
+    with pytest.raises(FileExistsError):
+        capture()
+    assert second_path.read_bytes() == b"unrelated"
 
 
 def test_render_markdown_records_render_claim_boundary():

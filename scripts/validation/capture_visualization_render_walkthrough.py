@@ -16,6 +16,7 @@ import tempfile
 import time
 import traceback
 from collections import Counter
+from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from io import BytesIO
 from itertools import combinations
@@ -294,7 +295,6 @@ def run_visualization_render_walkthrough(
     window_closed = False
     try:
         UNCAUGHT_EXCEPTIONS.clear()
-        _remove_previous_visualization_screenshots(output_dir)
         _install_uncaught_exception_capture()
         _set_deterministic_capture_seed()
         started_at = time.monotonic()
@@ -554,16 +554,11 @@ def _capture_render_tab(
     canvas = getattr(widget, "canvas", None)
     evidence = _render_evidence(widget, window)
     explanation_context = _explanation_context_from_panel(panel)
-    screenshot_path = output_dir / spec["screenshot"]
-    capture_code = _capture_matplotlib_window(
-        window,
-        canvas,
-        screenshot_path,
-        canvas_geometry=evidence["canvas_geometry"],
-    )
     screenshot = _screenshot_record(
-        screenshot_path,
-        capture_code,
+        output_dir / spec["screenshot"],
+        lambda frame: _capture_matplotlib_window(
+            window, canvas, frame, canvas_geometry=evidence["canvas_geometry"]
+        ),
         evidence["canvas_geometry"],
         evidence["window_size"],
     )
@@ -881,13 +876,11 @@ def _capture_3d_tab(
         "ok": False,
         "reason": "plotter geometry is missing",
     }
-    screenshot_path = output_dir / spec["interactive_screenshot"]
-    capture_code = _capture_qt_window(
-        window, screenshot_path, plotter=plotter, geometry=plotter_geometry
-    )
     screenshot = _screenshot_record(
-        screenshot_path,
-        capture_code,
+        output_dir / spec["interactive_screenshot"],
+        lambda frame: _capture_qt_window(
+            window, frame, plotter=plotter, geometry=plotter_geometry
+        ),
         plotter_geometry,
         _window_size(window),
     )
@@ -940,11 +933,9 @@ def _capture_blocked_message(
     message_evidence = _blocked_message_evidence(widget, label)
     message_geometry = _widget_geometry(label, window, message=True)
     plotter_created = bool(getattr(widget, "plotter_widget", None))
-    screenshot_path = output_dir / spec["screenshot"]
-    capture_code = _capture_qt_window(window, screenshot_path)
     screenshot = _screenshot_record(
-        screenshot_path,
-        capture_code,
+        output_dir / spec["screenshot"],
+        lambda frame: _capture_qt_window(window, frame),
         message_geometry,
         _window_size(window),
         allow_sparse_foreground=True,
@@ -2065,38 +2056,47 @@ def _write_rgb_png(image: Image.Image, path: Path) -> None:
     temporary_path = path.with_name(f".{path.stem}.normalized.png")
     image.save(temporary_path, format="PNG", optimize=False, compress_level=6)
     temporary_path.replace(path)
-    print(f"Saved screenshot to {path}")
 
 
 def _screenshot_record(
     path: Path,
-    capture_code: int,
+    capture: Callable[[Path], int],
     geometry: dict[str, Any],
     window_size: dict[str, int],
     *,
     allow_sparse_foreground: bool = False,
 ) -> dict[str, Any]:
-    """Bind each saved tab to its measured region before any resize or tab switch."""
-    digest = ""
-    if capture_code:
-        # Never open an older frame left at the target after a failed capture.
-        reason = (
-            "screenshot capture failed"
-            if path.is_file()
-            else "screenshot file is missing"
-        )
-        region = _empty_region_evidence(reason)
-    else:
-        image, content, reason = _read_screenshot(path, path.name)
+    """Validate this frame in isolation. Never sweep unrelated or older screenshots."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        frame = Path(folder) / path.name
+        if capture(frame):
+            image, content, reason = None, b"", "screenshot capture failed"
+        else:
+            image, content, reason = _read_screenshot(frame, path.name)
+
+        digest = ""
         if image is not None:
             digest = hashlib.sha256(content).hexdigest()
-            destination = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
-            path.replace(destination)
-            path = destination
-        else:
-            print(reason, file=sys.stderr)
+            path = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
+            try:
+                # Install the complete frame without overwriting another writer.
+                if os.name == "nt":
+                    frame.rename(path)
+                else:
+                    path.hardlink_to(frame)
+            except FileExistsError:
+                if (
+                    path.is_symlink()
+                    or not path.is_file()
+                    or path.read_bytes() != content
+                ):
+                    raise
+    if image is None:
+        region = _empty_region_evidence(reason)
+    else:
+        print(f"Saved screenshot to {path}")
         region = _screenshot_region_evidence(
-            image if image is not None else path,
+            image,
             geometry,
             window_size=window_size,
             allow_sparse_foreground=allow_sparse_foreground,
@@ -2107,12 +2107,6 @@ def _screenshot_record(
         "window_size": window_size,
         "screenshot_region": region,
     }
-
-
-def _remove_previous_visualization_screenshots(output_dir: Path) -> None:
-    """Keep the generated artifact directory limited to the current capture."""
-    for path in output_dir.glob("visualization-render-*.png"):
-        path.unlink()
 
 
 def _empty_region_evidence(reason: str) -> dict[str, Any]:
