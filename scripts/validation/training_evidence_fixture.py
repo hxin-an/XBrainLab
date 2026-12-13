@@ -1,4 +1,4 @@
-"""Deterministic training-ready fixture shared by UI evidence scripts."""
+"""Shared data and dialogs for split, training and saliency captures."""
 
 from __future__ import annotations
 
@@ -14,6 +14,27 @@ if TYPE_CHECKING:
     from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
         DataSplittingPreviewDialog,
     )
+    from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
+        SaliencySettingDialog,
+    )
+
+
+def saliency_setting_dialog(
+    selected_methods: tuple[str, ...] | None = None,
+) -> SaliencySettingDialog:
+    from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
+        SaliencySettingDialog,
+    )
+
+    dialog = SaliencySettingDialog(None, saliency_params=None)
+    if selected_methods is None:
+        return dialog
+    unknown = set(selected_methods).difference(dialog.method_checks)
+    if unknown:
+        raise RuntimeError(f"Unknown saliency methods for capture: {sorted(unknown)}")
+    for method, checkbox in dialog.method_checks.items():
+        checkbox.setChecked(method in selected_methods)
+    return dialog
 
 
 def write_training_ready_raw_fif(

@@ -22,10 +22,7 @@ if __name__ == "__main__" and not __package__:
 import numpy as np
 from PIL import Image, ImageStat
 from PIL.ImageFile import ImageFile
-from PyQt6 import sip
 from PyQt6.QtCore import (
-    QCoreApplication,
-    QEvent,
     QPoint,
     QRect,
     QSize,
@@ -51,6 +48,7 @@ from PyQt6.QtWidgets import (
 from scripts.validation.capture_artifacts import (
     collect_screenshot_artifacts,
     collect_source_identity,
+    dispose_capture_widget,
     publish_capture_files,
     qt_control_bounds,
     qt_control_text,
@@ -58,15 +56,15 @@ from scripts.validation.capture_artifacts import (
     write_capture_manifest,
 )
 from scripts.validation.capture_config import isolated_capture_config
-from scripts.validation.capture_ui_polish_surfaces import (
-    saliency_setting_dialog as _saliency_setting_dialog,
-)
 from scripts.validation.human_like_walkthrough.readiness import (
-    assert_consecutive_complete_frames,
     assert_region_has_no_unpainted_block,
     assert_region_matches_reference,
+    capture_stable_pair,
 )
-from scripts.validation.training_evidence_fixture import data_split_capture_dialog
+from scripts.validation.training_evidence_fixture import (
+    data_split_capture_dialog,
+    saliency_setting_dialog,
+)
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
@@ -280,7 +278,7 @@ def _capture_preprocess_states(
             ]
             plot_checks.append(pixels)
     finally:
-        _dispose_widget(app, preview)
+        dispose_capture_widget(app, preview)
 
     for state in ("locked", "unavailable"):
         preview = PreviewWidget()
@@ -518,7 +516,7 @@ def _capture_training_setting_surfaces(
             checks.append(_observe_training_setting_geometry(dialog, font_scale=scale))
             capture(TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
         finally:
-            _dispose_widget(app, dialog)
+            dispose_capture_widget(app, dialog)
     return checks
 
 
@@ -860,7 +858,7 @@ def _widget_rect_in(ancestor: QWidget, widget: QWidget) -> QRect:
 
 
 def _rect_payload(rect: QRect) -> list[int]:
-    return list(rect.getRect())
+    return [rect.x(), rect.y(), rect.width(), rect.height()]
 
 
 def _control_text_is_clipped(widget: QWidget) -> bool:
@@ -965,7 +963,7 @@ def _capture_extended_review_surfaces(
     for filename, selected_methods in saliency_states:
         _capture(
             app,
-            _saliency_setting_dialog(selected_methods),
+            saliency_setting_dialog(selected_methods),
             filename,
             output_dir=output_dir,
         )
@@ -1176,36 +1174,37 @@ def _capture(
     compare_child_references: bool = True,
 ) -> dict[str, Any]:
     output = output_dir / filename
-    first = output.with_name(f".{output.stem}-frame-1.png")
-    plot_check: dict[str, Any] = {}
+
+    def capture(frame: Path, _attempt: int) -> dict[str, Any]:
+        if frame == output:
+            app.processEvents()
+            widget.repaint()
+            time.sleep(0.04)
+            app.processEvents()
+        _save_capture(widget, frame)
+        with Image.open(frame) as captured:
+            _assert_reviewer_surface_pixels(
+                widget, captured, compare_child_references=compare_child_references
+            )
+            if loaded_plot is None:
+                return {}
+            return _observe_visible_plot_pixels(
+                cast(PreviewWidget, widget),
+                captured,
+                plot_name=loaded_plot,
+                surface=filename,
+            )
+
     try:
         _settle_widget(app, widget)
-        for frame in (first, output):
-            if frame == output:
-                app.processEvents()
-                widget.repaint()
-                time.sleep(0.04)
-                app.processEvents()
-            _save_capture(widget, frame)
-            with Image.open(frame) as captured:
-                _assert_reviewer_surface_pixels(
-                    widget, captured, compare_child_references=compare_child_references
-                )
-                if loaded_plot is not None:
-                    plot_check = _observe_visible_plot_pixels(
-                        cast(PreviewWidget, widget),
-                        captured,
-                        plot_name=loaded_plot,
-                        surface=filename,
-                    )
-        changed_ratio = assert_consecutive_complete_frames(first, output)
-        if plot_check:
-            plot_check["consecutive_frame_changed_pixel_ratio"] = float(changed_ratio)
-        return plot_check
+        # Focused checks must reject a bad first pair, even if a retry would pass.
+        ratio, plot = capture_stable_pair(output, capture, attempts=1)
+        if plot:
+            plot["consecutive_frame_changed_pixel_ratio"] = ratio
+        return plot
     finally:
-        first.unlink(missing_ok=True)
         if dispose:
-            _dispose_widget(app, widget)
+            dispose_capture_widget(app, widget)
 
 
 def _settle_widget(app: QApplication, widget: QWidget) -> None:
@@ -1217,18 +1216,6 @@ def _settle_widget(app: QApplication, widget: QWidget) -> None:
         app.processEvents()
         widget.repaint()
         time.sleep(0.01)
-
-
-def _dispose_widget(app: QApplication, widget: QWidget) -> None:
-    # PreviewWidget.closeEvent quiesces timers/proxies; Qt's parent tree owns
-    # native PlotWidget and scene destruction.
-    if sip.isdeleted(widget):
-        return
-    widget.close()
-    if not sip.isdeleted(widget):
-        widget.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    app.processEvents()
 
 
 def _observe_visible_plot_pixels(

@@ -1,7 +1,10 @@
 """Fixtures for exercising the command-line development tools."""
 
 import os
+import subprocess
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -72,3 +75,35 @@ def public_runner_rows(monkeypatch):
         smoke, "run_fixture_smoke", lambda fixture: rows[fixture["name"]]
     )
     return rows
+
+
+@pytest.fixture(scope="module")
+def offscreen_capture():
+    """Run one real capture per test module, keeping the PNGs until its last test."""
+    with TemporaryDirectory(prefix="xbl-qt-") as folder:
+        output = Path(folder)
+
+        def run(script, *, training=False):
+            extra = (
+                ["--training-output-dir", str(output / "training")] if training else []
+            )
+            result = subprocess.run(  # noqa: S603 - fixed repository entry point
+                [sys.executable, script.__file__, "--output-dir", folder, *extra],
+                env={
+                    **os.environ,
+                    "QT_QPA_PLATFORM": "offscreen",
+                    "CUDA_VISIBLE_DEVICES": "-1",
+                    "MNE_DONTWRITE_HOME": "true",
+                },
+                cwd=script.ROOT,
+                timeout=180,
+                capture_output=True,
+                check=False,
+            )
+            assert result.returncode == 0, (
+                result.stdout[-2000:],
+                result.stderr[-2000:],
+            )
+            return output
+
+        yield run

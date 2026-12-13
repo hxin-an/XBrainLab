@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
 from scripts.validation import data_import_capture_fixtures as fixtures
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    dispose_capture_widget,
     inspect_screenshot_artifact,
     publish_capture_files,
     qt_control_text,
@@ -485,10 +486,7 @@ def _capture_specs_in_process(
             destination.parent.mkdir(parents=True, exist_ok=True)
             _capture(dialog, destination, spec)
         finally:
-            dialog.close()
-            dialog.deleteLater()
-            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-            app.processEvents()
+            dispose_capture_widget(app, dialog)
 
 
 def _prepare_capture(

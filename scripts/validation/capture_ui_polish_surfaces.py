@@ -24,8 +24,6 @@ if __name__ == "__main__" and not __package__:
 from PIL import Image, ImageStat
 from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import (
-    QCoreApplication,
-    QEvent,
     QModelIndex,
     QPoint,
     QRect,
@@ -63,6 +61,7 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    dispose_capture_widget,
     publish_capture_files,
     qt_control_bounds,
     qt_control_text,
@@ -82,6 +81,7 @@ from scripts.validation.training_evidence_fixture import (
 )
 from scripts.validation.training_evidence_fixture import (
     data_split_capture_dialog,
+    saliency_setting_dialog,
 )
 from scripts.validation.training_evidence_fixture import (
     data_split_capture_provider as _data_split_capture_provider,
@@ -119,9 +119,6 @@ from XBrainLab.ui.dialogs.preprocess.rereference_dialog import RereferenceDialog
 from XBrainLab.ui.dialogs.training.model_selection_dialog import ModelSelectionDialog
 from XBrainLab.ui.dialogs.training.training_setting_dialog import TrainingSettingDialog
 from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import PickMontageDialog
-from XBrainLab.ui.dialogs.visualization.saliency_setting_dialog import (
-    SaliencySettingDialog,
-)
 from XBrainLab.ui.panels.evaluation.metrics_table import MetricsTableWidget
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 from XBrainLab.ui.panels.training.panel import TrainingPanel
@@ -505,20 +502,6 @@ def _assistant_recovery_standard() -> ChatPanel:
     return panel
 
 
-def saliency_setting_dialog(
-    selected_methods: tuple[str, ...] | None = None,
-) -> SaliencySettingDialog:
-    dialog = SaliencySettingDialog(None, saliency_params=None)
-    if selected_methods is None:
-        return dialog
-    unknown = set(selected_methods).difference(dialog.method_checks)
-    if unknown:
-        raise RuntimeError(f"Unknown saliency methods for capture: {sorted(unknown)}")
-    for method, checkbox in dialog.method_checks.items():
-        checkbox.setChecked(method in selected_methods)
-    return dialog
-
-
 def _montage_dialog(*, bids_summary: bool = False, expanded: bool = False) -> QWidget:
     positions = {
         "Fz": (0.0, 0.8, 0.0),
@@ -765,10 +748,7 @@ def capture_surface(
         frame = _capture(widget, output)
         return _surface_contract(output.name, widget, frame_readiness=frame)
     finally:
-        widget.close()
-        widget.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        app.processEvents()
+        dispose_capture_widget(app, widget)
 
 
 def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:

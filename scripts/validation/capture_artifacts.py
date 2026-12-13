@@ -25,7 +25,7 @@ from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 if TYPE_CHECKING:
     from PyQt6.QtCore import QPoint, QRect
     from PyQt6.QtGui import QImage, QPixmap
-    from PyQt6.QtWidgets import QWidget
+    from PyQt6.QtWidgets import QApplication, QWidget
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_IDENTITY_VERSION = 3
@@ -65,6 +65,20 @@ SOURCE_IDENTITY_FRESHNESS_POLICY_FIELDS = (
     "excluded_local_paths",
     "included_file_policy",
 )
+
+
+def dispose_capture_widget(app: QApplication, widget: QWidget) -> None:
+    """Close a transient capture and let Qt destroy its children before the next frame."""
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent
+
+    if sip.isdeleted(widget):
+        return
+    widget.close()
+    if not sip.isdeleted(widget):
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 def qt_physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:

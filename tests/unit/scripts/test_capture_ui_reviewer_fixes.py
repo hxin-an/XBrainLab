@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
-from datetime import UTC, datetime
+import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,8 @@ from PyQt6.QtWidgets import (
 )
 
 import scripts.validation.capture_ui_reviewer_fixes as capture_script
+from scripts.validation.capture_artifacts import dispose_capture_widget
+from scripts.validation.training_evidence_fixture import saliency_setting_dialog
 from XBrainLab.backend.application.preprocess_render import (
     PreprocessRenderPublication,
     PreprocessSignalState,
@@ -44,31 +48,12 @@ def _dispose(qapp: QApplication, widget) -> None:
     qapp.processEvents()
 
 
-def _identity() -> dict[str, object]:
-    return {
-        "version": 3,
-        "repo_root": str(capture_script.ROOT),
-        "branch": "test-branch",
-        "commit_sha": "a" * 40,
-        "head_tree_sha": "b" * 40,
-        "dirty": True,
-        "dirty_digest": "c" * 64,
-        "source_content_digest": "d" * 64,
-        "source_digest": "e" * 64,
-        "untracked_source_count": 1,
-        "excluded_generated_prefixes": ["artifacts/"],
-        "excluded_local_paths": ["settings.json"],
-        "included_file_policy": "all-non-generated-tracked-and-untracked-files",
-        "error": "",
-    }
-
-
 def test_dispose_widget_deletes_a_real_widget_and_allows_repeat_cleanup(qapp) -> None:
     widget = QWidget()
     assert not sip.isdeleted(widget)
-    capture_script._dispose_widget(qapp, widget)
+    dispose_capture_widget(qapp, widget)
     assert sip.isdeleted(widget)
-    capture_script._dispose_widget(qapp, widget)
+    dispose_capture_widget(qapp, widget)
 
 
 def test_dispose_widget_propagates_errors_from_a_live_widget(qapp) -> None:
@@ -79,9 +64,28 @@ def test_dispose_widget_propagates_errors_from_a_live_widget(qapp) -> None:
     widget = FailedClose()
     try:
         with pytest.raises(RuntimeError, match="different widget"):
-            capture_script._dispose_widget(qapp, widget)
+            dispose_capture_widget(qapp, widget)
     finally:
         sip.delete(widget)
+
+
+def test_focused_capture_rejects_first_repaint_even_if_next_pair_would_settle(
+    qapp, tmp_path, monkeypatch
+):
+    label = QLabel("Training")
+    label.resize(200, 70)
+    save = capture_script._save_capture
+    colors = iter(("white", "orange", "orange", "orange"))
+
+    def repaint(widget, frame):
+        widget.setStyleSheet(f"background-color: {next(colors)}; color: black;")
+        save(widget, frame)
+
+    monkeypatch.setattr(capture_script, "_save_capture", repaint)
+    with pytest.raises(RuntimeError, match="consecutive complete frames"):
+        capture_script._capture(qapp, label, "label.png", output_dir=tmp_path)
+    assert sip.isdeleted(label)
+    assert list(tmp_path.iterdir()) == [tmp_path / "label.png"]
 
 
 def test_surface_capture_can_skip_scroll_clipped_child_references(
@@ -126,7 +130,7 @@ def test_saliency_capture_factory_builds_requested_full_content_state(
     expected_title,
     ok_enabled,
 ) -> None:
-    dialog = capture_script._saliency_setting_dialog(selected_methods)
+    dialog = saliency_setting_dialog(selected_methods)
     try:
         _settle(qapp, dialog)
         selected = {
@@ -256,44 +260,6 @@ def test_split_capture_timeout_waits_for_real_worker_before_deleting_dialog(
                 _dispose(qapp, dialog)
 
 
-def test_extended_review_capture_writes_all_full_content_frames(qapp, tmp_path) -> None:
-    original_stylesheet = qapp.styleSheet()
-    try:
-        qapp.setStyleSheet(capture_script.Stylesheets.MAIN_WINDOW)
-        capture_script._capture_extended_review_surfaces(qapp, tmp_path)
-    finally:
-        qapp.setStyleSheet(original_stylesheet)
-
-    assert {path.name for path in tmp_path.glob("*.png")} == {
-        "saliency-setting-empty.png",
-        "saliency-setting-single-method.png",
-        "saliency-setting-multi-method.png",
-        "data-splitting-step-2-ratio.png",
-        "data-splitting-step-2-cross-validation.png",
-    }
-    for screenshot in tmp_path.glob("*.png"):
-        assert screenshot.is_file()
-        with Image.open(screenshot) as image:
-            assert image.width >= 400
-            assert image.height >= 200
-            assert image.getbbox() is not None
-
-
-def test_training_setting_capture_writes_top_and_resource_preview_frames(
-    qapp,
-    tmp_path,
-) -> None:
-    checks = capture_script._capture_training_setting_surfaces(qapp, tmp_path)
-
-    assert len(checks) == len(capture_script.TRAINING_FONT_SCALES)
-    assert all(check["passed"] is True for check in checks)
-    for filename in (
-        *capture_script.TRAINING_SETTING_SURFACES.values(),
-        *capture_script.TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES.values(),
-    ):
-        assert (tmp_path / filename).is_file()
-
-
 @pytest.fixture
 def fixture_preview(qapp, monkeypatch):
     publications = []
@@ -368,36 +334,6 @@ def test_loaded_capture_rejects_missing_fixture_without_publishing_plots(
             qapp, tmp_path, tmp_path / "missing.gdf"
         )
     assert not list(tmp_path.glob("preprocess-loaded*.png"))
-
-
-def test_preprocess_dialog_capture_records_filter_toggle_and_rereference_states(
-    qapp,
-    tmp_path,
-) -> None:
-    original_stylesheet = qapp.styleSheet()
-    try:
-        qapp.setStyleSheet(capture_script.Stylesheets.MAIN_WINDOW)
-        capture_script._capture_preprocess_dialogs(qapp, tmp_path)
-    finally:
-        qapp.setStyleSheet(original_stylesheet)
-
-    initial = tmp_path / "preprocess-filtering-dialog.png"
-    toggled = tmp_path / "preprocess-filtering-toggled.png"
-    assert initial.is_file()
-    assert toggled.is_file()
-    assert initial.read_bytes() != toggled.read_bytes()
-
-    for filename in (
-        "preprocess-rereference-average.png",
-        "preprocess-rereference-selected.png",
-        "preprocess-rereference-selection-required.png",
-    ):
-        screenshot = tmp_path / filename
-        assert screenshot.is_file()
-        with Image.open(screenshot) as image:
-            assert image.width > 0
-            assert image.height > 0
-            assert image.getbbox() is not None
 
 
 @pytest.mark.parametrize("font_scale", capture_script.TRAINING_FONT_SCALES)
@@ -639,51 +575,49 @@ def test_training_setting_geometry_rejects_damaged_controls(
         _dispose(qapp, dialog)
 
 
+@pytest.fixture(scope="module")
+def reviewer_capture(offscreen_capture):
+    return offscreen_capture(capture_script)
+
+
 @pytest.fixture
-def reviewer_evidence(tmp_path):
-    for filename in capture_script.REVIEWER_FIX_SURFACES:
-        Image.new("RGB", (80, 60), (35, 70, 105)).save(tmp_path / filename)
-    return {
-        "output_dir": tmp_path,
-        "source_identity_at_start": _identity(),
-        "source_identity_at_end": _identity(),
-        "fixture_evidence": capture_script._fixture_evidence(FIXTURE),
-        "geometry_checks": [
-            {"font_scale_percent": percent, "passed": True}
-            for percent in (100, 125, 150)
-        ],
-        "plot_checks": [
-            {"surface": "preprocess-loaded.png", "plot": "time", "passed": True},
-            {"surface": "preprocess-loaded-psd.png", "plot": "psd", "passed": True},
-        ],
-        "generated_at": datetime(2026, 7, 30, 10, 30, tzinfo=UTC),
-        "qt_platform": "xcb",
-    }
-
-
-def test_manifest_records_fixture_source_qt_and_observed_checks(
-    tmp_path, reviewer_evidence
-):
-    capture_script._write_evidence_manifest(**reviewer_evidence)
-    payload = json.loads(
-        (tmp_path / capture_script.EVIDENCE_FILENAME).read_text(encoding="utf-8")
+def report(reviewer_capture):
+    return json.loads(
+        (reviewer_capture / capture_script.EVIDENCE_FILENAME).read_bytes()
     )
-    assert payload["generated_at"] == reviewer_evidence["generated_at"].isoformat()
-    assert payload["qt_platform"] == "xcb"
-    assert payload["source_capture"] == {
-        "source_digest_at_start": "e" * 64,
-        "source_digest_at_end": "e" * 64,
-        "commit_sha": "a" * 40,
-        "head_tree_sha": "b" * 40,
-    }
-    assert payload["fixture"] == reviewer_evidence["fixture_evidence"]
+
+
+def test_manifest_records_fixture_source_qt_and_observed_checks(report):
+    payload = report
+    assert datetime.fromisoformat(payload["generated_at"]).utcoffset() == timedelta(0)
+    assert payload["qt_platform"] == "offscreen"
+    source = payload["source_identity"]
     assert (
-        payload["observed_geometry_checks"]["training_setting"]
-        == reviewer_evidence["geometry_checks"]
+        source
+        == payload["source_identity_at_start"]
+        == payload["source_identity_at_end"]
     )
-    assert payload["observed_plot_checks"] == reviewer_evidence["plot_checks"]
+    assert payload["source_capture"] == {
+        "source_digest_at_start": source["source_digest"],
+        "source_digest_at_end": source["source_digest"],
+        "commit_sha": source["commit_sha"],
+        "head_tree_sha": source["head_tree_sha"],
+    }
+    assert (
+        payload["fixture"]["sha256"] == hashlib.sha256(FIXTURE.read_bytes()).hexdigest()
+    )
+    geometry = payload["observed_geometry_checks"]["training_setting"]
+    assert [row["font_scale_percent"] for row in geometry] == [100, 125, 150]
+    assert all(row["passed"] and row["resource_preview"]["visible"] for row in geometry)
+    plots = payload["observed_plot_checks"]
+    assert [row["plot"] for row in plots] == ["time", "psd"]
+    for row in plots:
+        assert row["passed"] and row["curve_color_pixel_count"] > 0
+        assert {curve["curve"] for curve in row["curve_checks"]} == {
+            f"{row['plot']}_original",
+            f"{row['plot']}_current",
+        }
     assert payload["passed"] is True
-    assert set(payload["screenshots"]) == set(payload["required_surfaces"])
     assert tuple(payload["required_surfaces"]) == (
         "preprocess-no-data.png",
         "preprocess-loaded.png",
@@ -720,6 +654,39 @@ def test_manifest_records_fixture_source_qt_and_observed_checks(
         "data-splitting-step-2-ratio.png",
         "data-splitting-step-2-cross-validation.png",
     )
+
+
+def test_published_screenshots_match_visible_states(reviewer_capture, report):
+    files = {path.name for path in reviewer_capture.glob("*.png")}
+    shots = report["screenshots"]
+    assert files == set(shots) == set(report["required_surfaces"])
+    for name, record in shots.items():
+        path = reviewer_capture / name
+        assert record["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        with Image.open(path) as image:
+            assert image.getbbox() is not None
+            if name.startswith(("saliency-setting-", "data-splitting-step-2-")):
+                assert image.width >= 400 and image.height >= 200
+    assert (
+        shots["preprocess-filtering-dialog.png"]["sha256"]
+        != shots["preprocess-filtering-toggled.png"]["sha256"]
+    )
+
+
+@pytest.fixture
+def reviewer_evidence(reviewer_capture, report, tmp_path):
+    for name in report["screenshots"]:
+        shutil.copyfile(reviewer_capture / name, tmp_path / name)
+    return {
+        "output_dir": tmp_path,
+        "source_identity_at_start": report["source_identity_at_start"],
+        "source_identity_at_end": report["source_identity_at_end"],
+        "fixture_evidence": report["fixture"],
+        "geometry_checks": report["observed_geometry_checks"]["training_setting"],
+        "plot_checks": report["observed_plot_checks"],
+        "generated_at": datetime.fromisoformat(report["generated_at"]),
+        "qt_platform": report["qt_platform"],
+    }
 
 
 @pytest.mark.parametrize(

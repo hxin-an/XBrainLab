@@ -91,6 +91,7 @@ def capture_stable_pair(
     capture: Callable[[Path, int], _Observation],
     *,
     on_failure: Callable[[], None] | None = None,
+    attempts: int = 3,
 ) -> tuple[float, _Observation]:
     """Retry the whole pair and return only the retained frame's observations."""
     first = output.with_name(f".{output.stem}-frame-1.png")
@@ -104,7 +105,7 @@ def capture_stable_pair(
             if on_failure is not None:
                 on_failure()
             attempt += 1
-            if attempt == 3:
+            if attempt >= attempts:
                 raise
         finally:
             first.unlink(missing_ok=True)

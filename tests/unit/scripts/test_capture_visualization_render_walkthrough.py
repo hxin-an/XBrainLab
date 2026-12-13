@@ -1,9 +1,5 @@
 import hashlib
 import json
-import os
-import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -737,33 +733,11 @@ def test_wait_for_3d_capture_does_not_accept_plotter_creation_before_render(
 
 
 @pytest.fixture(scope="module")
-def rendered_report():
-    """Train and render once in a separate Qt process, including the blocked 3D state."""
-    with tempfile.TemporaryDirectory(prefix="xbl-viz-") as output:
-        result = subprocess.run(  # noqa: S603 - fixed repository entry point
-            [
-                sys.executable,
-                str(capture_script.__file__),
-                "--output-dir",
-                output,
-                "--training-output-dir",
-                str(Path(output) / "training"),
-            ],
-            env={
-                **os.environ,
-                "QT_QPA_PLATFORM": "offscreen",
-                "CUDA_VISIBLE_DEVICES": "-1",
-                "MNE_DONTWRITE_HOME": "true",
-            },
-            cwd=ROOT,
-            timeout=180,
-            capture_output=True,
-            check=False,
-        )
-        assert result.returncode == 0, (result.stdout[-2000:], result.stderr[-2000:])
-        report = (Path(output) / capture_script.JSON_ARTIFACT).read_bytes()
-        assert validate_visualization_render_payload(json.loads(report)) == (True, "")
-        yield report
+def rendered_report(offscreen_capture):
+    output = offscreen_capture(capture_script, training=True)
+    report = (output / capture_script.JSON_ARTIFACT).read_bytes()
+    assert validate_visualization_render_payload(json.loads(report)) == (True, "")
+    return report
 
 
 @pytest.fixture
