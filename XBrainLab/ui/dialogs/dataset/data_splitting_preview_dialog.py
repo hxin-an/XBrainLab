@@ -40,7 +40,7 @@ from XBrainLab.backend.application.dataset_split_preview import (
 )
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
-from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, ValSplitByType
+from XBrainLab.backend.splitting.options import SplitByType, SplitUnit
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.public_diagnostics import (
@@ -68,6 +68,19 @@ _PREVIEW_FAILURE_MESSAGE = (
     "The split preview failed. Adjust the split settings and try again."
 )
 _CHEVRON_DOWN_ICON = icon_path("chevron-down.svg")
+
+
+def split_control_defaults(
+    saved: DatasetSplitSpecification | None,
+) -> DatasetSplitSpecification | None:
+    """Resolve supported aliases for display without rewriting saved evidence."""
+    if saved is None:
+        return None
+    try:
+        return DatasetSplitSpecification.from_config(saved.to_config())
+    except ValueError:
+        # Back can return an unfinished draft, including an empty amount.
+        return saved
 
 
 def _public_split_failure(error: BaseException, *, fallback: str) -> str:
@@ -112,11 +125,7 @@ _PREVIEW_DIALOG_STYLE = f"""
     QLabel {{
         color: {Theme.TEXT_SECONDARY};
     }}
-    QFrame#SplitPreviewPanel {{
-        background-color: {Theme.BACKGROUND_MID};
-        border: none;
-        border-radius: 6px;
-    }}
+    QFrame#SplitPreviewPanel,
     QFrame#SplitPreviewSummaryPanel {{
         background-color: {Theme.BACKGROUND_MID};
         border: none;
@@ -297,6 +306,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         ):
             raise TypeError("initial_specification must be a DatasetSplitSpecification")
         self.initial_specification = initial_specification
+        self._initial_fields = split_control_defaults(initial_specification)
         self._preview_state_lock = threading.Lock()
         self._preview_generation_id = 0
         self._preview_status = PREVIEW_STATUS_IDLE
@@ -536,22 +546,17 @@ class DataSplittingPreviewDialog(BaseDialog):
                 continue
             combo = QComboBox()
             combo.addItems(self._available_split_units(is_test=is_test))
-            default_unit = self._restored_split_unit(
+            unit, value = self._initial_split_fields(
                 splitter,
+                is_test=is_test,
                 default=(
                     SplitUnit.KFOLD
                     if is_test and self.config.is_cross_validation and not widgets
                     else SplitUnit.RATIO
                 ),
             )
-            combo.setCurrentText(default_unit.value)
-            entry = QLineEdit(
-                self._default_split_entry_value(
-                    splitter,
-                    split_unit=default_unit,
-                    initial_key="test_ratio" if is_test else "validation_ratio",
-                )
-            )
+            combo.setCurrentText(unit.value)
+            entry = QLineEdit(value)
             combo.currentTextChanged.connect(
                 lambda text, current=splitter: self.on_split_type_change(current, text)
             )
@@ -668,26 +673,27 @@ class DataSplittingPreviewDialog(BaseDialog):
         panel_layout.addLayout(grid)
         return panel, grid
 
-    def _default_split_entry_value(
-        self,
-        splitter: DataSplitter,
-        *,
-        split_unit: SplitUnit,
-        initial_key: str,
-    ) -> str:
-        restored_rule = self._restored_split_rule(splitter)
-        if (
-            restored_rule is not None
-            and restored_rule.split_unit == split_unit.value
-            and restored_rule.value is not None
-        ):
-            return restored_rule.value
-        if split_unit == SplitUnit.KFOLD:
-            return str(self._default_kfold_count(splitter))
-        explicit_value = str(self.initial_values.get(initial_key) or "").strip()
-        if explicit_value:
-            return explicit_value
-        return DEFAULT_SPLIT_ENTRY_VALUE
+    def _initial_split_fields(
+        self, splitter: DataSplitter, *, is_test: bool, default: SplitUnit
+    ) -> tuple[SplitUnit, str]:
+        """Restore a saved unit and its matching value from one rule lookup."""
+        spec = self._initial_fields
+        unit = default
+        if spec is not None:
+            rules = spec.test_splitters if is_test else spec.val_splitters
+            for rule in rules:
+                if rule.split_type != splitter.split_type.value:
+                    continue
+                if rule.split_unit in self._available_split_units(is_test=is_test):
+                    unit = SplitUnit(rule.split_unit)
+                    if rule.value is not None:
+                        return unit, rule.value
+                break
+        if unit == SplitUnit.KFOLD:
+            return unit, str(max(2, min(5, self._split_target_count(splitter))))
+        key = "test_ratio" if is_test else "validation_ratio"
+        explicit_value = str(self.initial_values.get(key) or "").strip()
+        return unit, explicit_value or DEFAULT_SPLIT_ENTRY_VALUE
 
     def _available_split_units(self, *, is_test: bool) -> tuple[str, ...]:
         if not self.config.is_cross_validation:
@@ -698,46 +704,8 @@ class DataSplittingPreviewDialog(BaseDialog):
             else self.split_context.cv_validation_split_units
         )
 
-    def _restored_split_rule(self, splitter: DataSplitter):
-        specification = self.initial_specification
-        split_type = getattr(getattr(splitter, "split_type", None), "value", None)
-        if specification is None or not isinstance(split_type, str):
-            return None
-        rules = (
-            specification.val_splitters
-            if isinstance(getattr(splitter, "split_type", None), ValSplitByType)
-            else specification.test_splitters
-        )
-        return next((rule for rule in rules if rule.split_type == split_type), None)
-
-    def _restored_split_unit(
-        self,
-        splitter: DataSplitter,
-        *,
-        default: SplitUnit,
-    ) -> SplitUnit:
-        rule = self._restored_split_rule(splitter)
-        if rule is None or rule.split_unit is None:
-            return default
-        try:
-            candidate = SplitUnit(rule.split_unit)
-        except ValueError:
-            return default
-        is_test = not isinstance(getattr(splitter, "split_type", None), ValSplitByType)
-        return (
-            candidate
-            if candidate.value in self._available_split_units(is_test=is_test)
-            else default
-        )
-
-    def _default_kfold_count(self, splitter: DataSplitter) -> int:
-        target_count = self._split_target_count(splitter)
-        if target_count <= 0:
-            return 2
-        return max(2, min(5, target_count))
-
     def _split_target_count(self, splitter: DataSplitter) -> int:
-        split_type = getattr(getattr(splitter, "split_type", None), "value", "")
+        split_type = splitter.split_type.value
         if split_type == SplitByType.SUBJECT.value:
             return self.split_context.subject_count
         if split_type == SplitByType.SESSION.value:
@@ -796,7 +764,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_generation_id += 1
         generation_id = self._preview_generation_id
         try:
-            specification = DatasetSplitSpecification.from_config(self.config)
+            specification = self._control_specification()
             request = DatasetSplitPreviewRequest(
                 request_id=f"split-preview-{id(self):x}-{generation_id}",
                 publication_generation=self.publication_generation,
@@ -909,6 +877,15 @@ class DataSplittingPreviewDialog(BaseDialog):
         """Publish one generation result without letting stale workers overwrite it."""
         with self._preview_state_lock:
             if generation_id != self._preview_generation_id:
+                # Edits invalidate results before their worker can finish.
+                active = self._active_preview_request
+                if (
+                    active
+                    and active[0] == generation_id
+                    and status != PREVIEW_STATUS_RUNNING
+                ):
+                    self._active_preview_request = None
+                    self._cancel_requested_generations.discard(generation_id)
                 return
             self._preview_status = status
             self._preview_error = error
@@ -978,7 +955,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             if confirm is not None and self._preview_pending_close_action is None:
                 confirm.setProperty(
                     "splitConfiguration",
-                    DatasetSplitSpecification.from_config(self.config).to_payload(),
+                    self._control_specification().to_payload(),
                 )
                 receipt = self.get_preview_receipt()
                 confirm.setProperty(
@@ -1323,7 +1300,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         status, _error, rows = self._preview_state()
         if status != PREVIEW_STATUS_SUCCEEDED or not rows:
             return None
-        return DatasetSplitSpecification.from_config(self.config).to_payload()
+        return self._control_specification().to_payload()
 
     def get_preview_receipt(self) -> DatasetSplitPreviewReceipt | None:
         """Return only preview evidence that still matches the visible controls."""
@@ -1333,16 +1310,23 @@ class DataSplittingPreviewDialog(BaseDialog):
         if status != PREVIEW_STATUS_SUCCEEDED or receipt is None:
             return None
         try:
-            current = DatasetSplitSpecification.from_config(self.config)
+            current = self._control_specification()
         except (TypeError, ValueError):
             return None
         if receipt.specification_fingerprint != current.fingerprint:
             return None
         return receipt
 
+    def _control_specification(self) -> DatasetSplitSpecification:
+        """Keep the saved fingerprint while the controls describe the same split."""
+        current = DatasetSplitSpecification.from_config(self.config)
+        if self.initial_specification is not None and current == self._initial_fields:
+            return self.initial_specification
+        return current
+
     def get_current_specification(self) -> DatasetSplitSpecification | None:
         """Return the editable Step 2 draft without accepting its preview."""
         try:
-            return DatasetSplitSpecification.from_config(self.config)
+            return self._control_specification()
         except (TypeError, ValueError):
             return None

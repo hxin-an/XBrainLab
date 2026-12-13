@@ -468,12 +468,8 @@ class DatasetSplitPreviewPublisher:
                     )
                 row_payloads = split_preview_rows(
                     datasets,
-                    test_rule=request.specification.test_splitters[0],
-                    validation_rule=(
-                        request.specification.val_splitters[0]
-                        if request.specification.val_splitters
-                        else None
-                    ),
+                    test_rule=config.test_rule,
+                    validation_rule=config.validation_rule,
                 )
                 detached_rows = [
                     DatasetSplitPreviewRow(

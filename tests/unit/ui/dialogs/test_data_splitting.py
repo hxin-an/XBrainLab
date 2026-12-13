@@ -27,8 +27,8 @@ class TestPreviewCanvas:
     def test_adjacent_color_blocks_do_not_leave_background_gaps(self, qtbot):
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DrawColor,
-            DrawRegion,
             PreviewCanvas,
+            _Region,
         )
 
         canvas = PreviewCanvas(None)
@@ -43,9 +43,7 @@ class TestPreviewCanvas:
             (0.333, 0.667, DrawColor.VAL),
             (0.667, 1.0, DrawColor.TEST),
         ):
-            region = DrawRegion(1, 1)
-            region.set_from(0, 0)
-            region.set_to(1, 1, start, end)
+            region = _Region(1, 1, start=start, end=end)
             regions.append((region, color))
 
         canvas.set_regions(regions)
@@ -192,7 +190,6 @@ class TestDataSplittingDialog:
 
         assert dialog.subject_num == subject_count
         assert dialog.session_num == session_count
-        assert dialog.train_region.from_canvas.shape == (session_count, subject_count)
         assert dialog.canvas is not None
         assert dialog.canvas.subject_num == subject_count
         assert dialog.canvas.session_num == session_count
@@ -310,59 +307,70 @@ class TestDataSplittingDialog:
             dialog.val_combo.currentText() in context.individual_validation_strategies
         )
 
-    def test_reopen_restores_saved_step_one_strategies_into_step_two_payload(
-        self,
-        qtbot,
+    @pytest.mark.parametrize(
+        ("mode", "strategy", "expected_mode", "expected_strategy"),
+        [
+            ("IND", "SESSION", "Individual", "By Session"),
+            ("FULL", "SUBJECT", "Full Data", "By Subject"),
+            ("TrainingType.FULL", "SplitByType.SUBJECT", "Full Data", "By Subject"),
+            ("Full Data", "By Subject", "Full Data", "By Subject"),
+        ],
+    )
+    def test_reopen_saved_split_keeps_strategy_and_preview_fingerprint(
+        self, qtbot, mode, strategy, expected_mode, expected_strategy
     ):
-        from XBrainLab.backend.splitting.options import SplitByType, ValSplitByType
         from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
         from XBrainLab.ui.dialogs.dataset.data_splitting_dialog import (
             DataSplittingDialog,
+            DataSplittingPreviewDialog,
         )
 
-        specification = DatasetSplitSpecification.from_payload(
+        saved = DatasetSplitSpecification.from_payload(
             {
-                "train_type": "Full Data",
+                "train_type": mode,
                 "is_cross_validation": False,
                 "seed": 91,
-                "val_splitters": [
-                    {
-                        "split_type": "By Session",
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                        "is_option": True,
-                    }
-                ],
                 "test_splitters": [
+                    {"split_type": strategy, "split_unit": "NUMBER", "value": "2"}
+                ],
+                "val_splitters": []
+                if mode == "IND"
+                else [
                     {
-                        "split_type": "By Subject",
-                        "split_unit": "Ratio",
+                        "split_type": "ValSplitByType.SESSION",
+                        "split_unit": "SplitUnit.RATIO",
                         "value": "0.3",
-                        "is_option": True,
                     }
                 ],
             }
         )
+        fingerprint = saved.fingerprint
         dialog = DataSplittingDialog(
-            None,
-            initial_specification=specification,
-            **dialog_context_kwargs(),
+            None, initial_specification=saved, **dialog_context_kwargs()
         )
         qtbot.addWidget(dialog)
-
-        assert dialog.test_combo.currentText() == "By Subject"
-        assert dialog.val_combo.currentText() == "By Session"
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_dialog."
-            "DataSplittingPreviewDialog"
-        ) as preview_dialog:
-            preview_dialog.return_value.exec.return_value = False
+        assert dialog.train_type_combo.currentText() == expected_mode
+        assert dialog.test_combo.currentText() == expected_strategy
+        assert dialog.val_combo.currentText() == (
+            "Disable" if mode == "IND" else "By Session"
+        )
+        with patch.object(DataSplittingPreviewDialog, "exec", return_value=False):
             dialog.confirm()
-
-        config = preview_dialog.call_args.kwargs["config"]
-        assert config.seed == 91
-        assert config.test_splitter_list[0].split_type == SplitByType.SUBJECT
-        assert config.val_splitter_list[0].split_type == ValSplitByType.SESSION
+        preview = dialog.step2_window
+        qtbot.addWidget(preview)
+        preview.preview_worker.join(timeout=1)
+        unit, amount = preview.test_widgets[0]
+        assert (unit.currentText(), amount.text()) == ("Number", "2")
+        if mode != "IND":
+            val_unit, val_amount = preview.val_widgets[0]
+            assert (val_unit.currentText(), val_amount.text()) == ("Ratio", "0.3")
+        assert preview.get_preview_receipt().specification_fingerprint == fingerprint
+        assert preview.get_result() == saved.to_payload()
+        assert dialog.initial_specification == saved
+        amount.clear()
+        assert preview.get_preview_receipt() is None
+        assert preview.get_current_specification().test_splitters[0].value == ""
+        assert saved.fingerprint == fingerprint
 
     def test_reopen_keeps_saved_split_over_conflicting_assistant_hints(
         self,

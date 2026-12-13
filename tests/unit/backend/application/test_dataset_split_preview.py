@@ -300,39 +300,23 @@ def test_real_preview_success_preserves_epoch_data(
     assert epoch_data.epoch_window_provenance is original_provenance
 
 
+@pytest.mark.parametrize("aliases", [False, True])
 def test_real_preview_row_exposes_allocation_and_saliency_evidence(
-    monkeypatch: pytest.MonkeyPatch,
+    aliases: bool,
 ) -> None:
-    """The UI receives evidence derived from the real generated masks, not defaults."""
     epoch_data = _real_epoch_data()
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
         get_publication=lambda: _view(),
     )
-
-    specification = DatasetSplitSpecification.from_payload(
-        {
-            "train_type": "Full Data",
-            "is_cross_validation": True,
-            "val_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "0.2",
-                    "is_option": True,
-                }
-            ],
-            "test_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "K Fold",
-                    "value": "2",
-                    "is_option": True,
-                }
-            ],
-        }
-    )
+    specification = _specification()
+    if aliases:
+        # The same grouping must use the original scope even with mixed spellings.
+        rule = replace(
+            specification.test_splitters[0], split_type="TRIAL", split_unit="KFOLD"
+        )
+        specification = replace(specification, test_splitters=(rule,))
     publication = publisher.publish_preview(
         DatasetSplitPreviewRequest(
             request_id="real-preview-allocation-evidence",
@@ -346,7 +330,7 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
     assert row.test_selected_group_count > 0
     assert row.test_requested_unit == "K Fold"
     assert row.test_requested_value == "2"
-    assert row.validation_scope_group_count > 0
+    assert row.validation_scope_group_count == row.test_scope_group_count == 10
     assert row.validation_selected_group_count > 0
     assert row.validation_requested_unit == "Ratio"
     assert row.validation_requested_value == "0.2"
