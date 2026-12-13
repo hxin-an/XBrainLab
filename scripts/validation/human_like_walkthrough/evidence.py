@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil
 from pathlib import Path
 from typing import Any, cast
 
-from PIL import Image, ImageStat
+from PIL import ImageStat
+from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import QPoint, QRect, Qt
 from PyQt6.QtGui import QRegion
 from PyQt6.QtWidgets import (
@@ -29,6 +31,7 @@ from scripts.validation.human_like_walkthrough.contract import (
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
 )
+from scripts.validation.human_like_walkthrough.readiness import open_frame
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 
 
@@ -182,41 +185,25 @@ def assistant_main_window_evidence(
     workflow_status: str | None = None,
 ) -> dict[str, Any]:
     """Measure whether an assistant state is readable in the complete product window."""
-    title_bar = getattr(dock, "titleBarWidget", lambda: None)()
-    composer = getattr(panel, "input_widget", None)
-    input_field = getattr(panel, "input_field", None)
-    primary_action = getattr(panel, "send_btn", None)
-    stack = getattr(window, "stack", None)
-    nav_buttons = [
+    candidates = {
+        "dock": dock,
+        "title": getattr(dock, "titleBarWidget", lambda: None)(),
+        "composer": getattr(panel, "input_widget", None),
+        "input": getattr(panel, "input_field", None),
+        "primary_action": getattr(panel, "send_btn", None),
+        "main_content": getattr(window, "stack", None),
+    }
+    widgets = {
+        key: item for key, item in candidates.items() if isinstance(item, QWidget)
+    }
+    visible_nav_buttons = [
         button
         for button in getattr(window, "nav_btns", [])
-        if isinstance(button, QAbstractButton)
+        if isinstance(button, QAbstractButton) and button.isVisible()
     ]
-    compact_nav = getattr(window, "compact_nav_combo", None)
-    composer_widget = composer if isinstance(composer, QWidget) else None
-    input_widget = input_field if isinstance(input_field, QWidget) else None
-    primary_action_widget = (
-        primary_action if isinstance(primary_action, QWidget) else None
-    )
-    primary_action_button = (
-        primary_action if isinstance(primary_action, QAbstractButton) else None
-    )
-    stack_widget = stack if isinstance(stack, QWidget) else None
-    compact_nav_widget = compact_nav if isinstance(compact_nav, QComboBox) else None
+    compact = getattr(window, "compact_nav_combo", None)
+    compact_nav_widget = compact if isinstance(compact, QComboBox) else None
     dock_state = assistant_dock_evidence(dock, panel)
-
-    widgets: dict[str, QWidget] = {
-        "dock": dock,
-        **({"title": title_bar} if isinstance(title_bar, QWidget) else {}),
-        **({"composer": composer} if isinstance(composer, QWidget) else {}),
-        **({"input": input_field} if isinstance(input_field, QWidget) else {}),
-        **(
-            {"primary_action": primary_action}
-            if isinstance(primary_action, QWidget)
-            else {}
-        ),
-        **({"main_content": stack} if isinstance(stack, QWidget) else {}),
-    }
     rects = {
         name: _widget_rect_in(window, widget)
         for name, widget in widgets.items()
@@ -238,29 +225,19 @@ def assistant_main_window_evidence(
         and _rects_overlap(rects[first], rects[second])
     ]
 
-    composer_visible = bool(
-        composer_widget is not None
-        and composer_widget.isVisible()
-        and input_widget is not None
-        and input_widget.isVisible()
+    composer_visible = "composer" in rects and "input" in rects
+    action_visible = "primary_action" in rects
+    composer_inside_dock = "composer" in widgets and _widget_inside(
+        dock, widgets["composer"]
     )
-    action_visible = bool(
-        primary_action_widget is not None and primary_action_widget.isVisible()
+    action_inside_dock = "primary_action" in widgets and _widget_inside(
+        dock, widgets["primary_action"]
     )
-    composer_inside_dock = bool(
-        composer_widget is not None and _widget_inside(dock, composer_widget)
+    primary_action = widgets.get("primary_action")
+    main_content_visible = "main_content" in rects
+    main_content_inside_window = (
+        main_content_visible and "main_content" not in out_of_window
     )
-    action_inside_dock = bool(
-        primary_action_widget is not None
-        and _widget_inside(dock, primary_action_widget)
-    )
-    main_content_visible = bool(stack_widget is not None and stack_widget.isVisible())
-    main_content_inside_window = bool(
-        stack_widget is not None
-        and stack_widget.isVisible()
-        and _rect_inside(window, _widget_rect_in(window, stack_widget))
-    )
-    visible_nav_buttons = [button for button in nav_buttons if button.isVisible()]
     if compact_nav_widget is not None and compact_nav_widget.isVisible():
         compact_nav_visible = True
         compact_nav_text = " ".join(str(compact_nav_widget.currentText() or "").split())
@@ -330,8 +307,9 @@ def assistant_main_window_evidence(
         "composer_inside_window": "composer" not in out_of_window,
         "composer_inside_dock": composer_inside_dock,
         "primary_action_text": (
-            str(primary_action_button.text() or "")
-            if primary_action_button is not None
+            str(primary_action.text() or "")
+            if primary_action is not None
+            and isinstance(primary_action, QAbstractButton)
             else ""
         ),
         "primary_action_visible": action_visible,
@@ -355,6 +333,26 @@ def assistant_main_window_evidence(
     return evidence
 
 
+def _unobscured_region(widget: QWidget) -> QRegion:
+    # Qt's region can omit occlusion by siblings of an ancestor. Account
+    # for actual same-window stacking, including overlays on the viewport.
+    visible = widget.visibleRegion()
+    current = widget
+    while (parent := current.parentWidget()) is not None:
+        above = False
+        for sibling in parent.children():
+            if sibling is current:
+                above = True
+            elif above and isinstance(sibling, QWidget) and sibling.isVisible():
+                region = sibling.mask()
+                if region.isEmpty():
+                    region = QRegion(sibling.rect())
+                offset = widget.mapFromGlobal(sibling.mapToGlobal(QPoint(0, 0)))
+                visible -= region.translated(offset)
+        current = parent
+    return visible
+
+
 def _evaluation_scroll_reachability(
     canvas: QWidget, scroll: QScrollArea | None
 ) -> dict[str, Any]:
@@ -368,30 +366,11 @@ def _evaluation_scroll_reachability(
     bars = (horizontal, vertical)
     original = tuple(bar.value() for bar in bars)
 
-    def unobscured_region(widget: QWidget) -> QRegion:
-        # Qt's region can omit occlusion by siblings of an ancestor. Account
-        # for actual same-window stacking, including overlays on the viewport.
-        visible = widget.visibleRegion()
-        current = widget
-        while (parent := current.parentWidget()) is not None:
-            above = False
-            for sibling in parent.children():
-                if sibling is current:
-                    above = True
-                elif above and isinstance(sibling, QWidget) and sibling.isVisible():
-                    region = sibling.mask()
-                    if region.isEmpty():
-                        region = QRegion(sibling.rect())
-                    offset = widget.mapFromGlobal(sibling.mapToGlobal(QPoint(0, 0)))
-                    visible -= region.translated(offset)
-            current = parent
-        return visible
-
     def measure_controls() -> dict[str, dict[str, Any]]:
         controls = {}
         for axis, bar in zip(("horizontal", "vertical"), bars, strict=True):
             rect = bar.rect()
-            exposed = unobscured_region(bar).intersected(QRegion(rect))
+            exposed = _unobscured_region(bar).intersected(QRegion(rect))
             visible = bar.isVisible()
             enabled = bar.isEnabled()
             unobscured = (
@@ -425,7 +404,7 @@ def _evaluation_scroll_reachability(
                     else QAbstractSlider.SliderAction.SliderToMinimum
                 )
             QApplication.processEvents()
-            visible = unobscured_region(canvas)
+            visible = _unobscured_region(canvas)
             expected = QRect(
                 canvas.mapFromGlobal(viewport.mapToGlobal(QPoint(0, 0))),
                 viewport.size(),
@@ -843,20 +822,19 @@ def _label_text_exceeds_bounds(label: QLabel) -> bool:
             if segment
         ):
             return True
-        needed = label.fontMetrics().boundingRect(
-            QRect(0, 0, max(contents.width(), 1), 10000),
-            int(
-                Qt.AlignmentFlag.AlignLeft
-                | Qt.AlignmentFlag.AlignTop
-                | Qt.TextFlag.TextWordWrap
-            ),
-            label.text(),
-        )
-        return needed.height() > contents.height() + 3
+        return _label_height(label, contents) > contents.height() + 3
     return (
         label.fontMetrics().horizontalAdvance(" ".join(label.text().split()))
         > contents.width() + 2
     )
+
+
+def _label_height(label: QLabel, contents: QRect) -> int:
+    flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    if label.wordWrap():
+        flags |= int(Qt.TextFlag.TextWordWrap)
+    bounds = QRect(0, 0, max(contents.width(), 1), 10000)
+    return label.fontMetrics().boundingRect(bounds, flags, label.text()).height()
 
 
 def _button_renders_text(button: QAbstractButton) -> bool:
@@ -874,14 +852,7 @@ def button_visible_text_fits(button: QAbstractButton) -> bool:
     if not _button_renders_text(button) or not button.text().strip():
         return True
     button.ensurePolished()
-    required = button.fontMetrics().tightBoundingRect(button.text()).width()
-    if not button.icon().isNull():
-        required += button.iconSize().width() + 4
-    # Qt's stylesheet proxy reports platform-dependent content rectangles and
-    # size hints that can be stale after responsive labels change. The capture
-    # gate already reviews padding visually, so this guard focuses on literal
-    # clipping against the live widget geometry.
-    return required <= max(button.width(), 0) + 2
+    return bool(button_visible_text_measurement(button)["fits"])
 
 
 def button_visible_text_measurement(button: QAbstractButton) -> dict[str, int | bool]:
@@ -902,7 +873,7 @@ def button_visible_text_measurement(button: QAbstractButton) -> dict[str, int | 
 
 def icon_only_control_contrast_evidence(
     root: QWidget,
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     control: QToolButton,
 ) -> dict[str, Any]:
     """Measure whether an icon-only control paints visible icon detail."""
@@ -927,14 +898,14 @@ def icon_only_control_contrast_evidence(
     local_x = max((control.width() - icon_width) // 2, 0)
     local_y = max((control.height() - icon_height) // 2, 0)
     origin = control.mapTo(root, QPoint(local_x, local_y))
-    with Image.open(screenshot) as captured:
+    with open_frame(screenshot) as captured:
         scale_x = captured.width / max(root.width(), 1)
         scale_y = captured.height / max(root.height(), 1)
         left = round(origin.x() * scale_x)
         top = round(origin.y() * scale_y)
         right = round((origin.x() + icon_width) * scale_x)
         bottom = round((origin.y() + icon_height) * scale_y)
-        crop = captured.convert("L").crop((left, top, right, bottom))
+        crop = captured.crop((left, top, right, bottom)).convert("L")
         occupied_bins = [value for value, count in enumerate(crop.histogram()) if count]
         low = occupied_bins[0] if occupied_bins else 0
         high = occupied_bins[-1] if occupied_bins else 0
@@ -951,28 +922,49 @@ def icon_only_control_contrast_evidence(
 
 def _assistant_text_overflow(panel: Any) -> list[str]:
     """Return named assistant widgets whose rendered text exceeds bounds."""
-    overflows: list[str] = []
-    for name in (
-        "send_btn",
-        "setup_btn",
-        "workflow_run_status_label",
-    ):
-        widget = getattr(panel, name, None)
-        if widget is None or not widget.isVisible() or not hasattr(widget, "text"):
-            continue
-        text = " ".join(str(widget.text() or "").split())
-        if not text:
-            continue
-        if isinstance(widget, QAbstractButton) and not _button_renders_text(widget):
-            continue
-        if isinstance(widget, QAbstractButton):
-            if not button_visible_text_fits(widget):
-                overflows.append(name)
-            continue
-        available = max(widget.contentsRect().width(), 1)
-        if widget.fontMetrics().horizontalAdvance(text) > available + 2:
-            overflows.append(name)
+    overflows = [
+        name
+        for name in ("send_btn", "setup_btn", "workflow_run_status_label")
+        if _single_line_overflow(getattr(panel, name, None))
+    ]
+    overflows.extend(
+        name
+        for name, label in _assistant_labels(panel)
+        if _label_text_exceeds_bounds(label)
+    )
+    bubbles = (
+        child for child in panel.findChildren(MessageBubble) if child.isVisible()
+    )
+    for index, bubble in enumerate(bubbles):
+        for view in bubble.content_view.text_views:
+            document = view.document()
+            layout = document.documentLayout() if document is not None else None
+            if (
+                layout is not None
+                and layout.documentSize().height() > view.viewport().height() + 4
+            ):
+                overflows.append(f"message_bubble_{index}")
+                break
+    placeholder = assistant_composer_placeholder_evidence(panel)
+    if placeholder["visible"] and not placeholder["fits"]:
+        overflows.append("input_field_placeholder")
+    return overflows
 
+
+def _single_line_overflow(widget: Any) -> bool:
+    if widget is None or not widget.isVisible() or not hasattr(widget, "text"):
+        return False
+    if isinstance(widget, QAbstractButton):
+        return not button_visible_text_fits(widget)
+    text = " ".join(str(widget.text() or "").split())
+    return (
+        bool(text)
+        and widget.fontMetrics().horizontalAdvance(text)
+        > max(widget.contentsRect().width(), 1) + 2
+    )
+
+
+def _assistant_labels(panel: Any) -> Iterator[tuple[str, QLabel]]:
     for name in (
         "empty_state_title",
         "empty_state_intro",
@@ -985,48 +977,21 @@ def _assistant_text_overflow(panel: Any) -> list[str]:
         "turn_activity_cancelability",
     ):
         label = getattr(panel, name, None)
-        if label is None or not label.isVisible() or not label.text():
-            continue
-        if _label_text_exceeds_bounds(label):
-            overflows.append(name)
+        if label is not None:
+            yield name, label
 
-    confirmation_card = getattr(panel, "confirmation_card_widget", None)
-    if confirmation_card is not None and confirmation_card.isVisible():
-        for name in (
-            "title_label",
-            "description_label",
-            "reason_title",
-            "reason_label",
-        ):
-            label = getattr(confirmation_card, name, None)
-            if isinstance(label, QLabel) and _label_text_exceeds_bounds(label):
-                overflows.append(f"confirmation_card/{name}")
-        for index, row in enumerate(confirmation_card.proposal_rows):
-            for name in ("label", "proposed_value"):
-                label = getattr(row, name, None)
-                if (
-                    isinstance(label, QLabel)
-                    and label.isVisible()
-                    and _label_text_exceeds_bounds(label)
-                ):
-                    overflows.append(f"confirmation_card/row_{index}/{name}")
-
-    for index, bubble in enumerate(
-        child for child in panel.findChildren(MessageBubble) if child.isVisible()
-    ):
-        for text_view in bubble.content_view.text_views:
-            document = text_view.document()
-            layout = document.documentLayout() if document is not None else None
-            if layout is None:
-                continue
-            if layout.documentSize().height() > text_view.viewport().height() + 4:
-                overflows.append(f"message_bubble_{index}")
-                break
-
-    placeholder = assistant_composer_placeholder_evidence(panel)
-    if placeholder["visible"] and not placeholder["fits"]:
-        overflows.append("input_field_placeholder")
-    return overflows
+    card = getattr(panel, "confirmation_card_widget", None)
+    if card is None or not card.isVisible():
+        return
+    for name in ("title_label", "description_label", "reason_title", "reason_label"):
+        label = getattr(card, name, None)
+        if isinstance(label, QLabel):
+            yield f"confirmation_card/{name}", label
+    for index, row in enumerate(card.proposal_rows):
+        for name in ("label", "proposed_value"):
+            label = getattr(row, name, None)
+            if isinstance(label, QLabel):
+                yield f"confirmation_card/row_{index}/{name}", label
 
 
 def assistant_composer_placeholder_evidence(panel: Any) -> dict[str, Any]:
@@ -1110,26 +1075,6 @@ def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
     setup_action = getattr(panel, "setup_btn", None)
     retry_action = getattr(panel, "retry_runtime_btn", None)
     runtime_visible = bool(runtime_state is not None and runtime_state.isVisible())
-    setup_visible = bool(setup_action is not None and setup_action.isVisible())
-    setup_text = str(setup_action.text() or "") if setup_action is not None else ""
-    setup_available = (
-        setup_action.contentsRect().width() if setup_action is not None else 0
-    )
-    setup_required = (
-        setup_action.fontMetrics().horizontalAdvance(setup_text) + 24
-        if setup_action is not None
-        else 0
-    )
-    retry_visible = bool(retry_action is not None and retry_action.isVisible())
-    retry_text = str(retry_action.text() or "") if retry_action is not None else ""
-    retry_available = (
-        retry_action.contentsRect().width() if retry_action is not None else 0
-    )
-    retry_required = (
-        retry_action.fontMetrics().horizontalAdvance(retry_text) + 24
-        if retry_action is not None
-        else 0
-    )
     empty_state = getattr(panel, "empty_state_widget", None)
     transcript_messages = (
         chat_content.findChildren(MessageBubble) if chat_content is not None else []
@@ -1185,54 +1130,52 @@ def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
                 )
             ),
         },
-        "setup_action": {
-            "text": setup_text,
-            "visible": setup_visible,
-            "enabled": bool(setup_action is not None and setup_action.isEnabled()),
-            "inside_runtime_state": bool(
-                setup_action is not None
-                and runtime_state is not None
-                and setup_action.parentWidget() is runtime_state
-            ),
-            "inside_runtime_actions": bool(
-                setup_action is not None
-                and runtime_actions is not None
-                and setup_action.parentWidget() is runtime_actions
-            ),
-            "inside_bounds": bool(
-                not setup_visible
-                or (
-                    setup_action is not None
-                    and runtime_actions is not None
-                    and _widget_inside(runtime_actions, setup_action)
-                )
-            ),
-            "text_width": setup_required,
-            "available_width": setup_available,
-            "fits_width": bool(not setup_visible or setup_required <= setup_available),
-        },
-        "retry_action": {
-            "text": retry_text,
-            "visible": retry_visible,
-            "enabled": bool(retry_action is not None and retry_action.isEnabled()),
-            "inside_runtime_actions": bool(
-                retry_action is not None
-                and runtime_actions is not None
-                and retry_action.parentWidget() is runtime_actions
-            ),
-            "inside_bounds": bool(
-                not retry_visible
-                or (
-                    retry_action is not None
-                    and runtime_actions is not None
-                    and _widget_inside(runtime_actions, retry_action)
-                )
-            ),
-            "text_width": retry_required,
-            "available_width": retry_available,
-            "fits_width": bool(not retry_visible or retry_required <= retry_available),
-        },
+        "setup_action": _dock_action(
+            setup_action, runtime_actions, runtime_state=runtime_state, setup=True
+        ),
+        "retry_action": _dock_action(retry_action, runtime_actions),
     }
+
+
+def _dock_action(
+    action: Any,
+    actions: Any,
+    *,
+    runtime_state: Any = None,
+    setup: bool = False,
+) -> dict[str, Any]:
+    visible = action is not None and action.isVisible()
+    text = str(action.text() or "") if action is not None else ""
+    available = action.contentsRect().width() if action is not None else 0
+    required = (
+        action.fontMetrics().horizontalAdvance(text) + 24 if action is not None else 0
+    )
+    parent = action.parentWidget() if action is not None else None
+    result = {
+        "text": text,
+        "visible": visible,
+        "enabled": action is not None and action.isEnabled(),
+    }
+    if setup:
+        result["inside_runtime_state"] = (
+            runtime_state is not None and parent is runtime_state
+        )
+    result.update(
+        inside_runtime_actions=actions is not None and parent is actions,
+        inside_bounds=not visible
+        or (actions is not None and _widget_inside(actions, action)),
+        text_width=required,
+        available_width=available,
+        fits_width=not visible or required <= available,
+    )
+    return result
+
+
+def has_manual_mode_selector(panel: Any) -> bool:
+    return any(
+        hasattr(panel, name)
+        for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
+    )
 
 
 def assistant_processing_evidence(
@@ -1257,28 +1200,18 @@ def assistant_processing_evidence(
 
     def label_state(label: QLabel) -> dict[str, Any]:
         contents = label.contentsRect()
-        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        if label.wordWrap():
-            flags |= int(Qt.TextFlag.TextWordWrap)
-        needed = label.fontMetrics().boundingRect(
-            QRect(0, 0, max(contents.width(), 1), 10000),
-            flags,
-            label.text(),
-        )
+        height = _label_height(label, contents)
         return {
             "text": " ".join(label.text().split()),
             "visible": label.isVisible(),
             "available_width": contents.width(),
             "available_height": contents.height(),
-            "required_height": needed.height(),
-            "fits_height": needed.height() <= contents.height() + 3,
+            "required_height": height,
+            "fits_height": height <= contents.height() + 3,
         }
 
     return {
-        "manual_mode_selector_present": any(
-            hasattr(panel, name)
-            for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
-        ),
+        "manual_mode_selector_present": has_manual_mode_selector(panel),
         "runtime_phase": str(
             getattr(getattr(panel, "_runtime_phase", None), "value", "")
         ),
@@ -1385,10 +1318,7 @@ def assistant_restored_state(
 ) -> dict[str, Any]:
     """Return evidence that Stop restored an idle, usable composer."""
     return {
-        "manual_mode_selector_present": any(
-            hasattr(panel, name)
-            for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
-        ),
+        "manual_mode_selector_present": has_manual_mode_selector(panel),
         "controller_processing": bool(controller_processing),
         "panel_processing": bool(panel.is_processing),
         "composer_input_enabled": panel.input_field.isEnabled(),

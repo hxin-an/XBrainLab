@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from math import ceil
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeGuard, TypeVar, cast
 
 ROOT = Path(__file__).resolve().parents[2]
 while str(ROOT) in sys.path:
@@ -36,6 +36,7 @@ assert_active_checkout_import(ROOT)
 
 import numpy as np
 from PIL import Image
+from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import (
     QEventLoop,
     QPoint,
@@ -106,7 +107,15 @@ from scripts.validation.human_like_walkthrough.driver import (
     drive_assistant_request,
 )
 from scripts.validation.human_like_walkthrough.evidence import (
+    has_manual_mode_selector,
     icon_only_control_contrast_evidence,
+)
+from scripts.validation.human_like_walkthrough.readiness import (
+    MAX_CHANGED_PIXEL_RATIO,
+    frame_readiness_payload,
+    is_nearly_black,
+    open_frame,
+    png_frame_is_nonblank,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames as _assert_consecutive_complete_frames,
@@ -116,11 +125,6 @@ from scripts.validation.human_like_walkthrough.readiness import (
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_matches_reference as _assert_region_matches_reference,
-)
-from scripts.validation.human_like_walkthrough.readiness import (
-    frame_readiness_payload,
-    is_nearly_black,
-    png_frame_is_nonblank,
 )
 from scripts.validation.human_like_walkthrough.resources import (
     build_resource_smoke_summary,
@@ -671,6 +675,9 @@ def _checked_candidate(
     return result, detail, generation
 
 
+_SKIPPED_PROBE = {"executed": False, "status": "not_applicable"}
+
+
 def _apply_candidate(
     candidate_id: str,
     execute_current: Callable[[Any], tuple[CommandResult, int]],
@@ -701,7 +708,7 @@ def _apply_candidate(
                 )
             notes["unconfirmed_apply"] = {"executed": True, **command_summary(probe)}
         elif decision == "safe":
-            notes["unconfirmed_apply"] = {"executed": False, "status": "not_applicable"}
+            notes["unconfirmed_apply"] = _SKIPPED_PROBE.copy()
         else:
             raise RuntimeError(
                 "Reviewed interpretation validation returned an unsupported decision: "
@@ -721,6 +728,107 @@ def _apply_candidate(
         "apply_publication_generation": apply_generation,
     }
     return notes
+
+
+def _preview_candidate(
+    result: CommandResult, stage: str, *, reload: bool = False
+) -> tuple[dict[str, Any], str]:
+    fields: tuple[str, ...] = ("candidate", "preview")
+    if reload:
+        fields = ("scan_result", *fields, "validation_decision")
+    payload = _required_command_payload(
+        result,
+        expected_payload_type="recipe_reload_preview"
+        if reload
+        else "interpretation_preview",
+        required_fields=fields,
+    )
+    candidate_id = _required_payload_id(
+        payload["candidate"], "candidate_id", context=f"{stage} interpretation preview"
+    )
+    return payload, candidate_id
+
+
+def _review_import_choices(
+    app: QApplication,
+    dialog: DataInterpretationPreviewDialog,
+    source_path: Path,
+    scan_result: dict[str, Any],
+    validation: dict[str, Any],
+    capture_step: Callable[..., None],
+) -> dict[str, Any]:
+    """Observe each import page before explicitly opting in to save its recipe."""
+    dialog.show()
+    app.processEvents()
+
+    def capture_wizard(phase: str, details: Callable[[], dict[str, Any]]) -> None:
+        capture_step(
+            phase,
+            widget=dialog,
+            notes=lambda: {
+                "active_step": active_dialog_step(dialog),
+                **details(),
+                "ui_geometry": sanitize(wizard_tables(dialog, app)),
+            },
+        )
+
+    counts = {key: len(scan_result[key]) for key in ("eeg_files", "label_carriers")}
+    capture_wizard(
+        "data_source_selection",
+        lambda: {
+            "selected_source": sanitize_path(str(source_path)),
+            "input_mode": "file",
+            **counts,
+        },
+    )
+    show_dialog_step(dialog, "Load Labels", app)
+    capture_wizard(
+        "data_interpretation_scan_result",
+        lambda: {
+            "decision": validation["decision"],
+            **counts,
+        },
+    )
+
+    apply_review_choices(dialog)
+    app.processEvents()
+    review_choices = dialog.get_result().get("choices", {})
+    show_dialog_step(dialog, "Review Metadata", app)
+    capture_wizard(
+        "data_interpretation_preview",
+        lambda: {
+            "review_choices": sanitize(review_choices),
+            "metadata_rows": tree_rows(dialog.file_tree),
+        },
+    )
+    show_dialog_step(dialog, "Match Labels", app)
+    capture_wizard(
+        "data_interpretation_confirm_metadata_labels",
+        lambda: {"file_pairing_rows": pairing_rows(dialog)},
+    )
+    show_dialog_step(dialog, "Review and Import", app)
+    capture_wizard(
+        "data_interpretation_review_and_import",
+        lambda: {
+            "apply_enabled": dialog.apply_button.isEnabled(),
+            "save_recipe_selected": dialog.save_recipe_check.isChecked(),
+            "review_summary_rows": review_summary_rows(dialog),
+        },
+    )
+    if dialog.save_recipe_check.isChecked():
+        raise RuntimeError("Save recipe must remain optional by default.")
+    dialog.save_recipe_check.click()
+    if not dialog.get_result().get("save_recipe"):
+        raise RuntimeError("Step 5 did not preserve the explicit Save recipe choice.")
+    dialog.close()
+    return review_choices if isinstance(review_choices, dict) else {}
+
+
+def _show_workflow_panel(app: QApplication, window: Any, index: int) -> None:
+    open_workflow_panel(window, index)
+    if index == 1:
+        window.preprocess_panel.update_panel()
+    app.processEvents()
 
 
 def _run_walkthrough_steps(
@@ -774,8 +882,7 @@ def _run_walkthrough_steps(
         row = {
             "phase": phase,
             "screenshot": screenshots[PHASE_SCREENSHOTS[phase]],
-            "visible_text": visible_text_snapshot(target),
-            "button_state": button_state_snapshot(target),
+            **visible_widget_snapshot(target),
             "workflow_state": compact_state(service.get_state()),
             "notes": notes,
         }
@@ -786,21 +893,26 @@ def _run_walkthrough_steps(
         phase: str,
         *,
         widget: QWidget | None = None,
-        notes: dict[str, Any] | Callable[[], dict[str, Any]] | None = None,
+        notes: dict[str, Any] | Callable[[], dict[str, Any]],
     ) -> None:
         target = widget or window
         capture_screenshot(target, PHASE_SCREENSHOTS[phase])
-        record_phase(phase, target, notes() if callable(notes) else notes or {})
+        record_phase(phase, target, notes() if callable(notes) else notes)
+
+    def capture_panel(
+        index: int, phase: str, notes: dict[str, Any] | Callable[[], dict[str, Any]]
+    ) -> None:
+        _show_workflow_panel(app, window, index)
+        capture_step(phase, notes=notes)
 
     capture_step(
         "app_startup",
         notes={"window_title": window.windowTitle(), "startup": "MainWindow shown"},
     )
-    open_workflow_panel(window, 0)
-    app.processEvents()
-    capture_step(
+    capture_panel(
+        0,
         "main_window_initial_state",
-        notes=lambda: {
+        lambda: {
             "current_panel": "Dataset",
             "ui_geometry": dataset_page_geometry(window),
         },
@@ -814,16 +926,7 @@ def _run_walkthrough_steps(
         expected_payload_type="scan_result",
         required_fields=("scan_result",),
     )
-    preview_payload = _required_command_payload(
-        preview,
-        expected_payload_type="interpretation_preview",
-        required_fields=("candidate", "preview"),
-    )
-    preview_candidate_id = _required_payload_id(
-        preview_payload["candidate"],
-        "candidate_id",
-        context="initial interpretation preview",
-    )
+    preview_payload, preview_candidate_id = _preview_candidate(preview, "initial")
     _, validation_detail, _ = _checked_candidate(
         execute_current,
         ValidateInterpretationCommand(candidate_id=preview_candidate_id),
@@ -835,89 +938,21 @@ def _run_walkthrough_steps(
         preview=preview_payload["preview"],
         validation_decision=validation_detail,
     )
-    dialog.show()
-    app.processEvents()
-
-    def capture_wizard(phase: str, details: Callable[[], dict[str, Any]]) -> None:
-        capture_step(
-            phase,
-            widget=dialog,
-            notes=lambda: {
-                "active_step": active_dialog_step(dialog),
-                **details(),
-                "ui_geometry": sanitize(wizard_tables(dialog, app)),
-            },
-        )
-
-    counts = {
-        key: len(scan_payload["scan_result"][key])
-        for key in ("eeg_files", "label_carriers")
-    }
-    capture_wizard(
-        "data_source_selection",
-        lambda: {
-            "selected_source": sanitize_path(str(source_path)),
-            "input_mode": "file",
-            **counts,
-        },
+    review_choices = _review_import_choices(
+        app,
+        dialog,
+        source_path,
+        scan_payload["scan_result"],
+        validation_detail,
+        capture_step,
     )
-    show_dialog_step(dialog, "Load Labels", app)
-    capture_wizard(
-        "data_interpretation_scan_result",
-        lambda: {
-            "decision": validation_detail["decision"],
-            **counts,
-        },
-    )
-
-    apply_review_choices(dialog)
-    app.processEvents()
-    review_choices = dialog.get_result().get("choices", {})
-    show_dialog_step(dialog, "Review Metadata", app)
-    capture_wizard(
-        "data_interpretation_preview",
-        lambda: {
-            "review_choices": sanitize(review_choices),
-            "metadata_rows": tree_rows(dialog.file_tree),
-        },
-    )
-    show_dialog_step(dialog, "Match Labels", app)
-    capture_wizard(
-        "data_interpretation_confirm_metadata_labels",
-        lambda: {"file_pairing_rows": pairing_rows(dialog)},
-    )
-    show_dialog_step(dialog, "Review and Import", app)
-    capture_wizard(
-        "data_interpretation_review_and_import",
-        lambda: {
-            "apply_enabled": dialog.apply_button.isEnabled(),
-            "save_recipe_selected": dialog.save_recipe_check.isChecked(),
-            "review_summary_rows": review_summary_rows(dialog),
-        },
-    )
-    if dialog.save_recipe_check.isChecked():
-        raise RuntimeError("Save recipe must remain optional by default.")
-    dialog.save_recipe_check.click()
-    if not dialog.get_result().get("save_recipe"):
-        raise RuntimeError("Step 5 did not preserve the explicit Save recipe choice.")
-    dialog.close()
-
     reviewed_preview, _ = execute_current(
         PreviewInterpretationCommand(
             scan_id=scan_payload["scan_result"]["scan_id"],
-            choices=review_choices if isinstance(review_choices, dict) else {},
+            choices=review_choices,
         ),
     )
-    reviewed_preview_payload = _required_command_payload(
-        reviewed_preview,
-        expected_payload_type="interpretation_preview",
-        required_fields=("candidate", "preview"),
-    )
-    reviewed_candidate_id = _required_payload_id(
-        reviewed_preview_payload["candidate"],
-        "candidate_id",
-        context="reviewed interpretation preview",
-    )
+    _, reviewed_candidate_id = _preview_candidate(reviewed_preview, "reviewed")
     reviewed = _apply_candidate(reviewed_candidate_id, execute_current, replay=False)
     save_recipe = execute(
         SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
@@ -927,8 +962,7 @@ def _run_walkthrough_steps(
         shutil.copyfile(recipe_path, recipe_copy)
         recipe_copy.replace(source_dir.parent / RECIPE_ARTIFACT)
     window.dataset_panel.update_panel()
-    open_workflow_panel(window, 0)
-    app.processEvents()
+    _show_workflow_panel(app, window, 0)
     capture_step(
         "data_interpretation_apply",
         notes={
@@ -944,20 +978,8 @@ def _run_walkthrough_steps(
     reload_recipe = execute(
         ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
     )
-    reload_payload = _required_command_payload(
-        reload_recipe,
-        expected_payload_type="recipe_reload_preview",
-        required_fields=(
-            "scan_result",
-            "candidate",
-            "preview",
-            "validation_decision",
-        ),
-    )
-    reload_candidate_id = _required_payload_id(
-        reload_payload["candidate"],
-        "candidate_id",
-        context="reloaded interpretation preview",
+    reload_payload, reload_candidate_id = _preview_candidate(
+        reload_recipe, "reloaded", reload=True
     )
     replay = _apply_candidate(reload_candidate_id, execute_current, replay=True)
     reload_dialog = DataInterpretationPreviewDialog(
@@ -995,23 +1017,17 @@ def _run_walkthrough_steps(
         },
     )
 
-    open_workflow_panel(window, 1)
-    window.preprocess_panel.update_panel()
-    app.processEvents()
+    _show_workflow_panel(app, window, 1)
+    preview_widget = window.preprocess_panel.preview_widget
+    samples = preview_widget.time_current_curve.xData
     capture_step(
         "preprocessing_loaded",
         notes={
             "preview_state": "loaded",
-            "channel_count": window.preprocess_panel.preview_widget.chan_combo.count(),
-            "time_curve_samples": len(
-                window.preprocess_panel.preview_widget.time_current_curve.xData
-            )
-            if window.preprocess_panel.preview_widget.time_current_curve.xData
-            is not None
-            else 0,
+            "channel_count": preview_widget.chan_combo.count(),
+            "time_curve_samples": len(samples) if samples is not None else 0,
         },
     )
-
     preprocess = execute(
         PreprocessCommand(
             operation=PreprocessOperation.STANDARD,
@@ -1020,12 +1036,10 @@ def _run_walkthrough_steps(
             method="z-score",
         ),
     )
-    open_workflow_panel(window, 1)
-    window.preprocess_panel.update_panel()
-    app.processEvents()
-    capture_step(
+    capture_panel(
+        1,
         "preprocessing",
-        notes={"preprocess": command_summary(preprocess)},
+        {"preprocess": command_summary(preprocess)},
     )
 
     epoch = execute(
@@ -1033,26 +1047,18 @@ def _run_walkthrough_steps(
     )
     if not epoch.ok:
         raise RuntimeError(f"Epoch creation failed: {epoch.message}")
+    split = {
+        "split_type": "By Trial",
+        "split_unit": "Ratio",
+        "value": "0.25",
+        "is_option": True,
+    }
     split_specification = DatasetSplitSpecification.from_payload(
         {
             "train_type": "Individual",
             "is_cross_validation": False,
-            "val_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "0.25",
-                    "is_option": True,
-                }
-            ],
-            "test_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "0.25",
-                    "is_option": True,
-                }
-            ],
+            "val_splitters": [split],
+            "test_splitters": [split.copy()],
         }
     )
     split_publication_generation = service.get_view_publication().generation
@@ -1075,21 +1081,18 @@ def _run_walkthrough_steps(
         specification=split_specification,
         preview_summary=split_preview.receipt.summary_payload(),
     )
-    open_workflow_panel(window, 1)
-    window.preprocess_panel.update_panel()
-    app.processEvents()
-    capture_step(
+    capture_panel(
+        1,
         "preprocessing_locked",
-        notes={
+        {
             "epoch": command_summary(epoch),
             "preview_state": "locked",
         },
     )
-    open_workflow_panel(window, 2)
-    app.processEvents()
-    capture_step(
+    capture_panel(
+        2,
         "epoch_creation",
-        notes={
+        {
             "epoch": command_summary(epoch),
             "dataset": command_summary(dataset),
             "split_handoff": split_handoff,
@@ -1120,35 +1123,25 @@ def _run_walkthrough_steps(
     evaluate = execute(EvaluateCommand())
     visualize = execute(VisualizeCommand())
     saliency = execute(SaliencyCommand())
-    open_workflow_panel(window, 2)
-    app.processEvents()
-    capture_step(
+    capture_panel(
+        2,
         "training_readiness",
-        notes={
+        {
             "training": command_summary(configure_training),
             "train": command_summary(train),
             "training_wait": training_wait,
         },
     )
-    open_workflow_panel(window, 3)
-    app.processEvents()
-    capture_step(
+    visualization = {
+        "visualize": command_summary(visualize),
+        "saliency": command_summary(saliency),
+    }
+    capture_panel(
+        3,
         "evaluation_visualization_saliency_readiness",
-        notes={
-            "evaluate": command_summary(evaluate),
-            "visualize": command_summary(visualize),
-            "saliency": command_summary(saliency),
-        },
+        {"evaluate": command_summary(evaluate), **visualization},
     )
-    open_workflow_panel(window, 4)
-    app.processEvents()
-    capture_step(
-        "visualization_readiness",
-        notes={
-            "visualize": command_summary(visualize),
-            "saliency": command_summary(saliency),
-        },
-    )
+    capture_panel(4, "visualization_readiness", visualization)
     resource_notes.append(resource_snapshot("after_analysis"))
 
     chat_payload = run_assistant_walkthrough(
@@ -1171,11 +1164,10 @@ def _run_walkthrough_steps(
     )
     window.dataset_panel.update_panel()
     window.agent_manager.refresh_backend_status()
-    open_workflow_panel(window, 0)
-    app.processEvents()
-    capture_step(
+    capture_panel(
+        0,
         "reset_new_session_boundary",
-        notes={
+        {
             "unconfirmed": command_summary(new_session_blocked),
             "confirmed": command_summary(new_session_confirmed),
         },
@@ -1308,6 +1300,19 @@ def _required_payload_id(
     if not isinstance(identity, str) or not identity.strip():
         raise RuntimeError(f"{context} is missing required identity '{field}'.")
     return identity
+
+
+_CLEARED_SESSION = dict.fromkeys(
+    (
+        "raw_loaded",
+        "preprocessed_available",
+        "epoch_exists",
+        "dataset_available",
+        "has_applied_interpretation",
+        "has_recipe",
+    ),
+    False,
+)
 
 
 def _fresh_session_after_reset(reset: CommandResult) -> dict[str, bool]:
@@ -1443,64 +1448,52 @@ def capture_widget(widget: QWidget, output_path: Path) -> dict[str, object]:
     """Capture a stable pair of complete widget frames and publish the second."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance()
-    attempt = 0
     first_frame = output_path.with_name(f".{output_path.stem}-frame-1.png")
-    while True:
+    for attempt in range(3):
         try:
-            if isinstance(app, QApplication):
-                settle_widget_for_capture(
-                    app,
-                    widget,
-                    wait_ms=180 if attempt else 100,
+            for frame, delay in (
+                (first_frame, 180 if attempt else 100),
+                (output_path, 80),
+            ):
+                if isinstance(app, QApplication):
+                    settle_widget_for_capture(app, widget, wait_ms=delay)
+                _grab_widget_to_path(widget, frame)
+                _assert_capture_frame_rendered(
+                    widget, frame, logical_name=output_path.name
                 )
-            _grab_widget_to_path(widget, first_frame)
-            _assert_capture_frame_rendered(
-                widget,
-                first_frame,
-                logical_name=output_path.name,
-            )
-            if isinstance(app, QApplication):
-                settle_widget_for_capture(app, widget, wait_ms=80)
-            _grab_widget_to_path(widget, output_path)
-            _assert_capture_frame_rendered(
-                widget,
-                output_path,
-                logical_name=output_path.name,
-            )
             changed_ratio = _assert_consecutive_complete_frames(
-                first_frame,
-                output_path,
+                first_frame, output_path
             )
         except RuntimeError:
             if attempt == 2:
                 raise
-            attempt += 1
-            continue
+        else:
+            break
         finally:
             first_frame.unlink(missing_ok=True)
-        return frame_readiness_payload(
-            changed_pixel_ratio=changed_ratio,
-            required_regions=_required_capture_region_names(widget),
-        )
+    return frame_readiness_payload(
+        changed_pixel_ratio=changed_ratio,
+        required_regions=_required_capture_region_names(widget),
+    )
 
 
 def _assert_capture_frame_rendered(
-    widget: QWidget,
-    output_path: Path,
-    *,
-    logical_name: str | None = None,
+    widget: QWidget, output_path: Path, *, logical_name: str | None = None
 ) -> None:
     """Require one complete frame before it can count toward the two-frame gate."""
-    if is_nearly_black(output_path):
-        raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
-    _assert_step_navigation_rendered(widget, output_path)
-    _assert_main_navigation_rendered(widget, output_path)
-    _assert_right_panels_rendered(widget, output_path)
-    _assert_assistant_dock_rendered(
-        widget,
-        output_path,
-        logical_name=logical_name,
-    )
+    with Image.open(output_path) as frame:
+        if is_nearly_black(frame):
+            raise RuntimeError(f"Screenshot is nearly black: {output_path}.")
+        _assert_step_navigation_rendered(widget, frame)
+        _assert_main_navigation_rendered(widget, frame)
+        _assert_right_panels_rendered(widget, frame)
+        _assert_assistant_dock_rendered(widget, frame, logical_name=logical_name)
+
+
+def _assistant_panel(widget: QWidget) -> QWidget | None:
+    if widget.objectName() == "AssistantPanel":
+        return widget
+    return widget.findChild(QWidget, "AssistantPanel")
 
 
 def _required_capture_region_names(widget: QWidget) -> list[str]:
@@ -1513,11 +1506,7 @@ def _required_capture_region_names(widget: QWidget) -> list[str]:
         regions.append("Main navigation")
     if widget.findChildren(QWidget, "RightPanel"):
         regions.append("Workflow sidebar")
-    panel = (
-        widget
-        if widget.objectName() == "AssistantPanel"
-        else widget.findChild(QWidget, "AssistantPanel")
-    )
+    panel = _assistant_panel(widget)
     if panel is not None:
         regions.extend(
             ["Assistant composer", "Assistant activity", "Assistant feedback"]
@@ -1650,7 +1639,13 @@ def _use_native_window_capture(
     return platform_name.strip().lower() in {"windows", "cocoa"}
 
 
-def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
+def _frame_name(frame: Path | ImageFile) -> str:
+    return frame.name if isinstance(frame, Path) else Path(str(frame.filename)).name
+
+
+def _assert_step_navigation_rendered(
+    widget: QWidget, screenshot: Path | ImageFile
+) -> None:
     """Require the complete Import Review stepper and footer to be painted."""
     step_labels = getattr(widget, "step_labels", [])
     if not isinstance(step_labels, list) or not step_labels:
@@ -1682,30 +1677,39 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
             raise RuntimeError(
                 f"Wizard step navigation has stale label {index}: {label.text()!r}."
             )
-        if actual_label == compact_text and compact_text != full_text:
-            if label.toolTip() != full_title:
-                raise RuntimeError(
-                    f"Wizard compact step {index} does not preserve {full_title!r}."
-                )
+        if actual_label != full_text and label.toolTip() != full_title:
+            raise RuntimeError(
+                f"Wizard compact step {index} does not preserve {full_title!r}."
+            )
 
-    cancel = getattr(widget, "cancel_button", None)
-    next_button = getattr(widget, "next_button", None)
-    apply_button = getattr(widget, "apply_button", None)
-    if (
-        cancel is None
-        or not isinstance(cancel, QAbstractButton)
-        or not cancel.isVisibleTo(widget)
-        or cancel.text() != "Cancel"
-    ):
+    _assert_text_controls_rendered(
+        widget,
+        screenshot,
+        [*step_labels, *_wizard_footer(widget)],
+        surface_name="Import Review controls",
+    )
+
+
+_Control = TypeVar("_Control", bound=QWidget)
+
+
+def _control(owner: QWidget, name: str, kind: type[_Control]) -> _Control | None:
+    value: object = getattr(owner, name, None)
+    return value if isinstance(value, kind) else None
+
+
+def _wizard_footer(widget: QWidget) -> tuple[QLabel, QAbstractButton, QAbstractButton]:
+    cancel = _control(widget, "cancel_button", QAbstractButton)
+    if cancel is None or not cancel.isVisibleTo(widget) or cancel.text() != "Cancel":
         raise RuntimeError(
             "Import Review capture is missing the visible Cancel action."
         )
-    primary_actions: list[QAbstractButton] = []
-    for control in (next_button, apply_button):
-        if isinstance(control, QAbstractButton):
-            primary_button = cast(QAbstractButton, control)
-            if primary_button.isVisibleTo(widget):
-                primary_actions.append(primary_button)
+    primary_actions = [
+        control
+        for name in ("next_button", "apply_button")
+        if (control := _control(widget, name, QAbstractButton)) is not None
+        and control.isVisibleTo(widget)
+    ]
     if len(primary_actions) != 1:
         raise RuntimeError(
             "Import Review capture must show exactly one visible primary action."
@@ -1733,15 +1737,17 @@ def _assert_step_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
         raise RuntimeError(
             "Import Review capture has an invalid or stale primary action."
         )
-    _assert_text_controls_rendered(
-        widget,
-        screenshot,
-        [*step_labels, titles[0], cancel, primary],
-        surface_name="Import Review controls",
-    )
+    return titles[0], cancel, primary
 
 
-def _assert_main_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
+def _visible_compact_selector(widget: QWidget) -> QComboBox | None:
+    combo = _control(widget, "compact_nav_combo", QComboBox)
+    return combo if combo is not None and combo.isVisibleTo(widget) else None
+
+
+def _assert_main_navigation_rendered(
+    widget: QWidget, screenshot: Path | ImageFile
+) -> None:
     """Require every workflow destination or the compact selector to be painted."""
     nav_buttons = getattr(widget, "nav_btns", [])
     if not isinstance(nav_buttons, list) or not nav_buttons:
@@ -1762,13 +1768,12 @@ def _assert_main_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
         for button in nav_buttons
         if isinstance(button, QAbstractButton) and button.isVisibleTo(widget)
     ]
-    compact = getattr(widget, "compact_nav_combo", None)
-    compact_combo = cast(QComboBox, compact) if isinstance(compact, QComboBox) else None
-    compact_visible = (
-        compact_combo.isVisibleTo(widget) if compact_combo is not None else False
-    )
+    compact_combo = _visible_compact_selector(widget)
     if visible_buttons:
-        if len(visible_buttons) != len(MAIN_NAVIGATION_TITLES) or compact_visible:
+        if (
+            len(visible_buttons) != len(MAIN_NAVIGATION_TITLES)
+            or compact_combo is not None
+        ):
             raise RuntimeError(
                 "Main navigation mixes incomplete full and compact controls."
             )
@@ -1779,7 +1784,7 @@ def _assert_main_navigation_rendered(widget: QWidget, screenshot: Path) -> None:
             surface_name="Main navigation",
         )
         return
-    if compact_combo is None or not compact_visible:
+    if compact_combo is None:
         raise RuntimeError("Main navigation has no visible workflow selector.")
     compact_items = tuple(
         compact_combo.itemText(index) for index in range(compact_combo.count())
@@ -1811,19 +1816,22 @@ def _painted_text_span(region: Image.Image) -> int:
 
 
 def _clipped_control_bounds(
-    top_left: QPoint,
+    root: QWidget,
     control: QWidget,
     image: Image.Image,
-    scale_x: float,
-    scale_y: float,
+    probe: QRect | None = None,
 ) -> tuple[int, int, int, int]:
-    left, top, right, bottom = qt_control_bounds(top_left, control, scale_x, scale_y)
+    local = control.rect() if probe is None else probe
+    top_left = control.mapTo(root, local.topLeft())
+    scale_x = image.width / max(root.width(), 1)
+    scale_y = image.height / max(root.height(), 1)
+    left, top, right, bottom = qt_control_bounds(top_left, local, scale_x, scale_y)
     return max(left, 0), max(top, 0), min(right, image.width), min(bottom, image.height)
 
 
 def _assert_text_controls_rendered(
     root: QWidget,
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     controls: Sequence[QWidget],
     *,
     surface_name: str,
@@ -1831,8 +1839,8 @@ def _assert_text_controls_rendered(
     """Verify expected control text through geometry and glyph-pixel span."""
     if not controls:
         raise RuntimeError(f"{surface_name} has no expected visible controls.")
-    with Image.open(screenshot) as captured:
-        grayscale = captured.convert("L")
+    with open_frame(screenshot) as captured:
+        scale_x = captured.width / max(root.width(), 1)
         for control in controls:
             if not isinstance(control, (QAbstractButton, QLabel)):
                 raise RuntimeError(
@@ -1845,71 +1853,32 @@ def _assert_text_controls_rendered(
                 isinstance(control, QToolButton)
                 and control.toolButtonStyle() is Qt.ToolButtonStyle.ToolButtonIconOnly
             ):
-                if control.icon().isNull() or not control.accessibleName().strip():
-                    name = control.objectName() or control.__class__.__name__
-                    raise RuntimeError(
-                        f"{surface_name} icon-only control is not perceivable: {name}."
-                    )
-                contrast = icon_only_control_contrast_evidence(
-                    root,
-                    screenshot,
-                    control,
-                )
-                if not contrast["passed"]:
-                    name = control.objectName() or control.__class__.__name__
-                    raise RuntimeError(
-                        f"{surface_name} icon-only control is not visibly painted: "
-                        f"{name} ({contrast})."
-                    )
+                _check_icon(root, captured, control, surface_name)
                 continue
             text = (
                 control.text().replace("&&", "\0").replace("&", "").replace("\0", "&")
             )
             if not text:
                 raise RuntimeError(f"{surface_name} includes an empty text control.")
-            top_left = control.mapTo(root, QPoint(0, 0))
-            if isinstance(control, QAbstractButton):
-                # Sidebar and action buttons intentionally left-align their text.
-                # Probe the interior text band instead of assuming centered copy.
-                metrics = control.fontMetrics()
-                expected_width = max(metrics.horizontalAdvance(text), 1)
-                expected_height = max(metrics.height(), 1)
-                local_left = 4
-                probe_width = max(control.width() - 8, 1)
-                local_top = max((control.height() - expected_height) // 2 - 3, 0)
-                probes = [
-                    (
-                        QRect(local_left, local_top, probe_width, expected_height + 6),
-                        expected_width,
-                    )
-                ]
-            else:
-                probes = _label_text_line_probes(
-                    control, text, surface_name=surface_name
-                )
-            scale_x = grayscale.width / max(root.width(), 1)
-            scale_y = grayscale.height / max(root.height(), 1)
-            control_bounds = _clipped_control_bounds(
-                top_left, control, grayscale, scale_x, scale_y
+            probes = (
+                _button_text_probes(control, text)
+                if isinstance(control, QAbstractButton)
+                else _label_text_line_probes(control, text, surface_name=surface_name)
             )
+            control_bounds = _clipped_control_bounds(root, control, captured)
             _assert_region_has_no_unpainted_block(
                 captured,
                 control_bounds,
                 surface_name=surface_name,
             )
             for local_probe, expected_width in probes:
-                bounds = _physical_text_probe_bounds(
-                    root=root,
-                    screenshot=grayscale,
-                    top_left=top_left,
-                    local_probe=local_probe,
-                )
+                bounds = _clipped_control_bounds(root, control, captured, local_probe)
                 if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
                     name = control.objectName() or control.__class__.__name__
                     raise RuntimeError(
-                        f"{surface_name} control is outside {screenshot.name}: {name}."
+                        f"{surface_name} control is outside {_frame_name(screenshot)}: {name}."
                     )
-                painted_span = _painted_text_span(grayscale.crop(bounds))
+                painted_span = _painted_text_span(captured.crop(bounds).convert("L"))
                 expected_pixel_width = expected_width * scale_x
                 minimum_span = max(int(expected_pixel_width * 0.55), 3)
                 if painted_span < minimum_span:
@@ -1919,8 +1888,32 @@ def _assert_text_controls_rendered(
                     )
                     raise RuntimeError(
                         f"{surface_name} was not fully rendered in "
-                        f"{screenshot.name}: {name} ({ratio:.1%} text width painted)"
+                        f"{_frame_name(screenshot)}: {name} ({ratio:.1%} text width painted)"
                     )
+
+
+def _check_icon(
+    root: QWidget, screenshot: ImageFile, control: QToolButton, surface_name: str
+) -> None:
+    name = control.objectName() or control.__class__.__name__
+    if control.icon().isNull() or not control.accessibleName().strip():
+        raise RuntimeError(
+            f"{surface_name} icon-only control is not perceivable: {name}."
+        )
+    contrast = icon_only_control_contrast_evidence(root, screenshot, control)
+    if not contrast["passed"]:
+        raise RuntimeError(
+            f"{surface_name} icon-only control is not visibly painted: {name} ({contrast})."
+        )
+
+
+def _button_text_probes(control: QAbstractButton, text: str) -> list[tuple[QRect, int]]:
+    # Sidebar actions may be left-aligned. Measure the full interior band.
+    metrics = control.fontMetrics()
+    height = max(metrics.height(), 1)
+    y = max((control.height() - height) // 2 - 3, 0)
+    band = QRect(4, y, max(control.width() - 8, 1), height + 6)
+    return [(band, max(metrics.horizontalAdvance(text), 1))]
 
 
 def _label_text_line_probes(
@@ -1975,55 +1968,29 @@ def _label_text_line_probes(
             f"needs {required_height}px, has {content_rect.height()}px."
         )
 
-    if vertical_alignment == Qt.AlignmentFlag.AlignBottom:
-        local_y = content_rect.y() + content_rect.height() - required_height
-    elif vertical_alignment == Qt.AlignmentFlag.AlignTop:
-        local_y = content_rect.y()
-    else:
-        local_y = content_rect.y() + (content_rect.height() - required_height) // 2
-
+    vertical_space = content_rect.height() - required_height
+    if vertical_alignment == Qt.AlignmentFlag.AlignTop:
+        vertical_space = 0
+    elif vertical_alignment != Qt.AlignmentFlag.AlignBottom:
+        vertical_space //= 2
+    local_y = content_rect.y() + vertical_space
     probes: list[tuple[QRect, int]] = []
     for text_width, line_height in line_sizes:
-        if horizontal_alignment == Qt.AlignmentFlag.AlignRight:
-            local_x = content_rect.x() + content_rect.width() - text_width
-        elif horizontal_alignment == Qt.AlignmentFlag.AlignHCenter:
-            local_x = content_rect.x() + (content_rect.width() - text_width) // 2
-        else:
-            # QLabel's default horizontal alignment is left when no explicit
-            # horizontal flag is present.
-            local_x = content_rect.x()
+        horizontal_space = content_rect.width() - text_width
+        offset = {
+            Qt.AlignmentFlag.AlignRight: horizontal_space,
+            Qt.AlignmentFlag.AlignHCenter: horizontal_space // 2,
+        }.get(horizontal_alignment, 0)
+        local_x = content_rect.x() + offset
         probe = QRect(local_x - 3, local_y - 3, text_width + 6, line_height + 6)
         probes.append((probe.intersected(content_rect), text_width))
         local_y += line_height
     return probes
 
 
-def _physical_text_probe_bounds(
-    *,
-    root: QWidget,
-    screenshot: Image.Image,
-    top_left: QPoint,
-    local_probe: QRect,
-) -> tuple[int, int, int, int]:
-    scale_x = screenshot.width / max(root.width(), 1)
-    scale_y = screenshot.height / max(root.height(), 1)
-    return (
-        max(round((top_left.x() + local_probe.x()) * scale_x), 0),
-        max(round((top_left.y() + local_probe.y()) * scale_y), 0),
-        min(
-            round((top_left.x() + local_probe.x() + local_probe.width()) * scale_x),
-            screenshot.width,
-        ),
-        min(
-            round((top_left.y() + local_probe.y() + local_probe.height()) * scale_y),
-            screenshot.height,
-        ),
-    )
-
-
 def _assert_combo_text_rendered(
     root: QWidget,
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     control: QComboBox,
     *,
     surface_name: str,
@@ -2031,39 +1998,30 @@ def _assert_combo_text_rendered(
     """Verify a compact selector has nonuniform pixels across its current text."""
     if not control.isVisibleTo(root) or not control.currentText():
         raise RuntimeError(f"{surface_name} is hidden or empty.")
-    with Image.open(screenshot) as captured:
-        grayscale = captured.convert("L")
-        scale_x = grayscale.width / max(root.width(), 1)
-        scale_y = grayscale.height / max(root.height(), 1)
-        expected_width = control.fontMetrics().horizontalAdvance(control.currentText())
-        expected_height = control.fontMetrics().height()
-        top_left = control.mapTo(root, QPoint(0, 0))
+    with open_frame(screenshot) as captured:
+        scale_x = captured.width / max(root.width(), 1)
+        scale_y = captured.height / max(root.height(), 1)
+        metrics = control.fontMetrics()
+        expected_width = metrics.horizontalAdvance(control.currentText())
+        top_left = control.mapTo(root, QPoint())
+        center = top_left.y() + control.height() / 2
+        radius = metrics.height() / 2 + 3
         bounds = (
             max(round((top_left.x() + 8) * scale_x), 0),
-            max(
-                round(
-                    (top_left.y() + (control.height() - expected_height) / 2 - 3)
-                    * scale_y
-                ),
-                0,
-            ),
-            min(round((top_left.x() + 14 + expected_width) * scale_x), grayscale.width),
-            min(
-                round(
-                    (top_left.y() + (control.height() + expected_height) / 2 + 3)
-                    * scale_y
-                ),
-                grayscale.height,
-            ),
+            max(round((center - radius) * scale_y), 0),
+            min(round((top_left.x() + 14 + expected_width) * scale_x), captured.width),
+            min(round((center + radius) * scale_y), captured.height),
         )
-        painted_span = _painted_text_span(grayscale.crop(bounds))
+        painted_span = _painted_text_span(captured.crop(bounds).convert("L"))
         if painted_span < max(int(expected_width * scale_x * 0.55), 3):
             raise RuntimeError(
-                f"{surface_name} was not fully rendered in {screenshot.name}."
+                f"{surface_name} was not fully rendered in {_frame_name(screenshot)}."
             )
 
 
-def _assert_right_panels_rendered(widget: QWidget, screenshot: Path) -> None:
+def _assert_right_panels_rendered(
+    widget: QWidget, screenshot: Path | ImageFile
+) -> None:
     """Require the current workflow sidebar and its visible actions to paint."""
     right_panels = [
         panel
@@ -2073,18 +2031,11 @@ def _assert_right_panels_rendered(widget: QWidget, screenshot: Path) -> None:
     is_main_window_capture = bool(
         getattr(widget, "nav_btns", None) and getattr(widget, "stack", None)
     )
-    compact_navigation = getattr(widget, "compact_nav_combo", None)
-    compact_navigation_combo = (
-        cast(QComboBox, compact_navigation)
-        if isinstance(compact_navigation, QComboBox)
-        else None
-    )
-    compact_layout_active = bool(
-        compact_navigation_combo.isVisibleTo(widget)
-        if compact_navigation_combo is not None
-        else False
-    )
-    if is_main_window_capture and not right_panels and not compact_layout_active:
+    if (
+        is_main_window_capture
+        and not right_panels
+        and _visible_compact_selector(widget) is None
+    ):
         raise RuntimeError("Main product capture is missing its workflow sidebar.")
     if not right_panels:
         return
@@ -2133,80 +2084,75 @@ def _assert_right_panels_rendered(widget: QWidget, screenshot: Path) -> None:
 
 def _assert_assistant_dock_rendered(
     widget: QWidget,
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     *,
     logical_name: str | None = None,
 ) -> None:
     """Require the current assistant composer and Send/Stop action to be painted."""
-    panel = (
-        widget
-        if widget.objectName() == "AssistantPanel"
-        else widget.findChild(QWidget, "AssistantPanel")
-    )
+    panel = _assistant_panel(widget)
     if panel is None:
         if isinstance(widget, QDockWidget):
             raise RuntimeError("Assistant dock capture is missing AssistantPanel.")
         return
-    with Image.open(screenshot) as captured:
-        top_left = panel.mapTo(widget, QPoint(0, 0))
-        scale_x = captured.width / max(widget.width(), 1)
-        scale_y = captured.height / max(widget.height(), 1)
-        panel_bounds = _clipped_control_bounds(
-            top_left, panel, captured, scale_x, scale_y
+    with open_frame(screenshot) as captured:
+        _check_assistant_controls(
+            widget, panel, captured, logical_name or _frame_name(screenshot)
         )
+
+
+def _check_assistant_controls(
+    widget: QWidget, panel: QWidget, screenshot: ImageFile, logical_name: str
+) -> None:
+    panel_bounds = _clipped_control_bounds(widget, panel, screenshot)
     _assert_region_foreground_content(
         screenshot,
         panel_bounds,
         surface_name="Assistant content",
     )
-    title = widget.findChild(QWidget, "AssistantDockTitle")
-    control_panel = panel.findChild(QWidget, "ControlPanel")
-    send_button = getattr(panel, "send_btn", None)
-    input_field = getattr(panel, "input_field", None)
-    if not isinstance(send_button, QAbstractButton) or not isinstance(
-        input_field,
-        QWidget,
-    ):
+    send_button = _control(panel, "send_btn", QAbstractButton)
+    input_field = _control(panel, "input_field", QWidget)
+    if send_button is None or input_field is None:
         raise RuntimeError(
             "Assistant capture is missing its composer or Send/Stop action."
         )
-    if any(
-        hasattr(panel, name)
-        for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
-    ):
+    if has_manual_mode_selector(panel):
         raise RuntimeError("Assistant capture still exposes the legacy mode selector.")
-    is_processing = bool(getattr(panel, "is_processing", False))
-    turn_presentation = getattr(panel, "_turn_presentation", None)
-    phase = getattr(turn_presentation, "phase", None)
-    cancelability = getattr(
-        turn_presentation,
-        "cancelability",
-        ChatTurnCancelability.NONE,
-    )
-    if not is_processing:
-        expected_action = "Send"
-    elif phase is ChatTurnPresentationPhase.WAITING:
-        expected_action = "Waiting"
-    elif cancelability is ChatTurnCancelability.CANCELLABLE:
-        expected_action = "Stop"
-    elif cancelability is ChatTurnCancelability.STOPPING:
-        expected_action = "Stopping"
-    else:
-        expected_action = "Working"
-    if cast(QAbstractButton, send_button).text() != expected_action:
+    expected_action = _assistant_action(panel)
+    if send_button.text() != expected_action:
         raise RuntimeError(
-            f"Assistant capture expected {expected_action}, got "
-            f"{cast(QAbstractButton, send_button).text()!r}."
+            f"Assistant capture expected {expected_action}, got {send_button.text()!r}."
         )
-    paint_controls = [cast(QWidget, send_button)]
+    _assert_text_controls_rendered(
+        widget,
+        screenshot,
+        [send_button, *_suggestion_labels(widget, panel, logical_name)],
+        surface_name="Assistant primary controls",
+    )
+    for control, surface, brightness, ratio in (
+        (widget.findChild(QWidget, "AssistantDockTitle"), "Assistant title", 80, 0.02),
+        (panel.findChild(QWidget, "ControlPanel"), "Assistant composer", 20, 0.85),
+        (send_button, "Assistant Send action", 60, 0.05),
+        (input_field, "Assistant composer input", 20, 0.65),
+    ):
+        if control is input_field and not input_field.isVisibleTo(widget):
+            raise RuntimeError(
+                "Assistant capture is missing its visible composer input."
+            )
+        if control is not None:
+            _assert_painted(widget, screenshot, control, surface, brightness, ratio)
+    for feedback in _assistant_feedback(widget, panel, logical_name):
+        _assert_painted(widget, screenshot, feedback, "Assistant feedback", 35, 0.015)
+
+
+def _suggestion_labels(
+    widget: QWidget, panel: QWidget, logical_name: str
+) -> Iterator[QWidget]:
     suggestion_cards = [
         card
         for card in getattr(panel, "suggestion_prompt_buttons", ())
         if isinstance(card, AssistantSuggestionCard) and card.isVisibleTo(widget)
     ]
-    if (logical_name or screenshot.name) == SCREENSHOT_NAMES[
-        "assistant_empty"
-    ] and not suggestion_cards:
+    if logical_name == SCREENSHOT_NAMES["assistant_empty"] and not suggestion_cards:
         raise RuntimeError(
             "Assistant empty-state capture is missing its visible suggestion cards."
         )
@@ -2220,107 +2166,48 @@ def _assert_assistant_dock_rendered(
             raise RuntimeError(
                 "Assistant suggestion is visible without current action copy."
             )
-        paint_controls.extend((card.title_label, card.subtitle_label))
-    _assert_text_controls_rendered(
-        widget,
-        screenshot,
-        paint_controls,
-        surface_name="Assistant primary controls",
-    )
-    _assert_widget_regions_painted(
-        widget,
-        screenshot,
-        [title] if title is not None else [],
-        surface_name="Assistant title",
-        brightness_threshold=80,
-        minimum_ratio=0.02,
-    )
-    _assert_widget_regions_painted(
-        widget,
-        screenshot,
-        [control_panel] if control_panel is not None else [],
-        surface_name="Assistant composer",
-        brightness_threshold=20,
-        minimum_ratio=0.85,
-    )
-    _assert_widget_regions_painted(
-        widget,
-        screenshot,
-        [send_button] if isinstance(send_button, QWidget) else [],
-        surface_name="Assistant Send action",
-        brightness_threshold=60,
-        minimum_ratio=0.05,
-    )
-    input_field = getattr(panel, "input_field", None)
-    if not isinstance(input_field, QWidget):
-        raise RuntimeError("Assistant capture is missing its visible composer input.")
-    input_widget = cast(QWidget, input_field)
-    if not input_widget.isVisibleTo(widget):
-        raise RuntimeError("Assistant capture is missing its visible composer input.")
-    _assert_widget_regions_painted(
-        widget,
-        screenshot,
-        [input_widget],
-        surface_name="Assistant composer input",
-        brightness_threshold=20,
-        minimum_ratio=0.65,
-    )
-    _assert_assistant_feedback_rendered(
-        widget,
-        panel,
-        screenshot,
-        logical_name=logical_name or screenshot.name,
-    )
+        yield card.title_label
+        yield card.subtitle_label
 
 
-def _assert_assistant_feedback_rendered(
-    root: QWidget,
-    panel: QWidget,
-    screenshot: Path,
-    *,
-    logical_name: str,
-) -> None:
+def _assistant_action(panel: QWidget) -> str:
+    if not getattr(panel, "is_processing", False):
+        return "Send"
+    turn = getattr(panel, "_turn_presentation", None)
+    if getattr(turn, "phase", None) is ChatTurnPresentationPhase.WAITING:
+        return "Waiting"
+    cancelability = getattr(turn, "cancelability", ChatTurnCancelability.NONE)
+    if cancelability is ChatTurnCancelability.CANCELLABLE:
+        return "Stop"
+    if cancelability is ChatTurnCancelability.STOPPING:
+        return "Stopping"
+    return "Working"
+
+
+def _assistant_feedback(
+    root: QWidget, panel: QWidget, logical_name: str
+) -> list[QWidget]:
     """Require the state-specific activity, runtime, error, or result feedback."""
     required_widgets: list[QWidget] = []
-    is_processing = bool(getattr(panel, "is_processing", False))
-    activity = getattr(panel, "turn_activity_widget", None)
-    confirmation_card = getattr(panel, "confirmation_card_widget", None)
-    activity_widget = cast(QWidget, activity) if isinstance(activity, QWidget) else None
-    confirmation_widget = (
-        cast(QWidget, confirmation_card)
-        if isinstance(confirmation_card, QWidget)
-        else None
-    )
-    if is_processing:
-        if activity_widget is not None and activity_widget.isVisibleTo(root):
-            required_widgets.append(activity_widget)
+    if getattr(panel, "is_processing", False):
+        for name in ("turn_activity_widget", "confirmation_card_widget"):
+            widget = _control(panel, name, QWidget)
+            if widget is not None and widget.isVisibleTo(root):
+                required_widgets.append(widget)
+                break
         else:
-            confirmation_visible = (
-                confirmation_widget.isVisibleTo(root)
-                if confirmation_widget is not None
-                else False
+            raise RuntimeError(
+                "Assistant processing capture is missing activity or decision feedback."
             )
-            if confirmation_widget is not None and confirmation_visible:
-                required_widgets.append(confirmation_widget)
-            else:
-                raise RuntimeError(
-                    "Assistant processing capture is missing activity or decision "
-                    "feedback."
-                )
 
     runtime_phase = getattr(getattr(panel, "_runtime_phase", None), "value", "")
-    runtime_state = getattr(panel, "runtime_state_widget", None)
     if runtime_phase in {"idle", "loading", "failed"}:
-        if not isinstance(runtime_state, QWidget):
+        runtime_state = _control(panel, "runtime_state_widget", QWidget)
+        if runtime_state is None or not runtime_state.isVisibleTo(root):
             raise RuntimeError(
                 f"Assistant {runtime_phase} capture is missing runtime feedback."
             )
-        runtime_state_widget = cast(QWidget, runtime_state)
-        if not runtime_state_widget.isVisibleTo(root):
-            raise RuntimeError(
-                f"Assistant {runtime_phase} capture is missing runtime feedback."
-            )
-        required_widgets.append(runtime_state_widget)
+        required_widgets.append(runtime_state)
 
     transcript_names = {
         SCREENSHOT_NAMES["assistant_success"],
@@ -2338,14 +2225,7 @@ def _assert_assistant_feedback_rendered(
             )
         required_widgets.append(bubbles[-1])
 
-    _assert_widget_regions_painted(
-        root,
-        screenshot,
-        required_widgets,
-        surface_name="Assistant feedback",
-        brightness_threshold=35,
-        minimum_ratio=0.015,
-    )
+    return required_widgets
 
 
 def _widget_inside_capture(root: QWidget, control: QWidget) -> bool:
@@ -2354,47 +2234,32 @@ def _widget_inside_capture(root: QWidget, control: QWidget) -> bool:
     return root.rect().contains(top_left) and root.rect().contains(bottom_right)
 
 
-def _assert_widget_regions_painted(
+def _assert_painted(
     root: QWidget,
-    screenshot: Path,
-    controls: list[QWidget],
-    *,
+    frame: ImageFile,
+    control: QWidget,
     surface_name: str,
     brightness_threshold: int,
     minimum_ratio: float,
 ) -> None:
-    if not controls:
+    if not control.isVisible():
         return
-    with Image.open(screenshot) as captured:
-        grayscale = captured.convert("L")
-        scale_x = grayscale.width / max(root.width(), 1)
-        scale_y = grayscale.height / max(root.height(), 1)
-        for control in controls:
-            if not control.isVisible():
-                continue
-            top_left = control.mapTo(root, QPoint(0, 0))
-            bounds = _clipped_control_bounds(
-                top_left, control, grayscale, scale_x, scale_y
-            )
-            _assert_region_has_no_unpainted_block(
-                captured,
-                bounds,
-                surface_name=surface_name,
-            )
-            histogram = grayscale.crop(bounds).histogram()
-            pixel_count = sum(histogram)
-            painted = sum(histogram[brightness_threshold:])
-            if not pixel_count or painted < pixel_count * minimum_ratio:
-                name = control.objectName() or control.__class__.__name__
-                ratio = painted / pixel_count if pixel_count else 0.0
-                raise RuntimeError(
-                    f"{surface_name} was not fully rendered in "
-                    f"{screenshot.name}: {name} ({ratio:.1%} painted)"
-                )
+    bounds = _clipped_control_bounds(root, control, frame)
+    _assert_region_has_no_unpainted_block(frame, bounds, surface_name=surface_name)
+    histogram = frame.crop(bounds).convert("L").histogram()
+    pixel_count = sum(histogram)
+    painted = sum(histogram[brightness_threshold:])
+    if not pixel_count or painted < pixel_count * minimum_ratio:
+        name = control.objectName() or control.__class__.__name__
+        ratio = painted / pixel_count if pixel_count else 0.0
+        raise RuntimeError(
+            f"{surface_name} was not fully rendered in "
+            f"{_frame_name(frame)}: {name} ({ratio:.1%} painted)"
+        )
 
 
 def _assert_region_foreground_content(
-    screenshot: Path,
+    screenshot: Path | ImageFile,
     bounds: tuple[int, int, int, int],
     *,
     surface_name: str,
@@ -2402,7 +2267,7 @@ def _assert_region_foreground_content(
     minimum_component_count: int = 3,
 ) -> None:
     """Reject sparse line noise that does not resemble painted UI content."""
-    with Image.open(screenshot) as captured:
+    with open_frame(screenshot) as captured:
         _assert_region_has_no_unpainted_block(
             captured, bounds, surface_name=surface_name
         )
@@ -2421,13 +2286,13 @@ def _assert_region_foreground_content(
     if foreground_ratio < minimum_foreground_ratio:
         raise RuntimeError(
             f"{surface_name} foreground coverage is too sparse in "
-            f"{screenshot.name}: {foreground_ratio:.2%}."
+            f"{_frame_name(screenshot)}: {foreground_ratio:.2%}."
         )
     row_ratio = foreground.any(axis=1).mean()
     column_ratio = foreground.any(axis=0).mean()
     if row_ratio < 0.08 or column_ratio < 0.12:
         raise RuntimeError(
-            f"{surface_name} glyph paint span is incomplete in {screenshot.name}: "
+            f"{surface_name} glyph paint span is incomplete in {_frame_name(screenshot)}: "
             f"rows={row_ratio:.1%}, columns={column_ratio:.1%}."
         )
 
@@ -2447,19 +2312,31 @@ def _assert_region_foreground_content(
     component_ratio = sum(meaningful) / foreground.size
     if meaningful_components < minimum_component_count or component_ratio < 0.004:
         raise RuntimeError(
-            f"{surface_name} component paint is incomplete in {screenshot.name}: "
+            f"{surface_name} component paint is incomplete in {_frame_name(screenshot)}: "
             f"components={meaningful_components}, coverage={component_ratio:.2%}."
         )
 
 
-def visible_text_snapshot(widget: QWidget) -> list[str]:
-    """Collect user-visible text from common widgets."""
-    texts: list[str] = []
+def visible_widget_snapshot(widget: QWidget) -> dict[str, Any]:
+    """Collect transcript text and button states from the same visible widget tree."""
+    texts: dict[str, None] = {}
+    buttons: list[dict[str, Any]] = []
     for child in widget.findChildren(QWidget):
         if not child.isVisible():
             continue
-        text = ""
-        if isinstance(child, QLabel | QAbstractButton):
+        if isinstance(child, QAbstractButton):
+            text = child.text()
+            label = " ".join((text or child.toolTip() or "").split())
+            if label:
+                buttons.append(
+                    {
+                        "text": label,
+                        "enabled": child.isEnabled(),
+                        "checked": child.isChecked() if child.isCheckable() else None,
+                        "tooltip": " ".join(child.toolTip().split()),
+                    }
+                )
+        elif isinstance(child, QLabel):
             text = child.text()
         elif isinstance(child, QLineEdit):
             text = child.text() or child.placeholderText()
@@ -2467,31 +2344,11 @@ def visible_text_snapshot(widget: QWidget) -> list[str]:
             text = child.currentText()
         elif isinstance(child, QTextBrowser):
             text = child.toPlainText()
-        if text:
-            normalized = " ".join(str(text).split())
-            if normalized and normalized not in texts:
-                texts.append(normalized)
-    return texts[:160]
-
-
-def button_state_snapshot(widget: QWidget) -> list[dict[str, Any]]:
-    """Collect visible button labels and enabled states."""
-    states: list[dict[str, Any]] = []
-    for button in widget.findChildren(QAbstractButton):
-        if not button.isVisible():
+        else:
             continue
-        text = " ".join(str(button.text() or button.toolTip() or "").split())
-        if not text:
-            continue
-        states.append(
-            {
-                "text": text,
-                "enabled": button.isEnabled(),
-                "checked": button.isChecked() if button.isCheckable() else None,
-                "tooltip": " ".join(str(button.toolTip()).split()),
-            }
-        )
-    return states[:120]
+        if text and (normalized := " ".join(text.split())):
+            texts[normalized] = None
+    return {"visible_text": list(texts)[:160], "button_state": buttons[:120]}
 
 
 def compact_state(state: ApplicationStateSnapshot) -> dict[str, Any]:
@@ -2556,9 +2413,12 @@ def build_pass_fail_summary(
     """Validate the artifact against the walkthrough acceptance checklist."""
     failed: list[str] = []
     phase_names = tuple(str(phase.get("phase") or "") for phase in phases)
-    for required in REQUIRED_PHASES:
-        if required not in phase_names:
-            failed.append(f"missing phase: {required}")
+    present = set(phase_names)
+    failed.extend(
+        f"missing phase: {required}"
+        for required in REQUIRED_PHASES
+        if required not in present
+    )
     if phase_names != REQUIRED_PHASES:
         failed.append("phase sequence does not match the canonical ordered tuple")
     phase_screenshots = [phase.get("screenshot") for phase in phases]
@@ -2598,219 +2458,176 @@ def build_pass_fail_summary(
     }
 
 
+_EXPECTED_COMMANDS = {
+    "data_interpretation_apply": ("validation", "applied", "recipe"),
+    "data_interpretation_reload_recipe": (
+        "session_reset",
+        "reload",
+        "validation",
+        "reapply",
+    ),
+    "data_interpretation_reapply_recipe": (
+        "session_reset",
+        "validation",
+        "reapply",
+    ),
+    "preprocessing": ("preprocess",),
+    "epoch_creation": ("epoch", "dataset"),
+    "training_readiness": ("training", "train"),
+    "evaluation_visualization_saliency_readiness": (
+        "evaluate",
+        "visualize",
+        "saliency",
+    ),
+    "visualization_readiness": ("visualize", "saliency"),
+    "reset_new_session_boundary": ("confirmed",),
+    "error_recovery": ("recovery_scan", "recovery_preview"),
+}
+
+
+def _required_command_failures(notes: dict[str, dict[str, Any]]) -> Iterator[str]:
+    for phase, commands in _EXPECTED_COMMANDS.items():
+        if phase not in notes:
+            continue
+        for key in commands:
+            result = notes[phase].get(key)
+            result = result if isinstance(result, dict) else {}
+            if result.get("ok") is not True:
+                command = result.get("command") or key
+                yield f"{phase} command {command} did not succeed"
+
+
+def _review_handoff_failures(notes: dict[str, dict[str, Any]]) -> Iterator[str]:
+    for phase in (
+        "data_interpretation_apply",
+        "data_interpretation_reload_recipe",
+        "data_interpretation_reapply_recipe",
+    ):
+        if phase not in notes:
+            continue
+        row = notes[phase]
+        if phase != "data_interpretation_reload_recipe":
+            handoff = row.get("strict_review_handoff")
+            if not isinstance(handoff, dict):
+                yield f"{phase} is missing strict review handoff evidence"
+            elif not _matches_reviewed_candidate(handoff):
+                yield f"{phase} did not preserve one generation-bound reviewed candidate through validate and apply"
+        if (
+            phase != "data_interpretation_apply"
+            and row.get("fresh_session") != _CLEARED_SESSION
+        ):
+            yield f"{phase} did not record a cleared fresh session before recipe replay"
+
+
+def _matches_reviewed_candidate(handoff: dict[str, Any]) -> bool:
+    candidate = handoff.get("candidate_id")
+    return (
+        bool(candidate)
+        and all(
+            handoff.get(f"{stage}_candidate_id") == candidate
+            for stage in ("validation", "applied")
+        )
+        and all(
+            type(generation) is int and generation > 0
+            for generation in (
+                handoff.get("validation_publication_generation"),
+                handoff.get("apply_publication_generation"),
+            )
+        )
+    )
+
+
+def _reviewed_apply_failure(notes: dict[str, Any]) -> str:
+    validation = notes.get("reviewed_validation")
+    decision = validation.get("decision") if isinstance(validation, dict) else None
+    probe = notes.get("unconfirmed_apply")
+    if decision == "safe":
+        if probe != _SKIPPED_PROBE:
+            return "data_interpretation_apply safe review must record an unexecuted unconfirmed Apply marker"
+    elif decision == "needs_confirmation":
+        if (
+            not _rejected(probe, "confirmation_required")
+            or probe.get("executed") is not True
+        ):
+            return "data_interpretation_apply needs_confirmation review did not preserve the confirmation_required Apply boundary"
+    elif decision == "blocked":
+        return "data_interpretation_apply recorded a blocked reviewed validation instead of stopping before Apply"
+    else:
+        return "data_interpretation_apply is missing a supported reviewed validation decision"
+    return ""
+
+
+def _rejected(result: Any, error: str) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(result, dict)
+        and not result.get("ok")
+        and result.get("error_type") == error
+    )
+
+
 def build_workflow_contract_failures(phases: list[dict[str, Any]]) -> list[str]:
-    """Validate that named happy-path phases changed the real backend state."""
+    """Validate commands, observable state transitions, and deliberate refusals in report order."""
     by_name = {str(phase.get("phase") or ""): phase for phase in phases}
-    failures: list[str] = []
+    notes = {name: row.get("notes") or {} for name, row in by_name.items()}
+    failures = list(_required_command_failures(notes))
 
-    def require_command(phase_name: str, note_name: str) -> None:
-        phase = by_name.get(phase_name)
-        if phase is None:
-            return
-        result = (phase.get("notes") or {}).get(note_name)
-        if not isinstance(result, dict) or result.get("ok") is not True:
-            command_name = (
-                str(result.get("command") or note_name)
-                if isinstance(result, dict)
-                else note_name
-            )
-            failures.append(f"{phase_name} command {command_name} did not succeed")
-
-    def require_state(phase_name: str, path: tuple[str, ...], message: str) -> None:
-        phase = by_name.get(phase_name)
-        if phase is None:
-            return
-        value: Any = phase.get("workflow_state", {})
-        for key in path:
-            value = value.get(key) if isinstance(value, dict) else None
-        if not value:
-            failures.append(f"{phase_name} {message}")
-
-    def require_strict_review_handoff(phase_name: str) -> None:
-        phase = by_name.get(phase_name)
-        if phase is None:
-            return
-        handoff = (phase.get("notes") or {}).get("strict_review_handoff")
-        if not isinstance(handoff, dict):
-            failures.append(f"{phase_name} is missing strict review handoff evidence")
-            return
-        candidate_id = handoff.get("candidate_id")
-        identities_match = bool(candidate_id) and all(
-            handoff.get(field) == candidate_id
-            for field in ("validation_candidate_id", "applied_candidate_id")
-        )
-        generations_valid = all(
-            isinstance(handoff.get(field), int)
-            and not isinstance(handoff.get(field), bool)
-            and handoff[field] > 0
-            for field in (
-                "validation_publication_generation",
-                "apply_publication_generation",
-            )
-        )
-        if not identities_match or not generations_valid:
-            failures.append(
-                f"{phase_name} did not preserve one generation-bound reviewed "
-                "candidate through validate and apply"
-            )
-
-    def require_recipe_replay_fresh_session(phase_name: str) -> None:
-        phase = by_name.get(phase_name)
-        if phase is None:
-            return
-        expected_fresh_session = {
-            "raw_loaded": False,
-            "preprocessed_available": False,
-            "epoch_exists": False,
-            "dataset_available": False,
-            "has_applied_interpretation": False,
-            "has_recipe": False,
-        }
-        fresh_session = (phase.get("notes") or {}).get("fresh_session")
-        if fresh_session != expected_fresh_session:
-            failures.append(
-                f"{phase_name} did not record a cleared fresh session before "
-                "recipe replay"
-            )
-
-    for phase_name, note_names in {
-        "data_interpretation_apply": ("validation", "applied", "recipe"),
-        "data_interpretation_reload_recipe": (
-            "session_reset",
-            "reload",
-            "validation",
-            "reapply",
-        ),
-        "data_interpretation_reapply_recipe": (
-            "session_reset",
-            "validation",
-            "reapply",
-        ),
-        "preprocessing": ("preprocess",),
-        "epoch_creation": ("epoch", "dataset"),
-        "training_readiness": ("training", "train"),
-        "evaluation_visualization_saliency_readiness": (
-            "evaluate",
-            "visualize",
-            "saliency",
-        ),
-        "visualization_readiness": ("visualize", "saliency"),
-        "reset_new_session_boundary": ("confirmed",),
-        "error_recovery": ("recovery_scan", "recovery_preview"),
-    }.items():
-        for note_name in note_names:
-            require_command(phase_name, note_name)
-
-    require_state(
-        "preprocessing",
-        ("preprocessed", "available"),
-        "did not produce preprocessed data",
-    )
-    require_strict_review_handoff("data_interpretation_apply")
-    require_recipe_replay_fresh_session("data_interpretation_reload_recipe")
-    require_strict_review_handoff("data_interpretation_reapply_recipe")
-    require_recipe_replay_fresh_session("data_interpretation_reapply_recipe")
-    require_state("epoch_creation", ("epoch", "exists"), "did not produce epochs")
-    split_phase = by_name.get("epoch_creation", {})
-    dataset = split_phase.get("workflow_state", {}).get("dataset", {})
-    handoff = (split_phase.get("notes") or {}).get("split_handoff")
-    expected_handoff = (
-        _saved_split_handoff(dataset) if isinstance(dataset, dict) else None
-    )
-    if expected_handoff is None or handoff != expected_handoff:
+    if "preprocessing" in notes and not _workflow_state(
+        by_name["preprocessing"], "preprocessed"
+    ).get("available"):
+        failures.append("preprocessing did not produce preprocessed data")
+    failures.extend(_review_handoff_failures(notes))
+    epoch = by_name.get("epoch_creation")
+    if epoch is not None and not _workflow_state(epoch, "epoch").get("exists"):
+        failures.append("epoch_creation did not produce epochs")
+    handoff = _saved_split_handoff(_workflow_state(epoch or {}, "dataset"))
+    if (
+        handoff is None
+        or notes.get("epoch_creation", {}).get("split_handoff") != handoff
+    ):
         failures.append(
             "epoch_creation did not preserve a previewed, saved, unmaterialized split"
         )
-    require_state(
-        "training_readiness",
-        ("dataset", "available"),
-        "did not materialize training datasets at Start Training",
-    )
-    require_state(
-        "training_readiness",
-        ("dataset", "split_materialized"),
-        "did not publish the materialized split after Start Training",
-    )
-    require_state(
-        "training_readiness",
-        ("training", "finished_run_count"),
-        "did not finish a training run",
-    )
-    training_phase = by_name.get("training_readiness")
-    training_wait = (
-        (training_phase.get("notes") or {}).get("training_wait")
-        if training_phase is not None
-        else None
-    )
-    if not isinstance(training_wait, dict) or not bool(training_wait.get("completed")):
-        failures.append("training_readiness did not observe training completion")
-    require_state(
-        "evaluation_visualization_saliency_readiness",
-        ("evaluation", "available"),
-        "did not produce evaluation results",
-    )
-
-    interpretation_phase = by_name.get("data_interpretation_apply")
-    if interpretation_phase is not None:
-        notes = interpretation_phase.get("notes") or {}
-        reviewed_validation = notes.get("reviewed_validation")
-        reviewed_decision = (
-            str(reviewed_validation.get("decision") or "")
-            if isinstance(reviewed_validation, dict)
-            else ""
-        )
-        unconfirmed_apply = notes.get("unconfirmed_apply")
-        if reviewed_decision == "safe":
-            if unconfirmed_apply != {
-                "executed": False,
-                "status": "not_applicable",
-            }:
-                failures.append(
-                    "data_interpretation_apply safe review must record an "
-                    "unexecuted unconfirmed Apply marker"
-                )
-        elif reviewed_decision == "needs_confirmation":
-            if (
-                not isinstance(unconfirmed_apply, dict)
-                or unconfirmed_apply.get("executed") is not True
-                or bool(unconfirmed_apply.get("ok"))
-                or str(unconfirmed_apply.get("error_type") or "")
-                != "confirmation_required"
-            ):
-                failures.append(
-                    "data_interpretation_apply needs_confirmation review did "
-                    "not preserve the confirmation_required Apply boundary"
-                )
-        elif reviewed_decision == "blocked":
-            failures.append(
-                "data_interpretation_apply recorded a blocked reviewed "
-                "validation instead of stopping before Apply"
-            )
-        else:
-            failures.append(
-                "data_interpretation_apply is missing a supported reviewed "
-                "validation decision"
-            )
-
-    intentional_failures = {
-        "reset_new_session_boundary": ("unconfirmed", "confirmation_required"),
-        "error_recovery": ("blocked_preview", "precondition"),
-    }
-    for phase_name, (note_name, expected_error) in intentional_failures.items():
-        phase = by_name.get(phase_name)
-        if phase is None:
-            continue
-        result = (phase.get("notes") or {}).get(note_name)
-        if (
-            not isinstance(result, dict)
-            or bool(result.get("ok"))
-            or str(result.get("error_type") or "") != expected_error
-        ):
-            failures.append(
-                f"{phase_name} did not preserve the expected {expected_error} boundary"
-            )
-
+    failures.extend(_training_failures(by_name.get("training_readiness")))
+    evaluation = "evaluation_visualization_saliency_readiness"
+    if evaluation in notes and not _workflow_state(
+        by_name[evaluation], "evaluation"
+    ).get("available"):
+        failures.append(f"{evaluation} did not produce evaluation results")
+    failures.extend(_boundary_failures(notes))
     return failures
+
+
+def _workflow_state(phase: dict[str, Any], section: str) -> dict[str, Any]:
+    observed = phase.get("workflow_state")
+    value = observed.get(section) if isinstance(observed, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _training_failures(phase: dict[str, Any] | None) -> Iterator[str]:
+    if phase is not None:
+        dataset = _workflow_state(phase, "dataset")
+        if not dataset.get("available"):
+            yield "training_readiness did not materialize training datasets at Start Training"
+        if not dataset.get("split_materialized"):
+            yield "training_readiness did not publish the materialized split after Start Training"
+        if not _workflow_state(phase, "training").get("finished_run_count"):
+            yield "training_readiness did not finish a training run"
+    wait = ((phase or {}).get("notes") or {}).get("training_wait")
+    if not isinstance(wait, dict) or not wait.get("completed"):
+        yield "training_readiness did not observe training completion"
+
+
+def _boundary_failures(notes: dict[str, dict[str, Any]]) -> Iterator[str]:
+    if "data_interpretation_apply" in notes:
+        issue = _reviewed_apply_failure(notes["data_interpretation_apply"])
+        if issue:
+            yield issue
+    for phase, key, error in (
+        ("reset_new_session_boundary", "unconfirmed", "confirmation_required"),
+        ("error_recovery", "blocked_preview", "precondition"),
+    ):
+        if phase in notes and not _rejected(notes[phase].get(key), error):
+            yield f"{phase} did not preserve the expected {error} boundary"
 
 
 def _data_import_visual_evidence_failures(
@@ -2877,13 +2694,10 @@ def _review_ui_observations(
     frame_failure: str,
 ) -> dict[str, Any]:
     forbidden_rows = [
-        {
-            "phase": phase.get("phase"),
-            "offenders": forbidden_visible_text(phase.get("visible_text", [])),
-        }
+        {"phase": phase.get("phase"), "offenders": offenders}
         for phase in phases
+        if (offenders := forbidden_visible_text(phase.get("visible_text", [])))
     ]
-    forbidden_rows = [row for row in forbidden_rows if row["offenders"]]
     all_phases_have_snapshots = bool(phases) and all(
         isinstance(phase.get("visible_text"), list)
         and isinstance(phase.get("button_state"), list)
@@ -3062,16 +2876,12 @@ def forbidden_visible_text(texts: list[str]) -> list[str]:
     for text in texts:
         normalized = str(text)
         lowered = normalized.lower()
-        if lowered.lstrip().startswith("request:"):
-            offenders.append(normalized)
-            continue
-        if any(marker.lower() in lowered for marker in VISIBLE_FORBIDDEN):
-            offenders.append(normalized)
-            continue
-        if VISIBLE_TRACE_TOKEN_PATTERN.search(normalized):
-            offenders.append(normalized)
-            continue
-        if re.search(r"\b(tool|schema|traceback)\b", lowered):
+        if (
+            lowered.lstrip().startswith("request:")
+            or any(marker.lower() in lowered for marker in VISIBLE_FORBIDDEN)
+            or VISIBLE_TRACE_TOKEN_PATTERN.search(normalized)
+            or re.search(r"\b(tool|schema|traceback)\b", lowered)
+        ):
             offenders.append(normalized)
     return offenders
 
@@ -3112,7 +2922,7 @@ def _frame_readiness_failure(
     changed_ratio = evidence.get("max_changed_pixel_ratio")
     if type(changed_ratio) is not int and type(changed_ratio) is not float:
         return f"frame readiness has an invalid pixel ratio: {screenshot_key}"
-    if not 0.0 <= changed_ratio <= 0.12:
+    if not 0.0 <= changed_ratio <= MAX_CHANGED_PIXEL_RATIO:
         return f"frame readiness pixel ratio is out of bounds: {screenshot_key}"
 
     # Walkthrough captures compare consecutive live frames. Reference-image
@@ -3132,18 +2942,16 @@ def _revalidate_full_window_geometry(
     payload: dict[str, Any],
     file_metadata: dict[str, dict[str, Any]],
 ) -> str:
-    phases = {
-        str(phase.get("phase") or ""): phase for phase in payload.get("phases", [])
+    windows = {
+        phase["phase"]: (phase.get("notes") or {}).get("assistant_main_window", {})
+        for phase in payload.get("phases", [])
+        if phase.get("phase") in ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS
     }
     for (
         phase_name,
         screenshot_key,
     ) in ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS.items():
-        phase = phases.get(phase_name, {})
-        notes = phase.get("notes", {}) if isinstance(phase, dict) else {}
-        geometry = (
-            notes.get("assistant_main_window", {}) if isinstance(notes, dict) else {}
-        )
+        geometry = windows.get(phase_name, {})
         if geometry.get("screenshot") != payload["screenshots"].get(screenshot_key):
             return (
                 f"full-window screenshot does not match {screenshot_key}: {phase_name}"
@@ -3169,79 +2977,20 @@ def validate_walkthrough_payload(
     payload: dict[str, Any], *, artifact_dir: Path | None = None
 ) -> tuple[bool, str]:
     """Validate the product artifact and delegate assistant contracts."""
-    if payload.get("status") != "passed":
-        return False, str(payload.get("failure_reason") or "status is not passed")
-    if not shutdown_snapshot_is_clean(payload.get("shutdown_snapshot")):
-        return False, "walkthrough is missing the clean terminal shutdown snapshot"
-    summary = payload.get("pass_fail_summary", {})
-    if not isinstance(summary, dict) or summary.get("passed") is not True:
-        return False, "walkthrough summary did not pass"
-    if summary.get("failed_checks") != []:
-        return False, "walkthrough summary reports failed checks"
-    phases = payload.get("phases")
-    if not isinstance(phases, list) or not all(
-        isinstance(phase, dict) for phase in phases
-    ):
-        return False, "walkthrough phase evidence is malformed"
-    phase_sequence = tuple(phase.get("phase") for phase in phases)
-    if phase_sequence != REQUIRED_PHASES:
-        return False, "walkthrough phase sequence does not match the canonical order"
-    screenshots = payload.get("screenshots")
-    review = payload.get("ui_quality_review")
-    if not isinstance(screenshots, dict) or not isinstance(review, dict):
-        return False, "walkthrough screenshot manifest or ui quality review is missing"
-    run = payload.get("artifact_run")
-    if not isinstance(run, dict):
-        return False, "artifact run manifest is missing"
-    hashes = run.get("screenshot_sha256")
-    if not isinstance(hashes, dict) or set(hashes) != set(screenshots):
-        return False, "screenshot hash manifest is incomplete"
-    if not all(isinstance(path, str) and path for path in screenshots.values()):
-        return False, "screenshot manifest contains an invalid path"
-    if artifact_dir is not None:
-        published_root = artifact_dir.resolve()
-        for path in screenshots.values():
-            if Path(path).resolve().parent != published_root:
-                return False, f"screenshot is outside the published run: {path}"
-    rows = review.get("screenshot_review")
-    if not isinstance(rows, list):
-        return False, "saved screenshot review is missing"
+    failure = _walkthrough_header_failure(payload) or _screenshot_manifest_failure(
+        payload, artifact_dir
+    )
+    if failure:
+        return False, failure
+    screenshots = payload["screenshots"]
+    review = payload["ui_quality_review"]
+    rows = review["screenshot_review"]
     try:
-        frame_failure = _first_frame_readiness_failure(rows)
-        if frame_failure:
-            return False, frame_failure
-        observed_review = _review_ui_observations(phases, rows, frame_failure)
-        if (
-            not observed_review["table_geometry_review"]["passed"]
-            or review.get("table_geometry_review")
-            != observed_review["table_geometry_review"]
-        ):
-            return False, "table geometry review disagrees with the observed tables"
-        for key, value in observed_review.items():
-            if review.get(key) != value:
-                return (
-                    False,
-                    f"ui quality review {key} disagrees with the observed evidence",
-                )
-        observed = build_pass_fail_summary(
-            phases,
-            screenshots,
-            observed_review,
-            resource_notes=payload.get("resource_notes"),
-            screenshot_hashes={path: hashes[key] for key, path in screenshots.items()},
-        )
-        assistant_ok, assistant_reason = validate_assistant_artifact_contract(
-            payload, forbidden_visible_text=forbidden_visible_text
-        )
+        failure = _observed_review_failure(payload, screenshots, review, rows)
     except (AttributeError, KeyError, TypeError, ValueError):
         return False, "walkthrough phase or review evidence is malformed"
-    if observed["failed_checks"]:
-        return False, "; ".join(observed["failed_checks"])
-    if summary != observed:
-        return False, "walkthrough summary disagrees with the observed evidence"
-    if not assistant_ok:
-        return False, assistant_reason
-
+    if failure:
+        return False, failure
     files_ok, files_reason = _validate_published_screenshots(payload, screenshots, rows)
     if not files_ok:
         return False, files_reason
@@ -3251,6 +3000,88 @@ def validate_walkthrough_payload(
     ):
         return False, "claim boundary does not distinguish human acceptance"
     return True, ""
+
+
+def _walkthrough_header_failure(payload: dict[str, Any]) -> str:
+    if payload.get("status") != "passed":
+        return str(payload.get("failure_reason") or "status is not passed")
+    if not shutdown_snapshot_is_clean(payload.get("shutdown_snapshot")):
+        return "walkthrough is missing the clean terminal shutdown snapshot"
+    summary = payload.get("pass_fail_summary", {})
+    if not isinstance(summary, dict) or summary.get("passed") is not True:
+        return "walkthrough summary did not pass"
+    if summary.get("failed_checks") != []:
+        return "walkthrough summary reports failed checks"
+    phases = payload.get("phases")
+    if not isinstance(phases, list) or not all(
+        isinstance(phase, dict) for phase in phases
+    ):
+        return "walkthrough phase evidence is malformed"
+    phase_sequence = tuple(phase.get("phase") for phase in phases)
+    if phase_sequence != REQUIRED_PHASES:
+        return "walkthrough phase sequence does not match the canonical order"
+    return ""
+
+
+def _screenshot_manifest_failure(
+    payload: dict[str, Any], artifact_dir: Path | None
+) -> str:
+    screenshots = payload.get("screenshots")
+    review = payload.get("ui_quality_review")
+    if not isinstance(screenshots, dict) or not isinstance(review, dict):
+        return "walkthrough screenshot manifest or ui quality review is missing"
+    run = payload.get("artifact_run")
+    if not isinstance(run, dict):
+        return "artifact run manifest is missing"
+    hashes = run.get("screenshot_sha256")
+    if not isinstance(hashes, dict) or set(hashes) != set(screenshots):
+        return "screenshot hash manifest is incomplete"
+    if not all(isinstance(path, str) and path for path in screenshots.values()):
+        return "screenshot manifest contains an invalid path"
+    if artifact_dir is not None:
+        published_root = artifact_dir.resolve()
+        for path in screenshots.values():
+            if Path(path).resolve().parent != published_root:
+                return f"screenshot is outside the published run: {path}"
+    rows = review.get("screenshot_review")
+    if not isinstance(rows, list):
+        return "saved screenshot review is missing"
+    return ""
+
+
+def _observed_review_failure(
+    payload: dict[str, Any],
+    screenshots: dict[str, str],
+    review: dict[str, Any],
+    rows: list[dict[str, Any]],
+) -> str:
+    frame_failure = _first_frame_readiness_failure(rows)
+    if frame_failure:
+        return frame_failure
+    phases = payload["phases"]
+    observed_review = _review_ui_observations(phases, rows, frame_failure)
+    tables = observed_review["table_geometry_review"]
+    if not tables["passed"] or review.get("table_geometry_review") != tables:
+        return "table geometry review disagrees with the observed tables"
+    for key, value in observed_review.items():
+        if review.get(key) != value:
+            return f"ui quality review {key} disagrees with the observed evidence"
+    hashes = payload["artifact_run"]["screenshot_sha256"]
+    summary = build_pass_fail_summary(
+        phases,
+        screenshots,
+        observed_review,
+        resource_notes=payload.get("resource_notes"),
+        screenshot_hashes={path: hashes[key] for key, path in screenshots.items()},
+    )
+    assistant_ok, assistant_reason = validate_assistant_artifact_contract(
+        payload, forbidden_visible_text=forbidden_visible_text
+    )
+    if summary["failed_checks"]:
+        return "; ".join(summary["failed_checks"])
+    if payload["pass_fail_summary"] != summary:
+        return "walkthrough summary disagrees with the observed evidence"
+    return "" if assistant_ok else assistant_reason
 
 
 def _validate_published_screenshots(

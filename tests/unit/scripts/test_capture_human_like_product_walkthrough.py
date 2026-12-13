@@ -61,7 +61,7 @@ from scripts.validation.capture_human_like_product_walkthrough import (
     publish_artifact_run,
     render_markdown,
     settle_window_geometry_for_capture,
-    visible_text_snapshot,
+    visible_widget_snapshot,
 )
 from scripts.validation.human_like_walkthrough.capture import (
     isolated_assistant_settings,
@@ -1960,7 +1960,9 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
 
     complete = tmp_path / SCREENSHOT_NAMES["assistant_empty"]
     assert panel.grab().save(str(complete))
-    _assert_assistant_dock_rendered(panel, complete)
+    with patch.object(Image, "open", wraps=Image.open) as decoded:
+        walkthrough_module._assert_capture_frame_rendered(panel, complete)
+    decoded.assert_called_once_with(complete)
 
     blank = tmp_path / "assistant-loading-controls-blank.png"
     Image.new("RGB", (panel.width(), panel.height()), "#1e1e1e").save(blank)
@@ -2393,7 +2395,7 @@ def test_forbidden_visible_text_flags_raw_tool_syntax() -> None:
     assert "Saved choices:metadata_overrides" in offenders
 
 
-def test_visible_text_snapshot_includes_chat_bubble_text(qtbot) -> None:
+def test_visible_widget_snapshot_collects_chat_and_button_state(qtbot) -> None:
     widget = QWidget()
     qtbot.addWidget(widget)
     layout = QVBoxLayout(widget)
@@ -2402,9 +2404,24 @@ def test_visible_text_snapshot_includes_chat_bubble_text(qtbot) -> None:
         "Choose a file, folder, BIDS root, or saved recipe before I can scan it."
     )
     layout.addWidget(bubble_text)
+    action = QPushButton()
+    action.setToolTip("Show   history")
+    action.setCheckable(True)
+    action.setChecked(True)
+    layout.addWidget(action)
     widget.show()
 
-    texts = visible_text_snapshot(widget)
+    snapshot = visible_widget_snapshot(widget)
+    assert snapshot["button_state"] == [
+        {
+            "text": "Show history",
+            "enabled": True,
+            "checked": True,
+            "tooltip": "Show history",
+        }
+    ]
+    texts = snapshot["visible_text"]
+    assert "Show history" not in texts
 
     assert (
         "Choose a file, folder, BIDS root, or saved recipe before I can scan it."

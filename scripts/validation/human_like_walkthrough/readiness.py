@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 from PIL.ImageFile import ImageFile
+
+MAX_CHANGED_PIXEL_RATIO = 0.12
+
+
+@contextmanager
+def open_frame(source: Path | ImageFile) -> Iterator[ImageFile]:
+    """Borrow a decoded frame for nested probes, or open one for standalone checks."""
+    if isinstance(source, Path):
+        with Image.open(source) as image:
+            yield image
+    else:
+        yield source
 
 
 def _frame_is_nonblank(image: Image.Image) -> bool:
@@ -17,9 +30,9 @@ def _frame_is_nonblank(image: Image.Image) -> bool:
     return visible_ratio >= 0.001 and contrast >= 2.0
 
 
-def is_nearly_black(path: Path) -> bool:
+def is_nearly_black(path: Path | ImageFile) -> bool:
     """Check visible content in a freshly captured walkthrough frame."""
-    with Image.open(path) as image:
+    with open_frame(path) as image:
         return not _frame_is_nonblank(image)
 
 
@@ -34,15 +47,13 @@ def _capture_region(
     screenshot: Path | ImageFile, bounds: tuple[int, int, int, int]
 ) -> tuple[Image.Image, tuple[int, int, int, int], str]:
     """Reuse the same decoded frame across all control probes in a capture."""
-    if isinstance(screenshot, Path):
-        with Image.open(screenshot) as frame:
-            return _capture_region(frame, bounds)
-    clipped = _clamped_bounds(screenshot.size, bounds)
-    return (
-        screenshot.crop(clipped).convert("RGB"),
-        clipped,
-        Path(str(screenshot.filename)).name,
-    )
+    with open_frame(screenshot) as frame:
+        clipped = _clamped_bounds(frame.size, bounds)
+        return (
+            frame.crop(clipped).convert("RGB"),
+            clipped,
+            Path(str(frame.filename)).name,
+        )
 
 
 def assert_region_has_no_unpainted_block(
@@ -74,7 +85,7 @@ def assert_consecutive_complete_frames(
     first: Path,
     second: Path,
     *,
-    max_changed_pixel_ratio: float = 0.12,
+    max_changed_pixel_ratio: float = MAX_CHANGED_PIXEL_RATIO,
     difference_threshold: int = 18,
 ) -> float:
     """Require two complete captures to settle without a large repaint transition."""
