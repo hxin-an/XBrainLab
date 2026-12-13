@@ -75,6 +75,39 @@ def test_active_worker_deletion_observes_real_delayed_or_stopped_heartbeat(
         assert observed_ticks == []
 
 
+@pytest.mark.parametrize("worker_kind", ["engine", "probe"])
+def test_deleted_view_rejects_a_late_finished_callback(qapp, monkeypatch, worker_kind):
+    from PyQt6 import sip
+
+    delete = stress.Saliency3DPlotWidget.deleteLater
+    deliveries = []
+
+    def delete_with_unguarded_finish(view):
+        worker = (
+            view._engine_worker
+            if worker_kind == "engine"
+            else view._runtime_probe_worker
+        )
+
+        def deliver():
+            deliveries.append(sip.isdeleted(view))
+            view._on_worker_finished(worker)
+
+        # Only finished bypasses the live receiver guard. Result and error are untouched.
+        worker.signals.finished.connect(deliver)
+        delete(view)
+
+    monkeypatch.setattr(
+        stress.Saliency3DPlotWidget, "deleteLater", delete_with_unguarded_finish
+    )
+    safe, late_callbacks, _ = stress._exercise_one_active_3d_worker_deletion(
+        app=qapp, worker_kind=worker_kind
+    )
+    assert deliveries == [True]
+    assert late_callbacks == 1
+    assert not safe
+
+
 def test_stress_failure_returns_nonzero(monkeypatch, tmp_path):
     source = tmp_path / "recording.gdf"
     source.touch()

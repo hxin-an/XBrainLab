@@ -1258,7 +1258,12 @@ def test_docked_widget_capture_falls_back_when_composed_grab_is_null(capture_doc
     assert capture_dock("#d34dba") == QColor("#d34dba").getRgb()[:3]
 
 
-def test_data_import_visual_evidence_requires_distinct_expected_steps(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "duplicate,wrong_step", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_data_import_visual_evidence_checks_pixels_and_step_independently(
+    tmp_path, duplicate, wrong_step
+):
     expected = {
         "data_source_selection": "Choose EEG Data",
         "data_interpretation_scan_result": "Load Labels",
@@ -1278,31 +1283,25 @@ def test_data_import_visual_evidence_requires_distinct_expected_steps(tmp_path) 
             }
         )
 
-    assert _data_import_visual_evidence_failures(phases) == []
-
-
-def test_data_import_visual_evidence_rejects_duplicate_or_wrong_step(tmp_path) -> None:
-    preview = tmp_path / "preview.png"
-    review = tmp_path / "review.png"
-    preview.write_bytes(b"same-image")
-    review.write_bytes(b"same-image")
-    phases = [
-        {
-            "phase": "data_source_selection",
-            "screenshot": str(preview),
-            "notes": {"active_step": "Choose EEG Data"},
-        },
-        {
-            "phase": "data_interpretation_review_and_import",
-            "screenshot": str(review),
-            "notes": {"active_step": "Match Labels"},
-        },
-    ]
+    # Keep distinct filenames even when an earlier frame was accidentally reused.
+    if duplicate:
+        Path(phases[-1]["screenshot"]).write_bytes(
+            Path(phases[0]["screenshot"]).read_bytes()
+        )
+    if wrong_step:
+        phases[-1]["notes"]["active_step"] = "Match Labels"
+    if duplicate and wrong_step:
+        phases = [phases[0], phases[-1]]
 
     failures = _data_import_visual_evidence_failures(phases)
-
-    assert any("expected Review and Import" in failure for failure in failures)
-    assert "Data Import walkthrough step screenshots are duplicated" in failures
+    assert len(failures) == int(duplicate) + int(wrong_step)
+    assert (
+        any("expected Review and Import" in failure for failure in failures)
+        == wrong_step
+    )
+    assert (
+        "Data Import walkthrough step screenshots are duplicated" in failures
+    ) == duplicate
 
 
 @pytest.fixture
@@ -2655,23 +2654,30 @@ def _pool_notes(
 
 
 @pytest.mark.parametrize(
-    ("thread_name", "wait_channel"),
+    ("thread_name", "wait_channel", "active", "count", "accepted"),
     [
-        ("Thread (pooled)", "futex_do_wait"),
-        ("Thread (pooled)", "futex_wait_queue"),
-        ("python3.11", "futex_wait_queue"),
+        ("Thread (pooled)", "futex_do_wait", 0, 6, True),
+        ("Thread (pooled)", "futex_wait_queue", 0, 6, True),
+        ("python3.11", "futex_wait_queue", 0, 6, True),
+        ("Thread (pooled)", "do_sys_poll", 0, 6, False),
+        ("python", "0", 0, 6, False),
+        ("Thread (pooled)", "futex_do_wait", 1, 6, False),
+        ("native-worker", "futex_do_wait", 0, 6, False),
+        ("python-worker", "futex_do_wait", 0, 6, False),
+        ("Thread (pooled)", "futex_do_wait", 0, 17, False),
     ],
 )
-def test_resource_smoke_accepts_ci_observed_linux_dormant_qt_pool(
-    thread_name, wait_channel
-) -> None:
-    summary = build_resource_smoke_summary(
-        _pool_notes(thread_name=thread_name, wait_channel=wait_channel)
+def test_linux_dormant_qt_pool_requires_recognized_idle_threads_within_cap(
+    thread_name, wait_channel, active, count, accepted
+):
+    notes = _pool_notes(
+        count, thread_name=thread_name, wait_channel=wait_channel, active=active
     )
-
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == [21, 22, 23, 24, 25, 26]
-    assert summary["unexpected_extra_os_thread_ids"] == []
+    summary = build_resource_smoke_summary(notes)
+    ids = list(range(21, 21 + count))
+    assert summary["passed"] is accepted
+    assert summary["persistent_runtime_os_thread_ids"] == (ids if accepted else [])
+    assert summary["unexpected_extra_os_thread_ids"] == ([] if accepted else ids)
     assert summary["linux_dormant_qt_thread_limit"] == 16
 
 
@@ -2728,42 +2734,6 @@ def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
         release.set()
         worker.join(3)
         assert not worker.is_alive()
-
-
-@pytest.mark.parametrize(
-    ("wait_channel", "qt_active_threads", "thread_name"),
-    [
-        ("do_sys_poll", 0, "Thread (pooled)"),
-        ("0", 0, "python"),
-        ("futex_do_wait", 1, "Thread (pooled)"),
-        ("futex_do_wait", 0, "native-worker"),
-        ("futex_do_wait", 0, "python-worker"),
-    ],
-)
-def test_resource_smoke_rejects_unproven_linux_qt_pool_threads(
-    wait_channel: str,
-    qt_active_threads: int,
-    thread_name: str,
-) -> None:
-    summary = build_resource_smoke_summary(
-        _pool_notes(
-            wait_channel=wait_channel,
-            active=qt_active_threads,
-            thread_name=thread_name,
-        )
-    )
-
-    assert summary["passed"] is False
-    assert summary["persistent_runtime_os_thread_ids"] == []
-    assert summary["unexpected_extra_os_thread_ids"] == [21, 22, 23, 24, 25, 26]
-
-
-def test_resource_smoke_rejects_linux_dormant_qt_pool_above_cap() -> None:
-    summary = build_resource_smoke_summary(_pool_notes(extra_count=17))
-
-    assert summary["passed"] is False
-    assert summary["persistent_runtime_os_thread_ids"] == []
-    assert summary["unexpected_extra_os_thread_ids"] == list(range(21, 38))
 
 
 @pytest.mark.parametrize("blank_records", [False, True], ids=["absent", "blank"])

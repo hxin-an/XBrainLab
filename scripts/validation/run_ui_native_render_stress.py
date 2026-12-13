@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -68,9 +69,11 @@ from XBrainLab.backend.application import (
     SaliencyRunIdentity,
     ScanSourceCommand,
     ValidateInterpretationCommand,
+    VisualizeCommand,
     build_capability_policy,
     get_application_service,
 )
+from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationSnapshot,
     OwnedWorkKind,
@@ -83,6 +86,7 @@ from XBrainLab.backend.application.saliency_render_work import (
 )
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
+    PreparedCommandBoundary,
     SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
@@ -242,14 +246,21 @@ class _StressSaliencyFixture:
 
     def execute(
         self,
-        command: Any,
+        command: Command,
         *,
         expected_publication_generation: int | None = None,
+        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
+        operation_id: str | None = None,
     ) -> CommandResult:
-        del expected_publication_generation
-        command_name = getattr(getattr(command, "name", None), "value", "stress")
+        if (
+            not isinstance(command, VisualizeCommand)
+            or expected_publication_generation != self._publication.generation
+            or reviewed_preprocess_boundary is not None
+            or operation_id is not None
+        ):
+            raise RuntimeError("Native stress expected a current visualization query.")
         return CommandResult.success_result(
-            command_name=str(command_name),
+            command_name=command.name.value,
             message="Native saliency publication fixture ready.",
             state=self._publication.state,
             changed_state=ChangedState(),
@@ -616,31 +627,28 @@ def _exercise_one_active_3d_worker_deletion(
     view.show()
     _pump_events(app, 4)
     view_ref = weakref.ref(view)
-    view_any = cast(Any, view)
 
     def record_late_callback(*_args, **_kwargs) -> None:
         receiver = view_ref()
         if receiver is not None and sip.isdeleted(receiver):
             late_callbacks.append(worker_kind)
 
+    def controlled_worker(*_args, **_kwargs):
+        started.set()
+        if not release.wait(timeout=5.0):
+            raise RuntimeError(f"Active 3D {worker_kind} stress release timed out.")
+        return (object(), 1) if worker_kind == "engine" else (True, "")
+
+    view._on_worker_finished = record_late_callback
     if worker_kind == "engine":
-
-        def controlled_engine(*_args, **_kwargs):
-            started.set()
-            if not release.wait(timeout=5.0):
-                raise RuntimeError("Active 3D engine stress release timed out.")
-            return object(), 1
-
-        original_prepare_engine = Saliency3D.__dict__["prepare_engine"]
-        saliency_3d_class = cast(Any, Saliency3D)
-        saliency_3d_class.prepare_engine = staticmethod(controlled_engine)
-        view_any._on_3d_engine_ready = record_late_callback
-        view_any._on_3d_engine_error = record_late_callback
-        view_any._on_engine_worker_finished = record_late_callback
+        view._on_3d_engine_ready = record_late_callback
+        view._on_3d_engine_error = record_late_callback
         publication = _native_stress_render_publication(101)
         request_id = view._invalidate_async_requests()
         view._current_publication_generation = publication.generation
-        try:
+        with patch.object(
+            Saliency3D, "prepare_engine", staticmethod(controlled_worker)
+        ):
             view._start_3d_engine_worker(
                 publication.data,
                 "left",
@@ -649,22 +657,12 @@ def _exercise_one_active_3d_worker_deletion(
                 request_id=request_id,
                 publication_generation=publication.generation,
             )
-        finally:
-            saliency_3d_class.prepare_engine = original_prepare_engine
     elif worker_kind == "probe":
-
-        def controlled_probe() -> tuple[bool, str]:
-            started.set()
-            if not release.wait(timeout=5.0):
-                raise RuntimeError("Active 3D probe stress release timed out.")
-            return True, ""
-
-        view_any._probe_interactive_3d_runtime = controlled_probe
-        view_any._on_interactive_3d_runtime_probe_result = record_late_callback
-        view_any._on_interactive_3d_runtime_probe_error = record_late_callback
-        view_any._on_runtime_probe_worker_finished = record_late_callback
+        view._on_interactive_3d_runtime_probe_result = record_late_callback
+        view._on_interactive_3d_runtime_probe_error = record_late_callback
         publication = _native_stress_render_publication(102)
-        view._start_interactive_3d_runtime_probe(publication, False)
+        with patch.object(view, "_probe_interactive_3d_runtime", controlled_worker):
+            view._start_interactive_3d_runtime_probe(publication, False)
     else:
         heartbeat.stop()
         raise ValueError(f"Unsupported active 3D worker kind: {worker_kind}")

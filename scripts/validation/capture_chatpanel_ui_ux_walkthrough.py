@@ -54,7 +54,6 @@ from PyQt6.QtWidgets import (
     QApplication,
     QDockWidget,
     QLabel,
-    QMainWindow,
     QWidget,
 )
 
@@ -745,13 +744,10 @@ def _settle_layout(app: QApplication, widget: QWidget) -> None:
 
 
 def _layout_bubbles(panel: ChatPanel) -> list[MessageBubble]:
-    layout = panel.transcript_view.content_layout
     return [
         bubble
-        for index in range(layout.count())
-        if (item := layout.itemAt(index)) is not None
-        and isinstance(bubble := item.widget(), MessageBubble)
-        and bubble.isVisible()
+        for bubble in panel.transcript_view.message_bubbles()
+        if bubble.isVisible()
     ]
 
 
@@ -1140,10 +1136,7 @@ def _first_paint_panel_state(panel: ChatPanel, *, surface: str) -> dict[str, Any
         "runtime_phase": str(
             getattr(getattr(panel, "_runtime_phase", None), "value", "")
         ),
-        "manual_mode_selector_present": any(
-            hasattr(panel, name)
-            for name in ("mode_selector_widget", "ask_mode_btn", "workflow_mode_btn")
-        ),
+        "manual_mode_selector_present": human_evidence.has_manual_mode_selector(panel),
         "composer_enabled": panel.input_field.isEnabled(),
         "send_enabled": panel.send_btn.isEnabled(),
         "text_overflow": human_evidence._assistant_text_overflow(panel),
@@ -1311,14 +1304,11 @@ def _metric_tab_checks(transition: dict[str, Any]) -> dict[str, bool]:
     }
 
 
-def _set_dock_panel_width(
-    app: QApplication,
-    window: QMainWindow,
-    dock: QDockWidget,
-    panel: ChatPanel,
-    target_width: int,
+def _restore_standard_dock_width(
+    app: QApplication, window: MainWindow, dock: QDockWidget, panel: ChatPanel
 ) -> None:
-    """Resize a real dock until its ChatPanel content width is exactly target."""
+    """Restore the standard content width after changing the window or transcript."""
+    target_width = MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH
     for _ in range(8):
         current = panel.width()
         if current == target_width:
@@ -1684,13 +1674,7 @@ def _capture_main_window_dock_walkthrough(
     # dock width and the child panel remains responsive to that live geometry.
     window.resize(1180, 760)
     _settle_layout(app, window)
-    _set_dock_panel_width(
-        app,
-        window,
-        dock,
-        panel,
-        MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH,
-    )
+    _restore_standard_dock_width(app, window, dock, panel)
     window._materialize_panel(1)
     if not window.switch_page(1):
         raise RuntimeError("Could not activate the prepared preprocessing panel.")
@@ -1791,13 +1775,7 @@ def _capture_main_window_dock_walkthrough(
     }
     screens.append(record("command_running"))
 
-    _set_dock_panel_width(
-        app,
-        window,
-        dock,
-        panel,
-        MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH,
-    )
+    _restore_standard_dock_width(app, window, dock, panel)
     assistant_viewport = panel.transcript_view.viewport()
     if assistant_viewport is None:
         raise RuntimeError("Real assistant dock viewport is unavailable.")
