@@ -9,6 +9,18 @@
 研究封存、本機設定與共用環境不動。小提交獨立回退，保留切片複雜度審查。
 使用者指定新 subagent 採 `gpt-6.3-astra`。不新增管理平台，不藉縮碼降低 gate。
 
+## 交付排程與紀錄的替代方案
+
+從 `3523b553` 保留完整交付 CLI、來源與產物驗證、敏感路徑遮蔽、重跑失效及儀表板撤回。
+將兩份命令清單與依位置替換版本的邏輯收為單一登記表。執行器依登記表排序和分組，記錄器直接取得命令。
+移除無專案使用者的獨立記錄 CLI、呼叫者重傳命令及指定任意驗證子集的路徑。三個腳本從 2,628 行減至
+2,188 行。保留前置與平行階段，否則資料工作可能早於必要 CI 驗證，或在任一組失敗時誤發成功摘要。
+
+兩個 profile 的 41 項登記內容及各自 39 項的分組順序相同。改前後各以替代命令測 84 個排程情境，
+包括逐項失敗、跨組同時失敗與最後驗證失敗。另以真實 Git 暫存庫和子程序檢查記錄、重跑與拒絕混入另一版的結果。
+非作者指出原測試少了禁止空命令冒充成功的斷言，補回並擴充雙向混用測試後覆核通過。
+前版 Linux 全套在 8 個專項選取範圍有 31 個略過，尚不能以全套結果取代專項。試驗未執行實際模型與資料交付。
+
 ## 目前要解決的設計問題
 
 第 2 階段從 `182f1710` 重開。舊版填零後仍移除了 5,602 行腳本。誤判來自兩處。
@@ -47,7 +59,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 ## 清理結案核對
 
 目前為 **checkpoint**。從第一個未結階段接續，本表是唯一進度來源。
-覆核版本 352ad78c79b2bb0686911c3fc85ef3f757365970
+覆核版本 29c0a7300ffa1a4d8c24a05a61607cf092e5a656
 每項填一個責任位置與一個對應測試（路徑:行號），具體說明比較方案及驗證結果。
 作者與非作者覆核者分列。未知保留問號。最終以排除本計畫的最後提交為覆核版本。
 
@@ -55,7 +67,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | --- | --- | ---: | --- | --- | --- | --- |
 | 0 | 整理 Harness、Skills、Workflow，消除造成保守施工的規則衝突 | 0 | scripts/dev/audit_agent_guidance.py:312 以單一順序表取代七包整體勾選，允許整段替換，分別檢查實作與測試引用 | tests/unit/scripts/test_audit_agent_guidance.py:86 重現自審截字、自引及空行誤判，修正後含 CI 選路 53 項通過。證據語意由人員覆核 | root | 通過 phase0_counterreview |
 | 1 | 重新核對我們討論過的目標架構、資料所有權與模組介面 | 0 | docs/architecture/README.md:20 區分共用提交、版本發布與進度通知，保留領域純函式，列出逆向依賴及關閉耦合 | tests/unit/test_architecture_compliance.py:102 Session、動態讀寫三例先失敗，修正後連同現有產品掃描 31 項通過 | root | 通過 phase1_boundaries |
-| 2 | 開發腳本、CI、安裝、工具鏈重構 | 1 | scripts/validation/run_public_cross_source_training_smoke.py:291 合併兩套公開資料訓練流程，保留獨立的切分與訓練判定。精簡擷取與報告讀回，尚待核對整組交付的重複工作。 | tests/unit/scripts/test_capture_visualization_render_walkthrough.py:736 以真實離屏訓練產物取代手製成功紀錄，測試重複畫面及損壞資料。Windows、Linux 各 269 項通過。新增首對失敗反例後兩平台各重驗 40 項。四來源 JSON 與改前相同。 | root | pilot_counterdesign 僅通過試驗，整階段未決 |
+| 2 | 開發腳本、CI、安裝、工具鏈重構 | 1 | scripts/dev/run_handoff_validation_manifest.py:37 合併排程與版本登記，移除獨立記錄 CLI。待核對其餘驗證腳本的重複工作。 | tests/unit/scripts/test_run_handoff_validation_manifest.py:127 前置失敗阻止平行工作，平行組完成後才可發布。Windows 八檔 146 過、2 項 POSIX 限定，補測後重驗兩檔 69 過、2 項 POSIX 限定。 | root、handoff_recording | handoff_challenge 僅通過排程與記錄，整階段未決 |
 | 3 | Study、ApplicationService、Command、Query、狀態發布重構 | 0 | XBrainLab/backend/study.py:54 版本序列由 Study 持有，服務仍決定何時發布。離開再載入後舊批准不再命中新資料。服務共用命令完成與回復、BIDS 失敗後重試 | tests/integration/backend/test_python_session.py:99 重現跨錄製重設，重建後版本 4→9，拒絕過期與重複回覆。前次 phase3_review 1478 項通過、2 檔案系統限制略過，本次 79、獨立 324 通過 | root | 通過 phase8_review |
 | 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
 | 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 0 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:232 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
@@ -106,9 +118,9 @@ python -m scripts.validation.run_public_cross_source_training_smoke --strict --f
 
 ## 尚未達成的目標
 
-本輪 Python 淨減 33,478 行，其中產品 9,877、測試 16,948、腳本 6,653。
-腳本從 88 檔減至 79 檔，獨立執行入口從 46 個減至 39 個。試驗增加一個共用清單模組，沒有減少執行入口。
-以 520,988 行為基準，最低目標淨減 104,198 行，尚差 70,720 行。前面各階段的零只適用於當時審過的範圍。
+本輪 Python 淨減 34,140 行，其中產品 9,877、測試 17,170、腳本 7,093。
+腳本從 88 檔減至 79 檔，含 `if __name__ == "__main__"` 的 Python 腳本從 44 檔減至 37 檔。
+以 520,988 行為基準，最低目標淨減 104,198 行，尚差 70,058 行。前面各階段的零只適用於當時審過的範圍。
 本次重查沒有重做全產品覆核。案例中的 3D 互動輸入仍為模擬，原生操作須另驗。
 最終需核對同版 CI、134 個必要匯入案例、原生桌面與模型。Windows 走查須區分限制 CPU、
 停用 CUDA 與 CUDA 可見時的執行緒證據。舊版結果不能替代本版。
