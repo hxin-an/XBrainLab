@@ -9,6 +9,12 @@ from tests.architecture_compliance import _check_file, check_architecture
     ("file", "source", "reason"),
     [
         ("backend/dataset/new.py", "from ... import llm as model", "headless code"),
+        ("ui/main_window.py", "getattr(worker, 'engine', None)", "Assistant runtime"),
+        (
+            "ui/main_window.py",
+            "getattr(controller, '_rag_lifecycle', None)",
+            "Assistant runtime",
+        ),
         ("backend/new.py", "import_module('XBrainLab.ui.dialogs')", "headless code"),
         ("backend/new.py", "from unittest import mock", "test code"),
         (

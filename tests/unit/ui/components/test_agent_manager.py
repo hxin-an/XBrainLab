@@ -237,12 +237,7 @@ class _ReadyTestRuntime(QObject):
 
 @pytest.fixture
 def agent_mgr(qtbot) -> Any:
-    with (
-        patch("XBrainLab.ui.components.agent_manager.LLMController") as MockCtrl,
-        patch("XBrainLab.ui.components.agent_manager.ChatController"),
-        patch("XBrainLab.ui.components.agent_manager.ChatPanel"),
-        patch("XBrainLab.ui.components.agent_manager.ModelSettingsDialog"),
-    ):
+    with patch("XBrainLab.ui.components.agent_manager.ChatController"):
         from XBrainLab.ui.components.agent_manager import AgentManager
 
         # main_window must be a real QWidget (parent in super().__init__)
@@ -252,7 +247,7 @@ def agent_mgr(qtbot) -> Any:
 
         study = MagicMock()
         runtime = MagicMock(spec=AssistantRuntimeLifecycle)
-        runtime.controller = MockCtrl.return_value
+        runtime.controller = MagicMock()
         runtime.initialized = False
         runtime.current = AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -261,50 +256,34 @@ def agent_mgr(qtbot) -> Any:
             model_id="test-model",
         )
         runtime.submit.return_value = RuntimeCommandAdmissionResult(
-            command_name="submit",
-            status=RuntimeCommandAdmissionStatus.ACCEPTED,
-            turn_id=1,
-            generation=1,
+            "submit", RuntimeCommandAdmissionStatus.ACCEPTED, turn_id=1, generation=1
         )
         runtime.debug.side_effect = (
             lambda _tool_name, _params, *, generation: RuntimeCommandAdmissionResult(
-                command_name="debug",
-                status=RuntimeCommandAdmissionStatus.ACCEPTED,
+                "debug",
+                RuntimeCommandAdmissionStatus.ACCEPTED,
                 turn_id=1,
                 generation=generation,
             )
         )
-        for method_name in (
-            "stop_generation",
-            "reset_conversation",
-            "confirm",
-            "resolve_ui_handoff",
-        ):
+        for method_name in ("reset_conversation", "confirm", "resolve_ui_handoff"):
             getattr(runtime, method_name).return_value = RuntimeCommandAdmissionResult(
                 command_name=method_name,
                 status=RuntimeCommandAdmissionStatus.ACCEPTED,
             )
         runtime.close.return_value = True
-        mgr = cast(
-            Any,
-            AgentManager(main_window, study, runtime_lifecycle=runtime),
-        )
-        runtime.stop_generation.side_effect = lambda: (
-            RuntimeCommandAdmissionResult(
+        mgr: Any = AgentManager(main_window, study, runtime_lifecycle=runtime)
+
+        def accept_stop():
+            lease = mgr._assistant_turn_state.lease
+            return RuntimeCommandAdmissionResult(
                 command_name="stop_generation",
                 status=RuntimeCommandAdmissionStatus.ACCEPTED,
-                turn_id=(
-                    mgr._assistant_turn_state.lease.turn_id
-                    if mgr._assistant_turn_state.lease is not None
-                    else None
-                ),
-                generation=(
-                    mgr._assistant_turn_state.lease.generation
-                    if mgr._assistant_turn_state.lease is not None
-                    else None
-                ),
+                turn_id=lease.turn_id if lease is not None else None,
+                generation=lease.generation if lease is not None else None,
             )
-        )
+
+        runtime.stop_generation.side_effect = accept_stop
         mgr.chat_controller.is_processing = False
         yield mgr
 
@@ -369,6 +348,30 @@ def _status_publication(state):
 
 
 class TestAgentManagerInit:
+    def test_subprocesses_remain_owned_until_controller_release(self, agent_mgr, qtbot):
+        from tests.qt_lifecycle import close_controller_and_wait
+        from XBrainLab.backend.study import Study
+        from XBrainLab.llm.agent.controller import LLMController
+
+        runtime = agent_mgr.assistant_runtime
+        rag = SimpleNamespace(has_active_process=True, close=lambda: True)
+        controller = LLMController(Study(), rag_lifecycle=cast(Any, rag))
+        runtime.controller = controller
+        worker = controller.worker
+        assert worker is not None
+        try:
+            assert agent_mgr.assistant_owned_subprocess_count() == 1
+            worker.engine = cast(Any, SimpleNamespace(is_alive=True))
+            assert agent_mgr.assistant_owned_subprocess_count() == 2
+            rag.has_active_process = False
+            assert agent_mgr.assistant_owned_subprocess_count() == 1
+        finally:
+            worker.engine = None
+            close_controller_and_wait(controller, qtbot)
+        assert agent_mgr.assistant_owned_subprocess_count() == 0
+        runtime.controller = None
+        assert agent_mgr.assistant_owned_subprocess_count() == 0
+
     def test_restart_request_delegates_to_existing_runtime(self, agent_mgr):
         expected = RuntimeCommandAdmissionResult(
             command_name="restart",
@@ -664,84 +667,69 @@ class TestAgentManagerMethods:
 
         assert agent_mgr.chat_panel.set_product_status.call_count == 1
 
+    @pytest.fixture
+    def publication_retry(self, agent_mgr):
+        agent_mgr.chat_panel = MagicMock()
+        publication = _status_publication(ApplicationStateSnapshot.empty())
+        acknowledge = MagicMock()
+        agent_mgr.application_service.acknowledge_view_publication_delivery = (
+            acknowledge
+        )
+        return agent_mgr._application_publication_coordinator, publication, acknowledge
+
     def test_failed_publication_render_can_retry_the_same_revision(
         self,
         agent_mgr,
+        publication_retry,
     ):
-        agent_mgr.chat_panel = MagicMock()
-        state = ApplicationStateSnapshot.empty()
-        publication = _status_publication(state)
-        agent_mgr._application_publication_coordinator._render_status = MagicMock(
+        coordinator, publication, acknowledge = publication_retry
+        coordinator._render_status = MagicMock(
             side_effect=(RuntimeError("transient render failure"), True),
         )
 
         with pytest.raises(RuntimeError, match="transient render failure"):
-            agent_mgr._application_publication_coordinator.deliver(publication)
+            coordinator.deliver(publication)
 
         assert agent_mgr.assistant_status_projection is None
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is True
-        )
+        assert coordinator.deliver(publication) is True
+        acknowledge.assert_not_called()
         projection = agent_mgr.assistant_status_projection
         assert projection is not None
         assert projection.publication_revision == 8
-        assert (
-            agent_mgr._application_publication_coordinator._render_status.call_count
-            == 2
-        )
+        assert coordinator._render_status.call_count == 2
 
     def test_false_publication_render_retries_are_bounded_and_local(
         self,
         agent_mgr,
+        publication_retry,
         qtbot,
     ):
-        agent_mgr.chat_panel = MagicMock()
-        state = ApplicationStateSnapshot.empty()
-        publication = _status_publication(state)
-        agent_mgr._application_publication_coordinator._render_status = MagicMock(
-            return_value=False
-        )
-        agent_mgr.application_service.acknowledge_view_publication_delivery = (
-            MagicMock()
-        )
+        coordinator, publication, acknowledge = publication_retry
+        coordinator._render_status = MagicMock(return_value=False)
 
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is False
-        )
+        assert coordinator.deliver(publication) is False
         assert agent_mgr.assistant_status_projection is None
         qtbot.waitUntil(
-            lambda: agent_mgr._application_publication_coordinator._render_status.call_count
-            == 4,
+            lambda: coordinator._render_status.call_count == 4,
             timeout=1_000,
         )
         qtbot.wait(100)
 
-        assert (
-            agent_mgr._application_publication_coordinator._render_status.call_count
-            == 4
-        )
-        (
-            agent_mgr.application_service.acknowledge_view_publication_delivery
-        ).assert_not_called()
+        assert coordinator._render_status.call_count == 4
+        acknowledge.assert_not_called()
 
     def test_publication_recovers_after_fast_retry_window_is_exhausted(
         self,
         agent_mgr,
+        publication_retry,
         qtbot,
     ):
-        agent_mgr.chat_panel = MagicMock()
-        state = ApplicationStateSnapshot.empty()
-        publication = _status_publication(state)
-        agent_mgr._application_publication_coordinator._render_status = MagicMock(
+        coordinator, publication, acknowledge = publication_retry
+        coordinator._render_status = MagicMock(
             side_effect=(False, False, False, False, True),
         )
-        agent_mgr.application_service.acknowledge_view_publication_delivery = (
-            MagicMock()
-        )
 
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is False
-        )
+        assert coordinator.deliver(publication) is False
         qtbot.waitUntil(
             lambda: agent_mgr.assistant_status_projection is not None,
             timeout=2_000,
@@ -750,23 +738,17 @@ class TestAgentManagerMethods:
         projection = agent_mgr.assistant_status_projection
         assert projection is not None
         assert projection.publication_revision == publication.revision
-        assert (
-            agent_mgr._application_publication_coordinator._render_status.call_count
-            == 5
-        )
-        agent_mgr.application_service.acknowledge_view_publication_delivery.assert_not_called()
-        assert (
-            agent_mgr._application_publication_coordinator._pending_publication is None
-        )
+        assert coordinator._render_status.call_count == 5
+        acknowledge.assert_not_called()
+        assert coordinator._pending_publication is None
 
     def test_publication_retry_coalesces_to_latest_pending_revision(
         self,
         agent_mgr,
+        publication_retry,
         qtbot,
     ):
-        agent_mgr.chat_panel = MagicMock()
-        state = ApplicationStateSnapshot.empty()
-        first = _status_publication(state)
+        coordinator, first, acknowledge = publication_retry
         second = replace(first, generation=5, revision=9)
         rendered_revisions: list[int] = []
 
@@ -774,13 +756,10 @@ class TestAgentManagerMethods:
             rendered_revisions.append(projection.publication_revision)
             return len(rendered_revisions) == 3
 
-        agent_mgr._application_publication_coordinator._render_status = render_latest
-        agent_mgr.application_service.acknowledge_view_publication_delivery = (
-            MagicMock()
-        )
+        coordinator._render_status = render_latest
 
-        assert agent_mgr._application_publication_coordinator.deliver(first) is False
-        assert agent_mgr._application_publication_coordinator.deliver(second) is False
+        assert coordinator.deliver(first) is False
+        assert coordinator.deliver(second) is False
         qtbot.waitUntil(
             lambda: agent_mgr.assistant_status_projection is not None,
             timeout=1_000,
@@ -788,33 +767,22 @@ class TestAgentManagerMethods:
 
         assert rendered_revisions == [8, 9, 9]
         assert agent_mgr.assistant_status_projection.publication_revision == 9
-        agent_mgr.application_service.acknowledge_view_publication_delivery.assert_not_called()
+        acknowledge.assert_not_called()
 
-    def test_close_cancels_pending_publication_retry(self, agent_mgr, qtbot):
-        agent_mgr.chat_panel = MagicMock()
-        state = ApplicationStateSnapshot.empty()
-        publication = _status_publication(state)
-        agent_mgr._application_publication_coordinator._render_status = MagicMock(
-            return_value=False
-        )
-        agent_mgr.application_service.acknowledge_view_publication_delivery = (
-            MagicMock()
-        )
+    def test_close_cancels_pending_publication_retry(
+        self, agent_mgr, qtbot, publication_retry
+    ):
+        coordinator, publication, acknowledge = publication_retry
+        coordinator._render_status = MagicMock(return_value=False)
 
-        assert (
-            agent_mgr._application_publication_coordinator.deliver(publication) is False
-        )
+        assert coordinator.deliver(publication) is False
         agent_mgr.close()
         qtbot.wait(100)
 
-        agent_mgr._application_publication_coordinator._render_status.assert_called_once()
-        rendered_projection = agent_mgr._application_publication_coordinator._render_status.call_args.args[
-            0
-        ]
+        coordinator._render_status.assert_called_once()
+        rendered_projection = coordinator._render_status.call_args.args[0]
         assert rendered_projection.publication_revision == publication.revision
-        (
-            agent_mgr.application_service.acknowledge_view_publication_delivery
-        ).assert_not_called()
+        acknowledge.assert_not_called()
 
     def test_handle_user_input(self, agent_mgr):
         result = agent_mgr.handle_user_input("hello")
@@ -2762,26 +2730,17 @@ class TestAgentManagerMethods:
             execution_device="cpu",
         )
 
-    def test_prepare_model_deletion_no_controller(self, agent_mgr):
-        agent_mgr._assistant_runtime.controller = None
-        agent_mgr._assistant_runtime.active_local_runtime_blocks_model_deletion.return_value = False
+    @pytest.mark.parametrize(
+        ("controller_present", "blocked"), [(False, False), (True, False), (True, True)]
+    )
+    def test_prepare_model_deletion(self, agent_mgr, controller_present, blocked):
+        runtime = agent_mgr.assistant_runtime
+        if not controller_present:
+            runtime.controller = None
+        runtime.active_local_runtime_blocks_model_deletion.return_value = blocked
 
-        assert agent_mgr.prepare_model_deletion("test") is True
-        agent_mgr._assistant_runtime.active_local_runtime_blocks_model_deletion.assert_called_once_with()
-
-    def test_prepare_model_deletion_allows_inactive_runtime(self, agent_mgr):
-        agent_mgr._assistant_runtime.controller = MagicMock()
-        agent_mgr._assistant_runtime.active_local_runtime_blocks_model_deletion.return_value = False
-
-        assert agent_mgr.prepare_model_deletion("test") is True
-        agent_mgr._assistant_runtime.active_local_runtime_blocks_model_deletion.assert_called_once_with()
-
-    def test_prepare_model_deletion_blocks_active_local_runtime(self, agent_mgr):
-        agent_mgr._assistant_runtime.controller = MagicMock()
-        agent_mgr._assistant_runtime.active_local_runtime_blocks_model_deletion.return_value = True
-        assert agent_mgr.prepare_model_deletion("test") is False
-
-        agent_mgr._assistant_runtime.active_local_runtime_blocks_model_deletion.assert_called_once_with()
+        assert agent_mgr.prepare_model_deletion("test") is (not blocked)
+        runtime.active_local_runtime_blocks_model_deletion.assert_called_once_with()
 
     def test_processing_publication_updates_real_ready_chat_panel_once(
         self,

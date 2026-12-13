@@ -1716,20 +1716,20 @@ class LLMController(QObject):
         self.is_processing = False
         self._emit_processing_finished(outcome)
 
+    def owned_subprocess_count(self) -> int:
+        """Count live generation and retrieval processes, including during cleanup."""
+        worker = self.worker
+        engine = worker.engine if worker is not None else None
+        return int(engine is not None and engine.is_alive) + int(
+            self._rag_lifecycle.has_active_process
+        )
+
     def close(self) -> bool:
         """Start signal-driven cleanup and report whether ownership is terminal."""
         if self._closed:
-            if self._rag_shutdown_clean:
-                return True
-            self._rag_shutdown_clean = self._close_rag_lifecycle()
-            self.shutdown_finished.emit(
-                self._rag_shutdown_clean,
-                (
-                    ""
-                    if self._rag_shutdown_clean
-                    else self._rag_shutdown_failure_message()
-                ),
-            )
+            if not self._rag_shutdown_clean:
+                self._rag_shutdown_clean = self._close_rag_lifecycle()
+                self._publish_shutdown_result()
             return self._rag_shutdown_clean
         if self._shutdown_phase in {
             _ControllerShutdownPhase.WORKER_STOPPING,
@@ -1740,11 +1740,7 @@ class LLMController(QObject):
         self._closing = True
         self._prepare_shutdown_once()
         worker = self.worker
-        if worker is None:
-            self._request_worker_thread_exit()
-            return self._closed and self._rag_shutdown_clean
-
-        if sip.isdeleted(worker):
+        if worker is None or sip.isdeleted(worker):
             self._request_worker_thread_exit()
             return self._closed and self._rag_shutdown_clean
 
@@ -1895,7 +1891,7 @@ class LLMController(QObject):
             with suppress(RuntimeError, TypeError):
                 signal.disconnect(slot)
 
-    def _finalize_shutdown(self, detail: str = "") -> None:
+    def _finalize_shutdown(self) -> None:
         """Publish one terminal event without touching released Qt wrappers."""
         if self._closed:
             return
@@ -1904,15 +1900,17 @@ class LLMController(QObject):
         self.worker = None
         self._closed = True
         self._shutdown_phase = _ControllerShutdownPhase.CLOSED
-        shutdown_ok = self._rag_shutdown_clean
-        terminal_detail = (
-            detail if shutdown_ok else self._rag_shutdown_failure_message()
-        )
-        self.shutdown_finished.emit(shutdown_ok, terminal_detail)
+        self._publish_shutdown_result()
 
-    @staticmethod
-    def _rag_shutdown_failure_message() -> str:
-        return "Assistant retrieval cleanup did not finish; cleanup is still pending."
+    def _publish_shutdown_result(self) -> None:
+        detail = (
+            ""
+            if self._rag_shutdown_clean
+            else (
+                "Assistant retrieval cleanup did not finish; cleanup is still pending."
+            )
+        )
+        self.shutdown_finished.emit(self._rag_shutdown_clean, detail)
 
     def _reject_command_while_closing(self, command: str) -> bool:
         """Reject new work once shutdown starts, while cleanup remains retryable."""

@@ -16,7 +16,12 @@ from XBrainLab.ui.main_window import (
 )
 
 
-class _ThreadOwningAgentManager(QObject):
+class _ThreadOnlyManager(QObject):
+    def assistant_owned_subprocess_count(self) -> int:
+        return 0
+
+
+class _ThreadOwningAgentManager(_ThreadOnlyManager):
     """Small AgentManager stand-in with real Qt thread ownership."""
 
     def __init__(self, parent: QObject, *, failures_before_success: int | None):
@@ -50,7 +55,7 @@ class _SignalDrivenAssistantRuntime(QObject):
         return True
 
 
-class _SignalDrivenAgentManager(QObject):
+class _SignalDrivenAgentManager(_ThreadOnlyManager):
     """Assistant stand-in whose terminal cleanup arrives asynchronously."""
 
     def __init__(self, parent: QObject):
@@ -93,7 +98,7 @@ class _PublicationCoordinator:
         self.cleanup_requests += 1
 
 
-class _DownloadOwningAgentManager(QObject):
+class _DownloadOwningAgentManager(_ThreadOnlyManager):
     """Exercise the real AgentManager close method with focused dependencies."""
 
     def __init__(
@@ -271,7 +276,7 @@ def test_geometry_persistence_runs_after_every_shutdown_gate(qtbot):
         ),
         patch.object(
             window,
-            "_owned_ui_background_work_idle",
+            "_capture_pre_close_background_snapshot",
             side_effect=lambda: call_order.append("owned-workers") or True,
         ),
         patch.object(
@@ -315,7 +320,7 @@ def test_forced_close_releases_assistant_before_global_idle_gate(qtbot):
         ),
         patch.object(
             window,
-            "_owned_ui_background_work_idle",
+            "_capture_pre_close_background_snapshot",
             side_effect=lambda: call_order.append("owned-workers") or False,
         ),
         patch.object(window, "_schedule_close_retry"),

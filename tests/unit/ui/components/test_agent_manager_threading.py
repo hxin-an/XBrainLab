@@ -282,8 +282,14 @@ def _ready_local_config():
 
 
 @contextmanager
-def _ready_manager_runtime(controller: QObject) -> Iterator[None]:
-    """Isolate manager threading tests from the machine's model-cache state."""
+def _ready_manager_runtime(qtbot, controller: QObject) -> Iterator[Any]:
+    """Mount the real dock with a controlled controller and local cache."""
+    from XBrainLab.backend.study import Study
+    from XBrainLab.ui.components.agent_manager import AgentManager
+
+    main_window = cast(Any, QMainWindow())
+    main_window.ai_btn = MagicMock()
+    qtbot.addWidget(main_window)
     with (
         patch(
             "XBrainLab.ui.components.agent_manager.LLMController",
@@ -295,7 +301,10 @@ def _ready_manager_runtime(controller: QObject) -> Iterator[None]:
             return_value=_ready_local_config(),
         ),
     ):
-        yield
+        manager = AgentManager(main_window, Study())
+        manager.init_ui()
+        manager.toggle()
+        yield manager
 
 
 def _finish_dispatcher_close(qtbot, dispatcher, *, timeout: int = 5_000) -> None:
@@ -328,20 +337,11 @@ def _finish_manager_close(qtbot, manager, *, timeout: int = 5_000) -> None:
 
 
 def test_controller_commands_run_off_gui_thread(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
     app = QApplication.instance()
     assert isinstance(app, QApplication)
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         command_thread = manager.assistant_runtime.dispatcher.command_thread
         assert isinstance(command_thread, QThread)
         qtbot.waitUntil(
@@ -363,12 +363,6 @@ def test_controller_commands_run_off_gui_thread(qtbot):
 
 @pytest.mark.parametrize("command", ["submit", "debug"])
 def test_real_admission_returns_before_queued_outcome_delivery(qtbot, command):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ImmediateOutcomeController()
     observed = _GuiAdmissionEvents()
     for signal in (
@@ -378,10 +372,7 @@ def test_real_admission_returns_before_queued_outcome_delivery(qtbot, command):
     ):
         signal.connect(observed.receive)
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         qtbot.waitUntil(lambda: manager.assistant_runtime.accepts_commands)
         dispatcher = manager.assistant_runtime.dispatcher
         dispatch = getattr(dispatcher, command)
@@ -424,17 +415,8 @@ def test_real_admission_returns_before_queued_outcome_delivery(qtbot, command):
 
 @pytest.mark.parametrize("command", ["submit", "debug"])
 def test_rejected_real_transport_does_not_admit_transcript(qtbot, command):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ImmediateOutcomeController()
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         qtbot.waitUntil(lambda: manager.assistant_runtime.accepts_commands)
         dispatcher = manager.assistant_runtime.dispatcher
         signal = (
@@ -457,18 +439,9 @@ def test_rejected_real_transport_does_not_admit_transcript(qtbot, command):
 
 
 def test_stop_is_not_queued_behind_an_uncancellable_application_command(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _BlockingApplicationCommandController()
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         qtbot.waitUntil(
             lambda: manager.assistant_runtime.current.phase
             is AssistantRuntimePhase.READY,
@@ -504,12 +477,6 @@ def test_stop_is_not_queued_behind_an_uncancellable_application_command(qtbot):
 
 
 def test_typed_response_signal_reaches_chat_without_raw_text_classification(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
     correlation = AssistantTurnCorrelation(generation=1, turn_id=1)
     presentation = AssistantResponsePresentation(
@@ -517,10 +484,7 @@ def test_typed_response_signal_reaches_chat_without_raw_text_classification(qtbo
         text='Request: {"status": "ready"}',
     )
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
         submission = manager._assistant_turn_state.begin_submission()
         assert (
             manager._assistant_turn_state.complete_admission(
@@ -548,19 +512,11 @@ def test_typed_response_signal_reaches_chat_without_raw_text_classification(qtbo
 
 
 def test_typed_panel_navigation_signal_reaches_existing_main_window(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    main_window.switch_page = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
 
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
+    with _ready_manager_runtime(qtbot, controller) as manager:
+        main_window = manager.main_window
+        main_window.switch_page = MagicMock()
         controller.panel_navigation_requested.emit(
             AssistantPanelNavigationRequest(AssistantPanelTarget.TRAINING)
         )
@@ -638,19 +594,9 @@ def test_typed_confirmation_resolution_runs_on_controller_command_thread(qtbot):
 
 
 def test_close_is_idempotent_after_queued_shutdown(qtbot):
-    from XBrainLab.backend.study import Study
-    from XBrainLab.ui.components.agent_manager import AgentManager
-
-    main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = MagicMock()
-    qtbot.addWidget(main_window)
     controller = _ThreadedAgentController()
-    with _ready_manager_runtime(controller):
-        manager = cast(Any, AgentManager(main_window, Study()))
-        manager.init_ui()
-        manager.toggle()
-
-    _finish_manager_close(qtbot, manager)
+    with _ready_manager_runtime(qtbot, controller) as manager:
+        _finish_manager_close(qtbot, manager)
     assert manager.close() is True
     assert controller.worker_thread.isRunning() is False
 

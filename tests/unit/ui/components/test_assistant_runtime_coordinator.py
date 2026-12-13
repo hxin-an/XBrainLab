@@ -1,6 +1,6 @@
 """Tests for the single assistant runtime presentation owner."""
 
-from dataclasses import dataclass
+from dataclasses import replace
 
 import pytest
 
@@ -21,11 +21,6 @@ from XBrainLab.ui.components.assistant_runtime_coordinator import (
 
 TEST_ACTIVE_MODEL_ID = "test/runtime-active"
 TEST_TARGET_MODEL_ID = "test/runtime-target"
-
-
-@dataclass(frozen=True)
-class _ActivationTransition(AssistantRuntimeSnapshot):
-    activation_id: int = 0
 
 
 def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
@@ -67,14 +62,9 @@ def test_runtime_coordinator_preserves_explicit_execution_device() -> None:
     published: list[AssistantRuntimeSnapshot] = []
     coordinator = AssistantRuntimeCoordinator(published.append)
     original = _launch_spec(TEST_ACTIVE_MODEL_ID)
-    spec = AssistantRuntimeLaunchSpec(
-        backend=original.backend,
-        requested_backend_id=original.requested_backend_id,
-        requested_model_id=original.requested_model_id,
-        model_id=original.model_id,
-        outcome=original.outcome,
+    spec = replace(
+        original,
         selection_detail="Local runtime ready on CPU.",
-        settings=original.settings,
         device_fallback_reason="CUDA is not available",
     )
 
@@ -198,7 +188,7 @@ def test_runtime_coordinator_rejects_stale_same_model_activation_outcome() -> No
     coordinator.begin_loading(spec, activation_id=41)
     coordinator.begin_loading(spec, activation_id=42)
     coordinator.accept_worker_snapshot(
-        _ActivationTransition(
+        AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
             initialized=True,
             backend_mode=spec.backend_mode,
@@ -212,7 +202,7 @@ def test_runtime_coordinator_rejects_stale_same_model_activation_outcome() -> No
     assert coordinator.expected_activation_id == 42
 
     accepted_terminal = coordinator.accept_worker_snapshot(
-        _ActivationTransition(
+        AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
             initialized=True,
             backend_mode=spec.backend_mode,
@@ -242,7 +232,7 @@ def test_failed_switch_retires_runtime_when_worker_reports_it_unloaded() -> None
 
     coordinator.begin_loading(target, activation_id=73)
     accepted = coordinator.accept_worker_snapshot(
-        _ActivationTransition(
+        AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.FAILED,
             initialized=False,
             backend_mode=target.backend_mode,

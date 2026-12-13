@@ -236,7 +236,9 @@ def test_close_persists_collapsed_geometry_when_assistant_is_visible(qtbot):
     dock = QDockWidget("Assistant", window)
     dock.setWidget(QWidget(dock))
     window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-    window.agent_manager = SimpleNamespace(chat_dock=dock, close=lambda: True)
+    window.agent_manager = SimpleNamespace(
+        chat_dock=dock, close=lambda: True, assistant_owned_subprocess_count=lambda: 0
+    )
     window._bind_assistant_dock_presentation()
     dock.hide()
     workspace = QRect(0, 0, 1920, 1080)

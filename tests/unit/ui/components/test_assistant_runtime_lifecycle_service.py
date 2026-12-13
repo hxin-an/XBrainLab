@@ -6,11 +6,13 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QMetaObject, QObject, Qt, QThread, pyqtSignal, pyqtSlot
 
+from tests.unit.ui.components.assistant_resolutions import (
+    cancelled_confirmation,
+    cancelled_handoff,
+)
 from XBrainLab.chat_contract import MAX_CHAT_MESSAGE_CONTENT_LENGTH
 from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationRequest,
     AgentConfirmationResolution,
-    AgentConfirmationResolutionStatus,
 )
 from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimePhase,
@@ -21,20 +23,12 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnTerminal,
 )
 from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
-    WorkflowUiHandoffResolutionStatus,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
-    AssistantRuntimeBackend,
-    AssistantRuntimeLaunchResolution,
-    AssistantRuntimeLaunchResolver,
     AssistantRuntimeLaunchSpec,
-    AssistantRuntimeSelectionFailure,
     AssistantRuntimeSelectionFailureCode,
-    AssistantRuntimeSelectionOutcome,
-    AssistantRuntimeSettingsSnapshot,
 )
 from XBrainLab.ui.components.assistant_runtime_lifecycle import (
     AssistantRuntimeActivationRequest,
@@ -88,8 +82,8 @@ def restart_runtime(monkeypatch, qtbot):
     dispatchers[0].cleanup_finished.emit(True, "")
 
 
-def _publish_ready(lifecycle, *, activation_id=None):
-    if activation_id is None:
+def _publish_ready(lifecycle, *, activation_id=..., model_id=None):
+    if activation_id is ...:
         activation_id = lifecycle.expected_activation_id
     assert activation_id is not None
     lifecycle.accept_runtime_snapshot(
@@ -97,7 +91,7 @@ def _publish_ready(lifecycle, *, activation_id=None):
             phase=AssistantRuntimePhase.READY,
             initialized=True,
             backend_mode="local",
-            model_id=LLMConfig.default_local_model_id(),
+            model_id=model_id or LLMConfig.default_local_model_id(),
             activation_id=activation_id,
         )
     )
@@ -634,20 +628,9 @@ class _FailingDispatcher(_Dispatcher):
         return super().initialize(launch_spec)
 
 
-class _RetryingCloseDispatcher(_FailingDispatcher):
-    def __init__(self) -> None:
-        super().__init__("initialize")
-        self.close_attempts = 0
-
-    def close(self) -> bool:
-        self.close_attempts += 1
-        self.closed = self.close_attempts >= 2
-        return self.closed
-
-
-class _CleanupPendingDispatcher(_Dispatcher):
-    def __init__(self) -> None:
-        super().__init__()
+class _CleanupPendingDispatcher(_FailingDispatcher):
+    def __init__(self, failure: str = "") -> None:
+        super().__init__(failure)
         self.close_attempts = 0
 
     def close(self) -> bool:
@@ -676,76 +659,24 @@ class _ExceptionThenSuccessDispatcher(_Dispatcher):
 
 class _RejectingSubmitDispatcher(_Dispatcher):
     def submit(self, request: object) -> bool:
-        self.turn_requests.append(request)
-        self.submissions.append(str(getattr(request, "text", request)))
+        super().submit(request)
         return False
 
 
-class _TestLaunchResolver(AssistantRuntimeLaunchResolver):
-    """Resolve explicit fake model IDs without changing the product catalog."""
+@pytest.fixture
+def synthetic_models(monkeypatch):
+    """Use the real launch resolver with two synthetic catalog entries."""
+    from XBrainLab.llm.core import config, runtime_selection
 
-    def __init__(self, *supported_model_ids: str) -> None:
-        self._supported_model_ids = frozenset(supported_model_ids)
+    original = config.local_model_policy_error
 
-    def resolve(
-        self,
-        config: LLMConfig,
-        *,
-        requested_backend_id: str | None = None,
-        requested_model_id: str | None = None,
-    ) -> AssistantRuntimeLaunchResolution:
-        backend_id = str(
-            config.inference_mode
-            if requested_backend_id is None
-            else requested_backend_id
-        ).strip()
-        model_id = str(
-            config.model_name if requested_model_id is None else requested_model_id
-        ).strip()
-        if backend_id.lower() != AssistantRuntimeBackend.LOCAL.value:
-            return self._failure(
-                AssistantRuntimeSelectionFailureCode.UNKNOWN_BACKEND,
-                backend_id,
-                model_id,
-            )
-        if model_id not in self._supported_model_ids:
-            return self._failure(
-                AssistantRuntimeSelectionFailureCode.UNKNOWN_MODEL,
-                backend_id,
-                model_id,
-            )
-        if not config.has_local_model_cache(model_id):
-            return self._failure(
-                AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE,
-                backend_id,
-                model_id,
-            )
-        return AssistantRuntimeLaunchResolution(
-            launch_spec=AssistantRuntimeLaunchSpec(
-                backend=AssistantRuntimeBackend.LOCAL,
-                requested_backend_id=backend_id,
-                requested_model_id=model_id,
-                model_id=model_id,
-                outcome=AssistantRuntimeSelectionOutcome.EXACT,
-                selection_detail="Local runtime ready.",
-                settings=AssistantRuntimeSettingsSnapshot.from_config(config),
-            )
-        )
+    def check_policy(model_id):
+        if model_id in {TEST_ACTIVE_MODEL_ID, TEST_TARGET_MODEL_ID}:
+            return None
+        return original(model_id)
 
-    @staticmethod
-    def _failure(
-        code: AssistantRuntimeSelectionFailureCode,
-        backend_id: str,
-        model_id: str,
-    ) -> AssistantRuntimeLaunchResolution:
-        return AssistantRuntimeLaunchResolution(
-            failure=AssistantRuntimeSelectionFailure(
-                code=code,
-                message=f"Test runtime cannot resolve {model_id}.",
-                requested_backend_id=backend_id,
-                requested_model_id=model_id,
-            )
-        )
+    for module in (config, runtime_selection):
+        monkeypatch.setattr(module, "local_model_policy_error", check_policy)
 
 
 def _ready_config(model_id: str | None = None) -> LLMConfig:
@@ -762,18 +693,22 @@ def _ready_config(model_id: str | None = None) -> LLMConfig:
     return config
 
 
+def _lifecycle(controller, dispatcher) -> AssistantRuntimeLifecycle:
+    return AssistantRuntimeLifecycle(
+        study=object(),
+        controller_factory=lambda _study: controller,
+        dispatcher=dispatcher,
+        config_loader=_ready_config,
+    )
+
+
 def test_lifecycle_owns_start_snapshot_dispatch_and_shutdown(qtbot) -> None:
     del qtbot
     controller = _Controller()
     dispatcher = _Dispatcher()
     published: list[AssistantRuntimeSnapshot] = []
     created: list[object] = []
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.runtime_snapshot_changed.connect(published.append)
     lifecycle.controller_created.connect(created.append)
 
@@ -877,12 +812,7 @@ def test_start_fails_and_cleans_controller_without_terminal_signal() -> None:
 def test_submit_admission_is_owned_by_the_ready_runtime_phase() -> None:
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
 
     idle = lifecycle.submit("before startup")
     assert idle.status is RuntimeCommandAdmissionStatus.REJECTED
@@ -909,12 +839,7 @@ def test_submit_admission_is_owned_by_the_ready_runtime_phase() -> None:
 def ready_runtime():
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
     yield lifecycle, controller, dispatcher
@@ -979,18 +904,10 @@ def test_reset_is_rejected_until_active_turn_reaches_its_terminal_signal(
     assert dispatcher.reset_calls == 1
 
 
-def test_model_switch_is_rejected_while_a_turn_is_active() -> None:
+def test_model_switch_is_rejected_while_a_turn_is_active(synthetic_models) -> None:
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-        resolver=_TestLaunchResolver(
-            LLMConfig.default_local_model_id(), TEST_TARGET_MODEL_ID
-        ),
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
     turn = lifecycle.submit("active")
@@ -1062,32 +979,12 @@ def test_pending_interaction_resolutions_use_control_plane_after_runtime_failure
 ):
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     lifecycle.mark_unavailable("runtime failed while the dialog was open")
 
-    confirmation_request = AgentConfirmationRequest.for_action(
-        command_name="reset_preprocess",
-        params={},
-        action_label="Clear dataset",
-        description="Clear the current dataset.",
-        destructive=True,
-        publication_generation=1,
-    )
-    confirmation = AgentConfirmationResolution.for_request(
-        confirmation_request,
-        status=AgentConfirmationResolutionStatus.CANCELLED,
-    )
-    handoff_request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    handoff = WorkflowUiHandoffResolution.for_request(
-        handoff_request,
-        status=WorkflowUiHandoffResolutionStatus.CANCELLED,
-    )
+    confirmation = cancelled_confirmation()
+    handoff = cancelled_handoff()
 
     confirmation_result = lifecycle.confirm(confirmation)
     handoff_result = lifecycle.resolve_ui_handoff(handoff)
@@ -1101,19 +998,10 @@ def test_pending_interaction_resolutions_use_control_plane_after_runtime_failure
 def test_interaction_resolution_rejection_is_typed_after_runtime_close() -> None:
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     assert lifecycle.close() is True
-    request = WorkflowUiHandoffRequest.for_decision("create_epoch")
-    resolution = WorkflowUiHandoffResolution.for_request(
-        request,
-        status=WorkflowUiHandoffResolutionStatus.CANCELLED,
-    )
+    resolution = cancelled_handoff()
 
     result = lifecycle.resolve_ui_handoff(resolution)
 
@@ -1145,12 +1033,7 @@ def test_error_signal_waits_for_terminal_finish_before_releasing_turn(
 def test_failed_transport_admission_releases_reserved_turn() -> None:
     controller = _Controller()
     dispatcher = _RejectingSubmitDispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
 
@@ -1163,12 +1046,7 @@ def test_failed_transport_admission_releases_reserved_turn() -> None:
 def test_close_preserves_turn_until_typed_shutdown_terminal() -> None:
     controller = _Controller()
     dispatcher = _CleanupPendingDispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
     admission = lifecycle.submit("active request")
@@ -1189,12 +1067,7 @@ def test_close_preserves_turn_until_typed_shutdown_terminal() -> None:
 def test_async_cleanup_signal_completes_the_same_typed_shutdown_terminal() -> None:
     controller = _Controller()
     dispatcher = _SignalledCleanupDispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     _publish_ready(lifecycle)
     admission = lifecycle.submit("active request")
@@ -1292,19 +1165,15 @@ def test_real_dispatcher_waits_for_controller_and_thread_before_terminal(
             )
 
 
-def test_lifecycle_activation_owns_readiness_start_and_model_switch() -> None:
+def test_lifecycle_activation_owns_readiness_start_and_model_switch(
+    synthetic_models,
+) -> None:
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
     assert primary_model != target_model
     controller = _Controller()
     dispatcher = _Dispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-        resolver=_TestLaunchResolver(primary_model, target_model),
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
 
     started = lifecycle.activate(
         _ready_config(primary_model),
@@ -1313,14 +1182,8 @@ def test_lifecycle_activation_owns_readiness_start_and_model_switch() -> None:
     assert started.model_id == primary_model
     assert started.launch_spec is dispatcher.launch_specs[0]
 
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=primary_model,
-            activation_id=started.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=primary_model, activation_id=started.activation_id
     )
     unchanged = lifecycle.activate(
         _ready_config(primary_model),
@@ -1410,7 +1273,9 @@ def test_activation_typed_fails_unknown_ids_without_starting_or_switching() -> N
     assert dispatcher.launch_specs == []
 
 
-def test_model_switch_resolves_once_and_dispatches_the_exact_spec() -> None:
+def test_model_switch_resolves_once_and_dispatches_the_exact_spec(
+    synthetic_models,
+) -> None:
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
     dispatcher = _Dispatcher()
@@ -1420,18 +1285,11 @@ def test_model_switch_resolves_once_and_dispatches_the_exact_spec() -> None:
         controller_factory=lambda _study: _Controller(),
         dispatcher=dispatcher,
         config_loader=lambda: config,
-        resolver=_TestLaunchResolver(primary_model, target_model),
     )
     started = lifecycle.activate(config)
     assert started.launch_spec is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=primary_model,
-            activation_id=started.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=primary_model, activation_id=started.activation_id
     )
     config.has_local_model_cache = lambda candidate=None: (  # type: ignore[method-assign]
         candidate == target_model
@@ -1447,14 +1305,8 @@ def test_model_switch_resolves_once_and_dispatches_the_exact_spec() -> None:
     assert switched.launch_spec.model_id == target_model
     assert lifecycle.current.model_id == switched.launch_spec.model_id
 
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=target_model,
-            activation_id=switched.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=target_model, activation_id=switched.activation_id
     )
     config.model_name = "unknown/model"
     rejected = lifecycle.activate(config)
@@ -1465,7 +1317,9 @@ def test_model_switch_resolves_once_and_dispatches_the_exact_spec() -> None:
     assert dispatcher.models == [switched.launch_spec]
 
 
-def test_model_switch_registers_expected_activation_before_dispatch() -> None:
+def test_model_switch_registers_expected_activation_before_dispatch(
+    synthetic_models,
+) -> None:
     lifecycle: AssistantRuntimeLifecycle
 
     class _OrderingDispatcher(_Dispatcher):
@@ -1484,18 +1338,11 @@ def test_model_switch_registers_expected_activation_before_dispatch() -> None:
         controller_factory=lambda _study: _Controller(),
         dispatcher=dispatcher,
         config_loader=lambda: _ready_config(target_model),
-        resolver=_TestLaunchResolver(primary_model, target_model),
     )
     started = lifecycle.activate(_ready_config(primary_model))
     assert started.launch_spec is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=primary_model,
-            activation_id=started.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=primary_model, activation_id=started.activation_id
     )
 
     switched = lifecycle.activate(_ready_config(target_model))
@@ -1504,7 +1351,9 @@ def test_model_switch_registers_expected_activation_before_dispatch() -> None:
     assert dispatcher.models == [switched.launch_spec]
 
 
-def test_failed_activation_can_retry_without_rebuilding_controller() -> None:
+def test_failed_activation_can_retry_without_rebuilding_controller(
+    synthetic_models,
+) -> None:
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
     dispatcher = _Dispatcher()
@@ -1520,18 +1369,11 @@ def test_failed_activation_can_retry_without_rebuilding_controller() -> None:
         controller_factory=factory,
         dispatcher=dispatcher,
         config_loader=lambda: _ready_config(target_model),
-        resolver=_TestLaunchResolver(primary_model, target_model),
     )
     started = lifecycle.activate(_ready_config(primary_model))
     assert started.launch_spec is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=primary_model,
-            activation_id=started.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=primary_model, activation_id=started.activation_id
     )
 
     failed = lifecycle.activate(_ready_config(target_model))
@@ -1555,14 +1397,8 @@ def test_failed_activation_can_retry_without_rebuilding_controller() -> None:
     assert retried.launch_spec is not None
     assert lifecycle.current.phase is AssistantRuntimePhase.LOADING
     assert retried.activation_id != failed.activation_id
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=target_model,
-            activation_id=retried.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=target_model, activation_id=retried.activation_id
     )
 
     assert lifecycle.current.phase is AssistantRuntimePhase.READY
@@ -1664,15 +1500,7 @@ def test_activation_watchdog_fails_and_retry_restores_ready(qtbot) -> None:
     assert retried.status is RuntimeActivationStatus.SWITCHING
     assert retried.launch_spec is not None
     assert lifecycle.current.phase is AssistantRuntimePhase.LOADING
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id,
-            activation_id=retried.activation_id or 0,
-        )
-    )
+    _publish_ready(lifecycle, model_id=model_id, activation_id=retried.activation_id)
 
     assert lifecycle.current.phase is AssistantRuntimePhase.READY
     assert factory_calls == 1
@@ -1697,15 +1525,7 @@ def test_repeated_activation_cannot_replace_pending_load_identity():
     assert switched.status is RuntimeActivationStatus.BUSY
     assert lifecycle.expected_activation_id == first.activation_id
     assert dispatcher.models == []
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=model_id,
-            activation_id=first.activation_id or 0,
-        )
-    )
+    _publish_ready(lifecycle, model_id=model_id, activation_id=first.activation_id)
     assert (
         lifecycle.activate(_ready_config(model_id)).status
         is RuntimeActivationStatus.ALREADY_READY
@@ -1748,7 +1568,9 @@ def test_timed_out_activation_recovers_when_its_late_ready_arrives(qtbot) -> Non
     assert lifecycle.expected_activation_id is None
 
 
-def test_stale_same_model_completion_does_not_finish_new_activation() -> None:
+def test_stale_same_model_completion_does_not_finish_new_activation(
+    synthetic_models,
+) -> None:
     primary_model = TEST_ACTIVE_MODEL_ID
     target_model = TEST_TARGET_MODEL_ID
     lifecycle = AssistantRuntimeLifecycle(
@@ -1756,18 +1578,11 @@ def test_stale_same_model_completion_does_not_finish_new_activation() -> None:
         controller_factory=lambda _study: _Controller(),
         dispatcher=_Dispatcher(),
         config_loader=lambda: _ready_config(target_model),
-        resolver=_TestLaunchResolver(primary_model, target_model),
     )
     started = lifecycle.activate(_ready_config(primary_model))
     assert started.launch_spec is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=primary_model,
-            activation_id=started.activation_id or 0,
-        )
+    _publish_ready(
+        lifecycle, model_id=primary_model, activation_id=started.activation_id
     )
     first = lifecycle.activate(_ready_config(target_model))
     lifecycle.accept_runtime_snapshot(
@@ -1784,27 +1599,11 @@ def test_stale_same_model_completion_does_not_finish_new_activation() -> None:
     assert first.launch_spec is not None
     assert second.launch_spec is not None
 
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=target_model,
-            activation_id=first.activation_id or 0,
-        )
-    )
+    _publish_ready(lifecycle, model_id=target_model, activation_id=first.activation_id)
     assert lifecycle.current.phase is AssistantRuntimePhase.LOADING
     assert lifecycle.expected_activation_id == second.activation_id
 
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=target_model,
-            activation_id=second.activation_id or 0,
-        )
-    )
+    _publish_ready(lifecycle, model_id=target_model, activation_id=second.activation_id)
     assert lifecycle.current.phase is AssistantRuntimePhase.READY
 
 
@@ -1849,12 +1648,7 @@ def test_start_rolls_back_bind_failure_without_publishing_controller(qtbot) -> N
     controller = _Controller()
     dispatcher = _FailingDispatcher("bind")
     created: list[object] = []
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.controller_created.connect(created.append)
 
     assert lifecycle.start() is False
@@ -1919,12 +1713,7 @@ def test_start_rolls_back_initialize_failure_and_closes_bound_dispatcher(
     controller = _Controller()
     dispatcher = _FailingDispatcher("initialize")
     created: list[object] = []
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.controller_created.connect(created.append)
 
     assert lifecycle.start() is False
@@ -1941,14 +1730,9 @@ def test_failed_start_retains_controller_until_rollback_cleanup_succeeds(
 ) -> None:
     del qtbot
     controller = _Controller()
-    dispatcher = _RetryingCloseDispatcher()
+    dispatcher = _CleanupPendingDispatcher("initialize")
     created: list[object] = []
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     lifecycle.controller_created.connect(created.append)
 
     assert lifecycle.start() is False
@@ -1967,12 +1751,7 @@ def test_failed_start_retains_controller_until_rollback_cleanup_succeeds(
 def test_failed_close_blocks_dispatch_and_late_ready_until_cleanup_succeeds() -> None:
     controller = _Controller()
     dispatcher = _CleanupPendingDispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
     activation_id = lifecycle.expected_activation_id
     assert activation_id is not None
@@ -2221,12 +2000,7 @@ def test_application_close_during_deactivation_finishes_terminally(
 def test_close_exception_keeps_runtime_retryable_until_cleanup_succeeds() -> None:
     controller = _Controller()
     dispatcher = _ExceptionThenSuccessDispatcher()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=dispatcher,
-        config_loader=_ready_config,
-    )
+    lifecycle = _lifecycle(controller, dispatcher)
     assert lifecycle.start() is True
 
     assert lifecycle.close() is False

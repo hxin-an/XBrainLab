@@ -133,23 +133,18 @@ _ASSISTANT_CONTROLLER_UI_SIGNALS = (
     "turn_finished",
 )
 
+_REJECTED_TURN_MESSAGE = (
+    "The assistant did not accept this request. Retry the request. "
+    "If it happens again, restart the assistant from Settings."
+)
 _DELIVERY_TERMINAL_MESSAGES = {
     "delivery_error": (
         "The assistant could not receive this request. Retry the request. "
         "If it happens again, restart the assistant from Settings."
     ),
-    "delivery_rejected": (
-        "The assistant did not accept this request. Retry the request. "
-        "If it happens again, restart the assistant from Settings."
-    ),
-    "rejected_busy": (
-        "The assistant did not accept this request. Retry the request. "
-        "If it happens again, restart the assistant from Settings."
-    ),
-    "rejected_closing": (
-        "The assistant did not accept this request. Retry the request. "
-        "If it happens again, restart the assistant from Settings."
-    ),
+    "delivery_rejected": _REJECTED_TURN_MESSAGE,
+    "rejected_busy": _REJECTED_TURN_MESSAGE,
+    "rejected_closing": _REJECTED_TURN_MESSAGE,
     "delivery_timeout": (
         "The assistant did not acknowledge this request. Retry the request. "
         "If it happens again, restart the assistant from Settings."
@@ -335,12 +330,7 @@ class AgentManager(QObject):
         self.refresh_backend_status()
 
     def update_ai_btn_state(self, visible):
-        """Sync the AI toggle button checked state with dock visibility.
-
-        Args:
-            visible: Whether the dock is currently visible.
-
-        """
+        """Reflect dock visibility without triggering another toggle."""
         if hasattr(self.main_window, "ai_btn"):
             self.main_window.ai_btn.blockSignals(True)
             self.main_window.ai_btn.setChecked(visible)
@@ -534,19 +524,7 @@ class AgentManager(QObject):
         self.assistant_deactivation_finished.emit(bool(ok), str(message or ""))
 
     def prepare_model_deletion(self, model_name: str) -> bool:
-        """Return whether runtime ownership allows model file deletion.
-
-        Called by ``ModelSettingsDialog`` before deleting a model. If the
-        model is currently loaded in local mode, block deletion until the
-        assistant is switched away from that active local backend.
-
-        Args:
-            model_name: The name of the model being deleted.
-
-        Returns:
-            ``True`` if it is safe to proceed with deletion.
-
-        """
+        """Block deletion while an active or loading local runtime owns a model."""
         if self._assistant_runtime.active_local_runtime_blocks_model_deletion():
             logger.info(
                 "Blocking deletion of active local model: %s",
@@ -631,15 +609,7 @@ class AgentManager(QObject):
         )
 
     def handle_user_input(self, text: str) -> AssistantTurnAdmissionResult:
-        """Handle text input from ChatPanel.
-
-        Adds the message to ``ChatController`` history and forwards it
-        to the ``LLMController`` for processing.
-
-        Args:
-            text: The user's message text.
-
-        """
+        """Commit the user message only after correlated runtime admission."""
         text = text.strip()
         if not text:
             return AssistantTurnAdmissionResult()
@@ -1208,6 +1178,11 @@ class AgentManager(QObject):
         self.status_message_received.emit(projection.footer_hint)
         return True
 
+    def assistant_owned_subprocess_count(self) -> int:
+        """Report runtime ownership even while command admission is closed."""
+        controller = self.agent_controller
+        return controller.owned_subprocess_count() if controller is not None else 0
+
     def close(self) -> bool:
         """Clean up the agent controller resources."""
         self._application_publication_coordinator.close()
@@ -1414,29 +1389,17 @@ class AgentManager(QObject):
         return self._presentation.confirmation_context_changed(request, publication)
 
     def _switch_sub_view(self, panel_index, view_mode):
-        """Switch to a specific tab or view within a panel.
-
-        Args:
-            panel_index: Index of the panel in the stacked widget.
-            view_mode: String identifier for the target sub-view
-                (e.g., ``"saliency_map"``, ``"3d_plot"``).
-
-        """
-        # Map panel index to view mode mapping
-        view_map = {
-            PANEL_VISUALIZATION: {
-                "saliency_map": VISUALIZATION_TAB_SALIENCY_MAP,
-                "spectrogram": VISUALIZATION_TAB_SPECTROGRAM,
-                "topographic_map": VISUALIZATION_TAB_TOPOGRAPHIC_MAP,
-                "3d_plot": VISUALIZATION_TAB_3D_PLOT,
-            },
-            # Future: Add Preprocess or Evaluation panels if they have tabs
-        }
-
-        if panel_index in view_map and view_mode in view_map[panel_index]:
+        """Open the requested Visualization tab once the panel is materialized."""
+        if panel_index != PANEL_VISUALIZATION:
+            return
+        target_tab_index = {
+            "saliency_map": VISUALIZATION_TAB_SALIENCY_MAP,
+            "spectrogram": VISUALIZATION_TAB_SPECTROGRAM,
+            "topographic_map": VISUALIZATION_TAB_TOPOGRAPHIC_MAP,
+            "3d_plot": VISUALIZATION_TAB_3D_PLOT,
+        }.get(view_mode)
+        if target_tab_index is not None:
             target_panel = self.main_window.stack.widget(panel_index)
-            target_tab_index = view_map[panel_index][view_mode]
-
             if hasattr(target_panel, "tabs"):
                 target_panel.tabs.setCurrentIndex(target_tab_index)
                 logger.info(

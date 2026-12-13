@@ -241,41 +241,35 @@ class AssistantRuntimeCoordinator:
                 error=normalized_message,
                 activation_id=activation_id,
             )
-        if preserve_active_runtime and self._active_runtime is not None:
+        active = self._active_runtime if preserve_active_runtime else None
+        if active is not None:
             failed = replace(
-                self._active_runtime,
+                active,
                 phase=AssistantRuntimePhase.FAILED,
                 initialized=True,
                 error=normalized_message,
                 activation_id=activation_id,
             )
-            if request_context is not None:
-                failed = replace(
-                    failed,
-                    requested_model_id=request_context.requested_model_id,
-                    selection_outcome=request_context.selection_outcome,
-                    selection_detail=request_context.selection_detail,
-                    execution_device=request_context.execution_device,
-                    device_fallback_reason=request_context.device_fallback_reason,
-                )
-            return failed
-        failed = AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.FAILED,
-            initialized=False,
-            error=normalized_message,
-            activation_id=activation_id,
-        )
-        if request_context is not None:
-            failed = replace(
-                failed,
-                backend_mode=request_context.backend_mode,
-                requested_model_id=request_context.requested_model_id,
-                selection_outcome=request_context.selection_outcome,
-                selection_detail=request_context.selection_detail,
-                execution_device=request_context.execution_device,
-                device_fallback_reason=request_context.device_fallback_reason,
+        else:
+            failed = AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.FAILED,
+                initialized=False,
+                error=normalized_message,
+                activation_id=activation_id,
             )
-        return failed
+        if request_context is None:
+            return failed
+        return replace(
+            failed,
+            backend_mode=active.backend_mode
+            if active is not None
+            else request_context.backend_mode,
+            requested_model_id=request_context.requested_model_id,
+            selection_outcome=request_context.selection_outcome,
+            selection_detail=request_context.selection_detail,
+            execution_device=request_context.execution_device,
+            device_fallback_reason=request_context.device_fallback_reason,
+        )
 
     @staticmethod
     def _activation_id(payload: object) -> int | None:

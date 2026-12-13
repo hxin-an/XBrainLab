@@ -435,10 +435,6 @@ def _activate_saliency_tab(panel: VisualizationPanel, index: int) -> None:
 def _three_d_actor_count(plotter: object) -> int:
     renderer = getattr(plotter, "renderer", None)
     actors = getattr(renderer, "actors", None)
-    if actors is None:
-        return 0
-    if isinstance(actors, dict):
-        return len(actors)
     try:
         return len(actors)
     except TypeError:
@@ -1057,6 +1053,36 @@ def _interactor_wrapper_released(
     return interactor_ref is None or interactor_ref() is None
 
 
+def _background_diagnostics(service: Any) -> dict[str, object]:
+    """Poll every owner independently, even when one timeout probe fails."""
+
+    def poll(resolve, *args):
+        try:
+            return bool(resolve(service)(*args, timeout=0.0))
+        except Exception as exc:
+            return f"{type(exc).__name__}: {exc}"
+
+    return {
+        "bids_montage_idle": poll(lambda s: s.bids_montage_preparation.wait_for_idle),
+        "training_resource_preview_idle": poll(
+            lambda s: s.training_resource_preview.wait_for_idle
+        ),
+        "training_terminal_idle": poll(
+            lambda s: s.training.wait_for_terminal_notification, None
+        ),
+        "training_delivery_idle": poll(
+            lambda s: s.training_publications.wait_for_training_delivery
+        ),
+        "saliency_job_idle": poll(lambda s: s.training_runtime.wait_for_saliency_job),
+        "saliency_runtime_delivery_idle": poll(
+            lambda s: s.training_runtime.wait_for_saliency_delivery
+        ),
+        "saliency_publication_delivery_idle": poll(
+            lambda s: s.training_publications.wait_for_saliency_delivery
+        ),
+    }
+
+
 def _exercise_active_render_close(
     *,
     app: QApplication,
@@ -1135,37 +1161,6 @@ def _exercise_active_render_close(
                 timeout_seconds=15.0,
             )
         except RuntimeError as exc:
-            background_diagnostics: dict[str, object] = {}
-            background_checks = {
-                "bids_montage_idle": lambda: application_service.bids_montage_preparation.wait_for_idle(
-                    timeout=0.0
-                ),
-                "training_resource_preview_idle": lambda: application_service.training_resource_preview.wait_for_idle(
-                    timeout=0.0
-                ),
-                "training_terminal_idle": lambda: application_service.training.wait_for_terminal_notification(
-                    None, timeout=0.0
-                ),
-                "training_delivery_idle": lambda: application_service.training_publications.wait_for_training_delivery(
-                    timeout=0.0
-                ),
-                "saliency_job_idle": lambda: application_service.training_runtime.wait_for_saliency_job(
-                    timeout=0.0
-                ),
-                "saliency_runtime_delivery_idle": lambda: application_service.training_runtime.wait_for_saliency_delivery(
-                    timeout=0.0
-                ),
-                "saliency_publication_delivery_idle": lambda: application_service.training_publications.wait_for_saliency_delivery(
-                    timeout=0.0
-                ),
-            }
-            for name, check in background_checks.items():
-                try:
-                    background_diagnostics[name] = bool(check())
-                except Exception as diagnostic_error:
-                    background_diagnostics[name] = (
-                        f"{type(diagnostic_error).__name__}: {diagnostic_error}"
-                    )
             view_diagnostics = {}
             for name in ("tab_map", "tab_spectro", "tab_topo", "tab_3d"):
                 view = getattr(visualization_panel, name, None)
@@ -1182,6 +1177,7 @@ def _exercise_active_render_close(
                         getattr(view, "_shutdown_requested", None),
                     ),
                 }
+            preparation = window._panel_preparation
             diagnostics = {
                 "window_visible": window.isVisible(),
                 "closing_in_progress": window._closing_in_progress,
@@ -1196,13 +1192,17 @@ def _exercise_active_render_close(
                     if window._startup_prewarm_worker is not None
                     else None
                 ),
-                "panel_prepare_workers": sorted(window._panel_prepare_workers),
-                "panel_prepare_active_index": window._panel_prepare_active_index,
-                "owned_ui_background_idle": window._owned_ui_background_work_idle(),
+                "panel_prepare_workers": [preparation.index]
+                if preparation and preparation.worker is not None
+                else [],
+                "panel_prepare_active_index": preparation.index
+                if preparation
+                else None,
+                "owned_ui_background_idle": window.background_work_snapshot()["idle"],
                 "visualization_native_idle": (
                     visualization_panel.native_render_work_idle()
                 ),
-                "application_background": background_diagnostics,
+                "application_background": _background_diagnostics(application_service),
                 "views": view_diagnostics,
             }
             raise RuntimeError(

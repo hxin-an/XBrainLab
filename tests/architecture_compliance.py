@@ -185,13 +185,10 @@ def _access_violation(module: str, node: ast.AST) -> str | None:
         )
     ):
         return f"access {field} through a command or publication"
-    if (
-        isinstance(node, ast.Attribute)
-        and _under(module, "XBrainLab.ui")
-        and (
-            (receiver == "worker" and field in {"engine", "generation_thread"})
-            or (receiver == "agent_controller" and field == "worker")
-        )
+    if _under(module, "XBrainLab.ui") and (
+        (receiver == "worker" and field in {"engine", "generation_thread"})
+        or (receiver == "agent_controller" and field == "worker")
+        or field == "_rag_lifecycle"
     ):
         return "use the Assistant runtime snapshot"
     if _bypasses_application_port(module, field or call):

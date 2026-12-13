@@ -228,33 +228,73 @@ class _LazyPanelPlaceholder(QWidget):
         self.detail.setText("Please wait.")
 
 
-class _PanelPrepareDelivery(QObject):
-    """Deliver background import completion to one live MainWindow."""
+class _PanelPreparation(QObject):
+    """One queued or running panel import, including its GUI-thread delivery."""
 
-    def __init__(self, window: Any, panel_index: int) -> None:
+    def __init__(self, window: "MainWindow", index: int) -> None:
         super().__init__(window)
+        self.index = index
         self._window_ref = weakref.ref(window)
-        self._panel_index = panel_index
+        self.worker: Worker | None = None
+        self._failure: tuple | None = None
+        self._panel_class: Any = None
+
+    def _active_window(self) -> "MainWindow | None":
+        window = self._window_ref()
+        if (
+            window is None
+            or sip.isdeleted(window)
+            or window._panel_preparation is not self
+        ):
+            return None
+        return window
+
+    def start(self) -> None:
+        spec = _PANEL_SPECS[self.index]
+        if not spec.background_import_safe:
+            QTimer.singleShot(0, self._prepare_on_gui)
+            return
+        self.worker = Worker(_load_panel_class, spec.module, spec.class_name)
+        self.worker.signals.result.connect(self.handle_result)
+        self.worker.signals.error.connect(self.handle_error)
+        self.worker.signals.finished.connect(self.handle_finished)
+        _require_global_thread_pool().start(self.worker)
+
+    @pyqtSlot()
+    def _prepare_on_gui(self) -> None:
+        window = self._active_window()
+        try:
+            if window is None:
+                return
+            if window._closing_in_progress:
+                window._panel_prepare_queue.insert(0, self.index)
+                return
+            spec = _PANEL_SPECS[self.index]
+            self.handle_result(_load_panel_class(spec.module, spec.class_name))
+        except Exception as exc:
+            self.handle_error((type(exc), exc))
+        finally:
+            self.handle_finished()
 
     @pyqtSlot(object)
     def handle_result(self, panel_class: Any) -> None:
-        window = self._window_ref()
-        if window is None or sip.isdeleted(window):
-            return
-        window._on_panel_prepare_result(self._panel_index, panel_class)
+        self._panel_class = panel_class
 
     @pyqtSlot(tuple)
     def handle_error(self, error: tuple) -> None:
-        window = self._window_ref()
-        if window is None or sip.isdeleted(window):
-            return
-        window._on_panel_prepare_error(self._panel_index, error)
+        self._failure = error
 
     @pyqtSlot()
     def handle_finished(self) -> None:
-        window = self._window_ref()
-        if window is not None and not sip.isdeleted(window):
-            window._clear_panel_prepare_worker(self._panel_index, self)
+        # Both loading and construction failures can synchronously trigger a retry.
+        # Return the slot before publishing either outcome.
+        if (window := self._active_window()) is not None:
+            window._panel_preparation = None
+            QTimer.singleShot(0, window._start_next_panel_prepare)
+            if self._failure is not None:
+                window._on_panel_prepare_error(self.index, self._failure)
+            elif self._panel_class is not None:
+                window._on_panel_prepare_result(self.index, self._panel_class)
         if not sip.isdeleted(self):
             self.deleteLater()
 
@@ -310,12 +350,8 @@ class MainWindow(QMainWindow):
         self.agent_manager = None
         self._loaded_panel_indices: set[int] = set()
         self._startup_prewarm_worker = None
-        self._panel_prepare_workers: dict[
-            int,
-            tuple[Worker, _PanelPrepareDelivery],
-        ] = {}
+        self._panel_preparation: _PanelPreparation | None = None
         self._panel_prepare_queue: list[int] = []
-        self._panel_prepare_active_index: int | None = None
         self._prepared_panel_classes: dict[int, Any] = {}
         self._panel_materialization_pending: set[int] = set()
         self._panel_ready_callbacks: dict[
@@ -752,77 +788,32 @@ class MainWindow(QMainWindow):
         if index in self._prepared_panel_classes:
             self._schedule_panel_materialization(index)
             return
-        if (
-            index in self._panel_prepare_workers
-            or index in self._panel_prepare_queue
-            or self._panel_prepare_active_index == index
+        pending = self._panel_preparation
+        if index in self._panel_prepare_queue or (
+            pending is not None and pending.index == index
         ):
             return
-
-        if (
-            self._startup_prewarm_worker is not None
-            or self._panel_prepare_active_index is not None
-        ):
+        if self._startup_prewarm_worker is not None or pending is not None:
             self._panel_prepare_queue.append(index)
             return
         self._start_panel_prepare(index)
 
     def _start_panel_prepare(self, index: int) -> None:
-        """Start one queued panel import without another import worker in flight."""
-        spec = _PANEL_SPECS[index]
-        if not spec.background_import_safe:
-            self._panel_prepare_active_index = index
-            QTimer.singleShot(0, lambda: self._prepare_panel_class_on_gui(index))
-            return
-
-        delivery: _PanelPrepareDelivery | None = None
+        """Serialize imports and release ownership even if submission fails."""
+        preparation = _PanelPreparation(self, index)
+        self._panel_preparation = preparation
         try:
-            worker = Worker(_load_panel_class, spec.module, spec.class_name)
-            delivery = _PanelPrepareDelivery(self, index)
-            worker.signals.result.connect(delivery.handle_result)
-            worker.signals.error.connect(delivery.handle_error)
-            worker.signals.finished.connect(delivery.handle_finished)
-            self._panel_prepare_workers[index] = (worker, delivery)
-            self._panel_prepare_active_index = index
-
-            thread_pool = _require_global_thread_pool()
-            thread_pool.start(worker)
+            preparation.start()
         except Exception as exc:
-            self._panel_prepare_workers.pop(index, None)
-            if self._panel_prepare_active_index == index:
-                self._panel_prepare_active_index = None
-            if delivery is not None:
-                delivery.deleteLater()
-            logger.warning("Could not start %s panel preparation: %s", spec.label, exc)
-            self._show_panel_prepare_failure(index)
-            QTimer.singleShot(0, self._start_next_panel_prepare)
-
-    def _prepare_panel_class_on_gui(self, index: int) -> None:
-        """Resolve Qt-native panel modules on the application thread."""
-        if self._closing_in_progress or self._panel_prepare_active_index != index:
-            if self._panel_prepare_active_index == index:
-                self._panel_prepare_active_index = None
-            return
-        spec = _PANEL_SPECS[index]
-        try:
-            panel_class = _load_panel_class(spec.module, spec.class_name)
-        except Exception as exc:
-            logger.warning("Could not prepare %s panel: %s", spec.label, exc)
-            self._panel_prepare_active_index = None
-            self._show_panel_prepare_failure(index)
-            QTimer.singleShot(0, self._start_next_panel_prepare)
-            return
-
-        self._panel_prepare_active_index = None
-        self._on_panel_prepare_result(index, panel_class)
-        QTimer.singleShot(0, self._start_next_panel_prepare)
+            preparation.handle_finished()
+            self._on_panel_prepare_error(index, (type(exc), exc))
 
     def _start_next_panel_prepare(self) -> None:
         """Start the next valid first-open request after prior ownership ends."""
         if (
             self._closing_in_progress
             or self._startup_prewarm_worker is not None
-            or self._panel_prepare_active_index is not None
+            or self._panel_preparation is not None
         ):
             return
         while self._panel_prepare_queue:
@@ -834,12 +825,12 @@ class MainWindow(QMainWindow):
             ):
                 continue
             self._start_panel_prepare(index)
-            if self._panel_prepare_active_index is not None:
+            if self._panel_preparation is not None:
                 return
 
     def _on_panel_prepare_result(self, index: int, panel_class: Any) -> None:
         """Cache a prepared class and queue QWidget creation on the GUI thread."""
-        if self._closing_in_progress or sip.isdeleted(self):
+        if sip.isdeleted(self):
             return
         self._prepared_panel_classes[index] = panel_class
         if self.stack.currentIndex() == index:
@@ -866,20 +857,6 @@ class MainWindow(QMainWindow):
                 6000,
             )
         self._deliver_panel_failed_callbacks(index)
-
-    def _clear_panel_prepare_worker(
-        self,
-        index: int,
-        delivery: _PanelPrepareDelivery | None = None,
-    ) -> None:
-        """Release one background import owner after its terminal signal."""
-        owner = self._panel_prepare_workers.get(index)
-        if delivery is not None and (owner is None or owner[1] is not delivery):
-            return
-        self._panel_prepare_workers.pop(index, None)
-        if self._panel_prepare_active_index == index:
-            self._panel_prepare_active_index = None
-        QTimer.singleShot(0, self._start_next_panel_prepare)
 
     def _restore_panel_placeholder(self, index: int) -> _LazyPanelPlaceholder:
         """Restore the pre-materialization widget after a failed construction."""
@@ -916,7 +893,6 @@ class MainWindow(QMainWindow):
         self._prepared_panel_classes.pop(index, None)
         self._panel_materialization_pending.discard(index)
         self._loaded_panel_indices.discard(index)
-        self._clear_panel_prepare_worker(index)
         self._restore_panel_placeholder(index)
         self._show_panel_prepare_failure(index)
 
@@ -1478,7 +1454,7 @@ class MainWindow(QMainWindow):
             or self._startup_prewarm_worker is not None
         ):
             return
-        if self._panel_prepare_active_index is not None or self._panel_prepare_queue:
+        if self._panel_preparation is not None or self._panel_prepare_queue:
             if not self._startup_prewarm_retry_pending:
                 self._startup_prewarm_retry_pending = True
                 QTimer.singleShot(250, self._retry_startup_prewarm)
@@ -1676,8 +1652,7 @@ class MainWindow(QMainWindow):
         if not self._close_assistant_for_shutdown():
             self._handle_assistant_shutdown_failure(event)
             return
-        if not self._owned_ui_background_work_idle():
-            self._pre_close_background_snapshot = None
+        if not self._capture_pre_close_background_snapshot():
             event.ignore()
             self._schedule_close_retry()
             status_bar = self.statusBar()
@@ -1686,10 +1661,6 @@ class MainWindow(QMainWindow):
                     "Finishing background interface work before closing...",
                     3000,
                 )
-            return
-        if not self._capture_pre_close_background_snapshot():
-            event.ignore()
-            self._schedule_close_retry()
             return
         self._begin_desktop_render_shutdown()
         if not (
@@ -1804,39 +1775,35 @@ class MainWindow(QMainWindow):
         if callable(resume):
             resume()
 
-    def _owned_ui_background_work_idle(self) -> bool:
-        """Return whether every UI-owned background worker is terminal."""
-        return bool(self.background_work_snapshot()["idle"])
+    @staticmethod
+    def _exactly_idle(
+        application_idle: object, workers: object, processes: object
+    ) -> bool:
+        # False compares equal to zero, but it is not a measured worker count.
+        return application_idle is True and all(
+            type(n) is int and n == 0 for n in (workers, processes)
+        )
 
     def _capture_pre_close_background_snapshot(self) -> bool:
-        """Bind exact idle ownership evidence to the active close attempt."""
+        """Bind the same measurement used for admission to this close attempt."""
+        self._pre_close_background_snapshot = None
         attempt_id = self._close_attempt_id
         if not isinstance(attempt_id, str) or not attempt_id.strip():
-            self._pre_close_background_snapshot = None
             logger.error("Close ownership evidence lacks an active attempt identity.")
             return False
         snapshot = self.background_work_snapshot()
+        if snapshot.get("idle") is not True:
+            return False
         workers = snapshot.get("remaining_workers")
-        subprocesses = snapshot.get("remaining_subprocesses")
-        verified = (
-            snapshot.get("idle") is True
-            and snapshot.get("application_idle") is True
-            and isinstance(workers, int)
-            and not isinstance(workers, bool)
-            and workers == 0
-            and isinstance(subprocesses, int)
-            and not isinstance(subprocesses, bool)
-            and subprocesses == 0
-        )
-        if not verified:
-            self._pre_close_background_snapshot = None
+        processes = snapshot.get("remaining_subprocesses")
+        if not self._exactly_idle(snapshot.get("application_idle"), workers, processes):
             logger.error("Close ownership evidence was not exactly idle.")
             return False
         self._pre_close_background_snapshot = {
             "close_attempt_id": attempt_id,
             "pre_close_application_idle": True,
             "pre_close_remaining_workers": workers,
-            "pre_close_remaining_subprocesses": subprocesses,
+            "pre_close_remaining_subprocesses": processes,
         }
         return True
 
@@ -1886,9 +1853,7 @@ class MainWindow(QMainWindow):
     def background_work_snapshot(self) -> dict[str, int | bool]:
         """Expose non-blocking close ownership evidence to product diagnostics."""
         startup_workers = int(self._startup_prewarm_worker is not None)
-        panel_workers = len(self._panel_prepare_workers) + int(
-            self._panel_prepare_active_index is not None
-        )
+        panel_workers = int(self._panel_preparation is not None)
         command_workers = application_command_registry().active_count()
         visualization_idle = self._visualization_native_render_idle()
         evaluation_workers, evaluation_idle = self._panel_workers(
@@ -1937,28 +1902,16 @@ class MainWindow(QMainWindow):
             return
         attempt_id = self._close_attempt_id
         snapshot = self._pre_close_background_snapshot
-        workers = (
-            snapshot.get("pre_close_remaining_workers")
-            if isinstance(snapshot, Mapping)
-            else None
-        )
-        subprocesses = (
-            snapshot.get("pre_close_remaining_subprocesses")
-            if isinstance(snapshot, Mapping)
-            else None
-        )
         if (
             not isinstance(attempt_id, str)
             or not attempt_id.strip()
             or not isinstance(snapshot, Mapping)
             or snapshot.get("close_attempt_id") != attempt_id
-            or snapshot.get("pre_close_application_idle") is not True
-            or not isinstance(workers, int)
-            or isinstance(workers, bool)
-            or workers != 0
-            or not isinstance(subprocesses, int)
-            or isinstance(subprocesses, bool)
-            or subprocesses != 0
+            or not self._exactly_idle(
+                snapshot.get("pre_close_application_idle"),
+                snapshot.get("pre_close_remaining_workers"),
+                snapshot.get("pre_close_remaining_subprocesses"),
+            )
         ):
             logger.error(
                 "Refused to publish stale or incomplete pre-close ownership evidence."
@@ -1968,45 +1921,17 @@ class MainWindow(QMainWindow):
         self.shutdown_completed.emit({**snapshot, "application_closed": True})
 
     def _assistant_owned_subprocess_count(self) -> int:
-        """Return exact known Assistant/model-download process ownership."""
-        agent_manager = getattr(self, "agent_manager", None)
-        if agent_manager is None:
+        """Only the runtime can attest to its child processes. Fail closed on errors."""
+        if self.agent_manager is None:
             return 0
-        declared_snapshot_getter = getattr(
-            type(agent_manager),
-            "background_work_snapshot",
-            None,
-        )
-        snapshot_getter = getattr(agent_manager, "background_work_snapshot", None)
-        if callable(declared_snapshot_getter) and callable(snapshot_getter):
-            try:
-                snapshot = snapshot_getter()
-                count = (
-                    snapshot.get("remaining_subprocesses", 0)
-                    if isinstance(snapshot, Mapping)
-                    else 1
-                )
-            except Exception:
-                logger.exception("Could not verify Assistant subprocess ownership.")
-                return 1
+        try:
+            count = self.agent_manager.assistant_owned_subprocess_count()
             if type(count) is int and count >= 0:
                 return count
-        runtime = getattr(agent_manager, "assistant_runtime", None)
-        if runtime is None or not isinstance(
-            getattr(type(runtime), "controller", None),
-            property,
-        ):
-            return 0
-        controller = getattr(runtime, "controller", None)
-        worker = getattr(controller, "worker", None)
-        engine = getattr(worker, "engine", None)
-        engine_processes = int(bool(getattr(engine, "is_alive", False)))
-        rag_lifecycle = getattr(controller, "_rag_lifecycle", None)
-        has_active_process = getattr(rag_lifecycle, "has_active_process", None)
-        rag_processes = int(
-            bool(has_active_process) if isinstance(has_active_process, bool) else 0
-        )
-        return engine_processes + rag_processes
+            logger.error("Invalid Assistant subprocess count.")
+        except Exception:
+            logger.exception("Could not verify Assistant subprocess ownership.")
+        return 1
 
     def _begin_visualization_render_shutdown(self) -> None:
         """Ask the loaded Visualization panel to reject new native work."""
@@ -2300,6 +2225,9 @@ class MainWindow(QMainWindow):
         if callable(resume):
             resume()
         self._set_close_interaction_enabled(True)
+        # Imports may have completed or paused while the close fence was active.
+        self._schedule_panel_materialization(self.stack.currentIndex())
+        self._start_next_panel_prepare()
 
     def _set_close_interaction_enabled(self, enabled: bool) -> None:
         """Enable or disable every user command surface, including docks."""
