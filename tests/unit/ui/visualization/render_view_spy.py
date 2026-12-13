@@ -12,8 +12,11 @@ from XBrainLab.backend.application import (
     ApplicationService,
     ApplicationViewPublication,
     CommandResult,
+    SaliencyPlanIdentity,
     SaliencyRenderData,
     SaliencyRenderPublication,
+    SaliencyRenderRequest,
+    SaliencyRunIdentity,
 )
 from XBrainLab.backend.application.saliency_render_work import (
     SaliencyRenderWorkController,
@@ -151,3 +154,71 @@ def isolated_render_views(*, real_3d=False):
         for name in names:
             stack.enter_context(patch.object(panel, name, _RenderViewSpy))
         yield
+
+
+def single_channel_publication(
+    *,
+    method: str = "Gradient",
+    class_names: tuple[str, ...] = ("left",),
+    class_keys: tuple[object, ...] | None = None,
+    generation: int = 2,
+    training_generation: int = 4,
+) -> SaliencyRenderPublication:
+    request = SaliencyRenderRequest(
+        publication_generation=generation,
+        run=SaliencyRunIdentity(
+            plan=SaliencyPlanIdentity(plan_index=0),
+            run_index=0,
+        ),
+        method=method,
+    )
+    keys = tuple(range(len(class_names))) if class_keys is None else class_keys
+    data = SaliencyRenderData(
+        method=method,
+        saliency_by_class={key: np.ones((1, 1, 3)) for key in keys},
+        class_map=tuple(enumerate(class_names)),
+        event_ids={name: index for index, name in enumerate(class_names)},
+        channel_names=("C3",),
+        channel_positions=((0.0, 0.0, 0.1),),
+        sfreq=128.0,
+        tmin=0.0,
+    )
+    return SaliencyRenderPublication(
+        request=request,
+        generation=generation,
+        training_generation=training_generation,
+        data=data,
+    )
+
+
+class NativeInteractor(QWidget):
+    """Track native close separately from Qt wrapper disposal."""
+
+    def __init__(self, widget, *, failure=None):
+        super().__init__(widget.plot_container)
+        widget.plot_layout.addWidget(self)
+        widget.plotter_widget = self
+        self.close_calls = self.delete_later_calls = 0
+        self.failure = failure
+        self._closed = False
+        self._RenderWindow = object()
+        self.iren = object()
+        self.renderer = object()
+
+    def release_handles(self):
+        self._closed = True
+        self._RenderWindow = self.iren = self.renderer = None
+
+    def close(self):
+        self.close_calls += 1
+        if self.failure == "close":
+            raise RuntimeError("native close failed")
+        if self.failure != "unverified":
+            self.release_handles()
+        return True
+
+    def deleteLater(self):
+        self.delete_later_calls += 1
+        if self.failure == "release":
+            raise RuntimeError("wrapper release failed")
+        super().deleteLater()

@@ -10,7 +10,6 @@ from PyQt6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 from tests.unit.ui.test_evaluation_panel_redesign import (
     _detached_render,
     _install_evaluation_read_side,
-    _serialized_evaluation_result,
 )
 from XBrainLab.backend.application import EvaluationPlanIdentity
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
@@ -32,10 +31,7 @@ def panel_parent(qtbot):
 def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
     qtbot, monkeypatch, panel_parent
 ):
-    runtime, _ = _install_evaluation_read_side(
-        monkeypatch,
-        lambda *_a, **_k: _serialized_evaluation_result(second_run_finished=True),
-    )
+    runtime = _install_evaluation_read_side(monkeypatch, second_run_finished=True)
     names = dict(
         enumerate(
             [
@@ -103,12 +99,7 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
 def test_summary_requires_multiple_completed_runs(
     qtbot, monkeypatch, second_finished, panel_parent
 ):
-    _install_evaluation_read_side(
-        monkeypatch,
-        lambda *_args, **_kwargs: _serialized_evaluation_result(
-            second_run_finished=second_finished,
-        ),
-    )
+    _install_evaluation_read_side(monkeypatch, second_run_finished=second_finished)
     parent = panel_parent
     panel = EvaluationPanel(parent=parent)
     panel.update_panel()

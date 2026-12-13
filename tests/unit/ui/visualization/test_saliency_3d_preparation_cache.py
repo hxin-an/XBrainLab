@@ -8,8 +8,10 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.visualization.render_view_spy import method_coverage
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -17,62 +19,19 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.backend.application.state import (
-    SaliencyClassCoverageSnapshot,
-    SaliencyMethodCoverageSnapshot,
-)
 from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
 )
 
 
-class _Signal:
-    def __init__(self) -> None:
-        self._callbacks = []
-
-    def connect(self, callback) -> None:
-        self._callbacks.append(callback)
-
-    def disconnect(self, callback=None) -> None:
-        if callback is None:
-            self._callbacks.clear()
-            return
-        self._callbacks.remove(callback)
-
-    def emit(self, *args) -> None:
-        for callback in tuple(self._callbacks):
-            callback(*args)
-
-
-class _ImmediateWorker:
-    def __init__(self, fn, *args, **kwargs) -> None:
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = SimpleNamespace(
-            result=_Signal(),
-            error=_Signal(),
-            finished=_Signal(),
-        )
-
-    def run(self) -> None:
-        self.signals.result.emit(self.fn(*self.args, **self.kwargs))
-        self.signals.finished.emit()
-
-
 class _ImmediatePool:
-    def __init__(self) -> None:
-        self.workers: list[_ImmediateWorker] = []
+    """Run the actual Qt worker synchronously for deterministic cache transitions."""
 
-    def start(self, worker: _ImmediateWorker) -> None:
-        self.workers.append(worker)
-        try:
-            worker.run()
-        finally:
-            self.workers.remove(worker)
+    def start(self, worker):
+        worker.run()
 
-    def clear(self) -> None:
+    def clear(self):
         pass
 
 
@@ -114,7 +73,6 @@ def _publication(
 
 @pytest.fixture
 def widget(qtbot, monkeypatch) -> Saliency3DPlotWidget:
-    monkeypatch.setattr(plot_3d_view, "Worker", _ImmediateWorker)
     monkeypatch.setattr(
         Saliency3DPlotWidget,
         "_interactive_3d_runtime_available",
@@ -128,25 +86,7 @@ def widget(qtbot, monkeypatch) -> Saliency3DPlotWidget:
     instance.plot_layout.addWidget(plotter)
     instance.plotter_widget = plotter
     instance._do_3d_plot_if_alive = MagicMock()
-    instance.set_saliency_coverage(
-        SaliencyMethodCoverageSnapshot(
-            method="Gradient",
-            available=True,
-            complete=True,
-            classes=[
-                SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="left",
-                    available=True,
-                ),
-                SaliencyClassCoverageSnapshot(
-                    class_index=1,
-                    display_name="right",
-                    available=True,
-                ),
-            ],
-        )
-    )
+    instance.set_saliency_coverage(method_coverage(left=True, right=True))
     return instance
 
 
@@ -229,6 +169,9 @@ def test_prepared_engine_cache_does_not_own_full_publication_payloads(
     assert prepare_count == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
     widget._do_3d_plot_if_alive.reset_mock()
     del publication
+    # Qt defers disposal of disconnected Python signal proxies.
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     gc.collect()
 
     assert all(reference() is None for reference in publication_refs)

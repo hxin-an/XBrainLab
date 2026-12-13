@@ -13,36 +13,20 @@ from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.visualization.render_view_spy import (
+    NativeInteractor,
+    single_channel_publication,
+)
 from XBrainLab.backend.application import state
 from XBrainLab.backend.application.saliency_render import (
-    SaliencyPlanIdentity,
     SaliencyRenderData,
     SaliencyRenderPublication,
-    SaliencyRenderRequest,
-    SaliencyRunIdentity,
 )
+from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
 )
-
-
-class _Signal:
-    def __init__(self) -> None:
-        self._callbacks = []
-
-    def connect(self, callback) -> None:
-        self._callbacks.append(callback)
-
-    def emit(self, *args) -> None:
-        for callback in tuple(self._callbacks):
-            callback(*args)
-
-    def disconnect(self, callback=None) -> None:
-        if callback is None:
-            self._callbacks.clear()
-            return
-        self._callbacks.remove(callback)
 
 
 def test_interactive_probe_disables_core_dumps_before_native_imports():
@@ -121,15 +105,6 @@ def test_interactive_probe_disables_core_dumps_before_native_imports():
     )
 
 
-class _ManualWorker:
-    def __init__(self, *_args, **_kwargs) -> None:
-        self.signals = SimpleNamespace(
-            result=_Signal(),
-            error=_Signal(),
-            finished=_Signal(),
-        )
-
-
 class _CollectingPool:
     def __init__(self) -> None:
         self.workers = []
@@ -141,47 +116,13 @@ class _CollectingPool:
         pass
 
 
-def _render_publication(
-    *,
-    method: str = "Gradient",
-    class_names: tuple[str, ...] = ("left",),
-    generation: int = 2,
-) -> SaliencyRenderPublication:
-    request = SaliencyRenderRequest(
-        publication_generation=generation,
-        run=SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(plan_index=0),
-            run_index=0,
-        ),
-        method=method,
-    )
-    data = SaliencyRenderData(
-        method=method,
-        saliency_by_class={
-            index: np.ones((1, 1, 3)) for index, _name in enumerate(class_names)
-        },
-        class_map=tuple(enumerate(class_names)),
-        event_ids={name: index for index, name in enumerate(class_names)},
-        channel_names=("C3",),
-        channel_positions=((0.0, 0.0, 0.1),),
-        sfreq=128.0,
-        tmin=0.0,
-    )
-    return SaliencyRenderPublication(
-        request=request,
-        generation=generation,
-        training_generation=4,
-        data=data,
-    )
-
-
 def _install_manual_workers(widget, monkeypatch):
-    workers: list[_ManualWorker] = []
+    workers: list[Worker] = []
     worker_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
     pool = _CollectingPool()
 
     def make_worker(*args, **kwargs):
-        worker = _ManualWorker()
+        worker = Worker(*args, **kwargs)
         workers.append(worker)
         worker_calls.append((args, kwargs))
         return worker
@@ -222,7 +163,7 @@ def test_3d_background_paths_do_not_depend_on_the_global_qthreadpool():
 def test_3d_cancelled_commit_cannot_create_a_scene(widget, monkeypatch):
     """A real 3D widget obeys parent cancellation before native canvas mutation."""
     workers, _, _ = _install_manual_workers(widget, monkeypatch)
-    publication = _render_publication()
+    publication = single_channel_publication()
     terminal = []
     widget.render_terminal.connect(lambda *args: terminal.append(args))
     guard = MagicMock(return_value=False)
@@ -242,7 +183,7 @@ def test_3d_cancelled_commit_cannot_create_a_scene(widget, monkeypatch):
 
 def test_3d_failed_worker_emits_exact_terminal_for_parent(widget, monkeypatch):
     workers, _, _ = _install_manual_workers(widget, monkeypatch)
-    publication = _render_publication()
+    publication = single_channel_publication()
     terminal = []
     widget.render_terminal.connect(lambda *args: terminal.append(args))
     request_id = _start_engine_for_publication(widget, publication)
@@ -276,40 +217,28 @@ def widget(qtbot, monkeypatch):
     return instance
 
 
+def _fail_start(widget, monkeypatch, stage, kind):
+    if stage == "constructor":
+        error = RuntimeError(f"{kind} worker construction failed")
+        monkeypatch.setattr(plot_3d_view, "Worker", MagicMock(side_effect=error))
+        return None
+
+    worker = Worker(lambda: None)
+    monkeypatch.setattr(plot_3d_view, "Worker", MagicMock(return_value=worker))
+    pool = _CollectingPool()
+    pool.start = MagicMock(side_effect=RuntimeError(f"{kind} thread pool start failed"))
+    monkeypatch.setattr(widget._worker_pool_owner, "_thread_pool", pool)
+    return worker
+
+
 @pytest.mark.parametrize("failure_stage", ["constructor", "pool_start"])
 def test_3d_engine_start_failure_releases_worker_and_allows_retry(
     widget,
     monkeypatch,
     failure_stage,
 ):
-    publication = _render_publication(method="SmoothGrad", generation=7)
-    failed_worker = None
-    if failure_stage == "constructor":
-
-        def fail_worker(*_args, **_kwargs):
-            raise RuntimeError("engine worker construction failed")
-
-        monkeypatch.setattr(plot_3d_view, "Worker", fail_worker)
-    else:
-        failed_worker = _ManualWorker()
-        monkeypatch.setattr(
-            plot_3d_view,
-            "Worker",
-            lambda *_args, **_kwargs: failed_worker,
-        )
-
-        class FailingPool:
-            def start(self, _worker) -> None:
-                raise RuntimeError("engine thread pool start failed")
-
-            def clear(self) -> None:
-                pass
-
-        monkeypatch.setattr(
-            widget._worker_pool_owner,
-            "_thread_pool",
-            FailingPool(),
-        )
+    publication = single_channel_publication(method="SmoothGrad", generation=7)
+    failed_worker = _fail_start(widget, monkeypatch, failure_stage, "engine")
 
     failed_request_id = _start_engine_for_publication(widget, publication)
 
@@ -366,7 +295,7 @@ def test_failed_3d_engine_preparation_allows_retry_of_the_same_scene(
     monkeypatch,
 ):
     """A failed preparation must not reserve its scene key indefinitely."""
-    publication = _render_publication(generation=13)
+    publication = single_channel_publication(generation=13)
     widget.set_saliency_coverage(
         state.SaliencyMethodCoverageSnapshot(
             method="Gradient",
@@ -403,7 +332,7 @@ def test_failed_final_3d_render_allows_retry_of_the_same_scene(
     monkeypatch,
 ):
     """A head-plot failure releases the current scene key for an exact retry."""
-    publication = _render_publication(generation=14)
+    publication = single_channel_publication(generation=14)
     plotter = QWidget(widget.plot_container)
     widget.plot_layout.addWidget(plotter)
     widget.plotter_widget = plotter
@@ -466,7 +395,7 @@ def test_stale_final_3d_render_failure_keeps_newer_scene_key(
     widget,
     monkeypatch,
 ):
-    publication = _render_publication(generation=15)
+    publication = single_channel_publication(generation=15)
     plotter = QWidget(widget.plot_container)
     widget.plot_layout.addWidget(plotter)
     widget.plotter_widget = plotter
@@ -499,34 +428,8 @@ def test_3d_runtime_probe_start_failure_releases_worker_and_allows_retry(
     monkeypatch,
     failure_stage,
 ):
-    publication = _render_publication(generation=11)
-    failed_worker = None
-    if failure_stage == "constructor":
-
-        def fail_worker(*_args, **_kwargs):
-            raise RuntimeError("probe worker construction failed")
-
-        monkeypatch.setattr(plot_3d_view, "Worker", fail_worker)
-    else:
-        failed_worker = _ManualWorker()
-        monkeypatch.setattr(
-            plot_3d_view,
-            "Worker",
-            lambda *_args, **_kwargs: failed_worker,
-        )
-
-        class FailingPool:
-            def start(self, _worker) -> None:
-                raise RuntimeError("probe thread pool start failed")
-
-            def clear(self) -> None:
-                pass
-
-        monkeypatch.setattr(
-            widget._worker_pool_owner,
-            "_thread_pool",
-            FailingPool(),
-        )
+    publication = single_channel_publication(generation=11)
+    failed_worker = _fail_start(widget, monkeypatch, failure_stage, "probe")
 
     widget._start_interactive_3d_runtime_probe(
         publication,
@@ -573,7 +476,7 @@ def test_3d_geometry_handoff_failure_is_typed_and_cleaned_once(
     widget,
     monkeypatch,
 ):
-    publication = _render_publication(
+    publication = single_channel_publication(
         method="VarGrad",
         generation=17,
     )
@@ -622,7 +525,7 @@ def test_3d_engine_terminal_error_is_sanitized_and_logged(
     caplog,
     capture_product_logs,
 ) -> None:
-    publication = _render_publication(generation=19)
+    publication = single_channel_publication(generation=19)
     workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
     _start_engine_for_publication(widget, publication)
 
@@ -645,8 +548,8 @@ def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
     widget,
     monkeypatch,
 ):
-    first_publication = _render_publication(generation=21)
-    current_publication = _render_publication(
+    first_publication = single_channel_publication(generation=21)
+    current_publication = single_channel_publication(
         method="SmoothGrad",
         class_names=("left", "right"),
         generation=22,
@@ -685,7 +588,7 @@ def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
     current.signals.finished.emit()
     assert widget._engine_worker is None
 
-    failed_probe_publication = _render_publication(generation=23)
+    failed_probe_publication = single_channel_publication(generation=23)
     widget._start_interactive_3d_runtime_probe(
         failed_probe_publication,
         False,
@@ -703,7 +606,7 @@ def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
     first_probe.signals.finished.emit()
     assert widget._runtime_probe_worker is None
 
-    current_probe_publication = _render_publication(generation=24)
+    current_probe_publication = single_channel_publication(generation=24)
     widget._start_interactive_3d_runtime_probe(
         current_probe_publication,
         True,
@@ -732,8 +635,8 @@ def test_3d_worker_is_owned_until_finished_and_serializes_replacement(
     monkeypatch,
     worker_kind,
 ):
-    first_publication = _render_publication(generation=61)
-    second_publication = _render_publication(generation=62)
+    first_publication = single_channel_publication(generation=61)
+    second_publication = single_channel_publication(generation=62)
     workers, pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
 
     if worker_kind == "engine":
@@ -777,7 +680,7 @@ def test_new_plot_state_invalidates_old_engine_completion(
     replacement,
     expected_message,
 ):
-    publication = _render_publication(generation=31)
+    publication = single_channel_publication(generation=31)
     workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
     old_request_id = _start_engine_for_publication(widget, publication)
     old_worker = workers[0]
@@ -819,11 +722,11 @@ def test_runtime_probe_completion_is_isolated_to_its_request_generation(
     monkeypatch,
 ):
     workers, pool, worker_calls = _install_manual_workers(widget, monkeypatch)
-    first_publication = _render_publication(
+    first_publication = single_channel_publication(
         method="Gradient",
         generation=41,
     )
-    second_publication = _render_publication(
+    second_publication = single_channel_publication(
         method="SmoothGrad",
         generation=42,
     )
@@ -880,7 +783,7 @@ def test_close_invalidates_engine_completion_before_geometry_initialization(
     widget,
     monkeypatch,
 ):
-    publication = _render_publication(generation=51)
+    publication = single_channel_publication(generation=51)
     workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
     request_id = _start_engine_for_publication(widget, publication)
     old_worker = workers[0]
@@ -927,7 +830,7 @@ def test_close_invalidates_runtime_probe_completion_before_render_restart(
     widget,
     monkeypatch,
 ):
-    publication = _render_publication(generation=52)
+    publication = single_channel_publication(generation=52)
     workers, _pool, _worker_calls = _install_manual_workers(widget, monkeypatch)
 
     widget._start_interactive_3d_runtime_probe(publication, True)
@@ -968,40 +871,26 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
 ):
     monkeypatch.setattr(plot_3d_view, "pyvistaqt", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
-    publication = _render_publication(generation=71)
+    publication = single_channel_publication(generation=71)
     workers, _pool, _worker_calls = _install_manual_workers(instance, monkeypatch)
-    callback_entries: list[tuple[str, bool]] = []
-
+    callbacks = MagicMock()
+    # Both completion paths first release the worker on the live receiver.
+    monkeypatch.setattr(instance, "_release_worker", callbacks.finished)
     if worker_kind == "engine":
-        instance._on_3d_engine_ready = lambda *_args, **_kwargs: (
-            callback_entries.append(("result", sip.isdeleted(instance)))
-        )
-        instance._on_3d_engine_error = lambda *_args, **_kwargs: (
-            callback_entries.append(("error", sip.isdeleted(instance)))
-        )
-        instance._on_engine_worker_finished = lambda *_args, **_kwargs: (
-            callback_entries.append(("finished", sip.isdeleted(instance)))
-        )
+        monkeypatch.setattr(instance, "_on_3d_engine_ready", callbacks.result)
+        monkeypatch.setattr(instance, "_on_3d_engine_error", callbacks.error)
         _start_engine_for_publication(instance, publication)
-        worker = workers[0]
         result = (MagicMock(), 1)
     else:
-        instance._on_interactive_3d_runtime_probe_result = (
-            lambda *_args, **_kwargs: callback_entries.append(
-                ("result", sip.isdeleted(instance)),
-            )
+        monkeypatch.setattr(
+            instance, "_on_interactive_3d_runtime_probe_result", callbacks.result
         )
-        instance._on_interactive_3d_runtime_probe_error = (
-            lambda *_args, **_kwargs: callback_entries.append(
-                ("error", sip.isdeleted(instance)),
-            )
-        )
-        instance._on_runtime_probe_worker_finished = lambda *_args, **_kwargs: (
-            callback_entries.append(("finished", sip.isdeleted(instance)))
+        monkeypatch.setattr(
+            instance, "_on_interactive_3d_runtime_probe_error", callbacks.error
         )
         instance._start_interactive_3d_runtime_probe(publication, False)
-        worker = workers[0]
         result = (False, "unavailable")
+    worker = workers[0]
 
     owner = instance._worker_pool_owner
     instance.deleteLater()
@@ -1013,7 +902,7 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
     worker.signals.error.emit((RuntimeError, RuntimeError("late failure"), ""))
     worker.signals.finished.emit()
 
-    assert callback_entries == []
+    assert callbacks.mock_calls == []
     assert owner.active_worker_count == 0
     qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=1000)
 
@@ -1024,27 +913,7 @@ def test_deferred_delete_is_consumed_when_native_interactor_close_fails(
     monkeypatch.setattr(plot_3d_view, "pyvistaqt", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
 
-    class _FailingInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.should_fail = True
-            self.close_calls = 0
-            self._closed = False
-            self._RenderWindow = object()
-            self.iren = object()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            if self.should_fail:
-                raise RuntimeError("native close failed")
-            self._closed = True
-            self._RenderWindow = None
-            self.iren = None
-            return True
-
-    plotter = _FailingInteractor(instance.plot_container)
-    instance.plot_layout.addWidget(plotter)
-    instance.plotter_widget = plotter
+    plotter = NativeInteractor(instance, failure="close")
     cleanup_state = instance._native_interactor_cleanup_state
 
     instance.deleteLater()
@@ -1058,7 +927,7 @@ def test_deferred_delete_is_consumed_when_native_interactor_close_fails(
     assert cleanup_state.close_successes == 0
     assert instance.plotter_widget is plotter
 
-    plotter.should_fail = False
+    plotter.failure = None
     assert instance.finalize_native_render_resources() is True
     _flush_deferred_deletes()
     assert sip.isdeleted(instance)
@@ -1073,31 +942,7 @@ def test_3d_native_resource_finalizer_closes_interactor_once_across_child_paths(
 ):
     widget = Saliency3DPlotWidget(parent=None)
 
-    class _TrackedInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.close_calls = 0
-            self.delete_later_calls = 0
-            self._closed = False
-            self._RenderWindow = object()
-            self.iren = object()
-            self.renderer = object()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            self._closed = True
-            self._RenderWindow = None
-            self.iren = None
-            self.renderer = None
-            return True
-
-        def deleteLater(self) -> None:
-            self.delete_later_calls += 1
-            super().deleteLater()
-
-    plotter = _TrackedInteractor(widget.plot_container)
-    widget.plot_layout.addWidget(plotter)
-    widget.plotter_widget = plotter
+    plotter = NativeInteractor(widget)
     assert widget.native_render_resources_finalized() is False
 
     with patch.object(
@@ -1123,34 +968,9 @@ def test_3d_native_resource_finalizer_closes_interactor_once_across_child_paths(
     assert widget.native_render_resources_finalized() is True
 
 
-def test_3d_finalizer_retains_native_ownership_and_reports_close_failure(widget):
-    class _FailingInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.close_calls = 0
-            self.delete_later_calls = 0
-            self.should_fail = True
-            self._closed = False
-            self._RenderWindow = object()
-            self.iren = object()
-            self.renderer = object()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            if self.should_fail:
-                raise RuntimeError("native close failed")
-            self._closed = True
-            self._RenderWindow = None
-            self.iren = None
-            self.renderer = None
-            return True
-
-        def deleteLater(self) -> None:
-            self.delete_later_calls += 1
-
-    plotter = _FailingInteractor(widget.plot_container)
-    widget.plot_layout.addWidget(plotter)
-    widget.plotter_widget = plotter
+@pytest.mark.parametrize("failure", ["close", "unverified"])
+def test_3d_finalizer_retains_native_ownership_until_close_verified(widget, failure):
+    plotter = NativeInteractor(widget, failure=failure)
 
     assert widget.finalize_native_render_resources() is False
 
@@ -1159,93 +979,32 @@ def test_3d_finalizer_retains_native_ownership_and_reports_close_failure(widget)
     assert cleanup_state.finalize_count == 0
     assert cleanup_state.close_attempts == 1
     assert cleanup_state.close_successes == 0
-    assert "native close failed" in cleanup_state.failure
+    assert cleanup_state.failure
+    if failure == "close":
+        assert "native close failed" in cleanup_state.failure
     assert widget.plotter_widget is plotter
     assert plotter.parent() is widget.plot_container
     assert widget.plot_layout.indexOf(plotter) >= 0
     assert plotter.delete_later_calls == 0
     assert widget.native_render_resources_finalized() is False
 
-    plotter.should_fail = False
+    if failure == "unverified":
+        plotter.release_handles()
+    else:
+        plotter.failure = None
     assert widget.finalize_native_render_resources() is True
     assert cleanup_state.finalized is True
     assert cleanup_state.finalize_count == 1
-    assert cleanup_state.close_attempts == 2
-    assert cleanup_state.close_successes == 1
+    if failure == "close":
+        assert cleanup_state.close_attempts == 2
+        assert cleanup_state.close_successes == 1
     assert cleanup_state.failure == ""
     assert widget.plotter_widget is None
     assert plotter.delete_later_calls == 1
 
 
-def test_3d_finalizer_rejects_unverified_native_close(widget):
-    class _UnverifiedInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.close_calls = 0
-            self.delete_later_calls = 0
-            self._closed = False
-            self._RenderWindow = object()
-            self.iren = object()
-            self.renderer = object()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            return True
-
-        def deleteLater(self) -> None:
-            self.delete_later_calls += 1
-
-    plotter = _UnverifiedInteractor(widget.plot_container)
-    widget.plot_layout.addWidget(plotter)
-    widget.plotter_widget = plotter
-
-    assert widget.finalize_native_render_resources() is False
-
-    cleanup_state = widget._native_interactor_cleanup_state
-    assert cleanup_state.finalized is False
-    assert cleanup_state.close_attempts == 1
-    assert cleanup_state.close_successes == 0
-    assert cleanup_state.failure
-    assert widget.plotter_widget is plotter
-    assert plotter.delete_later_calls == 0
-    assert widget.native_render_resources_finalized() is False
-
-    plotter._closed = True
-    plotter._RenderWindow = None
-    plotter.iren = None
-    plotter.renderer = None
-    assert widget.finalize_native_render_resources() is True
-
-
 def test_3d_finalizer_retries_wrapper_release_without_double_closing(widget):
-    class _ReleaseFailingInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.close_calls = 0
-            self.delete_later_calls = 0
-            self.fail_release = True
-            self._closed = False
-            self._RenderWindow = object()
-            self.iren = object()
-            self.renderer = object()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            self._closed = True
-            self._RenderWindow = None
-            self.iren = None
-            self.renderer = None
-            return True
-
-        def deleteLater(self) -> None:
-            self.delete_later_calls += 1
-            if self.fail_release:
-                raise RuntimeError("wrapper release failed")
-
-    plotter = _ReleaseFailingInteractor(widget.plot_container)
-    widget.plot_layout.addWidget(plotter)
-    widget.plotter_widget = plotter
-
+    plotter = NativeInteractor(widget, failure="release")
     assert widget.finalize_native_render_resources() is False
     cleanup_state = widget._native_interactor_cleanup_state
     assert cleanup_state.finalized is False
@@ -1254,7 +1013,7 @@ def test_3d_finalizer_retries_wrapper_release_without_double_closing(widget):
     assert "wrapper release failed" in cleanup_state.failure
     assert widget.plotter_widget is plotter
 
-    plotter.fail_release = False
+    plotter.failure = None
     assert widget.finalize_native_render_resources() is True
     assert plotter.close_calls == 1
     assert plotter.delete_later_calls == 2

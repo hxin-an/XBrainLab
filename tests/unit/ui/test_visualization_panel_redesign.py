@@ -490,16 +490,25 @@ def _motor_imagery_run() -> SaliencyRunCoverageSnapshot:
     )
 
 
-def _publish_run_for_settings(panel):
-    publish_panel_state(
+def _publish_run_for_settings(panel, count=1):
+    runs = [
+        SaliencyRunCoverageSnapshot(
+            0,
+            index,
+            model_name="EEGNet",
+            methods=[SaliencyMethodCoverageSnapshot(method="VarGrad")],
+        )
+        for index in range(count)
+    ]
+    return publish_panel_state(panel, _result_with_run_coverages(*runs))
+
+
+def _publish_computed_run(panel):
+    return publish_panel_state(
         panel,
-        _result_with_run_coverages(
-            SaliencyRunCoverageSnapshot(
-                plan_index=0,
-                run_index=0,
-                model_name="EEGNet",
-                methods=[SaliencyMethodCoverageSnapshot(method="VarGrad")],
-            ),
+        _application_query_with_saliency_state(
+            _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
+            method_coverage(),
         ),
     )
 
@@ -1145,32 +1154,6 @@ def test_visualization_panel_prefers_published_run_coverage(qtbot):
 
 
 @pytest.mark.parametrize(
-    "phase",
-    [PostTrainingSaliencyPhase.PENDING, PostTrainingSaliencyPhase.RUNNING],
-)
-def test_visualization_panel_reports_active_background_saliency_without_recompute(
-    qtbot,
-    phase,
-):
-    panel, current_widget = _panel_with_saliency(
-        qtbot, _post_training_saliency_status(phase)
-    )
-
-    with patch.object(
-        panel_module, "execute_application_command_async"
-    ) as start_compute:
-        panel.on_update()
-
-    start_compute.assert_not_called()
-    current_widget.update_plot.assert_not_called()
-    message = current_widget.show_message.call_args.args[0]
-    assert "background" in message
-    assert "has not been computed" not in message
-    assert panel.compute_saliency_btn.text() == "Computing..."
-    assert panel.compute_saliency_btn.isEnabled() is False
-
-
-@pytest.mark.parametrize(
     ("phase", "message", "button_text", "button_enabled"),
     [
         (
@@ -1201,34 +1184,50 @@ def test_visualization_panel_reports_active_background_saliency_without_recomput
         ),
     ],
 )
-def test_visualization_panel_owns_unavailable_status_in_real_3d_view(
-    qtbot, phase, message, button_text, button_enabled
+@pytest.mark.parametrize("view", ["map", "3d"])
+def test_unavailable_saliency_status_follows_background_phase(
+    qtbot, phase, message, button_text, button_enabled, view
 ):
-    panel = _make_panel(qtbot, real_3d=True)
-    with QSignalBlocker(panel.tabs):
-        panel.tabs.setCurrentWidget(panel.tab_3d)
     status = (
         PostTrainingSaliencyStatus.idle()
         if phase is PostTrainingSaliencyPhase.IDLE
         else _post_training_saliency_status(phase)
     )
-    publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            status,
-            method_coverage(left=False),
-        ),
-    )
+    with patch.object(
+        panel_module, "execute_application_command_async"
+    ) as start_compute:
+        if view == "map":
+            panel, widget = _panel_with_saliency(qtbot, status)
+            panel.on_update()
+            widget.update_plot.assert_not_called()
+            text = widget.show_message.call_args.args[0]
+            if not button_enabled:
+                assert "background" in text
+                assert "has not been computed" not in text
+            if button_text == "Recompute Saliency":
+                assert phase.value in text
+                assert "Use Recompute Saliency" in text
+        else:
+            panel = _make_panel(qtbot, real_3d=True)
+            with QSignalBlocker(panel.tabs):
+                panel.tabs.setCurrentWidget(panel.tab_3d)
+            publish_panel_state(
+                panel,
+                _application_query_with_saliency_state(
+                    status, method_coverage(left=False)
+                ),
+            )
+            with patch.object(panel.tab_3d, "_start_3d_engine_worker") as start_engine:
+                panel.on_update()
+            start_engine.assert_not_called()
+            labels = panel.tab_3d.plot_container.findChildren(QLabel)
+            assert len(labels) == 1
+            text = labels[0].text()
 
-    with patch.object(panel.tab_3d, "_start_3d_engine_worker") as start_engine:
-        panel.on_update()
-
-    labels = panel.tab_3d.plot_container.findChildren(QLabel)
-    assert len(labels) == 1
-    assert message in labels[0].text()
+    start_compute.assert_not_called()
+    assert message in text
     assert panel.compute_saliency_btn.text() == button_text
     assert panel.compute_saliency_btn.isEnabled() is button_enabled
-    start_engine.assert_not_called()
 
 
 @pytest.mark.parametrize("probe_available", [True, False])
@@ -1307,31 +1306,6 @@ def test_visualization_panel_hides_compute_saliency_while_training(qtbot):
     start_compute.assert_not_called()
     assert panel.compute_saliency_btn.isHidden()
     assert panel.saliency_action_title.text() == "Training in progress"
-
-
-@pytest.mark.parametrize(
-    "phase",
-    [PostTrainingSaliencyPhase.FAILED, PostTrainingSaliencyPhase.CANCELLED],
-)
-def test_visualization_panel_reports_terminal_background_saliency_action(
-    qtbot,
-    phase,
-):
-    panel, current_widget = _panel_with_saliency(
-        qtbot, _post_training_saliency_status(phase)
-    )
-
-    with patch.object(
-        panel_module, "execute_application_command_async"
-    ) as start_compute:
-        panel.on_update()
-
-    start_compute.assert_not_called()
-    message = current_widget.show_message.call_args.args[0]
-    assert phase.value in message
-    assert "Use Recompute Saliency" in message
-    assert panel.compute_saliency_btn.text() == "Recompute Saliency"
-    assert panel.compute_saliency_btn.isEnabled() is True
 
 
 def test_visualization_panel_partial_coverage_reports_running_not_no_data(qtbot):
@@ -1796,21 +1770,7 @@ def test_staged_saliency_settings_follow_the_reviewed_generation(
     qtbot, monkeypatch, change
 ):
     panel = _make_panel(qtbot)
-    publish_panel_state(
-        panel,
-        _result_with_run_coverages(
-            *(
-                SaliencyRunCoverageSnapshot(
-                    plan_index=0,
-                    run_index=index,
-                    model_name="EEGNet",
-                    methods=[SaliencyMethodCoverageSnapshot(method="VarGrad")],
-                )
-                for index in range(2)
-            )
-        ),
-    )
-    publication = panel._application_view_publication
+    publication = _publish_run_for_settings(panel, count=2)
     params = {
         "profile": "advanced",
         "methods": ["VarGrad"],
@@ -1912,23 +1872,25 @@ def test_retired_saliency_reply_cannot_fail_the_next_compute(qtbot, monkeypatch,
     assert panel.compute_saliency_btn.property("operationPhase") == "pending"
 
 
+def _scheduled_saliency(generation):
+    return CommandResult.success_result(
+        "saliency",
+        "Saliency computation scheduled.",
+        ApplicationStateSnapshot.empty(),
+        ChangedState(),
+        diagnostics={
+            "action": "schedule",
+            "post_training_saliency_schedule": {"status": {"generation": generation}},
+        },
+    )
+
+
 @pytest.mark.parametrize("generation", [4, 6, 3, True, None])
 def test_scheduled_saliency_requires_a_current_integer_generation(qtbot, generation):
     panel = _make_panel(qtbot)
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = "saliency-operation-1"
-    result = CommandResult.success_result(
-        command_name="saliency",
-        message="Saliency computation scheduled.",
-        state=ApplicationStateSnapshot.empty(),
-        changed_state=ChangedState(),
-        diagnostics={
-            "action": "schedule",
-            "post_training_saliency_schedule": {
-                "status": {"generation": generation},
-            },
-        },
-    )
+    result = _scheduled_saliency(generation)
     panel._active_saliency_generation = 4
 
     outcome = panel._on_lazy_saliency_configured(result)
@@ -1964,16 +1926,7 @@ def test_scheduled_saliency_handoff_waits_for_matching_terminal_publication(qtbo
         on_error=None,
     )
     callbacks.mark_started(True)
-    scheduled = CommandResult.success_result(
-        command_name="saliency",
-        message="Saliency computation scheduled.",
-        state=ApplicationStateSnapshot.empty(),
-        changed_state=ChangedState(),
-        diagnostics={
-            "action": "schedule",
-            "post_training_saliency_schedule": {"status": {"generation": 3}},
-        },
-    )
+    scheduled = _scheduled_saliency(3)
 
     with bind_interaction_completion(session):
         callbacks.on_result(scheduled)
@@ -2001,15 +1954,8 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
 ):
     panel = _make_panel(qtbot)
     view = getattr(panel, view_name)
-    publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-            method_coverage(),
-        ),
-    )
-    publication = panel._application_view_publication
-    assert publication is not None
+    publication = _publish_computed_run(panel)
+    assert panel._application_view_publication is publication
     run_identity = panel.run_combo.currentData()
     assert isinstance(run_identity, SaliencyRunIdentity)
     panel._saliency_compute_in_progress = True
@@ -2060,15 +2006,8 @@ def test_native_render_terminal_does_not_reclassify_successful_compute(
 
 def test_summary_failure_releases_post_compute_action_from_on_update(qtbot):
     panel = _make_panel(qtbot)
-    publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-            method_coverage(),
-        ),
-    )
-    publication = panel._application_view_publication
-    assert publication is not None
+    publication = _publish_computed_run(panel)
+    assert panel._application_view_publication is publication
     panel._saliency_compute_in_progress = True
     panel._active_saliency_operation_id = None
     panel._set_saliency_action_busy(True)
@@ -2537,73 +2476,43 @@ def test_visualization_panel_missing_saliency_worker_shows_actionable_message(
         assert panel.compute_saliency_btn.text() == "Computing..."
 
 
-def test_visualization_panel_shows_pending_montage_on_position_dependent_view(
-    qtbot,
-):
+@pytest.mark.parametrize(
+    ("tab", "key", "message"),
+    [
+        ("tab_topo", "topographic map", "Preparing electrode positions..."),
+        (
+            "tab_3d",
+            "3D plot",
+            "Configure a 3D Electrode Layout in Dataset before opening the 3D plot.",
+        ),
+    ],
+)
+def test_position_dependent_view_shows_its_montage_blocker(qtbot, tab, key, message):
     panel = _make_panel(qtbot)
-    panel.tabs.setCurrentWidget(panel.tab_topo)
+    panel.tabs.setCurrentWidget(getattr(panel, tab))
     panel.last_application_query = CommandResult.success_result(
-        command_name="visualize",
-        message="Results available",
-        state={},
-        changed_state=ChangedState(),
+        "visualize",
+        "Results available",
+        {},
+        ChangedState(),
         diagnostics={
             "payload_type": "visualization_summary",
             "available": True,
-            "blocked_views": {"topographic map": ["Preparing electrode positions..."]},
+            "blocked_views": {key: [message]},
         },
     )
     panel._application_summary_dirty = False
-    current_widget = _current_mock_widget(panel)
-    current_widget.show_message.reset_mock()
-
-    panel.refresh_combos()
-    panel.on_update()
-
-    assert current_widget.show_message.call_args_list
-    assert all(
-        call.args == ("Preparing electrode positions...",)
-        for call in current_widget.show_message.call_args_list
-    )
-
-
-def test_visualization_panel_normalizes_3d_blocked_key_without_duplicate_status(
-    qtbot,
-    monkeypatch,
-):
-    panel = _make_panel(qtbot)
-    panel.tabs.setCurrentWidget(panel.tab_3d)
-    panel.last_application_query = CommandResult.success_result(
-        command_name="visualize",
-        message="Results available",
-        state={},
-        changed_state=ChangedState(),
-        diagnostics={
-            "payload_type": "visualization_summary",
-            "available": True,
-            "blocked_views": {
-                "3D plot": [
-                    "Configure a 3D Electrode Layout in Dataset before opening "
-                    "the 3D plot."
-                ]
-            },
-        },
-    )
-    panel._application_summary_dirty = False
-    current_widget = _current_mock_widget(panel)
-    current_widget.show_message.reset_mock()
-    statuses: list[str] = []
-    monkeypatch.setattr(
-        panel_module,
-        "show_status_message",
-        lambda _context, message: statuses.append(message),
-    )
-
-    panel.on_update()
-
-    expected = "Configure a 3D Electrode Layout in Dataset before opening the 3D plot."
-    current_widget.show_message.assert_called_once_with(expected)
-    assert statuses == []
+    widget = _current_mock_widget(panel)
+    widget.show_message.reset_mock()
+    with patch.object(panel_module, "show_status_message") as status:
+        if tab == "tab_topo":
+            panel.refresh_combos()
+        panel.on_update()
+    assert widget.show_message.call_args_list
+    assert all(call.args == (message,) for call in widget.show_message.call_args_list)
+    if tab == "tab_3d":
+        widget.show_message.assert_called_once_with(message)
+        status.assert_not_called()
 
 
 def test_visualization_panel_shows_setup_message_without_training_results(
@@ -2837,13 +2746,7 @@ def test_saliency_render_loader_only_returns_expected_stale_errors(
 @pytest.mark.parametrize("kind", ["obsolete_stale", "current_stale", "current_failure"])
 def test_saliency_render_errors_follow_current_lineage_and_release_busy(qtbot, kind):
     panel = _make_panel(qtbot)
-    publication = publish_panel_state(
-        panel,
-        _application_query_with_saliency_state(
-            _post_training_saliency_status(PostTrainingSaliencyPhase.SUCCEEDED),
-            method_coverage(),
-        ),
-    )
+    publication = _publish_computed_run(panel)
     with patch.object(panel_module.PythonThreadWorker, "start") as start:
         panel.on_update()
     start.assert_called_once()

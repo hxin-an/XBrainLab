@@ -14,6 +14,7 @@ from PyQt6.QtCore import QRunnable, QSignalBlocker, Qt, QThreadPool
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from tests.unit.ui.visualization.render_view_spy import (
+    NativeInteractor,
     isolated_render_views,
     method_coverage,
     panel_render_service,
@@ -785,33 +786,7 @@ def test_panel_native_resource_finalizer_is_idempotent(visualization_panel):
 def test_real_panel_propagates_3d_native_close_failure_until_verified(qtbot):
     panel = _make_panel(qtbot)
 
-    class _RecoverableInteractor(QWidget):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.fail_close = True
-            self.close_calls = 0
-            self.delete_later_calls = 0
-            self._closed = False
-            self._RenderWindow = object()
-            self.iren = object()
-            self.renderer = object()
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            if self.fail_close:
-                raise RuntimeError("recoverable native close failure")
-            self._closed = True
-            self._RenderWindow = None
-            self.iren = None
-            self.renderer = None
-            return True
-
-        def deleteLater(self) -> None:
-            self.delete_later_calls += 1
-
-    plotter = _RecoverableInteractor(panel.tab_3d.plot_container)
-    panel.tab_3d.plot_layout.addWidget(plotter)
-    panel.tab_3d.plotter_widget = plotter
+    plotter = NativeInteractor(panel.tab_3d, failure="close")
     panel.begin_native_render_shutdown()
 
     assert panel.native_render_work_idle() is True
@@ -820,7 +795,7 @@ def test_real_panel_propagates_3d_native_close_failure_until_verified(qtbot):
     assert panel.tab_3d.plotter_widget is plotter
     assert plotter.delete_later_calls == 0
 
-    plotter.fail_close = False
+    plotter.failure = None
     assert panel.finalize_native_render_resources() is True
     assert panel.native_render_resources_finalized() is True
     assert panel.tab_3d.plotter_widget is None
@@ -831,7 +806,6 @@ def test_real_panel_propagates_3d_native_close_failure_until_verified(qtbot):
     assert cleanup_state.finalize_count == 1
     assert cleanup_state.close_attempts == 2
     assert cleanup_state.close_successes == 1
-    QWidget.deleteLater(plotter)
 
 
 def test_cancelled_shutdown_resubmits_active_tab_with_current_publication(
@@ -851,6 +825,21 @@ def test_cancelled_shutdown_resubmits_active_tab_with_current_publication(
     for view in views:
         cast(Any, view).cancel_render_shutdown.assert_called_once_with()
     on_update.assert_called_once_with()
+
+
+def _cancel_and_resume_render(qtbot, panel, started, release, *, ready, expected_view):
+    panel.on_update()
+    try:
+        qtbot.waitUntil(started.is_set, timeout=2000)
+        panel.begin_native_render_shutdown()
+    finally:
+        release.set()
+    qtbot.waitUntil(panel.native_render_work_idle, timeout=3000)
+    panel.cancel_native_render_shutdown()
+    qtbot.waitUntil(lambda: ready() and panel.native_render_work_idle(), timeout=3000)
+    fetch = panel._query_port.get_saliency_render
+    assert isinstance(fetch, MagicMock)
+    assert fetch.call_args.args[0].view == expected_view
 
 
 def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
@@ -878,25 +867,15 @@ def test_cancelled_shutdown_resubmits_2d_publication_to_true_worker(
         return figure
 
     monkeypatch.setattr(SaliencyMapWidget, "_render_plot", staticmethod(render))
-    panel.on_update()
-    qtbot.waitUntil(first_started.is_set, timeout=2000)
-    panel.begin_native_render_shutdown()
-    release_first.set()
-    qtbot.waitUntil(panel.native_render_work_idle, timeout=3000)
-
-    panel.cancel_native_render_shutdown()
-    qtbot.waitUntil(
-        lambda: (
-            panel.tab_map.fig is not None
-            and panel.tab_map.fig.get_label() == "resumed-2d-2"
-            and panel.native_render_work_idle()
-        ),
-        timeout=3000,
+    _cancel_and_resume_render(
+        qtbot,
+        panel,
+        first_started,
+        release_first,
+        ready=lambda: panel.tab_map.fig is not None
+        and panel.tab_map.fig.get_label() == "resumed-2d-2",
+        expected_view="channel_time",
     )
-    fetch = panel._query_port.get_saliency_render
-    assert isinstance(fetch, MagicMock)
-    assert fetch.call_args.args[0].view == "channel_time"
-
     assert render_count == 2
     assert panel.tab_map.error_label.isHidden()
     assert all(thread_id != threading.get_ident() for thread_id in worker_threads)
@@ -951,24 +930,14 @@ def test_cancelled_shutdown_resubmits_3d_publication_to_true_worker(
     with patch.object(panel, "on_update"):
         panel.tabs.setCurrentIndex(3)
 
-    panel.on_update()
-    qtbot.waitUntil(first_started.is_set, timeout=2000)
-    panel.begin_native_render_shutdown()
-    release_first.set()
-    qtbot.waitUntil(panel.native_render_work_idle, timeout=3000)
-
-    panel.cancel_native_render_shutdown()
-    qtbot.waitUntil(
-        lambda: (
-            isinstance(panel.tab_3d.plotter_widget, _FakeInteractor)
-            and panel.native_render_work_idle()
-        ),
-        timeout=3000,
+    _cancel_and_resume_render(
+        qtbot,
+        panel,
+        first_started,
+        release_first,
+        ready=lambda: isinstance(panel.tab_3d.plotter_widget, _FakeInteractor),
+        expected_view="three_dimensional",
     )
-    fetch = panel._query_port.get_saliency_render
-    assert isinstance(fetch, MagicMock)
-    assert fetch.call_args.args[0].view == "three_dimensional"
-
     plot_widgets = []
     for index in range(panel.tab_3d.plot_layout.count()):
         item = panel.tab_3d.plot_layout.itemAt(index)
@@ -1093,6 +1062,43 @@ def _select_cross_fold(panel):
     identity = panel.run_combo.currentData()
     assert isinstance(identity, SaliencyCrossFoldIdentity)
     return publication, identity
+
+
+def _render_requests(qtbot, panel, data):
+    requests = []
+    worker_threads = []
+    gui_thread = threading.get_ident()
+
+    def get_render(request):
+        requests.append(request)
+        worker_threads.append(threading.get_ident())
+        return SaliencyRenderPublication(
+            request=request,
+            generation=request.publication_generation,
+            training_generation=8,
+            data=data,
+        )
+
+    view = _current_widget(panel)
+    view.update_plot.reset_mock()
+    with patch.object(panel._query_port.get_saliency_render, "side_effect", get_render):
+        panel.on_update()
+        wait_for_plot(qtbot, panel, view)
+    assert len(worker_threads) == 1 and worker_threads[0] != gui_thread
+    return view, requests
+
+
+def _uncomputed_fold_set(*earlier):
+    return _visualization_result(
+        *earlier,
+        *(
+            _run_coverage(
+                index, methods=(SaliencyMethodCoverageSnapshot(method="Gradient"),)
+            )
+            for index in (2, 3)
+        ),
+        evaluation_cross_fold_choices=(_finished_evaluation_choice(),),
+    )
 
 
 class TestRefreshCombos:
@@ -1225,31 +1231,9 @@ class TestRefreshCombos:
         panel.normalize_check.blockSignals(True)
         panel.normalize_check.setChecked(True)
         panel.normalize_check.blockSignals(False)
-        requests: list[SaliencyRenderRequest] = []
-        render_thread_ids: list[int] = []
-        gui_thread_id = threading.get_ident()
-
-        def get_render(request):
-            requests.append(request)
-            render_thread_ids.append(threading.get_ident())
-            return SaliencyRenderPublication(
-                request=request,
-                generation=request.publication_generation,
-                training_generation=8,
-                data=replace(_render_data(), fold_count=2),
-            )
-
-        current_widget = _current_widget(panel)
-        current_widget.update_plot.reset_mock()
-        with patch.object(
-            panel._query_port.get_saliency_render, "side_effect", get_render
-        ):
-            panel.on_update()
-            qtbot.waitUntil(
-                lambda: current_widget.update_plot.call_count == 1,
-                timeout=2000,
-            )
-
+        current_widget, requests = _render_requests(
+            qtbot, panel, replace(_render_data(), fold_count=2)
+        )
         assert requests == [
             SaliencyRenderRequest(
                 publication_generation=publication.generation,
@@ -1257,7 +1241,6 @@ class TestRefreshCombos:
                 method="Gradient",
             )
         ]
-        assert len(render_thread_ids) == 1 and render_thread_ids[0] != gui_thread_id
         assert [
             panel.method_combo.itemText(index)
             for index in range(panel.method_combo.count())
@@ -1274,18 +1257,7 @@ class TestRefreshCombos:
     ):
         """Newly finished folds must not inherit an earlier rendered result."""
         panel = visualization_panel
-        admitted = _finished_evaluation_choice()
-        result = _visualization_result(
-            _run_coverage(0),
-            _run_coverage(
-                2, methods=(SaliencyMethodCoverageSnapshot(method="Gradient"),)
-            ),
-            _run_coverage(
-                3, methods=(SaliencyMethodCoverageSnapshot(method="Gradient"),)
-            ),
-            evaluation_cross_fold_choices=(admitted,),
-        )
-
+        result = _uncomputed_fold_set(_run_coverage(0))
         publish_panel_state(panel, result)
 
         fold_set_index = panel.plan_combo.findText("Fold Set 2")
@@ -1341,17 +1313,7 @@ class TestRefreshCombos:
     ):
         """A Fold Set is display context; Compute covers all finished results."""
         panel = visualization_panel
-        admitted = _finished_evaluation_choice()
-        result = _visualization_result(
-            _run_coverage(
-                2, methods=(SaliencyMethodCoverageSnapshot(method="Gradient"),)
-            ),
-            _run_coverage(
-                3, methods=(SaliencyMethodCoverageSnapshot(method="Gradient"),)
-            ),
-            evaluation_cross_fold_choices=(admitted,),
-        )
-        publication = publish_panel_state(panel, result)
+        publication = publish_panel_state(panel, _uncomputed_fold_set())
         identity = panel.run_combo.currentData()
         assert isinstance(identity, SaliencyCrossFoldIdentity)
         assert panel.compute_saliency_btn.isEnabled()
@@ -1701,31 +1663,9 @@ class TestOnUpdate:
             run=run_identity,
             method="Gradient",
         )
-        requests: list[SaliencyRenderRequest] = []
         data = _render_data()
-        render_thread_ids: list[int] = []
-        gui_thread_id = threading.get_ident()
-
-        def get_render(request):
-            requests.append(request)
-            render_thread_ids.append(threading.get_ident())
-            return SaliencyRenderPublication(
-                request=request,
-                generation=request.publication_generation,
-                training_generation=8,
-                data=data,
-            )
-
-        current_widget = _current_widget(panel)
-        current_widget.update_plot.reset_mock()
-        with patch.object(
-            panel._query_port.get_saliency_render, "side_effect", get_render
-        ):
-            panel.on_update()
-            wait_for_plot(qtbot, panel, current_widget)
-
+        current_widget, requests = _render_requests(qtbot, panel, data)
         assert requests == [expected_request]
-        assert len(render_thread_ids) == 1 and render_thread_ids[0] != gui_thread_id
         current_widget.set_saliency_coverage.assert_called_with(coverage)
         current_widget.update_plot.assert_called_once()
         rendered, absolute = current_widget.update_plot.call_args.args

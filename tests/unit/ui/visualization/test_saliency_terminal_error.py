@@ -4,19 +4,11 @@ import logging
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
-
+from tests.unit.ui.visualization.render_view_spy import single_channel_publication
 from XBrainLab.backend.application.results import (
     ChangedState,
     CommandResult,
     ErrorType,
-)
-from XBrainLab.backend.application.saliency_render import (
-    SaliencyPlanIdentity,
-    SaliencyRenderData,
-    SaliencyRenderPublication,
-    SaliencyRenderRequest,
-    SaliencyRunIdentity,
 )
 from XBrainLab.backend.application.state import (
     SaliencyClassCoverageSnapshot,
@@ -28,32 +20,6 @@ from XBrainLab.ui.panels.visualization.saliency_views.base_saliency_view import 
     BaseSaliencyView,
 )
 from XBrainLab.ui.panels.visualization.saliency_views.map_view import SaliencyMapWidget
-
-
-def _render_publication() -> SaliencyRenderPublication:
-    request = SaliencyRenderRequest(
-        publication_generation=3,
-        run=SaliencyRunIdentity(
-            plan=SaliencyPlanIdentity(plan_index=0),
-            run_index=0,
-        ),
-        method="Gradient",
-    )
-    return SaliencyRenderPublication(
-        request=request,
-        generation=3,
-        training_generation=1,
-        data=SaliencyRenderData(
-            method="Gradient",
-            saliency_by_class={0: np.ones((1, 1, 3))},
-            class_map=((0, "left"),),
-            event_ids={"left": 0},
-            channel_names=("C3",),
-            channel_positions=((0.0, 0.0, 0.1),),
-            sfreq=128.0,
-            tmin=0.0,
-        ),
-    )
 
 
 def test_render_exception_is_sanitized_for_user_and_product_log(
@@ -121,7 +87,9 @@ def test_preparation_exception_is_sanitized_before_render_dispatch(
         ),
         capture_product_logs(logging.ERROR),
     ):
-        view.update_plot(_render_publication(), False)
+        view.update_plot(
+            single_channel_publication(generation=3, training_generation=1), False
+        )
 
     visible = view.error_label.text()
     assert visible == (
