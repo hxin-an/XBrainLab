@@ -282,6 +282,7 @@ def test_retain_compatible_methods_reuses_sealed_buffers_without_rehashing(
 ) -> None:
     previous = _record()
     fresh = _smoothgrad_record()
+    label, output = fresh.label, fresh.output
     monkeypatch.setattr(
         "XBrainLab.backend.saliency.artifact_integrity._describe_payload",
         lambda *_args, **_kwargs: pytest.fail(
@@ -299,6 +300,8 @@ def test_retain_compatible_methods_reuses_sealed_buffers_without_rehashing(
         "Gradient * Input",
         "SmoothGrad",
     }
+    assert np.shares_memory(fresh.label, label)
+    assert np.shares_memory(fresh.output, output)
     assert np.shares_memory(fresh.gradient[0], previous.gradient[0])
     assert np.shares_memory(fresh.gradient_input[1], previous.gradient_input[1])
     assert set(fresh.smoothgrad) == {0, 1}

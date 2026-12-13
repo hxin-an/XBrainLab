@@ -506,29 +506,33 @@ class TrainRecord:
             arr.append(val)
 
     def update_validation(self, result: dict[str, float | None]) -> None:
-        """Update validation metrics and clone each best checkpoint under one lock."""
+        """Capture the model once per epoch, even when several metrics improve."""
         with self._state_mutation():
+            snapshot = None
             for key, value in result.items():
                 self._append_record(value, self.val[key])
                 if value is None:
                     continue
                 best_key = f"best_val_{key}"
                 previous = self.best_record[best_key]
-                if "loss" in key:
-                    should_update = previous is None or value <= previous
+                if previous is not None and not (
+                    value <= previous if key == RecordKey.LOSS else value >= previous
+                ):
+                    continue
+                if snapshot is None:
+                    snapshot = {
+                        name: tensor.to(device="cpu", copy=True)
+                        for name, tensor in self.model.state_dict().items()
+                    }
+                    weights = snapshot
                 else:
-                    should_update = previous is None or value >= previous
-                if should_update:
-                    self.best_record[best_key] = value
-                    self.best_record[f"{best_key}_epoch"] = self.get_epoch()
-                    setattr(
-                        self,
-                        f"best_val_{key}_model",
-                        {
-                            k: v.cpu().clone()
-                            for k, v in self.model.state_dict().items()
-                        },
-                    )
+                    # Each publicly writable checkpoint must remain independent.
+                    weights = {
+                        name: tensor.clone() for name, tensor in snapshot.items()
+                    }
+                self.best_record[best_key] = value
+                self.best_record[f"{best_key}_epoch"] = self.get_epoch()
+                setattr(self, f"{best_key}_model", weights)
 
     def _validation_metric(self) -> str | None:
         return {

@@ -184,6 +184,35 @@ def test_train_record_does_not_rank_undefined_auc(train_record):
     assert train_record.best_val_auc_model is None
 
 
+def test_validation_captures_one_model_for_all_improving_metrics(train_record):
+    # A state-dict hook can be stateful. Every metric from this epoch must
+    # describe the same snapshot, even when all three improve together.
+    captures = []
+
+    def capture(_module, state, _prefix, _metadata):
+        captures.append(len(captures) + 1)
+        state["version"] = torch.tensor(captures[-1])
+
+    hook = train_record.model.register_state_dict_post_hook(capture)
+    try:
+        train_record.update_validation({"loss": 0.4, "accuracy": 70, "auc": 0.8})
+        train_record.step()
+        train_record.update_validation({"loss": 0.5, "accuracy": 60, "auc": None})
+    finally:
+        hook.remove()
+
+    assert captures == [1]
+    train_record.export_checkpoint()
+    for metric in RecordKey():
+        saved = Path(train_record.target_path) / f"best_val_{metric}_model"
+        state = torch.load(saved, map_location="cpu", weights_only=True)
+        assert state["version"].item() == 1
+    # Callers can still edit each selected snapshot independently.
+    train_record.best_val_loss_model["version"].zero_()
+    assert train_record.best_val_accuracy_model["version"].item() == 1
+    assert train_record.best_val_auc_model["version"].item() == 1
+
+
 def test_train_record_update_validation(train_record):
     train_record.update_validation({RecordKey.LOSS: 0.4, RecordKey.ACC: 70.0})
     original = train_record.model.fc.weight.detach().clone()

@@ -49,91 +49,35 @@ def test_to_holder_empty():
     assert to_holder(X, y, indices, device, bs, shuffle, seed=7) is None
 
 
-CLASS_NUM = 4
-ERROR_NUM = 3
-SAMPLE_NUM = CLASS_NUM
-REPEAT = 5
-TOTAL_NUM = SAMPLE_NUM * REPEAT
-BS = 2
-
-
-class FakeModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc = torch.nn.Linear(CLASS_NUM, CLASS_NUM)
-        self.fc.weight.data = torch.diag(torch.ones(CLASS_NUM))
-        self.fc.bias.data = torch.zeros_like(self.fc.bias.data)
-
-    def forward(self, x):
-        x = self.fc(x)
-        x = x.squeeze(1)
-        return x
-
-
 @pytest.fixture
-def full_y():
-    return np.arange(SAMPLE_NUM).repeat(REPEAT)
+def identity_predictions():
+    """Four one-hot classes with the first three labels deliberately shifted."""
+    prediction = np.arange(4).repeat(5)
+    labels = prediction.copy()
+    labels[:3] = 1
+    data = np.eye(4)[prediction]
+    loader = to_holder(data, labels, np.arange(len(labels)), "cpu", 2, seed=7)
+    model = torch.nn.Linear(4, 4)
+    with torch.no_grad():
+        model.weight.copy_(torch.eye(4))
+        model.bias.zero_()
+    return model, loader, labels, prediction
 
 
-@pytest.fixture
-def y(full_y):
-    y = full_y.copy()
-    y[:ERROR_NUM] += 1
-    y[:ERROR_NUM] %= CLASS_NUM
-    return y
+def test_model_metrics_include_misclassified_trials(identity_predictions):
+    model, loader, labels, prediction = identity_predictions
+    metrics = Evaluator.evaluate_metrics(model, loader, torch.nn.CrossEntropyLoss())
+    assert set(metrics) == {"loss", "accuracy", "auc"}
+    assert metrics["accuracy"] == 85
+    # One logit equals 1. Correct predictions subtract one from log(sum(exp)).
+    assert metrics["loss"] == pytest.approx(
+        np.log(np.e + 3) - np.mean(labels == prediction)
+    )
 
 
-@pytest.fixture
-def dataloader(full_y, y):
-    """
-    X = [[1, 0, 0, 0],
-         [1, 0, 0, 0],
-         [1, 0, 0, 0],
-          ...
-         [0, 0, 0, 1]]
-    ground truth = [0, 0, 0, 0, 0, 1, ...]
-    y = [1, 1, 1, 0, 0, 1, ...]
-    """
-    X = np.zeros((TOTAL_NUM, CLASS_NUM))
-    for idx, gt in enumerate(full_y):
-        X[idx, gt] = 1
-
-    device = "cpu"
-    shuffle = False
-    indices = np.arange(TOTAL_NUM)
-    return to_holder(X, y, indices, device, BS, shuffle, seed=7)
-
-
-@pytest.fixture
-def loss_avg():
-    criterion = torch.nn.CrossEntropyLoss()
-    error_loss = criterion(
-        torch.Tensor([[0, 0, 0, 1]]), torch.Tensor([0]).long()
-    ).item()
-    correct_loss = criterion(
-        torch.Tensor([[1, 0, 0, 0]]), torch.Tensor([0]).long()
-    ).item()
-    loss = np.ones(TOTAL_NUM) * correct_loss
-    loss[:ERROR_NUM] = error_loss
-    loss_avg = [loss[i : i + BS].mean() for i in range(0, TOTAL_NUM, BS)]
-    loss_avg = np.array(loss_avg).mean()
-    return loss_avg
-
-
-def test_test_model(dataloader, loss_avg):
-    model = FakeModel()
-    criterion = torch.nn.CrossEntropyLoss()
-    test_dict = Evaluator.evaluate_metrics(model, dataloader, criterion)
-
-    assert test_dict.keys() == {"loss", "accuracy", "auc"}
-    assert test_dict["accuracy"] == (TOTAL_NUM - ERROR_NUM) / (TOTAL_NUM) * 100
-    assert np.isclose(test_dict["loss"], loss_avg)
-
-
-def test_eval_model(dataloader, y, full_y):
-    model = FakeModel()
+def test_eval_model(identity_predictions):
+    model, dataloader, y, full_y = identity_predictions
     model.eval()
-
     saliency_params = {
         "SmoothGrad": {"nt_samples": 1, "stdevs": 0.1},
         "SmoothGrad_Squared": {"nt_samples": 1, "stdevs": 0.1},
@@ -151,9 +95,9 @@ def test_eval_model(dataloader, y, full_y):
         result.smoothgrad_sq,
         result.vargrad,
     ):
-        assert set(store) == set(range(CLASS_NUM))
+        assert set(store) == set(range(model.out_features))
         for label, values in store.items():
-            assert values.shape == (np.count_nonzero(y == label), CLASS_NUM)
+            assert values.shape == (np.count_nonzero(y == label), model.out_features)
             assert np.isfinite(values).all()
     assert result.saliency_method_parameters == {
         "Gradient": {},

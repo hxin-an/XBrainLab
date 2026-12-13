@@ -65,42 +65,33 @@ class TestComputeAuc:
         assert Evaluator.compute_auc(labels, probabilities) == expected
         assert Evaluator.compute_auc(labels, torch.from_numpy(logits)) == expected
 
-    def test_binary_auc(self):
-        y_true = np.array([0, 0, 1, 1])
-        y_pred = np.array([[0.9, 0.1], [0.8, 0.2], [0.2, 0.8], [0.1, 0.9]])
-        auc = Evaluator.compute_auc(y_true, y_pred)
-        assert 0.9 <= auc <= 1.0
-
-    def test_multiclass_auc(self):
-        y_true = np.array([0, 1, 2, 0, 1, 2])
-        y_pred = np.array(
-            [
-                [0.8, 0.1, 0.1],
-                [0.1, 0.8, 0.1],
-                [0.1, 0.1, 0.8],
-                [0.7, 0.2, 0.1],
-                [0.2, 0.7, 0.1],
-                [0.1, 0.2, 0.7],
-            ]
-        )
-        auc = Evaluator.compute_auc(y_true, y_pred)
-        assert 0.0 <= auc <= 1.0
-
-    def test_tensor_inputs(self):
-        y_true = torch.tensor([0, 1, 0, 1])
-        y_pred = torch.tensor([[0.9, 0.1], [0.2, 0.8], [0.7, 0.3], [0.1, 0.9]])
-        auc = Evaluator.compute_auc(y_true, y_pred)
-        assert 0.9 <= auc <= 1.0
+    @pytest.mark.parametrize(
+        ("labels", "scores", "expected"),
+        [
+            ([0, 0, 1, 1], [[0.9, 0.1], [0.8, 0.2], [0.2, 0.8], [0.1, 0.9]], 1.0),
+            (
+                [0, 1, 2, 0, 1, 2],
+                [
+                    [0.8, 0.1, 0.1],
+                    [0.1, 0.8, 0.1],
+                    [0.1, 0.1, 0.8],
+                    [0.7, 0.2, 0.1],
+                    [0.2, 0.7, 0.1],
+                    [0.1, 0.2, 0.7],
+                ],
+                1.0,
+            ),
+            ([0, 0, 0], [[0.9, 0.1], [0.8, 0.2], [0.7, 0.3]], None),
+        ],
+    )
+    @pytest.mark.parametrize("convert", [np.asarray, torch.tensor])
+    def test_rankings_for_saved_scores_and_live_tensors(
+        self, labels, scores, expected, convert
+    ):
+        assert Evaluator.compute_auc(convert(labels), convert(scores)) == expected
 
     def test_none_inputs(self):
         assert Evaluator.compute_auc(None, None) is None
-
-    def test_returns_none_when_auc_is_undefined(self):
-        # A single-class split cannot define ROC AUC and must not rank checkpoints.
-        y_true = np.array([0, 0, 0])
-        y_pred = np.array([[0.9, 0.1], [0.8, 0.2], [0.7, 0.3]])
-        auc = Evaluator.compute_auc(y_true, y_pred)
-        assert auc is None
 
     @pytest.mark.parametrize("invalid", [np.nan, np.inf])
     @pytest.mark.parametrize("as_tensor", [False, True])

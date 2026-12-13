@@ -27,6 +27,37 @@ def _evaluate_batch(
     return outputs, labels
 
 
+class EpochMetrics:
+    """Accumulate per-sample loss and accuracy, ranking all logits together for AUC."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self._loss = 0.0
+        self._correct = 0.0
+        self._labels: list[torch.Tensor] = []
+        self._outputs: list[torch.Tensor] = []
+
+    def add(
+        self, outputs: torch.Tensor, labels: torch.Tensor, loss: torch.Tensor
+    ) -> None:
+        self.count += len(labels)
+        self._loss += loss.item() * len(labels)
+        self._correct += (outputs.argmax(dim=1) == labels).float().sum().item()
+        self._labels.append(labels.detach().cpu())
+        self._outputs.append(outputs.detach().cpu())
+
+    def summary(self) -> dict[str, float | None]:
+        if not self.count:
+            return {RecordKey.ACC: 0, RecordKey.AUC: None, RecordKey.LOSS: 0}
+        labels = torch.cat(self._labels)  # pyright: ignore[reportPrivateImportUsage]
+        logits = torch.cat(self._outputs)  # pyright: ignore[reportPrivateImportUsage]
+        return {
+            RecordKey.ACC: self._correct / self.count * 100,
+            RecordKey.AUC: Evaluator.compute_auc(labels, logits),
+            RecordKey.LOSS: self._loss / self.count,
+        }
+
+
 class Evaluator:
     """Helper class for model evaluation, testing, and metric computation."""
 
@@ -101,56 +132,16 @@ class Evaluator:
         data_loader: torch_data.DataLoader,
         criterion: torch.nn.Module,
     ) -> dict[str, float | None]:
-        """Compute aggregate metrics for a model and data loader.
-
-        Args:
-            model: The PyTorch model to evaluate.
-            data_loader: DataLoader providing input-label pairs.
-            criterion: Loss function used to compute evaluation loss.
-
-        Returns:
-            A dictionary containing accuracy (``RecordKey.ACC``),
-            AUC (``RecordKey.AUC``), and loss (``RecordKey.LOSS``).
-
-        """
+        """Score a validation split without changing the training criterion."""
         model.eval()
-
-        running_loss = 0.0
-        total_count = 0
-        correct = 0.0
-        y_true_parts: list[torch.Tensor] = []
-        y_pred_parts: list[torch.Tensor] = []
-
+        metrics = EpochMetrics()
         with torch.no_grad():
             for inputs, labels in data_loader:
                 outputs, batch_labels = _evaluate_batch(model, inputs, labels)
                 loss = criterion(outputs, batch_labels)
-                require_finite_tensor(
-                    loss,
-                    context="Evaluation loss",
-                )
-                batch_count = len(batch_labels)
-                running_loss += loss.item() * batch_count
-
-                correct += (outputs.argmax(dim=1) == batch_labels).float().sum().item()
-                total_count += batch_count
-
-                y_true_parts.append(batch_labels.detach().cpu())
-                y_pred_parts.append(outputs.detach().cpu())
-
-        y_true = torch.cat(y_true_parts) if y_true_parts else None  # pyright: ignore[reportPrivateImportUsage]
-        y_pred = torch.cat(y_pred_parts) if y_pred_parts else None  # pyright: ignore[reportPrivateImportUsage]
-
-        if total_count == 0:
-            return {RecordKey.ACC: 0, RecordKey.AUC: None, RecordKey.LOSS: 0}
-
-        running_loss /= total_count
-        acc = correct / total_count * 100
-
-        # Calculate AUC using shared helper
-        auc = Evaluator.compute_auc(y_true, y_pred)
-
-        return {RecordKey.ACC: acc, RecordKey.AUC: auc, RecordKey.LOSS: running_loss}
+                require_finite_tensor(loss, context="Evaluation loss")
+                metrics.add(outputs, batch_labels, loss)
+        return metrics.summary()
 
     @staticmethod
     def evaluate(

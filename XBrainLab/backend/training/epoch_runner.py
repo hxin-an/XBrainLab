@@ -1,10 +1,4 @@
-"""Single-epoch training orchestrator.
-
-Encapsulates the sequence *batch-loop → metrics → record update →
-validation → checkpoint* so that
-:class:`~XBrainLab.backend.training.training_plan.TrainingPlanHolder`
-can delegate to a focused, unit-testable component.
-"""
+"""Run one training epoch and validate before publishing its checkpoint."""
 
 from __future__ import annotations
 
@@ -14,27 +8,14 @@ import time
 import torch
 import torch.utils.data as torch_data
 
-from .evaluator import Evaluator
-from .record import RecordKey, TrainRecordKey
+from .evaluator import EpochMetrics, Evaluator
+from .record import TrainRecordKey
 from .record.train import TrainRecord
 from .utils import move_batch_to_model_device, require_finite_tensor
 
 
 class EpochRunner:
-    """Runs a single training epoch end-to-end.
-
-    Isolates:
-    1. Batch loop (forward + backward)
-    2. Metric computation (AUC)
-    3. Record update (loss / acc / auc / lr / time)
-    4. Validation evaluation
-    5. Checkpoint export
-
-    Args:
-        interrupt: A :class:`threading.Event` checked between batches.
-        checkpoint_epoch: Export a checkpoint every *N* epochs
-            (``0`` / ``None`` to disable).
-    """
+    """Check cancellation at batch boundaries and publish only a complete epoch."""
 
     def __init__(
         self,
@@ -43,10 +24,6 @@ class EpochRunner:
     ) -> None:
         self._interrupt = interrupt
         self._checkpoint_epoch = checkpoint_epoch or 0
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     def run(
         self,
@@ -58,64 +35,30 @@ class EpochRunner:
         train_record: TrainRecord,
         validation_criterion: torch.nn.Module,
     ) -> None:
-        """Execute one full epoch: train → metrics → eval → checkpoint.
-
-        Args:
-            model: The model to train (will be put into ``.train()`` mode).
-            train_loader: Training data loader.
-            val_loader: Optional validation data loader.
-            optimizer: Optimizer for back-propagation.
-            criterion: Loss function.
-            train_record: Record for storing epoch statistics.
-        """
         start_time = time.time()
-        model.train()
-
-        # 1. Batch loop
-        running_loss, correct, total_count, y_true, y_pred = self._train_batches(
-            model,
-            train_loader,
-            optimizer,
-            criterion,
-        )
-        if self._interrupt.is_set():
+        summary = self._train_batches(model, train_loader, optimizer, criterion)
+        if summary is None:
             return
-
-        if total_count == 0:
-            return
-
-        # 2. Metrics
-        train_auc = Evaluator.compute_auc(y_true, y_pred)
-        running_loss /= total_count
-        train_acc = correct / total_count * 100
-
-        # 3. Record update
-        self._update_records(
-            train_record,
-            running_loss,
-            train_acc,
-            train_auc,
-            optimizer.param_groups[0]["lr"],
-            time.time() - start_time,
+        duration = time.time() - start_time
+        train_record.update_train(summary)
+        train_record.update_statistic(
+            {
+                TrainRecordKey.LR: optimizer.param_groups[0]["lr"],
+                TrainRecordKey.TIME: duration,
+            }
         )
 
-        # 4. Validation. The test split is evaluated only after model selection.
+        # The test split is evaluated only after model selection.
         if val_loader:
-            result = Evaluator.evaluate_metrics(model, val_loader, validation_criterion)
-            train_record.update_validation(result)
-
+            train_record.update_validation(
+                Evaluator.evaluate_metrics(model, val_loader, validation_criterion)
+            )
         train_record.step()
-
-        # 5. Checkpoint
         if (
             self._checkpoint_epoch
             and train_record.get_epoch() % self._checkpoint_epoch == 0
         ):
             train_record.export_checkpoint()
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
 
     def _train_batches(
         self,
@@ -123,68 +66,24 @@ class EpochRunner:
         train_loader: torch_data.DataLoader,
         optimizer: torch.optim.Optimizer,
         criterion: torch.nn.Module,
-    ) -> tuple[float, float, int, torch.Tensor | None, torch.Tensor | None]:
-        """Run the forward/backward pass over every batch in the loader."""
-        running_loss = 0.0
-        correct = 0.0
-        total_count = 0
-        y_true_parts: list[torch.Tensor] = []
-        y_pred_parts: list[torch.Tensor] = []
-
-        for inputs, labels in train_loader:
+    ) -> dict[str, float | None] | None:
+        """Release batch tensors and the final computation graph before validation."""
+        model.train()
+        metrics = EpochMetrics()
+        for batch in train_loader:
             if self._interrupt.is_set():
-                break
-            batch_inputs, batch_labels = move_batch_to_model_device(
-                model,
-                inputs,
-                labels,
-            )
-            require_finite_tensor(
-                batch_inputs,
-                context="Training input",
-            )
+                return None
+            inputs, labels = move_batch_to_model_device(model, *batch)
+            require_finite_tensor(inputs, context="Training input")
             optimizer.zero_grad()
-            outputs = model(batch_inputs)
-            require_finite_tensor(
-                outputs,
-                context="Training model output",
-            )
-            loss = criterion(outputs, batch_labels)
+            outputs = model(inputs)
+            require_finite_tensor(outputs, context="Training model output")
+            loss = criterion(outputs, labels)
             require_finite_tensor(loss, context="Training loss")
             loss.backward()
             optimizer.step()
+            metrics.add(outputs, labels, loss)
 
-            correct += (outputs.argmax(axis=1) == batch_labels).float().sum().item()
-            y_true_parts.append(batch_labels.detach().cpu())
-            y_pred_parts.append(outputs.detach().cpu())
-            batch_count = len(batch_labels)
-            total_count += batch_count
-            running_loss += loss.item() * batch_count
-
-        y_true = torch.cat(y_true_parts) if y_true_parts else None  # pyright: ignore[reportPrivateImportUsage]
-        y_pred = torch.cat(y_pred_parts) if y_pred_parts else None  # pyright: ignore[reportPrivateImportUsage]
-        return running_loss, correct, total_count, y_true, y_pred
-
-    @staticmethod
-    def _update_records(
-        train_record: TrainRecord,
-        loss: float,
-        acc: float,
-        auc: float | None,
-        lr: float,
-        duration: float,
-    ) -> None:
-        """Push epoch metrics into the training record."""
-        train_record.update_train(
-            {
-                RecordKey.LOSS: loss,
-                RecordKey.ACC: acc,
-                RecordKey.AUC: auc,
-            },
-        )
-        train_record.update_statistic(
-            {
-                TrainRecordKey.LR: lr,
-                TrainRecordKey.TIME: duration,
-            },
-        )
+        if self._interrupt.is_set() or not metrics.count:
+            return None
+        return metrics.summary()

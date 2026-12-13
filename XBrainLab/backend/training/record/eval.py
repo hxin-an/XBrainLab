@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import copy
 import os
-from collections.abc import Mapping
-from typing import Any, cast
+from collections.abc import Callable, Mapping
+from typing import Any, Generic, TypeVar, cast, overload
 
 import numpy as np
 
@@ -43,18 +43,6 @@ from .artifact_store import (
 EVAL_ARTIFACT_SCHEMA_VERSION = 4
 EVAL_ARTIFACT_BASENAMES = frozenset(
     {"eval", "eval-training", "eval-validation", "eval-test"}
-)
-_SEALED_RESULT_FIELDS = frozenset(
-    {
-        "label",
-        "output",
-        *SALIENCY_METHOD_STORE_NAMES.values(),
-        "evaluation_split",
-        "saliency_context",
-        "saliency_method_parameters",
-        "saliency_noise_seeds",
-        "saliency_integrity_manifest",
-    }
 )
 
 
@@ -138,6 +126,42 @@ def _decode_eval_artifact(
     return arrays[label_array], arrays[output_array], reconstructed_stores
 
 
+_T = TypeVar("_T")
+
+
+class _ResultField(Generic[_T]):
+    """Writable during computation. After sealing expose only isolated views."""
+
+    def __init__(self, sealed_view: Callable[[_T], _T], *, copy_input: bool = False):
+        self.sealed_view = sealed_view
+        self.copy_input = copy_input
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self.storage = f"_{name}"
+
+    @overload
+    def __get__(self, record: None, owner: type) -> _ResultField[_T]: ...
+    @overload
+    def __get__(self, record: EvalRecord, owner: type) -> _T: ...
+
+    def __get__(self, record: EvalRecord | None, owner: type) -> _T | _ResultField[_T]:
+        if record is None:
+            return self
+        value = getattr(record, self.storage)
+        return self.sealed_view(value) if record._saliency_result_sealed else value
+
+    def __set__(self, record: EvalRecord, value: _T) -> None:
+        if record._saliency_result_sealed:
+            raise AttributeError("Completed saliency results are immutable.")
+        setattr(
+            record, self.storage, copy.deepcopy(value) if self.copy_input else value
+        )
+
+
+def _readonly_store(store: dict) -> dict:
+    return {key: _readonly_array_view(value) for key, value in store.items()}
+
+
 class EvalRecord:
     """Record class for storing and exporting model evaluation results.
 
@@ -157,11 +181,6 @@ class EvalRecord:
 
     _label: np.ndarray
     _output: np.ndarray
-    _gradient: dict
-    _gradient_input: dict
-    _smoothgrad: dict
-    _smoothgrad_sq: dict
-    _vargrad: dict
     _saliency_result_sealed: bool
     _saliency_context_error: str | None
     _saliency_context_missing: bool
@@ -170,119 +189,30 @@ class EvalRecord:
     _saliency_noise_seeds: Mapping[str, object]
     _saliency_integrity_manifest: Mapping[str, object] | None
 
+    label = _ResultField(_readonly_array_view)
+    output = _ResultField(_readonly_array_view)
+    gradient = _ResultField(_readonly_store)
+    gradient_input = _ResultField(_readonly_store)
+    smoothgrad = _ResultField(_readonly_store)
+    smoothgrad_sq = _ResultField(_readonly_store)
+    vargrad = _ResultField(_readonly_store)
+    saliency_method_parameters = _ResultField[Mapping[str, object]](
+        copy.deepcopy, copy_input=True
+    )
+    saliency_noise_seeds = _ResultField[Mapping[str, object]](
+        copy.deepcopy, copy_input=True
+    )
+    saliency_integrity_manifest = _ResultField[Mapping[str, object] | None](
+        copy.deepcopy, copy_input=True
+    )
+
     def __setattr__(self, name: str, value: object) -> None:
-        if name in _SEALED_RESULT_FIELDS and getattr(
-            self, "_saliency_result_sealed", False
+        if (
+            name in {"evaluation_split", "saliency_context"}
+            and self._saliency_result_sealed
         ):
             raise AttributeError("Completed saliency results are immutable.")
         object.__setattr__(self, name, value)
-
-    def _set_store(self, name: str, value: object) -> None:
-        if getattr(self, "_saliency_result_sealed", False):
-            raise AttributeError("Completed saliency results are immutable.")
-        object.__setattr__(self, f"_{name}", value)
-
-    def _store_view(self, name: str) -> Mapping[object, np.ndarray] | dict:
-        store = getattr(self, f"_{name}")
-        if not getattr(self, "_saliency_result_sealed", False):
-            return store
-        return {key: _readonly_array_view(value) for key, value in store.items()}
-
-    def _set_metadata(self, name: str, value: object) -> None:
-        if getattr(self, "_saliency_result_sealed", False):
-            raise AttributeError("Completed saliency results are immutable.")
-        object.__setattr__(self, f"_{name}", copy.deepcopy(value))
-
-    def _metadata_view(self, name: str) -> object:
-        value = getattr(self, f"_{name}")
-        return copy.deepcopy(value) if self._saliency_result_sealed else value
-
-    @property
-    def label(self) -> np.ndarray:
-        value = self._label
-        return _readonly_array_view(value) if self._saliency_result_sealed else value
-
-    @label.setter
-    def label(self, value: np.ndarray) -> None:
-        self._set_store("label", value)
-
-    @property
-    def output(self) -> np.ndarray:
-        value = self._output
-        return _readonly_array_view(value) if self._saliency_result_sealed else value
-
-    @output.setter
-    def output(self, value: np.ndarray) -> None:
-        self._set_store("output", value)
-
-    @property
-    def gradient(self) -> Mapping[object, np.ndarray] | dict:
-        return self._store_view("gradient")
-
-    @gradient.setter
-    def gradient(self, value: dict) -> None:
-        self._set_store("gradient", value)
-
-    @property
-    def gradient_input(self) -> Mapping[object, np.ndarray] | dict:
-        return self._store_view("gradient_input")
-
-    @gradient_input.setter
-    def gradient_input(self, value: dict) -> None:
-        self._set_store("gradient_input", value)
-
-    @property
-    def smoothgrad(self) -> Mapping[object, np.ndarray] | dict:
-        return self._store_view("smoothgrad")
-
-    @smoothgrad.setter
-    def smoothgrad(self, value: dict) -> None:
-        self._set_store("smoothgrad", value)
-
-    @property
-    def smoothgrad_sq(self) -> Mapping[object, np.ndarray] | dict:
-        return self._store_view("smoothgrad_sq")
-
-    @smoothgrad_sq.setter
-    def smoothgrad_sq(self, value: dict) -> None:
-        self._set_store("smoothgrad_sq", value)
-
-    @property
-    def vargrad(self) -> Mapping[object, np.ndarray] | dict:
-        return self._store_view("vargrad")
-
-    @vargrad.setter
-    def vargrad(self, value: dict) -> None:
-        self._set_store("vargrad", value)
-
-    @property
-    def saliency_method_parameters(self) -> Mapping[str, object]:
-        return cast(
-            Mapping[str, object], self._metadata_view("saliency_method_parameters")
-        )
-
-    @saliency_method_parameters.setter
-    def saliency_method_parameters(self, value: Mapping[str, object]) -> None:
-        self._set_metadata("saliency_method_parameters", value)
-
-    @property
-    def saliency_noise_seeds(self) -> Mapping[str, object]:
-        return cast(Mapping[str, object], self._metadata_view("saliency_noise_seeds"))
-
-    @saliency_noise_seeds.setter
-    def saliency_noise_seeds(self, value: Mapping[str, object]) -> None:
-        self._set_metadata("saliency_noise_seeds", value)
-
-    @property
-    def saliency_integrity_manifest(self) -> Mapping[str, object] | None:
-        return cast(
-            Mapping[str, object] | None,
-            self._metadata_view("saliency_integrity_manifest"),
-        )
-
-    @saliency_integrity_manifest.setter
-    def saliency_integrity_manifest(self, value: Mapping[str, object] | None) -> None:
-        self._set_metadata("saliency_integrity_manifest", value)
 
     def __init__(
         self,
@@ -342,17 +272,14 @@ class EvalRecord:
             if saliency_integrity_manifest is not None
             else None
         )
-        if self.has_saliency_data() and not self.saliency_method_parameters:
+        has_maps = self.has_saliency_data()
+        if has_maps and not self.saliency_method_parameters:
             self.saliency_method_parameters = {
                 method: {}
                 for method, store in self._saliency_stores().items()
                 if has_saliency_data(store)
             }
-        if (
-            not _from_artifact
-            and self.has_saliency_data()
-            and self.saliency_context is not None
-        ):
+        if not _from_artifact and has_maps and self.saliency_context is not None:
             self._seal_saliency_integrity()
 
     @property
@@ -614,21 +541,13 @@ class EvalRecord:
         ):
             return
 
-        fresh_stores = {
-            method: cast(Mapping[object, np.ndarray], getattr(self, f"_{attribute}"))
-            for method, attribute in SALIENCY_METHOD_STORE_NAMES.items()
-        }
-        retained_stores = {
-            method: cast(
-                Mapping[object, np.ndarray], getattr(previous, f"_{attribute}")
+        # Both records are sealed. Retain the existing immutable buffers, but
+        # never use an old store for a method requested in this computation.
+        stores = {
+            method: getattr(
+                self if method in recomputed_methods else previous, f"_{attribute}"
             )
             for method, attribute in SALIENCY_METHOD_STORE_NAMES.items()
-        }
-        stores = {
-            method: dict(fresh_stores[method])
-            if method in recomputed_methods
-            else dict(retained_stores[method])
-            for method in SALIENCY_METHOD_STORE_NAMES
         }
         manifest = compose_saliency_artifact_manifest(
             fresh_manifest,
@@ -647,8 +566,16 @@ class EvalRecord:
             method: {key: _freeze_array(value) for key, value in store.items()}
             for method, store in self._saliency_stores().items()
         }
-        frozen_label = _freeze_array(self._label)
-        frozen_output = _freeze_array(self._output)
+        # Merging compatible methods does not change predictions. Their buffers
+        # already belong to this record and must not be frozen a second time.
+        frozen_label = (
+            self._label if self._saliency_result_sealed else _freeze_array(self._label)
+        )
+        frozen_output = (
+            self._output
+            if self._saliency_result_sealed
+            else _freeze_array(self._output)
+        )
         parameters = (
             manifest.get("method_parameters")
             if manifest is not None

@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.unit.backend.training import plan_fixtures
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application import (
     training_resource_receipt as training_receipt_module,
@@ -42,16 +43,10 @@ from XBrainLab.backend.application.results import ErrorType
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
-    ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
     DatasetStateSnapshot,
     EpochStateSnapshot,
     EvaluationStateSnapshot,
-    InterpretationStateSnapshot,
-    PreprocessedStateSnapshot,
-    RawStateSnapshot,
-    TrainingStateSnapshot,
-    VisualizationStateSnapshot,
 )
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationField,
@@ -67,6 +62,7 @@ from XBrainLab.backend.application.training_submission import (
 from XBrainLab.backend.model_base import model_catalog as model_catalog_module
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training import option as training_option_module
+from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import ClassWeightMode, class_map_fingerprint
 from XBrainLab.backend.training.state import (
     TrainingOutcomeState,
@@ -149,63 +145,24 @@ class _TrainingRuntime:
         return self.training.terminal_outcome
 
 
-class _ArrayLike:
-    def __init__(self, *, nbytes: int, shape: tuple[int, ...] = (1,)) -> None:
-        self.nbytes = nbytes
-        self.shape = shape
+epoch_template = plan_fixtures.epoch_template
+epochs = plan_fixtures.epochs
+dataset = plan_fixtures.dataset
 
 
-class _EpochData:
-    def __init__(self, *, data_nbytes: int, label_nbytes: int = 0) -> None:
-        self.data = _ArrayLike(nbytes=data_nbytes, shape=(10, data_nbytes // 10))
-        self.labels = _ArrayLike(nbytes=label_nbytes, shape=(10,))
-
-    def get_data(self) -> _ArrayLike:
-        return self.data
-
-    def get_label_list(self) -> _ArrayLike:
-        return self.labels
-
-
-class _Dataset:
-    def __init__(self, epoch_data: _EpochData) -> None:
-        self.epoch_data = epoch_data
-
-    def get_epoch_data(self) -> _EpochData:
-        return self.epoch_data
-
-
-class _EEGNetModel:
-    pass
-
-
-class _TinyParameter:
-    def numel(self) -> int:
-        return 1_000
-
-    def element_size(self) -> int:
-        return 4
-
-
-class _TinyModel:
-    def parameters(self) -> list[_TinyParameter]:
-        return [_TinyParameter()]
-
-    def cpu(self) -> None:
-        return None
-
-
-class _TinyModelHolder:
-    target_model = _EEGNetModel
-
-    def get_model(self, _args: dict[str, Any]) -> _TinyModel:
-        return _TinyModel()
+def _resource_dataset(samples=1_000):
+    """Ten trials with fixed, measurable input and label storage."""
+    epochs = SimpleNamespace(data=np.zeros((10, samples), dtype=np.uint8))
+    labels = np.zeros(10, dtype="S100")
+    epochs.get_data = lambda: epochs.data
+    epochs.get_label_list = lambda: labels
+    return SimpleNamespace(epoch_data=epochs, get_epoch_data=lambda: epochs)
 
 
 def _receipt_training_context() -> dict[str, Any]:
     return {
         "datasets": [
-            _Dataset(_EpochData(data_nbytes=10_000, label_nbytes=1_000)),
+            _resource_dataset(),
         ],
         "training_option": SimpleNamespace(
             use_cpu=True,
@@ -222,7 +179,7 @@ def _receipt_training_context() -> dict[str, Any]:
             get_optim_name=lambda: "Adam",
         ),
         "model_holder": SimpleNamespace(
-            target_model=_EEGNetModel,
+            target_model=torch.nn.Linear,
             model_params_map={"input_size": 256, "num_classes": 2},
             pretrained_weight_path=None,
         ),
@@ -246,14 +203,11 @@ def _warning_training_preflight(
     )
 
 
-def _state(*, progress_message: str | None = None) -> ApplicationStateSnapshot:
-    return ApplicationStateSnapshot(
+def _state() -> ApplicationStateSnapshot:
+    return replace(
+        ApplicationStateSnapshot.empty(),
         pipeline_stage="dataset_ready",
-        raw=RawStateSnapshot(),
-        preprocessed=PreprocessedStateSnapshot(),
-        epoch=EpochStateSnapshot(),
         dataset=DatasetStateSnapshot(available=True, count=1),
-        training=TrainingStateSnapshot(progress_message=progress_message),
         evaluation=EvaluationStateSnapshot(
             available=True,
             total_plans=2,
@@ -261,10 +215,7 @@ def _state(*, progress_message: str | None = None) -> ApplicationStateSnapshot:
             finished_runs=1,
             metrics_available=True,
         ),
-        visualization=VisualizationStateSnapshot(),
-        interpretation=InterpretationStateSnapshot(),
         active_dataset=ActiveDatasetSnapshot(has_datasets=True),
-        active_training=ActiveTrainingSnapshot(),
     )
 
 
@@ -286,14 +237,17 @@ def _dataset_generation_provider(
     return lambda: generation
 
 
-def _service() -> tuple[TrainingCommandService, _TrainingController]:
+def _service(
+    *, get_state=_state, recommendation=None
+) -> tuple[TrainingCommandService, _TrainingController]:
     training = _TrainingController()
     return (
         TrainingCommandService(
             training=training,
             training_runtime=_TrainingRuntime(training),
             dataset_generation=_dataset_generation_provider(training),
-            get_state=_state,
+            get_state=get_state,
+            recommendation=recommendation,
         ),
         training,
     )
@@ -436,7 +390,6 @@ def test_real_service_rejects_invalid_optimizer_without_replacing_configuration(
 def test_configure_early_stopping_accepts_saved_unmaterialized_validation_preview() -> (
     None
 ):
-    training = _TrainingController()
     state = replace(
         _state(),
         dataset=DatasetStateSnapshot(
@@ -445,12 +398,7 @@ def test_configure_early_stopping_accepts_saved_unmaterialized_validation_previe
             split_preview_summary={"validation_count": 2},
         ),
     )
-    service = TrainingCommandService(
-        training=training,
-        training_runtime=_TrainingRuntime(training),
-        dataset_generation=_dataset_generation_provider(training),
-        get_state=lambda: state,
-    )
+    service, _ = _service(get_state=lambda: state)
 
     message, _diagnostics = _expect_payload(
         service.handle_configure_training(
@@ -483,12 +431,6 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
     preview_summary: dict[str, object],
     active_summary: dict[str, object],
 ) -> None:
-    training = _TrainingController()
-    training.resource_context = {
-        "datasets": [SimpleNamespace(val_mask=np.asarray([True]))],
-        "training_option": None,
-        "model_holder": None,
-    }
     state = replace(
         _state(),
         dataset=DatasetStateSnapshot(
@@ -498,12 +440,10 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
             active_split_summary=active_summary,
         ),
     )
-    service = TrainingCommandService(
-        training=training,
-        training_runtime=_TrainingRuntime(training),
-        dataset_generation=_dataset_generation_provider(training),
-        get_state=lambda: state,
-    )
+    service, training = _service(get_state=lambda: state)
+    training.resource_context = {
+        "datasets": [SimpleNamespace(val_mask=np.asarray([True]))]
+    }
 
     with pytest.raises(
         PreconditionError, match=r"^Early stopping requires a validation split$"
@@ -523,22 +463,9 @@ def test_configure_early_stopping_fails_closed_on_authoritative_split_count(
     assert training.training_option is None
 
 
-def test_public_start_rejects_early_stopping_without_actual_validation_mask() -> None:
-    class _Epoch:
-        def get_label_map(self) -> dict[int, str]:
-            return {0: "left"}
-
-        def get_label_list(self) -> np.ndarray:
-            return np.asarray([0, 0])
-
-    class _Dataset:
-        train_mask = np.asarray([True, True])
-        val_mask = np.asarray([False, False])
-
-        def get_epoch_data(self) -> _Epoch:
-            return _Epoch()
-
+def test_public_start_rejects_early_stopping_without_actual_validation_mask(dataset):
     service, training = _service()
+    dataset.val_mask[:] = False
     option = _class_weighting_option(
         mode=ClassWeightMode.OFF,
         custom_class_weights={},
@@ -546,7 +473,7 @@ def test_public_start_rejects_early_stopping_without_actual_validation_mask() ->
     )
     option.early_stopping_enabled = True
     training.resource_context = {
-        "datasets": [_Dataset()],
+        "datasets": [dataset],
         "training_option": option,
         "model_holder": None,
     }
@@ -568,7 +495,6 @@ def test_configure_training_command_has_no_unvalidated_option_object_path() -> N
 
 
 def test_configure_custom_weights_require_the_current_reviewed_class_names() -> None:
-    training = _TrainingController()
     state = replace(
         _state(),
         epoch=EpochStateSnapshot(
@@ -576,12 +502,7 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
             event_ids={"left": 0, "right": 1},
         ),
     )
-    service = TrainingCommandService(
-        training=training,
-        training_runtime=_TrainingRuntime(training),
-        get_state=lambda: state,
-        dataset_generation=_dataset_generation_provider(training),
-    )
+    service, training = _service(get_state=lambda: state)
     command = ConfigureTrainingCommand(
         epoch=2,
         batch_size=4,
@@ -616,103 +537,42 @@ def test_configure_custom_weights_require_the_current_reviewed_class_names() -> 
         )
 
 
-@pytest.mark.parametrize("mode", [ClassWeightMode.OFF, ClassWeightMode.BALANCED])
-def test_start_training_blocks_zero_class_before_runtime_handoff(
-    mode: ClassWeightMode,
-    monkeypatch,
-) -> None:
-    class _WeightingEpoch:
-        def get_label_map(self) -> dict[int, str]:
-            return {0: "left", 1: "right"}
-
-        def get_label_list(self) -> np.ndarray:
-            return np.asarray([0, 0, 1])
-
-    class _WeightingDataset:
-        train_mask = np.asarray([True, True, False])
-
-        def get_epoch_data(self) -> _WeightingEpoch:
-            return _WeightingEpoch()
-
+@pytest.mark.parametrize(
+    "mode", [ClassWeightMode.OFF, ClassWeightMode.BALANCED, ClassWeightMode.CUSTOM]
+)
+def test_training_start_rechecks_fold_coverage_and_class_map_before_handoff(
+    mode, dataset
+):
     service, training = _service()
+    epochs = dataset.get_epoch_data()
+    class_map = dict(epochs.get_label_map())
+    weights = {}
+    if mode is ClassWeightMode.CUSTOM:
+        class_map[max(class_map)] = "old-right"
+        weights = dict.fromkeys(class_map.values(), 1.0)
+        reason = "mapping changed"
+    else:
+        dataset.train_mask &= epochs.get_label_list() != max(class_map)
+        reason = "missing class"
     training.resource_context = {
-        "datasets": [_WeightingDataset()],
+        "datasets": [dataset],
         "training_option": _class_weighting_option(
             mode=mode,
-            custom_class_weights={},
-            fingerprint=class_map_fingerprint({0: "left", 1: "right"}),
+            custom_class_weights=weights,
+            fingerprint=class_map_fingerprint(class_map),
         ),
-        "model_holder": object(),
+        "model_holder": ModelHolder(plan_fixtures.FakeModel, {}),
     }
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        lambda *_args: resource_guard.ResourcePreflightResult(
-            issues=(), diagnostics={}
-        ),
-    )
-
-    with pytest.raises(ApplicationError, match="missing class") as raised:
+    with pytest.raises(ApplicationError, match=reason) as raised:
         service.handle_train(TrainCommand())
-
-    assert training.start_count == 0
-    assert raised.value.error_type is ErrorType.PRECONDITION
-    assert raised.value.diagnostics["split_rollback"] is True
-
-
-def test_start_training_rechecks_custom_weights_against_the_current_map(
-    monkeypatch,
-) -> None:
-    class _WeightingEpoch:
-        def get_label_map(self) -> dict[int, str]:
-            return {0: "left", 1: "right"}
-
-        def get_label_list(self) -> np.ndarray:
-            return np.asarray([0, 1])
-
-    class _WeightingDataset:
-        train_mask = np.asarray([True, True])
-
-        def get_epoch_data(self) -> _WeightingEpoch:
-            return _WeightingEpoch()
-
-    service, training = _service()
-    training.resource_context = {
-        "datasets": [_WeightingDataset()],
-        "training_option": _class_weighting_option(
-            mode=ClassWeightMode.CUSTOM,
-            custom_class_weights={"left": 1.0, "old-right": 2.0},
-            fingerprint=class_map_fingerprint({0: "left", 1: "old-right"}),
-        ),
-        "model_holder": object(),
-    }
-
-    monkeypatch.setattr(
-        training_service_module,
-        "check_training_resource_preflight",
-        lambda *_args: resource_guard.ResourcePreflightResult(
-            issues=(), diagnostics={}
-        ),
-    )
-    with pytest.raises(ApplicationError, match="mapping changed") as raised:
-        service.handle_train(TrainCommand())
-
     assert training.start_count == 0
     assert raised.value.error_type is ErrorType.PRECONDITION
     assert raised.value.diagnostics["split_rollback"] is True
 
 
 def test_training_service_forwards_only_typed_edited_recommendation_fields() -> None:
-    training = _TrainingController()
     recommendation = MagicMock()
-    service = TrainingCommandService(
-        training=training,
-        training_runtime=_TrainingRuntime(training),
-        get_state=_state,
-        dataset_generation=_dataset_generation_provider(training),
-        recommendation=recommendation,
-    )
-
+    service, _ = _service(recommendation=recommendation)
     service.handle_configure_training(
         attach_training_submission_provenance(
             ConfigureTrainingCommand(
@@ -1251,78 +1111,27 @@ def test_training_service_rejects_missing_terminal_handoff_generation() -> None:
 
 
 @pytest.mark.parametrize(
-    "failure_message",
-    [
-        "Error: CUDA out of memory during training. Reduce batch size.",
-        "Error: training data loader failed",
-    ],
-)
-def test_synchronous_training_failure_is_not_reported_as_success(
-    failure_message: str,
-) -> None:
-    training = _TrainingController()
-    training.terminal_outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.FAILED,
-        run=TrainingRunIdentity(trainer_id="failed-trainer", run_id=1),
-        detail=failure_message.removeprefix("Error: "),
-    )
-    service = TrainingCommandService(
-        training=training,
-        training_runtime=_TrainingRuntime(training),
-        dataset_generation=_dataset_generation_provider(training),
-        get_state=lambda: (_ for _ in ()).throw(
-            AssertionError("terminal failure must not rebuild application state")
-        ),
-    )
-
-    _message, payload = _expect_payload(
-        service.handle_train(
-            TrainCommand(
-                interactive=False,
-                resource_preflight_confirmed=True,
-            ),
-        )
-    )
-    assert payload["synchronous_completion_deferred"] is True
-    with pytest.raises(
-        ApplicationError,
-        match=failure_message.removeprefix("Error: "),
-    ) as raised:
-        service.complete_synchronous_training(payload["training_trainer_identity"])
-
-    assert training.started is True
-    assert raised.value.error_type is ErrorType.TRAINING
-    assert raised.value.recoverable is True
-    assert raised.value.diagnostics["training_failed"] is True
-    assert raised.value.diagnostics["cuda_oom"] is (
-        "out of memory" in failure_message.lower()
-    )
-
-
-@pytest.mark.parametrize(
     ("state", "message"),
     [
         (TrainingOutcomeState.CANCELLED, "Training was cancelled."),
         (TrainingOutcomeState.UNKNOWN, "Training outcome could not be verified."),
+        (
+            TrainingOutcomeState.FAILED,
+            "CUDA out of memory during training. Reduce batch size.",
+        ),
+        (TrainingOutcomeState.FAILED, "training data loader failed"),
     ],
 )
-def test_synchronous_training_requires_verified_completion(
-    state: TrainingOutcomeState,
-    message: str,
-) -> None:
-    training = _TrainingController()
+def test_synchronous_training_requires_verified_completion(state, message):
+    service, training = _service(
+        get_state=lambda: pytest.fail("terminal failure rebuilt application state")
+    )
     training.terminal_outcome = TrainingTerminalOutcome(
         state=state,
         run=TrainingRunIdentity(trainer_id="test-trainer", run_id=2),
+        detail=message if state is TrainingOutcomeState.FAILED else None,
     )
-    service = TrainingCommandService(
-        training=training,
-        training_runtime=_TrainingRuntime(training),
-        get_state=lambda: _state(),
-        dataset_generation=_dataset_generation_provider(training),
-    )
-
-    _start_message, payload = _expect_payload(
+    _, payload = _expect_payload(
         service.handle_train(
             TrainCommand(
                 interactive=False,
@@ -1330,9 +1139,17 @@ def test_synchronous_training_requires_verified_completion(
             )
         )
     )
+    assert training.started is True
     assert payload["synchronous_completion_deferred"] is True
-    with pytest.raises(ApplicationError, match=message):
+    with pytest.raises(ApplicationError, match=message) as raised:
         service.complete_synchronous_training(payload["training_trainer_identity"])
+    if state is TrainingOutcomeState.FAILED:
+        assert raised.value.error_type is ErrorType.TRAINING
+        assert raised.value.recoverable is True
+        assert raised.value.diagnostics["training_failed"] is True
+        assert raised.value.diagnostics["cuda_oom"] is (
+            "out of memory" in message.lower()
+        )
 
 
 def test_training_service_blocks_training_when_dataset_exceeds_available_ram(
@@ -1340,7 +1157,7 @@ def test_training_service_blocks_training_when_dataset_exceeds_available_ram(
 ) -> None:
     service, training = _service()
     training.resource_context = {
-        "datasets": [_Dataset(_EpochData(data_nbytes=10_000, label_nbytes=1_000))],
+        "datasets": [_resource_dataset()],
         "training_option": SimpleNamespace(
             use_cpu=True, bs=4, get_device=lambda: "cpu"
         ),
@@ -1361,7 +1178,7 @@ def test_training_service_blocks_cuda_training_when_batch_exceeds_available_vram
     service, training = _service()
     training.resource_context = {
         "datasets": [
-            _Dataset(_EpochData(data_nbytes=40_000, label_nbytes=1_000)),
+            _resource_dataset(samples=4_000),
         ],
         "training_option": SimpleNamespace(
             use_cpu=False,
@@ -1399,13 +1216,15 @@ def test_training_service_returns_warning_before_start_and_requires_confirmation
 ) -> None:
     service, training = _service()
     training.resource_context = {
-        "datasets": [_Dataset(_EpochData(data_nbytes=10_000, label_nbytes=1_000))],
+        "datasets": [_resource_dataset()],
         "training_option": SimpleNamespace(
             use_cpu=True,
             bs=4,
             get_device=lambda: "cpu",
         ),
-        "model_holder": _TinyModelHolder(),
+        "model_holder": ModelHolder(
+            torch.nn.Linear, {"in_features": 999, "out_features": 1}, model_id="EEGNet"
+        ),
     }
     monkeypatch.setattr(resource_guard, "available_ram_bytes", lambda: 90_000)
 
@@ -1527,14 +1346,14 @@ def test_training_receipt_is_consumed_once_under_concurrent_replay(
             lambda context: setattr(
                 context["datasets"][0].epoch_data,
                 "data",
-                _ArrayLike(nbytes=10_000, shape=(20, 500)),
+                np.zeros((20, 500), dtype=np.uint8),
             ),
             id="input-shape",
         ),
         pytest.param(
             lambda context: context.__setitem__(
                 "datasets",
-                [_Dataset(_EpochData(data_nbytes=10_000, label_nbytes=1_000))],
+                [_resource_dataset()],
             ),
             id="dataset-instance",
         ),

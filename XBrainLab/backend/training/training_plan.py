@@ -217,7 +217,17 @@ class TrainingPlanHolder:
             self.dataset.val_mask
         ):
             raise ValueError("Early stopping requires a validation split")
-        self._weighting_resolution = self._resolve_class_weighting()
+        epochs = self.dataset.get_epoch_data()
+        class_map = dict(epochs.get_label_map())
+        weighting = resolve_class_weighting(
+            mode=self.option.class_weight_mode,
+            custom_class_weights=self.option.custom_class_weights,
+            class_map_fingerprint_value=self.option.class_map_fingerprint,
+            class_map=class_map,
+            labels=epochs.get_label_list(),
+            train_mask=self.dataset.train_mask,
+        )
+        requested = class_weighting_request(self.option, class_map=class_map)
 
         # Human-readable time plus random identity prevents concurrent collisions.
         timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -229,11 +239,10 @@ class TrainingPlanHolder:
         self.error: str | None = None
         self.status = Status.PENDING.value
         for i in range(self.option.repeat_num):
-            seed = self._resolve_and_apply_repeat_seed(i)
+            seed = self.option.get_seed_for_repeat(i)
+            self._apply_repeat_seed(seed)
             try:
-                model = self.model_holder.get_model(
-                    self.dataset.get_epoch_data().get_model_args(),
-                )
+                model = self.model_holder.get_model(epochs.get_model_args())
             except (RuntimeError, ValueError) as e:
                 # Catch both RuntimeError (from PyTorch) and ValueError (from our
                 # validation)
@@ -254,80 +263,37 @@ class TrainingPlanHolder:
                     seed=seed,
                     plan_id=self.plan_id,
                     model_identity=self.model_holder.catalog_identity,
-                    class_weighting_resolution=self._weighting_resolution,
-                    class_weighting_requested=class_weighting_request(
-                        self.option,
-                        class_map=dict(self.dataset.get_epoch_data().get_label_map()),
-                    ),
+                    class_weighting_resolution=weighting,
+                    class_weighting_requested=requested,
                 ),
             )
 
-    def _resolve_class_weighting(self) -> dict[str, object]:
-        """Resolve one fold-local loss policy before records or trainer mutate."""
-        epoch_data = self.dataset.get_epoch_data()
-        return resolve_class_weighting(
-            mode=self.option.class_weight_mode,
-            custom_class_weights=self.option.custom_class_weights,
-            class_map_fingerprint_value=self.option.class_map_fingerprint,
-            class_map=dict(epoch_data.get_label_map()),
-            labels=epoch_data.get_label_list(),
-            train_mask=self.dataset.train_mask,
-        )
-
-    def _verified_repeat_seed(
-        self,
-        repeat_index: int,
-        *,
-        train_record: TrainRecord | None = None,
-    ) -> int:
-        """Return the configured repeat seed after validating persisted truth."""
-        configured_seed = self.option.get_seed_for_repeat(repeat_index)
-        if type(configured_seed) is not int or not 0 <= configured_seed <= 0xFFFF_FFFF:
+    @staticmethod
+    def _apply_repeat_seed(seed: int) -> None:
+        if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
             raise RuntimeError("Configured repeat seed is not a valid 32-bit integer")
-        if train_record is not None:
-            recorded_seed = train_record.seed
-            if (
-                train_record.repeat != repeat_index
-                or type(recorded_seed) is not int
-                or not 0 <= recorded_seed <= 0xFFFF_FFFF
-                or recorded_seed != configured_seed
-            ):
-                raise RuntimeError(
-                    "Training record seed does not match the configured repeat seed"
-                )
-        return configured_seed
-
-    def _resolve_and_apply_repeat_seed(
-        self,
-        repeat_index: int,
-        *,
-        train_record: TrainRecord | None = None,
-    ) -> int:
-        """Apply and return the one effective seed owned by this repeat."""
-        configured_seed = self._verified_repeat_seed(
-            repeat_index,
-            train_record=train_record,
-        )
-        effective_seed = set_seed(seed=configured_seed)
-        if (
-            type(effective_seed) is not int
-            or not 0 <= effective_seed <= 0xFFFF_FFFF
-            or effective_seed != configured_seed
-        ):
+        applied = set_seed(seed=seed)
+        if type(applied) is not int or applied != seed:
             raise RuntimeError(
                 "Training seed application did not return the configured repeat seed"
             )
-        return effective_seed
+
+    def _record_seed(self, record: TrainRecord) -> int:
+        """Both direct loader access and training require a verified repeat."""
+        if not any(record is item for item in self.train_record_list):
+            raise ValueError("Training record belongs to another training plan")
+        seed = self.option.get_seed_for_repeat(record.repeat)
+        if type(seed) is not int or not 0 <= seed <= 0xFFFF_FFFF:
+            raise RuntimeError("Configured repeat seed is not a valid 32-bit integer")
+        if type(record.seed) is not int or record.seed != seed:
+            raise RuntimeError(
+                "Training record seed does not match the configured repeat seed"
+            )
+        return seed
 
     def _prepare_repeat_for_training(self, train_record: TrainRecord) -> None:
         """Establish the only supported RNG state at a repeat training boundary."""
-        if not any(train_record is record for record in self.train_record_list):
-            raise ValueError("Training record belongs to another training plan")
-        self._verified_repeat_seed(
-            train_record.repeat,
-            train_record=train_record,
-        )
-
+        seed = self._record_seed(train_record)
         fresh_repeat = (
             train_record.epoch == 0
             and train_record.start_timestamp is None
@@ -348,10 +314,7 @@ class TrainingPlanHolder:
 
         train_record.resume()
         if fresh_repeat:
-            self._resolve_and_apply_repeat_seed(
-                train_record.repeat,
-                train_record=train_record,
-            )
+            self._apply_repeat_seed(seed)
 
     def bind_state_tracker(self, tracker: TrainingStateTracker) -> None:
         """Bind this holder and all records to one trainer mutation token."""
@@ -509,12 +472,7 @@ class TrainingPlanHolder:
             may be ``None`` if the corresponding split has no samples.
 
         """
-        if not any(train_record is record for record in self.train_record_list):
-            raise ValueError("Training record belongs to another training plan")
-        effective_seed = self._verified_repeat_seed(
-            train_record.repeat,
-            train_record=train_record,
-        )
+        effective_seed = self._record_seed(train_record)
         epochs = self.dataset.get_epoch_data()
         data, labels = epochs.get_data(), epochs.get_label_list()
         device = self.option.get_device()
@@ -542,25 +500,7 @@ class TrainingPlanHolder:
         val_loader: torch_data.DataLoader | None,
         test_loader: torch_data.DataLoader | None,
     ) -> tuple[torch.nn.Module, torch_data.DataLoader]:
-        """Select the best model and data loader for final evaluation.
-
-        The model selection depends on the configured
-        :attr:`option.evaluation_option` strategy.
-
-        Args:
-            train_record: The training record containing best model state dicts.
-            val_loader: Validation data loader, or ``None``.
-            test_loader: Test data loader, or ``None``.
-
-        Returns:
-            A tuple of ``(model, data_loader)`` for held-out evaluation.
-
-        Raises:
-            FinalEvaluationUnavailableError: If the selected checkpoint or a
-                validation/test loader is unavailable.
-            NotImplementedError: If the evaluation option is not recognized.
-
-        """
+        """Load the selected weights into a separate held-out evaluation model."""
         target_loader = test_loader if test_loader is not None else val_loader
 
         state = train_record.selected_evaluation_state()
@@ -584,16 +524,10 @@ class TrainingPlanHolder:
         return target_model, target_loader
 
     def train_one_repeat(self, train_record: TrainRecord) -> None:
-        """Train one repetition of the training plan
-
-        Args:
-            train_record: Training record for storing training result
-
-        """
+        """Train one repeat and evaluate all splits only after checkpoint selection."""
         if train_record.is_finished():
             return
         self._prepare_repeat_for_training(train_record)
-        # init
         model = train_record.get_training_model(device=self.option.get_device())
         train_loader, val_loader, test_loader = self.get_loader(train_record)
         if self.option.epoch > 0 and not train_loader:
@@ -605,7 +539,6 @@ class TrainingPlanHolder:
         criterion = train_record.criterion
         with self._state_mutation():
             self.status = Status.TRAIN.value.format(train_record.get_name())
-        # train one epoch
         while train_record.epoch < self.option.epoch:
             if self._interrupt.is_set():
                 break
@@ -625,53 +558,41 @@ class TrainingPlanHolder:
                 break
 
         if (
-            train_record.epoch == self.option.epoch
-            or train_record.early_stopping["stopped_early"]
+            train_record.epoch != self.option.epoch
+            and not train_record.early_stopping["stopped_early"]
         ):
-            with self._state_mutation():
-                self.status = Status.EVAL.value.format(train_record.get_name())
-            try:
-                target, target_loader = self.get_eval_pair(
-                    train_record,
-                    val_loader,
-                    test_loader,
-                )
-            except FinalEvaluationUnavailableError:
-                train_record.export_checkpoint()
-                raise
-
-            evaluation_split = self._evaluation_split_name(
-                target_loader,
-                train_loader=train_loader,
-                val_loader=val_loader,
-                test_loader=test_loader,
-            )
-            if evaluation_split not in {"test", "validation"}:
-                train_record.export_checkpoint()
-                raise FinalEvaluationUnavailableError(
-                    "Final evaluation unavailable: the evaluation loader is not "
-                    "a validation or test split."
-                )
-            evaluation_records = {}
-            for split, loader in (
-                ("training", train_loader),
-                ("validation", val_loader),
-                ("test", test_loader),
-            ):
-                if loader is None or len(loader) == 0:
-                    continue
-                evaluation_records[split] = Evaluator.evaluate(
-                    target,
-                    loader,
-                    evaluation_split=split,
-                )
-            train_record.complete_evaluation(
-                evaluation_records,
-                primary_split=evaluation_split,
-            )
+            train_record.export_checkpoint()
             return
 
-        train_record.export_checkpoint()
+        with self._state_mutation():
+            self.status = Status.EVAL.value.format(train_record.get_name())
+        try:
+            target, held_out = self.get_eval_pair(train_record, val_loader, test_loader)
+        except FinalEvaluationUnavailableError:
+            train_record.export_checkpoint()
+            raise
+        if held_out is test_loader and test_loader is not None:
+            primary = "test"
+        elif held_out is val_loader and val_loader is not None:
+            primary = "validation"
+        else:
+            train_record.export_checkpoint()
+            raise FinalEvaluationUnavailableError(
+                "Final evaluation unavailable: the evaluation loader is not "
+                "a validation or test split."
+            )
+
+        loaders = {
+            "training": train_loader,
+            "validation": val_loader,
+            "test": test_loader,
+        }
+        predictions = {
+            split: Evaluator.evaluate(target, loader, evaluation_split=split)
+            for split, loader in loaders.items()
+            if loader is not None and len(loader)
+        }
+        train_record.complete_evaluation(predictions, primary_split=primary)
 
     def train_one_epoch(
         self,
@@ -682,21 +603,7 @@ class TrainingPlanHolder:
         criterion: torch.nn.Module,
         train_record: TrainRecord,
     ) -> None:
-        """Train one epoch of the training plan.
-
-        Delegates to :class:`~.epoch_runner.EpochRunner` which
-        encapsulates the batch-loop → metrics → eval → checkpoint
-        sequence.
-
-        Args:
-            model (torch.nn.Module): The model to train.
-            train_loader (torch_data.DataLoader): Data loader for training set.
-            val_loader (torch_data.DataLoader | None): Data loader for validation set.
-            optimizer (torch.optim.Optimizer): Optimizer for backpropagation.
-            criterion (torch.nn.Module): Loss function.
-            train_record (TrainRecord): Record to store training statistics.
-
-        """
+        """Use an independent unweighted criterion for validation."""
         from .epoch_runner import EpochRunner
 
         runner = EpochRunner(
@@ -1016,23 +923,6 @@ class TrainingPlanHolder:
         )
         return self.compute_saliency_update(plan, should_cancel=should_cancel)
 
-    @staticmethod
-    def _evaluation_split_name(
-        target_loader: torch_data.DataLoader | None,
-        *,
-        train_loader: torch_data.DataLoader | None,
-        val_loader: torch_data.DataLoader | None,
-        test_loader: torch_data.DataLoader | None,
-    ) -> str:
-        if target_loader is test_loader and test_loader is not None:
-            return "test"
-        if target_loader is val_loader and val_loader is not None:
-            return "validation"
-        if target_loader is train_loader and train_loader is not None:
-            return "training"
-        return "unknown"
-
-    # status
     def get_training_status(self) -> str:
         """Return the current training status or error message.
 
