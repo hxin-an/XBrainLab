@@ -71,13 +71,16 @@ class ReviewImportStepMixin(WizardStepHost):
         self._review_import_rows_layout.setContentsMargins(0, 0, 0, 0)
         self._review_import_rows_layout.setHorizontalSpacing(10)
         self._review_import_rows_layout.setVerticalSpacing(6)
+        self._review_import_rows_layout.setColumnMinimumWidth(0, 118)
+        self._review_import_rows_layout.setColumnMinimumWidth(1, 132)
+        self._review_import_rows_layout.setColumnStretch(2, 1)
         # Parent the rows before rendering can show their controls. Otherwise Qt
         # briefly creates independent native windows for these labels/buttons.
         layout.addLayout(self._review_import_rows_layout)
         self._build_recipe_replacements(layout)
-        self._render_review_import_rows(self._review_render())
 
     def _render_review_import_rows(self, render: _ReviewRender) -> None:
+        layout = self._review_import_rows_layout
         self._clear_review_import_rows()
         self._review_summary_value_labels.clear()
         for row_index, row in enumerate(self._review_import_status_rows(render)):
@@ -107,19 +110,8 @@ class ReviewImportStepMixin(WizardStepHost):
             summary_label.setAlignment(
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
             )
-            summary_width_floor = 220
-            text_bounds = summary_label.fontMetrics().boundingRect(
-                QRect(0, 0, summary_width_floor, 10_000),
-                int(
-                    Qt.AlignmentFlag.AlignLeft
-                    | Qt.AlignmentFlag.AlignVCenter
-                    | Qt.TextFlag.TextWordWrap
-                ),
-                summary_label.text(),
-            )
             summary_minimum_height = max(
-                status_height,
-                text_bounds.height() + 10,
+                status_height, self._wrapped_review_height(summary_label, 220) + 10
             )
             summary_label.setMinimumHeight(summary_minimum_height)
             summary_label.setTextInteractionFlags(
@@ -130,22 +122,22 @@ class ReviewImportStepMixin(WizardStepHost):
             item_label.setAlignment(
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
             )
-            self._review_import_rows_layout.addWidget(
+            layout.addWidget(
                 item_label,
                 row_index,
                 0,
                 alignment=Qt.AlignmentFlag.AlignVCenter,
             )
-            self._review_import_rows_layout.addWidget(
+            layout.addWidget(
                 status_label,
                 row_index,
                 1,
                 alignment=(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
             )
-            self._review_import_rows_layout.addWidget(summary_label, row_index, 2)
+            layout.addWidget(summary_label, row_index, 2)
             action = row.get("action", "")
             if action:
-                self._review_import_rows_layout.addWidget(
+                layout.addWidget(
                     self._review_import_action(row),
                     row_index,
                     3,
@@ -153,45 +145,28 @@ class ReviewImportStepMixin(WizardStepHost):
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
                     ),
                 )
-            self._review_import_rows_layout.setRowMinimumHeight(
+            layout.setRowMinimumHeight(
                 row_index,
                 summary_minimum_height,
             )
-        self._review_import_rows_layout.setColumnMinimumWidth(0, 118)
-        self._review_import_rows_layout.setColumnMinimumWidth(1, 132)
-        self._review_import_rows_layout.setColumnStretch(2, 1)
         self.save_recipe_check.setVisible(True)
-        self._review_import_rows_layout.invalidate()
-        self._review_import_rows_layout.activate()
-        for index in range(self._review_import_rows_layout.count()):
-            item = self._review_import_rows_layout.itemAt(index)
-            widget = item.widget() if item is not None else None
-            if widget is not None:
-                widget.show()
-        parent = self._review_import_rows_layout.parentWidget()
-        if parent is not None:
-            parent.updateGeometry()
-
-    def _sync_review_import_row_heights(self) -> None:
-        """Fit wrapped review summaries without inflating compact final steps."""
-        layout = getattr(self, "_review_import_rows_layout", None)
-        if layout is None:
-            return
+        layout.invalidate()
         layout.activate()
         for index in range(layout.count()):
             item = layout.itemAt(index)
-            if item is None:
-                continue
-            row, column, _row_span, _column_span = layout.getItemPosition(index)
-            if column != 2:
-                continue
-            summary = item.widget()
-            if not isinstance(summary, QLabel) or summary.width() <= 0:
-                continue
-            summary.setMinimumHeight(0)
-            wrapped_height = summary.heightForWidth(summary.width())
-            text_bounds = summary.fontMetrics().boundingRect(
-                QRect(0, 0, summary.width(), 10_000),
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.show()
+        parent = layout.parentWidget()
+        if parent is not None:
+            parent.updateGeometry()
+
+    @staticmethod
+    def _wrapped_review_height(summary: QLabel, width: int) -> int:
+        return (
+            summary.fontMetrics()
+            .boundingRect(
+                QRect(0, 0, width, 10_000),
                 int(
                     Qt.AlignmentFlag.AlignLeft
                     | Qt.AlignmentFlag.AlignVCenter
@@ -199,15 +174,27 @@ class ReviewImportStepMixin(WizardStepHost):
                 ),
                 summary.text(),
             )
-            required_height = max(
-                wrapped_height,
-                text_bounds.height(),
+            .height()
+        )
+
+    def _sync_review_import_row_heights(self) -> None:
+        """Fit wrapped review summaries without inflating compact final steps."""
+        layout = getattr(self, "_review_import_rows_layout", None)
+        if layout is None:
+            return
+        layout.activate()
+        for row, summary in enumerate(self._review_summary_value_labels.values()):
+            width = summary.width()
+            if width <= 0:
+                continue
+            summary.setMinimumHeight(0)
+            height = max(
+                summary.heightForWidth(width),
+                self._wrapped_review_height(summary, width),
                 summary.fontMetrics().height() + 14,
             )
-            if required_height > 0:
-                if summary.minimumHeight() != required_height:
-                    summary.setMinimumHeight(required_height)
-                layout.setRowMinimumHeight(row, required_height)
+            summary.setMinimumHeight(height)
+            layout.setRowMinimumHeight(row, height)
         layout.activate()
 
     @staticmethod
@@ -1134,7 +1121,8 @@ class ReviewImportStepMixin(WizardStepHost):
         return labels
 
     def _refresh_review(self, render: _ReviewRender) -> None:
-        recheck_kind = render.submission.recheck_kind
+        final_step = self.step_stack.currentIndex() == self.step_stack.count() - 1
+        recheck_kind = render.submission.recheck_kind if final_step else None
         if recheck_kind == "remap":
             self.confirmation_label.setText(
                 "Replacement files selected. Apply remap to recheck this recipe."
@@ -1143,7 +1131,6 @@ class ReviewImportStepMixin(WizardStepHost):
             self.confirmation_label.clear()
         else:
             self.confirmation_label.setText(self._confirmation_text())
-        final_step = self.step_stack.currentIndex() == self.step_stack.count() - 1
         self.confirmation_label.setVisible(
             final_step and bool(self.confirmation_label.text())
         )

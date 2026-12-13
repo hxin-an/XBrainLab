@@ -539,7 +539,6 @@ class DataInterpretationPreviewDialog(
         self.review_actions_layout.setContentsMargins(0, 0, 0, 0)
         self.review_actions_layout.setSpacing(10)
         review_panel_layout.addWidget(self.review_actions_panel)
-        self._populate_review_action_cards(self._review_render())
 
         self.import_review_card, import_review_layout = self._card("Import review")
         self._build_review_import_summary(import_review_layout)
@@ -600,10 +599,8 @@ class DataInterpretationPreviewDialog(
         footer_layout.addWidget(self.next_button)
         footer_layout.addWidget(self.apply_button)
         root_layout.addWidget(footer_frame)
-        self._sync_apply_state()
         self._apply_initial_step()
-        self._sync_step_state()
-        self._fit_all_tree_columns_to_viewport()
+        self._sync_step_state(initial=True)
 
     def _register_match_advanced_widget(self, widget: QWidget) -> None:
         widget.setProperty("advancedEvidence", True)
@@ -926,11 +923,13 @@ class DataInterpretationPreviewDialog(
             self.label_pairing_rows_layout.addWidget(
                 self._pairing_row(eeg_file, options, indices.get(eeg_file, 0))
             )
-        unassigned_labels = self._unassigned_label_file_names()
+        unassigned_labels = self._unassigned_label_files()
         if unassigned_labels:
             unassigned = QLabel(
                 "Unused label file(s): "
-                + ", ".join(unassigned_labels[:4])
+                + ", ".join(
+                    self._label_file_display(row) for row in unassigned_labels[:4]
+                )
                 + (
                     f" +{len(unassigned_labels) - 4} more"
                     if len(unassigned_labels) > 4
@@ -1053,8 +1052,8 @@ class DataInterpretationPreviewDialog(
             return "No label files loaded."
         total = len(self._recording_keys)
         matched = self._matched_eeg_pair_count()
-        needs_review = max(total - matched, 0)
-        unassigned = len(self._unassigned_label_file_names())
+        needs_review = total - matched
+        unassigned = len(self._unassigned_label_files())
         parts = [f"{matched}/{total} EEG files paired"]
         if needs_review:
             parts.append(f"{needs_review} need label")
@@ -1067,15 +1066,16 @@ class DataInterpretationPreviewDialog(
         return " · ".join(parts)
 
     def _matched_eeg_pair_count(self) -> int:
-        targets = self._pairing_indices()
-        return sum(name in targets for name in self._recording_keys.values())
+        # One selector per recording, with index zero reserved for the placeholder.
+        return sum(
+            selector.currentIndex() > 0 for selector in self._eeg_label_widgets.values()
+        )
 
-    def _unassigned_label_file_names(self) -> list[str]:
-        targets = set(self._recording_keys.values())
+    def _unassigned_label_files(self) -> list[dict[str, Any]]:
         return [
-            self._label_file_display(draft.original)
+            draft.original
             for draft in self._carrier_plans.values()
-            if draft.target not in targets
+            if draft.target not in self._eeg_label_widgets
         ]
 
     @staticmethod
@@ -1179,7 +1179,7 @@ class DataInterpretationPreviewDialog(
         if vertical is not None:
             vertical.setValue(vertical.minimum())
 
-    def _sync_step_state(self) -> None:
+    def _sync_step_state(self, *, initial: bool = False) -> None:
         if not hasattr(self, "step_stack"):
             return
         current = self.step_stack.currentIndex()
@@ -1190,18 +1190,17 @@ class DataInterpretationPreviewDialog(
         self.next_button.setVisible(not final_step)
         if not final_step and current + 1 < total:
             self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
-        if not final_step:
-            self._sync_next_button_state()
         self.apply_button.setVisible(final_step)
-        self.confirmation_label.setVisible(
-            final_step and bool(self.confirmation_label.text())
-        )
-        self.save_recipe_check.setVisible(final_step)
-        self._fit_metadata_tree_height()
-        self._fit_all_tree_columns_to_viewport()
-        self._fit_event_tree_height()
-        if final_step:
+        self._fit_step_trees()
+        # Populate the review only once all replacement selectors are mounted.
+        # It also updates Next, Apply and Save from the same submission facts.
+        if initial or final_step:
             self._sync_edited_review()
+        else:
+            self._sync_next_button_state()
+        if not final_step:
+            self.confirmation_label.hide()
+            self.save_recipe_check.hide()
         # Settle the final-step window size before returning to the event loop.
         # Deferring this resize paints one frame at the previous step's height.
         self._sync_step_dialog_geometry()
@@ -1316,23 +1315,18 @@ class DataInterpretationPreviewDialog(
             )
         ]
         full_width = max(full_cell_widths, default=0) * len(full_cell_widths)
-        titles = (
-            self._compact_step_titles
-            if full_width > available_width
-            else self._step_titles
-        )
-        for index, (label, title, full_title) in enumerate(
-            zip(self.step_labels, titles, self._step_titles, strict=True),
-            start=1,
-        ):
-            text = f"{index}. {title}"
-            if titles is self._compact_step_titles:
-                text = self._elide_step_label_text(label, text)
-            label.setText(text)
-            label.setToolTip(full_title if title != full_title else "")
-        # Native font metrics and styled content rectangles can settle after the
-        # first layout pass. Recheck both full and compact renderings then.
+        self._set_step_titles(compact=full_width > available_width)
+        # Native font metrics can settle after the first layout pass.
         QTimer.singleShot(0, self._compact_clipped_step_labels)
+
+    def _set_step_titles(self, *, compact: bool) -> None:
+        for index, (label, title) in enumerate(
+            zip(self.step_labels, self._step_titles, strict=True)
+        ):
+            caption = self._compact_step_titles[index] if compact else title
+            text = f"{index + 1}. {caption}"
+            label.setText(self._elide_step_label_text(label, text) if compact else text)
+            label.setToolTip(title if compact else "")
 
     @staticmethod
     def _elide_step_label_text(label: QLabel, text: str) -> str:
@@ -1363,38 +1357,22 @@ class DataInterpretationPreviewDialog(
             > label.contentsRect().width() + 1
             for label in self.step_labels
         )
-        if not clipped:
-            return
-        for index, (label, compact_title, full_title) in enumerate(
-            zip(
-                self.step_labels,
-                self._compact_step_titles,
-                self._step_titles,
-                strict=True,
-            ),
-            start=1,
-        ):
-            label.setText(
-                self._elide_step_label_text(label, f"{index}. {compact_title}")
-            )
-            label.setToolTip(full_title)
-            label.updateGeometry()
+        if clipped:
+            self._set_step_titles(compact=True)
+            for label in self.step_labels:
+                label.updateGeometry()
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self._sync_step_label_text()
         if hasattr(self, "scroll_area"):
-            self._fit_metadata_tree_height()
-            self._fit_all_tree_columns_to_viewport()
-            self._fit_event_tree_height()
+            self._fit_step_trees()
             self._sync_scroll_policy()
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
         self._sync_step_dialog_geometry()
-        QTimer.singleShot(0, self._fit_metadata_tree_height)
-        QTimer.singleShot(0, self._fit_all_tree_columns_to_viewport)
-        QTimer.singleShot(0, self._fit_event_tree_height)
+        QTimer.singleShot(0, self._fit_step_trees)
         QTimer.singleShot(0, self._sync_step_dialog_geometry)
         QTimer.singleShot(0, self._sync_scroll_policy)
 
@@ -1638,14 +1616,10 @@ class DataInterpretationPreviewDialog(
         if scrollbar is not None:
             scrollbar.setRange(0, 0)
 
-    def _fit_metadata_tree_height(self) -> None:
-        if not hasattr(self, "file_tree"):
-            return
-        self._fit_compact_tree_height(
-            self.file_tree,
-            min_height=90,
-            row_height_extra=2,
-        )
+    def _fit_step_trees(self) -> None:
+        self._fit_compact_tree_height(self.file_tree, min_height=90, row_height_extra=2)
+        self._fit_all_tree_columns_to_viewport()
+        self._fit_event_tree_height()
 
     def _fit_event_tree_height(self) -> None:
         if not hasattr(self, "event_tree"):
