@@ -1,8 +1,9 @@
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import pytest
 
 from tests.unit.backend.recording_fixtures import stub_internal_event_counts
+from tests.unit.backend.resource_fixtures import ObservedReader
 from XBrainLab.backend.load_data import recipe as recipe_module
 from XBrainLab.backend.load_data.applied import AppliedInterpretation
 from XBrainLab.backend.load_data.candidate import build_interpretation_candidate
@@ -103,7 +104,17 @@ def test_import_recipe_from_dict_rehydrates_metadata_and_mappings():
 
 
 def test_build_import_recipe_preserves_applied_trace_and_writes_json(tmp_path):
-    applied = SimpleNamespace(
+    @dataclass(frozen=True, kw_only=True)
+    class WithEpochSettings(AppliedInterpretation):
+        epoch_settings: dict[str, float]
+        epoch_window: tuple[float, float]
+        baseline: tuple[None, float]
+
+    applied = WithEpochSettings(
+        epoch_settings={"t_min": -0.2, "t_max": 1.0},
+        epoch_window=(-0.2, 1.0),
+        baseline=(None, 0.0),
+        candidate_id="candidate-1",
         interpretation_id="interp-1",
         source_path="/data",
         source_kind="folder",
@@ -129,9 +140,6 @@ def test_build_import_recipe_preserves_applied_trace_and_writes_json(tmp_path):
         },
         label_imports=[{"status": "applied"}],
         recipe_trace=["scan", "apply"],
-        epoch_settings={"t_min": -0.2, "t_max": 1.0},
-        epoch_window=(-0.2, 1.0),
-        baseline=(None, 0.0),
     )
 
     recipe = build_import_recipe(
@@ -418,31 +426,15 @@ def test_recipe_loader_uses_one_bounded_binary_read(tmp_path, monkeypatch) -> No
         handle.truncate(recipe_module.IMPORT_RECIPE_MAX_BYTES + 100)
     original_open = type(target).open
     original_read_text = type(target).read_text
-    read_sizes = []
-
-    class _ObservedReader:
-        def __init__(self, handle):
-            self._handle = handle
-
-        def __enter__(self):
-            self._handle.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._handle.__exit__(*args)
-
-        def read(self, size=-1):
-            read_sizes.append(size)
-            return self._handle.read(size)
-
-        def __getattr__(self, name):
-            return getattr(self._handle, name)
+    readers: list[ObservedReader] = []
 
     def _observed_open(path, *args, **kwargs):
         handle = original_open(path, *args, **kwargs)
         mode = str(args[0] if args else kwargs.get("mode", "r"))
         if path == target and mode == "rb":
-            return _ObservedReader(handle)
+            reader = ObservedReader(handle)
+            readers.append(reader)
+            return reader
         return handle
 
     def _guarded_read_text(path, *args, **kwargs):
@@ -456,7 +448,8 @@ def test_recipe_loader_uses_one_bounded_binary_read(tmp_path, monkeypatch) -> No
     with pytest.raises(ValueError, match=r"recipe.*limit"):
         recipe_module.load_import_recipe(str(target))
 
-    assert read_sizes == [recipe_module.IMPORT_RECIPE_MAX_BYTES + 1]
+    [reader] = readers
+    assert reader.requested == [recipe_module.IMPORT_RECIPE_MAX_BYTES + 1]
 
 
 def _metadata(path: str, *, task: str | None, explicit: bool) -> FileMetadataResolution:

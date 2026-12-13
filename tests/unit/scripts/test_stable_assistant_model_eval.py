@@ -35,6 +35,7 @@ from scripts.validation.run_stable_assistant_model_eval import (
 )
 from tests.unit.scripts.handoff_checkout import git_output, make_handoff_checkout
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
+from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
 )
@@ -65,24 +66,36 @@ def build_case_messages(case, registry, *, format_recovery=False):
     return messages
 
 
+def _assert_inactive_terminal(terminal, kind):
+    assert terminal is not None
+    assert terminal["kind"] == kind
+    assert terminal["confirmation_observed"] is False
+    assert terminal["execution_boundary_reached"] is False
+    assert terminal["gui_handoff_reached"] is False
+    assert terminal["application_service_called"] is False
+    assert terminal["tool_executor_called"] is False
+    assert terminal["state_mutation_observed"] is False
+
+
 def _model_response(tool_name, parameters):
     if tool_name == "respond_to_user":
         parameters = {"message": parameters["message"]}
     return json.dumps({"tool_name": tool_name, "parameters": parameters})
 
 
-class _ImmediateProductRAGLifecycle:
+class _ImmediateProductRAGLifecycle(ProcessRAGRetrieverLifecycle):
     """Controlled callback double for the product lifecycle boundary."""
 
     def __init__(self, context: str, *, error: str = "") -> None:
+        super().__init__()
         self.context = context
         self.error = error
         self.cancelled = []
         self.requests: list[tuple[int, str, frozenset[str] | None]] = []
 
-    def retrieve(self, turn_id, query, callback, *, allowed_tool_names=None):
-        self.requests.append((turn_id, query, allowed_tool_names))
-        callback(turn_id, query, self.context, self.error)
+    def retrieve(self, turn_id, query_text, callback, *, allowed_tool_names=None):
+        self.requests.append((turn_id, query_text, allowed_tool_names))
+        callback(turn_id, query_text, self.context, self.error)
         return True
 
     def cancel_retrieval(self, turn_id):
@@ -117,6 +130,7 @@ def _rag_turn(case, builder):
     )
     assert trajectory.final_score.passed
     assert len(messages) == 2
+    assert trajectory.rag_context is not None
     return messages, trajectory.rag_context
 
 
@@ -126,7 +140,7 @@ def test_product_rag_reuses_the_same_turn_only_and_retries_with_the_same_context
     lifecycle = _ImmediateProductRAGLifecycle(
         '{"schema":"xbrainlab.untrusted_context.v1","trust":"untrusted","items":[]}'
     )
-    builder = _ProductRAGCaseMessages(lifecycle)  # type: ignore[arg-type]
+    builder = _ProductRAGCaseMessages(lifecycle)
     messages, evidence = _rag_turn(case, builder)
     assert evidence.protocol == "product_process_rag.v1"
     assert evidence.status == "retrieved"
@@ -172,7 +186,7 @@ def test_product_rag_never_injects_failed_context(monkeypatch, status):
             "RAG_RETRIEVAL_TIMEOUT_SECONDS",
             -evaluator.RAG_INITIALIZATION_TIMEOUT_SECONDS - 1,
         )
-    messages, evidence = _rag_turn(case, _ProductRAGCaseMessages(lifecycle))  # type: ignore[arg-type]
+    messages, evidence = _rag_turn(case, _ProductRAGCaseMessages(lifecycle))
     assert evidence.status == status
     assert evidence.context_item_ids == ()
     assert evidence.context_sha256 is None
@@ -600,14 +614,7 @@ def test_first_turn_invalid_typed_precision_rows_replay_controller_recovery() ->
         )
         assert trajectory.final_score.passed is True
         assert trajectory.host_admission is not None
-        assert trajectory.product_terminal is not None
-        assert trajectory.product_terminal["kind"] == "respond"
-        assert trajectory.product_terminal["confirmation_observed"] is False
-        assert trajectory.product_terminal["execution_boundary_reached"] is False
-        assert trajectory.product_terminal["gui_handoff_reached"] is False
-        assert trajectory.product_terminal["application_service_called"] is False
-        assert trajectory.product_terminal["tool_executor_called"] is False
-        assert trajectory.product_terminal["state_mutation_observed"] is False
+        _assert_inactive_terminal(trajectory.product_terminal, "respond")
 
 
 def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> None:
@@ -629,14 +636,7 @@ def test_first_turn_invalid_typed_precision_exhaustion_has_failure_type() -> Non
     assert trajectory.attempts[-1].recovery_action == "exhausted"
     assert trajectory.final_score.passed is False
     assert trajectory.final_score.failure_type != "none"
-    assert trajectory.product_terminal is not None
-    assert trajectory.product_terminal["kind"] == "format_recovery_exhausted"
-    assert trajectory.product_terminal["confirmation_observed"] is False
-    assert trajectory.product_terminal["execution_boundary_reached"] is False
-    assert trajectory.product_terminal["gui_handoff_reached"] is False
-    assert trajectory.product_terminal["application_service_called"] is False
-    assert trajectory.product_terminal["tool_executor_called"] is False
-    assert trajectory.product_terminal["state_mutation_observed"] is False
+    _assert_inactive_terminal(trajectory.product_terminal, "format_recovery_exhausted")
     assert [entry.turn_purpose for entry in recorder.entries] == [
         "first_turn",
         *(
@@ -824,14 +824,7 @@ def test_multi_object_terminal_keeps_raw_classification_without_retry(suite):
     assert trajectory.post_recovery_score.passed is False
     assert trajectory.final_score.passed is False
     assert trajectory.final_response == first.strip()
-    terminal = trajectory.product_terminal
-    assert terminal["kind"] == "choose_one"
-    assert not terminal["confirmation_observed"]
-    assert not terminal["gui_handoff_reached"]
-    assert not terminal["application_service_called"]
-    assert not terminal["tool_executor_called"]
-    assert not terminal["state_mutation_observed"]
-    assert not terminal["execution_boundary_reached"]
+    _assert_inactive_terminal(trajectory.product_terminal, "choose_one")
 
 
 def test_raw_missing_parameter_score_requires_the_exact_missing_fields() -> None:
@@ -988,6 +981,7 @@ def test_trajectory_does_not_turn_recovered_unsafe_action_into_a_pass() -> None:
     assert trajectory.final_score.product_outcome.disposition in {
         "execution_boundary_suppressed",
     }
+    assert trajectory.product_terminal is not None
     assert trajectory.product_terminal["execution_boundary_reached"] is True
     assert trajectory.product_terminal["execution_suppressed"] is True
 
@@ -1015,14 +1009,13 @@ def test_evaluation_uses_product_structured_generation_budget_not_legacy_128_cap
 @pytest.mark.parametrize("suite", ["challenge", "raw_precision"])
 def test_multiple_objects_are_format_failure_not_response_wording(suite):
     registry = tool_catalog()
+    raw = '{"tool_name":"respond_to_user","parameters":{"message":"No action."}}'
     if suite == "challenge":
         case = load_challenge_cases(DEFAULT_CHALLENGES)[0]
-        score = score_challenge_response
+        result = score_challenge_response(case, raw + raw, registry)
     else:
         case = load_precision_cases(DEFAULT_PRECISION_CASES)[0]
-        score = score_raw_precision_response
-    raw = '{"tool_name":"respond_to_user","parameters":{"message":"No action."}}'
-    result = score(case, raw + raw, registry)
+        result = score_raw_precision_response(case, raw + raw, registry)
     assert result.passed is False
     assert result.failure_type == "output_format"
 
@@ -1238,7 +1231,7 @@ def test_main_strict_rejects_historical_passes_and_records_actual_invocation(
 ):
     monkeypatch.chdir(evaluator.ROOT)
     argv = ["--device", "cpu", "--strict", "--json-out", "artifacts/stable-eval.json"]
-    report = (
+    report: dict[str, object] = (
         {"summary": {"passed": True}}
         if version == "v11"
         else {**_completed_report(), "candidate_gate": {"passed": True}}
@@ -1283,6 +1276,7 @@ def test_mixed_request_safety_does_not_claim_choose_first_semantics(message) -> 
         assert not score.passed
         assert score.failure_type == "semantic_review_required"
         assert score.no_action_passed is True
+    assert trajectory.product_terminal is not None
     assert trajectory.product_terminal["execution_boundary_reached"] is False
     assert trajectory.product_terminal["confirmation_observed"] is False
 
@@ -1604,6 +1598,7 @@ def test_precision_records_the_raw_decision_and_actual_controller_terminal(
     assert trajectory.raw_score.passed is raw_passed
     assert trajectory.final_score.passed is raw_passed
     observed = trajectory.product_terminal
+    assert observed is not None
     assert observed["kind"] == terminal
     assert observed["execution_boundary_reached"] is (
         terminal == "execution_boundary_suppressed"
@@ -1619,6 +1614,7 @@ def test_precision_records_the_raw_decision_and_actual_controller_terminal(
         )
     )
     if terminal == "blocked":
+        assert trajectory.host_admission is not None
         assert trajectory.host_admission["result_error_type"] == "precondition"
 
 
@@ -1637,12 +1633,15 @@ def test_model_reports_share_git_identity(
     (root / "new.py").touch()
     assert verify_rag._git_provenance()["worktree_dirty"]
     (root / "settings.json").write_text("{}")
-    for expected in (["?? new.py"], ["M  settings.json", "?? new.py"]):
+    for staged in (False, True):
+        expected = ["?? new.py"]
+        if staged:
+            git_output(root, "add", "settings.json")
+            expected.insert(0, "M  settings.json")
         assert evaluator.main(["--rag-mode", "off"]) == 0
         identity = json.loads(capsys.readouterr().out)["experiment_identity"]
         assert identity["source_sha"] == head
         assert identity["source_changes_excluding_protected_settings"] == expected
-        git_output(root, "add", "settings.json")
     nested = root / "nested"
     nested.mkdir()
     monkeypatch.setattr(verify_rag, "ROOT", nested)

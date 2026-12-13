@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from tests.split_data import materialized_dataset
-from tests.unit.backend.resource_fixtures import stub_system_ram
+from tests.unit.backend.resource_fixtures import ObservedReader, stub_system_ram
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
@@ -45,9 +45,9 @@ def _epoch(data=None, labels=None):
 
 def _dataset(epoch):
     dataset = materialized_dataset(epoch)
-    dataset.train_mask = [True] * 20
-    dataset.val_mask = [True] * 4
-    dataset.test_mask = [True] * 4
+    dataset.train_mask = np.ones(20, dtype=bool)
+    dataset.val_mask = np.ones(4, dtype=bool)
+    dataset.test_mask = np.ones(4, dtype=bool)
     return dataset
 
 
@@ -757,32 +757,14 @@ def test_import_preflight_shares_one_mat_byte_budget_across_300_files(
     mat_path_set = set(mat_paths)
     byte_budget = 4_096
     real_open = open
-    physical_bytes_read = 0
-
-    class _ObservedReader:
-        def __init__(self, handle):
-            self._handle = handle
-
-        def __enter__(self):
-            self._handle.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._handle.__exit__(*args)
-
-        def read(self, *args, **kwargs):
-            nonlocal physical_bytes_read
-            payload = self._handle.read(*args, **kwargs)
-            physical_bytes_read += len(payload)
-            return payload
-
-        def __getattr__(self, name):
-            return getattr(self._handle, name)
+    readers: list[ObservedReader] = []
 
     def _observed_open(path, *args, **kwargs):
         handle = real_open(path, *args, **kwargs)
         if str(path) in mat_path_set:
-            return _ObservedReader(handle)
+            reader = ObservedReader(handle)
+            readers.append(reader)
+            return reader
         return handle
 
     monkeypatch.setattr(
@@ -799,7 +781,7 @@ def test_import_preflight_shares_one_mat_byte_budget_across_300_files(
 
     assert diagnostics["mat_preflight_read_budget_bytes"] == byte_budget
     assert diagnostics["mat_preflight_bytes_read"] == byte_budget
-    assert physical_bytes_read == byte_budget
+    assert sum(reader.bytes_read for reader in readers) == byte_budget
     assert sum(per_file_reads) == byte_budget
     assert max(per_file_reads) < byte_budget
     assert 0 in per_file_reads
@@ -1091,8 +1073,8 @@ def test_training_preflight_model_and_dataset_work(
 
     epoch.get_data = read
     first, second = _dataset(epoch), _dataset(epoch)
-    first.train_mask = [True] * 2 + [False] * 8
-    second.train_mask = [True] * 8 + [False] * 2
+    first.train_mask = np.arange(10) < 2
+    second.train_mask = np.arange(10) < 8
     option = SimpleNamespace(use_cpu=use_cpu, gpu_idx=0, bs=4, optim="Adam")
     memory = {
         "available_bytes": 10**12,
@@ -1465,8 +1447,8 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
     epoch = _epoch(np.zeros((9, 2, 32)), np.arange(9) % 3)
     epoch.get_model_args = lambda: model_args
     dataset = _dataset(epoch)
-    dataset.train_mask = [True] * 9
-    dataset.val_mask = dataset.test_mask = [False] * 9
+    dataset.train_mask = np.ones(9, dtype=bool)
+    dataset.val_mask = dataset.test_mask = np.zeros(9, dtype=bool)
     estimate = resource_guard.estimate_training_resources(
         [dataset, dataset],
         SimpleNamespace(bs=batch_size, repeat_num=5, optim="Adam"),

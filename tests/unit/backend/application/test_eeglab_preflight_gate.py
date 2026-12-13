@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
+from tests.unit.backend.resource_fixtures import ObservedReader
 from XBrainLab.backend.application.resource_guard import (
     check_import_resource_preflight,
 )
@@ -23,39 +24,16 @@ from XBrainLab.backend.load_data.eeglab_set_preflight import (
 )
 
 
-class _TrackingBinaryFile:
-    """Track physical reads while preserving seek-based bounded inspection."""
-
-    def __init__(self, handle: Any) -> None:
-        self._handle = handle
-        self.read_sizes: list[int] = []
-
-    def __enter__(self) -> _TrackingBinaryFile:
-        self._handle.__enter__()
-        return self
-
-    def __exit__(self, *args: object) -> object:
-        return self._handle.__exit__(*args)
-
-    def read(self, size: int = -1) -> bytes:
-        data = self._handle.read(size)
-        self.read_sizes.append(len(data))
-        return data
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._handle, name)
-
-
 def _inspect_and_count_reads(
     set_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[EeglabSetHeaderInspection, int]:
     original_open = Path.open
-    tracked: list[_TrackingBinaryFile] = []
+    tracked: list[ObservedReader] = []
 
     def _tracking_open(path: Path, *args: Any, **kwargs: Any) -> Any:
         handle = original_open(path, *args, **kwargs)
         if path == set_path:
-            wrapper = _TrackingBinaryFile(handle)
+            wrapper = ObservedReader(handle)
             tracked.append(wrapper)
             return wrapper
         return handle
@@ -65,9 +43,8 @@ def _inspect_and_count_reads(
     inspection = inspect_eeglab_set_header(set_path)
 
     [source] = tracked
-    bytes_read = sum(source.read_sizes)
-    assert bytes_read > 0
-    return inspection, bytes_read
+    assert source.bytes_read > 0
+    return inspection, source.bytes_read
 
 
 def _write_embedded_set(

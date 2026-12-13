@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from tests.unit.backend.load_data.interpretation_fixtures import admitted_reader
+from tests.unit.backend.resource_fixtures import ObservedReader
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.load_data import metadata as data_interpretation_metadata
 from XBrainLab.backend.load_data import scan as scan_module
@@ -476,33 +477,15 @@ def test_nested_bids_roots_share_one_metadata_budget_without_payload_reads(
         )
         description_paths.add(description.resolve())
     real_path_open = Path.open
-    metadata_bytes_read = 0
-
-    class _ObservedReader:
-        def __init__(self, handle):
-            self._handle = handle
-
-        def __enter__(self):
-            self._handle.__enter__()
-            return self
-
-        def __exit__(self, *args):
-            return self._handle.__exit__(*args)
-
-        def read(self, *args, **kwargs):
-            nonlocal metadata_bytes_read
-            payload = self._handle.read(*args, **kwargs)
-            metadata_bytes_read += len(payload)
-            return payload
-
-        def __getattr__(self, name):
-            return getattr(self._handle, name)
+    readers: list[ObservedReader] = []
 
     def _observed_open(path: Path, *args, **kwargs):
         handle = real_path_open(path, *args, **kwargs)
         mode = str(args[0] if args else kwargs.get("mode", "r"))
         if path.resolve() in description_paths and "r" in mode:
-            return _ObservedReader(handle)
+            reader = ObservedReader(handle)
+            readers.append(reader)
+            return reader
         return handle
 
     monkeypatch.setattr(Path, "open", _observed_open)
@@ -514,7 +497,7 @@ def test_nested_bids_roots_share_one_metadata_budget_without_payload_reads(
 
     discovery = scope.bids["metadata_discovery"]
     assert len(scope.skipped_nested_bids_roots) == 12
-    assert metadata_bytes_read == 0
+    assert sum(reader.bytes_read for reader in readers) == 0
     assert discovery["bytes_read"] == 0
     assert discovery["candidate_bytes"] == per_description_bytes * 12
     assert discovery["budget_bytes"] == (

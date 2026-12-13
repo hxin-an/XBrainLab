@@ -1,4 +1,5 @@
 import io
+from contextlib import nullcontext
 
 import numpy as np
 import pytest
@@ -323,15 +324,4 @@ class _StreamResourceReader:
 
     def open_binary(self, _path: str, *, purpose: str):
         del purpose
-        return _StreamContext(self.source)
-
-
-class _StreamContext:
-    def __init__(self, source: io.BytesIO) -> None:
-        self.source = source
-
-    def __enter__(self) -> io.BytesIO:
-        return self.source
-
-    def __exit__(self, *_args) -> None:
-        return None
+        return nullcontext(self.source)
