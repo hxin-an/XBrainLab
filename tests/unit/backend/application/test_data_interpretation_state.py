@@ -700,19 +700,21 @@ def test_label_import_carrier_plan_indexes_85_alias_aware_targets_once(
         target_path: str(alias_path) if index == 0 else label_paths[index]
         for index, target_path in enumerate(target_paths)
     }
-    real_label_path_key = DataInterpretationSessionState._label_path_key
-    observed_path_key_calls = 0
+    real_resolve = Path.resolve
+    calls = []
 
-    def observed_label_path_key(path: Any) -> str:
-        nonlocal observed_path_key_calls
-        observed_path_key_calls += 1
-        return real_label_path_key(path)
+    def observed(path, *args, **kwargs):
+        calls.append(str(path))
+        return real_resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr(
-        DataInterpretationSessionState,
-        "_label_path_key",
-        staticmethod(observed_label_path_key),
-    )
+    class LabeledRecording(_LoadedData):
+        def get_filepath(self):
+            return self.filepath
+
+        def get_event_list(self):
+            return [(0, 0, 1), (2, 0, 1)], {"left": 1}
+
+    monkeypatch.setattr(Path, "resolve", observed)
 
     carrier_plan = DataInterpretationSessionState._label_import_carrier_plan(
         label_carriers=label_paths,
@@ -721,7 +723,7 @@ def test_label_import_carrier_plan_indexes_85_alias_aware_targets_once(
         class_map={"left": "left"},
         mode="timestamp",
         selected_event_names=None,
-        target_files=[_LoadedData(path) for path in target_paths],
+        target_files=[LabeledRecording(path) for path in target_paths],
     )
 
     assert len(carrier_plan) == 85
@@ -729,7 +731,12 @@ def test_label_import_carrier_plan_indexes_85_alias_aware_targets_once(
         [target_path] for target_path in target_paths
     ]
     assert carrier_plan[0]["selected_target_file"] == target_paths[0]
-    assert observed_path_key_calls < 600
+    assert [row["applied_event_counts_by_target"] for row in carrier_plan] == [
+        {target: 2} for target in target_paths
+    ]
+    assert all(row["value_decisions"]["left"]["count"] == 2 for row in carrier_plan)
+    # The first label also has a second spelling through an alias.
+    assert len(calls) <= len(target_paths) + len(label_paths) + 1
 
 
 def test_external_label_recipe_round_trip_preserves_multi_target_pairing_and_events(

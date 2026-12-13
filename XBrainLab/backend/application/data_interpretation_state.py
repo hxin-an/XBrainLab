@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -23,6 +24,7 @@ from XBrainLab.backend.load_data.event_values import (
 from XBrainLab.backend.load_data.formats import label_carrier_format
 from XBrainLab.backend.load_data.path_identity import (
     deduplicate_resolved_paths,
+    lexical_path_identity,
     resolved_path_identity,
 )
 from XBrainLab.backend.load_data.placement import (
@@ -518,7 +520,7 @@ class DataInterpretationSessionState:
             file_mapping.values() or plan.label_paths
         )
         label_carrier_identities = {
-            self._label_path_key(path) for path in label_carriers
+            lexical_path_identity(path) for path in label_carriers
         }
         label_configs = self._label_configs_for_recipe(plan, label_carriers)
         class_map = self._label_mapping_for_recipe(plan.mapping)
@@ -580,7 +582,7 @@ class DataInterpretationSessionState:
             excluded_label_carriers=self._label_path_values(
                 path
                 for path in applied.excluded_label_carriers
-                if self._label_path_key(path) not in label_carrier_identities
+                if resolved_path_identity(path) not in label_carrier_identities
             ),
             event_roles=updated_event_roles,
             class_map=updated_class_map,
@@ -721,14 +723,12 @@ class DataInterpretationSessionState:
         result: dict[str, dict[str, Any]] = {}
         raw_configs = plan.label_configs if isinstance(plan.label_configs, dict) else {}
         configs_by_path = {
-            DataInterpretationSessionState._label_path_key(path): config
+            resolved_path_identity(path): config
             for path, config in raw_configs.items()
             if isinstance(config, dict)
         }
         for carrier in label_carriers:
-            raw_config = configs_by_path.get(
-                DataInterpretationSessionState._label_path_key(carrier)
-            )
+            raw_config = configs_by_path.get(lexical_path_identity(carrier))
             if not isinstance(raw_config, dict):
                 continue
             config = {
@@ -741,14 +741,10 @@ class DataInterpretationSessionState:
         return result
 
     @staticmethod
-    def _label_path_key(path: Any) -> str:
-        return resolved_path_identity(path)
-
-    @staticmethod
     def _label_path_values(paths: Iterable[Any]) -> list[str]:
         return sorted(
             deduplicate_resolved_paths(paths),
-            key=lambda path: (resolved_path_identity(path), path),
+            key=lexical_path_identity,
         )
 
     @staticmethod
@@ -763,8 +759,10 @@ class DataInterpretationSessionState:
         target_files: list[Any],
     ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
+        # Resolve each alias once per plan. Never reuse paths across imports.
+        path_key = cache(resolved_path_identity)
         class_counts_by_target = DataInterpretationSessionState._class_counts_by_target(
-            target_files
+            target_files, path_key
         )
         normalized_mode = str(mode or "").strip().lower()
         shared_event_codes = sorted(
@@ -774,36 +772,28 @@ class DataInterpretationSessionState:
         )
         targets_by_carrier: dict[str, list[str]] = {}
         for target, mapped_carrier in file_mapping.items():
-            carrier_key = DataInterpretationSessionState._label_path_key(mapped_carrier)
+            carrier_key = path_key(str(mapped_carrier))
             targets_by_carrier.setdefault(carrier_key, []).append(str(target))
         for targets in targets_by_carrier.values():
             targets.sort()
         for carrier in label_carriers:
             config = label_configs.get(carrier, {})
             target_event_codes = config.get("target_event_codes", shared_event_codes)
-            targets = targets_by_carrier.get(
-                DataInterpretationSessionState._label_path_key(carrier),
-                [],
-            )
-            carrier_class_counts = DataInterpretationSessionState._shared_class_counts(
-                targets=targets,
-                class_counts_by_target=class_counts_by_target,
-            )
-            carrier_value_decisions = external_label_decisions(
-                class_map, counts=carrier_class_counts
-            )
-            label_row_count = (
-                sum(carrier_class_counts.values()) if carrier_class_counts else None
-            )
-            applied_event_counts_by_target = {
-                target: sum(
-                    class_counts_by_target[
-                        DataInterpretationSessionState._label_path_key(target)
-                    ].values()
-                )
+            targets = targets_by_carrier.get(path_key(carrier), [])
+            counts = {
+                target: class_counts_by_target.get(path_key(target))
                 for target in targets
-                if DataInterpretationSessionState._label_path_key(target)
-                in class_counts_by_target
+            }
+            # One class distribution describes the file only if every target agrees.
+            shared = counts[targets[0]] if targets else None
+            if not all(value == shared for value in counts.values()):
+                shared = None
+            carrier_value_decisions = external_label_decisions(class_map, counts=shared)
+            label_row_count = sum(shared.values()) if shared else None
+            applied_event_counts_by_target = {
+                target: sum(value.values())
+                for target, value in counts.items()
+                if value is not None
             }
             selected_anchor = str(config.get("anchor") or "")
             if normalized_mode != "timestamp" and not selected_anchor:
@@ -1015,6 +1005,7 @@ class DataInterpretationSessionState:
     @staticmethod
     def _class_counts_by_target(
         target_files: list[Any],
+        path_key: Callable[[str], str],
     ) -> dict[str, dict[str, int]]:
         result: dict[str, dict[str, int]] = {}
         for target in target_files:
@@ -1039,29 +1030,11 @@ class DataInterpretationSessionState:
             if not isinstance(event_id, Mapping):
                 continue
             event_counts = Counter(int(row[-1]) for row in events if len(row) >= 1)
-            result[DataInterpretationSessionState._label_path_key(get_filepath())] = {
+            result[path_key(str(get_filepath()))] = {
                 str(class_name): int(event_counts.get(int(event_code), 0))
                 for class_name, event_code in event_id.items()
             }
         return result
-
-    @staticmethod
-    def _shared_class_counts(
-        *,
-        targets: list[str],
-        class_counts_by_target: dict[str, dict[str, int]],
-    ) -> dict[str, int]:
-        observed = [
-            class_counts_by_target[
-                DataInterpretationSessionState._label_path_key(target)
-            ]
-            for target in targets
-            if DataInterpretationSessionState._label_path_key(target)
-            in class_counts_by_target
-        ]
-        if len(observed) != len(targets) or not observed:
-            return {}
-        return observed[0] if all(item == observed[0] for item in observed[1:]) else {}
 
     @staticmethod
     def _merge_label_carrier_plans(
@@ -1070,55 +1043,39 @@ class DataInterpretationSessionState:
     ) -> list[dict[str, Any]]:
         result = [dict(item) for item in existing]
         by_path = {
-            DataInterpretationSessionState._label_path_key(item.get("path")): index
+            resolved_path_identity(item.get("path")): index
             for index, item in enumerate(result)
             if str(item.get("path") or "")
         }
         for item in imported:
             path = str(item.get("path") or "")
-            path_identity = DataInterpretationSessionState._label_path_key(path)
+            path_identity = resolved_path_identity(path)
             index = by_path.get(path_identity)
             if index is None:
                 by_path[path_identity] = len(result)
                 result.append(dict(item))
                 continue
-            merged = dict(result[index])
-            authoritative_fields = {
-                "selected_target_file",
-                "selected_target_files",
-                "selected_target_event_codes",
-            }
-            reviewed_parser_fields = {
-                "selected_label_field",
-                "selected_anchor",
-                "selected_duration_field",
-            }
+            merged = result[index]
             for key, value in item.items():
+                previous = merged.get(key)
                 if key in {"value_decisions", "run_class_map"}:
-                    imported_mapping = dict(value) if isinstance(value, dict) else {}
-                    raw_reviewed_mapping = merged.get(key)
-                    reviewed_mapping = (
-                        dict(raw_reviewed_mapping)
-                        if isinstance(raw_reviewed_mapping, dict)
-                        else {}
-                    )
-                    merged[key] = {
-                        **imported_mapping,
-                        **reviewed_mapping,
-                    }
-                    continue
-                if (
-                    key == "selected_anchor"
-                    and value == "trial order"
-                    and merged.get(key) not in (None, "")
-                ):
-                    continue
-                if (
-                    key in authoritative_fields
-                    or (key in reviewed_parser_fields and value not in (None, ""))
-                    or key not in merged
-                    or merged[key] in (None, "")
-                ):
+                    # Reviewed mappings take precedence over imported defaults.
+                    imported_map = value if isinstance(value, dict) else {}
+                    reviewed_map = previous if isinstance(previous, dict) else {}
+                    merged[key] = {**imported_map, **reviewed_map}
+                elif previous in (None, "") or key in {
+                    "selected_target_file",
+                    "selected_target_files",
+                    "selected_target_event_codes",
+                }:
                     merged[key] = value
-            result[index] = merged
+                elif key in {
+                    "selected_label_field",
+                    "selected_anchor",
+                    "selected_duration_field",
+                }:
+                    if value not in (None, "") and not (
+                        key == "selected_anchor" and value == "trial order"
+                    ):
+                        merged[key] = value
         return result
