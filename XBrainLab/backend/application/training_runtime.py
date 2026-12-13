@@ -336,8 +336,6 @@ class StudyTrainingRuntime:
         expected: TrainingPipelineMutationBoundary,
     ) -> bool:
         """Retire only the trainer proven current at transaction start."""
-        if not isinstance(expected, TrainingPipelineMutationBoundary):
-            raise TypeError("expected must be a TrainingPipelineMutationBoundary")
         try:
             return bool(self._manager.retire_trainer_if_current(expected))
         except StaleTrainingPipelineMutationError as exc:
@@ -350,10 +348,6 @@ class StudyTrainingRuntime:
         publish: Callable[[], None],
     ) -> bool:
         """Publish downstream data while trainer retirement owns one lease."""
-        if not isinstance(expected, TrainingPipelineMutationBoundary):
-            raise TypeError("expected must be a TrainingPipelineMutationBoundary")
-        if not callable(publish):
-            raise TypeError("publish must be callable")
         try:
             return bool(
                 self._manager.commit_pipeline_replacement(

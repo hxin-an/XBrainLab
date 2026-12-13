@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from tests.unit.backend.application.application_test_support import (
@@ -189,6 +191,24 @@ def test_published_saliency_phase_blocks_downstream_replacement(monkeypatch, pha
     with pytest.raises(PreconditionError) as failure:
         runtime.begin_downstream_replacement()
     assert failure.value.diagnostics["code"] == "training_pipeline_saliency_active"
+
+
+def test_invalid_retirement_inputs_neither_publish_nor_retire():
+    study = Study()
+    runtime = StudyTrainingRuntime(study)
+    study.training_manager.trainer = Trainer([])
+    before = runtime.begin_downstream_replacement()
+    invalid = cast(Any, None)
+
+    with pytest.raises(TypeError, match="expected"):
+        runtime.commit_pipeline_invalidation(invalid)
+    with pytest.raises(TypeError, match="expected"):
+        runtime.commit_pipeline_replacement(
+            invalid, publish=lambda: pytest.fail("published")
+        )
+    with pytest.raises(TypeError, match="publish"):
+        runtime.commit_pipeline_replacement(before, publish=invalid)
+    assert runtime.begin_downstream_replacement() == before
 
 
 def test_replacement_rejects_superseded_trainer_and_publishes_before_retirement():
