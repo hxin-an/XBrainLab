@@ -693,61 +693,32 @@ def test_scan_source_path_for_single_eeg_file_does_not_select_siblings(
     assert candidate.selected_eeg_files == [str(selected_eeg.resolve())]
 
 
-def test_folder_scan_does_not_treat_annotation_only_edf_as_eeg(
-    tmp_path: Path,
-) -> None:
-    psg = tmp_path / "subject-PSG.edf"
-    hypnogram = tmp_path / "subject-Hypnogram.edf"
-    _write_minimal_edf_header(psg, ["EEG Fpz-Cz", "EOG horizontal"])
-    _write_minimal_edf_header(hypnogram, ["EDF Annotations"])
-
-    preflight_scope = discover_source_preflight_scope(
-        source_path=str(tmp_path),
-        source_hint="folder",
-    )
-    assert str(hypnogram.resolve()) in preflight_scope.eeg_files
-
-    scan = _scan_folder_with_admitted_resources(tmp_path)
-
-    assert scan.eeg_files == [str(psg.resolve())]
-    hypnogram_capability = next(
-        item
-        for item in scan.format_capabilities
-        if item["path"] == str(hypnogram.resolve())
-    )
-    assert hypnogram_capability["format"] == "EDF+ annotations"
-    assert hypnogram_capability["role"] == "sidecar"
-    assert hypnogram_capability["status"] == "limited"
-
-
-def test_discovery_scan_classifies_admitted_annotation_only_edf_from_header(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("materialize", [True, False], ids=["full", "discovery"])
+def test_annotation_only_edf_is_a_sidecar_after_admission(tmp_path, materialize):
     psg = tmp_path / "subject-PSG.edf"
     hypnogram = tmp_path / "subject-Hypnogram.edf"
     _write_minimal_edf_header(psg, ["EEG Fpz-Cz", "EOG horizontal"])
     _write_minimal_edf_header(hypnogram, ["EDF Annotations"])
     scope = discover_source_preflight_scope(
-        source_path=str(tmp_path),
-        source_hint="folder",
+        source_path=str(tmp_path), source_hint="folder"
     )
-    reader = admitted_reader(scope.paths)
+    assert str(hypnogram.resolve()) in scope.eeg_files
 
     scan = scan_source_path(
-        scan_id="scan-discovery",
+        scan_id="scan-1" if materialize else "scan-discovery",
         source_path=str(tmp_path),
         source_hint="folder",
         preflight_scope=scope,
-        materialize_metadata=False,
-        resource_reader=reader,
+        resource_reader=admitted_reader(scope.paths),
+        materialize_metadata=materialize,
     )
 
+    assert scan.eeg_files == [str(psg.resolve())]
     hypnogram_capability = next(
         item
         for item in scan.format_capabilities
         if item["path"] == str(hypnogram.resolve())
     )
-    assert scan.eeg_files == [str(psg.resolve())]
     assert hypnogram_capability["format"] == "EDF+ annotations"
     assert hypnogram_capability["role"] == "sidecar"
     assert hypnogram_capability["status"] == "limited"
@@ -889,45 +860,29 @@ def test_chbmit_seizure_binary_is_visible_as_an_unsupported_sidecar(
     assert capability["status"] == "unsupported"
 
 
-def test_scan_source_path_for_single_eeg_file_detects_same_stem_label_carriers(
-    tmp_path: Path,
-) -> None:
-    selected_eeg = tmp_path / "A01T.gdf"
-    sibling_eeg = tmp_path / "A02T.gdf"
-    matching_label = tmp_path / "A01T.mat"
-    sibling_label = tmp_path / "A02T.mat"
-    selected_eeg.write_bytes(b"not loaded during scan")
-    sibling_eeg.write_bytes(b"not part of explicit file scan")
-    matching_label.write_bytes(b"label")
-    sibling_label.write_bytes(b"label")
+@pytest.mark.parametrize("location", ["sibling", "label-subfolder"])
+def test_single_file_scan_selects_only_same_stem_label(tmp_path, location):
+    selected = tmp_path / "A01T.gdf"
+    sibling = tmp_path / "A02T.gdf"
+    selected.write_bytes(b"not loaded during scan")
+    if location == "sibling":
+        sibling.write_bytes(b"not part of explicit file scan")
+        folder = tmp_path
+    else:
+        folder = tmp_path / "label"
+        folder.mkdir()
+    matching = folder / "A01T.mat"
+    other = folder / "A02T.mat"
+    matching.write_bytes(b"label")
+    other.write_bytes(b"label")
 
-    scan = scan_source_path(scan_id="scan-1", source_path=str(selected_eeg))
-
-    assert scan.source_kind == "file"
-    assert scan.eeg_files == [str(selected_eeg.resolve())]
-    assert str(sibling_eeg.resolve()) not in scan.eeg_files
-    assert scan.label_carriers == [str(matching_label.resolve())]
-    assert str(sibling_label.resolve()) not in scan.label_carriers
-
-
-def test_scan_source_path_for_single_eeg_file_detects_label_subfolder(
-    tmp_path: Path,
-) -> None:
-    selected_eeg = tmp_path / "A01T.gdf"
-    labels_dir = tmp_path / "label"
-    labels_dir.mkdir()
-    matching_label = labels_dir / "A01T.mat"
-    sibling_label = labels_dir / "A02T.mat"
-    selected_eeg.write_bytes(b"not loaded during scan")
-    matching_label.write_bytes(b"label")
-    sibling_label.write_bytes(b"label")
-
-    scan = scan_source_path(scan_id="scan-1", source_path=str(selected_eeg))
+    scan = scan_source_path(scan_id="scan-1", source_path=str(selected))
 
     assert scan.source_kind == "file"
-    assert scan.eeg_files == [str(selected_eeg.resolve())]
-    assert scan.label_carriers == [str(matching_label.resolve())]
-    assert str(sibling_label.resolve()) not in scan.label_carriers
+    assert scan.eeg_files == [str(selected.resolve())]
+    assert str(sibling.resolve()) not in scan.eeg_files
+    assert scan.label_carriers == [str(matching.resolve())]
+    assert str(other.resolve()) not in scan.label_carriers
 
 
 def test_single_file_nearby_label_scan_rejects_windows_directory_reparse_point(

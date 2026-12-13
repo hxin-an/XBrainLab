@@ -83,19 +83,45 @@ def _scan(**overrides) -> ScanResult:
 
 
 def _candidate(scan: ScanResult, **options) -> InterpretationCandidate:
-    """Use a stable ID when only the interpretation, not its identity, is under test."""
     return build_interpretation_candidate(
         candidate_id="candidate-1", scan=scan, **options
     )
 
 
-def _unlabelled_folder(*files: str, **overrides) -> ScanResult:
+def _recordings(*files, labels=(), source_kind="folder", **overrides):
+    paths = list(map(str, labels))
     return _scan(
-        source_kind="folder",
-        eeg_files=list(files),
-        label_carriers=[],
-        label_carrier_sources={},
-        bids={"is_bids": False, "events_files": []},
+        source_kind=source_kind,
+        eeg_files=list(map(str, files)),
+        label_carriers=paths,
+        label_carrier_sources=dict.fromkeys(paths, "auto"),
+        bids=overrides.pop("bids", {"is_bids": False, "events_files": []}),
+        **overrides,
+    )
+
+
+def _mi_run(recording, events="", *, run="", channels=""):
+    return {
+        "file": str(recording),
+        "subject": "01",
+        "task": "mi",
+        "run": run,
+        "datatype": "eeg",
+        "events_file": str(events),
+        "channels_file": channels,
+    }
+
+
+def _bids_runs(layout, *, selected_scope=None, **overrides):
+    events = [row["events_file"] for row in layout if row["events_file"]]
+    bids = {"is_bids": True, "events_files": events, "layout": layout}
+    if selected_scope is not None:
+        bids["selected_scope"] = selected_scope
+    return _scan(
+        eeg_files=[row["file"] for row in layout],
+        label_carriers=events.copy(),
+        label_carrier_sources=dict.fromkeys(events, "auto"),
+        bids=bids,
         **overrides,
     )
 
@@ -131,13 +157,8 @@ def test_candidate_rejects_label_carrier_changed_after_resource_admission(
     with pytest.raises(PreconditionError) as raised:
         build_interpretation_candidate(
             candidate_id="candidate-admission-label",
-            scan=_scan(
-                source_kind="folder",
-                eeg_files=[str(eeg_path)],
-                label_carriers=[str(label_path)],
-                label_carrier_sources={str(label_path): "auto"},
-                bids={"is_bids": False},
-                metadata=[],
+            scan=_recordings(
+                eeg_path, labels=[label_path], bids={"is_bids": False}, metadata=[]
             ),
             resource_reader=reader,
         )
@@ -163,27 +184,8 @@ def test_bids_review_rejects_eeg_changed_after_resource_admission(
     with pytest.raises(PreconditionError) as raised:
         build_interpretation_candidate(
             candidate_id="candidate-admission-bids",
-            scan=_scan(
-                source_path=str(tmp_path),
-                eeg_files=[str(eeg_path)],
-                label_carriers=[str(events_path)],
-                label_carrier_sources={str(events_path): "auto"},
-                metadata=[],
-                bids={
-                    "is_bids": True,
-                    "events_files": [str(events_path)],
-                    "layout": [
-                        {
-                            "file": str(eeg_path),
-                            "subject": "01",
-                            "task": "mi",
-                            "run": "",
-                            "datatype": "eeg",
-                            "events_file": str(events_path),
-                            "channels_file": "",
-                        }
-                    ],
-                },
+            scan=_bids_runs(
+                [_mi_run(eeg_path, events_path)], source_path=str(tmp_path), metadata=[]
             ),
             choices={
                 "label_carrier_choices": {
@@ -208,14 +210,7 @@ def test_internal_event_preview_rejects_eeg_changed_after_resource_admission(
     with pytest.raises(PreconditionError) as raised:
         build_interpretation_candidate(
             candidate_id="candidate-admission-embedded",
-            scan=_scan(
-                source_kind="folder",
-                eeg_files=[str(eeg_path)],
-                label_carriers=[],
-                label_carrier_sources={},
-                bids={"is_bids": False},
-                metadata=[],
-            ),
+            scan=_recordings(eeg_path, bids={"is_bids": False}, metadata=[]),
             choices={"label_carrier": "embedded_events"},
             resource_reader=reader,
         )
@@ -264,55 +259,29 @@ def test_build_interpretation_candidate_applies_user_choices_and_recipe_trace(
 def test_build_interpretation_candidate_recomputes_bids_scope_for_selected_files(
     tmp_path,
 ):
+    layout = []
+    for run, side in (("1", "left"), ("2", "right")):
+        stem = f"sub-01_task-mi_run-{run}"
+        events = tmp_path / f"{stem}_events.tsv"
+        events.write_text(
+            f"onset\tduration\ttrial_type\n0\t0\t{side}\n", encoding="utf-8"
+        )
+        layout.append(
+            _mi_run(
+                tmp_path / f"{stem}_raw.fif",
+                events,
+                run=run,
+                channels=f"/data/{stem}_channels.tsv",
+            )
+        )
     selected_file = str(tmp_path / "sub-01_task-mi_run-1_raw.fif")
-    skipped_file = str(tmp_path / "sub-01_task-mi_run-2_raw.fif")
     selected_events = str(tmp_path / "sub-01_task-mi_run-1_events.tsv")
-    skipped_events = str(tmp_path / "sub-01_task-mi_run-2_events.tsv")
-    Path(selected_events).write_text(
-        "onset\tduration\ttrial_type\n0\t0\tleft\n",
-        encoding="utf-8",
-    )
-    Path(skipped_events).write_text(
-        "onset\tduration\ttrial_type\n0\t0\tright\n",
-        encoding="utf-8",
-    )
+    original_scope = {
+        "eeg_files": [row["file"] for row in layout],
+        "events_files": [row["events_file"] for row in layout],
+    }
     candidate = _candidate(
-        _scan(
-            eeg_files=[selected_file, skipped_file],
-            label_carriers=[selected_events, skipped_events],
-            label_carrier_sources={
-                selected_events: "auto",
-                skipped_events: "auto",
-            },
-            bids={
-                "is_bids": True,
-                "events_files": [selected_events, skipped_events],
-                "layout": [
-                    {
-                        "file": selected_file,
-                        "subject": "01",
-                        "task": "mi",
-                        "run": "1",
-                        "datatype": "eeg",
-                        "events_file": selected_events,
-                        "channels_file": "/data/sub-01_task-mi_run-1_channels.tsv",
-                    },
-                    {
-                        "file": skipped_file,
-                        "subject": "01",
-                        "task": "mi",
-                        "run": "2",
-                        "datatype": "eeg",
-                        "events_file": skipped_events,
-                        "channels_file": "/data/sub-01_task-mi_run-2_channels.tsv",
-                    },
-                ],
-                "selected_scope": {
-                    "eeg_files": [selected_file, skipped_file],
-                    "events_files": [selected_events, skipped_events],
-                },
-            },
-        ),
+        _bids_runs(layout, selected_scope=original_scope),
         choices={
             "selected_eeg_files": [selected_file],
             "label_carrier_choices": {
@@ -334,28 +303,7 @@ def test_bids_candidate_requires_events_unless_labels_explicitly_skipped(skip_la
     selected_file = "/data/sub-01_task-mi_run-1_raw.fif"
 
     candidate = _candidate(
-        _scan(
-            source_kind="bids",
-            eeg_files=[selected_file],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={
-                "is_bids": True,
-                "events_files": [],
-                "layout": [
-                    {
-                        "file": selected_file,
-                        "subject": "01",
-                        "task": "mi",
-                        "run": "1",
-                        "datatype": "eeg",
-                        "events_file": "",
-                        "channels_file": "",
-                    }
-                ],
-            },
-            warnings=[],
-        ),
+        _bids_runs([_mi_run(selected_file, run="1")], warnings=[]),
         choices={"selected_eeg_files": [selected_file], "skip_labels": skip_labels},
     )
 
@@ -377,13 +325,7 @@ def test_candidate_blocks_partial_manual_label_pairing(tmp_path):
     labels = tmp_path / "events.tsv"
     labels.write_text("onset\ttrial_type\n0.5\tleft\n", encoding="utf-8")
     candidate = _candidate(
-        _scan(
-            source_kind="folder",
-            eeg_files=[str(eeg_1), str(eeg_2)],
-            label_carriers=[str(labels)],
-            label_carrier_sources={str(labels): "auto"},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        _recordings(eeg_1, eeg_2, labels=[labels]),
         choices={
             "label_carrier_choices": {
                 str(labels): {
@@ -418,24 +360,15 @@ def test_candidate_blocks_partial_manual_label_pairing(tmp_path):
 )
 def test_bids_candidate_requires_an_events_file_per_selected_run(tmp_path, complete):
     recordings = [str(tmp_path / f"sub-01_task-mi_run-{run}_raw.fif") for run in (1, 2)]
-    events = []
     layout = []
     for run, recording in enumerate(recordings, start=1):
         path = tmp_path / f"sub-01_task-mi_run-{run}_events.tsv"
         if run == 1 or complete:
             path.write_text("onset\ttrial_type\n0.5\tleft\n", encoding="utf-8")
-            events.append(str(path))
         layout.append(
             {"file": recording, "events_file": str(path) if path.exists() else ""}
         )
-    candidate = _candidate(
-        _scan(
-            eeg_files=recordings,
-            label_carriers=events,
-            label_carrier_sources=dict.fromkeys(events, "auto"),
-            bids={"is_bids": True, "events_files": events, "layout": layout},
-        ),
-    )
+    candidate = _candidate(_bids_runs(layout))
     errors = [
         reason
         for reason in candidate.blocked_reasons
@@ -657,7 +590,7 @@ def test_internal_event_confirmation_requires_complete_consistent_decisions(
 
     candidate = build_interpretation_candidate(
         candidate_id="internal",
-        scan=_unlabelled_folder("/data/A01T.gdf", metadata=[]),
+        scan=_recordings("/data/A01T.gdf", metadata=[]),
         choices=choices,
     )
 
@@ -860,14 +793,7 @@ def test_external_mat_decisions_do_not_require_internal_event_roles(
             }
         },
     )
-    scan = _scan(
-        source_kind="folder",
-        eeg_files=["/data/A01T.gdf"],
-        label_carriers=[str(label_path)],
-        label_carrier_sources={str(label_path): "auto"},
-        bids={"is_bids": False, "events_files": []},
-        metadata=[],
-    )
+    scan = _recordings("/data/A01T.gdf", labels=[label_path], metadata=[])
     complete_choices = {
         "label_carrier_choices": {
             str(label_path): {
@@ -1044,15 +970,7 @@ def test_resource_scope_keeps_missing_selection_but_only_materializes_scanned_fi
 def test_duplicate_basename_recipe_selection_is_ambiguous_and_blocks_import():
     saved = "/recipe/old/run_raw.fif"
     scanned = ["/scan/site-a/run_raw.fif", "/scan/site-b/run_raw.fif"]
-    scan = _scan(
-        source_kind="folder",
-        eeg_files=scanned,
-        label_carriers=[],
-        label_carrier_sources={},
-        bids={"is_bids": False},
-        metadata=[],
-    )
-
+    scan = _recordings(*scanned, bids={"is_bids": False}, metadata=[])
     scope = resolve_interpretation_resource_scope(
         scan,
         {"recipe_id": "recipe-1", "selected_eeg_files": [saved]},
@@ -1304,14 +1222,7 @@ def test_candidate_rebinds_changed_brainvision_reference_to_admitted_scope(
     with pytest.raises(PreconditionError) as raised:
         build_interpretation_candidate(
             candidate_id="candidate-brainvision-reference-change",
-            scan=_scan(
-                source_kind="folder",
-                eeg_files=[str(vhdr_path)],
-                label_carriers=[],
-                label_carrier_sources={},
-                bids={"is_bids": False},
-                metadata=[],
-            ),
+            scan=_recordings(vhdr_path, bids={"is_bids": False}, metadata=[]),
             choices={"label_carrier": "embedded_events"},
             resource_reader=reader,
         )
@@ -1370,7 +1281,7 @@ def test_selected_recordings_keep_their_own_metadata_and_edits():
 def test_candidate_only_requires_subject_metadata_confirmation():
     candidate = build_interpretation_candidate(
         candidate_id="candidate-optional-metadata",
-        scan=_unlabelled_folder(
+        scan=_recordings(
             "/data/signal.fif",
             metadata=[
                 FileMetadataResolution(
@@ -1401,7 +1312,7 @@ def test_build_interpretation_candidate_resolves_relative_selected_file_to_scan_
     sibling_eeg.write_bytes(b"sibling")
 
     candidate = _candidate(
-        _unlabelled_folder(
+        _recordings(
             str(selected_eeg),
             str(sibling_eeg),
             source_path=str(source_dir),
@@ -1638,7 +1549,7 @@ def test_build_interpretation_candidate_uses_per_file_internal_event_evidence(
         read_events,
     )
     candidate = _candidate(
-        _unlabelled_folder(*files),
+        _recordings(*files),
         choices={
             "selected_eeg_files": files.copy(),
             "label_carrier": "embedded_events",
@@ -1930,7 +1841,7 @@ def test_build_interpretation_candidate_uses_format_neutral_event_pattern(
     stub_internal_event_counts(monkeypatch, {"1": 40, "11": 20, "12": 20})
 
     candidate = _candidate(
-        _unlabelled_folder("/data/session.edf"),
+        _recordings("/data/session.edf"),
         choices={"label_carrier": "embedded_events"},
     )
 
@@ -1949,7 +1860,7 @@ def test_build_interpretation_candidate_preserves_run_dependent_event_mapping(
     stub_internal_event_counts(monkeypatch, {"T1": 15, "T2": 15})
 
     candidate = _candidate(
-        _unlabelled_folder("/data/S001R04.edf"),
+        _recordings("/data/S001R04.edf"),
         choices={
             "label_carrier": "embedded_events",
             "run_event_mappings": {
@@ -1976,7 +1887,7 @@ def test_build_interpretation_candidate_keeps_response_and_comment_events_out_of
     )
 
     candidate = _candidate(
-        _unlabelled_folder("/data/sub-01.vhdr"),
+        _recordings("/data/sub-01.vhdr"),
         choices={"label_carrier": "embedded_events"},
     )
 
@@ -2003,13 +1914,7 @@ def test_brainvision_internal_event_spacing_survives_review_and_usable_class_cou
     }
 
     candidate = _candidate(
-        _scan(
-            source_kind="file",
-            eeg_files=["/data/sub-01_task-ERP_eeg.vhdr"],
-            label_carriers=[],
-            label_carrier_sources={},
-            bids={"is_bids": False, "events_files": []},
-        ),
+        _recordings("/data/sub-01_task-ERP_eeg.vhdr", source_kind="file"),
         choices={
             "label_carrier": "embedded_events",
             "class_map": class_map,

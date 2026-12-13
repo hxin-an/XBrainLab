@@ -36,6 +36,11 @@ from .controls import (
 )
 
 
+def _open_review(qtbot, dialog):
+    _show_wizard(qtbot, dialog)
+    _show_step(dialog, "Review and Import", qtbot)
+
+
 def test_review_and_import_renders_structured_resource_preflight(qtbot):
     resource_preflight = {
         "risk_level": "safe",
@@ -247,8 +252,7 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
         },
         decision="safe",
     )
-    _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Review and Import", qtbot)
+    _open_review(qtbot, dialog)
 
     review_text = _visible_step_text(dialog, "Review and Import")
 
@@ -285,14 +289,25 @@ def _left_hand_preview(*, subject="A01", **details):
     }
 
 
-def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
+@pytest.mark.parametrize("stale_action", [False, True])
+def test_review_and_import_metadata_summary_uses_manual_edits(qtbot, stale_action):
+    preview = {"metadata_preview": [_pending_subject_and_session()]}
+    if stale_action:
+        preview["action_items"] = [
+            {
+                "target_step": "Review Metadata",
+                "issue": "Review metadata",
+                "impact": "Subject metadata is missing.",
+                "next_action": "Review the metadata table.",
+            }
+        ]
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
-        preview={
-            "metadata_preview": [_pending_subject_and_session()],
-        },
-        validation_decision=_validation_decision("safe"),
+        preview=preview,
+        validation_decision={"decision": "needs_confirmation"}
+        if stale_action
+        else _validation_decision("safe"),
     )
     _show_wizard(qtbot, dialog)
     _show_step(dialog, "Review Metadata", qtbot)
@@ -310,6 +325,8 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
     assert "Ready" in review_text
     assert "Missing subject" not in review_text
     assert "Missing session" not in review_text
+    assert "Review metadata" not in review_text
+    assert "Subject metadata is missing" not in review_text
 
 
 def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbot):
@@ -339,10 +356,7 @@ def test_save_recipe_and_import_do_not_require_optional_task_or_epoch_setup(qtbo
     assert dialog.apply_button.isEnabled()
     assert dialog.save_recipe_check.isEnabled()
     assert not dialog.save_recipe_check.isChecked()
-    review_rows = {row["item"]: row for row in dialog._review_import_status_rows()}
-    assert review_rows["Metadata"]["status"] == "Ready with notes"
-    assert review_rows["Recipe"]["status"] == "Not saved"
-    assert "Epoch" not in review_rows["Recipe"]["summary"]
+    _assert_import_ready_without_epoch(dialog)
 
     dialog.save_recipe_check.click()
     assert dialog.save_recipe_check.isChecked()
@@ -381,12 +395,42 @@ def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
         validation_decision=_validation_decision("safe"),
     )
 
+    metadata = _assert_import_ready_without_epoch(dialog)
+    assert "task, run" in metadata["summary"]
+
+
+def _assert_import_ready_without_epoch(dialog):
     rows = {row["item"]: row for row in dialog._review_import_status_rows()}
     assert dialog.apply_button.isEnabled()
     assert rows["Metadata"]["status"] == "Ready with notes"
-    assert "task, run" in rows["Metadata"]["summary"]
     assert rows["Recipe"]["status"] == "Not saved"
     assert "Epoch" not in rows["Recipe"]["summary"]
+    return rows["Metadata"]
+
+
+def _replacement_dialog(qtbot, kind, saved, current, recording, decision, **options):
+    return _make_dialog(
+        qtbot,
+        scan_result={
+            "eeg_files": current if kind == "eeg_file" else [recording],
+            "label_carriers": current if kind == "label_carrier" else [],
+        },
+        preview={
+            "recipe_reload_summary": {
+                f"{kind}_remap_options": _remap_options(saved, current)
+            }
+        },
+        validation_decision=decision,
+        **options,
+    )
+
+
+def _remap_selectors(dialog):
+    return [
+        widget
+        for widget in dialog.import_review_card.findChildren(QComboBox)
+        if widget.isVisibleTo(dialog)
+    ]
 
 
 def _remap_options(saved, candidates):
@@ -539,8 +583,7 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
         },
         decision="needs_confirmation",
     )
-    _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Review and Import", qtbot)
+    _open_review(qtbot, dialog)
 
     review_text = _visible_step_text(dialog, "Review and Import")
     action_text = _label_text(dialog.review_actions_panel)
@@ -594,41 +637,6 @@ def test_review_and_import_status_badges_share_geometry(qtbot):
         for badge in badges
     )
     assert all(badge.height() >= badge.fontMetrics().height() + 8 for badge in badges)
-
-
-def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "metadata_preview": [_pending_subject_and_session()],
-            "action_items": [
-                {
-                    "target_step": "Review Metadata",
-                    "issue": "Review metadata",
-                    "impact": "Subject metadata is missing.",
-                    "next_action": "Review the metadata table.",
-                },
-            ],
-        },
-        decision="needs_confirmation",
-    )
-    _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Review Metadata", qtbot)
-
-    item = dialog.file_tree.topLevelItem(0)
-    assert item is not None
-    item.setText(1, "A01")
-    item.setText(2, "T")
-
-    _show_step(dialog, "Review and Import", qtbot)
-    review_text = _visible_step_text(dialog, "Review and Import")
-
-    assert "Import review" in review_text
-    assert "Metadata" in review_text
-    assert "Ready" in review_text
-    assert "Review metadata" not in review_text
-    assert "Subject metadata is missing" not in review_text
 
 
 @pytest.mark.parametrize(
@@ -689,8 +697,7 @@ def test_actionable_label_warning_is_visible_in_label_source_row(qtbot):
             severity="warning",
         ),
     )
-    _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Review and Import", qtbot)
+    _open_review(qtbot, dialog)
 
     assert not dialog.review_actions_panel.isVisibleTo(dialog)
     summaries = dialog._review_summary_value_labels
@@ -800,8 +807,7 @@ def test_review_geometry_is_stable_when_reopened(qtbot):
         },
         decision="safe",
     )
-    _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Review and Import", qtbot)
+    _open_review(qtbot, dialog)
 
     initial_size = dialog.size()
     initial_rows = {
@@ -890,8 +896,7 @@ def test_review_and_import_primary_actions_exclude_informational_notes(qtbot):
         preview={"summary": "Found 1 EEG file(s).", "action_items": actions},
         validation_decision=_validation_decision("needs_confirmation", actions),
     )
-    _show_wizard(qtbot, dialog)
-    _show_step(dialog, "Review and Import", qtbot)
+    _open_review(qtbot, dialog)
 
     action_cards = dialog.review_actions_panel.findChildren(
         QFrame,
@@ -1222,18 +1227,13 @@ def test_single_recipe_replacement_can_be_applied(
 ):
     saved = f"/old/old_{name}"
     current = f"/new/renamed_{name}"
-    dialog = _make_dialog(
+    dialog = _replacement_dialog(
         qtbot,
-        scan_result={
-            "eeg_files": [current] if kind == "eeg_file" else ["/new/raw.fif"],
-            "label_carriers": [current] if kind == "label_carrier" else [],
-        },
-        preview={
-            "recipe_reload_summary": {
-                f"{kind}_remap_options": _remap_options([saved], [current])
-            }
-        },
-        validation_decision=_single_issue("blocked", target, f"Missing {description}."),
+        kind,
+        [saved],
+        [current],
+        "/new/raw.fif",
+        _single_issue("blocked", target, f"Missing {description}."),
     )
     dialog.show()
     assert dialog.apply_button.isEnabled()
@@ -1244,11 +1244,7 @@ def test_single_recipe_replacement_can_be_applied(
     assert dialog.confirmation_label.isVisibleTo(dialog)
     assert "Replacement files selected" in dialog.confirmation_label.text()
     assert Path(saved).name in _visible_step_text(dialog, "Review and Import")
-    [selector] = [
-        widget
-        for widget in dialog.import_review_card.findChildren(QComboBox)
-        if widget.isVisibleTo(dialog)
-    ]
+    [selector] = _remap_selectors(dialog)
     assert selector.currentData() == current
     result = dialog.get_result()
     assert result["confirmed"]
@@ -1265,25 +1261,18 @@ def test_single_recipe_replacement_can_be_applied(
 def test_recipe_replacements_disambiguate_same_named_files(qtbot, kind, name, target):
     saved = [f"/old/{subject}/{name}" for subject in ("sub-01", "sub-02")]
     current = [f"/new/{subject}/{name}" for subject in ("sub-01", "sub-02")]
-    options = _remap_options(saved, current)
-    dialog = _make_dialog(
+    dialog = _replacement_dialog(
         qtbot,
-        scan_result={
-            "eeg_files": current if kind == "eeg_file" else ["/data/raw.fif"],
-            "label_carriers": current if kind == "label_carrier" else [],
-        },
-        preview={"recipe_reload_summary": {f"{kind}_remap_options": options}},
-        validation_decision=_single_issue("blocked", target, "Choose a replacement."),
+        kind,
+        saved,
+        current,
+        "/data/raw.fif",
+        _single_issue("blocked", target, "Choose a replacement."),
         initial_step="Review and Import",
     )
     _show_wizard(qtbot, dialog, 752, 700)
     assert dialog.scroll_area.horizontalScrollBar().maximum() == 0
-    summaries = dialog.import_review_card
-    selectors = [
-        widget
-        for widget in summaries.findChildren(QComboBox)
-        if widget.isVisibleTo(dialog)
-    ]
+    selectors = _remap_selectors(dialog)
     assert len(selectors) == 2
     for old, new in zip(saved, reversed(current), strict=True):
         assert not dialog.apply_button.isEnabled()

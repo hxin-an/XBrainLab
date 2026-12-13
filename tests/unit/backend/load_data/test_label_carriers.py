@@ -20,22 +20,26 @@ from XBrainLab.backend.load_data.label_carriers import (
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 
+def _label_plan(path, **fields):
+    """Review one carrier with either basename choices or no override."""
+    choices = {path.name: fields} if fields else {}
+    plan, _, _ = review_label_carriers([str(path)], choices)
+    assert len(plan) == 1
+    return plan
+
+
 def test_label_carrier_plan_uses_user_choices_for_bids_events(tmp_path):
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text("onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8")
 
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {
-            events.name: {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "time_model": "seconds",
-                "granularity": "trial",
-                "role": "class cue labels",
-                "target_file": "sub-01_raw.fif",
-            }
-        },
+    plan = _label_plan(
+        events,
+        label_field="trial_type",
+        anchor="onset",
+        time_model="seconds",
+        granularity="trial",
+        role="class cue labels",
+        target_file="sub-01_raw.fif",
     )
 
     row = plan[0]
@@ -67,17 +71,13 @@ def test_label_carrier_plan_accepts_bids_events_with_utf8_bom(tmp_path):
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {
-            events.name: {
-                "label_field": "trial_type",
-                "anchor": "onset",
-                "duration_field": "duration",
-                "time_model": "seconds",
-                "placement_method": "interval",
-            }
-        },
+    plan = _label_plan(
+        events,
+        label_field="trial_type",
+        anchor="onset",
+        duration_field="duration",
+        time_model="seconds",
+        placement_method="interval",
     )
 
     row = plan[0]
@@ -103,7 +103,7 @@ def test_label_carrier_plan_flags_bids_events_missing_sidecar_and_duration(tmp_p
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers([str(events)], {})
+    plan = _label_plan(events)
 
     row = plan[0]
     assert row["format"] == "BIDS events"
@@ -123,7 +123,7 @@ def test_label_carrier_plan_blocks_bids_events_without_onset(tmp_path):
     events = tmp_path / "sub-01_task-mi_events.tsv"
     events.write_text("trial_type\tvalue\nleft\t1\n", encoding="utf-8")
 
-    plan, _, _ = review_label_carriers([str(events)], {})
+    plan = _label_plan(events)
 
     row = plan[0]
     assert any("onset column is missing" in item for item in row["warnings"])
@@ -180,26 +180,19 @@ def test_normalize_label_carrier_choices_accepts_event_order_targets(tmp_path):
     assert choices[carrier.name]["target_event_codes"] == ["769", "770"]
 
 
-def test_label_carrier_plan_counts_label_rows_and_values(tmp_path):
+@pytest.mark.parametrize("missing", ["", "n/a"], ids=["blank", "not-applicable"])
+def test_missing_labels_do_not_contribute_counts_or_classes(tmp_path, missing):
     labels = tmp_path / "labels.csv"
     labels.write_text(
-        "sample,label\n128,left\n256,right\n384,\n512,left\n",
+        f"sample,label\n128,left\n256,right\n384,{missing}\n512,left\n",
         encoding="utf-8",
     )
-
-    plan, _, _ = review_label_carriers(
-        [str(labels)],
-        {
-            labels.name: {
-                "label_field": "label",
-                "anchor": "sample",
-                "role": "class labels",
-            }
-        },
+    plan = _label_plan(
+        labels, label_field="label", anchor="sample", role="class labels"
     )
-
     assert plan[0]["label_row_count"] == 3
     assert plan[0]["label_value_counts"] == {"left": 2, "right": 1}
+    assert derive_class_views(plan)[0] == {"left": "left", "right": "right"}
 
 
 def test_label_carrier_plan_exposes_time_label_preview(tmp_path):
@@ -209,10 +202,7 @@ def test_label_carrier_plan_exposes_time_label_preview(tmp_path):
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(labels)],
-        {labels.name: {"label_field": "trial_type", "anchor": "onset"}},
-    )
+    plan = _label_plan(labels, label_field="trial_type", anchor="onset")
 
     assert plan[0]["time_label_preview"] == [
         {"time": "0", "label": "left"},
@@ -228,15 +218,11 @@ def test_label_carrier_plan_exposes_event_code_candidates_and_stats(tmp_path):
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(labels)],
-        {
-            labels.name: {
-                "label_field": "condition",
-                "anchor": "event_code",
-                "placement_method": "event_code",
-            }
-        },
+    plan = _label_plan(
+        labels,
+        label_field="condition",
+        anchor="event_code",
+        placement_method="event_code",
     )
 
     assert plan[0]["event_code_candidates"] == ["event_code"]
@@ -254,7 +240,7 @@ def test_label_carrier_plan_defaults_marker_table_to_event_code_placement(tmp_pa
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers([str(labels)], {})
+    plan = _label_plan(labels)
 
     row = plan[0]
     assert row["selected_label_field"] == "label"
@@ -271,7 +257,7 @@ def test_label_carrier_plan_does_not_treat_trial_column_as_eeg_event(tmp_path):
     labels = tmp_path / "labels.tsv"
     labels.write_text("trial\tclass\n1\tleft\n2\tright\n", encoding="utf-8")
 
-    plan, _, _ = review_label_carriers([str(labels)], {})
+    plan = _label_plan(labels)
 
     row = plan[0]
     assert row["selected_label_field"] == "class"
@@ -289,7 +275,7 @@ def test_label_carrier_preserves_column_order_and_distinct_anchor_roles(tmp_path
         encoding="utf-8",
     )
 
-    [row], _, _ = review_label_carriers([str(labels)], {})
+    [row] = _label_plan(labels)
 
     assert row["label_candidates"] == [
         "Label",
@@ -329,7 +315,7 @@ def test_mat_interval_preview_reads_once_per_review(tmp_path, monkeypatch):
         },
     )
 
-    plan, _, _ = review_label_carriers([str(labels)], {})
+    plan = _label_plan(labels)
 
     row = plan[0]
     assert row["anchor_candidates"] == ["event", "onset", "sample_latency"]
@@ -370,30 +356,6 @@ def test_mat_interval_preview_reads_once_per_review(tmp_path, monkeypatch):
     assert reads == 2
 
 
-def test_infer_class_map_from_tabular_label_carrier_plan(tmp_path):
-    labels = tmp_path / "labels.csv"
-    labels.write_text(
-        "sample,label\n128,left\n256,right\n384,n/a\n512,left\n",
-        encoding="utf-8",
-    )
-
-    plan, _, _ = review_label_carriers(
-        [str(labels)],
-        {
-            labels.name: {
-                "label_field": "label",
-                "anchor": "sample",
-                "role": "class labels",
-            }
-        },
-    )
-
-    assert derive_class_views(plan)[0] == {
-        "left": "left",
-        "right": "right",
-    }
-
-
 def test_bids_events_json_levels_are_suggestions_not_classes(tmp_path):
     events = tmp_path / "sub-01_task-mi_events.tsv"
     sidecar = tmp_path / "sub-01_task-mi_events.json"
@@ -406,10 +368,7 @@ def test_bids_events_json_levels_are_suggestions_not_classes(tmp_path):
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {events.name: {"label_field": "trial_type", "anchor": "onset"}},
-    )
+    plan = _label_plan(events, label_field="trial_type", anchor="onset")
 
     assert derive_class_views(plan)[0] == {}
     assert plan[0]["events_json_sidecar_present"] is True
@@ -721,10 +680,7 @@ def test_bids_selected_field_levels_are_distinct_from_sidecar_presence(tmp_path)
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {events.name: {"label_field": "trial_type"}},
-    )
+    plan = _label_plan(events, label_field="trial_type")
 
     assert plan[0]["events_json_sidecar_present"] is True
     assert plan[0]["selected_label_field_levels_available"] is False
@@ -899,10 +855,7 @@ def test_inherited_bids_levels_are_suggestions_not_classes(tmp_path):
         encoding="utf-8",
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(events)],
-        {events.name: {"label_field": "trial_type", "anchor": "onset"}},
-    )
+    plan = _label_plan(events, label_field="trial_type", anchor="onset")
 
     assert derive_class_views(plan)[0] == {}
     assert plan[0]["value_decisions"]["left"]["suggested_name"] == "Left hand"
@@ -922,10 +875,7 @@ def test_infer_class_map_from_mat_label_carrier_plan(tmp_path):
         },
     )
 
-    plan, _, _ = review_label_carriers(
-        [str(labels)],
-        {labels.name: {"label_field": "classlabel", "anchor": "CUE_ONSET"}},
-    )
+    plan = _label_plan(labels, label_field="classlabel", anchor="CUE_ONSET")
 
     assert plan[0]["time_label_preview"] == [
         {"time": "100", "label": "1"},
@@ -960,7 +910,7 @@ def test_mat_label_preview_matches_loaded_events(tmp_path, classes):
     loaded = load_label_file(str(path), **choice)
     assert loaded.tolist() == [[10, 0, 1], [20, 0, 2], [30, 0, 1]]
 
-    [plan], _, _ = review_label_carriers([str(path)], {path.name: choice})
+    [plan] = _label_plan(path, **choice)
     assert plan["label_row_count"] == 3
     assert plan["label_value_counts"] == {"1": 2, "2": 1}
     assert derive_class_views([plan])[0] == {"1": "1", "2": "2"}
@@ -969,7 +919,7 @@ def test_mat_label_preview_matches_loaded_events(tmp_path, classes):
     ]
 
     choice.update(anchor="event", placement_method="event_code")
-    [plan], _, _ = review_label_carriers([str(path)], {path.name: choice})
+    [plan] = _label_plan(path, **choice)
     assert plan["event_code_label_counts"] == {"71": {"1": 2}, "72": {"2": 1}}
 
 
@@ -986,7 +936,7 @@ def test_mat_preview_preserves_flattened_anchors_and_higher_dimensions(tmp_path)
     )
     choice = {"label_field": "y", "anchor": "sample"}
     loaded = load_label_file(str(path), **choice)
-    [plan], _, _ = review_label_carriers([str(path)], {path.name: choice})
+    [plan] = _label_plan(path, **choice)
     assert plan["selected_anchor_stats"]["row_count"] == plan["label_row_count"] == 6
     assert plan["event_code_label_counts"] == {
         str(sample): {str(label): 1} for sample, _, label in loaded
@@ -1001,5 +951,5 @@ def test_mat_preview_still_unwraps_singleton_cells(tmp_path):
     cell = np.empty((1, 1), dtype=object)
     cell[0, 0] = [1, 2, 1]
     savemat(path, {"classlabel": cell})
-    [plan], _, _ = review_label_carriers([str(path)], {})
+    [plan] = _label_plan(path)
     assert plan["label_value_counts"] == {"1": 2, "2": 1}

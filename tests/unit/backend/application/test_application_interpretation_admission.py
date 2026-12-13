@@ -11,8 +11,11 @@ import pytest
 
 from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
+    _recording_service,
+    _review_replacement,
     _review_rest_recording,
     _use_test_raw_factory,
+    _validated_candidate,
 )
 from tests.unit.backend.application.discovery_commands import (
     resource_preflight,
@@ -116,11 +119,7 @@ def _review_prepared_apply_candidate(
         assert reviewed.ok
         return str(reviewed.diagnostics["candidate"]["candidate_id"])
     assert service.execute(ScanSourceCommand(source_path=str(selected_eeg))).ok
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    assert preview.ok
-    candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
-    return candidate_id
+    return _validated_candidate(service, **choices)
 
 
 def _expect_apply_precondition(service: ApplicationService, candidate_id: str):
@@ -142,20 +141,9 @@ def test_prepared_apply_imports_only_the_reviewed_selected_file(
     sibling = source_dir / "sibling.fif"
     selected.write_bytes(b"selected EEG content")
     sibling.write_bytes(b"unselected EEG content")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
 
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(selected)],
-                "skip_labels": True,
-            }
-        )
-    )
-    candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, selected)
 
     applied = service.execute(
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
@@ -192,17 +180,7 @@ def test_prepared_apply_partial_loader_failure_preserves_active_study_data(
 
     load_mock = MagicMock(side_effect=load)
     service.dataset._read_recording = load_mock
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(first), str(second)],
-                "skip_labels": True,
-            }
-        )
-    )
-    candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, first, second)
 
     failed = service.execute(
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
@@ -282,22 +260,17 @@ def test_prepared_apply_rejects_label_content_changed_before_or_during_detached_
     assert service.execute(
         ScanSourceCommand(source_path=str(eeg_path), label_sources=[str(label_path)])
     ).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "label",
-                        "anchor": "event_code",
-                        "placement_method": "event_code",
-                        "role": "class labels",
-                    }
-                }
+    candidate_id = _validated_candidate(
+        service,
+        label_carrier_choices={
+            str(label_path): {
+                "label_field": "label",
+                "anchor": "event_code",
+                "placement_method": "event_code",
+                "role": "class labels",
             }
-        )
+        },
     )
-    candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
     if mutation_phase == "before_apply":
         _mutate_file_same_size(label_path)
     else:
@@ -345,8 +318,7 @@ def test_prepared_apply_warning_receipt_rechecks_before_materializing(
 ):
     eeg = tmp_path / "subject.fif"
     eeg.write_bytes(b"reviewed EEG content")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
     candidate_id = _review_prepared_apply_candidate(service, eeg, entrypoint="preview")
     check = _force_apply_preflight(monkeypatch, "warning")
     command = _apply_warning(service, candidate_id, load)
@@ -393,25 +365,13 @@ def test_prepared_apply_warning_receipt_is_bound_to_exact_candidate_scope(
     second = tmp_path / "second.fif"
     first.write_bytes(b"first reviewed EEG")
     second.write_bytes(b"second reviewed EEG")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
     assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
 
     def preview_recording(recording: Path) -> str:
-        preview = service.execute(
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(recording)],
-                    "skip_labels": True,
-                }
-            )
+        return _validated_candidate(
+            service, selected_eeg_files=[str(recording)], skip_labels=True
         )
-        assert preview.ok
-        candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
-        assert service.execute(
-            ValidateInterpretationCommand(candidate_id=candidate_id)
-        ).ok
-        return candidate_id
 
     first_id = preview_recording(first)
     second_candidate_id = preview_recording(second)
@@ -430,6 +390,18 @@ def test_prepared_apply_warning_receipt_is_bound_to_exact_candidate_scope(
     load.assert_not_called()
 
 
+def _onset_choices(events):
+    return {
+        str(events): {
+            "label_field": "trial_type",
+            "anchor": "onset",
+            "time_model": "seconds",
+            "granularity": "trial",
+            "value_decisions": class_value_decisions({"left": "left"}),
+        }
+    }
+
+
 def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -438,28 +410,13 @@ def test_prepared_apply_preflight_includes_admitted_external_label_carrier(
     label_path = tmp_path / "subject_events.tsv"
     eeg_path.write_bytes(b"reviewed EEG content")
     label_path.write_text("onset\ttrial_type\n0\tleft\n", encoding="utf-8")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
     assert service.execute(
         ScanSourceCommand(source_path=str(eeg_path), label_sources=[str(label_path)])
     ).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions({"left": "left"}),
-                    }
-                }
-            }
-        )
+    candidate_id = _validated_candidate(
+        service, label_carrier_choices=_onset_choices(label_path)
     )
-    candidate_id = str(preview.diagnostics["candidate"]["candidate_id"])
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
     check = _force_apply_preflight(monkeypatch, "blocking")
     _expect_apply_precondition(service, candidate_id)
     check.assert_called_once()
@@ -480,23 +437,12 @@ def test_prepared_apply_uses_the_target_candidates_confirmation_requirement(
     confirmation_eeg.write_bytes(b"reviewed EEG content")
     confirmation_events.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
     safe_eeg.write_bytes(b"safe reviewed EEG content")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
 
     assert service.execute(ScanSourceCommand(source_path=str(confirmation_source))).ok
     confirmation_preview = service.execute(
         PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(confirmation_events): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions({"left": "left"}),
-                    }
-                }
-            }
+            choices={"label_carrier_choices": _onset_choices(confirmation_events)}
         )
     )
     confirmation_candidate_id = str(
@@ -557,8 +503,7 @@ def test_prepared_apply_confirmation_cannot_override_sequence_placement_needing_
         "_read_internal_events_for_file",
         lambda _path: {"events": {"768": {"count": 3, "description": "trial"}}},
     )
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
     assert service.execute(ScanSourceCommand(source_path=str(tmp_path))).ok
     preview = service.execute(
         PreviewInterpretationCommand(
@@ -597,8 +542,7 @@ def test_prepared_apply_blocking_preflight_never_materializes_data(
 ) -> None:
     eeg_path = tmp_path / "subject.fif"
     eeg_path.write_bytes(b"reviewed EEG content")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
     candidate_id = _review_prepared_apply_candidate(
         service,
         eeg_path,
@@ -616,8 +560,7 @@ def test_apply_safe_review_admission_checks_content(tmp_path, monkeypatch, chang
     source_dir.mkdir()
     eeg = source_dir / "subject01_run1.fif"
     eeg.write_bytes(b"reviewed EEG identity a")
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
     if not changed:
         assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
     check = track_preflight(monkeypatch)

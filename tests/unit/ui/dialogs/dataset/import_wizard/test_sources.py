@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QLabel,
     QPushButton,
@@ -33,6 +34,34 @@ from .controls import (
 )
 
 
+def _unlabelled_recording(qtbot):
+    return _make_dialog(
+        qtbot,
+        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
+        decision="safe",
+    )
+
+
+def _open_labels(qtbot, dialog):
+    dialog.show()
+    _show_step(dialog, "Load Labels", qtbot)
+
+
+def _choose_file(monkeypatch, path):
+    monkeypatch.setattr(
+        QFileDialog, "getOpenFileNames", lambda *_args, **_kwargs: ([path], "")
+    )
+
+
+def _remove_only_file(dialog):
+    [remove] = [
+        button
+        for button in dialog.findChildren(QPushButton)
+        if button.text() == "Remove file"
+    ]
+    remove.click()
+
+
 def _pairing_label_names(dialog):
     return {
         combo.itemText(index)
@@ -42,25 +71,27 @@ def _pairing_label_names(dialog):
     }
 
 
-def _nearby_labels(qtbot, count=1, **fields):
+def _nearby_labels(qtbot, count=1, *, summary=True, **fields):
     folder = "/tmp/source/labels"
     paths = [f"{folder}/A{index:02}T.mat" for index in range(1, count + 1)]
+    preview = {
+        "label_carrier_preview": [
+            {
+                "path": path,
+                "name": Path(path).name,
+                "source_kind": "auto",
+                "source_location": folder,
+                **fields,
+            }
+            for path in paths
+        ]
+    }
+    if summary:
+        preview["summary"] = f"Found 1 EEG file(s) and {count} label/event carrier(s)."
     return _make_dialog(
         qtbot,
         scan_result=_source_scan(["/tmp/source/A01T.gdf"], paths),
-        preview={
-            "summary": f"Found 1 EEG file(s) and {count} label/event carrier(s).",
-            "label_carrier_preview": [
-                {
-                    "path": path,
-                    "name": Path(path).name,
-                    "source_kind": "auto",
-                    "source_location": folder,
-                    **fields,
-                }
-                for path in paths
-            ],
-        },
+        preview=preview,
         decision="safe",
     )
 
@@ -68,8 +99,7 @@ def _nearby_labels(qtbot, count=1, **fields):
 def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
     dialog = _nearby_labels(qtbot, 3)
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     scrollbar = dialog.scroll_area.verticalScrollBar()
     assert scrollbar is not None
@@ -91,8 +121,7 @@ def test_load_labels_step_does_not_hidden_scroll_when_content_fits(qtbot):
 def test_load_labels_many_file_rows_use_compact_source_context(qtbot):
     dialog = _nearby_labels(qtbot, 8)
     dialog.resize(1040, 760)
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     rows = _visible_source_rows(dialog)
     assert len(rows) == 8
@@ -119,8 +148,7 @@ def test_long_bids_label_filenames_keep_remove_and_load_controls_reachable(qtbot
         decision="safe",
     )
     dialog.resize(740, 480)
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
     viewport = dialog.scroll_area.viewport()
     assert viewport.rect().contains(
         dialog.skip_labels_btn.mapTo(viewport, dialog.skip_labels_btn.rect().center())
@@ -184,13 +212,10 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
     qtbot,
     monkeypatch,
 ):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        decision="safe",
-    )
+    dialog = _unlabelled_recording(qtbot)
     monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
+        QFileDialog,
+        "getExistingDirectory",
         lambda *_args, **_kwargs: "/tmp/external-labels",
     )
 
@@ -232,8 +257,7 @@ def _external_label_folder(qtbot, count):
         },
         decision="safe",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
     return dialog, paths
 
 
@@ -266,10 +290,7 @@ def test_removing_last_file_then_restoring_only_that_file(qtbot, monkeypatch):
     assert result["label_sources"] == []
     assert result["label_sources_changed"]
     assert result["choices"]["excluded_label_carriers"] == [path]
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
-        lambda *_args, **_kwargs: ([path], ""),
-    )
+    _choose_file(monkeypatch, path)
     dialog.add_label_file_btn.click()
     qtbot.waitUntil(lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"))
     result = dialog.get_result()
@@ -288,8 +309,7 @@ def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
         scan_result=_gdf_scan(),
         decision="safe",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     visible_text = _visible_step_text(dialog, "Load Labels")
     assert "Load label file" not in visible_text
@@ -315,8 +335,7 @@ def test_load_labels_does_not_show_missing_external_source_for_internal_events(q
         },
         decision="needs_confirmation",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     assert "No nearby label/event source detected." not in _visible_step_text(
         dialog,
@@ -366,16 +385,9 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
         selected_anchor="768",
         placement_method="eeg_event_order",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
-    remove_buttons = [
-        button
-        for button in dialog.findChildren(QPushButton)
-        if button.text() == "Remove file"
-    ]
-    assert len(remove_buttons) == 1
-    remove_buttons[0].click()
+    _remove_only_file(dialog)
     qtbot.wait(0)
     assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
 
@@ -385,10 +397,7 @@ def test_load_labels_step_can_restore_removed_auto_detected_label_carrier(
     assert "A01T.mat" not in _pairing_label_names(dialog)
     _show_step(dialog, "Load Labels")
 
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
-        lambda *_args, **_kwargs: ([auto_label], ""),
-    )
+    _choose_file(monkeypatch, auto_label)
     dialog.add_label_file_btn.click()
     qtbot.waitUntil(
         lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"),
@@ -425,8 +434,7 @@ def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
         },
         decision="safe",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     visible_lines = _visible_step_text(dialog, "Load Labels").splitlines()
     assert visible_lines.count("A01T.mat") == 1
@@ -475,30 +483,20 @@ def test_removing_one_carrier_preserves_remaining_folder_and_manual_pair(qtbot):
 def test_load_labels_step_replaces_stale_button_after_reload(qtbot, monkeypatch):
     label_file = "/tmp/source/labels/A01T.mat"
     dialog = _nearby_labels(qtbot)
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     _click_source_row_button(dialog, "A01T.mat", "Remove file")
     qtbot.wait(0)
     assert "A01T.mat" not in _visible_step_text(dialog, "Load Labels")
 
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
-        lambda *_args, **_kwargs: ([label_file], ""),
-    )
+    _choose_file(monkeypatch, label_file)
     dialog.add_label_file_btn.click()
     qtbot.waitUntil(
         lambda: "A01T.mat" in _visible_step_text(dialog, "Load Labels"),
         timeout=1000,
     )
 
-    remove_buttons = [
-        button
-        for button in dialog.findChildren(QPushButton)
-        if button.text() == "Remove file"
-    ]
-    assert len(remove_buttons) == 1
-    remove_buttons[0].click()
+    _remove_only_file(dialog)
     qtbot.waitUntil(
         lambda: "A01T.mat" not in _visible_step_text(dialog, "Load Labels"),
         timeout=1000,
@@ -541,10 +539,7 @@ def test_folder_scope_survives_rescan_and_excludes_only_its_files(
     dialog = review([str(outside)])
     dialog.show()
     _show_step(dialog, "Load Labels")
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
-        lambda *_args: str(folder),
-    )
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(folder))
     dialog.add_label_folder_btn.click()
     qtbot.waitUntil(lambda: bool(_source_row_button_texts(dialog, scope=True)))
     dialog.next_button.click()
@@ -590,10 +585,7 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_sources(
     auto_label = "/tmp/source/labels/A01T.mat"
     dialog = _nearby_labels(qtbot)
     _show_step(dialog, "Load Labels")
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
-        lambda *_args, **_kwargs: ([auto_label], ""),
-    )
+    _choose_file(monkeypatch, auto_label)
 
     before_rows = len(
         dialog.label_source_rows_widget.findChildren(QFrame, "DataImportSourceRow")
@@ -674,7 +666,8 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
     )
     _show_step(dialog, "Load Labels")
     monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
+        QFileDialog,
+        "getExistingDirectory",
         lambda *_args, **_kwargs: "/tmp/source/labels",
     )
 
@@ -733,7 +726,8 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
         decision="needs_confirmation",
     )
     monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getExistingDirectory",
+        QFileDialog,
+        "getExistingDirectory",
         lambda *_args, **_kwargs: "/tmp/external-labels",
     )
 
@@ -758,11 +752,7 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
 
 
 def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        decision="safe",
-    )
+    dialog = _unlabelled_recording(qtbot)
 
     dialog.show()
     dialog.next_button.click()
@@ -853,8 +843,7 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
         },
         decision="safe",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     dialog.skip_labels_btn.click()
     qtbot.wait(0)
@@ -921,26 +910,14 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
     monkeypatch,
 ):
     auto_label = "/tmp/source/labels/A01T.mat"
-    dialog = _make_dialog(
+    dialog = _nearby_labels(
         qtbot,
-        scan_result=_gdf_scan(auto_label),
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": auto_label,
-                    "name": "A01T.mat",
-                    "source_kind": "auto",
-                    "source_location": "/tmp/source/labels",
-                    "selected_label_field": "classlabel",
-                    "selected_anchor": "768",
-                    "placement_method": "eeg_event",
-                }
-            ],
-        },
-        decision="safe",
+        summary=False,
+        selected_label_field="classlabel",
+        selected_anchor="768",
+        placement_method="eeg_event",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     dialog.skip_labels_btn.click()
     qtbot.wait(0)
@@ -948,10 +925,7 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
 
     dialog.back_button.click()
     assert _visible_group_titles(dialog) == ["Load Labels"]
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
-        lambda *_args, **_kwargs: ([auto_label], ""),
-    )
+    _choose_file(monkeypatch, auto_label)
     dialog.add_label_file_btn.click()
     qtbot.wait(0)
 
@@ -986,10 +960,7 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
         initial_step="Load Labels",
     )
     dialog.show()
-    monkeypatch.setattr(
-        "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.QFileDialog.getOpenFileNames",
-        lambda *_args, **_kwargs: ([source], ""),
-    )
+    _choose_file(monkeypatch, source)
     qtbot.mouseClick(dialog.add_label_file_btn, Qt.MouseButton.LeftButton)
     assert dialog.result() == QDialog.DialogCode.Accepted
     result = dialog.get_result()
@@ -999,11 +970,7 @@ def test_reselect_external_file_after_validated_skip_reopens_label_review(
 
 
 def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        decision="safe",
-    )
+    dialog = _unlabelled_recording(qtbot)
 
     assert dialog.add_label_file_btn.objectName() == "DataImportToolButton"
     assert dialog.add_label_folder_btn.objectName() == "DataImportToolButton"
@@ -1034,8 +1001,7 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
         },
         decision="needs_confirmation",
     )
-    dialog.show()
-    _show_step(dialog, "Load Labels", qtbot)
+    _open_labels(qtbot, dialog)
 
     assert dialog._has_bids_events()
     assert dialog.skip_labels_btn.isVisibleTo(dialog)

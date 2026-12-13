@@ -16,6 +16,8 @@ import pytest
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _paused_command,
+    _recording_service,
+    _review_replacement,
     _review_rest_recording,
     _use_test_raw_factory,
 )
@@ -53,6 +55,21 @@ from XBrainLab.backend.application.owned_work import (
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
+
+
+@contextmanager
+def _paused_import(service, command, started, release):
+    operation = service.begin_owned_operation(command)
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=started,
+        release=release,
+        name=command.name.value,
+    ) as results:
+        yield operation, results
+    assert len(results) == 1
 
 
 def _pause_import_step(
@@ -93,18 +110,15 @@ def discovery(request: pytest.FixtureRequest, tmp_path: Path):
         )
         return service, command, "scan_source_path"
     assert service.execute(ScanSourceCommand(source_path=str(source))).ok
+    preview_command = PreviewInterpretationCommand(choices={"skip_labels": True})
     if command_kind == "preview":
-        command = PreviewInterpretationCommand(choices={"skip_labels": True})
-        target_name = "build_interpretation_candidate"
-    else:
-        preview = service.execute(
-            PreviewInterpretationCommand(choices={"skip_labels": True})
-        )
-        assert preview.ok
-        command = ValidateInterpretationCommand(
-            candidate_id=preview.diagnostics["candidate"]["candidate_id"]
-        )
-        target_name = "validate_interpretation_candidate"
+        return service, preview_command, "build_interpretation_candidate"
+    preview = service.execute(preview_command)
+    assert preview.ok
+    command = ValidateInterpretationCommand(
+        candidate_id=preview.diagnostics["candidate"]["candidate_id"]
+    )
+    target_name = "validate_interpretation_candidate"
     return service, command, target_name
 
 
@@ -142,24 +156,6 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     assert manager.backup_loaded_data_list == [old_backup]
     assert manager.preprocessed_data_list == [old_preprocessed]
     assert result.state.interpretation.has_applied_interpretation is False
-
-
-def _review_replacement(
-    service: ApplicationService, eeg_path: Path, *others: Path
-) -> str:
-    assert service.execute(ScanSourceCommand(source_path=str(eeg_path.parent))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path) for path in (eeg_path, *others)],
-                "skip_labels": True,
-            }
-        )
-    )
-    assert preview.ok
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
-    return candidate_id
 
 
 def _replacement_command(service, eeg):
@@ -401,7 +397,6 @@ def _review_two_recordings(
     )
 
 
-@contextmanager
 def _pause_second_recording(
     service: ApplicationService,
     command: ApplyInterpretationCommand,
@@ -424,16 +419,7 @@ def _pause_second_recording(
         return _minimal_raw(Path(path))
 
     service.dataset._read_recording = read_recording
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=started,
-        release=release,
-        name="apply-interpretation-second-recording",
-    ) as results:
-        yield operation, results
+    return _paused_import(service, command, started, release)
 
 
 def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
@@ -514,15 +500,9 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
         "_ensure_label_apply_succeeded",
         _block_before_commit,
     )
-    commit_operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        commit_operation,
-        started=ready_to_commit,
-        release=release_commit_admission,
-        name="apply-interpretation-commit-admission-cancel",
-    ) as commit_results:
+    with _paused_import(
+        service, command, ready_to_commit, release_commit_admission
+    ) as (commit_operation, commit_results):
         assert study.data_manager.loaded_data_list == [old_raw]
         assert service.cancel_owned_operation(commit_operation.operation_id) is True
 
@@ -561,7 +541,6 @@ def test_apply_interpretation_rejects_preparation_staled_by_concurrent_mutation(
         assert concurrent.ok
         concurrent_raw = study.data_manager.loaded_data_list[0]
         assert concurrent_raw.get_subject_name() == "S99"
-    assert len(results) == 1
     stale = results[0]
     assert stale.failed
     assert stale.error_type is ErrorType.PRECONDITION
@@ -585,8 +564,7 @@ def test_apply_resource_admission_runs_without_holding_command_lock(
     source_dir.mkdir()
     eeg_path = source_dir / "subject01_run1.fif"
     eeg_path.write_bytes(b"reviewed EEG identity")
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
     candidate_id = _review_replacement(service, eeg_path)
     if blocked_phase == "resource_preflight":
         monkeypatch.setattr(
@@ -602,19 +580,13 @@ def test_apply_resource_admission_runs_without_holding_command_lock(
             owner=service.interpretation,
         )
     command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=admission_started,
-        release=release_admission,
-        name="apply-interpretation-resource-preflight",
-    ) as results:
+    with _paused_import(service, command, admission_started, release_admission) as (
+        _operation,
+        results,
+    ):
         assert service._command_lock.acquire(blocking=False) is True
         service._command_lock.release()
 
-    assert len(results) == 1
     assert results[0].ok
 
 
@@ -677,7 +649,6 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
         if failure_mode == "cancel":
             assert service.cancel_owned_operation(operation.operation_id) is True
 
-    assert len(results) == 1
     failed = results[0]
     assert failed.failed
     assert failed.error_type is (
@@ -702,15 +673,10 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
     service, command, target = discovery
     before = service.get_view_publication()
     scan_started, release_scan = _pause_import_step(monkeypatch, target)
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
+    with _paused_import(service, command, scan_started, release_scan) as (
         operation,
-        started=scan_started,
-        release=release_scan,
-        name="import-discovery-cancel",
-    ) as results:
+        results,
+    ):
         command_lock_available = service._command_lock.acquire(blocking=False)
         if command_lock_available:
             service._command_lock.release()
@@ -721,7 +687,6 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
     assert command_lock_available is True
     assert cancelled is True
     assert cancel_elapsed < 0.1
-    assert len(results) == 1
     cancelled_result = results[0]
     assert cancelled_result.failed
     assert cancelled_result.error_type is ErrorType.CANCELLED
@@ -756,21 +721,15 @@ def test_import_discovery_rejects_prepare_staled_by_concurrent_session_reset(
 ) -> None:
     service, command, target = discovery
     scan_started, release_scan = _pause_import_step(monkeypatch, target)
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
+    with _paused_import(service, command, scan_started, release_scan) as (
         operation,
-        started=scan_started,
-        release=release_scan,
-        name="interpretation-review-stale",
-    ) as results:
+        results,
+    ):
         assert service._command_lock.acquire(blocking=False) is True
         service._command_lock.release()
         concurrent = service.execute(NewSessionCommand(confirmed=True))
         assert concurrent.ok
 
-    assert len(results) == 1
     stale = results[0]
     assert stale.failed
     assert stale.error_type is ErrorType.PRECONDITION
@@ -798,19 +757,13 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
     (source / "subject01_run1.fif").write_bytes(b"scan fixture")
     scan_started, release_scan = _pause_import_step(monkeypatch, "scan_source_path")
     command = ScanSourceCommand(source_path=str(source))
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
+    with _paused_import(service, command, scan_started, release_scan) as (
         operation,
-        started=scan_started,
-        release=release_scan,
-        name="interpretation-scan-concurrent-metadata",
-    ) as results:
+        results,
+    ):
         concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
         assert concurrent.ok
 
-    assert len(results) == 1
     merged = results[0]
     assert merged.ok
     assert merged.state.raw.metadata[0]["subject"] == "S99"
@@ -858,20 +811,14 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
         source_path=str(source),
         choices={"skip_labels": True},
     )
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
+    with _paused_import(service, command, processing_started, release_processing) as (
         operation,
-        started=processing_started,
-        release=release_processing,
-        name="interpretation-review-failure-after-reset",
-    ) as results:
+        results,
+    ):
         concurrent = service.execute(NewSessionCommand(confirmed=True))
         assert concurrent.ok
         concurrent_publication = service.get_view_publication()
 
-    assert len(results) == 1
     failed = results[0]
     assert failed.failed
     assert failed.error_type is (
@@ -923,18 +870,12 @@ def test_validate_cancel_after_commit_admission_is_rejected_and_success_publishe
         "publish_staged_session_state",
         _blocking_publish,
     )
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
+    with _paused_import(service, command, commit_started, release_commit) as (
         operation,
-        started=commit_started,
-        release=release_commit,
-        name="interpretation-validate-commit-admitted",
-    ) as results:
+        results,
+    ):
         assert service.cancel_owned_operation(operation.operation_id) is False
 
-    assert len(results) == 1
     committed = results[0]
     assert committed.ok
     assert committed.state.interpretation.has_validation_decision is True
@@ -952,8 +893,7 @@ def test_apply_preserves_review_diagnostics_for_a_truncated_source(
 ) -> None:
     eeg = tmp_path / "subject01_run1.fif"
     eeg.write_bytes(b"reviewed EEG")
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
     candidate_id = _review_replacement(service, eeg)
     owner = (
         service.dataset
@@ -1009,8 +949,7 @@ def test_apply_cannot_commit_without_final_content_verification(
 ) -> None:
     eeg = tmp_path / "subject01_run1.fif"
     eeg.write_bytes(b"reviewed EEG")
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
     command = _replacement_command(service, eeg)
     with monkeypatch.context() as patcher:
         patcher.setattr(
@@ -1245,15 +1184,10 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
         candidate_id=candidate_id,
         confirmed=True,
     )
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=preparation_ready,
-        release=release_preparation,
-        name="apply-interpretation-content-rehash",
-    ) as results:
+    with _paused_import(service, command, preparation_ready, release_preparation) as (
+        _operation,
+        results,
+    ):
         eeg_path.write_bytes(rewritten_bytes)
         os.utime(
             eeg_path,
@@ -1262,7 +1196,6 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
         assert eeg_path.stat().st_size == initial_stat.st_size
         assert eeg_path.stat().st_mtime_ns == initial_stat.st_mtime_ns
 
-    assert len(results) == 1
     rejected = results[0]
     assert rejected.failed
     assert rejected.error_type is ErrorType.PRECONDITION

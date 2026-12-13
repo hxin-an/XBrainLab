@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from PyQt6.QtWidgets import QGroupBox, QLabel, QMainWindow, QPushButton
 
+from tests.unit.backend.application.application_test_support import _positive_epoch_data
 from XBrainLab.backend.application import (
     ChangedState,
     CommandName,
@@ -27,14 +28,12 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRow,
 )
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.application.owned_work import OwnedWorkRegistry
 from XBrainLab.backend.application.resource_guard import (
     RISK_BLOCKING,
     RISK_SAFE,
     RISK_UNKNOWN,
     RISK_WARNING,
     ResourcePreflightResult,
-    TrainingResourcePreviewContext,
     TrainingResourcePreviewReceipt,
     TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
@@ -46,9 +45,6 @@ from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationField,
     TrainingRecommendationValues,
     TrainingSettingProvenance,
-)
-from XBrainLab.backend.application.training_resource_preview_coordinator import (
-    TrainingResourcePreviewCoordinator,
 )
 from XBrainLab.backend.application.training_submission import (
     _HostConfigureTrainingCommand,
@@ -71,6 +67,7 @@ from XBrainLab.ui.application_capabilities import (
     get_dataset_split_dialog_binding,
 )
 from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.panels.training import sidebar as sidebar_module
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 from XBrainLab.ui.styles.stylesheets import Stylesheets
@@ -156,18 +153,29 @@ def _training_preflight(
     )
 
 
-def _resource_preview_request(
-    request_generation: int,
-) -> TrainingResourcePreviewRequest:
-    return TrainingResourcePreviewRequest(
-        request_generation=request_generation,
-        publication_generation=41,
-        model_name="EEGNet",
-        model_params={},
-        device="cuda:0",
-        batch_size=32,
-        optimizer="Adam",
-    )
+@pytest.fixture
+def preview_runtime():
+    study = Study()
+    study.data_manager.epoch_data = _positive_epoch_data()
+    runtime = get_application_service(study)
+    generation = runtime.get_view_publication().generation
+    drafts = [
+        TrainingResourcePreviewRequest(
+            request_generation=index,
+            publication_generation=generation,
+            model_name="EEGNet",
+            model_params={},
+            device="cuda:0",
+            batch_size=32,
+            optimizer="Adam",
+        )
+        for index in (1, 2, 3)
+    ]
+    try:
+        yield runtime, drafts
+    finally:
+        assert runtime.training_resource_preview.close(timeout=2.0)
+        runtime.close()
 
 
 def _resource_preview_result(
@@ -186,60 +194,27 @@ def _resource_preview_result(
     )
 
 
-def _resource_preview_context() -> TrainingResourcePreviewContext:
-    return TrainingResourcePreviewContext(
-        input_shape=(2, 64),
-        sample_count=8,
-        class_count=2,
-        sampling_frequency=128.0,
-    )
-
-
-class _ResourcePreviewPort:
-    def __init__(self, coordinator: TrainingResourcePreviewCoordinator) -> None:
-        self.coordinator = coordinator
-
-    def begin_training_resource_preview(
-        self,
-        request: TrainingResourcePreviewRequest,
-    ):
-        return self.coordinator.submit(request, _resource_preview_context())
-
-    def training_resource_preview_background_work_snapshot(self):
-        return self.coordinator.background_work_snapshot()
-
-    def begin_training_resource_preview_shutdown(self) -> None:
-        self.coordinator.begin_close()
-
-    def cancel_training_resource_preview_shutdown(self) -> bool:
-        return self.coordinator.cancel_close()
-
-
 def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
     sidebar,
     qtbot,
+    preview_runtime,
+    monkeypatch,
 ):
     first_started = threading.Event()
     release_first = threading.Event()
     requests: list[TrainingResourcePreviewRequest] = []
 
-    def get_preview(
-        request: TrainingResourcePreviewRequest,
-    ) -> TrainingResourcePreviewResult:
+    def get_preview(request, _context):
         requests.append(request)
         if len(requests) == 1:
             first_started.set()
             assert release_first.wait(timeout=2.0)
         return _resource_preview_result(request)
 
-    coordinator = TrainingResourcePreviewCoordinator(
-        estimate=lambda request, _context: get_preview(request),
-        generation_is_current=lambda _generation: True,
-        registry=OwnedWorkRegistry(),
-    )
-    sidebar.panel._query_port = _ResourcePreviewPort(coordinator)
+    runtime, drafts = preview_runtime
+    monkeypatch.setattr(sidebar.panel, "_query_port", runtime)
+    monkeypatch.setattr(runtime.training_commands, "get_resource_preview", get_preview)
     delivered: list[list[TrainingResourcePreviewResult]] = [[], [], []]
-    drafts = [_resource_preview_request(generation) for generation in (1, 2, 3)]
 
     try:
         assert sidebar._dispatch_training_resource_preview(
@@ -263,45 +238,43 @@ def test_training_resource_preview_is_single_flight_and_delivers_only_latest(
         assert delivered[2][0].request_generation == 3
     finally:
         release_first.set()
-        assert coordinator.close(timeout=2.0)
 
 
 def test_failed_resource_preview_replacement_drops_completed_older_draft(
-    sidebar, qtbot
+    sidebar,
+    qtbot,
+    preview_runtime,
+    monkeypatch,
 ):
-    coordinator = TrainingResourcePreviewCoordinator(
-        estimate=lambda request, _context: _resource_preview_result(request),
-        generation_is_current=lambda _generation: True,
-        registry=OwnedWorkRegistry(),
+    port, drafts = preview_runtime
+    monkeypatch.setattr(sidebar.panel, "_query_port", port)
+    monkeypatch.setattr(
+        port.training_commands,
+        "get_resource_preview",
+        lambda request, _context: _resource_preview_result(request),
     )
-    port = _ResourcePreviewPort(coordinator)
-    sidebar.panel._query_port = port
+    coordinator = port.training_resource_preview
     delivered = []
-    try:
-        assert sidebar._dispatch_training_resource_preview(
-            _resource_preview_request(1), delivered.append
+    assert sidebar._dispatch_training_resource_preview(drafts[0], delivered.append)
+    with patch.object(
+        port, "begin_training_resource_preview", side_effect=RuntimeError
+    ):
+        assert not sidebar._dispatch_training_resource_preview(
+            drafts[1], delivered.append
         )
-        with patch.object(
-            port, "begin_training_resource_preview", side_effect=RuntimeError
-        ):
-            assert not sidebar._dispatch_training_resource_preview(
-                _resource_preview_request(2), delivered.append
-            )
-        qtbot.waitUntil(lambda: bool(coordinator.background_work_snapshot()["idle"]))
-        assert not sidebar._training_resource_preview_timer.isActive()
-        # A timeout already queued before the failed submission must be harmless.
-        sidebar._poll_training_resource_preview()
-        assert delivered == []
-        assert sidebar._dispatch_training_resource_preview(
-            _resource_preview_request(3), delivered.append
-        )
-        qtbot.waitUntil(lambda: bool(delivered))
-        assert [result.request_generation for result in delivered] == [3]
-    finally:
-        assert coordinator.close(timeout=2.0)
+    qtbot.waitUntil(lambda: bool(coordinator.background_work_snapshot()["idle"]))
+    assert not sidebar._training_resource_preview_timer.isActive()
+    # A timeout already queued before the failed submission must be harmless.
+    sidebar._poll_training_resource_preview()
+    assert delivered == []
+    assert sidebar._dispatch_training_resource_preview(drafts[2], delivered.append)
+    qtbot.waitUntil(lambda: bool(delivered))
+    assert [result.request_generation for result in delivered] == [3]
 
 
-def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
+def test_panel_close_abandons_preview_without_waiting_or_late_delivery(
+    qtbot, preview_runtime, monkeypatch
+):
     panel = QMainWindow()
     cast(Any, panel).main_window = None
     qtbot.addWidget(panel)
@@ -310,9 +283,7 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
     release_worker = threading.Event()
     worker_finished = threading.Event()
 
-    def get_preview(
-        request: TrainingResourcePreviewRequest,
-    ) -> TrainingResourcePreviewResult:
+    def get_preview(request, _context):
         worker_started.set()
         try:
             assert release_worker.wait(timeout=2.0)
@@ -320,19 +291,17 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
         finally:
             worker_finished.set()
 
-    coordinator = TrainingResourcePreviewCoordinator(
-        estimate=lambda request, _context: get_preview(request),
-        generation_is_current=lambda _generation: True,
-        registry=OwnedWorkRegistry(),
-    )
-    cast(Any, panel)._query_port = _ResourcePreviewPort(coordinator)
+    runtime, drafts = preview_runtime
+    coordinator = runtime.training_resource_preview
+    monkeypatch.setattr(runtime.training_commands, "get_resource_preview", get_preview)
+    cast(Any, panel)._query_port = runtime
     sidebar = TrainingSidebar(panel, parent=None)
     qtbot.addWidget(sidebar)
     delivered: list[TrainingResourcePreviewResult] = []
 
     try:
         assert sidebar._dispatch_training_resource_preview(
-            _resource_preview_request(1),
+            drafts[0],
             delivered.append,
         )
         qtbot.waitUntil(worker_started.is_set, timeout=1000)
@@ -345,7 +314,7 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
         assert worker.is_alive() is True
         assert (
             sidebar._dispatch_training_resource_preview(
-                _resource_preview_request(2),
+                drafts[1],
                 delivered.append,
             )
             is False
@@ -364,14 +333,13 @@ def test_panel_close_abandons_preview_without_waiting_or_late_delivery(qtbot):
         sidebar._cancel_training_resource_preview_shutdown()
         retried: list[TrainingResourcePreviewResult] = []
         assert sidebar._dispatch_training_resource_preview(
-            _resource_preview_request(2),
+            drafts[1],
             retried.append,
         )
         qtbot.waitUntil(lambda: len(retried) == 1, timeout=1000)
         assert retried[0].request_generation == 2
     finally:
         release_worker.set()
-        assert coordinator.close(timeout=2.0)
 
 
 def test_configure_training_command_preserves_catalog_model_id() -> None:
@@ -446,8 +414,9 @@ def test_training_settings_snapshot_uses_the_current_reviewed_class_map(sidebar)
                 "class_map_fingerprint": "stale",
             },
         ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
+        patch.object(
+            sidebar_module,
+            "get_application_view_publication",
             return_value=publication,
         ),
     ):
@@ -473,8 +442,9 @@ def _split_preview_settings(sidebar, *, saved, active_count):
     )
     with (
         patch.object(sidebar, "_training_option_snapshot", return_value={}),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
+        patch.object(
+            sidebar_module,
+            "get_application_view_publication",
             return_value=publication,
         ),
     ):
@@ -528,8 +498,9 @@ def test_model_selection_receives_typed_training_query_port(sidebar):
     query_port = MagicMock()
     sidebar.panel._query_port = query_port
 
-    with patch(
-        "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog",
+    with patch.object(
+        sidebar_module,
+        "ModelSelectionDialog",
     ) as dialog:
         dialog.return_value.exec.return_value = False
         outcome = sidebar._collect_model_selection(None)
@@ -580,7 +551,7 @@ def test_execution_section_does_not_show_persistent_resource_status(sidebar, qtb
 
 def test_on_start_clicked(sidebar):
     # A missing typed review context must fail closed.
-    with patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning:
+    with patch.object(sidebar_module, "show_warning") as warning:
         sidebar.start_training_ui_action()
     warning.assert_called_once()
     assert warning.call_args.args[1] == "Training Not Ready"
@@ -591,17 +562,18 @@ def _training_result(
     preflight: ResourcePreflightResult | None = None,
     error_type: ErrorType | None = None,
 ) -> CommandResult:
+    diagnostics = {
+        "resource_preflight": preflight.to_diagnostics()
+        if preflight is not None
+        else {}
+    }
     if error_type is None:
         return CommandResult.success_result(
             command_name="train",
             message="Training started.",
             state=None,
             changed_state=ChangedState(training_changed=True),
-            diagnostics={
-                "resource_preflight": (
-                    preflight.to_diagnostics() if preflight is not None else {}
-                )
-            },
+            diagnostics=diagnostics,
         )
     return CommandResult.failure_result(
         command_name="train",
@@ -610,11 +582,7 @@ def _training_result(
         changed_state=ChangedState(),
         error_type=error_type,
         recoverable=True,
-        diagnostics={
-            "resource_preflight": (
-                preflight.to_diagnostics() if preflight is not None else {}
-            )
-        },
+        diagnostics=diagnostics,
     )
 
 
@@ -622,10 +590,13 @@ def _training_result(
 def train_dispatch(sidebar):
     with (
         patch.object(
-            sidebar, "_command_review_context", return_value=_enabled_training_review()
+            sidebar_module,
+            "get_command_review_context",
+            return_value=_enabled_review(CommandName.TRAIN, 61),
         ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
+        patch.object(
+            sidebar_module,
+            "execute_application_command_async",
             autospec=True,
             return_value=True,
         ) as dispatch,
@@ -645,13 +616,18 @@ def _deliver_start_ack(sidebar):
     )
 
 
-def _enabled_training_review(generation: int = 1) -> CommandReviewContext:
-    """A typed review boundary for action tests."""
+def _enabled_review(command: CommandName, generation: int) -> CommandReviewContext:
     return CommandReviewContext(
-        capability=CommandCapability(
-            command_name=CommandName.TRAIN.value, enabled=True
-        ),
+        capability=CommandCapability(command.value, enabled=True),
         publication_generation=generation,
+    )
+
+
+def _settings_review(generation):
+    return patch.object(
+        sidebar_module,
+        "get_command_review_context",
+        return_value=_enabled_review(CommandName.CONFIGURE_TRAINING, generation),
     )
 
 
@@ -749,119 +725,68 @@ def test_train_ack_only_reports_started_for_nonterminal_publication(
     check_ready.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "with_details", [True, False], ids=["detailed", "no-option-snapshot"]
+)
 def test_start_training_warning_is_confirmed_on_gui_then_redispatched(
-    sidebar, train_dispatch
+    sidebar, train_dispatch, with_details, monkeypatch
 ):
-    receipt = "training-receipt-1"
-    warning = _training_preflight(
-        vram_risk=RISK_WARNING,
-        confirmation_token=receipt,
-    )
-    warning = ResourcePreflightResult(
-        issues=warning.issues,
-        warnings=warning.warnings,
-        diagnostics={
-            **warning.diagnostics,
-            "model_name": "EEGNet",
-            "training_batch_size": 256,
-        },
-    )
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-            return_value=True,
-        ) as question,
-    ):
+    receipt = "training-receipt-1" if with_details else "training-receipt-2"
+    warning = _training_preflight(vram_risk=RISK_WARNING, confirmation_token=receipt)
+    if with_details:
+        warning = replace(
+            warning,
+            diagnostics={
+                **warning.diagnostics,
+                "model_name": "EEGNet",
+                "training_batch_size": 256,
+            },
+        )
+    else:
+        monkeypatch.setattr(
+            sidebar, "_training_option_snapshot", lambda *args, **kwargs: {}
+        )
+    with patch.object(
+        sidebar_module, "ask_confirmation", return_value=True
+    ) as question:
         sidebar.start_training_ui_action()
         _deliver_training_result(
             train_dispatch[0],
             _training_result(
-                preflight=warning,
-                error_type=ErrorType.CONFIRMATION_REQUIRED,
+                preflight=warning, error_type=ErrorType.CONFIRMATION_REQUIRED
             ),
         )
 
-    assert len(train_dispatch) == 2
+    question.assert_called_once()
+    assert [
+        item.kwargs["expected_publication_generation"] for item in train_dispatch
+    ] == [61, 61]
     assert train_dispatch[1].args[1].resource_preflight_confirmed is True
     assert train_dispatch[1].args[1].resource_preflight_token == receipt
-    message = question.call_args.kwargs["message"]
-    assert "Model: EEGNet" in message
-    assert "Batch size: 256" in message
-    assert "Estimated VRAM required: 7.0 GB" in message
-    assert "Available VRAM: 8.0 GB" in message
-
-
-def test_start_training_confirmation_keeps_the_reviewed_publication_generation(
-    sidebar,
-):
-    calls: list[dict[str, Any]] = []
-    callbacks = []
-
-    def _dispatch(_context, _command, *, on_result, **kwargs):
-        calls.append(kwargs)
-        callbacks.append(on_result)
-        return True
-
-    capability = CommandCapability(command_name="train", enabled=True)
-    receipt = "training-receipt-2"
-    warning = _training_preflight(
-        vram_risk=RISK_WARNING,
-        confirmation_token=receipt,
-    )
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=capability,
-                publication_generation=61,
-            ),
-        ),
-        patch.object(sidebar, "_training_option_snapshot", return_value={}),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
-            side_effect=_dispatch,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-            return_value=True,
-        ),
-    ):
-        sidebar.start_training_ui_action()
-        callbacks[0](
-            _training_result(
-                preflight=warning,
-                error_type=ErrorType.CONFIRMATION_REQUIRED,
-            )
-        )
-
-    assert [call["expected_publication_generation"] for call in calls] == [61, 61]
+    if with_details:
+        message = question.call_args.kwargs["message"]
+        assert "Model: EEGNet" in message
+        assert "Batch size: 256" in message
+        assert "Estimated VRAM required: 7.0 GB" in message
+        assert "Available VRAM: 8.0 GB" in message
 
 
 def test_training_settings_bind_snapshot_and_apply_to_one_reviewed_generation(
     selected_option,
     sidebar,
 ):
-    capability = CommandCapability(
-        command_name="configure_training",
-        enabled=True,
-    )
     query_result = SimpleNamespace(
         failed=False,
         diagnostics={"state": {"training": {"training_option": {}}}},
     )
     save_result = SimpleNamespace(failed=False, message="saved")
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=capability,
-                publication_generation=71,
-            ),
-        ),
+        _settings_review(71),
         patch.object(sidebar, "_training_option_snapshot", return_value={}),
-        patch("XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog") as dialog,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+        patch.object(sidebar_module, "TrainingSettingDialog") as dialog,
+        patch.object(
+            sidebar_module,
+            "execute_application_command",
             side_effect=[query_result, save_result],
         ) as execute,
     ):
@@ -937,24 +862,13 @@ def test_training_setting_prefills_backend_recommendation_then_explicit_proposal
         return dialog.result()
 
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=CommandCapability(
-                    command_name="configure_training",
-                    enabled=True,
-                ),
-                publication_generation=71,
-            ),
-        ),
+        _settings_review(71),
         patch(
             "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
             new=_capture_visible_fields,
         ),
         patch.object(
-            sidebar,
-            "_apply_training_configuration",
-            return_value=completed,
+            sidebar, "_apply_training_configuration", return_value=completed
         ) as apply_configuration,
     ):
         outcome = sidebar.training_setting(
@@ -1000,17 +914,8 @@ def test_training_setting_recommendation_unavailable_still_opens_dialog(sidebar)
     sidebar.panel._query_port = query_port
 
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=CommandCapability(
-                    command_name="configure_training",
-                    enabled=True,
-                ),
-                publication_generation=72,
-            ),
-        ),
-        patch("XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog") as dialog,
+        _settings_review(72),
+        patch.object(sidebar_module, "TrainingSettingDialog") as dialog,
     ):
         dialog.return_value.exec.return_value = False
         outcome = sidebar.training_setting()
@@ -1123,27 +1028,14 @@ def test_configure_training_previews_selected_model_recommendation_before_commit
         return completed
 
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=CommandCapability(
-                    command_name="configure_training",
-                    enabled=True,
-                ),
-                publication_generation=73,
-            ),
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-        ) as model_dialog,
+        _settings_review(73),
+        patch.object(sidebar_module, "ModelSelectionDialog") as model_dialog,
         patch(
             "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
             new=_capture_visible_fields,
         ),
         patch.object(
-            sidebar,
-            "_apply_training_configuration",
-            side_effect=_commit,
+            sidebar, "_apply_training_configuration", side_effect=_commit
         ) as apply_configuration,
     ):
         model_dialog.return_value.exec.return_value = True
@@ -1206,19 +1098,9 @@ def test_training_dialog_queries_keep_one_model_and_publication_draft(
         return False
 
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=CommandReviewContext(
-                capability=CommandCapability(
-                    command_name="configure_training", enabled=True
-                ),
-                publication_generation=73,
-            ),
-        ),
+        _settings_review(73),
         patch.object(sidebar, "_application_publication", return_value=publication),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-        ) as model_dialog,
+        patch.object(sidebar_module, "ModelSelectionDialog") as model_dialog,
         patch(
             "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog.exec",
             new=inspect_dialog,
@@ -1270,11 +1152,8 @@ def test_start_training_blocking_result_opens_adjust_settings_without_retry(
 def test_start_training_warning_without_receipt_fails_closed(sidebar, train_dispatch):
     warning = _training_preflight(vram_risk=RISK_WARNING)
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-            return_value=True,
-        ),
-        patch("XBrainLab.ui.panels.training.sidebar.show_error") as critical,
+        patch.object(sidebar_module, "ask_confirmation", return_value=True),
+        patch.object(sidebar_module, "show_error") as critical,
     ):
         sidebar.start_training_ui_action()
         _deliver_training_result(
@@ -1293,9 +1172,8 @@ def test_start_training_warning_without_receipt_fails_closed(sidebar, train_disp
 def test_start_training_unknown_retries_once_before_prompt(sidebar, train_dispatch):
     unknown = _training_preflight(vram_risk=RISK_UNKNOWN)
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
-            return_value=False,
+        patch.object(
+            sidebar_module, "ask_confirmation", return_value=False
         ) as question,
     ):
         sidebar.start_training_ui_action()
@@ -1315,7 +1193,7 @@ def test_start_training_async_failure_uses_existing_error_surface(
     sidebar, train_dispatch
 ):
     with (
-        patch("XBrainLab.ui.panels.training.sidebar.show_error") as critical,
+        patch.object(sidebar_module, "show_error") as critical,
     ):
         sidebar.start_training_ui_action()
         _deliver_training_result(
@@ -1327,7 +1205,7 @@ def test_start_training_async_failure_uses_existing_error_surface(
 
 
 def test_stop_training(sidebar):
-    with patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning:
+    with patch.object(sidebar_module, "show_warning") as warning:
         sidebar.stop_training()
     warning.assert_called_once()
     assert warning.call_args.args[1] == "Stop Training Blocked"
@@ -1476,20 +1354,24 @@ def test_training_configuration_fails_before_dialog_without_product_review(
     review_context,
 ):
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
+        patch.object(
+            sidebar_module,
+            "get_command_review_context",
             return_value=review_context,
         ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog",
+        patch.object(
+            sidebar_module,
+            "ModelSelectionDialog",
         ) as model_dialog,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog",
+        patch.object(
+            sidebar_module,
+            "TrainingSettingDialog",
         ) as settings_dialog,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+        patch.object(
+            sidebar_module,
+            "execute_application_command",
         ) as execute,
-        patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        patch.object(sidebar_module, "show_warning") as warning,
     ):
         outcome = getattr(sidebar, action_name)()
 
@@ -1500,56 +1382,34 @@ def test_training_configuration_fails_before_dialog_without_product_review(
     warning.assert_called_once()
 
 
-def test_start_training_fails_before_dispatch_when_product_review_disappears(
-    sidebar,
+@pytest.mark.parametrize(
+    ("action", "command", "missing"),
+    [
+        ("start_training_ui_action", CommandName.TRAIN, "get_command_review_context"),
+        (
+            "clear_history",
+            CommandName.CLEAR_TRAINING_HISTORY,
+            "get_application_view_publication",
+        ),
+    ],
+)
+def test_missing_review_blocks_even_an_enabled_action(
+    sidebar, action, command, missing
 ):
-    enabled = CommandCapability(command_name="train", enabled=True)
-
+    enabled = CommandCapability(command.value, True)
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            return_value=enabled,
-        ),
+        patch.object(sidebar_module, missing, return_value=None),
+        patch.object(sidebar_module, "get_command_capability", return_value=enabled),
         patch.object(sidebar, "_dispatch_start_training") as dispatch,
-        patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        patch.object(sidebar_module, "ask_confirmation") as question,
+        patch.object(sidebar_module, "show_warning") as warning,
+        patch.object(sidebar_module, "execute_application_command") as execute,
     ):
-        sidebar.start_training_ui_action()
-
-    dispatch.assert_not_called()
-    warning.assert_called_once()
-
-
-def test_clear_history_fails_before_confirmation_when_publication_disappears(
-    sidebar,
-):
-    enabled = CommandCapability(
-        command_name=CommandName.CLEAR_TRAINING_HISTORY.value,
-        enabled=True,
-    )
-
-    with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
-            return_value=None,
-        ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_command_capability",
-            return_value=enabled,
-        ),
-        patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as question,
-        patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command",
-        ) as execute,
-    ):
-        sidebar.clear_history()
+        getattr(sidebar, action)()
 
     question.assert_not_called()
     execute.assert_not_called()
+    dispatch.assert_not_called()
     warning.assert_called_once()
 
 
@@ -1627,20 +1487,21 @@ def test_dataset_split_dialog_binding_uses_typed_runtime_callbacks():
     assert runtime.cancelled_request_ids == ["preview-91"]
 
 
+def _split_publication(generation):
+    command = CommandName.CONFIGURE_DATASET_SPLIT
+    return SimpleNamespace(
+        generation=generation,
+        effective_capabilities={command: CommandCapability(command.value, True)},
+    )
+
+
 def test_split_data_passes_typed_detached_binding_to_dialog(
     sidebar,
 ):
     from PyQt6.QtWidgets import QDialog
 
     generation = 92
-    capability = CommandCapability(
-        command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-        enabled=True,
-    )
-    publication = SimpleNamespace(
-        generation=generation,
-        effective_capabilities={CommandName.CONFIGURE_DATASET_SPLIT: capability},
-    )
+    publication = _split_publication(generation)
     split_context = DatasetSplitContext(
         epoch_available=True,
         subject_count=2,
@@ -1683,16 +1544,19 @@ def test_split_data_passes_typed_detached_binding_to_dialog(
     }
 
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_application_view_publication",
+        patch.object(
+            sidebar_module,
+            "get_application_view_publication",
             return_value=publication,
         ),
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",
+        patch.object(
+            sidebar_module,
+            "get_dataset_split_dialog_binding",
             return_value=binding,
         ) as get_binding,
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.DataSplittingDialog",
+        patch.object(
+            sidebar_module,
+            "DataSplittingDialog",
         ) as dialog,
     ):
         dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
@@ -1791,16 +1655,9 @@ def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification
     from PyQt6.QtWidgets import QDialog
 
     generation = 94
-    capability = CommandCapability(
-        command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-        enabled=True,
-    )
-    publication = SimpleNamespace(
-        generation=generation,
-        effective_capabilities={CommandName.CONFIGURE_DATASET_SPLIT: capability},
-        state=SimpleNamespace(
-            dataset=SimpleNamespace(split_specification=saved_payload),
-        ),
+    publication = _split_publication(generation)
+    publication.state = SimpleNamespace(
+        dataset=SimpleNamespace(split_specification=saved_payload)
     )
     binding = DatasetSplitDialogBinding(
         split_context=DatasetSplitContext(epoch_available=True, trial_count=12),
@@ -1812,8 +1669,8 @@ def test_split_data_warns_and_allows_reconfigure_for_invalid_saved_specification
     with (
         patch.object(sidebar, "_application_publication", return_value=publication),
         patch.object(sidebar, "_data_splitting_dialog_context", return_value=binding),
-        patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-        patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        patch.object(sidebar_module, "DataSplittingDialog") as dialog,
+        patch.object(sidebar_module, "show_warning") as warning,
     ):
         dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
         outcome = sidebar.split_data()
@@ -1831,14 +1688,7 @@ def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar
     from PyQt6.QtWidgets import QDialog
 
     generation = 93
-    capability = CommandCapability(
-        command_name=CommandName.CONFIGURE_DATASET_SPLIT.value,
-        enabled=True,
-    )
-    publication = SimpleNamespace(
-        generation=generation,
-        effective_capabilities={CommandName.CONFIGURE_DATASET_SPLIT: capability},
-    )
+    publication = _split_publication(generation)
     specification = DatasetSplitSpecification.from_payload(
         {
             "train_type": "Individual",
@@ -1881,7 +1731,7 @@ def test_split_confirmation_keeps_model_and_training_settings_responsive(sidebar
     with (
         patch.object(sidebar, "_application_publication", return_value=publication),
         patch.object(sidebar, "_data_splitting_dialog_context", return_value=binding),
-        patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
+        patch.object(sidebar_module, "DataSplittingDialog") as dialog,
         patch.object(sidebar, "_execute_action_async", side_effect=dispatch),
     ):
         dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
@@ -1903,11 +1753,12 @@ def test_data_splitting_context_fails_closed_when_product_binding_disappears(
     sidebar,
 ):
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",
+        patch.object(
+            sidebar_module,
+            "get_dataset_split_dialog_binding",
             return_value=None,
         ) as get_binding,
-        patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        patch.object(sidebar_module, "show_warning") as warning,
     ):
         context = sidebar._data_splitting_dialog_context(
             expected_publication_generation=91,
@@ -1930,8 +1781,6 @@ def test_data_splitting_context_fails_closed_when_product_binding_disappears(
 
 
 def test_data_splitting_context_stale_publication_requires_review(sidebar):
-    from XBrainLab.backend.application import PreconditionError
-
     error = PreconditionError(
         "The application data changed before dataset splitting could begin.",
         diagnostics={
@@ -1941,11 +1790,10 @@ def test_data_splitting_context_stale_publication_requires_review(sidebar):
     )
 
     with (
-        patch(
-            "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",
-            side_effect=error,
+        patch.object(
+            sidebar_module, "get_dataset_split_dialog_binding", side_effect=error
         ),
-        patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+        patch.object(sidebar_module, "show_warning") as warning,
     ):
         binding = sidebar._data_splitting_dialog_context(
             expected_publication_generation=92,

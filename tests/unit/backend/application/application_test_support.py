@@ -24,6 +24,7 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
 from XBrainLab.backend.dataset.recording import Raw
+from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
 from XBrainLab.backend.training.trainer import Trainer
@@ -91,6 +92,31 @@ def _use_test_raw_factory(
     load_mock = MagicMock(side_effect=load)
     service.dataset._read_recording = load_mock
     return load_mock
+
+
+def _recording_service(loaded: Raw | dict[str, Raw] | None = None):
+    """Use a real fresh study and observe only the detached recording read."""
+    service = ApplicationService(Study())
+    return service, _use_test_raw_factory(service, loaded)
+
+
+def _validated_candidate(service: ApplicationService, **choices: Any) -> str:
+    preview = service.execute(PreviewInterpretationCommand(choices=choices))
+    assert preview.ok
+    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
+    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    return candidate_id
+
+
+def _review_replacement(
+    service: ApplicationService, eeg_path: Path, *others: Path
+) -> str:
+    assert service.execute(ScanSourceCommand(source_path=str(eeg_path.parent))).ok
+    return _validated_candidate(
+        service,
+        selected_eeg_files=[str(path) for path in (eeg_path, *others)],
+        skip_labels=True,
+    )
 
 
 def _valid_model_holder() -> ModelHolder:

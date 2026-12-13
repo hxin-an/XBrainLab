@@ -12,6 +12,7 @@ import pytest
 from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
     _raw_mock,
+    _recording_service,
     _review_rest_recording,
     _use_test_raw_factory,
 )
@@ -116,8 +117,7 @@ def test_data_interpretation_unresolved_sequence_target_cannot_be_confirmed(tmp_
     source_dir, eeg_path = _source(tmp_path, "gdf_with_external_labels")
     label_path = source_dir / "A01T.mat"
     label_path.write_bytes(b"not loaded during scan")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
 
     scan = service.execute(ScanSourceCommand(source_path=str(source_dir)))
     preview = service.execute(PreviewInterpretationCommand())
@@ -187,8 +187,7 @@ def test_data_interpretation_review_command_scans_previews_and_validates(tmp_pat
 def test_data_interpretation_choices_flow_into_recipe(tmp_path):
     source_dir, _eeg_path = _source(tmp_path, "reviewed_source", "subject01_run1.fif")
     recipe_path = tmp_path / "reviewed_recipe.json"
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     preview = service.execute(
@@ -231,8 +230,7 @@ def test_data_interpretation_choices_flow_into_recipe(tmp_path):
 
 def test_safe_data_interpretation_cannot_be_applied_twice(tmp_path):
     _source_dir, eeg_path = _source(tmp_path, "safe_source", "subject01_run1.fif")
-    service = ApplicationService(Study())
-    load_raw = _use_test_raw_factory(service)
+    service, load_raw = _recording_service()
 
     validation = _review_rest_recording(service, eeg_path)
     first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -255,8 +253,7 @@ def test_safe_recipe_reload_replaces_the_applied_candidate_in_same_service(tmp_p
         tmp_path, "safe_reload_source", "subject01_run1.fif"
     )
     recipe_path = tmp_path / "safe_reload_recipe.json"
-    service = ApplicationService(Study())
-    load_raw = _use_test_raw_factory(service)
+    service, load_raw = _recording_service()
 
     _review_rest_recording(service, eeg_path)
     first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
@@ -390,9 +387,8 @@ def test_data_interpretation_label_carrier_choices_flow_into_recipe(tmp_path):
         },
     )
     recipe_path = tmp_path / "mat_label_recipe.json"
-    service = ApplicationService(Study())
     raw = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, raw)
+    service, _ = _recording_service(raw)
 
     service.execute(ScanSourceCommand(source_path=str(source_dir)))
     initial_preview = service.execute(PreviewInterpretationCommand())
@@ -444,8 +440,7 @@ def test_data_interpretation_state_snapshot_preserves_import_review_truth(tmp_pa
     source_dir, _eeg_path = _source(tmp_path, "reviewed_state_truth")
     label_path = source_dir / "A01T.mat"
     savemat(label_path, {"classlabel": [1, 2], "cue_onset": [100, 200]})
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
 
     apply_result = _apply_preview(
         service, source_dir, _sample_preview(label_path, role="class labels")
@@ -544,12 +539,21 @@ def test_data_interpretation_scan_reports_format_capability_boundaries(tmp_path)
     }
 
 
+def _assert_annotations(raw, onsets, durations, names):
+    mne_raw = raw.get_mne()
+    assert mne_raw is not None
+    annotations = mne_raw.annotations
+    assert annotations is not None
+    np.testing.assert_allclose(annotations.onset, onsets)
+    np.testing.assert_allclose(annotations.duration, durations)
+    assert list(annotations.description) == names
+
+
 def _check_timestamp_import(
     eeg_path, label_path, *, sfreq, placement, samples, onsets, duration
 ):
-    service = ApplicationService(Study())
     raw = _minimal_raw(eeg_path, sfreq=sfreq)
-    _use_test_raw_factory(service, raw)
+    service, _ = _recording_service(raw)
     choices = {
         "label_carrier_choices": {
             str(label_path): {
@@ -572,13 +576,7 @@ def _check_timestamp_import(
         np.array([[samples[0], 0, 1], [samples[1], 0, 2]]),
     )
     assert event_id == {"left hand": 1, "right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, onsets)
-    np.testing.assert_allclose(annotations.duration, [duration, duration])
-    assert list(annotations.description) == ["left hand", "right hand"]
+    _assert_annotations(raw, onsets, [duration, duration], ["left hand", "right hand"])
     assert raw.is_labels_imported() is True
     assert apply_result.state.interpretation.label_import_count == 1
     assert apply_result.state.interpretation.label_imports[0]["mode"] == "timestamp"
@@ -670,8 +668,7 @@ def test_sequence_import_pairs_only_selected_trial_codes(
         savemat(
             path, {"classlabel": np.array([1, 2, 1, 2] if carrier == "mat" else [1, 2])}
         )
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service, _raw_with_event_codes(eeg_path, codes))
+    service, _ = _recording_service(_raw_with_event_codes(eeg_path, codes))
     result = _apply_preview(service, source_dir, _sequence_preview(path))
     assert result.ok is True
     assert result.diagnostics["label_apply"]["status"] == "applied"
@@ -708,8 +705,7 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
             "value_decisions": class_value_decisions({side: f"{side} hand"}),
         }
         recordings[str(eeg)] = _minimal_raw(eeg)
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service, recordings)
+    service, _ = _recording_service(recordings)
     preview = PreviewInterpretationCommand(choices={"label_carrier_choices": choices})
     result = _apply_preview(service, source_dir, preview)
     assert result.ok is True
@@ -729,8 +725,7 @@ def test_apply_interpretation_applies_reviewed_timestamp_label_carriers_by_stem(
 
 
 def _assert_incomplete_pairing(source_dir, preview):
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
+    service, load = _recording_service()
 
     apply_result = _apply_preview(service, source_dir, preview)
 
@@ -795,12 +790,10 @@ def test_apply_interpretation_blocks_mixed_label_placement_modes(
         monkeypatch,
         {"A01T.gdf": {"768": {"count": 2, "description": "768"}}},
     )
-    service = ApplicationService(Study())
     sentinel_raw = _minimal_raw(sentinel_path)
     raw = _raw_with_event_codes(eeg_path, [768, 768])
     second_raw = _minimal_raw(second_eeg_path)
-    load_raw = _use_test_raw_factory(
-        service,
+    service, load_raw = _recording_service(
         {
             str(sentinel_path): sentinel_raw,
             str(eeg_path): raw,
@@ -904,9 +897,8 @@ def test_apply_interpretation_blocks_sequence_label_apply_count_mismatch(
         monkeypatch,
         {"A01T.gdf": {"768": {"count": 2, "description": "768"}}},
     )
-    service = ApplicationService(Study())
     raw = _raw_with_event_codes(eeg_path, [768, 768])
-    _use_test_raw_factory(service, raw)
+    service, _ = _recording_service(raw)
     monkeypatch.setattr(
         "XBrainLab.backend.load_data.label_import.LabelImportService.apply_labels_batch_checked",
         lambda *_args: 0,
@@ -954,9 +946,8 @@ def test_apply_interpretation_applies_reviewed_mat_sample_anchor_label_carrier(
             "cue_duration": np.array([50, 75, 25]),
         },
     )
-    service = ApplicationService(Study())
     raw = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, raw)
+    service, _ = _recording_service(raw)
 
     apply_result = _apply_preview(
         service, source_dir, _sample_preview(label_path, duration_field="cue_duration")
@@ -971,21 +962,30 @@ def test_apply_interpretation_applies_reviewed_mat_sample_anchor_label_carrier(
         np.array([[100, 0, 1], [250, 0, 2], [400, 0, 1]]),
     )
     assert event_id == {"left hand": 1, "right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, [1.0, 2.5, 4.0])
-    np.testing.assert_allclose(annotations.duration, [0.5, 0.75, 0.25])
-    assert list(annotations.description) == [
-        "left hand",
-        "right hand",
-        "left hand",
-    ]
+    _assert_annotations(
+        raw,
+        [1.0, 2.5, 4.0],
+        [0.5, 0.75, 0.25],
+        ["left hand", "right hand", "left hand"],
+    )
     assert apply_result.state.interpretation.label_imports[0]["mode"] == "anchored"
     assert (
         "label_import:anchored:1"
         in apply_result.diagnostics["applied_interpretation"]["recipe_trace"]
+    )
+
+
+def _trial_preview(path, **placement):
+    fields = {
+        "time_model": "seconds",
+        "granularity": "trial",
+        "value_decisions": class_value_decisions(
+            {"left": "Left hand", "right": "Right hand"}
+        ),
+        **placement,
+    }
+    return PreviewInterpretationCommand(
+        choices={"label_carrier_choices": {str(path): fields}}
     )
 
 
@@ -1002,7 +1002,6 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
         encoding="utf-8",
     )
     stub_internal_event_counts(monkeypatch, {"11": 2, "12": 1})
-    service = ApplicationService(Study())
     raw = _minimal_raw(eeg_path)
     raw.set_event(
         np.array([[100, 0, 11], [200, 0, 12], [300, 0, 11]], dtype=np.int32),
@@ -1010,30 +1009,15 @@ def test_apply_interpretation_applies_reviewed_event_code_label_carrier(
     )
     mark_imported = Mock(wraps=raw.set_labels_imported)
     monkeypatch.setattr(raw, "set_labels_imported", mark_imported)
-    _use_test_raw_factory(service, raw)
-
-    apply_result = _apply_preview(
-        service,
-        source_dir,
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "condition",
-                        "anchor": "event_code",
-                        "placement_method": "event_code",
-                        # Event-code placement must not fall into the timestamp path
-                        # when a label table also carries timing-style metadata.
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"left": "Left hand", "right": "Right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+    service, _ = _recording_service(raw)
+    # Timing metadata must not turn event-code placement into timestamp placement.
+    preview = _trial_preview(
+        label_path,
+        label_field="condition",
+        anchor="event_code",
+        placement_method="event_code",
     )
+    apply_result = _apply_preview(service, source_dir, preview)
 
     assert apply_result.ok is True
     assert apply_result.diagnostics["label_apply"]["mode"] == "event_code"
@@ -1057,31 +1041,19 @@ def test_apply_interpretation_honors_interval_end_field(
         "onset\tend\tlabel\n0.1\t0.6\tleft\n1.0\t1.4\tright\n",
         encoding="utf-8",
     )
-    service = ApplicationService(Study())
     raw = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, raw)
+    service, _ = _recording_service(raw)
 
     scan_result = service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "label_carrier_choices": {
-                    str(label_path): {
-                        "label_field": "label",
-                        "anchor": "onset",
-                        "duration_field": "end",
-                        "placement_method": "interval",
-                        "time_model": "seconds",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {"left": "Left hand", "right": "Right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+    preview = _trial_preview(
+        label_path,
+        label_field="label",
+        anchor="onset",
+        duration_field="end",
+        placement_method="interval",
     )
-    service.execute(ValidateInterpretationCommand())
+    assert service.execute(preview).ok
+    assert service.execute(ValidateInterpretationCommand()).ok
     apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
 
     assert scan_result.diagnostics["scan_result"]["source_kind"] == "folder"
@@ -1092,13 +1064,7 @@ def test_apply_interpretation_honors_interval_end_field(
         np.array([[10, 0, 1], [100, 0, 2]]),
     )
     assert event_id == {"Left hand": 1, "Right hand": 2}
-    mne_raw = raw.get_mne()
-    assert mne_raw is not None
-    annotations = mne_raw.annotations
-    assert annotations is not None
-    np.testing.assert_allclose(annotations.onset, [0.1, 1.0])
-    np.testing.assert_allclose(annotations.duration, [0.5, 0.4])
-    assert list(annotations.description) == ["Left hand", "Right hand"]
+    _assert_annotations(raw, [0.1, 1.0], [0.5, 0.4], ["Left hand", "Right hand"])
     epoch_hint = raw.get_runtime_detail("data_interpretation_epoch_hint")
     assert isinstance(epoch_hint, dict)
     assert epoch_hint["source"] == "Loaded label file"
@@ -1124,9 +1090,8 @@ def test_apply_interpretation_records_internal_event_epoch_hint(
 ):
     source_dir, eeg_path = _source(tmp_path, "internal_event_epoch_hint")
     stub_internal_event_counts(monkeypatch, {"769": 72, "770": 72, "768": 288})
-    service = ApplicationService(Study())
     raw = _minimal_raw(eeg_path)
-    _use_test_raw_factory(service, raw)
+    service, _ = _recording_service(raw)
 
     apply_result = _apply_preview(
         service,
@@ -1151,35 +1116,35 @@ def test_apply_interpretation_records_internal_event_epoch_hint(
     }
 
 
+def _sequence_recordings(tmp_path, monkeypatch, folder):
+    source_dir, first = _source(tmp_path, folder)
+    second = source_dir / "B01T.gdf"
+    second.write_bytes(b"not loaded during scan")
+    _patch_internal_events(
+        monkeypatch,
+        {
+            eeg.name: {"768": {"count": 2, "description": "768"}}
+            for eeg in (first, second)
+        },
+    )
+    return first, second
+
+
 def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
     tmp_path,
     monkeypatch,
 ):
     from scipy.io import savemat
 
-    source_dir = tmp_path / "reviewed_mat_sequence_multi"
-    source_dir.mkdir()
-    eeg_1 = source_dir / "A01T.gdf"
-    eeg_2 = source_dir / "B01T.gdf"
-    label_1 = source_dir / "A01T.mat"
-    label_2 = source_dir / "B01T.mat"
-    eeg_1.write_bytes(b"not loaded during scan")
-    eeg_2.write_bytes(b"not loaded during scan")
+    eeg_1, eeg_2 = _sequence_recordings(
+        tmp_path, monkeypatch, "reviewed_mat_sequence_multi"
+    )
+    source_dir = eeg_1.parent
+    label_1, label_2 = eeg_1.with_suffix(".mat"), eeg_2.with_suffix(".mat")
     savemat(label_1, {"classlabel": np.array([1, 2])})
     savemat(label_2, {"classlabel": np.array([2, 1])})
-    _patch_internal_events(
-        monkeypatch,
-        {
-            "A01T.gdf": {"768": {"count": 2, "description": "768"}},
-            "B01T.gdf": {"768": {"count": 2, "description": "768"}},
-        },
-    )
-    service = ApplicationService(Study())
-    raw_1 = _raw_with_event_codes(eeg_1, [768, 768])
-    raw_2 = _raw_with_event_codes(eeg_2, [768, 768])
-    _use_test_raw_factory(
-        service,
-        {str(eeg_1): raw_1, str(eeg_2): raw_2},
+    service, _ = _recording_service(
+        {str(eeg): _raw_with_event_codes(eeg, [768, 768]) for eeg in (eeg_1, eeg_2)}
     )
 
     apply_result = _apply_preview(
@@ -1199,21 +1164,12 @@ def test_apply_interpretation_applies_reviewed_sequence_label_carriers_by_stem(
 def test_apply_blocks_incomplete_sequence_label_pairing(tmp_path, monkeypatch, manual):
     from scipy.io import savemat
 
-    source_dir = tmp_path / "ambiguous_sequence_multi"
-    source_dir.mkdir()
-    eeg_1 = source_dir / "A01T.gdf"
-    eeg_2 = source_dir / "B01T.gdf"
-    labels = source_dir / "labels.mat"
-    eeg_1.write_bytes(b"not loaded during scan")
-    eeg_2.write_bytes(b"not loaded during scan")
-    savemat(labels, {"classlabel": np.array([1, 2] if manual else [1, 2, 1, 2])})
-    _patch_internal_events(
-        monkeypatch,
-        {
-            "A01T.gdf": {"768": {"count": 2, "description": "768"}},
-            "B01T.gdf": {"768": {"count": 2, "description": "768"}},
-        },
+    eeg_1, eeg_2 = _sequence_recordings(
+        tmp_path, monkeypatch, "ambiguous_sequence_multi"
     )
+    source_dir = eeg_1.parent
+    labels = source_dir / "labels.mat"
+    savemat(labels, {"classlabel": np.array([1, 2] if manual else [1, 2, 1, 2])})
     preview = _sequence_preview(labels, target=eeg_1 if manual else None)
     message = _assert_incomplete_pairing(source_dir, preview)
     if manual:
@@ -1224,8 +1180,7 @@ def test_data_interpretation_blocks_sources_without_eeg_files(tmp_path):
     source_dir = tmp_path / "labels_only"
     source_dir.mkdir()
     (source_dir / "labels.csv").write_text("label\n1\n2\n", encoding="utf-8")
-    service = ApplicationService(Study())
-    load_raw = _use_test_raw_factory(service)
+    service, load_raw = _recording_service()
 
     scan = service.execute(ScanSourceCommand(source_path=str(source_dir)))
     preview = service.execute(PreviewInterpretationCommand())
@@ -1245,8 +1200,7 @@ def test_data_interpretation_blocks_sources_without_eeg_files(tmp_path):
 def test_data_interpretation_recipe_save_and_reload_rescans_without_apply(tmp_path):
     source_dir, eeg_path = _source(tmp_path, "simple_source", "subject01_run1.fif")
     recipe_path = tmp_path / "recipe.json"
-    service = ApplicationService(Study())
-    _use_test_raw_factory(service)
+    service, _ = _recording_service()
 
     apply_result = _apply_preview(service, source_dir, PreviewInterpretationCommand())
     save_result = service.execute(
@@ -1258,8 +1212,7 @@ def test_data_interpretation_recipe_save_and_reload_rescans_without_apply(tmp_pa
     assert recipe_path.exists()
     assert save_result.state.interpretation.has_recipe is True
 
-    fresh_service = ApplicationService(Study())
-    fresh_load = _use_test_raw_factory(fresh_service)
+    fresh_service, fresh_load = _recording_service()
     reload_result = fresh_service.execute(
         ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path)),
     )
