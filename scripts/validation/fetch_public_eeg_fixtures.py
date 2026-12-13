@@ -178,12 +178,12 @@ MNE_BIDS_TINY_FILES: tuple[tuple[str, str, int], ...] = (
 )
 
 
-def _bids_downloads(
+def _fixture_downloads(
     dataset: str, base_url: str, files: tuple[tuple[str, str, int], ...]
 ) -> list[FixtureFile]:
     return [
         {
-            "filename": f"{dataset}/{relative_path}",
+            "filename": f"{dataset}/{relative_path}" if dataset else relative_path,
             "url": f"{base_url}/{quote(relative_path, safe='/')}",
             "sha256": sha256,
             "size_bytes": size_bytes,
@@ -192,7 +192,7 @@ def _bids_downloads(
     ]
 
 
-OPENNEURO_P300_FILES: tuple[tuple[str, str, int], ...] = (
+_P300_ROOT_FILES: tuple[tuple[str, str, int], ...] = (
     (
         "README",
         "38453943c3d1564fb4b45ed9e59276684a25d38139f60e30242534960994c1b0",  # pragma: allowlist secret
@@ -218,113 +218,7 @@ OPENNEURO_P300_FILES: tuple[tuple[str, str, int], ...] = (
         "ddfe630b881248dfcd66a90794e39bd8ee6b1391bb9f12755c78b1a46293f92e",  # pragma: allowlist secret
         2983,
     ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_channels.tsv",
-        "2ff571acb0e9f9fe82027fb00bcf3927ff9f6794eeaa978ff4b9580a3b7907be",  # pragma: allowlist secret
-        1152,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_coordsystem.json",
-        "38cbd743cd80f8243716dcfe326138c49c124855551fbed50f935724a5ee71d3",  # pragma: allowlist secret
-        97,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_eeg.json",
-        "e8f1e276ae3c50a5cf2f11251eb11c5166197ca456f5bed56ff72fc4a268ddaa",  # pragma: allowlist secret
-        1377,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_eeg.set",
-        "e07138cd7f7509fe40655691f61df29324f89d40141dae701407fc6cbca8646c",  # pragma: allowlist secret
-        63516912,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_electrodes.tsv",
-        "7159f6f8f95410bfa3653d42985a10cf176400486a4ec8732b42bde7eebe30c0",  # pragma: allowlist secret
-        1717,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_events.json",
-        "1c1447887fded4c86acf66cc6a35326a5b56152c14a47163c111c48fced966c5",  # pragma: allowlist secret
-        1893,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-1_events.tsv",
-        "1851175f4a5f11c604708510ec2843ed57e9d70cdf2147fda5451878fc9b3131",  # pragma: allowlist secret
-        45335,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_channels.tsv",
-        "2ff571acb0e9f9fe82027fb00bcf3927ff9f6794eeaa978ff4b9580a3b7907be",  # pragma: allowlist secret
-        1152,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_coordsystem.json",
-        "38cbd743cd80f8243716dcfe326138c49c124855551fbed50f935724a5ee71d3",  # pragma: allowlist secret
-        97,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_eeg.json",
-        "6d7dae55f96d3f5f643f1a9df944f51fbb9011d0966794136b69bf0025cf6fdf",  # pragma: allowlist secret
-        1377,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_eeg.set",
-        "4a4fd78720ebf0a00b91eba6465162da7d4cfe74c485cef0e838a7a86c963602",  # pragma: allowlist secret
-        63433336,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_electrodes.tsv",
-        "7159f6f8f95410bfa3653d42985a10cf176400486a4ec8732b42bde7eebe30c0",  # pragma: allowlist secret
-        1717,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_events.json",
-        "1c1447887fded4c86acf66cc6a35326a5b56152c14a47163c111c48fced966c5",  # pragma: allowlist secret
-        1893,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-2_events.tsv",
-        "58afc85d5fe1e85a19ca8f0115dcc825b35a007668cc3a15518526c583b0631a",  # pragma: allowlist secret
-        45307,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_channels.tsv",
-        "2ff571acb0e9f9fe82027fb00bcf3927ff9f6794eeaa978ff4b9580a3b7907be",  # pragma: allowlist secret
-        1152,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_coordsystem.json",
-        "38cbd743cd80f8243716dcfe326138c49c124855551fbed50f935724a5ee71d3",  # pragma: allowlist secret
-        97,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_eeg.json",
-        "6644b91106926737f5eb63f4b5ce6640c73175ffe686222d3947dba950749aae",  # pragma: allowlist secret
-        1377,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_eeg.set",
-        "0ea43ace2bd0010dadb99c3e50161a981b5ff834a69c895727008a2088915ecb",  # pragma: allowlist secret
-        63349072,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_electrodes.tsv",
-        "7159f6f8f95410bfa3653d42985a10cf176400486a4ec8732b42bde7eebe30c0",  # pragma: allowlist secret
-        1717,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_events.json",
-        "1c1447887fded4c86acf66cc6a35326a5b56152c14a47163c111c48fced966c5",  # pragma: allowlist secret
-        1893,
-    ),
-    (
-        "sub-001/eeg/sub-001_task-P300_run-3_events.tsv",
-        "0bc2d6c2e7334add8d95c472a34e4fab72ea101f81d1580940736a08d1d547ae",  # pragma: allowlist secret
-        45156,
-    ),
 )
-
 
 _P300_SHARED_SIDECARS: tuple[tuple[str, str, int], ...] = (
     (
@@ -350,9 +244,41 @@ _P300_SHARED_SIDECARS: tuple[tuple[str, str, int], ...] = (
 )
 
 # subject, run, eeg.set hash/size, eeg.json hash/size, events.tsv hash/size
-OPENNEURO_P300_MULTISUBJECT_RUNS: tuple[
-    tuple[str, int, str, int, str, int, str, int], ...
-] = (
+_P300Run = tuple[str, int, str, int, str, int, str, int]
+_P300_PRIMARY_RUNS: tuple[_P300Run, ...] = (
+    (
+        "001",
+        1,
+        "e07138cd7f7509fe40655691f61df29324f89d40141dae701407fc6cbca8646c",  # pragma: allowlist secret
+        63516912,
+        "e8f1e276ae3c50a5cf2f11251eb11c5166197ca456f5bed56ff72fc4a268ddaa",  # pragma: allowlist secret
+        1377,
+        "1851175f4a5f11c604708510ec2843ed57e9d70cdf2147fda5451878fc9b3131",  # pragma: allowlist secret
+        45335,
+    ),
+    (
+        "001",
+        2,
+        "4a4fd78720ebf0a00b91eba6465162da7d4cfe74c485cef0e838a7a86c963602",  # pragma: allowlist secret
+        63433336,
+        "6d7dae55f96d3f5f643f1a9df944f51fbb9011d0966794136b69bf0025cf6fdf",  # pragma: allowlist secret
+        1377,
+        "58afc85d5fe1e85a19ca8f0115dcc825b35a007668cc3a15518526c583b0631a",  # pragma: allowlist secret
+        45307,
+    ),
+    (
+        "001",
+        3,
+        "0ea43ace2bd0010dadb99c3e50161a981b5ff834a69c895727008a2088915ecb",  # pragma: allowlist secret
+        63349072,
+        "6644b91106926737f5eb63f4b5ce6640c73175ffe686222d3947dba950749aae",  # pragma: allowlist secret
+        1377,
+        "0bc2d6c2e7334add8d95c472a34e4fab72ea101f81d1580940736a08d1d547ae",  # pragma: allowlist secret
+        45156,
+    ),
+)
+
+OPENNEURO_P300_MULTISUBJECT_RUNS: tuple[_P300Run, ...] = (
     (
         "002",
         1,
@@ -416,154 +342,143 @@ OPENNEURO_P300_MULTISUBJECT_RUNS: tuple[
 )
 
 
-def _openneuro_p300_multisubject_downloads() -> list[FixtureFile]:
-    """Return two extra complete subjects for manual BIDS selector testing."""
-    downloads: list[FixtureFile] = []
+def _p300_files(runs: tuple[_P300Run, ...]) -> tuple[tuple[str, str, int], ...]:
+    """Expand run-specific digests and shared sidecars in pinned manifest order."""
+    files = []
     for (
         subject,
         run,
-        eeg_set_sha256,
-        eeg_set_size,
-        eeg_json_sha256,
-        eeg_json_size,
-        events_tsv_sha256,
-        events_tsv_size,
-    ) in OPENNEURO_P300_MULTISUBJECT_RUNS:
+        eeg,
+        eeg_bytes,
+        metadata,
+        metadata_bytes,
+        events,
+        event_bytes,
+    ) in runs:
         prefix = f"sub-{subject}/eeg/sub-{subject}_task-P300_run-{run}"
-        files = (
-            ("eeg.set", eeg_set_sha256, eeg_set_size),
-            ("eeg.json", eeg_json_sha256, eeg_json_size),
-            ("events.tsv", events_tsv_sha256, events_tsv_size),
+        pins = (
+            ("eeg.set", eeg, eeg_bytes),
+            ("eeg.json", metadata, metadata_bytes),
+            ("events.tsv", events, event_bytes),
             *_P300_SHARED_SIDECARS,
         )
-        downloads.extend(
-            _bids_downloads(
-                OPENNEURO_P300_NAME,
-                OPENNEURO_P300_BASE_URL,
-                tuple(
-                    (f"{prefix}_{suffix}", digest, size)
-                    for suffix, digest, size in files
-                ),
-            )
+        # The original single-subject manifest uses lexical file order.
+        if subject == "001":
+            pins = tuple(sorted(pins))
+        files.extend(
+            (f"{prefix}_{suffix}", digest, size) for suffix, digest, size in pins
         )
-    return downloads
+    return tuple(files)
+
+
+OPENNEURO_P300_FILES = _P300_ROOT_FILES + _p300_files(_P300_PRIMARY_RUNS)
+
+
+def _single_file_group(
+    name: str,
+    description: str,
+    source: str,
+    filename: str,
+    url: str,
+    sha256: str,
+    size_bytes: int,
+) -> FixtureGroup:
+    """The downloaded file is also the sole entrypoint."""
+    return {
+        "name": name,
+        "description": description,
+        "source": source,
+        "entrypoint": filename,
+        "files": [
+            {
+                "filename": filename,
+                "url": url,
+                "sha256": sha256,
+                "size_bytes": size_bytes,
+            }
+        ],
+    }
 
 
 FIXTURE_GROUPS: list[FixtureGroup] = [
-    {
-        "name": "physionet-edf-rest",
-        "description": "PhysioNet EEG Motor Movement/Imagery dataset, EDF, baseline/rest run kept for import-only EDF coverage.",
-        "source": "PhysioNet EEG Motor Movement/Imagery Dataset",
-        "entrypoint": "physionet-eegmmidb-S008R01.edf",
-        "files": [
-            {
-                "filename": "physionet-eegmmidb-S008R01.edf",
-                "url": "https://physionet.org/files/eegmmidb/1.0.0/S008/S008R01.edf?download=",
-                "sha256": "678e47541d9903c300ba7811554ad1f8bfbe2bff086407cb4ff489d2d0e507bc",  # pragma: allowlist secret
-                "size_bytes": 1275936,
-            },
-        ],
-    },
-    {
-        "name": "physionet-edf-motor",
-        "description": "PhysioNet EEG Motor Movement/Imagery dataset, EDF, event-rich motor imagery run for one-epoch smoke.",
-        "source": "PhysioNet EEG Motor Movement/Imagery Dataset",
-        "entrypoint": "physionet-eegmmidb-S008R04.edf",
-        "files": [
-            {
-                "filename": "physionet-eegmmidb-S008R04.edf",
-                "url": "https://physionet.org/files/eegmmidb/1.0.0/S008/S008R04.edf?download=",
-                "sha256": "034a26131e1425e6374a459e5887b1f831f7bfdb101a3658d2cd07620cf2c06b",  # pragma: allowlist secret
-                "size_bytes": 2555616,
-            },
-        ],
-    },
-    {
-        "name": "bbci-gdf",
-        "description": "BCI Competition III dataset IIIb, GDF, motor imagery with non-stationarity.",
-        "source": "BBCI / BCI Competition III dataset IIIb",
-        "entrypoint": "bbci-competition-iii-O3VR.gdf",
-        "files": [
-            {
-                "filename": "bbci-competition-iii-O3VR.gdf",
-                "url": "https://www.bbci.de/competition/download/competition_iii/graz/O3VR.gdf",
-                "sha256": "947636fada6b7ab8d6d9d6e047fb900c0f3fe00d62abe6250ad76d9c5940043e",  # pragma: allowlist secret
-                "size_bytes": 2949728,
-            },
-        ],
-    },
-    {
-        "name": "sccn-eeglab",
-        "description": "Official EEGLAB tutorial dataset, EEGLAB .set format.",
-        "source": "SCCN / EEGLAB tutorial dataset",
-        "entrypoint": "sccn-eeglab_data.set",
-        "files": [
-            {
-                "filename": "sccn-eeglab_data.set",
-                "url": "https://sccn.ucsd.edu/eeglab/download/eeglab_data.set",
-                "sha256": "b4bf70cd5db2d0636ea773d8542a56179acf2927b1079a20a8c0d500fd40debc",  # pragma: allowlist secret
-                "size_bytes": 3986216,
-            },
-        ],
-    },
-    {
-        "name": "mne-testing-cnt",
-        "description": "MNE testing-data Neuroscan CNT sample.",
-        "source": "MNE testing-data",
-        "entrypoint": "scan41_short.cnt",
-        "files": [
-            {
-                "filename": "scan41_short.cnt",
-                "url": (
-                    "https://raw.githubusercontent.com/mne-tools/mne-testing-data/"
-                    f"{MNE_TESTING_DATA_REVISION}/CNT/scan41_short.cnt"
-                ),
-                "sha256": "f58b7182f6be670159a79090fb666d3f1ed6645f5b488d0016940fd2b8b7e5b6",  # pragma: allowlist secret
-                "size_bytes": 2033263,
-            },
-        ],
-    },
+    _single_file_group(
+        "physionet-edf-rest",
+        "PhysioNet EEG Motor Movement/Imagery dataset, EDF, baseline/rest run kept for import-only EDF coverage.",
+        "PhysioNet EEG Motor Movement/Imagery Dataset",
+        "physionet-eegmmidb-S008R01.edf",
+        "https://physionet.org/files/eegmmidb/1.0.0/S008/S008R01.edf?download=",
+        "678e47541d9903c300ba7811554ad1f8bfbe2bff086407cb4ff489d2d0e507bc",  # pragma: allowlist secret
+        1275936,
+    ),
+    _single_file_group(
+        "physionet-edf-motor",
+        "PhysioNet EEG Motor Movement/Imagery dataset, EDF, event-rich motor imagery run for one-epoch smoke.",
+        "PhysioNet EEG Motor Movement/Imagery Dataset",
+        "physionet-eegmmidb-S008R04.edf",
+        "https://physionet.org/files/eegmmidb/1.0.0/S008/S008R04.edf?download=",
+        "034a26131e1425e6374a459e5887b1f831f7bfdb101a3658d2cd07620cf2c06b",  # pragma: allowlist secret
+        2555616,
+    ),
+    _single_file_group(
+        "bbci-gdf",
+        "BCI Competition III dataset IIIb, GDF, motor imagery with non-stationarity.",
+        "BBCI / BCI Competition III dataset IIIb",
+        "bbci-competition-iii-O3VR.gdf",
+        "https://www.bbci.de/competition/download/competition_iii/graz/O3VR.gdf",
+        "947636fada6b7ab8d6d9d6e047fb900c0f3fe00d62abe6250ad76d9c5940043e",  # pragma: allowlist secret
+        2949728,
+    ),
+    _single_file_group(
+        "sccn-eeglab",
+        "Official EEGLAB tutorial dataset, EEGLAB .set format.",
+        "SCCN / EEGLAB tutorial dataset",
+        "sccn-eeglab_data.set",
+        "https://sccn.ucsd.edu/eeglab/download/eeglab_data.set",
+        "b4bf70cd5db2d0636ea773d8542a56179acf2927b1079a20a8c0d500fd40debc",  # pragma: allowlist secret
+        3986216,
+    ),
+    _single_file_group(
+        "mne-testing-cnt",
+        "MNE testing-data Neuroscan CNT sample.",
+        "MNE testing-data",
+        "scan41_short.cnt",
+        f"https://raw.githubusercontent.com/mne-tools/mne-testing-data/{MNE_TESTING_DATA_REVISION}/CNT/scan41_short.cnt",
+        "f58b7182f6be670159a79090fb666d3f1ed6645f5b488d0016940fd2b8b7e5b6",  # pragma: allowlist secret
+        2033263,
+    ),
     {
         "name": "mne-testing-brainvision",
         "description": "MNE testing-data BrainVision sample with .vhdr entrypoint and .eeg/.vmrk sidecars.",
         "source": "MNE testing-data",
         "entrypoint": "test_NO.vhdr",
-        "files": [
-            {
-                "filename": "test_NO.vhdr",
-                "url": (
-                    "https://raw.githubusercontent.com/mne-tools/mne-testing-data/"
-                    f"{MNE_TESTING_DATA_REVISION}/Brainvision/test_NO.vhdr"
+        "files": _fixture_downloads(
+            "",
+            f"https://raw.githubusercontent.com/mne-tools/mne-testing-data/{MNE_TESTING_DATA_REVISION}/Brainvision",
+            (
+                (
+                    "test_NO.vhdr",
+                    "aa3f2d42a1ad3897e702c27d09abdd261f01ccdeb0dae2e674af25fe7be72261",  # pragma: allowlist secret
+                    1451,
                 ),
-                "sha256": "aa3f2d42a1ad3897e702c27d09abdd261f01ccdeb0dae2e674af25fe7be72261",  # pragma: allowlist secret
-                "size_bytes": 1451,
-            },
-            {
-                "filename": "test_NO.eeg",
-                "url": (
-                    "https://raw.githubusercontent.com/mne-tools/mne-testing-data/"
-                    f"{MNE_TESTING_DATA_REVISION}/Brainvision/test_NO.eeg"
+                (
+                    "test_NO.eeg",
+                    "894099d7ea0db262bd2dd84918ff96e5c81e39f7677f0405746faaed1623604b",  # pragma: allowlist secret
+                    581880,
                 ),
-                "sha256": "894099d7ea0db262bd2dd84918ff96e5c81e39f7677f0405746faaed1623604b",  # pragma: allowlist secret
-                "size_bytes": 581880,
-            },
-            {
-                "filename": "test_NO.vmrk",
-                "url": (
-                    "https://raw.githubusercontent.com/mne-tools/mne-testing-data/"
-                    f"{MNE_TESTING_DATA_REVISION}/Brainvision/test_NO.vmrk"
+                (
+                    "test_NO.vmrk",
+                    "fc02236e72a90124ea04f171a065ae94784ec707bbd96632a86a44499bf7cf27",  # pragma: allowlist secret
+                    267,
                 ),
-                "sha256": "fc02236e72a90124ea04f171a065ae94784ec707bbd96632a86a44499bf7cf27",  # pragma: allowlist secret
-                "size_bytes": 267,
-            },
-        ],
+            ),
+        ),
     },
     {
         "name": MNE_BIDS_TINY_NAME,
         "description": "Pinned MNE-BIDS tiny_bids EEG root, downloaded as a real external BIDS fixture.",
         "source": "MNE-BIDS tiny_bids test data",
         "entrypoint": MNE_BIDS_TINY_ENTRYPOINT,
-        "files": _bids_downloads(
+        "files": _fixture_downloads(
             MNE_BIDS_TINY_NAME, MNE_BIDS_TINY_RAW_BASE_URL, MNE_BIDS_TINY_FILES
         ),
     },
@@ -580,7 +495,7 @@ FIXTURE_GROUPS: list[FixtureGroup] = [
             "verification instead of being accepted silently"
         ),
         "entrypoint": OPENNEURO_P300_NAME,
-        "files": _bids_downloads(
+        "files": _fixture_downloads(
             OPENNEURO_P300_NAME, OPENNEURO_P300_BASE_URL, OPENNEURO_P300_FILES
         ),
     },
@@ -595,7 +510,11 @@ FIXTURE_GROUPS: list[FixtureGroup] = [
             "pinned subject-selection extension for local product testing"
         ),
         "entrypoint": OPENNEURO_P300_NAME,
-        "files": _openneuro_p300_multisubject_downloads(),
+        "files": _fixture_downloads(
+            OPENNEURO_P300_NAME,
+            OPENNEURO_P300_BASE_URL,
+            _p300_files(OPENNEURO_P300_MULTISUBJECT_RUNS),
+        ),
     },
     {
         "name": "chbmit-chb01",
@@ -605,31 +524,27 @@ FIXTURE_GROUPS: list[FixtureGroup] = [
         ),
         "source": "PhysioNet CHB-MIT Scalp EEG Database 1.0.0",
         "entrypoint": "chbmit-chb01/chb01_03.edf",
-        "files": [
-            {
-                "filename": "chbmit-chb01/chb01_03.edf",
-                "url": "https://physionet.org/files/chbmit/1.0.0/chb01/chb01_03.edf",
-                "sha256": "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90",  # pragma: allowlist secret
-                "size_bytes": 42399744,
-            },
-            {
-                "filename": "chbmit-chb01/chb01_03.edf.seizures",
-                "url": (
-                    "https://physionet.org/files/chbmit/1.0.0/chb01/"
-                    "chb01_03.edf.seizures"
+        "files": _fixture_downloads(
+            "chbmit-chb01",
+            "https://physionet.org/files/chbmit/1.0.0/chb01",
+            (
+                (
+                    "chb01_03.edf",
+                    "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90",  # pragma: allowlist secret
+                    42399744,
                 ),
-                "sha256": "eb521b5e1a521f70fb8224e4205f0826c5ade093f29765d057b5db4d6b6594ab",  # pragma: allowlist secret
-                "size_bytes": 54,
-            },
-            {
-                "filename": "chbmit-chb01/chb01-summary.txt",
-                "url": (
-                    "https://physionet.org/files/chbmit/1.0.0/chb01/chb01-summary.txt"
+                (
+                    "chb01_03.edf.seizures",
+                    "eb521b5e1a521f70fb8224e4205f0826c5ade093f29765d057b5db4d6b6594ab",  # pragma: allowlist secret
+                    54,
                 ),
-                "sha256": "77e86183845192d147c88a9bb4263c2b4a32e936c6236029770f86ca2ea023db",  # pragma: allowlist secret
-                "size_bytes": 5355,
-            },
-        ],
+                (
+                    "chb01-summary.txt",
+                    "77e86183845192d147c88a9bb4263c2b4a32e936c6236029770f86ca2ea023db",  # pragma: allowlist secret
+                    5355,
+                ),
+            ),
+        ),
     },
     {
         "name": "sleep-edfx-st7011",
@@ -639,26 +554,22 @@ FIXTURE_GROUPS: list[FixtureGroup] = [
         ),
         "source": "PhysioNet Sleep-EDF Expanded 1.0.0",
         "entrypoint": "sleep-edfx-st7011/ST7011J0-PSG.edf",
-        "files": [
-            {
-                "filename": "sleep-edfx-st7011/ST7011J0-PSG.edf",
-                "url": (
-                    "https://physionet.org/files/sleep-edfx/1.0.0/"
-                    "sleep-telemetry/ST7011J0-PSG.edf"
+        "files": _fixture_downloads(
+            "sleep-edfx-st7011",
+            "https://physionet.org/files/sleep-edfx/1.0.0/sleep-telemetry",
+            (
+                (
+                    "ST7011J0-PSG.edf",
+                    "6f14ca2c42184c5114e2d220d91c4f0d7bc627fb53f6760c4c9997272cf4319b",  # pragma: allowlist secret
+                    29439536,
                 ),
-                "sha256": "6f14ca2c42184c5114e2d220d91c4f0d7bc627fb53f6760c4c9997272cf4319b",  # pragma: allowlist secret
-                "size_bytes": 29439536,
-            },
-            {
-                "filename": "sleep-edfx-st7011/ST7011JP-Hypnogram.edf",
-                "url": (
-                    "https://physionet.org/files/sleep-edfx/1.0.0/"
-                    "sleep-telemetry/ST7011JP-Hypnogram.edf"
+                (
+                    "ST7011JP-Hypnogram.edf",
+                    "e4c8dcc87611e3daa559f633b43d51b47e0ba6ad1f246fc9af3327e4e4e885a8",  # pragma: allowlist secret
+                    6356,
                 ),
-                "sha256": "e4c8dcc87611e3daa559f633b43d51b47e0ba6ad1f246fc9af3327e4e4e885a8",  # pragma: allowlist secret
-                "size_bytes": 6356,
-            },
-        ],
+            ),
+        ),
     },
 ]
 

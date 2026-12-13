@@ -388,40 +388,27 @@ def _capture_final_panels(
     window.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
     window.show()
     _process_events(app, 350)
-    evaluation_stage = _unverified_stage("EvaluationPanel capture did not complete.")
-    saliency_stage = _unverified_stage(
-        "VisualizationPanel saliency capture did not complete."
-    )
     limitations: list[str] = []
+    stages = {}
     try:
-        try:
-            evaluation_stage = _capture_evaluation_panel(
-                app,
-                window=window,
-                dataset=dataset,
-                evidence=evidence,
-                dataset_dir=dataset_dir,
-                output_root=output_root,
-            )
-        except Exception as exc:
-            reason = _stage_limitation("Evaluation", exc)
-            evaluation_stage = _unverified_stage(reason)
-            limitations.append(reason)
-
-        try:
-            saliency_stage = _capture_saliency_panel(
-                app,
-                window=window,
-                dataset=dataset,
-                evidence=evidence,
-                dataset_dir=dataset_dir,
-                output_root=output_root,
-            )
-        except Exception as exc:
-            reason = _stage_limitation("Saliency", exc)
-            saliency_stage = _unverified_stage(reason)
-            limitations.append(reason)
-        return evaluation_stage, saliency_stage, limitations
+        for name, capture in (
+            ("Evaluation", _capture_evaluation_panel),
+            ("Saliency", _capture_saliency_panel),
+        ):
+            try:
+                stages[name] = capture(
+                    app,
+                    window=window,
+                    dataset=dataset,
+                    evidence=evidence,
+                    dataset_dir=dataset_dir,
+                    output_root=output_root,
+                )
+            except Exception as exc:
+                reason = _stage_limitation(name, exc)
+                stages[name] = _unverified_stage(reason)
+                limitations.append(reason)
+        return stages["Evaluation"], stages["Saliency"], limitations
     finally:
         window.close()
         _process_events(app, 500)

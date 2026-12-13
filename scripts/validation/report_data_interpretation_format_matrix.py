@@ -12,7 +12,7 @@ import logging
 import tempfile
 import warnings
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -39,6 +39,7 @@ from XBrainLab.backend.application.commands import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
@@ -190,26 +191,16 @@ REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS = {
         evidence_tier="label_apply_only",
         choice_profile="bids_events",
     ),
-    "generated_csv_event_order": ReviewedLabelCaseRequirement(
-        evidence_tier="generated_supervised_contract",
-        choice_profile="generated_csv_event_order",
-    ),
-    "generated_csv_sample_time": ReviewedLabelCaseRequirement(
-        evidence_tier="generated_supervised_contract",
-        choice_profile="generated_csv_sample_time",
-    ),
-    "generated_tsv_interval": ReviewedLabelCaseRequirement(
-        evidence_tier="generated_supervised_contract",
-        choice_profile="generated_tsv_interval",
-    ),
-    "generated_csv_event_code": ReviewedLabelCaseRequirement(
-        evidence_tier="generated_supervised_contract",
-        choice_profile="generated_csv_event_code",
-    ),
-    "generated_txt_event_order": ReviewedLabelCaseRequirement(
-        evidence_tier="generated_supervised_contract",
-        choice_profile="generated_txt_event_order",
-    ),
+    **{
+        profile: ReviewedLabelCaseRequirement("generated_supervised_contract", profile)
+        for profile in (
+            "generated_csv_event_order",
+            "generated_csv_sample_time",
+            "generated_tsv_interval",
+            "generated_csv_event_code",
+            "generated_txt_event_order",
+        )
+    },
 }
 REQUIRED_REVIEWED_LABEL_CASE_IDS = frozenset(REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS)
 
@@ -222,6 +213,34 @@ def _resolve_source_entry(source_entry: str, repo_root: Path = ROOT) -> Path:
     except ValueError:
         return (repo_root / relative_path).resolve()
     return (resolve_public_fixture_dir(repo_root) / public_relative_path).resolve()
+
+
+def _recording_case(
+    case_id: str,
+    title: str,
+    filename: str,
+    coverage: str,
+    format_name: str,
+    boundary: str,
+    *,
+    kind: str = "binary",
+    status: str = "needs_review",
+    validation: str = "needs_confirmation",
+) -> FormatCase:
+    """Single-recording cases scan the same file whose capability is checked."""
+    return FormatCase(
+        case_id=case_id,
+        title=title,
+        source_entry=filename,
+        source_hint="file",
+        expected_validation=validation,
+        files=(FixtureFile(filename, kind),),
+        expected_capabilities=(
+            ExpectedCapability(
+                coverage, filename, format_name, "eeg", status, boundary
+            ),
+        ),
+    )
 
 
 FORMAT_CASES: tuple[FormatCase, ...] = (
@@ -254,59 +273,30 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
             ),
         ),
     ),
-    FormatCase(
-        case_id="edf_recording",
-        title="EDF recording with annotation review boundary",
-        source_entry="sub-01_ses-01_task-rest_run-1.edf",
-        source_hint="file",
-        expected_validation="needs_confirmation",
-        files=(FixtureFile("sub-01_ses-01_task-rest_run-1.edf"),),
-        expected_capabilities=(
-            ExpectedCapability(
-                "EDF recording",
-                "sub-01_ses-01_task-rest_run-1.edf",
-                "EDF",
-                "eeg",
-                "needs_review",
-                "annotations",
-            ),
-        ),
+    _recording_case(
+        "edf_recording",
+        "EDF recording with annotation review boundary",
+        "sub-01_ses-01_task-rest_run-1.edf",
+        "EDF recording",
+        "EDF",
+        "annotations",
     ),
-    FormatCase(
-        case_id="bdf_recording",
-        title="BDF recording with annotation review boundary",
-        source_entry="sub-01_ses-01_task-rest_run-2.bdf",
-        source_hint="file",
-        expected_validation="needs_confirmation",
-        files=(FixtureFile("sub-01_ses-01_task-rest_run-2.bdf"),),
-        expected_capabilities=(
-            ExpectedCapability(
-                "BDF recording",
-                "sub-01_ses-01_task-rest_run-2.bdf",
-                "BDF",
-                "eeg",
-                "needs_review",
-                "EDF / BDF",
-            ),
-        ),
+    _recording_case(
+        "bdf_recording",
+        "BDF recording with annotation review boundary",
+        "sub-01_ses-01_task-rest_run-2.bdf",
+        "BDF recording",
+        "BDF",
+        "EDF / BDF",
     ),
-    FormatCase(
-        case_id="eeglab_set",
-        title="EEGLAB SET with boundary-marker review",
-        source_entry="sub-01_ses-01_task-mi_run-1.set",
-        source_hint="file",
-        expected_validation="needs_confirmation",
-        files=(FixtureFile("sub-01_ses-01_task-mi_run-1.set", "eeglab_set"),),
-        expected_capabilities=(
-            ExpectedCapability(
-                "EEGLAB SET",
-                "sub-01_ses-01_task-mi_run-1.set",
-                "EEGLAB",
-                "eeg",
-                "needs_review",
-                "boundary",
-            ),
-        ),
+    _recording_case(
+        "eeglab_set",
+        "EEGLAB SET with boundary-marker review",
+        "sub-01_ses-01_task-mi_run-1.set",
+        "EEGLAB SET",
+        "EEGLAB",
+        "boundary",
+        kind="eeglab_set",
     ),
     FormatCase(
         case_id="brainvision_recording",
@@ -338,23 +328,15 @@ FORMAT_CASES: tuple[FormatCase, ...] = (
             ),
         ),
     ),
-    FormatCase(
-        case_id="mne_fif_recording",
-        title="MNE FIF recording with complete filename metadata",
-        source_entry="sub-01_ses-01_task-rest_run-1_raw.fif",
-        source_hint="file",
-        expected_validation="safe",
-        files=(FixtureFile("sub-01_ses-01_task-rest_run-1_raw.fif"),),
-        expected_capabilities=(
-            ExpectedCapability(
-                "MNE FIF",
-                "sub-01_ses-01_task-rest_run-1_raw.fif",
-                "MNE FIF",
-                "eeg",
-                "supported",
-                "loaded as an EEG recording",
-            ),
-        ),
+    _recording_case(
+        "mne_fif_recording",
+        "MNE FIF recording with complete filename metadata",
+        "sub-01_ses-01_task-rest_run-1_raw.fif",
+        "MNE FIF",
+        "MNE FIF",
+        "loaded as an EEG recording",
+        status="supported",
+        validation="safe",
     ),
     FormatCase(
         case_id="bids_events_root",
@@ -1129,6 +1111,52 @@ def workflow_case_contract(case: RealWorkflowCase) -> dict[str, Any]:
     }
 
 
+class ReportStageError(RuntimeError):
+    """One command failed or validation blocked the report import."""
+
+    def __init__(self, stage: str, message: str):
+        self.stage = stage
+        super().__init__(message)
+
+
+def report_stage(
+    stages: dict[str, Any], name: str, result: CommandResult
+) -> CommandResult:
+    """Record the command response even when the report stops at this stage."""
+    stages[name] = {"ok": bool(result.ok), "message": str(result.message)}
+    if not result.ok:
+        raise ReportStageError(name, result.message)
+    return result
+
+
+def run_report_import(
+    service: ApplicationService,
+    stages: dict[str, Any],
+    source: ScanSourceCommand,
+    preview_command: Callable[[], PreviewInterpretationCommand],
+    *,
+    blocked_message: str | None = None,
+) -> tuple[CommandResult, CommandResult, dict[str, Any], CommandResult]:
+    """Resolve choices only after scan succeeds and stop before a blocked apply."""
+    scan = report_stage(stages, "scan", service.execute(source))
+    preview = report_stage(stages, "preview", service.execute(preview_command()))
+    validation = report_stage(
+        stages, "validate", service.execute(ValidateInterpretationCommand())
+    )
+    decision = validation.diagnostics.get("validation_decision", {})
+    if decision.get("decision") == "blocked":
+        raise ReportStageError(
+            "validate",
+            blocked_message
+            or "Validation blocked apply: "
+            + "; ".join(decision.get("blocked_reasons", [])),
+        )
+    applied = report_stage(
+        stages, "apply", service.execute(ApplyInterpretationCommand(confirmed=True))
+    )
+    return scan, preview, decision, applied
+
+
 def run_real_workflow_case(
     case: RealWorkflowCase,
     repo_root: Path = ROOT,
@@ -1163,53 +1191,16 @@ def run_real_workflow_case(
     with _suppress_application_info_logs(), mne.use_log_level("ERROR"):
         try:
             service = get_application_service(Study())
-            scan = service.execute(
+            scan, preview, validation_payload, apply_result = run_report_import(
+                service,
+                stages,
                 ScanSourceCommand(
-                    source_path=str(source_path),
-                    source_hint=case.source_hint,
+                    source_path=str(source_path), source_hint=case.source_hint
+                ),
+                lambda: PreviewInterpretationCommand(
+                    choices=_workflow_choices(case, repo_root)
                 ),
             )
-            stages["scan"] = _stage_evidence(scan)
-            if not scan.ok:
-                return _failed_workflow_result(result, "scan", scan.message)
-
-            choices = _workflow_choices(case, repo_root)
-            preview = service.execute(PreviewInterpretationCommand(choices=choices))
-            stages["preview"] = _stage_evidence(preview)
-            if not preview.ok:
-                return _failed_workflow_result(result, "preview", preview.message)
-
-            validation = service.execute(ValidateInterpretationCommand())
-            stages["validate"] = _stage_evidence(validation)
-            if not validation.ok:
-                return _failed_workflow_result(
-                    result,
-                    "validate",
-                    validation.message,
-                )
-            validation_payload = validation.diagnostics.get(
-                "validation_decision",
-                {},
-            )
-            if validation_payload.get("decision") == "blocked":
-                return _failed_workflow_result(
-                    result,
-                    "validate",
-                    "Validation blocked apply: "
-                    + "; ".join(validation_payload.get("blocked_reasons", [])),
-                )
-
-            apply_result = service.execute(
-                ApplyInterpretationCommand(confirmed=True),
-            )
-            stages["apply"] = _stage_evidence(apply_result)
-            if not apply_result.ok:
-                return _failed_workflow_result(
-                    result,
-                    "apply",
-                    apply_result.message,
-                )
-
             scan_payload = scan.diagnostics.get("scan_result", {})
             preview_payload = preview.diagnostics.get("preview", {})
             candidate_payload = preview.diagnostics.get("candidate", {})
@@ -1311,6 +1302,8 @@ def run_real_workflow_case(
                     "reason": "Real ApplicationService lifecycle passed.",
                 }
             )
+        except ReportStageError as exc:
+            return _failed_workflow_result(result, exc.stage, str(exc))
         except Exception as exc:
             failed_stage = next(
                 (stage for stage in WORKFLOW_STAGES if not bool(stages[stage]["ok"])),
@@ -1384,120 +1377,100 @@ def summarize_real_workflow_results(
     results: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Summarize against fixed strict denominators, never observed-list length."""
-    case_id_counts = Counter(
-        str(result.get("case_id")) for result in results if result.get("case_id")
-    )
-    duplicate_case_ids = sorted(
-        case_id for case_id, count in case_id_counts.items() if count > 1
-    )
-    results_by_id = {
-        str(result.get("case_id")): result
-        for result in results
-        if result.get("case_id")
-    }
+    by_id: dict[str, dict[str, Any]] = {}
+    duplicates: set[str] = set()
+    observed_formats: set[str] = set()
+    failed_formats: set[str] = set()
+    contracts: set[str] = set()
+    profiles: set[str] = set()
+    # Each row affects format coverage, even if a later row repeats its ID.
+    for row in results:
+        if row.get("case_id"):
+            key = str(row["case_id"])
+            if key in by_id:
+                duplicates.add(key)
+            by_id[key] = row
+        passed = row.get("status") == "passed"
+        if name := str(row.get("format") or ""):
+            observed_formats.add(name)
+            if not passed:
+                failed_formats.add(name)
+        if passed and row.get("label_contract"):
+            contracts.add(str(row["label_contract"]))
+        if (
+            passed
+            and row.get("protocol_choice_profile") in REQUIRED_INTERNAL_EVENT_PROFILES
+        ):
+            profiles.add(str(row["protocol_choice_profile"]))
+
+    duplicate_case_ids = sorted(duplicates)
     evidence_scope_mismatch_case_ids = sorted(
-        case_id
-        for case_id, expected_scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
-        if case_id in results_by_id
-        and results_by_id[case_id].get("evidence_scope") != expected_scope
+        key
+        for key, scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
+        if key in by_id and by_id[key].get("evidence_scope") != scope
     )
     missing_required_case_ids = sorted(
-        REQUIRED_REAL_WORKFLOW_CASE_IDS.difference(results_by_id)
+        REQUIRED_REAL_WORKFLOW_CASE_IDS.difference(by_id)
     )
+    passed_ids = {key for key, row in by_id.items() if row.get("status") == "passed"}
     passed_required_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
-        if results_by_id.get(case_id, {}).get("status") == "passed"
-        and case_id not in evidence_scope_mismatch_case_ids
+        REQUIRED_REAL_WORKFLOW_CASE_IDS.intersection(passed_ids).difference(
+            evidence_scope_mismatch_case_ids
+        )
     )
-    public_results = [
-        results_by_id[case_id]
-        for case_id in sorted(REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS)
-        if case_id in results_by_id and case_id not in evidence_scope_mismatch_case_ids
-    ]
+    public_ids = REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS.intersection(
+        passed_required_case_ids
+    )
     public_families = sorted(
-        {
-            str(result.get("source_family"))
-            for result in public_results
-            if result.get("status") == "passed"
-        }
+        {str(by_id[key].get("source_family")) for key in public_ids}
     )
     missing_public_families = sorted(
         REQUIRED_PUBLIC_SOURCE_FAMILIES.difference(public_families)
     )
-    format_results: dict[str, list[dict[str, Any]]] = {}
-    for result in results:
-        format_name = str(result.get("format") or "")
-        if format_name:
-            format_results.setdefault(format_name, []).append(result)
-    passed_formats = sorted(
-        format_name
-        for format_name, grouped_results in format_results.items()
-        if all(result.get("status") == "passed" for result in grouped_results)
-    )
+    passed_formats = sorted(observed_formats - failed_formats)
     passed_required_formats = sorted(REQUIRED_TIER_FORMATS.intersection(passed_formats))
-    missing_required_formats = sorted(
-        REQUIRED_TIER_FORMATS.difference(passed_required_formats)
-    )
-    observed_passed_external_label_contracts = {
-        str(result.get("label_contract"))
-        for result in results
-        if result.get("status") == "passed" and result.get("label_contract")
-    }
+    missing_required_formats = sorted(REQUIRED_TIER_FORMATS.difference(passed_formats))
     passed_external_label_contracts = sorted(
-        REQUIRED_EXTERNAL_LABEL_CONTRACTS.intersection(
-            observed_passed_external_label_contracts
-        )
+        REQUIRED_EXTERNAL_LABEL_CONTRACTS & contracts
     )
     unexpected_passed_external_label_contracts = sorted(
-        observed_passed_external_label_contracts - REQUIRED_EXTERNAL_LABEL_CONTRACTS
+        contracts - REQUIRED_EXTERNAL_LABEL_CONTRACTS
     )
     missing_external_label_contracts = sorted(
-        REQUIRED_EXTERNAL_LABEL_CONTRACTS.difference(passed_external_label_contracts)
+        REQUIRED_EXTERNAL_LABEL_CONTRACTS - contracts
     )
-    passed_internal_event_profiles = sorted(
-        {
-            str(result.get("protocol_choice_profile"))
-            for result in results
-            if result.get("status") == "passed"
-            and result.get("protocol_choice_profile")
-            in REQUIRED_INTERNAL_EVENT_PROFILES
-        }
-    )
+    passed_internal_event_profiles = sorted(profiles)
     missing_internal_event_profiles = sorted(
-        REQUIRED_INTERNAL_EVENT_PROFILES.difference(passed_internal_event_profiles)
+        REQUIRED_INTERNAL_EVENT_PROFILES - profiles
     )
     missing_reviewed_case_ids = sorted(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS.difference(results_by_id)
+        REQUIRED_REVIEWED_LABEL_CASE_IDS.difference(by_id)
     )
     downgraded_reviewed_case_ids = sorted(
         case_id
         for case_id, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
-        if case_id in results_by_id
-        and results_by_id[case_id].get("reviewed_evidence_tier")
-        != requirement.evidence_tier
+        if case_id in by_id
+        and by_id[case_id].get("reviewed_evidence_tier") != requirement.evidence_tier
     )
     choice_failure_case_ids = sorted(
         case_id
         for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if case_id in results_by_id
-        and not bool(results_by_id[case_id].get("reviewed_choice_preserved"))
+        if case_id in by_id
+        and not bool(by_id[case_id].get("reviewed_choice_preserved"))
     )
     passed_reviewed_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if results_by_id.get(case_id, {}).get("status") == "passed"
-        and case_id not in downgraded_reviewed_case_ids
-        and case_id not in choice_failure_case_ids
+        REQUIRED_REVIEWED_LABEL_CASE_IDS.intersection(passed_ids).difference(
+            downgraded_reviewed_case_ids, choice_failure_case_ids
+        )
     )
     missing_public_fact_case_ids = sorted(
-        REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(results_by_id)
+        REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(by_id)
     )
     failed_public_fact_case_ids = sorted(
         case_id
         for case_id in REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS
-        if case_id in results_by_id
-        and results_by_id[case_id].get("fixture_facts", {}).get("status") != "passed"
+        if case_id in by_id
+        and by_id[case_id].get("fixture_facts", {}).get("status") != "passed"
     )
     passed_public_fact_case_ids = sorted(
         REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(
@@ -1505,29 +1478,26 @@ def summarize_real_workflow_results(
         )
     )
     evidence_layers = {
-        "checked_in_and_derived_formats": _summarize_evidence_layer(
-            results_by_id,
+        name: _summarize_evidence_layer(
+            by_id,
             passed_required_case_ids,
-            REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS,
-            counts_toward_public_source_diversity=False,
-        ),
-        "generated_contracts": _summarize_evidence_layer(
-            results_by_id,
-            passed_required_case_ids,
-            REQUIRED_GENERATED_CONTRACT_CASE_IDS,
-            counts_toward_public_source_diversity=False,
-        ),
-        "public_source_workflows": _summarize_evidence_layer(
-            results_by_id,
-            passed_required_case_ids,
-            REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS,
-            counts_toward_public_source_diversity=True,
-        ),
+            ids,
+            counts_toward_public_source_diversity=public,
+        )
+        for name, ids, public in (
+            (
+                "checked_in_and_derived_formats",
+                REQUIRED_CHECKED_IN_AND_DERIVED_CASE_IDS,
+                False,
+            ),
+            ("generated_contracts", REQUIRED_GENERATED_CONTRACT_CASE_IDS, False),
+            ("public_source_workflows", REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS, True),
+        )
     }
 
     strict_failures = [
         f"{case_id}: {result.get('reason', result.get('status', 'missing'))}"
-        for case_id, result in sorted(results_by_id.items())
+        for case_id, result in sorted(by_id.items())
         if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
         and result.get("status") != "passed"
     ]
@@ -1565,7 +1535,7 @@ def summarize_real_workflow_results(
 
     statuses = [
         result.get("status")
-        for case_id, result in results_by_id.items()
+        for case_id, result in by_id.items()
         if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
     ]
     return {
@@ -1581,13 +1551,11 @@ def summarize_real_workflow_results(
         + len(missing_required_case_ids),
         "failed_case_count": statuses.count("failed"),
         "public_case_count": len(REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS),
-        "passed_public_case_count": sum(
-            result.get("status") == "passed" for result in public_results
-        ),
+        "passed_public_case_count": len(public_ids),
         "public_source_family_count": len(public_families),
         "public_source_families": public_families,
         "missing_public_source_families": missing_public_families,
-        "observed_format_count": len(format_results),
+        "observed_format_count": len(observed_formats),
         "passed_formats": passed_formats,
         "required_format_count": len(REQUIRED_TIER_FORMATS),
         "passed_required_format_count": len(passed_required_formats),
@@ -1629,13 +1597,13 @@ def summarize_real_workflow_results(
 
 
 def _summarize_evidence_layer(
-    results_by_id: dict[str, dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
     passed_required_case_ids: list[str],
     required_case_ids: frozenset[str],
     *,
     counts_toward_public_source_diversity: bool,
 ) -> dict[str, Any]:
-    missing_case_ids = sorted(required_case_ids.difference(results_by_id))
+    missing_case_ids = sorted(required_case_ids.difference(by_id))
     passed_case_ids = required_case_ids.intersection(passed_required_case_ids)
     failed_case_ids = sorted(
         required_case_ids.difference(missing_case_ids, passed_case_ids)
@@ -1721,13 +1689,6 @@ def build_data_interpretation_validation_snapshot(
         ),
     }
     return snapshot
-
-
-def _stage_evidence(command_result: Any) -> dict[str, Any]:
-    return {
-        "ok": bool(command_result.ok),
-        "message": str(command_result.message),
-    }
 
 
 def _failed_workflow_result(
@@ -2070,23 +2031,25 @@ def workflow_expectation_mismatches(
         )
     if not observations["applied_interpretation"]:
         mismatches.append("applied interpretation state was not published")
-    if observations["label_apply_status"] != case.expected_label_apply_status:
-        mismatches.append(
-            "label apply status mismatch: expected "
-            f"{case.expected_label_apply_status}, got "
-            f"{observations['label_apply_status']}"
-        )
-    if observations["supervised_ready"] is not case.expected_supervised_ready:
-        mismatches.append(
-            "supervised readiness mismatch: expected "
-            f"{case.expected_supervised_ready}, got "
-            f"{observations['supervised_ready']}"
-        )
-    if observations["bids"] is not case.expected_bids:
-        mismatches.append(
-            f"BIDS state mismatch: expected {case.expected_bids}, got "
-            f"{observations['bids']}"
-        )
+
+    def check(label: str, expected: object, observed: object) -> None:
+        if observed != expected:
+            mismatches.append(f"{label} mismatch: expected {expected}, got {observed}")
+
+    check(
+        "label apply status",
+        case.expected_label_apply_status,
+        observations["label_apply_status"],
+    )
+    # Require real boolean state, even when 0 or 1 would compare equal.
+    for label, key, expected in (
+        ("supervised readiness", "supervised_ready", case.expected_supervised_ready),
+        ("BIDS state", "bids", case.expected_bids),
+    ):
+        if observations[key] is not expected:
+            mismatches.append(
+                f"{label} mismatch: expected {expected}, got {observations[key]}"
+            )
     if case.label_contract and observations["label_carrier_count"] != 1:
         mismatches.append(
             "expected one discovered label carrier, got "
@@ -2099,27 +2062,24 @@ def workflow_expectation_mismatches(
         mismatches.append("PhysioNet run-dependent event mapping was not preserved")
     requirement = REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.get(case.case_id)
     if requirement is not None:
-        if case.choice_profile != requirement.choice_profile:
-            mismatches.append(
-                "reviewed choice profile mismatch: expected "
-                f"{requirement.choice_profile}, got {case.choice_profile}"
-            )
-        if observations["reviewed_evidence_tier"] != requirement.evidence_tier:
-            mismatches.append(
-                "reviewed evidence tier mismatch: expected "
-                f"{requirement.evidence_tier}, got "
-                f"{observations['reviewed_evidence_tier']}"
-            )
+        check(
+            "reviewed choice profile", requirement.choice_profile, case.choice_profile
+        )
+        check(
+            "reviewed evidence tier",
+            requirement.evidence_tier,
+            observations["reviewed_evidence_tier"],
+        )
         if not observations["reviewed_choice_preserved"]:
             mismatches.append("reviewed choices were not preserved into applied state")
     fact_contract = PUBLIC_FIXTURE_FACT_CONTRACTS.get(case.case_id)
     if fact_contract is not None:
         expected_event_count = int(fact_contract["interpretation_event_count"])
-        if observations["source_event_count"] != expected_event_count:
-            mismatches.append(
-                "interpretation event count mismatch: expected "
-                f"{expected_event_count}, got {observations['source_event_count']}"
-            )
+        check(
+            "interpretation event count",
+            expected_event_count,
+            observations["source_event_count"],
+        )
         if not observations["fixture_facts_verified"]:
             mismatches.append("pinned public fixture facts were not verified")
     return mismatches
@@ -2139,18 +2099,18 @@ def render_markdown(snapshot: dict[str, Any]) -> str:
         "| Coverage | Source fixture | Detected format | Role | Status | Validation | Boundary |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    columns = (
+        "coverage_label",
+        "source_fixture",
+        "format",
+        "role",
+        "status",
+        "validation_decision",
+        "message",
+    )
     for row in snapshot["rows"]:
         lines.append(
-            "| {coverage_label} | {source_fixture} | {format} | {role} | "
-            "{status} | {validation_decision} | {message} |".format(
-                coverage_label=_escape_markdown(row["coverage_label"]),
-                source_fixture=_escape_markdown(row["source_fixture"]),
-                format=_escape_markdown(row["format"]),
-                role=_escape_markdown(row["role"]),
-                status=_escape_markdown(row["status"]),
-                validation_decision=_escape_markdown(row["validation_decision"]),
-                message=_escape_markdown(row["message"]),
-            )
+            "| " + " | ".join(_escape_markdown(row[key]) for key in columns) + " |"
         )
 
     lines.extend(

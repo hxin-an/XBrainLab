@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -30,39 +31,23 @@ class ProductCommandError(RuntimeError):
         super().__init__(f"{stage}: {result.message}")
 
 
-def _review_import(
-    service: Any,
-    symbols: dict[str, Any],
-    dataset: dict[str, Any],
-    trace: list[dict[str, Any]],
-    confirm_resource_plan: bool,
-) -> Any:
-    _execute(
-        service,
-        symbols["ScanSourceCommand"](
+def _review_import(execute: Callable[[str, Any], Any], dataset: dict[str, Any]) -> Any:
+    from XBrainLab.backend import application as app
+
+    execute(
+        "scan",
+        app.ScanSourceCommand(
             source_path=dataset["import"]["source_path"],
             source_hint=dataset["import"]["source_hint"],
         ),
-        stage="scan",
-        trace=trace,
-        confirm_resource_plan=confirm_resource_plan,
     )
-    _execute(
-        service,
-        symbols["PreviewInterpretationCommand"](
+    execute(
+        "preview",
+        app.PreviewInterpretationCommand(
             choices=dataset["import"]["choices"],
         ),
-        stage="preview",
-        trace=trace,
-        confirm_resource_plan=confirm_resource_plan,
     )
-    validation = _execute(
-        service,
-        symbols["ValidateInterpretationCommand"](),
-        stage="validate",
-        trace=trace,
-        confirm_resource_plan=confirm_resource_plan,
-    )
+    validation = execute("validate", app.ValidateInterpretationCommand())
     return validation.diagnostics.get("validation_decision")
 
 
@@ -73,10 +58,14 @@ def review_dataset(
     service_factory: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Run scan/preview/validate without applying or mutating downstream state."""
-    symbols = _product_symbols()
-    factory = service_factory or symbols["ApplicationService"]
-    service = factory()
+    from XBrainLab.backend import application as app
+
+    factory = service_factory or app.ApplicationService
     trace: list[dict[str, Any]] = []
+    service = factory()
+    execute = partial(
+        _execute, service, trace=trace, confirm_resource_plan=confirm_resource_plan
+    )
     started = time.perf_counter()
     report: dict[str, Any] = {
         "dataset_id": dataset["id"],
@@ -86,9 +75,7 @@ def review_dataset(
         "failures": [],
     }
     try:
-        decision = _review_import(
-            service, symbols, dataset, trace, confirm_resource_plan
-        )
+        decision = _review_import(execute, dataset)
         report["validation_decision"] = decision
         verdict = decision.get("decision") if isinstance(decision, dict) else None
         if verdict not in ("safe", "needs_confirmation"):
@@ -126,10 +113,10 @@ def run_dataset_journey(
     """Replay the command spine; callers retaining publications own final close."""
     if execution_profile not in {"smoke", "showcase"}:
         raise ValueError("execution_profile must be smoke or showcase")
+    from XBrainLab.backend import application as app
     from XBrainLab.backend.training.state import PostTrainingSaliencyPhase
 
-    symbols = _product_symbols()
-    factory = service_factory or symbols["ApplicationService"]
+    factory = service_factory or app.ApplicationService
     dataset_dir = run_root / dataset["id"]
     dataset_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = dataset_dir / "checkpoint.json"
@@ -144,30 +131,22 @@ def run_dataset_journey(
     total_started = time.perf_counter()
     current_stage = "initialize"
     service = factory()
+    execute = partial(
+        _execute, service, trace=trace, confirm_resource_plan=confirm_resource_plan
+    )
     try:
         _set_reproducible_seed(int(evidence["seed"]))
 
         current_stage = "import"
         stage_started = time.perf_counter()
-        evidence["import"]["validation_decision"] = _review_import(
-            service, symbols, dataset, trace, confirm_resource_plan
-        )
-        applied = _execute(
-            service,
-            symbols["ApplyInterpretationCommand"](confirmed=True),
-            stage="apply",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
+        evidence["import"]["validation_decision"] = _review_import(execute, dataset)
+        applied = execute("apply", app.ApplyInterpretationCommand(confirmed=True))
         evidence["import"]["applied"] = True
         evidence["import"]["applied_state"] = _state_section(applied, "interpretation")
         recipe_path = dataset_dir / "import-recipe.json"
-        _execute(
-            service,
-            symbols["SaveInterpretationRecipeCommand"](recipe_path=str(recipe_path)),
-            stage="save_recipe",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
+        execute(
+            "save_recipe",
+            app.SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
         )
         evidence["import"]["recipe_artifact"] = artifact_record(
             recipe_path, kind="import_recipe"
@@ -179,12 +158,9 @@ def run_dataset_journey(
         stage_started = time.perf_counter()
         for operation in dataset["workflow"]["preprocessing"]:
             command_args = dict(operation)
-            result = _execute(
-                service,
-                symbols["PreprocessCommand"](**command_args),
-                stage=f"preprocess:{command_args['operation']}",
-                trace=trace,
-                confirm_resource_plan=confirm_resource_plan,
+            result = execute(
+                f"preprocess:{command_args['operation']}",
+                app.PreprocessCommand(**command_args),
             )
             evidence["preprocessing"].append(
                 {
@@ -195,33 +171,18 @@ def run_dataset_journey(
         evidence["timings"]["preprocess"] = time.perf_counter() - stage_started
         _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
-        current_stage = "epoch"
-        stage_started = time.perf_counter()
-        epoch = _execute(
-            service,
-            symbols["CreateEpochCommand"](**dataset["workflow"]["epoch"]),
-            stage="epoch",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        evidence["epoch"]["state"] = _state_section(epoch, "epoch")
-        evidence["epoch"]["diagnostics"] = dict(epoch.diagnostics)
-        evidence["timings"]["epoch"] = time.perf_counter() - stage_started
-        _checkpoint(checkpoint_path, evidence, current_stage, "completed")
-
-        current_stage = "split"
-        stage_started = time.perf_counter()
-        split = _execute(
-            service,
-            symbols["SaveDatasetSplitCommand"](**dataset["workflow"]["split"]),
-            stage="split",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        evidence["split"]["state"] = _state_section(split, "dataset")
-        evidence["split"]["diagnostics"] = dict(split.diagnostics)
-        evidence["timings"]["split"] = time.perf_counter() - stage_started
-        _checkpoint(checkpoint_path, evidence, current_stage, "completed")
+        for current_stage, command, section in (
+            ("epoch", app.CreateEpochCommand, "epoch"),
+            ("split", app.SaveDatasetSplitCommand, "dataset"),
+        ):
+            stage_started = time.perf_counter()
+            result = execute(
+                current_stage, command(**dataset["workflow"][current_stage])
+            )
+            evidence[current_stage]["state"] = _state_section(result, section)
+            evidence[current_stage]["diagnostics"] = dict(result.diagnostics)
+            evidence["timings"][current_stage] = time.perf_counter() - stage_started
+            _checkpoint(checkpoint_path, evidence, current_stage, "completed")
 
         current_stage = "training"
         stage_started = time.perf_counter()
@@ -232,9 +193,9 @@ def run_dataset_journey(
         expected_repeat_seeds = [
             base_seed + repeat_index for repeat_index in range(repeat_count)
         ]
-        configured = _execute(
-            service,
-            symbols["ConfigureTrainingCommand"](
+        configured = execute(
+            "configure_training",
+            app.ConfigureTrainingCommand(
                 model_name=model["name"],
                 device=model["device"],
                 epoch=model["epochs"],
@@ -247,9 +208,6 @@ def run_dataset_journey(
                 repeat=repeat_count,
                 seed=base_seed,
             ),
-            stage="configure_training",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
         )
         model["resolved_training_state"] = _state_section(configured, "training")
         model["actual_device"] = (
@@ -262,20 +220,11 @@ def run_dataset_journey(
             expected_seeds=expected_repeat_seeds,
         )
         existing_training_records = set(training_output.rglob("record"))
-        _execute(
-            service,
-            symbols["SaliencyCommand"](params=dict(evidence["saliency"]["params"])),
-            stage="configure_saliency",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
+        execute(
+            "configure_saliency",
+            app.SaliencyCommand(params=dict(evidence["saliency"]["params"])),
         )
-        trained = _execute(
-            service,
-            symbols["TrainCommand"](confirmed=True, interactive=False),
-            stage="train",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
+        trained = execute("train", app.TrainCommand(confirmed=True, interactive=False))
         model["terminal_training_state"] = _state_section(trained, "training")
         _wait_for_background_tasks(service, timeout=1800.0)
         persisted_repeat_seeds = _verify_persisted_training_seeds(
@@ -295,12 +244,9 @@ def run_dataset_journey(
 
         current_stage = "saliency"
         stage_started = time.perf_counter()
-        _execute(
-            service,
-            symbols["SaliencyCommand"](params=dict(evidence["saliency"]["params"])),
-            stage="compute_saliency",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
+        execute(
+            "compute_saliency",
+            app.SaliencyCommand(params=dict(evidence["saliency"]["params"])),
         )
         _wait_for_background_tasks(service, timeout=1800.0)
         saliency_status = (
@@ -315,30 +261,11 @@ def run_dataset_journey(
 
         current_stage = "evaluation"
         stage_started = time.perf_counter()
-        history = _execute(
-            service,
-            symbols["QueryStateCommand"]("training_history"),
-            stage="training_history",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        evaluation = _execute(
-            service,
-            symbols["EvaluateCommand"](),
-            stage="evaluate",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
-        saliency = _execute(
-            service,
-            symbols["SaliencyCommand"](),
-            stage="saliency_query",
-            trace=trace,
-            confirm_resource_plan=confirm_resource_plan,
-        )
+        history = execute("training_history", app.QueryStateCommand("training_history"))
+        evaluation = execute("evaluate", app.EvaluateCommand())
+        saliency = execute("saliency_query", app.SaliencyCommand())
         held_out_evaluations = _held_out_evaluations(
             service,
-            symbols,
             evaluation.diagnostics,
         )
         evidence["metrics"] = {
@@ -359,7 +286,6 @@ def run_dataset_journey(
         evidence["saliency"]["query"] = dict(saliency.diagnostics)
         saliency_artifacts, saliency_export = _persist_saliency_artifacts(
             service,
-            symbols,
             dataset_dir / "saliency",
             requested_methods=evidence["saliency"]["methods"],
             max_artifact_bytes=int(
@@ -401,15 +327,19 @@ def run_dataset_journey(
 
 def _execute(
     service: Any,
+    stage: str,
     command: Any,
     *,
-    stage: str,
     trace: list[dict[str, Any]],
     confirm_resource_plan: bool,
 ) -> Any:
-    started = time.perf_counter()
-    result = service.execute(command)
-    trace.append(_trace_result(stage, result, time.perf_counter() - started))
+    def dispatch(name: str, request: Any) -> Any:
+        started = time.perf_counter()
+        result = service.execute(request)
+        trace.append(_trace_result(name, result, time.perf_counter() - started))
+        return result
+
+    result = dispatch(stage, command)
     error_type = getattr(getattr(result, "error_type", None), "value", "")
     if not result.ok and error_type == "confirmation_required":
         challenge = (
@@ -427,15 +357,7 @@ def _execute(
                 resource_preflight_confirmed=True,
                 resource_preflight_token=challenge,
             )
-            started = time.perf_counter()
-            result = service.execute(approved)
-            trace.append(
-                _trace_result(
-                    f"{stage}:resource_confirmed",
-                    result,
-                    time.perf_counter() - started,
-                )
-            )
+            result = dispatch(f"{stage}:resource_confirmed", approved)
     if not result.ok:
         raise ProductCommandError(stage, result)
     return result
@@ -590,7 +512,6 @@ def _verify_configured_training_seeds(
 
 def _held_out_evaluations(
     service: Any,
-    symbols: dict[str, Any],
     evaluation_summary: dict[str, Any],
 ) -> list[dict[str, Any]]:
     import numpy as np
@@ -600,6 +521,8 @@ def _held_out_evaluations(
         f1_score,
         roc_auc_score,
     )
+
+    from XBrainLab.backend import application as app
 
     publication = service.get_view_publication()
     plans = evaluation_summary.get("plans")
@@ -615,9 +538,9 @@ def _held_out_evaluations(
             if isinstance(identity, dict) and "plan_index" in identity
             else fallback_index
         )
-        request = symbols["EvaluationRenderRequest"](
+        request = app.EvaluationRenderRequest(
             publication_generation=publication.generation,
-            selection=symbols["EvaluationPlanIdentity"](plan_index=plan_index),
+            selection=app.EvaluationPlanIdentity(plan_index=plan_index),
             trainer_identity=publication.training_boundary.trainer_identity,
             split_specification_fingerprint=(
                 publication.state.dataset.split_specification_fingerprint
@@ -710,13 +633,14 @@ def _softmax(outputs: Any) -> Any:
 
 def _persist_saliency_artifacts(
     service: Any,
-    symbols: dict[str, Any],
     output_dir: Path,
     *,
     requested_methods: list[str],
     max_artifact_bytes: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     import numpy as np
+
+    from XBrainLab.backend import application as app
 
     publication = service.get_view_publication()
     coverage = publication.state.visualization.saliency_coverage
@@ -729,10 +653,10 @@ def _persist_saliency_artifacts(
         for method in run.methods:
             if method.method not in requested or not method.complete:
                 continue
-            request = symbols["SaliencyRenderRequest"](
+            request = app.SaliencyRenderRequest(
                 publication_generation=publication.generation,
-                run=symbols["SaliencyRunIdentity"](
-                    plan=symbols["SaliencyPlanIdentity"](plan_index=run.plan_index),
+                run=app.SaliencyRunIdentity(
+                    plan=app.SaliencyPlanIdentity(plan_index=run.plan_index),
                     run_index=run.run_index,
                 ),
                 method=method.method,
@@ -818,30 +742,3 @@ def _settle_service(
                     )
             except Exception as exc:
                 failures.append(_failure_from_exception("cleanup", exc))
-
-
-def _product_symbols() -> dict[str, Any]:
-    from XBrainLab.backend import application
-
-    names = (
-        "ApplicationService",
-        "ApplyInterpretationCommand",
-        "ConfigureTrainingCommand",
-        "CreateEpochCommand",
-        "EvaluateCommand",
-        "EvaluationPlanIdentity",
-        "EvaluationRenderRequest",
-        "SaveDatasetSplitCommand",
-        "PreprocessCommand",
-        "PreviewInterpretationCommand",
-        "QueryStateCommand",
-        "SaliencyCommand",
-        "SaliencyPlanIdentity",
-        "SaliencyRenderRequest",
-        "SaliencyRunIdentity",
-        "SaveInterpretationRecipeCommand",
-        "ScanSourceCommand",
-        "TrainCommand",
-        "ValidateInterpretationCommand",
-    )
-    return {name: getattr(application, name) for name in names}

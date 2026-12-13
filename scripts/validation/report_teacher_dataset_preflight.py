@@ -29,14 +29,17 @@ from scripts.validation.fetch_public_eeg_fixtures import (
     fixture_profile_size_bytes,
     resolve_public_fixture_dir,
 )
+from scripts.validation.report_data_interpretation_format_matrix import (
+    ReportStageError,
+    report_stage,
+    run_report_import,
+)
 from XBrainLab.backend.application import (
-    ApplicationService,
-    ApplyInterpretationCommand,
     CreateEpochCommand,
     PreviewInterpretationCommand,
     ScanSourceCommand,
-    ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.logger import logger as xbrainlab_logger
 
@@ -140,10 +143,6 @@ def _quiet_runtime() -> Any:
             xbrainlab_logger.disabled = previous_disabled
 
 
-def _stage(result: Any) -> dict[str, Any]:
-    return {"ok": bool(result.ok), "message": str(result.message)}
-
-
 def _failed(
     result: dict[str, Any],
     stage: str,
@@ -155,6 +154,14 @@ def _failed(
     return result
 
 
+def _mismatches(observations: dict[str, Any], expected: dict[str, Any]) -> list[str]:
+    return [
+        f"{name}: expected {expected_value!r}, got {observations.get(name)!r}"
+        for name, expected_value in expected.items()
+        if observations.get(name) != expected_value
+    ]
+
+
 def _check_observations(
     result: dict[str, Any],
     observations: dict[str, Any],
@@ -162,11 +169,7 @@ def _check_observations(
     success_message: str,
 ) -> dict[str, Any]:
     result["observations"] = observations
-    mismatches = [
-        f"{name}: expected {expected_value!r}, got {observations.get(name)!r}"
-        for name, expected_value in expected.items()
-        if observations.get(name) != expected_value
-    ]
+    mismatches = _mismatches(observations, expected)
     if mismatches:
         return _failed(
             result,
@@ -338,48 +341,20 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
     service: ApplicationService | None = None
     try:
         with _quiet_runtime():
-            active_service = ApplicationService(Study())
-            service = active_service
-            scan = active_service.execute(
+            service = ApplicationService(Study())
+            scan, _, validation_payload, applied = run_report_import(
+                service,
+                result["stages"],
                 ScanSourceCommand(
                     source_path=str(dataset_root),
                     source_hint="bids",
                     selected_bids_subjects=["001"],
-                )
+                ),
+                lambda: PreviewInterpretationCommand(
+                    choices=build_openneuro_p300_choices(dataset_root)
+                ),
             )
-            result["stages"]["scan"] = _stage(scan)
-            if not scan.ok:
-                return _failed(result, "scan", scan.message)
-
-            choices = build_openneuro_p300_choices(dataset_root)
-            preview = active_service.execute(
-                PreviewInterpretationCommand(choices=choices)
-            )
-            result["stages"]["preview"] = _stage(preview)
-            if not preview.ok:
-                return _failed(result, "preview", preview.message)
-
-            validation = active_service.execute(ValidateInterpretationCommand())
-            result["stages"]["validate"] = _stage(validation)
-            if not validation.ok:
-                return _failed(result, "validate", validation.message)
-            validation_payload = validation.diagnostics.get(
-                "validation_decision",
-                {},
-            )
-            if validation_payload.get("decision") == "blocked":
-                return _failed(
-                    result,
-                    "validate",
-                    "Validation blocked apply: "
-                    + "; ".join(validation_payload.get("blocked_reasons", [])),
-                )
-
-            applied = active_service.execute(ApplyInterpretationCommand(confirmed=True))
-            result["stages"]["apply"] = _stage(applied)
-            if not applied.ok:
-                return _failed(result, "apply", applied.message)
-            background_ready = active_service.wait_for_background_tasks(timeout=30.0)
+            background_ready = service.wait_for_background_tasks(timeout=30.0)
             result["stages"]["post_apply_background"] = {
                 "ok": background_ready,
                 "message": (
@@ -401,7 +376,7 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
             handoff = applied.state.interpretation.epoch_handoff
             stored_events_by_run = []
             timing_checks = []
-            for data in active_service.study.loaded_data_list:
+            for data in service.study.loaded_data_list:
                 events, event_id = data.get_event_list()
                 stored_events_by_run.append(
                     {
@@ -413,16 +388,14 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
                 timing_checks.append(
                     _review_openneuro_event_timing(data, eeg_dir=eeg_dir)
                 )
-            epoch = active_service.execute(
+            epoch = service.execute(
                 CreateEpochCommand(
                     t_min=-0.2,
                     t_max=0.5,
                     event_ids=["noise", "oddball", "standard"],
                 )
             )
-            result["stages"]["epoch_handoff"] = _stage(epoch)
-            if not epoch.ok:
-                return _failed(result, "epoch_handoff", epoch.message)
+            report_stage(result["stages"], "epoch_handoff", epoch)
             observations = {
                 "bids_detected": bool(
                     applied.state.interpretation.bids.get("is_bids", False)
@@ -490,6 +463,8 @@ def run_openneuro_p300_case(repo_root: Path = ROOT) -> dict[str, Any]:
                 "created 2,243 epochs after reporting and excluding two "
                 "recording-boundary events.",
             )
+    except ReportStageError as exc:
+        return _failed(result, exc.stage, str(exc))
     except Exception as exc:
         return _failed(
             result,
@@ -542,17 +517,14 @@ def _run_raw_edf_case(
     service: ApplicationService | None = None
     try:
         with _quiet_runtime():
-            active_folder_service = ApplicationService(Study())
-            folder_service = active_folder_service
-            folder_scan = active_folder_service.execute(
+            folder_service = ApplicationService(Study())
+            folder_scan = folder_service.execute(
                 ScanSourceCommand(
                     source_path=str(fixture_root),
                     source_hint="folder",
                 )
             )
-            result["stages"]["folder_scan"] = _stage(folder_scan)
-            if not folder_scan.ok:
-                return _failed(result, "folder_scan", folder_scan.message)
+            report_stage(result["stages"], "folder_scan", folder_scan)
             folder_payload = _scan_payload(folder_scan)
             capability = _find_capability(
                 list(folder_payload.get("format_capabilities", [])),
@@ -572,11 +544,7 @@ def _run_raw_edf_case(
                 "context_role": capability.get("role"),
                 "context_status": capability.get("status"),
             }
-            folder_mismatches = [
-                (f"{name}: expected {expected!r}, got {folder_observed.get(name)!r}")
-                for name, expected in folder_expectations.items()
-                if folder_observed.get(name) != expected
-            ]
+            folder_mismatches = _mismatches(folder_observed, folder_expectations)
             if folder_mismatches:
                 return _failed(
                     result,
@@ -584,43 +552,16 @@ def _run_raw_edf_case(
                     "; ".join(folder_mismatches),
                 )
 
-            active_service = ApplicationService(Study())
-            service = active_service
-            scan = active_service.execute(
-                ScanSourceCommand(
-                    source_path=str(eeg_path),
-                    source_hint="file",
-                )
+            service = ApplicationService(Study())
+            _, _, validation_payload, applied = run_report_import(
+                service,
+                result["stages"],
+                ScanSourceCommand(source_path=str(eeg_path), source_hint="file"),
+                PreviewInterpretationCommand,
+                blocked_message="Raw import was unexpectedly blocked.",
             )
-            result["stages"]["scan"] = _stage(scan)
-            if not scan.ok:
-                return _failed(result, "scan", scan.message)
-
-            preview = active_service.execute(PreviewInterpretationCommand())
-            result["stages"]["preview"] = _stage(preview)
-            if not preview.ok:
-                return _failed(result, "preview", preview.message)
-
-            validation = active_service.execute(ValidateInterpretationCommand())
-            result["stages"]["validate"] = _stage(validation)
-            if not validation.ok:
-                return _failed(result, "validate", validation.message)
-            decision = validation.diagnostics.get(
-                "validation_decision",
-                {},
-            ).get("decision")
-            if decision == "blocked":
-                return _failed(
-                    result,
-                    "validate",
-                    "Raw import was unexpectedly blocked.",
-                )
-
-            applied = active_service.execute(ApplyInterpretationCommand(confirmed=True))
-            result["stages"]["apply"] = _stage(applied)
-            if not applied.ok:
-                return _failed(result, "apply", applied.message)
-            raw = active_service.study.loaded_data_list[0].get_mne()
+            decision = validation_payload.get("decision")
+            raw = service.study.loaded_data_list[0].get_mne()
             handoff = applied.state.interpretation.epoch_handoff
             observations = {
                 **folder_observed,
@@ -645,6 +586,8 @@ def _run_raw_edf_case(
                 "The selected EDF recording imported as raw EEG; its companion "
                 "annotation/report file remained an explicit unsupported sidecar.",
             )
+    except ReportStageError as exc:
+        return _failed(result, exc.stage, str(exc))
     except Exception as exc:
         return _failed(
             result,
