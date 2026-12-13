@@ -31,9 +31,9 @@ Reuse a passing focused result until relevant source/environment changes; final 
 the exact-source evidence below. Do not launch equivalent full local work while waiting for CI.
 
 Use existing Ruff/pytest entry points with explicit changed paths or behavior test node IDs for L0/L1.
-The Poe tasks `check` and `check-full` include whole-project analysis and all unit tests; `test-backend`
-includes the entire integration directory; `typecheck-fast` runs whole-project Basedpyright. Their names
-do not make them fast feedback commands. They remain explicit aggregate tools, never per-edit defaults.
+Use the [suite commands](../developer/testing.md) for backend, UI and Assistant tests.
+Poe `check` and `check-full` include whole-project analysis and all unit tests.
+`typecheck-fast` runs whole-project Basedpyright. Reserve these for aggregate checks.
 Before widening a slow run, inspect existing JUnit/timing data and separate collection/import, fixture,
 test and teardown cost. Measure only the missing bounded path, not the full suite to obtain a ranking.
 Do not add a second test-selection framework, a coverage target outside an approved active plan, or

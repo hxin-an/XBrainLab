@@ -112,51 +112,27 @@ def choose_compute_plan(
     force_cpu: bool,
 ) -> ComputePlan:
     """Select CUDA only for an NVIDIA driver compatible with CUDA 13."""
-    driver_version: str | None = None
-    gpu_name: str | None = None
-    first_line = next(
-        (line.strip() for line in nvidia_smi_output.splitlines() if line.strip()),
-        "",
-    )
-    if first_line:
-        driver_text, separator, name = first_line.partition(",")
-        driver_version = driver_text.strip() or None
-        gpu_name = name.strip() if separator and name.strip() else None
-
-    if force_cpu:
-        return ComputePlan(
-            extra="cpu",
-            forced=True,
-            driver_version=driver_version,
-            gpu_name=gpu_name,
-            reason="CPU was explicitly requested.",
-        )
-
+    first = next((line for line in nvidia_smi_output.splitlines() if line.strip()), "")
+    driver, _, name = first.partition(",")
+    driver_version = driver.strip() or None
+    gpu_name = name.strip() or None
     try:
-        driver_major = int(str(driver_version or "").split(".", maxsplit=1)[0])
+        driver_major = int(driver.partition(".")[0])
     except ValueError:
         driver_major = 0
-    if driver_major >= CUDA_MINIMUM_DRIVER_MAJOR:
-        return ComputePlan(
-            extra="cuda",
-            forced=False,
-            driver_version=driver_version,
-            gpu_name=gpu_name,
-            reason=(
-                f"NVIDIA driver {driver_version} meets the R"
-                f"{CUDA_MINIMUM_DRIVER_MAJOR}+ requirement."
-            ),
-        )
-    if driver_version:
-        reason = (
-            f"NVIDIA driver {driver_version} is older than R"
-            f"{CUDA_MINIMUM_DRIVER_MAJOR}; using CPU."
-        )
+
+    cuda = not force_cpu and driver_major >= CUDA_MINIMUM_DRIVER_MAJOR
+    if force_cpu:
+        reason = "CPU was explicitly requested."
+    elif cuda:
+        reason = f"NVIDIA driver {driver_version} meets the R{CUDA_MINIMUM_DRIVER_MAJOR}+ requirement."
+    elif driver_version:
+        reason = f"NVIDIA driver {driver_version} is older than R{CUDA_MINIMUM_DRIVER_MAJOR}; using CPU."
     else:
         reason = "No compatible NVIDIA driver was detected; using CPU."
     return ComputePlan(
-        extra="cpu",
-        forced=False,
+        extra="cuda" if cuda else "cpu",
+        forced=force_cpu,
         driver_version=driver_version,
         gpu_name=gpu_name,
         reason=reason,
@@ -258,10 +234,9 @@ def _run(
     *,
     cwd: Path,
     env: dict[str, str] | None = None,
-    capture: bool = False,
     stage: str,
     timeout: float | None = None,
-) -> subprocess.CompletedProcess[str]:
+) -> None:
     command = [str(item) for item in argv]
     print(f"\n[{stage}]")
     LOGGER.info("started: %s", stage)
@@ -270,19 +245,13 @@ def _run(
         cwd=cwd,
         env=env,
         text=True,
-        capture_output=capture,
         check=False,
         timeout=timeout,
     )
     if result.returncode != 0:
         LOGGER.error("failed (%s): %s", result.returncode, stage)
-        detail = ""
-        if capture:
-            detail = (result.stderr or result.stdout or "").strip()
-        suffix = f" {detail}" if detail else ""
-        raise SetupError(f"{stage} failed with exit code {result.returncode}.{suffix}")
+        raise SetupError(f"{stage} failed with exit code {result.returncode}.")
     LOGGER.info("completed: %s", stage)
-    return result
 
 
 def _nvidia_smi_output(repo_root: Path) -> str:
@@ -729,30 +698,23 @@ def _setup_environment(
     setup_env["POETRY_INSTALLER_RE_RESOLVE"] = "true"
     setup_env["XBRAINLAB_MODEL_CACHE_DIR"] = str(model_cache)
 
-    _run(
-        [poetry, "config", "virtualenvs.in-project", "true", "--local"],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Configure repository-local environment",
+    steps = (
+        (
+            "Configure repository-local environment",
+            [poetry, "config", "virtualenvs.in-project", "true", "--local"],
+        ),
+        (
+            "Configure deterministic Poetry resolution",
+            [poetry, "config", "installer.re-resolve", "true", "--local"],
+        ),
+        ("Select Windows Python 3.12", [poetry, "env", "use", bootstrap_python]),
+        (
+            f"Install XBrainLab dependencies ({compute.extra})",
+            poetry_sync_argv(poetry, compute.extra),
+        ),
     )
-    _run(
-        [poetry, "config", "installer.re-resolve", "true", "--local"],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Configure deterministic Poetry resolution",
-    )
-    _run(
-        [poetry, "env", "use", bootstrap_python],
-        cwd=repo_root,
-        env=setup_env,
-        stage="Select Windows Python 3.12",
-    )
-    _run(
-        poetry_sync_argv(poetry, compute.extra),
-        cwd=repo_root,
-        env=setup_env,
-        stage=f"Install XBrainLab dependencies ({compute.extra})",
-    )
+    for stage, command in steps:
+        _run(command, cwd=repo_root, env=setup_env, stage=stage)
 
     environment_python = repo_root / ".venv" / "Scripts" / "python.exe"
     ready_state = _inspect_environment(repo_root / ".venv")

@@ -11,18 +11,14 @@ from typing import ClassVar
 import pytest
 
 from scripts.dev import manual_environment as manual
+from tests.unit.scripts.handoff_checkout import init_checkout
 
 
 @pytest.fixture
-def source(tmp_path):
+def source(tmp_path, isolated_handoff_git_environment):
     root = tmp_path / "manual source"
     root.mkdir()
-    for command in (
-        ["git", "init", "-q", str(root)],
-        ["git", "-C", str(root), "config", "user.email", "test@example.invalid"],
-        ["git", "-C", str(root), "config", "user.name", "Test"],
-    ):
-        subprocess.run(command, check=True, capture_output=True)  # noqa: S603
+    init_checkout(root)
     (root / "pyproject.toml").write_text(
         "# 手測環境\n[project]\ndependencies = []\n", encoding="utf-8"
     )

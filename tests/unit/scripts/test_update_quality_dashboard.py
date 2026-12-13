@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,31 +11,18 @@ import pytest
 import scripts.dev.handoff_evidence_recorder as recorder
 import scripts.dev.update_quality_dashboard as dashboard
 from scripts.dev.run_handoff_validation_manifest import run_handoff_manifest
+from tests.unit.scripts.handoff_checkout import git_output, init_checkout
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch):
-    git = shutil.which("git")
-    assert git
-
-    def run(*args):
-        subprocess.run([git, *args], cwd=tmp_path, check=True, capture_output=True)  # noqa: S603
-
-    run("init", "-q", "-b", "candidate")
+def source(tmp_path, monkeypatch, isolated_handoff_git_environment):
+    init_checkout(tmp_path)
     (tmp_path / ".gitignore").write_text("build/\n", encoding="utf-8")
     (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
-    run("add", ".")
-    run(
-        "-c",
-        "user.name=test",
-        "-c",
-        "user.email=test@example.org",
-        "commit",
-        "-qm",
-        "initial",
-    )
-    run("branch", "base")
-    run("branch", "--set-upstream-to", "base")
+    git_output(tmp_path, "add", ".")
+    git_output(tmp_path, "commit", "-qm", "initial")
+    git_output(tmp_path, "branch", "base")
+    git_output(tmp_path, "branch", "--set-upstream-to", "base")
     monkeypatch.setattr(dashboard, "ROOT", tmp_path)
     return tmp_path
 
@@ -192,9 +177,7 @@ def test_summary_rechecks_source_after_reading_calibration(
 
 def test_summary_refuses_staged_local_settings(dossier, source):
     (source / "settings.json").write_text('{"changed":true}', encoding="utf-8")
-    git = shutil.which("git")
-    assert git
-    subprocess.run([git, "add", "settings.json"], cwd=source, check=True)  # noqa: S603
+    git_output(source, "add", "settings.json")
     assert _run(dossier) == 1
     assert not (dossier / "dashboard").exists()
 

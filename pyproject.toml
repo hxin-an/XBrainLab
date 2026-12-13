@@ -255,26 +255,16 @@ run = "python run.py"
 # Testing
 test-unit = "python scripts/dev/run_tests.py unit"
 test-integration = "python scripts/dev/run_tests.py integration"
-test-backend = "pytest tests/unit/backend tests/integration -v"
-test-ui = "pytest tests/unit/ui -v"
-test-llm = "pytest tests/unit/llm -v"
-test-real = "pytest tests/unit/llm/tools/real"
 test-all = "python scripts/dev/run_tests.py all"
 test-cov = { cmd = "python scripts/dev/run_tests.py all", env = { XBL_TEST_COVERAGE = "1" } }
 
 # Code Quality
 lint = "ruff check ."
-lint-fix = "ruff check . --fix"
-format = "ruff format ."
 typecheck-fast = "python scripts/dev/run_basedpyright_regression.py"
 mypy = "mypy XBrainLab/"
-mypy-daemon = "dmypy run -- --config-file pyproject.toml XBrainLab/"
 check-architecture = "python tests/architecture_compliance.py"
 check = ["lint", "typecheck-fast", "test-unit", "check-architecture"]
 check-full = ["lint", "typecheck-fast", "mypy", "test-unit", "check-architecture"]
-
-# Utilities
-pre-commit-run = "pre-commit run --all-files"
 
 # Changelog (自動化)
 changelog = "cz changelog"

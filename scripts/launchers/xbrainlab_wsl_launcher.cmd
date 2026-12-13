@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions
 
-if not defined XBRAINLAB_REPO_WIN set "XBRAINLAB_REPO_WIN=D:\workspace_v2\projects\lab\xbrainlab"
+if not defined XBRAINLAB_REPO_WIN for %%I in ("%~dp0..\..") do set "XBRAINLAB_REPO_WIN=%%~fI"
 set "XBRAINLAB_PS1=%XBRAINLAB_REPO_WIN%\scripts\launchers\xbrainlab_wsl_launcher.ps1"
 
 echo XBrainLab launcher bootstrap
-echo Active Windows repo: %XBRAINLAB_REPO_WIN%
-echo PowerShell launcher: %XBRAINLAB_PS1%
+echo Active Windows repo: "%XBRAINLAB_REPO_WIN%"
+echo PowerShell launcher: "%XBRAINLAB_PS1%"
 echo Starting PowerShell launcher...
 echo.
 
@@ -19,7 +19,7 @@ if errorlevel 1 (
 
 if not exist "%XBRAINLAB_PS1%" (
   echo Launcher script was not found:
-  echo   %XBRAINLAB_PS1%
+  echo   "%XBRAINLAB_PS1%"
   echo This desktop command is expected to delegate to the active repo, not a generated stale app.
   pause
   exit /b 1

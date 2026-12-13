@@ -1,7 +1,6 @@
 """Import campaign completion and reuse must fail closed."""
 
 import json
-import subprocess
 
 import pytest
 
@@ -14,6 +13,7 @@ from scripts.validation.run_moabb_import_conformance import (
     completion_status,
     require_same_identity,
 )
+from tests.unit.scripts.handoff_checkout import git_output, init_checkout
 
 
 def test_missing_required_case_cannot_be_a_complete_campaign():
@@ -38,11 +38,10 @@ def test_identical_resume_is_allowed():
     require_same_identity({"source": "a"}, {"source": "a"})
 
 
-def test_campaign_rejects_downgrade_of_previously_promoted_case(tmp_path, monkeypatch):
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(tmp_path), *args], timeout=15)  # noqa: S603,S607 - fixed Git fixture commands, no user input.
-
-    git("init", "--quiet")
+def test_campaign_rejects_downgrade_of_previously_promoted_case(
+    tmp_path, monkeypatch, isolated_handoff_git_environment
+):
+    init_checkout(tmp_path)
     path = tmp_path / CATALOG_PATH.relative_to(campaign.REPO_ROOT)
     path.parent.mkdir(parents=True)
     catalog = load_catalog()
@@ -50,17 +49,9 @@ def test_campaign_rejects_downgrade_of_previously_promoted_case(tmp_path, monkey
     row["status"] = "required"
     row["evidence_hashes"] = ["1" * 64]  # This Git-only fixture does not execute EEG.
     path.write_text(json.dumps(catalog), encoding="utf-8")
-    git("add", ".")
-    git(
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "-qm",
-        "accepted",
-    )
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git_output(tmp_path, "add", ".")
+    git_output(tmp_path, "commit", "-qm", "accepted")
+    git_output(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
     monkeypatch.setattr(campaign, "REPO_ROOT", tmp_path)
     campaign._identity(path)
     row["status"] = "blocked"

@@ -14,16 +14,21 @@ def git_output(repo: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     return completed.stdout.strip()
+
+
+def init_checkout(repo: Path) -> None:
+    git_output(repo, "init", "-q", "-b", "candidate")
+    git_output(repo, "config", "user.email", "test@example.invalid")
+    git_output(repo, "config", "user.name", "Test")
 
 
 def make_handoff_checkout(tmp_path: Path) -> tuple[Path, str, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
-    git_output(repo, "init", "-q")
-    git_output(repo, "config", "user.email", "test@example.com")
-    git_output(repo, "config", "user.name", "Test")
+    init_checkout(repo)
     (repo / ".gitignore").write_text("build/\nsettings.json\n", encoding="utf-8")
     (repo / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
     (repo / "settings.json").write_text('{"local": false}\n', encoding="utf-8")
