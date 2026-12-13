@@ -98,21 +98,39 @@ def test_assistant_first_start_installs_desktop_publication_owner(qapp, qtbot):
     }
 
 
-def test_mainwindow_replays_initial_publication_after_deferred_startup(qapp, qtbot):
-    from XBrainLab.backend.application.runtime import application_service_initialized
+def _dataset_panel(window: MainWindow):
+    from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
+    panel = getattr(window, "dataset_panel", None)
+    assert isinstance(panel, DatasetPanel)
+    return panel
+
+
+@pytest.fixture
+def deferred_window(qapp, qtbot) -> MainWindow:
     study = Study()
     with patch.object(MainWindow, "_schedule_startup_prewarm"):
         window = MainWindow(study)
     qtbot.addWidget(window)
+    assert window.study is study
+    return window
 
+
+def test_mainwindow_replays_initial_publication_after_deferred_startup(
+    deferred_window: MainWindow, qtbot
+):
+    from XBrainLab.backend.application.runtime import application_service_initialized
+
+    window = deferred_window
+    dataset = _dataset_panel(window)
+    study = window.study
     assert window._application_publication_renderer is None
     assert application_service_initialized(study) is False
     assert window._deferred_application_subscriptions
-    assert window.dataset_panel.sidebar.import_btn.isEnabled() is False
+    assert dataset.sidebar.import_btn.isEnabled() is False
 
     with patch.object(
-        window.dataset_panel,
+        dataset,
         "rebind_application_publication_port",
     ) as rebind_dataset:
         renderer = window._ensure_application_publication_renderer()
@@ -123,9 +141,7 @@ def test_mainwindow_replays_initial_publication_after_deferred_startup(qapp, qtb
     assert window._deferred_application_subscriptions == []
     publication = renderer.service.get_view_publication()
     qtbot.waitUntil(
-        lambda: (
-            window.dataset_panel._last_application_revision >= publication.revision
-        ),
+        lambda: (dataset._last_application_revision >= publication.revision),
         timeout=1_000,
     )
     qtbot.waitUntil(
@@ -134,7 +150,8 @@ def test_mainwindow_replays_initial_publication_after_deferred_startup(qapp, qtb
         ),
         timeout=1_000,
     )
-    assert window.dataset_panel.sidebar.import_btn.isEnabled() is True
+    assert _dataset_panel(window) is dataset
+    assert dataset.sidebar.import_btn.isEnabled() is True
 
 
 def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
@@ -193,8 +210,8 @@ def test_mainwindow_does_not_rebuild_or_rebind_publication_while_unavailable(
 
 
 def test_mainwindow_typed_dataset_import_does_not_require_legacy_controller(
-    qapp,
-    qtbot,
+    monkeypatch,
+    deferred_window: MainWindow,
 ):
     from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
         EegSourceSelection,
@@ -210,21 +227,20 @@ def test_mainwindow_typed_dataset_import_does_not_require_legacy_controller(
         def get_result(self):
             return EegSourceSelection(kind="files", paths=("/tmp/example.edf",))
 
-    study = Study()
-    with patch.object(MainWindow, "_schedule_startup_prewarm"):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+    window = deferred_window
     renderer = window._ensure_application_publication_renderer()
     assert renderer is not None
-    assert window.dataset_panel._publication_port is not None
+    dataset = _dataset_panel(window)
+    assert dataset._publication_port is not None
     assert (
-        window.dataset_panel._publication_port.get_view_publication()
+        dataset._publication_port.get_view_publication()
         == renderer.service.get_view_publication()
     )
 
-    handler = window.dataset_panel.action_handler
-    handler._data_interpretation._source_chooser_dialog_class = lambda: (
-        _AcceptedChooser
+    handler = dataset.action_handler
+    monkeypatch.setattr(
+        "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
+        _AcceptedChooser,
     )
     expected = InteractionOutcome.accepted("Review started")
     with (
@@ -244,19 +260,17 @@ def test_mainwindow_typed_dataset_import_does_not_require_legacy_controller(
 
 
 def test_mainwindow_typed_preprocess_sidebar_uses_publication_without_controller(
-    qapp,
-    qtbot,
+    deferred_window: MainWindow,
 ):
-    study = Study()
-    with patch.object(MainWindow, "_schedule_startup_prewarm"):
-        window = MainWindow(study)
-    qtbot.addWidget(window)
+    window = deferred_window
     renderer = window._ensure_application_publication_renderer()
     assert renderer is not None
 
-    panel = window._materialize_panel(1)
+    from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
 
-    assert panel is window.preprocess_panel
+    panel = window._materialize_panel(1)
+    assert isinstance(panel, PreprocessPanel)
+    assert panel is getattr(window, "preprocess_panel", None)
     assert panel._publication_port is not None
     assert (
         panel._publication_port.get_view_publication()
@@ -388,8 +402,10 @@ def test_mainwindow_application_publication_updates_registered_data_summary(
     main_window._render_application_view_publication(publication)
 
     assert panel.has_data is True
-    assert panel.table.item(panel.row_map["EEG files"], 1).text() == "1"
-    assert panel.table.item(panel.row_map["Channels"], 1).text() == "22"
+    for field, expected in (("EEG files", "1"), ("Channels", "22")):
+        item = panel.table.item(panel.row_map[field], 1)
+        assert item is not None
+        assert item.text() == expected
 
 
 def test_navigation(main_window, qtbot):

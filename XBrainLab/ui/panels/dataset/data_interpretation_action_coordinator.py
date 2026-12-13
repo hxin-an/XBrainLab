@@ -74,14 +74,6 @@ def _dataset_dialog_start_directory() -> str:
     return next((str(path) for path in candidates if path.is_dir()), "")
 
 
-def _default_loading_dialog_class() -> type[Any]:
-    from XBrainLab.ui.dialogs.dataset.data_interpretation_loading_dialog import (  # noqa: PLC0415
-        DataInterpretationLoadingDialog,
-    )
-
-    return DataInterpretationLoadingDialog
-
-
 @dataclass(frozen=True)
 class _InterpretationReviewState:
     scan: dict[str, Any]
@@ -136,24 +128,6 @@ class DataInterpretationActionCoordinator:
         self._operation_presenter: OwnedOperationPresenter | None = None
         self._busy_control: tuple[Any, bool] | None = None
 
-    _loading_dialog_class = staticmethod(_default_loading_dialog_class)
-
-    @staticmethod
-    def _bids_subject_dialog_class() -> type[Any]:
-        from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (  # noqa: PLC0415
-            BidsSubjectSelectionDialog,
-        )
-
-        return BidsSubjectSelectionDialog
-
-    @staticmethod
-    def _source_chooser_dialog_class() -> type[Any]:
-        from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (  # noqa: PLC0415
-            EegSourceChooserDialog,
-        )
-
-        return EegSourceChooserDialog
-
     def _open_loading_dialog(
         self,
         *,
@@ -162,8 +136,11 @@ class DataInterpretationActionCoordinator:
     ) -> object:
         self._close_loading_dialog()
         token = object()
-        dialog_class = self._loading_dialog_class()
-        dialog = dialog_class(
+        from XBrainLab.ui.dialogs.dataset.data_interpretation_loading_dialog import (  # noqa: PLC0415
+            DataInterpretationLoadingDialog,
+        )
+
+        dialog = DataInterpretationLoadingDialog(
             self._loading_dialog_parent(),
             initial_step=initial_step,
         )
@@ -330,7 +307,11 @@ class DataInterpretationActionCoordinator:
             )
             return InteractionOutcome.blocked(message)
 
-        chooser = self._source_chooser_dialog_class()(
+        from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (  # noqa: PLC0415
+            EegSourceChooserDialog,
+        )
+
+        chooser = EegSourceChooserDialog(
             self.panel,
             start_directory=_dataset_dialog_start_directory(),
         )
@@ -518,8 +499,11 @@ class DataInterpretationActionCoordinator:
             )
             return InteractionOutcome.blocked(message)
 
-        dialog_class = self._bids_subject_dialog_class()
-        dialog = dialog_class(self.panel, catalog=catalog)
+        from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (  # noqa: PLC0415
+            BidsSubjectSelectionDialog,
+        )
+
+        dialog = BidsSubjectSelectionDialog(self.panel, catalog=catalog)
         if not dialog.exec() or not self._import_context_is_available():
             return InteractionOutcome.cancelled("BIDS subject selection was cancelled.")
         selected_subjects = [

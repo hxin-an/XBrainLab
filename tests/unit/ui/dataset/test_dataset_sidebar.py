@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
+from PyQt6.QtWidgets import QComboBox, QLabel, QPushButton, QWidget
 
 from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
@@ -110,8 +110,8 @@ def test_bids_layout_opens_the_same_dialog_summary_without_dispatching_apply(
             return False
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar._electrode_layout_dialog_class",
-        lambda: SummaryDialog,
+        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
+        SummaryDialog,
     )
 
     outcome = sidebar.open_electrode_layout()
@@ -178,8 +178,8 @@ def test_bids_layout_restore_dispatches_only_the_restore_command(sidebar, monkey
             return True
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar._electrode_layout_dialog_class",
-        lambda: RestoreDialog,
+        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
+        RestoreDialog,
     )
 
     outcome = sidebar.open_electrode_layout()
@@ -253,8 +253,8 @@ def test_electrode_layout_review_is_generation_fenced_before_replace_or_restore(
             return ["C3"]
 
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar._electrode_layout_dialog_class",
-        lambda: ReviewedDialog,
+        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
+        ReviewedDialog,
     )
 
     outcome = sidebar.open_electrode_layout()
@@ -302,16 +302,17 @@ def test_replace_layout_accepts_numpy_positions_from_the_real_picker(
         )
     qtbot.addWidget(dialog)
     dialog.show_mapping_page()
+    assert dialog.table is not None
     for row in range(dialog.table.rowCount()):
         combo = dialog.table.cellWidget(row, 1)
-        assert combo is not None
+        assert isinstance(combo, QComboBox)
         combo.setCurrentIndex(row + 1)
     dialog.accept()
     assert isinstance(dialog.get_result()[1], np.ndarray)
     monkeypatch.setattr(dialog, "exec", lambda: True)
     monkeypatch.setattr(
-        "XBrainLab.ui.panels.dataset.sidebar._electrode_layout_dialog_class",
-        lambda: lambda *_args, **_kwargs: dialog,
+        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
+        lambda *_args, **_kwargs: dialog,
     )
     monkeypatch.setattr(
         "XBrainLab.ui.panels.dataset.sidebar.get_command_capability",
@@ -457,6 +458,7 @@ def test_publication_refreshes_only_an_active_pending_electrode_summary(
     assert title.text() == "Dataset electrode coordinates"
     dialog.show_mapping_page()
     sidebar.update_sidebar()
+    assert dialog.mapping_page is not None
     assert dialog.mapping_page.isHidden() is False
 
 

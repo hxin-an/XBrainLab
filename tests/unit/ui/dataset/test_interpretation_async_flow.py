@@ -2869,7 +2869,9 @@ def test_abandoned_import_never_dispatches_after_a_modal(
 
     with bind_interaction_completion(session):
         if stage == "loading":
-            loading_dialog = coordinator._loading_dialog_class()
+            loading_dialog = (
+                data_interpretation_loading_dialog.DataInterpretationLoadingDialog
+            )
             show = loading_dialog.show
 
             def show_then_stop(dialog):
@@ -2883,12 +2885,14 @@ def test_abandoned_import_never_dispatches_after_a_modal(
             assert outcome.status is InteractionStatus.CANCELLED
         elif stage == "source":
             monkeypatch.setattr(
-                coordinator, "_source_chooser_dialog_class", lambda: Chooser
+                "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
+                Chooser,
             )
             assert handler.import_data().status is InteractionStatus.CANCELLED
         elif stage == "subjects":
             monkeypatch.setattr(
-                coordinator, "_bids_subject_dialog_class", lambda: Chooser
+                "XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog.BidsSubjectSelectionDialog",
+                Chooser,
             )
             outcome = coordinator._present_bids_subject_catalog(
                 "/data", {"subjects": ["01"], "eeg_file_count": 1}

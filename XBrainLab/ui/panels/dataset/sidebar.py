@@ -80,14 +80,6 @@ _CHANNEL_HINT = "Select specific channels to keep"
 _CHANNEL_BLOCKED = "Load raw data before selecting channels."
 
 
-def _electrode_layout_dialog_class():
-    from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (  # noqa: PLC0415
-        PickMontageDialog,
-    )
-
-    return PickMontageDialog
-
-
 def _channel_selection_raw_identity(
     state: ApplicationStateSnapshot,
 ) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
@@ -249,11 +241,14 @@ class DatasetSidebar(QWidget):
             return InteractionOutcome.blocked(message)
         if warning:
             self._show_status(" ".join(str(warning).split()))
-        dialog_type = _electrode_layout_dialog_class()
+        from XBrainLab.ui.dialogs.visualization.montage_picker_dialog import (  # noqa: PLC0415
+            PickMontageDialog,
+        )
+
         kwargs = {"default_montage": default_montage} if default_montage else {}
         active_training = state.get("active_training", {})
         interpretation = state.get("interpretation", {})
-        dialog = dialog_type(
+        dialog = PickMontageDialog(
             self,
             channels,
             current_layout=layout,

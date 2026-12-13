@@ -104,11 +104,15 @@ def _training_widget(qtbot) -> TrainingSidebar:
     return widget
 
 
+class _StudyWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.study = Study()
+
+
 def _product_preprocess_widget(qtbot) -> tuple[PreprocessSidebar, Study]:
     """Build the sidebar beneath a genuine Study-backed desktop context."""
-    study = Study()
-    main_window = QMainWindow()
-    main_window.study = study
+    main_window = _StudyWindow()
     panel = SimpleNamespace(
         main_window=main_window,
         import_is_finishing=lambda: False,
@@ -116,7 +120,7 @@ def _product_preprocess_widget(qtbot) -> tuple[PreprocessSidebar, Study]:
     qtbot.addWidget(main_window)
     widget = PreprocessSidebar(panel, parent=main_window)
     qtbot.addWidget(widget)
-    return widget, study
+    return widget, main_window.study
 
 
 def _assert_logged_exception(caplog) -> None:
@@ -213,7 +217,6 @@ def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
     alert,
     caplog,
 ) -> None:
-    from XBrainLab.backend.study import Study
     from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
         EegSourceSelection,
     )
@@ -231,12 +234,12 @@ def test_data_import_unexpected_exception_keeps_failed_outcome_without_leaking(
                 paths=("/selected/source.edf",),
             )
 
-    panel = QMainWindow()
-    panel.study = Study()
+    panel = _StudyWindow()
     qtbot.addWidget(panel)
     handler = DatasetActionHandler(panel)
-    handler._data_interpretation._source_chooser_dialog_class = lambda: (
-        _AcceptedChooser
+    monkeypatch.setattr(
+        "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
+        _AcceptedChooser,
     )
     monkeypatch.setattr(
         handler._data_interpretation,
@@ -650,9 +653,8 @@ def test_dataset_sidebar_electrode_layout_exception_returns_stable_outcome(
     montage_dialog.exec.return_value = True
     montage_dialog.get_result.return_value = (["C3"], [[0.0, 0.0, 0.0]])
     monkeypatch.setattr(
-        dataset_sidebar,
-        "_electrode_layout_dialog_class",
-        lambda: lambda *_args, **_kwargs: montage_dialog,
+        "XBrainLab.ui.dialogs.visualization.montage_picker_dialog.PickMontageDialog",
+        lambda *_args, **_kwargs: montage_dialog,
     )
     monkeypatch.setattr(
         dataset_sidebar,
@@ -793,7 +795,7 @@ def _derived_names(node: ast.AST, roots: set[str]) -> set[str]:
         changed = False
         for assignment in assignments:
             value = assignment.value
-            if not _references_any_name(value, tainted_names):
+            if value is None or not _references_any_name(value, tainted_names):
                 continue
             targets = (
                 assignment.targets

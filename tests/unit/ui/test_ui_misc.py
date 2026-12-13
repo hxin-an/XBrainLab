@@ -143,27 +143,30 @@ def _classify_source(handler, path, **classification):
 
 class TestDatasetActionHandler:
     @pytest.fixture
-    def handler(self, qtbot, monkeypatch):
-        from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
-            EegSourceSelection,
-        )
-
+    def handler(self, qtbot):
         del qtbot  # Ensure QApplication exists even when this fixture runs alone.
         panel = MagicMock()
         # This unit fixture has no real top-level QWidget. Mirror QWidget.window()
         # returning the panel itself so the coordinator correctly chooses an
         # unparented loading dialog instead of passing a MagicMock into Qt.
         panel.window.return_value = panel
-        h = DatasetActionHandler(panel)
+        return DatasetActionHandler(panel)
+
+    @pytest.fixture
+    def chooser(self, monkeypatch):
+        from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
+            EegSourceSelection,
+        )
 
         chooser = MagicMock()
         chooser.return_value.get_result.return_value = EegSourceSelection(
             kind="files", paths=("/tmp/sub-01_task-mi_raw.fif",)
         )
         monkeypatch.setattr(
-            h._data_interpretation, "_source_chooser_dialog_class", lambda: chooser
+            "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
+            chooser,
         )
-        return h
+        return chooser
 
     def test_typed_generic_folder_classification_enters_existing_review(
         self,
@@ -212,6 +215,7 @@ class TestDatasetActionHandler:
     def test_import_data_real_study_does_not_sync_review_when_worker_unavailable(
         self,
         mock_mb,
+        chooser,
         handler,
         qtbot,
     ):
@@ -243,6 +247,7 @@ class TestDatasetActionHandler:
 
     def test_import_data_uses_interpretation_review_result(
         self,
+        chooser,
         handler,
     ):
         handler.panel.study = Study()
@@ -260,7 +265,7 @@ class TestDatasetActionHandler:
             outcome = handler.import_data()
 
         assert outcome.status is InteractionStatus.ACCEPTED
-        handler._data_interpretation._source_chooser_dialog_class().assert_called_once()
+        chooser.assert_called_once()
         mock_interpret.assert_called_once_with(
             ["/tmp/sub-01_task-mi_raw.fif"],
             source_hint="file",
@@ -270,6 +275,7 @@ class TestDatasetActionHandler:
     @pytest.mark.parametrize("real_study", [False, True])
     def test_import_data_blocks_before_choosing_without_scan_capability(
         self,
+        chooser,
         handler,
         real_study,
     ):
@@ -285,7 +291,7 @@ class TestDatasetActionHandler:
         ):
             outcome = handler.import_data()
 
-        handler._data_interpretation._source_chooser_dialog_class().assert_not_called()
+        chooser.assert_not_called()
         assert outcome.status is InteractionStatus.BLOCKED
         mock_mb.assert_called_once_with(
             handler.panel,
