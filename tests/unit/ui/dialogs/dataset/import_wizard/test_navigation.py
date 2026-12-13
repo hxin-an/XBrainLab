@@ -72,7 +72,6 @@ def test_wizard_controls_never_show_as_independent_windows(
         for initial_step in ("Choose EEG Data", "Review and Import"):
             eeg_file = "/tmp/sub-01_task-mi.fif"
             preview = {
-                "summary": "Found 1 EEG file(s).",
                 "event_roles": {"1": "class label candidate"},
                 "class_map": {"1": "left"},
             }
@@ -111,7 +110,6 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
         qtbot,
         scan_result=_source_scan(["/tmp/source/sub-01_task-mi.fif"]),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "source_selection": "Single file",
             "metadata_preview": [_mi_metadata()],
             "warnings": ["Review metadata."],
@@ -195,7 +193,6 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
             ["/tmp/source/sub-01_task-mi_raw.fif"], ["/tmp/source/events.tsv"]
         ),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
                 _metadata(
                     "sub-01_task-mi_raw.fif",
@@ -345,7 +342,6 @@ def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
-        preview={"summary": "Found 1 EEG file(s)."},
         decision="safe",
         initial_step="Review Metadata",
     )
@@ -365,7 +361,6 @@ def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
             ["/tmp/source/events.tsv"],
         ),
         preview={
-            "summary": "Found 2 EEG file(s).",
             "file_count": 2,
             "label_carrier_count": 0,
             "metadata_preview": [
@@ -404,7 +399,6 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
             [f"/tmp/source/sub-{index:02d}_task-mi_raw.fif" for index in range(1, 18)]
         ),
         preview={
-            "summary": "Found 17 EEG file(s).",
             "file_count": 17,
             "metadata_preview": metadata_preview,
             "event_roles": {

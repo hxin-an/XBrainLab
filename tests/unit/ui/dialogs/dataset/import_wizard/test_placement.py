@@ -83,7 +83,6 @@ def test_match_labels_advanced_details_fit_at_752_and_explain_evidence(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "internal_event_preview": {
                 "candidate_label_events": [
                     _event("769", 48),

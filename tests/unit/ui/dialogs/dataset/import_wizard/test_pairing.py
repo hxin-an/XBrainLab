@@ -113,7 +113,6 @@ def test_match_labels_pairing_board_applies_dataset_level_choices(qtbot):
             ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"], labels
         ),
         preview={
-            "summary": "Found 2 EEG file(s) and 2 label/event carrier(s).",
             "label_carrier_preview": [
                 _mat_trials(
                     path,

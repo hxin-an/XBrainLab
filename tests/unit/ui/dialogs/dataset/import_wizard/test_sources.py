@@ -187,7 +187,6 @@ def test_data_interpretation_preview_dialog_records_attached_label_folder(
     dialog = _make_dialog(
         qtbot,
         scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        preview={"summary": "Found 1 EEG file(s)."},
         decision="safe",
     )
     monkeypatch.setattr(
@@ -287,7 +286,6 @@ def test_load_labels_step_keeps_custom_fallback_out_of_first_layer(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan(),
-        preview={"summary": "Found 1 EEG file(s)."},
         decision="safe",
     )
     dialog.show()
@@ -416,7 +414,6 @@ def test_load_labels_step_hides_file_source_when_carrier_row_exists(qtbot):
             "label_carriers": [label_file],
         },
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
                 {
                     "path": label_file,
@@ -673,7 +670,6 @@ def test_data_interpretation_preview_dialog_rejects_duplicate_label_folder(
     dialog = _make_dialog(
         qtbot,
         scan_result=_gdf_scan("/tmp/source/labels/A01T.mat"),
-        preview={"summary": "Found 1 EEG file(s)."},
         decision="safe",
     )
     _show_step(dialog, "Load Labels")
@@ -701,7 +697,6 @@ def test_data_interpretation_preview_dialog_add_label_folder_requests_rescan(
             ["/tmp/labels/sub-01_task-mi_events.tsv"],
         ),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
                 _metadata(
                     "sub-01_task-mi_raw.fif",
@@ -766,7 +761,6 @@ def test_data_interpretation_preview_dialog_skip_labels_marks_choice(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        preview={"summary": "Found 1 EEG file(s)."},
         decision="safe",
     )
 
@@ -843,7 +837,6 @@ def test_match_labels_selecting_source_after_skip_clears_skip_choice(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
                 "candidate_label_events": [
@@ -932,7 +925,6 @@ def test_load_labels_duplicate_source_after_skip_reenables_existing_labels(
         qtbot,
         scan_result=_gdf_scan(auto_label),
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
                 {
                     "path": auto_label,
@@ -1010,7 +1002,6 @@ def test_attach_labels_buttons_use_clear_action_hierarchy(qtbot):
     dialog = _make_dialog(
         qtbot,
         scan_result=_source_scan(["/tmp/source/sub-01_task-mi_raw.fif"]),
-        preview={"summary": "Found 1 EEG file(s)."},
         decision="safe",
     )
 
@@ -1032,7 +1023,6 @@ def test_load_labels_removing_bids_events_refreshes_active_bids_state(qtbot):
             runs=["01"],
         ),
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
                 _bids_events(
                     events_path,

@@ -53,7 +53,6 @@ def test_review_and_import_renders_structured_resource_preflight(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "metadata_preview": [
                 _metadata("A01T.gdf", subject="A01", task="mi"),
@@ -84,7 +83,6 @@ def test_review_resource_check_replaces_status_from_changed_preview_result(qtbot
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "metadata_preview": [],
             "resource_preflight": {
@@ -236,7 +234,6 @@ def test_review_and_import_describes_a_load_only_recipe(qtbot):
         qtbot,
         scan_result=_gdf_scan(label_path),
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "selected_eeg_files": ["/tmp/source/A01T.gdf"],
             "metadata_preview": [
                 _metadata("A01T.gdf", subject="A01", session="T", task="mi", run="01"),
@@ -287,7 +284,6 @@ def _pending_subject_and_session():
 
 def _left_hand_preview(*, subject="A01", **details):
     return {
-        "summary": "Found 1 EEG file(s).",
         "metadata_preview": [_unconfirmed_metadata("A01T.gdf", subject=subject)],
         "class_map": {"769": "left hand"},
         "event_roles": {"internal_events": "event role candidates"},
@@ -300,7 +296,6 @@ def test_review_and_import_metadata_summary_uses_manual_edits(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "metadata_preview": [_pending_subject_and_session()],
         },
         validation_decision=_validation_decision("safe"),
@@ -372,7 +367,6 @@ def test_bids_optional_task_and_run_do_not_block_import_or_recipe(qtbot):
             "eeg_files": ["/tmp/bids/sub-01_eeg.edf"],
         },
         preview={
-            "summary": "Found 1 EEG file(s).",
             "selected_eeg_files": ["/tmp/bids/sub-01_eeg.edf"],
             "metadata_preview": [_unconfirmed_metadata("sub-01_eeg.edf", subject="01")],
             "class_map": {"1": "class 1"},
@@ -536,7 +530,6 @@ def test_review_and_import_optional_task_uses_compact_note_row(qtbot):
             ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf", "/tmp/source/A03T.gdf"]
         ),
         preview={
-            "summary": "Found 3 EEG file(s).",
             "metadata_preview": [
                 _unconfirmed_metadata(f"A0{index}T.gdf", subject=f"A0{index}")
                 for index in range(1, 4)
@@ -614,7 +607,6 @@ def test_review_and_import_drops_stale_metadata_action_after_manual_edits(qtbot)
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "metadata_preview": [_pending_subject_and_session()],
             "action_items": [
                 {
@@ -768,7 +760,6 @@ def _single_gdf_review(qtbot, *, task):
         qtbot,
         scan_result=_source_scan([path], source=path),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
                 _metadata("A01T.gdf", subject="A01", session=None, task=task, run=None)
             ],

@@ -89,7 +89,6 @@ def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "event_roles": {"internal_events": "class cue"},
             "class_map": {"769": "left", "770": "right"},
         },
@@ -252,7 +251,6 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
             ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf", "/tmp/source/A03T.gdf"]
         ),
         preview={
-            "summary": "Found 3 EEG file(s).",
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
                 "names_reliable": False,
@@ -572,7 +570,6 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
         qtbot,
         scan_result=_source_scan([source], source=source),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "metadata_preview": [
                 _metadata(
                     Path(source).name,
@@ -692,7 +689,6 @@ def test_match_labels_internal_source_moves_events_between_sections(qtbot):
         qtbot,
         scan_result=_source_scan(["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"]),
         preview={
-            "summary": "Found 2 EEG file(s).",
             "internal_event_preview": {
                 "pattern_status": "Shared event pattern detected",
                 "candidate_label_events": [
@@ -746,7 +742,6 @@ def test_match_labels_class_names_are_sorted_by_code(qtbot):
         qtbot,
         scan_result=_gdf_scan(),
         preview={
-            "summary": "Found 1 EEG file(s).",
             "class_map": {"770": "right", "769": "left", "771": "feet"},
         },
         decision="needs_confirmation",
@@ -1108,7 +1103,6 @@ def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
             },
         },
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [
                 _bids_events(
                     events_path,
@@ -1154,7 +1148,6 @@ def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
             has_participants_tsv=False,
         ),
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "source_selection": "BIDS folder",
             "metadata_preview": [
                 _metadata(
@@ -1312,7 +1305,6 @@ def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
         qtbot,
         scan_result=_bids_scan([eeg_1, eeg_2], [events_1]),
         preview={
-            "summary": "Found 2 EEG file(s) and 1 label/event carrier(s).",
             "source_selection": "BIDS folder",
             "selected_eeg_files": [eeg_1, eeg_2],
             "metadata_preview": [

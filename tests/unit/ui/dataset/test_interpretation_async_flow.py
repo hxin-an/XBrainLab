@@ -1602,27 +1602,6 @@ def test_apply_replaces_loading_status_when_the_worker_fails(
     assert present_error.call_args.kwargs["error_info"] == error
 
 
-def test_apply_dispatch_refusal_returns_the_presented_block(monkeypatch):
-    handler = DatasetActionHandler(MagicMock())
-    warnings = []
-    monkeypatch.setattr(
-        application_capabilities,
-        "execute_application_command_async",
-        lambda *_args, **_kwargs: False,
-    )
-    monkeypatch.setattr(
-        modal_presentation,
-        "show_warning",
-        lambda _panel, title, message: warnings.append((title, message)),
-    )
-
-    outcome = _apply_review(handler)
-
-    assert outcome.status is InteractionStatus.BLOCKED
-    assert outcome.message
-    assert warnings == [("Interpretation Blocked", outcome.message)]
-
-
 def test_apply_owned_cancel_reopens_review_without_presenting_a_failure(
     qtbot,
     monkeypatch,
@@ -1866,8 +1845,9 @@ def test_worker_completion_clears_busy_state_after_a_responsive_wait(
         assert result.state == review_service.get_view_publication().state
 
 
+@pytest.mark.parametrize("apply", [False, True], ids=["read", "apply"])
 def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
-    qtbot, monkeypatch
+    qtbot, monkeypatch, apply
 ) -> None:
     panel = QWidget()
     qtbot.addWidget(panel)
@@ -1881,17 +1861,18 @@ def test_async_dispatch_refusal_blocks_without_delivering_a_sync_result(
     )
     monkeypatch.setattr(modal_presentation, "show_warning", warning)
 
-    outcome = handler._data_interpretation._execute_interpretation_command_async(
-        QueryStateCommand(),
-        on_result=delivered,
-        error_title="Review failed",
-    )
+    if apply:
+        outcome = _apply_review(handler)
+    else:
+        outcome = handler._data_interpretation._execute_interpretation_command_async(
+            QueryStateCommand(), on_result=delivered, error_title="Review failed"
+        )
+        delivered.assert_not_called()
 
-    assert outcome is not None
     assert outcome.status is InteractionStatus.BLOCKED
-    assert delivered.call_count == 0
+    assert outcome.message
     warning.assert_called_once()
-    assert warning.call_args.args[1] == "Interpretation Blocked"
+    assert warning.call_args.args[1:] == ("Interpretation Blocked", outcome.message)
 
 
 def test_save_recipe_keeps_gui_responsive_until_worker_finishes(

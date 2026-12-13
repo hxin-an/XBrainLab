@@ -127,7 +127,6 @@ def _three_selected_recordings(qtbot, labels=None, *, carriers=None):
     """Three of sixteen recordings selected, with optional label files to match."""
     scanned = [f"/tmp/source/A{index:02d}T.gdf" for index in range(1, 17)]
     preview = {
-        "summary": "Found 3 EEG file(s).",
         "source_selection": "3 selected file(s)",
         "selected_eeg_files": scanned[:3],
         "file_count": 3,
@@ -163,7 +162,6 @@ def _external_labels_dialog(
         qtbot,
         scan_result=_source_scan([recording], [carrier["path"]]),
         preview={
-            "summary": "Found 1 EEG file(s) and 1 label/event carrier(s).",
             "label_carrier_preview": [carrier],
             **preview,
         },
