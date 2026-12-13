@@ -11,6 +11,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from PIL import Image
 from PyQt6.QtCore import QTimer
+from PyQt6.QtGui import QColor, QPixmap
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -38,13 +39,13 @@ from scripts.validation.capture_visualization_render_walkthrough import (
     _command_payload,
     _compose_native_framebuffer,
     _compute_saliency_for_capture,
-    _content_addressed_screenshot_path,
     _control_label_pair_gaps,
     _explanation_context_from_panel,
     _matplotlib_layout_evidence,
     _prepare_tiny_trained_state,
     _provenance_context_matches,
     _read_screenshot,
+    _screenshot_record,
     _screenshot_region_evidence,
     _three_d_runtime_contract,
     _visible_label_text,
@@ -450,26 +451,22 @@ def test_three_d_runtime_contract_requires_interactive_render_on_xcb() -> None:
     assert contract["capture_method"] == "vtk_framebuffer_composite"
 
 
-def test_native_framebuffer_composite_places_render_in_plotter_geometry(
-    tmp_path,
-) -> None:
-    screenshot = tmp_path / "window.png"
-    Image.new("RGB", (200, 120), (24, 28, 32)).save(screenshot)
+def test_native_framebuffer_composite_places_render_in_plotter_geometry() -> None:
+    image = Image.new("RGB", (200, 120), (24, 28, 32))
     framebuffer = np.zeros((30, 40, 3), dtype=np.uint8)
     framebuffer[:, :, 0] = 180
     framebuffer[:, :, 1] = 70
     framebuffer[:, :, 2] = 45
 
     _compose_native_framebuffer(
-        screenshot,
+        image,
         framebuffer,
         region_geometry={"x": 20, "y": 10, "width": 80, "height": 60},
         window_size={"width": 200, "height": 120},
     )
 
-    with Image.open(screenshot) as image:
-        assert image.getpixel((10, 10)) == (24, 28, 32)
-        assert image.getpixel((60, 40)) == (180, 70, 45)
+    assert image.getpixel((10, 10)) == (24, 28, 32)
+    assert image.getpixel((60, 40)) == (180, 70, 45)
 
 
 class _FramebufferCanvas(QWidget):
@@ -516,7 +513,6 @@ def test_matplotlib_window_capture_composes_canvas_without_losing_shell(
         canvas,
         screenshot,
         canvas_geometry=geometry,
-        validate_complete=False,
     )
 
     assert capture_code == 0
@@ -556,7 +552,6 @@ def test_matplotlib_window_capture_falls_back_to_visible_qt_canvas(
         canvas,
         screenshot,
         canvas_geometry=geometry,
-        validate_complete=False,
     )
 
     assert capture_code == 0
@@ -598,15 +593,13 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
     screenshot = tmp_path / "scrollable-matplotlib-window.png"
 
     captured_scroll = []
-    capture_window = capture_script._capture_fully_rendered_window
+    capture_window = capture_script._grab_window
 
     def observe_capture(*args, **kwargs):
         captured_scroll.append((horizontal.value(), vertical.value()))
         return capture_window(*args, **kwargs)
 
-    monkeypatch.setattr(
-        capture_script, "_capture_fully_rendered_window", observe_capture
-    )
+    monkeypatch.setattr(capture_script, "_grab_window", observe_capture)
     if missing_scrollbar:
         monkeypatch.setattr(scroll_area, "horizontalScrollBar", lambda: None)
     capture_code = _capture_matplotlib_window(
@@ -614,7 +607,6 @@ def test_matplotlib_window_capture_preserves_scroll_area_canvas(
         canvas,
         screenshot,
         canvas_geometry=geometry,
-        validate_complete=False,
     )
 
     assert captured_scroll == ([] if missing_scrollbar else [(33, 47)])
@@ -1108,27 +1100,29 @@ def test_stable_artifact_payload_masks_runtime_only_values():
     assert payload["elapsed_seconds"] == 9.2
 
 
-def test_validate_visualization_payload_accepts_rendered_tabs(tmp_path):
-    ok, reason = validate_visualization_render_payload(
-        _payload_with_screenshots(tmp_path)
-    )
+@pytest.fixture(name="payload")
+def blocked_capture(tmp_path):
+    return _payload_with_screenshots(tmp_path)
 
-    assert ok is True, reason
-    assert reason == ""
+
+def _rejection(payload):
+    ok, reason = validate_visualization_render_payload(payload)
+    assert ok is False
+    return reason
+
+
+def test_validate_visualization_payload_accepts_rendered_tabs(payload):
+    assert validate_visualization_render_payload(payload) == (True, "")
 
 
 @pytest.mark.parametrize("state_kind", ["missing", "empty", "null"])
-def test_validate_visualization_payload_requires_final_state(tmp_path, state_kind):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_final_state(payload, state_kind):
     if state_kind == "missing":
         payload.pop("final_state")
     else:
         payload["final_state"] = {} if state_kind == "empty" else None
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert reason == "Final application state is missing or invalid."
+    assert _rejection(payload) == "Final application state is missing or invalid."
 
 
 @pytest.mark.parametrize(
@@ -1173,9 +1167,8 @@ def test_validate_visualization_payload_requires_final_state(tmp_path, state_kin
     ],
 )
 def test_validate_visualization_payload_requires_ready_final_state(
-    tmp_path, section, field, value, reason
+    payload, section, field, value, reason
 ):
-    payload = _payload_with_screenshots(tmp_path)
     payload["final_state"][section][field] = value
 
     assert validate_visualization_render_payload(payload) == (False, reason)
@@ -1205,18 +1198,15 @@ def test_validate_visualization_payload_requires_ready_final_state(
         },
     ],
 )
-def test_validate_visualization_payload_requires_clean_shutdown(tmp_path, shutdown):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_clean_shutdown(payload, shutdown):
     payload["shutdown"] = shutdown
 
-    ok, reason = validate_visualization_render_payload(payload)
+    assert (
+        _rejection(payload) == "MainWindow did not publish a clean terminal shutdown."
+    )
 
-    assert ok is False
-    assert reason == "MainWindow did not publish a clean terminal shutdown."
 
-
-def test_validate_visualization_payload_requires_explicit_compute_terminal(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_explicit_compute_terminal(payload):
     payload["saliency_compute"] = {
         "ok": False,
         "action_status": "accepted",
@@ -1224,43 +1214,31 @@ def test_validate_visualization_payload_requires_explicit_compute_terminal(tmp_p
         "saliency_available": False,
     }
 
-    ok, reason = validate_visualization_render_payload(payload)
+    assert (
+        _rejection(payload) == "The visible Compute Saliency action did not complete."
+    )
 
-    assert ok is False
-    assert reason == "The visible Compute Saliency action did not complete."
 
-
-def test_validate_visualization_payload_requires_exact_source_identity(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_exact_source_identity(payload):
     payload.pop("source_identity", None)
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "source identity" in reason.lower()
+    assert "source identity" in _rejection(payload).lower()
 
 
-def test_visualization_rejects_forged_summary_with_matching_source_snapshots(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_visualization_rejects_forged_summary_with_matching_source_snapshots(payload):
     payload["source_capture"]["commit_sha"] = "0" * 40
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert not ok
-    assert "source capture summary is inconsistent" in reason
+    assert "source capture summary is inconsistent" in _rejection(payload)
 
 
-def test_validate_visualization_payload_rejects_source_change_during_capture(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_source_change_during_capture(payload):
     changed = dict(payload["source_identity_at_completion"])
     changed["dirty_digest"] = "f" * 64
     changed["source_digest"] = source_identity_digest(changed)
     payload["source_identity_at_completion"] = changed
     payload["source_identity"] = changed
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+    reason = _rejection(payload)
     assert "source" in reason.lower()
     assert "changed" in reason.lower() or "stale" in reason.lower()
 
@@ -1274,32 +1252,24 @@ def test_validate_visualization_payload_rejects_source_change_during_capture(tmp
     ],
 )
 def test_validate_visualization_payload_requires_tab_transform_state(
-    tmp_path, tab, damage, messages
+    payload, tab, damage, messages
 ):
-    payload = _payload_with_screenshots(tmp_path)
     payload["renders"][tab]["transform_controls"]["absolute"].update(damage)
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+    reason = _rejection(payload)
     for message in messages:
         assert message in reason
 
 
-def test_validate_visualization_payload_requires_normalize_before_absolute(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_normalize_before_absolute(payload):
     for render in (payload["renders"][0], payload["renders"][2]):
         render["transform_controls"]["absolute"]["grid_position"] = [0, 6, 1, 1]
         render["transform_controls"]["normalize"]["grid_position"] = [0, 7, 1, 1]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Normalize before Absolute" in reason
+    assert "Normalize before Absolute" in _rejection(payload)
 
 
-def test_validate_visualization_payload_rejects_selector_jump(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_selector_jump(payload):
     payload["renders"][1]["transform_controls"]["selector_geometry"]["method"] = [
         345,
         12,
@@ -1307,20 +1277,13 @@ def test_validate_visualization_payload_rejects_selector_jump(tmp_path):
         28,
     ]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "selector geometry" in reason.lower()
+    assert "selector geometry" in _rejection(payload).lower()
 
 
-def test_validate_visualization_payload_requires_each_render_tab(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_each_render_tab(payload):
     payload["renders"] = payload["renders"][:2]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Topographic Map" in reason
+    assert "Topographic Map" in _rejection(payload)
 
 
 @pytest.mark.parametrize(
@@ -1366,15 +1329,12 @@ def test_validate_visualization_payload_requires_each_render_tab(tmp_path):
     ],
 )
 def test_validate_visualization_payload_rejects_invalid_tab_evidence(
-    tmp_path, tab, field, invalid_value, expected_reason
+    payload, tab, field, invalid_value, expected_reason
 ):
-    payload = _payload_with_screenshots(tmp_path)
     render = next(item for item in payload["renders"] if item["tab"] == tab)
     render[field] = invalid_value
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+    reason = _rejection(payload)
     assert tab in reason
     assert expected_reason in reason
 
@@ -1396,9 +1356,7 @@ def test_saved_screenshot_rejects_erased_render_with_valid_digest(tmp_path, grou
     damaged.save(path)
     render["screenshot_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert not ok
+    reason = _rejection(payload)
     assert "visually empty" in reason, reason
 
 
@@ -1419,32 +1377,22 @@ def test_saved_3d_rejects_painted_crop_outside_widget(tmp_path, group, geometry)
     # Leave the PNG and its correctly measured painted crop intact.
     render[geometry] = {"ok": True, "x": 2, "y": 20, "width": 10, "height": 20}
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert not ok
+    reason = _rejection(payload)
     assert "visually empty" in reason, reason
 
 
-def test_validate_visualization_payload_rejects_duplicate_tab_capture(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_duplicate_tab_capture(payload):
     payload["renders"][2]["screenshot"] = payload["renders"][1]["screenshot"]
     digest = payload["renders"][1]["screenshot_sha256"]
     payload["renders"][2]["screenshot_sha256"] = f" {digest.upper()} "
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "identical screenshot" in reason
+    assert "identical screenshot" in _rejection(payload)
 
 
-def test_validate_visualization_payload_requires_3d_blocked_reason(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_requires_3d_blocked_reason(payload):
     payload["blocked_renders"] = []
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "3D Plot" in reason
+    assert "3D Plot" in _rejection(payload)
 
 
 def test_validate_visualization_payload_accepts_xcb_interactive_3d_render(
@@ -1464,10 +1412,7 @@ def test_validate_visualization_payload_requires_orientation_binding_evidence(
     payload = _interactive_payload_with_screenshots(tmp_path)
     del payload["interactive_renders"][0]["orientation_bindings"]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "orientation" in reason.lower()
+    assert "orientation" in _rejection(payload).lower()
 
 
 def test_interactive_capture_grabs_framebuffer_before_tab_transition(
@@ -1511,12 +1456,7 @@ def test_interactive_capture_grabs_framebuffer_before_tab_transition(
     )
     monkeypatch.setattr(
         capture_script,
-        "_three_d_runtime_contract",
-        lambda: {"capture_method": "vtk_framebuffer_composite"},
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_capture_interactive_3d_window",
+        "_capture_qt_window",
         lambda *_args, **_kwargs: calls.append("framebuffer") or 0,
     )
     monkeypatch.setattr(
@@ -1532,13 +1472,11 @@ def test_interactive_capture_grabs_framebuffer_before_tab_transition(
     )
     monkeypatch.setattr(
         capture_script,
-        "_content_addressed_screenshot_path",
-        lambda path, code: (path, "a" * 64),
-    )
-    monkeypatch.setattr(
-        capture_script,
-        "_screenshot_region_evidence",
-        lambda *_args, **_kwargs: {"ok": True},
+        "_screenshot_record",
+        lambda *_args, **_kwargs: {
+            "screenshot_sha256": "a" * 64,
+            "screenshot_region": {"ok": True},
+        },
     )
 
     result = capture_script._capture_3d_tab(
@@ -1783,8 +1721,7 @@ def test_orientation_capture_ready_layout_does_not_accept_invalid_overlay(
 def test_rejects_incomplete_xcb_frame(tmp_path, field, damage, expected):
     payload = _interactive_payload_with_screenshots(tmp_path)
     payload["interactive_renders"][0][field] = damage
-    ok, reason = validate_visualization_render_payload(payload)
-    assert ok is False
+    reason = _rejection(payload)
     assert "3D Plot" in reason
     assert expected in reason.lower()
 
@@ -1802,11 +1739,9 @@ def test_rejects_incomplete_xcb_frame(tmp_path, field, damage, expected):
         ),
     ],
 )
-def test_rejects_invalid_control_layout(tmp_path, damage, expected):
-    payload = _payload_with_screenshots(tmp_path)
+def test_rejects_invalid_control_layout(payload, damage, expected):
     payload["ui_state"]["control_layout"].update(ok=False, **damage)
-    ok, reason = validate_visualization_render_payload(payload)
-    assert ok is False
+    reason = _rejection(payload)
     assert "Visualization controls" in reason
     assert expected in reason
 
@@ -1831,15 +1766,12 @@ def test_control_label_pair_gaps_flags_split_grid_distance():
     assert distant == ["plan", "run"]
 
 
-def test_validate_visualization_payload_rejects_uncaught_qt_exception(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_uncaught_qt_exception(payload):
     payload["uncaught_exceptions"] = [
         "Traceback (most recent call last):\nTypeError: update_plot() missing token"
     ]
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
+    reason = _rejection(payload)
     assert "Uncaught Qt/runtime exception" in reason
     assert "missing token" in reason
 
@@ -1860,37 +1792,29 @@ def test_validate_visualization_payload_rejects_uncaught_qt_exception(tmp_path):
         ),
     ],
 )
-def test_rejects_incomplete_blocked_3d_message(tmp_path, field, damage, expected):
-    payload = _payload_with_screenshots(tmp_path)
+def test_rejects_incomplete_blocked_3d_message(payload, field, damage, expected):
     payload["blocked_renders"][0][field] = damage
-    ok, reason = validate_visualization_render_payload(payload)
-    assert ok is False
+    reason = _rejection(payload)
     assert "3D Plot" in reason
     assert expected in reason
 
 
-def test_validate_visualization_payload_rejects_missing_screenshot_file(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_validate_visualization_payload_rejects_missing_screenshot_file(
+    payload, tmp_path
+):
     payload["renders"][0]["screenshot"] = str(tmp_path / "missing.png")
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert ok is False
-    assert "Saliency Map screenshot file was not found" in reason
+    assert "Saliency Map screenshot file was not found" in _rejection(payload)
 
 
-def test_saved_render_rejects_corrupt_image_even_when_digest_matches(tmp_path):
-    payload = _payload_with_screenshots(tmp_path)
+def test_saved_render_rejects_corrupt_image_even_when_digest_matches(payload):
     render = payload["renders"][0]
     path = Path(render["screenshot"])
     invalid = b"invalid screenshot bytes"
     path.write_bytes(invalid)
     render["screenshot_sha256"] = hashlib.sha256(invalid).hexdigest()
 
-    ok, reason = validate_visualization_render_payload(payload)
-
-    assert not ok
-    assert "could not read the PNG" in reason
+    assert "could not read the PNG" in _rejection(payload)
 
 
 @pytest.mark.parametrize("shell", ["black", "uniform", "painted"])
@@ -2000,17 +1924,15 @@ def test_matplotlib_layout_evidence_detects_clipped_axis_label():
 
 def test_qt_window_capture_writes_opaque_rgb(qapp, tmp_path):
     path = tmp_path / "qt-capture.png"
-    pixmap = capture_script.QPixmap(24, 16)
-    pixmap.fill(capture_script.QColor(45, 45, 45, 127))
+    pixmap = QPixmap(24, 16)
+    pixmap.fill(QColor(45, 45, 45, 127))
     window = SimpleNamespace(
         ensurePolished=lambda: None,
         update=lambda: None,
         repaint=lambda: None,
         grab=lambda: pixmap,
     )
-    assert not capture_script._capture_fully_rendered_window(
-        window, path, capture_method="qt_widget_grab", validate_complete=False
-    )
+    assert not capture_script._capture_qt_window(cast(Any, window), path)
     with Image.open(path) as normalized:
         assert normalized.mode == "RGB"
         assert normalized.size == (24, 16)
@@ -2023,20 +1945,35 @@ def test_qt_window_capture_writes_opaque_rgb(qapp, tmp_path):
 def test_failed_capture_does_not_publish_an_older_screenshot(tmp_path):
     path = tmp_path / "earlier.png"
     path.write_bytes(b"previous frame")
-    assert _content_addressed_screenshot_path(path, 3) == (path, "")
+    record = _screenshot_record(
+        path,
+        3,
+        {"ok": True, "x": 0, "y": 0, "width": 64, "height": 64},
+        {"width": 64, "height": 64},
+    )
+    assert record["screenshot_region"]["ok"] is False
+    assert record["screenshot_sha256"] == ""
+    assert record["screenshot"] == _artifact_path(path)
     assert path.read_bytes() == b"previous frame"
 
 
 def test_content_addressed_screenshot_path_changes_when_pixels_change(tmp_path):
-    first = tmp_path / "visualization-render-spectrogram.png"
-    Image.new("RGB", (8, 8), (45, 45, 45)).save(first)
+    sample = _payload_with_screenshots(tmp_path)["renders"][0]
+    path = Path(sample["screenshot"])
 
-    first_path, first_digest = _content_addressed_screenshot_path(first, 0)
+    def capture():
+        record = _screenshot_record(
+            path, 0, sample["canvas_geometry"], sample["window_size"]
+        )
+        assert record["screenshot_region"] == sample["screenshot_region"]
+        return ROOT / record["screenshot"], record["screenshot_sha256"]
 
-    second = tmp_path / "visualization-render-spectrogram.png"
-    Image.new("RGB", (8, 8), (20, 80, 160)).save(second)
-    second_path, second_digest = _content_addressed_screenshot_path(second, 0)
-
+    with Image.open(path) as original:
+        changed = original.copy()
+    first_path, first_digest = capture()
+    changed.putpixel((0, 0), (20, 80, 160))
+    changed.save(path)
+    second_path, second_digest = capture()
     assert first_path.is_file()
     assert second_path.is_file()
     assert first_path != second_path

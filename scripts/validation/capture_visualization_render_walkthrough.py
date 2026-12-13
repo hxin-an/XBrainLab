@@ -18,6 +18,7 @@ import traceback
 from collections import Counter
 from contextlib import nullcontext, suppress
 from io import BytesIO
+from itertools import combinations
 from pathlib import Path
 from struct import iter_unpack
 from typing import Any, cast
@@ -35,8 +36,7 @@ from XBrainLab.ui.qt_runtime import (
 
 configure_qt_platform_for_runtime()
 
-from PyQt6.QtCore import QRect, QTimer
-from PyQt6.QtGui import QColor, QPixmap
+from PyQt6.QtCore import QRect, QSignalBlocker, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QLabel,
@@ -113,7 +113,6 @@ THREE_D_TAB_SPECS: list[dict[str, str]] = [
 UNCAUGHT_EXCEPTIONS: list[str] = []
 DETERMINISTIC_CAPTURE_SEED = 1729
 _RUNTIME_DEPENDENT = "<runtime-dependent>"
-_UNPAINTED_CAPTURE_SENTINEL = QColor(255, 0, 255)
 SALIENCY_RENDER_TIMEOUT_MS = 15_000
 THREE_D_CAPTURE_TIMEOUT_MS = 12_000
 TOPOGRAPHIC_COLORBAR_MIN_MARGIN_PX = 6.0
@@ -533,12 +532,10 @@ def _capture_render_tab(
 
     widget = panel.tabs.widget(tab_index)
     previous_generation = int(getattr(widget, "_plot_generation", 0) or 0)
-    tabs_were_blocked = panel.tabs.blockSignals(True)
-    panel.tabs.setCurrentIndex(tab_index)
-    panel.tabs.blockSignals(tabs_were_blocked)
-    method_was_blocked = panel.method_combo.blockSignals(True)
-    panel.method_combo.setCurrentText("Gradient")
-    panel.method_combo.blockSignals(method_was_blocked)
+    with QSignalBlocker(panel.tabs):
+        panel.tabs.setCurrentIndex(tab_index)
+    with QSignalBlocker(panel.method_combo):
+        panel.method_combo.setCurrentText("Gradient")
     _process_events(app, 50)
     panel.on_tab_changed(tab_index)
     render_settled = _wait_for_saliency_render(
@@ -580,7 +577,7 @@ def _capture_render_tab(
         "explanation_context": explanation_context,
     }
     failure = _render_failure_reason(spec, render)
-    if not failure and capture_code != 0:
+    if not failure and not screenshot["screenshot_sha256"]:
         failure = f"{tab_name} screenshot capture failed."
     return {**render, "ok": not failure, "failure_reason": failure}
 
@@ -886,26 +883,14 @@ def _capture_3d_tab(
         "reason": "plotter geometry is missing",
     }
     screenshot_path = output_dir / spec["interactive_screenshot"]
-    runtime_contract = _three_d_runtime_contract()
-    capture_method = str(runtime_contract["capture_method"])
-    if capture_method == "vtk_framebuffer_composite":
-        capture_code = _capture_interactive_3d_window(
-            window,
-            plotter,
-            screenshot_path,
-            plotter_geometry=plotter_geometry,
-        )
-    else:
-        capture_code = _capture_fully_rendered_window(
-            window,
-            screenshot_path,
-            capture_method=capture_method,
-        )
+    capture_code = _capture_qt_window(
+        window, screenshot_path, plotter=plotter, geometry=plotter_geometry
+    )
     screenshot = _screenshot_record(
         screenshot_path,
         capture_code,
         plotter_geometry,
-        {"width": int(window.width()), "height": int(window.height())},
+        _window_size(window),
     )
     screenshot_region = screenshot["screenshot_region"]
     orientation_bindings = _capture_orientation_bindings(
@@ -913,7 +898,7 @@ def _capture_3d_tab(
     )
     orientation_failure = _orientation_bindings_failure(orientation_bindings)
     ok = bool(
-        capture_code == 0
+        bool(screenshot["screenshot_sha256"])
         and terminal["settled"]
         and terminal["outcome"] == "rendered"
         and render_evidence.get("ok")
@@ -924,7 +909,7 @@ def _capture_3d_tab(
     failure_reason = ""
     if not ok:
         failure_reason = orientation_failure or _interactive_3d_failure_reason(
-            terminal, screenshot_region, capture_code
+            terminal, screenshot_region, bool(screenshot["screenshot_sha256"])
         )
     return {
         "tab": tab_name,
@@ -938,7 +923,7 @@ def _capture_3d_tab(
         "plotter_geometry": plotter_geometry,
         "render_evidence": render_evidence,
         "orientation_bindings": orientation_bindings,
-        "capture_method": capture_method,
+        "capture_method": "vtk_framebuffer_composite",
     }
 
 
@@ -951,25 +936,22 @@ def _capture_blocked_message(
 ) -> dict[str, Any]:
     tab_name = spec["tab"]
     expected_reason = spec["expected_reason"]
-    blocked_reason = _visible_label_text(widget, expected_reason)
-    message_evidence = _blocked_message_evidence(widget, expected_reason)
-    message_geometry = _visible_label_geometry(widget, window, expected_reason)
+    label = _visible_label(widget, expected_reason)
+    blocked_reason = label.text() if label is not None else ""
+    message_evidence = _blocked_message_evidence(widget, label)
+    message_geometry = _widget_geometry(label, window, message=True)
     plotter_created = bool(getattr(widget, "plotter_widget", None))
     screenshot_path = output_dir / spec["screenshot"]
-    capture_code = _capture_fully_rendered_window(
-        window,
-        screenshot_path,
-        capture_method="qt_widget_grab",
-    )
+    capture_code = _capture_qt_window(window, screenshot_path)
     screenshot = _screenshot_record(
         screenshot_path,
         capture_code,
         message_geometry,
-        {"width": int(window.width()), "height": int(window.height())},
+        _window_size(window),
         allow_sparse_foreground=True,
     )
     ok = (
-        capture_code == 0
+        bool(screenshot["screenshot_sha256"])
         and terminal["settled"]
         and terminal["outcome"] == "blocked"
         and expected_reason in blocked_reason
@@ -997,7 +979,7 @@ def _capture_blocked_message(
 def _interactive_3d_failure_reason(
     terminal: dict[str, Any],
     screenshot_region: dict[str, Any],
-    capture_code: int,
+    captured: bool,
 ) -> str:
     if not terminal.get("settled"):
         evidence = terminal.get("render_evidence") or {}
@@ -1006,7 +988,7 @@ def _interactive_3d_failure_reason(
     evidence = terminal.get("render_evidence") or {}
     if not evidence.get("ok"):
         return f"3D Plot render evidence failed: {evidence.get('reason') or 'unknown'}"
-    if capture_code != 0:
+    if not captured:
         return "3D Plot native-window screenshot capture failed."
     if not screenshot_region.get("ok"):
         detail = screenshot_region.get("reason") or "framebuffer paint evidence failed"
@@ -1271,67 +1253,50 @@ def _relative_geometry(
     return geometry, in_bounds
 
 
-def _widget_geometry(widget: Any, window: Any) -> dict[str, Any]:
+def _canvas_scroll_area(canvas: QWidget) -> QScrollArea | None:
+    viewport = canvas.parentWidget()
+    area = viewport.parentWidget() if viewport is not None else None
+    return (
+        area
+        if area is not None
+        and isinstance(area, QScrollArea)
+        and area.widget() is canvas
+        else None
+    )
+
+
+def _widget_geometry(
+    widget: Any, window: Any, *, message: bool = False
+) -> dict[str, Any]:
     if widget is None:
+        missing = "expected label" if message else "widget"
         return {
             "ok": False,
-            "reason": "widget is missing",
+            "reason": f"{missing} is missing",
             "x": 0,
             "y": 0,
             "width": 0,
             "height": 0,
         }
     rect = widget.rect()
-    if isinstance(widget, QWidget):
+    if (
+        not message
+        and isinstance(widget, QWidget)
+        and _canvas_scroll_area(widget) is not None
+    ):
         viewport = widget.parentWidget()
-        container = viewport.parentWidget() if viewport is not None else None
-        if (
-            viewport is not None
-            and container is not None
-            and isinstance(container, QScrollArea)
-            and container.widget() is widget
-        ):
-            viewport_origin = widget.mapFrom(viewport, viewport.rect().topLeft())
-            rect = rect.intersected(QRect(viewport_origin, viewport.size()))
+        if viewport is not None:
+            origin = widget.mapFrom(viewport, viewport.rect().topLeft())
+            rect = rect.intersected(QRect(origin, viewport.size()))
     geometry, in_bounds = _relative_geometry(widget, window, rect)
-    large_enough = geometry["width"] >= 160 and geometry["height"] >= 160
-    geometry.update(
-        {
-            "ok": bool(widget.isVisible() and in_bounds and large_enough),
-            "reason": ""
-            if widget.isVisible() and in_bounds and large_enough
-            else "widget is hidden, clipped, or too small",
-        }
-    )
-    return geometry
-
-
-def _visible_label_geometry(
-    widget: Any,
-    window: Any,
-    expected_text: str,
-) -> dict[str, Any]:
-    label = _visible_label(widget, expected_text)
-    if label is None:
-        return {
-            "ok": False,
-            "reason": "expected label is missing",
-            "x": 0,
-            "y": 0,
-            "width": 0,
-            "height": 0,
-        }
-    rect = label.rect()
-    geometry, in_bounds = _relative_geometry(label, window, rect)
-    geometry.update(
-        {
-            "ok": bool(label.isVisible() and in_bounds and label.height() >= 20),
-            "reason": ""
-            if label.isVisible() and in_bounds and label.height() >= 20
-            else "message label is hidden or clipped",
-        }
-    )
-    return geometry
+    if message:
+        large_enough = widget.height() >= 20
+        reason = "message label is hidden or clipped"
+    else:
+        large_enough = geometry["width"] >= 160 and geometry["height"] >= 160
+        reason = "widget is hidden, clipped, or too small"
+    ok = bool(widget.isVisible() and in_bounds and large_enough)
+    return {**geometry, "ok": ok, "reason": "" if ok else reason}
 
 
 def _visible_label(widget: Any, expected_text: str) -> QLabel | None:
@@ -1365,12 +1330,11 @@ def _control_layout_evidence(panel: Any) -> dict[str, Any]:
         or widget.width() <= 0
         or widget.height() <= 0
     ]
-    overlaps: list[str] = []
-    names = list(rects)
-    for left_index, left_name in enumerate(names):
-        for right_name in names[left_index + 1 :]:
-            if _rects_intersect(rects[left_name], rects[right_name]):
-                overlaps.append(f"{left_name}/{right_name}")
+    overlaps = [
+        f"{a}/{b}"
+        for a, b in combinations(rects, 2)
+        if _rects_intersect(rects[a], rects[b])
+    ]
     labels = {"plan": "Fold:", "run": "Run:", "method": "Method:"}
     label_rects = {
         label.text().strip(): _global_widget_rect(label)
@@ -1403,10 +1367,7 @@ def _transform_control_evidence(panel: Any) -> dict[str, Any]:
 
     def control_state(widget: Any) -> dict[str, Any]:
         index = layout.indexOf(widget)
-        grid_position: list[int] = []
-        if index >= 0:
-            row, column, row_span, column_span = layout.getItemPosition(index)
-            grid_position = [row, column, row_span, column_span]
+        grid_position = list(layout.getItemPosition(index)) if index >= 0 else []
         return {
             "visible": bool(widget.isVisibleTo(panel)),
             "enabled": bool(widget.isEnabled()),
@@ -1431,13 +1392,8 @@ def _transform_control_evidence(panel: Any) -> dict[str, Any]:
 
 
 def _widget_rect_relative_to(widget: Any, ancestor: Any) -> list[int]:
-    top_left = widget.mapTo(ancestor, widget.rect().topLeft())
-    return [
-        int(top_left.x()),
-        int(top_left.y()),
-        int(widget.width()),
-        int(widget.height()),
-    ]
+    origin = widget.mapTo(ancestor, widget.rect().topLeft())
+    return list(QRect(origin, widget.size()).getRect())
 
 
 def _global_widget_rect(widget: Any) -> dict[str, int]:
@@ -1485,8 +1441,7 @@ def _control_label_pair_gaps(
     return pair_gaps, distant_pairs
 
 
-def _blocked_message_evidence(widget: Any, expected_reason: str) -> dict[str, Any]:
-    label = _visible_label(widget, expected_reason)
+def _blocked_message_evidence(widget: Any, label: QLabel | None) -> dict[str, Any]:
     if label is None:
         return {"ok": False, "reason": "expected label not visible"}
     rect = label.rect()
@@ -1518,65 +1473,8 @@ def validate_visualization_render_payload(
     source_ok, source_reason = _validate_exact_source_capture(payload)
     if not source_ok:
         return False, source_reason
-    if not payload.get("dataset_preparation", {}).get("ok"):
-        return False, "Dataset preparation failed."
-    if payload.get("uncaught_exceptions"):
-        first = str(payload["uncaught_exceptions"][0]).splitlines()[-1]
-        return False, f"Uncaught Qt/runtime exception during capture: {first}"
-
-    if not shutdown_evidence_is_clean(payload.get("shutdown")):
-        return False, "MainWindow did not publish a clean terminal shutdown."
-
-    training = payload.get("training") or {}
-    if int(training.get("finished_run_count") or 0) < 1:
-        return False, "No completed tiny training run was captured."
-    if not training.get("metrics_available"):
-        return False, "Evaluation metrics were not available after tiny training."
-    # Training now finishes with metric-only evaluation. The walkthrough must
-    # exercise the same explicit Compute Saliency action as the visible panel.
-    saliency_compute = payload.get("saliency_compute") or {}
-    if not saliency_compute.get("ok"):
-        return False, "The visible Compute Saliency action did not complete."
-
-    app_visualize = payload.get("application_visualize") or {}
-    if not app_visualize.get("ok"):
-        return False, "ApplicationService visualize command did not succeed."
-    available_views = set(
-        app_visualize.get("diagnostics", {}).get("available_views", []),
-    )
-    if "saliency map" not in available_views:
-        return False, "ApplicationService did not report saliency map availability."
-
-    control_layout = (payload.get("ui_state") or {}).get("control_layout") or {}
-    if not control_layout:
-        return False, "Visualization control layout evidence is missing."
-    if not control_layout.get("ok"):
-        overlaps = ", ".join(control_layout.get("overlaps") or [])
-        hidden = ", ".join(control_layout.get("hidden_or_empty") or [])
-        distant = ", ".join(control_layout.get("distant_pairs") or [])
-        detail = overlaps or hidden or distant or "unknown layout issue"
-        return False, f"Visualization controls are not cleanly laid out: {detail}."
-
-    final_state = payload.get("final_state")
-    if not isinstance(final_state, dict) or not final_state:
-        return False, "Final application state is missing or invalid."
-    dataset = _section(final_state, "dataset")
-    final_training = _section(final_state, "training")
-    evaluation = _section(final_state, "evaluation")
-    visualization = _section(final_state, "visualization")
-    if not dataset.get("available"):
-        return False, "Final state does not have a generated dataset."
-    if final_training.get("is_running"):
-        return False, "Training was still running at render capture."
-    if int(final_training.get("finished_run_count") or 0) < 1:
-        return False, "Final state does not have a completed training run."
-    if not evaluation.get("metrics_available"):
-        return False, "Final state does not have evaluation metrics."
-    if not visualization.get("saliency_available"):
-        return False, "Final state does not have saliency available."
-    if not visualization.get("montage_available"):
-        return False, "Final state does not have montage for topographic render."
-
+    if reason := _workflow_failure(payload):
+        return False, reason
     renders = {item.get("tab"): item for item in payload.get("renders", [])}
     transform_ok, transform_reason = _validate_transform_control_evidence(renders)
     if not transform_ok:
@@ -1606,17 +1504,70 @@ def validate_visualization_render_payload(
             )
         screenshot_digests[digest] = tab
 
-    runtime = payload.get("three_d_runtime") or {}
-    expected_outcome = str(runtime.get("expected_outcome") or "")
-    if expected_outcome == "blocked":
-        if payload.get("interactive_renders"):
-            return False, "Interactive 3D evidence was recorded in a blocked runtime."
-        return _validate_blocked_3d_evidence(payload)
-    if expected_outcome == "rendered":
-        if payload.get("blocked_renders"):
-            return False, "3D was treated as blocked in an interactive runtime."
-        return _validate_interactive_3d_evidence(payload)
-    return False, "3D runtime contract is missing or invalid."
+    return _validate_3d_evidence(payload)
+
+
+def _workflow_failure(payload: dict[str, Any]) -> str:
+    if not payload.get("dataset_preparation", {}).get("ok"):
+        return "Dataset preparation failed."
+    if payload.get("uncaught_exceptions"):
+        first = str(payload["uncaught_exceptions"][0]).splitlines()[-1]
+        return f"Uncaught Qt/runtime exception during capture: {first}"
+
+    if not shutdown_evidence_is_clean(payload.get("shutdown")):
+        return "MainWindow did not publish a clean terminal shutdown."
+
+    training = payload.get("training") or {}
+    if int(training.get("finished_run_count") or 0) < 1:
+        return "No completed tiny training run was captured."
+    if not training.get("metrics_available"):
+        return "Evaluation metrics were not available after tiny training."
+    # Training now finishes with metric-only evaluation. The walkthrough must
+    # exercise the same explicit Compute Saliency action as the visible panel.
+    if not (payload.get("saliency_compute") or {}).get("ok"):
+        return "The visible Compute Saliency action did not complete."
+
+    app_visualize = payload.get("application_visualize") or {}
+    if not app_visualize.get("ok"):
+        return "ApplicationService visualize command did not succeed."
+    available_views = app_visualize.get("diagnostics", {}).get("available_views", [])
+    if "saliency map" not in set(available_views):
+        return "ApplicationService did not report saliency map availability."
+
+    control_layout = (payload.get("ui_state") or {}).get("control_layout") or {}
+    if not control_layout:
+        return "Visualization control layout evidence is missing."
+    if not control_layout.get("ok"):
+        details = (
+            ", ".join(control_layout.get(key) or [])
+            for key in ("overlaps", "hidden_or_empty", "distant_pairs")
+        )
+        detail = next(filter(None, details), "unknown layout issue")
+        return f"Visualization controls are not cleanly laid out: {detail}."
+
+    return _final_state_failure(payload.get("final_state"))
+
+
+def _final_state_failure(final_state: object) -> str:
+    if not isinstance(final_state, dict) or not final_state:
+        return "Final application state is missing or invalid."
+    dataset = _section(final_state, "dataset")
+    final_training = _section(final_state, "training")
+    evaluation = _section(final_state, "evaluation")
+    visualization = _section(final_state, "visualization")
+    if not dataset.get("available"):
+        return "Final state does not have a generated dataset."
+    if final_training.get("is_running"):
+        return "Training was still running at render capture."
+    if int(final_training.get("finished_run_count") or 0) < 1:
+        return "Final state does not have a completed training run."
+    if not evaluation.get("metrics_available"):
+        return "Final state does not have evaluation metrics."
+    if not visualization.get("saliency_available"):
+        return "Final state does not have saliency available."
+    if not visualization.get("montage_available"):
+        return "Final state does not have montage for topographic render."
+    return ""
 
 
 def _validate_exact_source_capture(payload: dict[str, Any]) -> tuple[bool, str]:
@@ -1677,6 +1628,12 @@ def _validate_transform_control_evidence(
         if not bool((states[tab].get("normalize") or {}).get("visible")):
             return False, f"{tab} did not keep Normalize visible."
 
+    return _validate_transform_positions(states)
+
+
+def _validate_transform_positions(
+    states: dict[str, dict[str, Any]],
+) -> tuple[bool, str]:
     baseline = states["Saliency Map"]
     baseline_selectors = baseline.get("selector_geometry")
     baseline_absolute_slot = (baseline.get("absolute") or {}).get("grid_position")
@@ -1702,93 +1659,92 @@ def _validate_transform_control_evidence(
     return True, ""
 
 
-def _validate_blocked_3d_evidence(payload: dict[str, Any]) -> tuple[bool, str]:
-    blocked = {item.get("tab"): item for item in payload.get("blocked_renders", [])}
-    for spec in THREE_D_TAB_SPECS:
-        tab = spec["tab"]
-        render = blocked.get(tab)
-        if not render:
-            return False, f"Missing blocked evidence for {tab}."
-        if not render.get("ok"):
-            return False, render.get("failure_reason") or f"{tab} blocked check failed."
-        if render.get("terminal_settled") is not True:
-            return False, f"{tab} did not reach a terminal capture state."
-        if render.get("outcome") not in {None, "blocked"}:
-            return False, f"{tab} did not settle as blocked."
-        if render.get("plotter_created"):
-            return False, f"{tab} created a PyVista plotter in a blocked runtime."
-        if spec["expected_reason"] not in str(render.get("blocked_reason", "")):
-            return False, f"{tab} did not show a user-facing blocked reason."
-        if not (render.get("message_evidence") or {}).get("ok"):
-            return False, f"{tab} blocked reason appears clipped or hidden."
-        screenshot_region = render.get("screenshot_region") or {}
-        if not screenshot_region.get("ok"):
-            detail = (
-                screenshot_region.get("reason")
-                or "blocked message region was not painted"
-            )
-            return False, f"{tab} {detail}."
-        digest, reason = _verified_screenshot_digest(
-            render,
-            f"{tab} blocked screenshot",
-            geometry_key="message_geometry",
-            previous_window_size=payload["renders"][-1].get("window_size"),
-        )
-        if digest is None:
-            return False, reason
-    return True, ""
+def _blocked_3d_failure(tab: str, render: dict[str, Any], expected_reason: str) -> str:
+    if render.get("terminal_settled") is not True:
+        return f"{tab} did not reach a terminal capture state."
+    if render.get("outcome") not in {None, "blocked"}:
+        return f"{tab} did not settle as blocked."
+    if render.get("plotter_created"):
+        return f"{tab} created a PyVista plotter in a blocked runtime."
+    if expected_reason not in str(render.get("blocked_reason", "")):
+        return f"{tab} did not show a user-facing blocked reason."
+    if not (render.get("message_evidence") or {}).get("ok"):
+        return f"{tab} blocked reason appears clipped or hidden."
+    return ""
 
 
-def _validate_interactive_3d_evidence(
-    payload: dict[str, Any],
-) -> tuple[bool, str]:
-    rendered = {
-        item.get("tab"): item for item in payload.get("interactive_renders", [])
-    }
+def _interactive_evidence_failure(
+    tab: str, render: dict[str, Any], runtime: dict[str, Any]
+) -> str:
+    if render.get("terminal_settled") is not True:
+        return f"{tab} did not reach a terminal render state."
+    if render.get("outcome") != "rendered":
+        return f"{tab} did not settle as an interactive render."
+    if not render.get("plotter_created") or not render.get("plotter_visible"):
+        return f"{tab} PyVista plotter was not visible."
+    if not (render.get("plotter_geometry") or {}).get("ok"):
+        return f"{tab} plotter geometry was hidden, clipped, or too small."
+    evidence = render.get("render_evidence") or {}
+    if not evidence.get("ok"):
+        detail = evidence.get("reason") or "render evidence is incomplete"
+        return f"{tab} {detail}."
+    if not evidence.get("render_window_rendered"):
+        return f"{tab} VTK render window did not complete a render."
+    if int(evidence.get("actor_count") or 0) < 1:
+        return f"{tab} VTK renderer did not contain visible actors."
+    if float(evidence.get("last_render_seconds") or 0.0) <= 0.0:
+        return f"{tab} did not record VTK render timing evidence."
+    orientation_failure = _orientation_bindings_failure(
+        render.get("orientation_bindings")
+    )
+    if orientation_failure:
+        return f"{tab} {orientation_failure}."
+    expected_capture_method = str(runtime.get("capture_method") or "")
+    if render.get("capture_method") != expected_capture_method:
+        return f"{tab} did not capture the expected native framebuffer."
+    return ""
+
+
+def _validate_3d_evidence(payload: dict[str, Any]) -> tuple[bool, str]:
+    runtime = payload.get("three_d_runtime") or {}
+    outcome = str(runtime.get("expected_outcome") or "")
+    if outcome not in {"blocked", "rendered"}:
+        return False, "3D runtime contract is missing or invalid."
+    blocked = outcome == "blocked"
+    if blocked and payload.get("interactive_renders"):
+        return False, "Interactive 3D evidence was recorded in a blocked runtime."
+    if not blocked and payload.get("blocked_renders"):
+        return False, "3D was treated as blocked in an interactive runtime."
+
+    kind = "blocked" if blocked else "interactive"
+    records = {item.get("tab"): item for item in payload.get(f"{kind}_renders", [])}
     for spec in THREE_D_TAB_SPECS:
         tab = spec["tab"]
-        render = rendered.get(tab)
+        render = records.get(tab)
         if not render:
-            return False, f"Missing interactive render evidence for {tab}."
+            missing = "blocked" if blocked else "interactive render"
+            return False, f"Missing {missing} evidence for {tab}."
         if not render.get("ok"):
-            return False, render.get("failure_reason") or f"{tab} render failed."
-        if render.get("terminal_settled") is not True:
-            return False, f"{tab} did not reach a terminal render state."
-        if render.get("outcome") != "rendered":
-            return False, f"{tab} did not settle as an interactive render."
-        if not render.get("plotter_created") or not render.get("plotter_visible"):
-            return False, f"{tab} PyVista plotter was not visible."
-        if not (render.get("plotter_geometry") or {}).get("ok"):
-            return False, f"{tab} plotter geometry was hidden, clipped, or too small."
-        evidence = render.get("render_evidence") or {}
-        if not evidence.get("ok"):
-            detail = evidence.get("reason") or "render evidence is incomplete"
-            return False, f"{tab} {detail}."
-        if not evidence.get("render_window_rendered"):
-            return False, f"{tab} VTK render window did not complete a render."
-        if int(evidence.get("actor_count") or 0) < 1:
-            return False, f"{tab} VTK renderer did not contain visible actors."
-        if float(evidence.get("last_render_seconds") or 0.0) <= 0.0:
-            return False, f"{tab} did not record VTK render timing evidence."
-        orientation_failure = _orientation_bindings_failure(
-            render.get("orientation_bindings")
+            check = "blocked check" if blocked else "render"
+            return False, render.get("failure_reason") or f"{tab} {check} failed."
+        failure = (
+            _blocked_3d_failure(tab, render, spec["expected_reason"])
+            if blocked
+            else _interactive_evidence_failure(tab, render, runtime)
         )
-        if orientation_failure:
-            return False, f"{tab} {orientation_failure}."
-        runtime = payload.get("three_d_runtime") or {}
-        expected_capture_method = str(runtime.get("capture_method") or "")
-        if render.get("capture_method") != expected_capture_method:
-            return False, f"{tab} did not capture the expected native framebuffer."
-        screenshot_region = render.get("screenshot_region") or {}
-        if not screenshot_region.get("ok"):
-            detail = screenshot_region.get("reason") or "framebuffer was not painted"
+        if failure:
+            return False, failure
+        region = render.get("screenshot_region") or {}
+        if not region.get("ok"):
+            missing = "blocked message region" if blocked else "framebuffer"
+            detail = region.get("reason") or f"{missing} was not painted"
             return False, f"{tab} {detail}."
-        if float(screenshot_region.get("sentinel_fraction") or 0.0) > 0.001:
+        if not blocked and float(region.get("sentinel_fraction") or 0.0) > 0.001:
             return False, f"{tab} contains unpainted capture pixels."
         digest, reason = _verified_screenshot_digest(
             render,
-            f"{tab} interactive screenshot",
-            geometry_key="plotter_geometry",
+            f"{tab} {kind} screenshot",
+            geometry_key="message_geometry" if blocked else "plotter_geometry",
             previous_window_size=payload["renders"][-1].get("window_size"),
         )
         if digest is None:
@@ -1818,14 +1774,6 @@ def _read_screenshot(path: Path, label: str) -> tuple[Image.Image | None, bytes,
             f"({', '.join(missing_regions)}): {path}.",
         )
     return image, content, ""
-
-
-def _screenshot_failure(path: Path) -> int:
-    image, _, reason = _read_screenshot(path, path.name)
-    if image is None:
-        print(reason, file=sys.stderr)
-        return 2
-    return 0
 
 
 def _verified_screenshot_digest(
@@ -1870,47 +1818,15 @@ def _verified_screenshot_digest(
     return actual, ""
 
 
-def _capture_fully_rendered_window(
-    window: Any,
-    output_path: Path,
-    *,
-    capture_method: str = "qt_widget_render",
-    validate_complete: bool = True,
-) -> int:
-    """Capture the complete widget tree, including native OpenGL children."""
+def _grab_window(window: QWidget) -> Image.Image:
+    """Keep the Qt shell in memory until its final framebuffer is composited."""
     window.ensurePolished()
     window.update()
     window.repaint()
     QApplication.sendPostedEvents()
     QApplication.processEvents()
 
-    if capture_method == "qt_widget_grab":
-        pixmap = window.grab()
-    else:
-        ratio = max(float(window.devicePixelRatioF()), 1.0)
-        pixel_width = max(1, round(window.width() * ratio))
-        pixel_height = max(1, round(window.height() * ratio))
-        pixmap = QPixmap(pixel_width, pixel_height)
-        pixmap.setDevicePixelRatio(ratio)
-        pixmap.fill(_UNPAINTED_CAPTURE_SENTINEL)
-        window.render(pixmap)
-    if pixmap.isNull():
-        print("Failed to render the main window pixmap.", file=sys.stderr)
-        return 3
-    if not pixmap.save(str(output_path)):
-        print("Failed to save the rendered main window pixmap.", file=sys.stderr)
-        return 4
-    try:
-        with Image.open(output_path) as source:
-            normalized = source.convert("RGB")
-        _write_rgb_png(normalized, output_path)
-    except Exception as exc:
-        print(f"Failed to normalize screenshot PNG: {exc}", file=sys.stderr)
-        return 5
-    if validate_complete and (failure := _screenshot_failure(output_path)):
-        return failure
-    print(f"Saved screenshot to {output_path}")
-    return 0
+    return qt_reference_image(window.grab())
 
 
 def _capture_matplotlib_window(
@@ -1919,7 +1835,6 @@ def _capture_matplotlib_window(
     output_path: Path,
     *,
     canvas_geometry: dict[str, Any],
-    validate_complete: bool = True,
 ) -> int:
     """Compose a real Matplotlib framebuffer into a complete Qt shell capture.
 
@@ -1955,12 +1870,9 @@ def _capture_matplotlib_window(
 
     parent = canvas.parentWidget()
     layout = parent.layout() if parent is not None else None
-    scroll_area = parent.parentWidget() if parent is not None else None
-    if (
-        scroll_area is not None
-        and isinstance(scroll_area, QScrollArea)
-        and scroll_area.widget() is canvas
-    ):
+    scroll_area = _canvas_scroll_area(canvas)
+    owner: QLayout | QScrollArea
+    if scroll_area is not None:
         owner = scroll_area
     elif layout is not None and layout.indexOf(canvas) >= 0:
         owner = layout
@@ -1998,31 +1910,27 @@ def _capture_matplotlib_window(
         y1 = min(array.shape[0], round((y_offset + visible_height) * y_scale))
         framebuffer = array[y0:y1, x0:x1].copy()
 
-    capture_code = _capture_shell_without_canvas(
-        window, canvas, owner, output_path, scroll_positions
-    )
-    if capture_code != 0:
-        return capture_code
     try:
+        shell = _capture_shell_without_canvas(window, canvas, owner, scroll_positions)
         _compose_native_framebuffer(
-            output_path,
+            shell,
             framebuffer,
             region_geometry=canvas_geometry,
-            window_size={"width": int(window.width()), "height": int(window.height())},
+            window_size=_window_size(window),
         )
+        _write_rgb_png(shell, output_path)
     except Exception as exc:
         print(f"Failed to compose the Matplotlib framebuffer: {exc}", file=sys.stderr)
         return 3
-    return _screenshot_failure(output_path) if validate_complete else 0
+    return 0
 
 
 def _capture_shell_without_canvas(
     window: QWidget,
     canvas: QWidget,
     owner: QLayout | QScrollArea,
-    output_path: Path,
     scroll_positions: tuple[tuple[QScrollBar, int], ...],
-) -> int:
+) -> Image.Image:
     """Replace the live canvas during shell capture, then restore its UI state."""
     parent = canvas.parentWidget()
     layout = parent.layout() if parent is not None else None
@@ -2036,19 +1944,13 @@ def _capture_shell_without_canvas(
             if detached_canvas is not None:
                 owner.setWidget(detached_canvas)
             placeholder.deleteLater()
-            print(
-                "Failed to isolate the scrollable Matplotlib canvas.", file=sys.stderr
-            )
-            return 3
+            raise RuntimeError("Failed to isolate the scrollable Matplotlib canvas.")
         owner.setWidget(placeholder)
     else:
         replaced_item = owner.replaceWidget(canvas, placeholder)
         if replaced_item is None:
             placeholder.deleteLater()
-            print(
-                "Failed to isolate the Matplotlib canvas for capture.", file=sys.stderr
-            )
-            return 3
+            raise RuntimeError("Failed to isolate the Matplotlib canvas for capture.")
 
     def restore_scroll_positions() -> None:
         for scrollbar, value in scroll_positions:
@@ -2062,12 +1964,7 @@ def _capture_shell_without_canvas(
         QApplication.sendPostedEvents()
         QApplication.processEvents()
         restore_scroll_positions()
-        return _capture_fully_rendered_window(
-            window,
-            output_path,
-            capture_method="qt_widget_grab",
-            validate_complete=False,
-        )
+        return _grab_window(window)
     finally:
         if isinstance(owner, QScrollArea):
             owner.takeWidget()
@@ -2097,42 +1994,40 @@ def _capture_qt_canvas_framebuffer(canvas: QWidget) -> Any:
     return np.asarray(qt_reference_image(canvas.grab(), mode="RGBA")).copy()
 
 
-def _capture_interactive_3d_window(
-    window: Any,
-    plotter: Any,
+def _capture_qt_window(
+    window: QWidget,
     output_path: Path,
     *,
-    plotter_geometry: dict[str, Any],
+    plotter: Any = None,
+    geometry: dict[str, Any] | None = None,
 ) -> int:
-    """Compose the VTK framebuffer into a complete Qt window screenshot."""
-    capture_code = _capture_fully_rendered_window(
-        window,
-        output_path,
-        capture_method="qt_widget_grab",
-        validate_complete=False,
-    )
-    if capture_code != 0:
-        return capture_code
-    screenshot = getattr(plotter, "screenshot", None)
-    if not callable(screenshot):
-        print("The 3D plotter cannot capture its framebuffer.", file=sys.stderr)
-        return 3
+    """Only the interactive tab needs a native VTK layer over the Qt shell."""
     try:
-        framebuffer = screenshot(return_img=True)
-        _compose_native_framebuffer(
-            output_path,
-            framebuffer,
-            region_geometry=plotter_geometry,
-            window_size={"width": int(window.width()), "height": int(window.height())},
-        )
+        shell = _grab_window(window)
+        if geometry is not None:
+            screenshot = getattr(plotter, "screenshot", None)
+            if not callable(screenshot):
+                print("The 3D plotter cannot capture its framebuffer.", file=sys.stderr)
+                return 3
+            _compose_native_framebuffer(
+                shell,
+                screenshot(return_img=True),
+                region_geometry=geometry,
+                window_size=_window_size(window),
+            )
+        _write_rgb_png(shell, output_path)
     except Exception as exc:
-        print(f"Failed to capture the VTK framebuffer: {exc}", file=sys.stderr)
+        print(f"Failed to capture the Qt window: {exc}", file=sys.stderr)
         return 3
-    return _screenshot_failure(output_path)
+    return 0
+
+
+def _window_size(window: Any) -> dict[str, int]:
+    return {"width": int(window.width()), "height": int(window.height())}
 
 
 def _compose_native_framebuffer(
-    output_path: Path,
+    window_image: Image.Image,
     framebuffer: Any,
     *,
     region_geometry: dict[str, Any],
@@ -2140,7 +2035,6 @@ def _compose_native_framebuffer(
 ) -> None:
     """Place one native RGB(A) framebuffer at its logical Qt geometry."""
     import numpy as np
-    from PIL import Image
 
     array = np.asarray(framebuffer)
     if array.ndim != 3 or array.shape[2] not in {3, 4} or array.size == 0:
@@ -2148,8 +2042,6 @@ def _compose_native_framebuffer(
     if array.dtype != np.uint8:
         array = np.clip(array, 0, 255).astype(np.uint8)
 
-    with Image.open(output_path) as source:
-        window_image = source.convert("RGB")
     logical_width = int(window_size.get("width") or 0)
     logical_height = int(window_size.get("height") or 0)
     if logical_width <= 0 or logical_height <= 0:
@@ -2168,26 +2060,13 @@ def _compose_native_framebuffer(
     vtk_image = Image.fromarray(array).convert("RGB")
     vtk_image = vtk_image.resize((width, height), Image.Resampling.LANCZOS)
     window_image.paste(vtk_image, (left, top))
-    # Both Matplotlib and VTK composites are already opaque RGB.
-    _write_rgb_png(window_image, output_path)
 
 
 def _write_rgb_png(image: Image.Image, path: Path) -> None:
     temporary_path = path.with_name(f".{path.stem}.normalized.png")
     image.save(temporary_path, format="PNG", optimize=False, compress_level=6)
     temporary_path.replace(path)
-
-
-def _content_addressed_screenshot_path(
-    path: Path, capture_code: int
-) -> tuple[Path, str]:
-    """Only successful captures receive content-addressed filenames."""
-    if capture_code != 0:
-        return path, ""
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    destination = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
-    path.replace(destination)
-    return destination, digest
+    print(f"Saved screenshot to {path}")
 
 
 def _screenshot_record(
@@ -2199,17 +2078,35 @@ def _screenshot_record(
     allow_sparse_foreground: bool = False,
 ) -> dict[str, Any]:
     """Bind each saved tab to its measured region before any resize or tab switch."""
-    path, digest = _content_addressed_screenshot_path(path, capture_code)
+    digest = ""
+    if capture_code:
+        # Never open an older frame left at the target after a failed capture.
+        reason = (
+            "screenshot capture failed"
+            if path.is_file()
+            else "screenshot file is missing"
+        )
+        region = _empty_region_evidence(reason)
+    else:
+        image, content, reason = _read_screenshot(path, path.name)
+        if image is not None:
+            digest = hashlib.sha256(content).hexdigest()
+            destination = path.with_name(f"{path.stem}-{digest[:12]}{path.suffix}")
+            path.replace(destination)
+            path = destination
+        else:
+            print(reason, file=sys.stderr)
+        region = _screenshot_region_evidence(
+            image if image is not None else path,
+            geometry,
+            window_size=window_size,
+            allow_sparse_foreground=allow_sparse_foreground,
+        )
     return {
         "screenshot": _artifact_path(path),
         "screenshot_sha256": digest,
         "window_size": window_size,
-        "screenshot_region": _screenshot_region_evidence(
-            path,
-            geometry,
-            window_size=window_size,
-            allow_sparse_foreground=allow_sparse_foreground,
-        ),
+        "screenshot_region": region,
     }
 
 
@@ -2459,6 +2356,16 @@ def _mask_runtime_values(value: Any) -> None:
             _mask_runtime_values(item)
 
 
+def _render_heading(render: dict[str, Any]) -> list[str]:
+    return [
+        f"### {render.get('tab', '')}",
+        "",
+        f"- status: `{'ok' if render.get('ok') else 'failed'}`",
+        f"- screenshot: `{render.get('screenshot', '')}`",
+        f"- screenshot SHA-256: `{render.get('screenshot_sha256', '')}`",
+    ]
+
+
 def render_markdown(payload: dict[str, Any]) -> str:
     """Render a compact visualization render summary."""
     metadata = payload.get("artifact_metadata") or {}
@@ -2495,11 +2402,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
     for render in payload.get("renders", []):
         lines.extend(
             [
-                f"### {render.get('tab', '')}",
-                "",
-                f"- status: `{'ok' if render.get('ok') else 'failed'}`",
-                f"- screenshot: `{render.get('screenshot', '')}`",
-                f"- screenshot SHA-256: `{render.get('screenshot_sha256', '')}`",
+                *_render_heading(render),
                 f"- axes count: `{render.get('axes_count')}`",
                 f"- image count: `{render.get('image_count')}`",
                 f"- scientific context: {render.get('explanation_context', '')}",
@@ -2517,11 +2420,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
         for render in payload.get("blocked_renders", []):
             lines.extend(
                 [
-                    f"### {render.get('tab', '')}",
-                    "",
-                    f"- status: `{'ok' if render.get('ok') else 'failed'}`",
-                    f"- screenshot: `{render.get('screenshot', '')}`",
-                    f"- screenshot SHA-256: `{render.get('screenshot_sha256', '')}`",
+                    *_render_heading(render),
                     f"- plotter created: `{render.get('plotter_created')}`",
                     f"- terminal outcome: `{render.get('outcome')}`",
                     f"- blocked reason: {render.get('blocked_reason', '')}",
@@ -2537,11 +2436,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
             region = render.get("screenshot_region") or {}
             lines.extend(
                 [
-                    f"### {render.get('tab', '')}",
-                    "",
-                    f"- status: `{'ok' if render.get('ok') else 'failed'}`",
-                    f"- screenshot: `{render.get('screenshot', '')}`",
-                    f"- screenshot SHA-256: `{render.get('screenshot_sha256', '')}`",
+                    *_render_heading(render),
                     f"- capture method: `{render.get('capture_method', '')}`",
                     f"- terminal outcome: `{render.get('outcome')}`",
                     f"- plotter visible: `{render.get('plotter_visible')}`",

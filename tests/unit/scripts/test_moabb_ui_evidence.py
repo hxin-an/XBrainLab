@@ -332,30 +332,31 @@ def test_dirty_application_source_cannot_qualify_site(tmp_path: Path) -> None:
 def test_real_finished_journey_keeps_service_open_until_capture(
     qapp, tmp_path_factory, monkeypatch, close_failure
 ):
+    from scripts.validation.capture_config import isolated_capture_config
     from scripts.validation.moabb_ui_evidence import capture
     from tests.unit.scripts.moabb_inputs import synthetic_training_dataset
     from XBrainLab.backend import application
 
     tmp_path = tmp_path_factory.mktemp("ui-j")
     dataset = synthetic_training_dataset(tmp_path, "ui-j")
-    service = application.ApplicationService()
-    real_close = service.close
-    if close_failure:
-
-        def fail_close():
-            if close_failure == "exception":
-                raise OSError("capture shutdown unavailable")
-
-        monkeypatch.setattr(service, "close", fail_close)
-    monkeypatch.setattr(application, "get_application_service", lambda _study: service)
     captured = []
+    real_capture = capture._capture_final_panels
 
-    def observe_final_panels(_app, **kwargs):
+    def fail_close():
+        if close_failure == "exception":
+            raise OSError("capture shutdown unavailable")
+
+    def observe_final_panels(app, **kwargs):
+        service = application.get_application_service(kwargs["study"])
         assert not service.is_closed
         assert kwargs["evidence"]["failures"] == []
         assert service.get_state().training.finished_run_count == 1
-        captured.append(service.get_view_publication())
-        return {"status": "unverified"}, {"status": "unverified"}, []
+        captured.append((service, service.close))
+        if close_failure:
+            monkeypatch.setattr(service, "close", fail_close)
+            return {"status": "unverified"}, {"status": "unverified"}, []
+        with isolated_capture_config():
+            return real_capture(app, **kwargs)
 
     monkeypatch.setattr(capture, "_capture_final_panels", observe_final_panels)
     record = {"stages": {}, "limitations": []}
@@ -379,9 +380,22 @@ def test_real_finished_journey_keeps_service_open_until_capture(
             assert persisted["failures"][-1]["stage"] == "cleanup"
             assert record["limitations"]
         else:
+            service, _ = captured[0]
             assert service.is_closed
+            assert not record["limitations"]
+            for stage_name in ("evaluation", "saliency"):
+                stage = record["stages"][stage_name]
+                assert stage["status"] == "bounded"
+                assert stage["route_semantics_match"] is True
+                artifact = stage["screenshot"]
+                path = tmp_path / artifact["path"]
+                assert artifact["sha256"] == _sha256(path)
+                assert artifact["sha256"][:12] in path.name
+                with Image.open(path) as image:
+                    image.verify()
     finally:
-        real_close()
+        for _, close in captured:
+            close()
 
 
 @pytest.mark.parametrize("close_raises", [False, True])

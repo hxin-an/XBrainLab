@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -382,15 +383,20 @@ def _capture_final_panels(
     dataset_dir: Path,
     output_root: Path,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    from PyQt6.QtCore import QSize
+
+    from scripts.validation.ui_navigation import settle_window_geometry_for_capture
     from XBrainLab.ui.main_window import MainWindow
 
     window = MainWindow(study)
-    window.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
-    window.show()
-    _process_events(app, 350)
     limitations: list[str] = []
     stages = {}
     try:
+        size = QSize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        window.resize(size)
+        window.show()
+        # Startup may maximize to a narrow screen and hide one chart in a tab.
+        settle_window_geometry_for_capture(app, window, size, recovery_wait_ms=350)
         for name, capture in (
             ("Evaluation", _capture_evaluation_panel),
             ("Saliency", _capture_saliency_panel),
@@ -426,7 +432,8 @@ def _capture_evaluation_panel(
     output_root: Path,
 ) -> dict[str, Any]:
     from scripts.validation.capture_visualization_render_walkthrough import (
-        _capture_fully_rendered_window,
+        _capture_qt_window,
+        _read_screenshot,
     )
     from scripts.validation.ui_navigation import open_workflow_panel
 
@@ -449,12 +456,11 @@ def _capture_evaluation_panel(
     ):
         raise RuntimeError("EvaluationPanel charts did not finish rendering.")
     screenshot_path = dataset_dir / "evaluation.png"
-    code = _capture_fully_rendered_window(
-        window,
-        screenshot_path,
-        capture_method="qt_widget_grab",
-    )
-    if code != 0:
+    if _capture_qt_window(window, screenshot_path) != 0:
+        raise RuntimeError("EvaluationPanel screenshot capture failed.")
+    image, _, reason = _read_screenshot(screenshot_path, screenshot_path.name)
+    if image is None:
+        print(reason, file=sys.stderr)
         raise RuntimeError("EvaluationPanel screenshot capture failed.")
     screenshot_path = _content_address(screenshot_path)
     expected_labels = _expected_route_class_labels(dataset)

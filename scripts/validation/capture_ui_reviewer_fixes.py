@@ -7,9 +7,10 @@ import argparse
 import hashlib
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from functools import partial
+from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
@@ -20,6 +21,7 @@ if __name__ == "__main__" and not __package__:
 
 import numpy as np
 from PIL import Image, ImageStat
+from PIL.ImageFile import ImageFile
 from PyQt6 import sip
 from PyQt6.QtCore import (
     QCoreApplication,
@@ -108,14 +110,12 @@ DEFAULT_FIXTURE = ROOT / "tests" / "fixtures" / "data" / "A01T.gdf"
 EVIDENCE_FILENAME = "ui-review-fixes-evidence.json"
 TRAINING_FONT_SCALES = (1.0, 1.25, 1.5)
 TRAINING_SETTING_SURFACES = {
-    100: "training-setting-100-percent.png",
-    125: "training-setting-125-percent.png",
-    150: "training-setting-150-percent.png",
+    round(scale * 100): f"training-setting-{round(scale * 100)}-percent.png"
+    for scale in TRAINING_FONT_SCALES
 }
 TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES = {
-    100: "training-setting-100-percent-resource-preview.png",
-    125: "training-setting-125-percent-resource-preview.png",
-    150: "training-setting-150-percent-resource-preview.png",
+    percent: filename.replace(".png", "-resource-preview.png")
+    for percent, filename in TRAINING_SETTING_SURFACES.items()
 }
 REVIEWER_FIX_SURFACES = (
     "preprocess-no-data.png",
@@ -275,16 +275,10 @@ def _capture_preprocess_states(
                 dispose=False,
                 loaded_plot=plot,
             )
-            plot_checks.append(
-                {
-                    "surface": filename,
-                    "plot": plot,
-                    "curve_checks": [
-                        row for row in curves if row["curve"].startswith(f"{plot}_")
-                    ],
-                    **pixels,
-                }
-            )
+            pixels["curve_checks"] = [
+                row for row in curves if row["curve"].startswith(f"{plot}_")
+            ]
+            plot_checks.append(pixels)
     finally:
         _dispose_widget(app, preview)
 
@@ -354,8 +348,7 @@ def _real_fixture_preview(
     # Frequency must be active when the product plotter runs so both domains
     # are populated from the same real five-second source window.
     preview.plot_tabs.setCurrentIndex(1)
-    plotter = PreprocessPlotter(preview)
-    plotter.plot_sample_data(publication)
+    PreprocessPlotter(preview).plot_sample_data(publication)
     preview.plot_tabs.setCurrentIndex(0)
     fixture_evidence.update(
         {
@@ -465,18 +458,10 @@ def _capture_preprocess_dialogs(app: QApplication, output_dir: Path) -> None:
             app, dialog, f"preprocess-rereference-{state}.png", output_dir=output_dir
         )
 
-    _capture(
-        app,
-        NormalizeDialog(None),
-        "preprocess-normalize-dialog.png",
-        output_dir=output_dir,
-    )
-    _capture(
-        app,
-        ResampleDialog(None),
-        "preprocess-resample-dialog.png",
-        output_dir=output_dir,
-    )
+    for name, factory in (("normalize", NormalizeDialog), ("resample", ResampleDialog)):
+        _capture(
+            app, factory(None), f"preprocess-{name}-dialog.png", output_dir=output_dir
+        )
 
     history_container = QWidget()
     history_layout = QVBoxLayout(history_container)
@@ -513,7 +498,6 @@ def _capture_training_setting_surfaces(
         dialog = _training_setting_dialog()
         try:
             _apply_training_setting_font_scale(dialog, scale)
-            dialog.show()
             _settle_widget(app, dialog)
             _, scroll_bar = _training_scroll_controls(dialog)
             scroll_bar.setValue(0)
@@ -561,13 +545,12 @@ def _training_setting_dialog() -> TrainingSettingDialog:
         batch_size=32,
         optimizer="Adam",
     )
-    dialog = TrainingSettingDialog(
+    return TrainingSettingDialog(
         None,
         initial_option={"device": "cuda:0"},
         resource_preview_request=preview_template,
         resource_preview_dispatcher=_dispatch_training_setting_resource_preview,
     )
-    return dialog
 
 
 def _dispatch_training_setting_resource_preview(
@@ -598,7 +581,6 @@ def _apply_training_setting_font_scale(
     baseline = QFont(dialog.font())
     scaled = _font_at_scale(baseline, scale)
     dialog.setProperty("capture_base_font_point_size", baseline.pointSizeF())
-    dialog.setProperty("capture_font_scale", float(scale))
     dialog.setFont(scaled)
     if scaled.pointSizeF() > 0:
         dialog.setStyleSheet(
@@ -615,109 +597,117 @@ def _apply_training_setting_font_scale(
     dialog.resize(dialog.size().expandedTo(target))
 
 
+def _training_fields(
+    dialog: TrainingSettingDialog,
+) -> Iterator[tuple[str, int, QLabel, QWidget, QAbstractButton | None]]:
+    """Resolve the two form columns, including composite optimizer fields."""
+    for section, layout in dialog.section_layouts.items():
+        for index in range(layout.rowCount()):
+            left, right = (
+                layout.itemAtPosition(index, 0),
+                layout.itemAtPosition(index, 1),
+            )
+            label = left.widget() if left else None
+            if (
+                label is None
+                or not isinstance(label, QLabel)
+                or label.objectName() != "TrainingSettingLabel"
+            ):
+                continue
+            field = right.widget() if right else None
+            button = None
+            if field is not None and field.layout() is not None:
+                button = field.findChild(QAbstractButton)
+                field = field.findChild(QLineEdit)
+            if field is not None:
+                yield section, index, label, field, button
+
+
+def _training_rows(
+    dialog: TrainingSettingDialog, content: QWidget
+) -> tuple[list[dict[str, Any]], list[QRect], dict[str, list[str]]]:
+    rows: list[dict[str, Any]] = []
+    buttons: list[QRect] = []
+    # Preserve the review priority even when different rows fail different checks.
+    issues: dict[str, list[str]] = {
+        reason: []
+        for reason in (
+            "overlap",
+            "clipped text",
+            "control outside dialog",
+            "Set-button column failed",
+        )
+    }
+
+    def contains(control: QWidget) -> bool:
+        return content.rect().contains(_widget_rect_in(content, control))
+
+    for section, index, label, field, button in _training_fields(dialog):
+        caption = " ".join(label.text().split())
+        left, right = _widget_rect_in(dialog, label), _widget_rect_in(dialog, field)
+        gap = right.left() - left.right() - 1
+        overlap = left.intersects(right)
+        label_clipped = _control_text_is_clipped(label)
+        field_clipped = _control_text_is_clipped(field)
+        contained = contains(label) and contains(field)
+        action: dict[str, Any] = {}
+        if button is not None:
+            rect = _widget_rect_in(dialog, button)
+            buttons.append(rect)
+            action = {
+                "text": button.text(),
+                "geometry": _rect_payload(rect),
+                "horizontal_gap_px": rect.left() - right.right() - 1,
+                "overlap": right.intersects(rect),
+                "text_clipped": _control_text_is_clipped(button),
+                "contained_in_dialog": contains(button),
+                "visible": button.isVisibleTo(dialog),
+            }
+            contained = contained and action["contained_in_dialog"]
+            action["passed"] = (
+                action["text"] == "…"
+                and not action["overlap"]
+                and action["horizontal_gap_px"] >= 0
+                and not action["text_clipped"]
+                and action["contained_in_dialog"]
+                and action["visible"]
+            )
+        problems = {
+            "overlap": overlap or gap < 0,
+            "clipped text": label_clipped or field_clipped,
+            "control outside dialog": not contained,
+            "Set-button column failed": not action.get("passed", True),
+        }
+        for reason, failed in problems.items():
+            if failed:
+                issues[reason].append(caption)
+        rows.append(
+            {
+                "section": section,
+                "row": index,
+                "label": caption,
+                "label_geometry": _rect_payload(left),
+                "input_type": type(field).__name__,
+                "input_geometry": _rect_payload(right),
+                "horizontal_gap_px": gap,
+                "overlap": overlap,
+                "label_text_clipped": label_clipped,
+                "input_text_clipped": field_clipped,
+                "contained_in_dialog": contained,
+                "set_button": action,
+                "passed": not any(problems.values()),
+            }
+        )
+    return rows, buttons, issues
+
+
 def _observe_training_setting_geometry(
     dialog: TrainingSettingDialog,
     *,
     font_scale: float,
 ) -> dict[str, Any]:
     content_ancestor = dialog.content_widget or dialog
-    rows: list[dict[str, Any]] = []
-    set_button_rects: list[QRect] = []
-    for section, form_layout in dialog.section_layouts.items():
-        for row_index in range(form_layout.rowCount()):
-            label_item = form_layout.itemAtPosition(row_index, 0)
-            input_item = form_layout.itemAtPosition(row_index, 1)
-            label = label_item.widget() if label_item is not None else None
-            input_widget = input_item.widget() if input_item is not None else None
-            set_button = None
-            if input_widget is not None and input_widget.layout() is not None:
-                set_button = input_widget.findChild(QAbstractButton)
-                input_widget = input_widget.findChild(QLineEdit)
-            if (
-                label is None
-                or not isinstance(label, QLabel)
-                or label.objectName() != "TrainingSettingLabel"
-                or input_widget is None
-            ):
-                continue
-
-            label_rect = _widget_rect_in(dialog, label)
-            input_rect = _widget_rect_in(dialog, input_widget)
-            overlap = label_rect.intersects(input_rect)
-            label_text_clipped = _control_text_is_clipped(label)
-            input_text_clipped = _control_text_is_clipped(input_widget)
-            contained = content_ancestor.rect().contains(
-                _widget_rect_in(content_ancestor, label)
-            ) and content_ancestor.rect().contains(
-                _widget_rect_in(content_ancestor, input_widget)
-            )
-            horizontal_gap = input_rect.left() - label_rect.right() - 1
-            set_button_evidence: dict[str, Any] = {}
-            if set_button is not None and isinstance(set_button, QAbstractButton):
-                set_rect = _widget_rect_in(dialog, set_button)
-                set_button_rects.append(set_rect)
-                set_overlap = input_rect.intersects(set_rect)
-                set_gap = set_rect.left() - input_rect.right() - 1
-                set_contained = content_ancestor.rect().contains(
-                    _widget_rect_in(content_ancestor, set_button)
-                )
-                set_text_clipped = _control_text_is_clipped(set_button)
-                set_button_evidence = {
-                    "text": set_button.text(),
-                    "geometry": _rect_payload(set_rect),
-                    "horizontal_gap_px": int(set_gap),
-                    "overlap": set_overlap,
-                    "text_clipped": set_text_clipped,
-                    "contained_in_dialog": set_contained,
-                    "visible": set_button.isVisibleTo(dialog),
-                    "passed": bool(
-                        set_button.text() == "…"
-                        and not set_overlap
-                        and set_gap >= 0
-                        and not set_text_clipped
-                        and set_contained
-                        and set_button.isVisibleTo(dialog)
-                    ),
-                }
-                contained = contained and set_contained
-            rows.append(
-                {
-                    "section": section,
-                    "row": row_index,
-                    "label": " ".join(label.text().split()),
-                    "label_geometry": _rect_payload(label_rect),
-                    "input_type": type(input_widget).__name__,
-                    "input_geometry": _rect_payload(input_rect),
-                    "horizontal_gap_px": int(horizontal_gap),
-                    "overlap": overlap,
-                    "label_text_clipped": label_text_clipped,
-                    "input_text_clipped": input_text_clipped,
-                    "contained_in_dialog": contained,
-                    "set_button": set_button_evidence,
-                    "passed": (
-                        not overlap
-                        and not label_text_clipped
-                        and not input_text_clipped
-                        and contained
-                        and horizontal_gap >= 0
-                        and (
-                            not set_button_evidence
-                            or bool(set_button_evidence["passed"])
-                        )
-                    ),
-                }
-            )
-
-    overlap_rows = [
-        row for row in rows if row["overlap"] or row["horizontal_gap_px"] < 0
-    ]
-    clipped_rows = [
-        row for row in rows if row["label_text_clipped"] or row["input_text_clipped"]
-    ]
-    outside_rows = [row for row in rows if not row["contained_in_dialog"]]
-    failed_set_buttons = [
-        row for row in rows if row["set_button"] and not row["set_button"]["passed"]
-    ]
+    rows, set_button_rects, issues = _training_rows(dialog, content_ancestor)
     early_stopping = dialog.early_stopping_check
     if early_stopping is None:
         raise RuntimeError("Training Setting Early stopping control is missing.")
@@ -744,41 +734,34 @@ def _observe_training_setting_geometry(
     footer_rect = _widget_rect_in(dialog, button_box)
     footer_buttons = button_box.buttons()
     footer_button_rects = [_widget_rect_in(dialog, button) for button in footer_buttons]
-    footer_contained = dialog.rect().contains(footer_rect) and all(
-        dialog.rect().contains(rect) for rect in footer_button_rects
-    )
-    footer_visible = button_box.isVisibleTo(dialog) and all(
-        button.isVisibleTo(dialog) for button in footer_buttons
-    )
-    footer_text_complete = all(
-        not _control_text_is_clipped(button) for button in footer_buttons
-    )
-    footer_buttons_overlap = any(
-        left.intersects(right)
-        for index, left in enumerate(footer_button_rects)
-        for right in footer_button_rects[index + 1 :]
-    )
     content_scroll, scroll_bar = _training_scroll_controls(dialog)
-    scroll_rect = _widget_rect_in(dialog, content_scroll)
-    footer_below_content = footer_rect.top() >= scroll_rect.bottom()
     footer = {
         "geometry": _rect_payload(footer_rect),
         "button_geometries": [_rect_payload(rect) for rect in footer_button_rects],
         "button_texts": [button.text() for button in footer_buttons],
-        "contained_in_dialog": footer_contained,
-        "visible": footer_visible,
-        "text_complete": footer_text_complete,
-        "buttons_overlap": footer_buttons_overlap,
-        "below_content": footer_below_content,
-        "passed": bool(
-            len(footer_buttons) == 2
-            and footer_contained
-            and footer_visible
-            and footer_text_complete
-            and not footer_buttons_overlap
-            and footer_below_content
+        "contained_in_dialog": all(
+            dialog.rect().contains(rect) for rect in (footer_rect, *footer_button_rects)
         ),
+        "visible": all(
+            button.isVisibleTo(dialog) for button in (button_box, *footer_buttons)
+        ),
+        "text_complete": not any(
+            _control_text_is_clipped(button) for button in footer_buttons
+        ),
+        "buttons_overlap": any(
+            a.intersects(b) for a, b in combinations(footer_button_rects, 2)
+        ),
+        "below_content": footer_rect.top()
+        >= _widget_rect_in(dialog, content_scroll).bottom(),
     }
+    footer["passed"] = (
+        len(footer_buttons) == 2
+        and footer["contained_in_dialog"]
+        and footer["visible"]
+        and footer["text_complete"]
+        and not footer["buttons_overlap"]
+        and footer["below_content"]
+    )
     resource_preview_note = dialog.resource_preview_note
     if resource_preview_note is None:
         raise RuntimeError("Training Setting resource preview UI is unavailable.")
@@ -835,16 +818,9 @@ def _observe_training_setting_geometry(
         ),
     }
     percent = round(font_scale * 100)
-    for rows_with_issue, issue in (
-        (overlap_rows, "overlap"),
-        (clipped_rows, "clipped text"),
-        (outside_rows, "control outside dialog"),
-        (failed_set_buttons, "Set-button column failed"),
-    ):
-        if rows_with_issue:
-            raise RuntimeError(
-                f"Training Setting {issue} at {percent}%: {rows_with_issue[0]['label']}."
-            )
+    for issue, labels in issues.items():
+        if labels:
+            raise RuntimeError(f"Training Setting {issue} at {percent}%: {labels[0]}.")
     for observation, issue in (
         (footer, "footer geometry failed"),
         (resource_preview, "resource preview is not fully visible"),
@@ -865,27 +841,26 @@ def _observe_training_setting_geometry(
         "font_point_size": float(dialog.font().pointSizeF()),
         "dialog_size": [dialog.width(), dialog.height()],
         "row_count": len(rows),
-        "overlap_count": len(overlap_rows),
-        "clipped_text_count": len(clipped_rows),
-        "outside_dialog_count": len(outside_rows),
-        "set_button_count": sum(bool(row["set_button"]) for row in rows),
-        "failed_set_button_count": len(failed_set_buttons),
+        "overlap_count": len(issues["overlap"]),
+        "clipped_text_count": len(issues["clipped text"]),
+        "outside_dialog_count": len(issues["control outside dialog"]),
+        "set_button_count": len(set_button_rects),
+        "failed_set_button_count": len(issues["Set-button column failed"]),
         "footer": footer,
         "scrollbar": scrollbar,
         "resource_preview": resource_preview,
         "early_stopping": early_stop,
         "rows": rows,
-        "passed": bool(rows) and all(row["passed"] for row in rows),
+        "passed": bool(rows) and not any(issues.values()),
     }
 
 
 def _widget_rect_in(ancestor: QWidget, widget: QWidget) -> QRect:
-    top_left = widget.mapTo(ancestor, QPoint(0, 0))
-    return QRect(top_left, widget.size())
+    return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
 
 
 def _rect_payload(rect: QRect) -> list[int]:
-    return [rect.x(), rect.y(), rect.width(), rect.height()]
+    return list(rect.getRect())
 
 
 def _control_text_is_clipped(widget: QWidget) -> bool:
@@ -1212,16 +1187,17 @@ def _capture(
                 time.sleep(0.04)
                 app.processEvents()
             _save_capture(widget, frame)
-            _assert_reviewer_surface_pixels(
-                widget, frame, compare_child_references=compare_child_references
-            )
-            if loaded_plot is not None:
-                plot_check = _observe_visible_plot_pixels(
-                    cast(PreviewWidget, widget),
-                    frame,
-                    plot_name=loaded_plot,
-                    surface=filename,
+            with Image.open(frame) as captured:
+                _assert_reviewer_surface_pixels(
+                    widget, captured, compare_child_references=compare_child_references
                 )
+                if loaded_plot is not None:
+                    plot_check = _observe_visible_plot_pixels(
+                        cast(PreviewWidget, widget),
+                        captured,
+                        plot_name=loaded_plot,
+                        surface=filename,
+                    )
         changed_ratio = assert_consecutive_complete_frames(first, output)
         if plot_check:
             plot_check["consecutive_frame_changed_pixel_ratio"] = float(changed_ratio)
@@ -1257,7 +1233,7 @@ def _dispose_widget(app: QApplication, widget: QWidget) -> None:
 
 def _observe_visible_plot_pixels(
     preview: PreviewWidget,
-    screenshot: Path,
+    captured: ImageFile,
     *,
     plot_name: str,
     surface: str,
@@ -1273,12 +1249,13 @@ def _observe_visible_plot_pixels(
     if viewport is None:
         raise RuntimeError(f"Loaded preview has no plot viewport: {plot_name}.")
     top_left = viewport.mapTo(preview, QPoint(0, 0))
-    with Image.open(screenshot) as source:
-        image = source.convert("RGB")
-        scale_x = image.width / max(preview.width(), 1)
-        scale_y = image.height / max(preview.height(), 1)
-        bounds = qt_control_bounds(top_left, viewport, scale_x, scale_y)
-        region = image.crop(bounds)
+    bounds = qt_control_bounds(
+        top_left,
+        viewport,
+        captured.width / max(preview.width(), 1),
+        captured.height / max(preview.height(), 1),
+    )
+    region = captured.crop(bounds).convert("RGB")
     if region.width <= 0 or region.height <= 0:
         raise RuntimeError(f"Loaded preview has a blank plot region: {plot_name}.")
 
@@ -1321,7 +1298,7 @@ def _save_capture(widget: QWidget, output: Path) -> None:
 
 def _assert_reviewer_surface_pixels(
     widget: QWidget,
-    screenshot: Path,
+    captured: ImageFile,
     *,
     compare_child_references: bool = True,
 ) -> None:
@@ -1353,34 +1330,33 @@ def _assert_reviewer_surface_pixels(
             name = control.objectName() or type(control).__name__
             required[f"{name} {index}: {text[:48]}"] = control
 
-    with Image.open(screenshot) as captured:
-        scale_x = captured.width / max(widget.width(), 1)
-        scale_y = captured.height / max(widget.height(), 1)
-        for surface_name, control in required.items():
-            top_left = control.mapTo(widget, QPoint(0, 0))
-            bottom_right = control.mapTo(widget, control.rect().bottomRight())
-            if not widget.rect().contains(top_left) or not widget.rect().contains(
-                bottom_right
-            ):
-                raise RuntimeError(
-                    f"{surface_name} is clipped outside the captured widget."
-                )
-            bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
-            assert_region_has_no_unpainted_block(
-                captured,
-                bounds,
-                surface_name=surface_name,
-                max_black_ratio=0.20,
+    scale_x = captured.width / max(widget.width(), 1)
+    scale_y = captured.height / max(widget.height(), 1)
+    for surface_name, control in required.items():
+        top_left = control.mapTo(widget, QPoint(0, 0))
+        bottom_right = control.mapTo(widget, control.rect().bottomRight())
+        if not widget.rect().contains(top_left) or not widget.rect().contains(
+            bottom_right
+        ):
+            raise RuntimeError(
+                f"{surface_name} is clipped outside the captured widget."
             )
-            is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
-            assert_region_matches_reference(
-                captured,
-                bounds,
-                qt_reference_image(control.grab()),
-                surface_name=surface_name,
-                minimum_edge_recall=0.70 if is_text else 0.42,
-                maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
-            )
+        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+        assert_region_has_no_unpainted_block(
+            captured,
+            bounds,
+            surface_name=surface_name,
+            max_black_ratio=0.20,
+        )
+        is_text = isinstance(control, (QLabel, QAbstractButton, QComboBox))
+        assert_region_matches_reference(
+            captured,
+            bounds,
+            qt_reference_image(control.grab()),
+            surface_name=surface_name,
+            minimum_edge_recall=0.70 if is_text else 0.42,
+            maximum_changed_pixel_ratio=1.0 if is_text else 0.55,
+        )
 
 
 if __name__ == "__main__":

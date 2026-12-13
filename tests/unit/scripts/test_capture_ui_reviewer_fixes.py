@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 from PyQt6 import sip
-from PyQt6.QtCore import QPoint, QRect, QSize
+from PyQt6.QtCore import QPoint, QSize
 from PyQt6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
@@ -98,14 +98,12 @@ def test_surface_capture_can_skip_scroll_clipped_child_references(
         _settle(qapp, surface)
         capture_script._save_capture(surface, screenshot)
 
-        with pytest.raises(RuntimeError, match="clipped outside"):
-            capture_script._assert_reviewer_surface_pixels(surface, screenshot)
-
-        capture_script._assert_reviewer_surface_pixels(
-            surface,
-            screenshot,
-            compare_child_references=False,
-        )
+        with Image.open(screenshot) as captured:
+            with pytest.raises(RuntimeError, match="clipped outside"):
+                capture_script._assert_reviewer_surface_pixels(surface, captured)
+            capture_script._assert_reviewer_surface_pixels(
+                surface, captured, compare_child_references=False
+            )
     finally:
         _dispose(qapp, surface)
 
@@ -296,13 +294,26 @@ def test_training_setting_capture_writes_top_and_resource_preview_frames(
         assert (tmp_path / filename).is_file()
 
 
-def test_real_fixture_preview_populates_time_and_psd_curves(qapp) -> None:
-    preview, fixture_evidence = capture_script._real_fixture_preview(FIXTURE)
+@pytest.fixture
+def fixture_preview(qapp, monkeypatch):
+    publications = []
+    render = capture_script.PreprocessPlotter.plot_sample_data
+
+    def observe(plotter, publication):
+        publications.append((plotter, publication))
+        return render(plotter, publication)
+
+    monkeypatch.setattr(capture_script.PreprocessPlotter, "plot_sample_data", observe)
+    preview, evidence = capture_script._real_fixture_preview(FIXTURE)
     try:
-        checks = capture_script._observe_loaded_preview_plots(preview)
+        yield preview, evidence, publications
     finally:
         _dispose(qapp, preview)
 
+
+def test_real_fixture_preview_populates_time_and_psd_curves(fixture_preview) -> None:
+    preview, fixture_evidence, _ = fixture_preview
+    checks = capture_script._observe_loaded_preview_plots(preview)
     assert fixture_evidence["path"] == "tests/fixtures/data/A01T.gdf"
     assert (
         fixture_evidence["sha256"]
@@ -325,51 +336,28 @@ def test_real_fixture_preview_populates_time_and_psd_curves(qapp) -> None:
 
 
 def test_real_fixture_preview_passes_detached_publication_to_plotter(
-    qapp,
-    monkeypatch,
+    fixture_preview,
 ) -> None:
-    observed: dict[str, object] = {}
-
-    class RecordingPlotter:
-        def __init__(self, widget) -> None:
-            observed["widget"] = widget
-
-        def plot_sample_data(
-            self,
-            publication: PreprocessRenderPublication,
-        ) -> None:
-            observed["publication"] = publication
-
-    monkeypatch.setattr(capture_script, "PreprocessPlotter", RecordingPlotter)
-
-    preview, _fixture_evidence = capture_script._real_fixture_preview(FIXTURE)
-    try:
-        publication = observed["publication"]
-        assert observed["widget"] is preview
-        assert isinstance(publication, PreprocessRenderPublication)
-        assert publication.generation == publication.request.publication_generation
-        assert publication.data.state is PreprocessSignalState.RAW
-        assert publication.data.selected_channel_name == "EEG-C3"
-        assert publication.data.selected_channel_index == (
-            publication.data.channels.index("EEG-C3")
-        )
-        assert publication.data.sampling_frequency == 250.0
-        assert publication.data.current is not None
-        assert publication.data.original is not None
-        assert publication.data.current.values_volts.flags.writeable is False
-        assert publication.data.original.values_volts.flags.writeable is False
-    finally:
-        _dispose(qapp, preview)
+    preview, _, publications = fixture_preview
+    ((plotter, publication),) = publications
+    assert plotter.widget is preview
+    assert isinstance(publication, PreprocessRenderPublication)
+    assert publication.generation == publication.request.publication_generation
+    data = publication.data
+    assert data.state is PreprocessSignalState.RAW
+    assert data.selected_channel_name == "EEG-C3"
+    assert data.selected_channel_index == data.channels.index("EEG-C3")
+    assert data.sampling_frequency == 250.0
+    for series in (data.current, data.original):
+        assert series is not None
+        assert series.values_volts.flags.writeable is False
 
 
-def test_loaded_preview_plot_guard_rejects_a_blank_curve(qapp) -> None:
-    preview, _fixture_evidence = capture_script._real_fixture_preview(FIXTURE)
-    try:
-        preview.freq_current_curve.setData([], [])
-        with pytest.raises(RuntimeError, match=r"blank plot.*psd_current"):
-            capture_script._observe_loaded_preview_plots(preview)
-    finally:
-        _dispose(qapp, preview)
+def test_loaded_preview_plot_guard_rejects_a_blank_curve(fixture_preview) -> None:
+    preview, _, _ = fixture_preview
+    preview.freq_current_curve.setData([], [])
+    with pytest.raises(RuntimeError, match=r"blank plot.*psd_current"):
+        capture_script._observe_loaded_preview_plots(preview)
 
 
 def test_loaded_capture_rejects_missing_fixture_without_publishing_plots(
@@ -603,100 +591,50 @@ def test_training_setting_reserves_stylesheet_combo_chrome(qapp) -> None:
     assert evaluation["input_text_clipped"] is False
 
 
-def test_training_setting_geometry_guard_rejects_overlap(qapp) -> None:
+@pytest.mark.parametrize(
+    ("damage", "scale", "message"),
+    [
+        ("overlap", 1.5, r"overlap.*Checkpoint interval"),
+        ("clip", 1.0, r"clipped text.*Checkpoint interval"),
+        ("set", 1.5, "Set-button column"),
+        ("footer", 1.5, "footer geometry"),
+        ("early", 1.0, "Early stopping"),
+    ],
+)
+def test_training_setting_geometry_rejects_damaged_controls(
+    qapp, damage, scale, message
+):
     dialog = capture_script._training_setting_dialog()
     try:
+        if damage in {"set", "footer"}:
+            capture_script._apply_training_setting_font_scale(dialog, scale)
         _settle(qapp, dialog)
-        checkpoint_label = next(
-            label
-            for label in dialog.findChildren(QLabel, "TrainingSettingLabel")
-            if label.text() == "Checkpoint interval (training epochs)"
-        )
-        assert dialog.checkpoint_entry is not None
-        input_top_left = dialog.checkpoint_entry.mapTo(dialog, QPoint(0, 0))
-        checkpoint_label.setGeometry(
-            QRect(
-                input_top_left.x() - 8,
-                input_top_left.y(),
-                24,
-                dialog.checkpoint_entry.height(),
+        if damage in {"clip", "overlap"}:
+            label = next(
+                item
+                for item in dialog.findChildren(QLabel, "TrainingSettingLabel")
+                if item.text() == "Checkpoint interval (training epochs)"
             )
-        )
-
-        with pytest.raises(RuntimeError, match=r"overlap.*Checkpoint interval"):
-            capture_script._observe_training_setting_geometry(
-                dialog,
-                font_scale=1.5,
-            )
-    finally:
-        _dispose(qapp, dialog)
-
-
-def test_training_setting_geometry_guard_rejects_clipped_label(qapp) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
-        _settle(qapp, dialog)
-        checkpoint_label = next(
-            label
-            for label in dialog.findChildren(QLabel, "TrainingSettingLabel")
-            if label.text() == "Checkpoint interval (training epochs)"
-        )
-        checkpoint_label.setWordWrap(False)
-        checkpoint_label.setFixedWidth(30)
-
-        with pytest.raises(RuntimeError, match=r"clipped text.*Checkpoint interval"):
-            capture_script._observe_training_setting_geometry(
-                dialog,
-                font_scale=1.0,
-            )
-    finally:
-        _dispose(qapp, dialog)
-
-
-def test_training_setting_geometry_guard_rejects_set_button_overlap(qapp) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
-        capture_script._apply_training_setting_font_scale(dialog, 1.5)
-        _settle(qapp, dialog)
-        assert dialog.opt_btn is not None
-        assert dialog.opt_label is not None
-        dialog.opt_btn.setGeometry(dialog.opt_label.geometry())
-
-        with pytest.raises(RuntimeError, match="Set-button column"):
-            capture_script._observe_training_setting_geometry(
-                dialog,
-                font_scale=1.5,
-            )
-    finally:
-        _dispose(qapp, dialog)
-
-
-def test_training_setting_geometry_guard_rejects_hidden_footer(qapp) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
-        capture_script._apply_training_setting_font_scale(dialog, 1.5)
-        _settle(qapp, dialog)
-        button_box = dialog.findChild(QDialogButtonBox)
-        assert button_box is not None
-        button_box.hide()
-
-        with pytest.raises(RuntimeError, match="footer geometry"):
-            capture_script._observe_training_setting_geometry(
-                dialog,
-                font_scale=1.5,
-            )
-    finally:
-        _dispose(qapp, dialog)
-
-
-def test_training_setting_geometry_guard_rejects_hidden_early_stop(qapp) -> None:
-    dialog = capture_script._training_setting_dialog()
-    try:
-        _settle(qapp, dialog)
-        assert dialog.early_stopping_check is not None
-        dialog.early_stopping_check.hide()
-        with pytest.raises(RuntimeError, match="Early stopping"):
-            capture_script._observe_training_setting_geometry(dialog, font_scale=1.0)
+            if damage == "clip":
+                label.setWordWrap(False)
+                label.setFixedWidth(30)
+            else:
+                field = dialog.checkpoint_entry
+                assert field is not None
+                origin = field.mapTo(dialog, QPoint())
+                label.setGeometry(origin.x() - 8, origin.y(), 24, field.height())
+        elif damage == "set":
+            assert dialog.opt_btn is not None and dialog.opt_label is not None
+            dialog.opt_btn.setGeometry(dialog.opt_label.geometry())
+        elif damage == "footer":
+            box = dialog.findChild(QDialogButtonBox)
+            assert box is not None
+            box.hide()
+        else:
+            assert dialog.early_stopping_check is not None
+            dialog.early_stopping_check.hide()
+        with pytest.raises(RuntimeError, match=message):
+            capture_script._observe_training_setting_geometry(dialog, font_scale=scale)
     finally:
         _dispose(qapp, dialog)
 
