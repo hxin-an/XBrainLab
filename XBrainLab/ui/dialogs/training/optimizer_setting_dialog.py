@@ -64,27 +64,21 @@ class OptimizerSettingDialog(BaseDialog):
     ):
         self.optim: type[Optimizer] | None = None
         self.optim_params: dict[str, _OptimizerValue] | None = None
-        self._initial_optimizer = optimizer
-        self._initial_optimizer_params = dict(optimizer_params or {})
-
         self.algo_map = get_optimizer_classes()
-
-        # UI
-        self.algo_combo: QComboBox | None = None
-        self.params_table: QTableWidget | None = None
-
         super().__init__(parent, title="Optimizer Setting")
         self.resize(400, 500)
 
-        # Restore the current training choice instead of silently selecting the
-        # first algorithm whenever the nested dialog is opened.
-        if self.algo_map and self.algo_combo:
+        if self.algo_map:
             initial_name = str(getattr(optimizer, "__name__", optimizer) or "")
-            if initial_name not in self.algo_map:
-                initial_name = next(iter(self.algo_map.keys()))
-            self.algo_combo.setCurrentText(initial_name)
-            self.on_algo_select(initial_name)
-            self._restore_initial_parameters(initial_name)
+            if initial_name in self.algo_map:
+                self.algo_combo.setCurrentText(initial_name)
+            params = (
+                optimizer_params
+                if self.algo_combo.currentText() == getattr(optimizer, "__name__", None)
+                else None
+            )
+            self.on_algo_select(self.algo_combo.currentText(), params)
+        self.algo_combo.currentTextChanged.connect(self.on_algo_select)
 
     def init_ui(self):
         """Initialize dialog UI: algorithm combo, parameter table, buttons."""
@@ -94,8 +88,7 @@ class OptimizerSettingDialog(BaseDialog):
         top_layout = QHBoxLayout()
         top_layout.addWidget(QLabel("Algorithm"))
         self.algo_combo = QComboBox()
-        self.algo_combo.addItems(list(self.algo_map.keys()))
-        self.algo_combo.currentTextChanged.connect(self.on_algo_select)
+        self.algo_combo.addItems(list(self.algo_map))
         top_layout.addWidget(self.algo_combo)
         layout.addLayout(top_layout)
 
@@ -120,41 +113,17 @@ class OptimizerSettingDialog(BaseDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def on_algo_select(self, algo_name):
-        """Populate the parameter table for the selected optimizer.
-
-        Args:
-            algo_name: Name of the selected optimizer algorithm.
-
-        """
-        if not self.params_table:
-            return
-        target = self.algo_map[algo_name]
+    def on_algo_select(self, algo_name: str, initial: dict | None = None) -> None:
+        """Fill initial values once. Changing algorithms uses their defaults."""
+        rows = get_optimizer_params(self.algo_map[algo_name])
         self.params_table.setRowCount(0)
-
-        if target:
-            rows = get_optimizer_params(target)
-
-            self.params_table.setRowCount(len(rows))
-            for i, (param, val) in enumerate(rows):
-                item_param = QTableWidgetItem(param)
-                item_param.setFlags(item_param.flags() ^ Qt.ItemFlag.ItemIsEditable)
-                self.params_table.setItem(i, 0, item_param)
-                self.params_table.setItem(i, 1, QTableWidgetItem(val))
-
-    def _restore_initial_parameters(self, algo_name: str) -> None:
-        if self.params_table is None or algo_name != str(
-            getattr(self._initial_optimizer, "__name__", "") or ""
-        ):
-            return
-        for row in range(self.params_table.rowCount()):
-            name_item = self.params_table.item(row, 0)
-            value_item = self.params_table.item(row, 1)
-            if name_item is None or value_item is None:
-                continue
-            name = name_item.text()
-            if name in self._initial_optimizer_params:
-                value_item.setText(repr(self._initial_optimizer_params[name]))
+        self.params_table.setRowCount(len(rows))
+        for row, (name, default) in enumerate(rows):
+            key = QTableWidgetItem(name)
+            key.setFlags(key.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.params_table.setItem(row, 0, key)
+            value = repr(initial[name]) if initial and name in initial else default
+            self.params_table.setItem(row, 1, QTableWidgetItem(value))
 
     def accept(self):
         """Parse and validate optimizer parameters, then accept the dialog.
@@ -164,8 +133,6 @@ class OptimizerSettingDialog(BaseDialog):
                 instantiation fails.
 
         """
-        if not self.algo_combo or not self.params_table:
-            return
         optim_params = {}
         target = self.algo_map[self.algo_combo.currentText()]
 

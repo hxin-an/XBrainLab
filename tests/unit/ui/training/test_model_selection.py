@@ -231,6 +231,16 @@ class TestModelSelection:
         qtbot.keyClick(dialog.search_input, Qt.Key.Key_Return)
         assert dialog.result() == dialog.DialogCode.Accepted
 
+    def test_keyboard_navigation_clamps_at_filtered_result_boundaries(
+        self, dialog, qtbot
+    ):
+        dialog.show()
+        dialog.search_input.setText("braindecode.atcnet")
+        for key in (Qt.Key.Key_Up, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            qtbot.keyClick(dialog.search_input, key)
+            assert _current_id(dialog) == "braindecode.atcnet"
+        assert dialog.get_result() is None
+
     def test_no_match_enter_cannot_accept_hidden_selection(self, dialog, qtbot):
         dialog.show()
         assert dialog.search_input is not None

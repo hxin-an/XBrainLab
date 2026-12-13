@@ -103,7 +103,10 @@ class ModelSelectionDialog(BaseDialog):
         )
         if requested_name.startswith(("braindecode.", "legacy.braindecode.")):
             return requested_name
+        default = None
         for spec in self.model_specs:
+            if spec.model_id == DEFAULT_MODEL_ID:
+                default = spec.model_id
             factory_name = getattr(spec.factory, "__name__", "").casefold()
             if requested_name in {
                 spec.model_id.casefold(),
@@ -111,11 +114,7 @@ class ModelSelectionDialog(BaseDialog):
                 factory_name,
             }:
                 return spec.model_id
-        return (
-            DEFAULT_MODEL_ID
-            if any(spec.model_id == DEFAULT_MODEL_ID for spec in self.model_specs)
-            else None
-        )
+        return default
 
     def init_ui(self):
         """Initialize the searchable model catalog."""
@@ -560,22 +559,27 @@ class ModelSelectionDialog(BaseDialog):
         return super().eventFilter(watched, event)
 
     def _move_result_selection(self, direction: int) -> None:
-        candidates: list[int] = []
-        for index in range(self.model_results.count()):
-            item = self.model_results.item(index)
-            if item is None:
-                continue
-            if not item.isHidden() and bool(item.flags() & Qt.ItemFlag.ItemIsEnabled):
-                candidates.append(index)
-        if not candidates:
-            return
-        current = self.model_results.currentRow()
-        if current not in candidates:
-            target = candidates[0 if direction > 0 else -1]
+        results = self.model_results
+        current = results.currentItem()
+        # Start at the relevant end if a filter made the old selection unavailable.
+        if (
+            current is None
+            or current.isHidden()
+            or not current.flags() & Qt.ItemFlag.ItemIsEnabled
+        ):
+            row = 0 if direction > 0 else results.count() - 1
         else:
-            offset = candidates.index(current) + direction
-            target = candidates[max(0, min(offset, len(candidates) - 1))]
-        self.model_results.setCurrentRow(target)
+            row = results.currentRow() + direction
+        end = results.count() if direction > 0 else -1
+        for index in range(row, end, direction):
+            item = results.item(index)
+            if (
+                item is not None
+                and not item.isHidden()
+                and item.flags() & Qt.ItemFlag.ItemIsEnabled
+            ):
+                results.setCurrentRow(index)
+                return
 
     def _on_result_changed(self) -> None:
         if self._provider_check_pending:

@@ -75,6 +75,44 @@ def _recommendation(
     )
 
 
+def _preview_request(
+    publication: int, *, batch_size: int
+) -> TrainingResourcePreviewRequest:
+    return TrainingResourcePreviewRequest(
+        request_generation=0,
+        publication_generation=publication,
+        model_name="EEGNet",
+        model_params={},
+        device="cuda:0",
+        batch_size=batch_size,
+        optimizer="Adam",
+    )
+
+
+def _preview_result(
+    request,
+    *,
+    publication,
+    requested,
+    suggested,
+    warning=None,
+    receipt=None,
+    known=True,
+):
+    return TrainingResourcePreviewResult(
+        request_generation=request.request_generation,
+        publication_generation=publication,
+        requested_batch_size=requested,
+        suggested_batch_size=suggested,
+        estimated_vram_bytes=128 * 1024**2,
+        available_vram_bytes=512 * 1024**2 if known else None,
+        risk_level=RISK_WARNING if known else RISK_UNKNOWN,
+        vram_known=known,
+        warning=warning,
+        receipt=receipt,
+    )
+
+
 class TestTrainingSetting:
     @pytest.mark.parametrize("seed", [None, 0, 1729, 4294967294])
     def test_settings_save_preserves_generated_and_configured_seed(
@@ -1027,15 +1065,7 @@ class TestTrainingSetting:
         )
 
     def test_resource_preview_reduces_only_an_untouched_batch(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=22,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
+        request = _preview_request(22, batch_size=32)
         dialog = TrainingSettingDialog(
             None,
             recommendation=_recommendation(
@@ -1058,17 +1088,8 @@ class TestTrainingSetting:
             suggested_batch_size=8,
         )
         applied = dialog.apply_training_resource_preview(
-            TrainingResourcePreviewResult(
-                request_generation=current.request_generation,
-                publication_generation=22,
-                requested_batch_size=32,
-                suggested_batch_size=8,
-                estimated_vram_bytes=128 * 1024**2,
-                available_vram_bytes=512 * 1024**2,
-                risk_level=RISK_WARNING,
-                vram_known=True,
-                warning=None,
-                receipt=receipt,
+            _preview_result(
+                current, publication=22, requested=32, suggested=8, receipt=receipt
             )
         )
 
@@ -1105,15 +1126,7 @@ class TestTrainingSetting:
         scaled_font.setPointSizeF(original_font.pointSizeF() * font_scale)
         app.setFont(scaled_font)
         dispatched = []
-        request_template = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=27,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
+        request_template = _preview_request(27, batch_size=32)
         try:
             dialog = TrainingSettingDialog(
                 None,
@@ -1140,16 +1153,12 @@ class TestTrainingSetting:
             assert scroll_bar.maximum() > 0
             scroll_bar.setValue(0)
             request, callback = dispatched[0]
-            result = TrainingResourcePreviewResult(
-                request_generation=request.request_generation,
-                publication_generation=request.publication_generation,
-                requested_batch_size=32,
-                suggested_batch_size=8,
-                estimated_vram_bytes=128 * 1024**2,
-                available_vram_bytes=512 * 1024**2,
-                risk_level=RISK_WARNING,
-                vram_known=True,
-                warning=("Batch size was adjusted to 8 for the available GPU memory."),
+            result = _preview_result(
+                request,
+                publication=request.publication_generation,
+                requested=32,
+                suggested=8,
+                warning="Batch size was adjusted to 8 for the available GPU memory.",
             )
             assert callback(result) is True
 
@@ -1175,15 +1184,7 @@ class TestTrainingSetting:
         self,
         qtbot,
     ):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=23,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
+        request = _preview_request(23, batch_size=32)
         dialog = TrainingSettingDialog(
             None,
             recommendation=_recommendation(
@@ -1199,47 +1200,29 @@ class TestTrainingSetting:
         stale = dialog.build_training_resource_preview_request()
         current = dialog.build_training_resource_preview_request()
         assert stale is not None and current is not None
-        stale_result = TrainingResourcePreviewResult(
-            request_generation=stale.request_generation,
-            publication_generation=23,
-            requested_batch_size=32,
-            suggested_batch_size=4,
-            estimated_vram_bytes=128 * 1024**2,
-            available_vram_bytes=512 * 1024**2,
-            risk_level=RISK_WARNING,
-            vram_known=True,
-            warning=None,
-        )
+        stale_result = _preview_result(stale, publication=23, requested=32, suggested=4)
         assert dialog.apply_training_resource_preview(stale_result) is False
         assert dialog.bs_entry.text() == "32"
 
         dialog.bs_entry.setText("12")
         dialog.bs_entry.textEdited.emit("12")
-        current_result = TrainingResourcePreviewResult(
-            request_generation=current.request_generation,
-            publication_generation=23,
-            requested_batch_size=32,
-            suggested_batch_size=8,
-            estimated_vram_bytes=128 * 1024**2,
-            available_vram_bytes=512 * 1024**2,
-            risk_level=RISK_WARNING,
-            vram_known=True,
-            warning=None,
+        current_result = _preview_result(
+            current, publication=23, requested=32, suggested=8
         )
         assert dialog.apply_training_resource_preview(current_result) is False
         assert dialog.bs_entry.text() == "12"
 
+        # A new, matching estimate is still advisory after a manual edit.
+        manual = dialog.build_training_resource_preview_request()
+        assert manual is not None and manual.batch_size == 12
+        assert not dialog.apply_training_resource_preview(
+            _preview_result(manual, publication=23, requested=12, suggested=8)
+        )
+        assert dialog.bs_entry.text() == "12"
+
     @pytest.mark.parametrize("change", ["device", "optimizer"])
     def test_edit_invalidates_in_flight_resource_preview(self, qtbot, change):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=26,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=32,
-            optimizer="Adam",
-        )
+        request = _preview_request(26, batch_size=32)
         dialog = TrainingSettingDialog(
             None,
             initial_option={"device": "cuda:0", "batch_size": 32, "optimizer": "Adam"},
@@ -1273,15 +1256,11 @@ class TestTrainingSetting:
             assert optimizer_dialog.call_args.kwargs["optimizer_params"] == {}
         assert (
             dialog.apply_training_resource_preview(
-                TrainingResourcePreviewResult(
-                    request_generation=in_flight.request_generation,
-                    publication_generation=26,
-                    requested_batch_size=32,
-                    suggested_batch_size=8,
-                    estimated_vram_bytes=128 * 1024**2,
-                    available_vram_bytes=512 * 1024**2,
-                    risk_level=RISK_WARNING,
-                    vram_known=True,
+                _preview_result(
+                    in_flight,
+                    publication=26,
+                    requested=32,
+                    suggested=8,
                     warning="Batch size was reduced for available GPU memory.",
                 )
             )
@@ -1290,15 +1269,7 @@ class TestTrainingSetting:
         assert dialog.bs_entry.text() == "32"
 
     def test_unknown_vram_preview_adds_no_persistent_warning(self, qtbot):
-        request = TrainingResourcePreviewRequest(
-            request_generation=0,
-            publication_generation=24,
-            model_name="EEGNet",
-            model_params={},
-            device="cuda:0",
-            batch_size=8,
-            optimizer="Adam",
-        )
+        request = _preview_request(24, batch_size=8)
         dialog = TrainingSettingDialog(
             None,
             initial_option={"batch_size": 8},
@@ -1311,16 +1282,8 @@ class TestTrainingSetting:
         assert current is not None
 
         applied = dialog.apply_training_resource_preview(
-            TrainingResourcePreviewResult(
-                request_generation=current.request_generation,
-                publication_generation=24,
-                requested_batch_size=8,
-                suggested_batch_size=8,
-                estimated_vram_bytes=128 * 1024**2,
-                available_vram_bytes=None,
-                risk_level=RISK_UNKNOWN,
-                vram_known=False,
-                warning=None,
+            _preview_result(
+                current, publication=24, requested=8, suggested=8, known=False
             )
         )
 
