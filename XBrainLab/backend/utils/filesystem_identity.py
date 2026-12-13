@@ -506,6 +506,21 @@ class _WindowsDirectoryHandle:
             self.value = 0
 
 
+def _windows_create_file(kernel32: Any) -> Any:
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    return create_file
+
+
 def _open_windows_directory_handle(
     path: Path,
     *,
@@ -522,17 +537,7 @@ def _open_windows_directory_handle(
     file_flag_open_reparse_point = 0x00200000
 
     kernel32 = _load_windows_dll("kernel32")
-    create_file = kernel32.CreateFileW
-    create_file.argtypes = (
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    )
-    create_file.restype = wintypes.HANDLE
+    create_file = _windows_create_file(kernel32)
     access = file_read_attributes
     share_mode = file_share_read | file_share_write
     if prevent_replacement:
@@ -868,17 +873,7 @@ def _open_windows_artifact_descriptor(
     file_attribute_directory = 0x0010
 
     kernel32 = _load_windows_dll("kernel32")
-    create_file = kernel32.CreateFileW
-    create_file.argtypes = (
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    )
-    create_file.restype = wintypes.HANDLE
+    create_file = _windows_create_file(kernel32)
     handle = create_file(
         _windows_extended_path(path),
         generic_write if create_new else generic_read,
