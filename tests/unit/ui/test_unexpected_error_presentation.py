@@ -25,9 +25,6 @@ from XBrainLab.ui.components.user_error_presentation import (
 )
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
-from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
-    _PublishedInterpretationReview,
-)
 from XBrainLab.ui.panels.preprocess import sidebar as preprocess_sidebar
 from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
 from XBrainLab.ui.panels.training import sidebar as training_sidebar
@@ -286,9 +283,9 @@ def test_data_import_review_payload_failure_is_private_and_stays_failed(
     monkeypatch.setattr(
         handler._data_interpretation,
         "_read_interpretation_review",
-        lambda _identity: _PublishedInterpretationReview(
-            payload=BrokenReview(),
-            identity=InterpretationReviewIdentity(
+        lambda _identity: (
+            BrokenReview(),
+            InterpretationReviewIdentity(
                 publication_generation=1,
                 scan_id="scan-1",
                 candidate_id="candidate-1",

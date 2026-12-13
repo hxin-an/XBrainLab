@@ -38,6 +38,7 @@ from XBrainLab.ui.panels.dataset.actions import (
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _dataset_dialog_start_directory,
     _InterpretationReviewState,
+    _ReviewSource,
 )
 from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
     SaliencyTopographicMapWidget,
@@ -450,10 +451,8 @@ class TestDatasetActionHandler:
             ),
         ):
             handled = handler._data_interpretation._continue_data_interpretation_import(
-                source_path="/tmp/sub-01_task-mi.fif",
-                source_hint="auto",
+                source=_ReviewSource("/tmp/sub-01_task-mi.fif", "auto"),
                 choices={},
-                label_sources=[],
                 review_state=review_state,
             )
             assert handled.status is InteractionStatus.ACCEPTED

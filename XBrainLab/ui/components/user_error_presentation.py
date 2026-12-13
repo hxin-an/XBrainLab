@@ -82,22 +82,6 @@ class UnexpectedErrorContext(Enum):
         ),
         log_message="Unexpected failure while preparing a Data Import review",
     )
-    DATA_INTERPRETATION_PREVIEW = _UnexpectedErrorPresentation(
-        title="Interpretation preview failed",
-        message=(
-            "XBrainLab could not update the Data Import preview. "
-            "Review the selected files and try again."
-        ),
-        log_message="Unexpected failure while updating a Data Import preview",
-    )
-    DATA_INTERPRETATION_VALIDATION = _UnexpectedErrorPresentation(
-        title="Interpretation validation failed",
-        message=(
-            "XBrainLab could not validate the Data Import choices. "
-            "Review the selections and try again."
-        ),
-        log_message="Unexpected failure while validating Data Import choices",
-    )
     DATA_INTERPRETATION_APPLY = _UnexpectedErrorPresentation(
         title="Interpretation apply failed",
         message=(

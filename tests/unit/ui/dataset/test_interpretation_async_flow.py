@@ -91,6 +91,7 @@ from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     DataInterpretationActionCoordinator,
     _InterpretationReviewState,
+    _ReviewSource,
 )
 
 
@@ -389,10 +390,10 @@ def test_review_current_import_reopens_published_candidate_at_requested_step(
     assert outcome.status is InteractionStatus.COMPLETED
     continue_review.assert_called_once()
     kwargs = continue_review.call_args.kwargs
-    assert kwargs["source_path"] == publication["source_path"]
-    assert kwargs["source_hint"] == publication["source_hint"]
+    assert kwargs["source"].path == publication["source_path"]
+    assert kwargs["source"].hint == publication["source_hint"]
     assert kwargs["choices"] == publication["choices"]
-    assert kwargs["label_sources"] == publication["label_sources"]
+    assert kwargs["source"].labels == tuple(publication["label_sources"])
     assert kwargs["initial_step"] == "Match Labels"
     review = kwargs["review_state"]
     assert isinstance(review, _InterpretationReviewState)
@@ -908,10 +909,8 @@ def test_confirmed_apply_displays_the_owned_operation_through_completion(
     _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": choices})
     observe = pause_eeg_read(service) if slow_read else None
     outcome = coordinator._continue_data_interpretation_import(
-        source_path=str(root),
-        source_hint="bids",
+        source=_ReviewSource(str(root), "bids"),
         choices=choices,
-        label_sources=[],
         review_state=coordinator._review_state_from_review_result(initial),
     )
     assert outcome.status is InteractionStatus.ACCEPTED
@@ -970,10 +969,8 @@ def test_edited_review_checks_the_admitted_scan_before_apply(monkeypatch, resume
     monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", execute)
 
     outcome = coordinator._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="file",
+        source=_ReviewSource("/data", "file"),
         choices={},
-        label_sources=[],
         review_state=_review_state(publication_generation=17),
     )
 
@@ -1037,10 +1034,8 @@ def test_review_continuation_survives_gc_before_deferred_delete(
         lambda **_kwargs: _continued("repreview"),
     )
     outcome = coordinator._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
+        source=_ReviewSource("/data", "bids"),
         choices={},
-        label_sources=[],
         review_state=_review_state(publication_generation=17),
     )
     gc.collect()
@@ -1090,10 +1085,8 @@ def test_confirm_import_revalidation_worker_failure_replaces_preparing_status(
     statuses, execute = _observe_pending_command(monkeypatch, handler)
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="file",
+        source=_ReviewSource("/data", "file"),
         choices={},
-        label_sources=[],
         review_state=_review_state(publication_generation=17),
     )
     execute.call_args.kwargs["on_error"](
@@ -1124,10 +1117,8 @@ def test_confirm_import_resource_check_cancel_replaces_preparing_status(
     )
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="file",
+        source=_ReviewSource("/data", "file"),
         choices={},
-        label_sources=[],
         review_state=_review_state(publication_generation=17),
     )
     terminal = execute.call_args.kwargs["on_result"](
@@ -1223,9 +1214,7 @@ def test_edited_bids_review_applies_only_freshly_validated_choices(
     review = coordinator._review_state_from_review_result(initial)
     monkeypatch.setattr(service, "execute", record)
     common = {
-        "source_path": str(root),
-        "source_hint": "bids",
-        "label_sources": [],
+        "source": _ReviewSource(str(root), "bids"),
         "review_state": review,
     }
     terminal: list[InteractionCompletionEvent] = []
@@ -1321,21 +1310,17 @@ def test_final_changed_choices_require_a_fresh_review(
     monkeypatch.setattr(coordinator, "_apply_interpretation_async", apply_review)
 
     outcome = coordinator._repreview_interpretation_async(
-        source_path="/data/A01T.gdf",
-        source_hint="file",
+        source=_ReviewSource("/data/A01T.gdf", "file"),
         choices=choices,
         initial_step=None,
-        label_sources=[],
         review_state=previous_state,
     )
 
     assert outcome is not None
     assert outcome.status is InteractionStatus.ACCEPTED
     reopen.assert_called_once_with(
-        source_path="/data/A01T.gdf",
-        source_hint="file",
+        source=_ReviewSource("/data/A01T.gdf", "file"),
         choices=choices,
-        label_sources=[],
         review_state=refreshed_state,
         initial_step="Review and Import",
         loading_token=None,
@@ -1369,10 +1354,8 @@ def test_blocked_review_closes_without_a_second_error_dialog(monkeypatch) -> Non
     )
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="file",
+        source=_ReviewSource("/data", "file"),
         choices={},
-        label_sources=[],
         review_state=review_state,
     )
 
@@ -1410,10 +1393,8 @@ def test_repreview_safe_result_hands_loading_ownership_to_review(
     )
 
     outcome = handler._data_interpretation._repreview_interpretation_async(
-        source_path="/data",
-        source_hint="bids",
+        source=_ReviewSource("/data", "bids"),
         choices={"label_carrier_choices": {}},
-        label_sources=[],
         review_state=_review_state(publication_generation=17),
         initial_step=requested_step,
     )
@@ -1458,10 +1439,8 @@ def test_repreview_needs_confirmation_reopens_final_review(monkeypatch) -> None:
     )
 
     outcome = coordinator._repreview_interpretation_async(
-        source_path="/data/source",
-        source_hint="file",
+        source=_ReviewSource("/data/source", "file"),
         choices={"class_map": {"1": "10 Hz"}},
-        label_sources=[],
         review_state=_review_state(publication_generation=17),
         initial_step="Match Labels",
     )
@@ -1521,10 +1500,8 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
     )
 
     outcome = coordinator._repreview_interpretation_async(
-        source_path="/data/ssvep.bdf",
-        source_hint="file",
+        source=_ReviewSource("/data/ssvep.bdf", "file"),
         choices={"class_map": {"1": "10 Hz"}},
-        label_sources=[],
         review_state=previous_state,
         initial_step="Review and Import",
     )
@@ -1555,10 +1532,8 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
     assert validation_terminal.status is InteractionStatus.ACCEPTED
     assert coordinator._loading_session is not None
     reopened.assert_called_once_with(
-        source_path="/data/ssvep.bdf",
-        source_hint="file",
+        source=_ReviewSource("/data/ssvep.bdf", "file"),
         choices={"class_map": {"1": "10 Hz"}},
-        label_sources=[],
         review_state=blocked_state,
         initial_step="Match Labels",
         loading_token=coordinator._loading_session.token,
@@ -1598,10 +1573,8 @@ def test_repreview_cancel_reopens_the_preserved_label_draft(
     monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", execute)
 
     outcome = coordinator._repreview_interpretation_async(
-        source_path="/data",
-        source_hint="bids",
+        source=_ReviewSource("/data", "bids", ("events.tsv",)),
         choices=choices,
-        label_sources=["events.tsv"],
         review_state=review_state,
         initial_step=step,
     )
@@ -1618,7 +1591,7 @@ def test_repreview_cancel_reopens_the_preserved_label_draft(
     assert continue_flow.call_args.kwargs["choices"] == (
         {"skip_labels": True} if restoring else choices
     )
-    assert continue_flow.call_args.kwargs["label_sources"] == ["events.tsv"]
+    assert continue_flow.call_args.kwargs["source"].labels == ("events.tsv",)
     assert continue_flow.call_args.kwargs["review_state"].scan == review_state.scan
     assert (
         continue_flow.call_args.kwargs["review_state"].decision == review_state.decision
@@ -1731,10 +1704,8 @@ def test_repreview_cancelled_worker_queues_exact_match_labels_reopen(
     )
 
     outcome = coordinator._repreview_interpretation_async(
-        source_path="/data/source",
-        source_hint="bids",
+        source=_ReviewSource("/data/source", "bids", ("events.tsv",)),
         choices=choices,
-        label_sources=["events.tsv"],
         review_state=review_state,
         initial_step="Match Labels",
     )
@@ -2165,10 +2136,8 @@ def test_stop_in_modal_does_not_resume_an_abandoned_import(
     def reopen():
         if stage == "review":
             return coordinator._continue_data_interpretation_import(
-                source_path="/data",
-                source_hint="file",
+                source=_ReviewSource("/data", "file"),
                 choices={},
-                label_sources=[],
                 review_state=_review_state(),
             )
         applying = stage == "apply"
@@ -2264,10 +2233,8 @@ def test_apply_cancel_retry_reopens_the_same_review_without_rescanning(
     )
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/bids/MNE-BIDS-example",
-        source_hint="bids",
+        source=_ReviewSource("/bids/MNE-BIDS-example", "bids"),
         choices={},
-        label_sources=[],
         review_state=review_state,
     )
 
@@ -2701,10 +2668,8 @@ def test_preview_constructor_failure_keeps_recoverable_loading_error(
     _use_preview_dialog(monkeypatch, _BrokenPreviewDialog)
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
+        source=_ReviewSource("/data", "bids"),
         choices={},
-        label_sources=[],
         review_state=_review_state(),
         loading_token=token,
     )
@@ -2774,10 +2739,8 @@ def test_preview_does_not_exec_after_transition_context_is_invalidated(
     _use_preview_dialog(monkeypatch, _InvalidatingPreviewDialog)
 
     outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
+        source=_ReviewSource("/data", "bids"),
         choices={},
-        label_sources=[],
         review_state=_review_state(),
         loading_token=token,
     )
@@ -2953,8 +2916,10 @@ def test_review_warning_confirmation_retries_before_opening_preview(
     assert commands[1].resource_preflight_token == expected_receipt
     assert single_shot.call_count == 0
     continue_flow.assert_called_once()
-    assert continue_flow.call_args.kwargs["source_path"] == "/tmp/sub-01_raw.fif"
-    assert continue_flow.call_args.kwargs["label_sources"] == ["/tmp/sub-01_events.tsv"]
+    assert continue_flow.call_args.kwargs["source"].path == "/tmp/sub-01_raw.fif"
+    assert continue_flow.call_args.kwargs["source"].labels == (
+        "/tmp/sub-01_events.tsv",
+    )
 
 
 @pytest.mark.parametrize(
@@ -3373,7 +3338,8 @@ def test_changed_choices_repreview_retries_with_receipt_before_validation(
 
     coordinator._preview_and_validate_interpretation_async(
         choices={"skip_labels": True},
-        review_state=state,
+        scan=state.scan,
+        identity=state.identity,
         on_validated=finish,
         retry_cancelled=lambda _state: pytest.fail("Unexpected preview cancellation"),
         error_title="Interpretation preview failed",
@@ -3823,10 +3789,8 @@ def test_import_dispatch_refusal_dismisses_the_loading_dialog(
         coordinator._start_interpretation_review_async("/data", "file", {}, [])
     else:
         coordinator._repreview_interpretation_async(
-            source_path="/data",
-            source_hint="file",
+            source=_ReviewSource("/data", "file"),
             choices={},
-            label_sources=[],
             review_state=_review_state(),
             initial_step="Match Labels",
         )
