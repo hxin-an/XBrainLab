@@ -14,6 +14,7 @@ from scripts.dev.test_runtime_paths import (
     configure_test_temp_root,
     matplotlib_cache_root,
 )
+from scripts.validation.capture_config import configure_offscreen_fonts
 
 # --- PYTEST COLLECTION FIX ---
 # Prevent pytest from scanning XBrainLab source directory as tests
@@ -31,13 +32,7 @@ repo_root = Path(__file__).resolve().parents[1]
 test_temp_root = configure_test_temp_root(repo_root)
 matplotlib_cache_dir = matplotlib_cache_root(test_temp_root)
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-if (
-    sys.platform == "win32"
-    and os.environ["QT_QPA_PLATFORM"].strip().lower() == "offscreen"
-):
-    windows_fonts = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "Fonts"
-    if windows_fonts.is_dir():
-        os.environ.setdefault("QT_QPA_FONTDIR", str(windows_fonts))
+configure_offscreen_fonts()
 os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ["MPLCONFIGDIR"] = str(matplotlib_cache_dir)
 os.makedirs(matplotlib_cache_dir, exist_ok=True)

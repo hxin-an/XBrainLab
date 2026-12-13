@@ -75,8 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     output_dir.mkdir(parents=True)
 
+    _configure_qt_environment()
     with isolated_capture_config():
-        _configure_qt_environment()
         from PyQt6.QtCore import QThreadPool
         from PyQt6.QtWidgets import QApplication
 

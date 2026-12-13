@@ -173,3 +173,24 @@ def test_capture_config_lifetime_restores_missing_or_empty_override(
 
     assert os.environ.get("XBRAINLAB_CONFIG_DIR") == previous
     assert capture_tmp and all(not path.exists() for path in capture_tmp)
+
+
+@pytest.mark.parametrize("previous", [None, "", "custom"])
+def test_offscreen_capture_uses_windows_fonts_without_leaking_overrides(
+    monkeypatch, tmp_path, previous
+):
+    fonts = tmp_path / "Fonts"
+    fonts.mkdir()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path))
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    if previous is None:
+        monkeypatch.delenv("QT_QPA_FONTDIR", raising=False)
+    else:
+        monkeypatch.setenv("QT_QPA_FONTDIR", previous)
+    with pytest.raises(_BeforeGui), capture_config.isolated_capture_config():
+        assert os.environ.get("QT_QPA_FONTDIR") == (
+            str(fonts) if previous is None else previous
+        )
+        raise _BeforeGui
+    assert os.environ.get("QT_QPA_FONTDIR") == previous
