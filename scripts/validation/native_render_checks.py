@@ -51,67 +51,23 @@ def memory_series_metrics(
             "cycle, and every measurement cycle"
         )
 
-    rss_samples = [int(sample["rss_bytes"]) for sample in samples]
-    uss_samples = [int(sample["uss_bytes"]) for sample in samples]
-    steady_rss_samples = rss_samples[warmup_cycles:]
-    steady_uss_samples = uss_samples[warmup_cycles:]
-    steady_rss_deltas = [
-        current - previous
-        for previous, current in itertools.pairwise(steady_rss_samples)
-    ]
-    steady_uss_deltas = [
-        current - previous
-        for previous, current in itertools.pairwise(steady_uss_samples)
-    ]
-    steady_rss_baseline = steady_rss_samples[0]
-    steady_uss_baseline = steady_uss_samples[0]
-    return {
-        "product_memory_sample_count": len(samples),
-        "product_initialization_rss_growth_bytes": max(
-            rss_samples[1] - rss_samples[0],
-            0,
-        ),
-        "product_initialization_uss_growth_bytes": max(
-            uss_samples[1] - uss_samples[0],
-            0,
-        ),
-        "product_warmup_rss_growth_bytes": max(
-            rss_samples[warmup_cycles] - rss_samples[0],
-            0,
-        ),
-        "product_warmup_uss_growth_bytes": max(
-            uss_samples[warmup_cycles] - uss_samples[0],
-            0,
-        ),
-        "steady_rss_samples_bytes": steady_rss_samples,
-        "steady_uss_samples_bytes": steady_uss_samples,
-        "steady_rss_cycle_deltas_bytes": steady_rss_deltas,
-        "steady_uss_cycle_deltas_bytes": steady_uss_deltas,
-        "steady_rss_growth_bytes": max(
-            steady_rss_samples[-1] - steady_rss_baseline,
-            0,
-        ),
-        "steady_uss_growth_bytes": max(
-            steady_uss_samples[-1] - steady_uss_baseline,
-            0,
-        ),
-        "steady_rss_peak_growth_bytes": max(
-            max(steady_rss_samples) - steady_rss_baseline,
-            0,
-        ),
-        "steady_uss_peak_growth_bytes": max(
-            max(steady_uss_samples) - steady_uss_baseline,
-            0,
-        ),
-        "steady_rss_slope_bytes_per_cycle": (
-            steady_rss_samples[-1] - steady_rss_baseline
+    metrics: dict[str, object] = {"product_memory_sample_count": len(samples)}
+    for kind in ("rss", "uss"):
+        series = [int(sample[f"{kind}_bytes"]) for sample in samples]
+        steady = series[warmup_cycles:]
+        delta = steady[-1] - steady[0]
+        metrics[f"product_initialization_{kind}_growth_bytes"] = max(
+            series[1] - series[0], 0
         )
-        / measurement_cycles,
-        "steady_uss_slope_bytes_per_cycle": (
-            steady_uss_samples[-1] - steady_uss_baseline
-        )
-        / measurement_cycles,
-    }
+        metrics[f"product_warmup_{kind}_growth_bytes"] = max(steady[0] - series[0], 0)
+        metrics[f"steady_{kind}_samples_bytes"] = steady
+        metrics[f"steady_{kind}_cycle_deltas_bytes"] = [
+            current - previous for previous, current in itertools.pairwise(steady)
+        ]
+        metrics[f"steady_{kind}_growth_bytes"] = max(delta, 0)
+        metrics[f"steady_{kind}_peak_growth_bytes"] = max(steady) - steady[0]
+        metrics[f"steady_{kind}_slope_bytes_per_cycle"] = delta / measurement_cycles
+    return metrics
 
 
 def stress_contract_failures(

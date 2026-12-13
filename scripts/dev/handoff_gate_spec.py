@@ -350,6 +350,34 @@ def _assistant_eval_gate(check_id: str) -> GateSpec:
     )
 
 
+def _capture_gate(
+    check_id: str,
+    script: str,
+    output: str,
+    *,
+    environment: EnvironmentPolicy = _QT_MNE,
+    timeout_seconds: int = 1800,
+    validate_only: bool = False,
+) -> GateSpec:
+    """Use the same directory for invocation, collection and validation replay."""
+    directory = f"ui/{output}"
+    return GateSpec(
+        check_id=check_id,
+        section="5",
+        argv=(
+            *_NATIVE_PYTHON,
+            f"scripts/validation/{script}",
+            "--output-dir",
+            f"{EVIDENCE_ROOT_TOKEN}/{directory}",
+            *(("--validate-only",) if validate_only else ()),
+        ),
+        timeout_seconds=timeout_seconds,
+        environment=environment,
+        required_artifact_paths=(directory,),
+        preserved_input_artifact_paths=(directory,) if validate_only else (),
+    )
+
+
 def _dashboard_gate(check_id: str, *profile: str) -> GateSpec:
     return GateSpec(
         check_id=check_id,
@@ -551,31 +579,13 @@ _GATE_SPECS = (
         environment=_LOCAL_RUNTIME_OFFLINE,
         required_artifact_paths=("rag-offline.json",),
     ),
-    GateSpec(
-        check_id="human-like-product",
-        section="5",
-        argv=(
-            *_NATIVE_PYTHON,
-            "scripts/validation/capture_human_like_product_walkthrough.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/human-like-product",
-        ),
-        timeout_seconds=1800,
-        environment=_QT_MNE,
-        required_artifact_paths=("ui/human-like-product",),
+    _capture_gate(
+        "human-like-product",
+        "capture_human_like_product_walkthrough.py",
+        "human-like-product",
     ),
-    GateSpec(
-        check_id="ui-reviewer-fixes",
-        section="5",
-        argv=(
-            *_NATIVE_PYTHON,
-            "scripts/validation/capture_ui_reviewer_fixes.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/reviewer-fixes",
-        ),
-        timeout_seconds=1800,
-        environment=_QT_MNE,
-        required_artifact_paths=("ui/reviewer-fixes",),
+    _capture_gate(
+        "ui-reviewer-fixes", "capture_ui_reviewer_fixes.py", "reviewer-fixes"
     ),
     GateSpec(
         check_id="visualization-render",
@@ -595,51 +605,28 @@ _GATE_SPECS = (
             "runtime/visualization-training",
         ),
     ),
-    GateSpec(
-        check_id="chatpanel-dpi",
-        section="5",
-        argv=(
-            *_NATIVE_PYTHON,
-            "scripts/validation/run_chatpanel_ui_dpi_gate.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/chatpanel-dpi",
-        ),
+    _capture_gate(
+        "chatpanel-dpi",
+        "run_chatpanel_ui_dpi_gate.py",
+        "chatpanel-dpi",
+        environment=_QT,
         timeout_seconds=900,
-        environment=_QT,
-        required_artifact_paths=("ui/chatpanel-dpi",),
     ),
-    GateSpec(
-        check_id="data-import-wizard-capture",
-        section="5",
-        argv=(
-            *_NATIVE_PYTHON,
-            "scripts/validation/capture_data_import_wizard_steps.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/data-import-wizard-steps",
-        ),
-        timeout_seconds=1800,
+    _capture_gate(
+        "data-import-wizard-capture",
+        "capture_data_import_wizard_steps.py",
+        "data-import-wizard-steps",
         environment=EnvironmentPolicy(
-            required=(
-                ("QT_QPA_PLATFORM", "xcb"),
-                ("MNE_DONTWRITE_HOME", "true"),
-            )
+            required=(("QT_QPA_PLATFORM", "xcb"), ("MNE_DONTWRITE_HOME", "true"))
         ),
-        required_artifact_paths=("ui/data-import-wizard-steps",),
     ),
-    GateSpec(
-        check_id="data-import-wizard-validate",
-        section="5",
-        argv=(
-            *_NATIVE_PYTHON,
-            "scripts/validation/capture_data_import_wizard_steps.py",
-            "--output-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/ui/data-import-wizard-steps",
-            "--validate-only",
-        ),
-        timeout_seconds=300,
+    _capture_gate(
+        "data-import-wizard-validate",
+        "capture_data_import_wizard_steps.py",
+        "data-import-wizard-steps",
         environment=_QT,
-        required_artifact_paths=("ui/data-import-wizard-steps",),
-        preserved_input_artifact_paths=("ui/data-import-wizard-steps",),
+        timeout_seconds=300,
+        validate_only=True,
     ),
     _pytest_gate(
         "native-lifecycle-tests",
