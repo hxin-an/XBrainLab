@@ -36,7 +36,7 @@ C901 超過 10、參數超過 6、mock 超過 3、連續重複至少 10 行的�
 | 4 | Import、BIDS、Metadata、Labels、Recipe 重構 | 0 | XBrainLab/backend/application/epoch_handoff.py:39 分離分類投影，移除重複配對，逐檔保留代碼。再次標記時以已驗證副本替換 MNE 和附加事件 | tests/unit/backend/load_data/test_atomic_label_import.py:191 重現兩次標籤對調造成不一致。獨立覆核匯入 251、48、啟動 7、重開後 17 項通過，整合重驗 161 項通過 | root | 通過 p4review |
 | 5 | Preprocess、Epoch、Dataset、Data Split 重構 | 0 | XBrainLab/backend/preprocessor/epoch_validation.py:21 由前處理領域統一事件選取、取樣位置，估算與執行共用。重開切分依原設定顯示，捨棄重複矩陣與過期預覽 | tests/unit/backend/application/test_preprocess_command_boundary.py:230 真實 FIF 驗證多對一與名稱衝突。Windows 1333 項通過、略過 14，最後 272 項通過、略過 4，84 組圖示相同 | root | 通過 phase5_review |
 | 6 | Training、Model、結果保存重構 | 0 | XBrainLab/backend/training/trainer.py:255 每次啟動只分配一次身分，等待與停止綁定原工作。共用模型目錄與設定欄位，重開前先驗證整組評估與統計 | tests/unit/backend/training/test_trainer.py:898 重現啟動中停止、重跑錯等、損壞分割混入。修正後 Windows 保存 217 通過、9 略過，側欄 266、跨入口 123、覆核 202 通過，型別零診斷 | root | 通過 phase6_review |
-| 7 | Evaluation、Saliency、Visualization 重構 | ? | 比較 Session 與面板建構結果身分及主結果回退 | | | |
+| 7 | Evaluation、Saliency、Visualization 重構 | 0 | XBrainLab/backend/training/saliency_update.py:154 訓練紀錄決定選用權重，歸因計畫比對來源與完整性，顯示沿用已核對的跨折樣本與類別，不重讀另一份預測 | tests/unit/backend/training/test_training_plan.py:1496 實算驗證集連續兩方法，確認主指標不變。重現同世代替換、重複與漏寫、標籤及同名 Fold 選取錯誤。Windows 最終獨立覆核 493 項通過，型別零診斷 | root | 通過 phase7_review |
 | 8 | Assistant、RAG、Tool Call、Python Script 重構 | ? | 查本機固定模式傳遞、Script 投影與資料表正規化 | | | |
 | 9 | UI 共用元件、資源管理、非同步及生命週期重構 | ? | 移除 MainWindow._assistant_owned_subprocess_count 對 worker.engine 的穿透讀取並驗證動態存取，查暫時進度、工作與視窗釋放 | | | |
 | 10 | 跨模組整合、全域重複設計審查、最終驗證 | ? | | | | |

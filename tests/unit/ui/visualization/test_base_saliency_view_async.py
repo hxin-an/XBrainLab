@@ -218,7 +218,10 @@ def test_stale_saliency_render_is_closed_instead_of_installed(qtbot):
     assert first_started.wait(timeout=1.0)
     view._render_figure_async(lambda: second, error_context="second")
     release_first.set()
-    qtbot.waitUntil(lambda: view.fig is second, timeout=3000)
+    # The canvas result and worker finished signal are separate queued events.
+    qtbot.waitUntil(
+        lambda: view.fig is second and view.native_render_work_idle(), timeout=3000
+    )
 
     assert first.canvas is None
     assert first.axes == []
@@ -540,7 +543,7 @@ def test_deferred_delete_queues_live_canvas_cleanup_independent_of_deleted_view(
     qtbot.wait(50)
 
     assert cleanup_threads == [active_view.thread()]
-    assert deleted_view._native_resources_finalized is True
+    assert deleted_view.native_render_resources_finalized() is True
     assert deleted_view._native_plot_cleanup_state is not None
     assert deleted_view._native_plot_cleanup_state.release_count == 1
     assert deleted_view._native_plot_cleanup_owner is None

@@ -13,6 +13,7 @@ from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QWidget
 
+from XBrainLab.backend.application import state
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -367,15 +368,13 @@ def test_failed_3d_engine_preparation_allows_retry_of_the_same_scene(
     """A failed preparation must not reserve its scene key indefinitely."""
     publication = _render_publication(generation=13)
     widget.set_saliency_coverage(
-        plot_3d_view.SaliencyMethodCoverageSnapshot(
+        state.SaliencyMethodCoverageSnapshot(
             method="Gradient",
             available=True,
             complete=True,
             classes=[
-                plot_3d_view.SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="left",
-                    available=True,
+                state.SaliencyClassCoverageSnapshot(
+                    class_index=0, display_name="left", available=True
                 ),
             ],
         )

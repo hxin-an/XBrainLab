@@ -38,7 +38,6 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderPublication,
 )
 from XBrainLab.backend.application.state import (
-    SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
 )
 from XBrainLab.backend.utils.logger import logger
@@ -584,20 +583,8 @@ class Saliency3DPlotWidget(QWidget):
                 return
             data = publication.data
             method = data.method
-            method_coverage = self._saliency_coverage
-            if method_coverage is None or method_coverage.method != method:
-                self._sync_class_coverage([])
-                self.show_message(
-                    f"{method} saliency coverage has not been published for this run. "
-                    "Compute saliency to continue."
-                )
-                return
-            selected_event = self._sync_class_coverage(method_coverage.classes)
+            selected_event = self._selected_event(method)
             if selected_event is None:
-                self.show_message(
-                    f"No renderable class has {method} saliency. "
-                    "Recompute saliency to continue.",
-                )
                 return
 
             scene_key = self._prepared_engine_cache_key(
@@ -605,41 +592,16 @@ class Saliency3DPlotWidget(QWidget):
                 selected_event,
                 absolute=absolute,
             )
-            if scene_key == getattr(self, "_active_scene_key", None):
+            if scene_key == self._active_scene_key:
                 self._emit_render_terminal("completed")
                 return
 
-            # Montage Check
-            positions = data.channel_positions
-            if positions is None or len(positions) == 0:
-                self.show_message(
-                    "Please Set Montage First\n(Go to Configuration -> Set Montage)",
-                )
+            if not self._can_prepare_scene(publication, absolute, request_id):
                 return
 
-            events = list(data.event_ids)
-            if not events:
-                self._sync_class_coverage([])
-                self.show_error("No events found in dataset.")
-                return
-
-            available, reason = self._interactive_3d_runtime_available()
-            if available is None:
-                self._display_message(reason)
-                self._start_interactive_3d_runtime_probe(
-                    publication,
-                    absolute,
-                    request_id=request_id,
-                )
-                return
-            if not available:
-                self.show_message(reason)
-                return
-
-            cache_key = scene_key
             self._active_scene_key = scene_key
             reserved_scene_key = scene_key
-            prepared = self._cached_prepared_engine(cache_key, publication)
+            prepared = self._cached_prepared_engine(scene_key, publication)
             if prepared is not None:
                 # The panel binds this generation after update_plot returns;
                 # cached geometry must cross the same queued commit boundary.
@@ -658,7 +620,7 @@ class Saliency3DPlotWidget(QWidget):
                 request_id=request_id,
                 publication_generation=publication.generation,
                 publication=publication,
-                prepared_cache_key=cache_key,
+                prepared_cache_key=scene_key,
             )
 
         except Exception as e:
@@ -668,24 +630,58 @@ class Saliency3DPlotWidget(QWidget):
             if not qt_object_deleted(self):
                 self.show_error(SALIENCY_PREPARATION_FAILED_TEXT)
 
-    def _sync_class_coverage(
-        self,
-        classes: list[SaliencyClassCoverageSnapshot],
-    ) -> object | None:
+    def _can_prepare_scene(
+        self, publication: SaliencyRenderPublication, absolute: bool, request_id: int
+    ) -> bool:
+        """Check input metadata before starting an asynchronous runtime probe."""
+        data = publication.data
+        if not data.channel_positions:
+            self.show_message(
+                "Please Set Montage First\n(Go to Configuration -> Set Montage)",
+            )
+            return False
+
+        if not data.event_ids:
+            self.show_error("No events found in dataset.")
+            return False
+
+        available, reason = self._interactive_3d_runtime_available()
+        if available is None:
+            self._display_message(reason)
+            self._start_interactive_3d_runtime_probe(
+                publication,
+                absolute,
+                request_id=request_id,
+            )
+            return False
+        if not available:
+            self.show_message(reason)
+            return False
+
+        return True
+
+    def _selected_event(self, method: str) -> object | None:
         """Resolve the shared selector's key against current backend coverage."""
-        class_keys = [
-            item.store_key if item.store_key is not None else item.class_index
-            for item in classes
-        ]
-        if not class_keys:
+        coverage = self._saliency_coverage
+        if coverage is None or coverage.method != method:
+            self.show_message(
+                f"{method} saliency coverage has not been published for this run. "
+                "Compute saliency to continue."
+            )
             return None
         available_keys = [
-            key
-            for key, coverage in zip(class_keys, classes, strict=True)
-            if coverage.available
+            item.store_key if item.store_key is not None else item.class_index
+            for item in coverage.classes
+            if item.available
         ]
-        if self._requested_class_key not in available_keys:
+        if coverage.classes and self._requested_class_key not in available_keys:
             self._requested_class_key = next(iter(available_keys), None)
+        if not available_keys:
+            self.show_message(
+                f"No renderable class has {method} saliency. "
+                "Recompute saliency to continue."
+            )
+            return None
         return self._requested_class_key
 
     def select_class_key(self, class_key: object) -> None:
@@ -732,12 +728,23 @@ class Saliency3DPlotWidget(QWidget):
                 method=method,
                 absolute=absolute,
             ),
-            configure_worker=lambda worker: self._configure_3d_engine_worker(
+            configure_worker=lambda worker: self._connect_worker(
                 worker,
-                request_id,
-                publication_generation=publication_generation,
-                publication=publication,
-                prepared_cache_key=prepared_cache_key,
+                result=lambda view, data: view._on_3d_engine_ready(
+                    worker,
+                    request_id,
+                    data,
+                    publication_generation=publication_generation,
+                    publication=publication,
+                    prepared_cache_key=prepared_cache_key,
+                ),
+                error=lambda view, exc: view._on_3d_engine_error(
+                    worker,
+                    request_id,
+                    exc,
+                    publication_generation=publication_generation,
+                ),
+                finished=lambda view: view._on_engine_worker_finished(worker),
             ),
             thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
             retain_worker=self._retain_engine_worker,
@@ -756,53 +763,32 @@ class Saliency3DPlotWidget(QWidget):
                 ),
             )
 
-    def _configure_3d_engine_worker(
+    def _connect_worker(
         self,
         worker: Worker,
-        request_id: int,
         *,
-        publication_generation: int | None,
-        publication: SaliencyRenderPublication | None,
-        prepared_cache_key: tuple[object, ...] | None,
+        result: Callable[[Saliency3DPlotWidget, Any], None],
+        error: Callable[[Saliency3DPlotWidget, tuple], None],
+        finished: Callable[[Saliency3DPlotWidget], None],
     ) -> None:
+        """Keep pool ownership independent of a weak, possibly deleted receiver."""
         self._worker_pool_owner.retain(worker)
         receiver_ref = weakref.ref(self)
 
-        def on_result(result, owned_worker=worker, rid=request_id) -> None:
-            receiver = _live_qobject(receiver_ref)
-            if receiver is None:
-                return
-            cast(Saliency3DPlotWidget, receiver)._on_3d_engine_ready(
-                owned_worker,
-                rid,
-                result,
-                publication_generation=publication_generation,
-                publication=publication,
-                prepared_cache_key=prepared_cache_key,
-            )
+        def on_result(data) -> None:
+            if (view := _live_qobject(receiver_ref)) is not None:
+                result(view, data)
 
-        def on_error(error, owned_worker=worker, rid=request_id) -> None:
-            receiver = _live_qobject(receiver_ref)
-            if receiver is None:
-                return
-            cast(Saliency3DPlotWidget, receiver)._on_3d_engine_error(
-                owned_worker,
-                rid,
-                error,
-                publication_generation=publication_generation,
-            )
+        def on_error(exc) -> None:
+            if (view := _live_qobject(receiver_ref)) is not None:
+                error(view, exc)
+
+        def on_finished() -> None:
+            if (view := _live_qobject(receiver_ref)) is not None:
+                finished(view)
 
         worker.signals.result.connect(on_result)
         worker.signals.error.connect(on_error)
-
-        def on_finished(owned_worker=worker) -> None:
-            receiver = _live_qobject(receiver_ref)
-            if receiver is None:
-                return
-            cast(Saliency3DPlotWidget, receiver)._on_engine_worker_finished(
-                owned_worker,
-            )
-
         worker.signals.finished.connect(on_finished)
 
     def _retain_engine_worker(self, worker: Worker) -> None:
@@ -1163,10 +1149,21 @@ class Saliency3DPlotWidget(QWidget):
             return
         start_error = _start_worker_atomically(
             worker_factory=lambda: Worker(self._probe_interactive_3d_runtime),
-            configure_worker=lambda worker: self._configure_runtime_probe_worker(
+            configure_worker=lambda worker: self._connect_worker(
                 worker,
-                request_id,
-                publication_generation,
+                result=lambda view, data: view._on_interactive_3d_runtime_probe_result(
+                    worker,
+                    request_id,
+                    data,
+                    publication_generation=publication_generation,
+                ),
+                error=lambda view, exc: view._on_interactive_3d_runtime_probe_error(
+                    worker,
+                    request_id,
+                    exc,
+                    publication_generation=publication_generation,
+                ),
+                finished=lambda view: view._on_runtime_probe_worker_finished(worker),
             ),
             thread_pool_factory=lambda: self._worker_pool_owner.thread_pool,
             retain_worker=self._retain_runtime_probe_worker,
@@ -1183,57 +1180,6 @@ class Saliency3DPlotWidget(QWidget):
                     "Try again or switch to a 2D saliency view.",
                 ),
             )
-
-    def _configure_runtime_probe_worker(
-        self,
-        worker: Worker,
-        request_id: int,
-        publication_generation: int,
-    ) -> None:
-        self._worker_pool_owner.retain(worker)
-        receiver_ref = weakref.ref(self)
-
-        def on_result(result, owned_worker=worker, rid=request_id) -> None:
-            receiver = _live_qobject(receiver_ref)
-            if receiver is None:
-                return
-            cast(
-                Saliency3DPlotWidget,
-                receiver,
-            )._on_interactive_3d_runtime_probe_result(
-                owned_worker,
-                rid,
-                result,
-                publication_generation=publication_generation,
-            )
-
-        def on_error(error, owned_worker=worker, rid=request_id) -> None:
-            receiver = _live_qobject(receiver_ref)
-            if receiver is None:
-                return
-            cast(
-                Saliency3DPlotWidget,
-                receiver,
-            )._on_interactive_3d_runtime_probe_error(
-                owned_worker,
-                rid,
-                error,
-                publication_generation=publication_generation,
-            )
-
-        worker.signals.result.connect(on_result)
-        worker.signals.error.connect(on_error)
-
-        def on_finished(owned_worker=worker) -> None:
-            receiver = _live_qobject(receiver_ref)
-            if receiver is None:
-                return
-            cast(
-                Saliency3DPlotWidget,
-                receiver,
-            )._on_runtime_probe_worker_finished(owned_worker)
-
-        worker.signals.finished.connect(on_finished)
 
     def _retain_runtime_probe_worker(self, worker: Worker) -> None:
         self._runtime_probe_worker = worker

@@ -719,33 +719,57 @@ def test_panel_cleanup_fences_late_saliency_worker_callbacks(visualization_panel
         cast(Any, view).begin_render_shutdown.assert_called_once_with()
 
 
-def test_saliency_worker_ownership_lasts_until_finished_callback(
+def test_identical_fold_labels_preserve_exact_cohort_and_reset_subject(
     visualization_panel,
 ):
+    panel = visualization_panel
+    first = _two_fold_saliency_choice()
+    second = {**first, "identity": _finished_evaluation_choice()["identity"]}
+    result = _visualization_result(cross_fold_choices=(first, second))
+    _publish_panel_state(panel, result)
+    assert panel.plan_combo.itemText(0) == panel.plan_combo.itemText(1)
+    with patch.object(panel, "on_update"):
+        panel.subject_combo.addItem("Subject 9", 9)
+        panel.subject_combo.setCurrentIndex(1)
+        panel.plan_combo.setCurrentIndex(1)
+    expected = SaliencyCrossFoldIdentity(
+        tuple(SaliencyRunIdentity(SaliencyPlanIdentity(i), 0) for i in (2, 3))
+    )
+    assert panel.run_combo.currentData() == expected
+    assert panel.subject_combo.currentData() is None
+    _publish_panel_state(panel, result)
+    assert panel.run_combo.currentData() == expected
+
+
+@pytest.fixture
+def active_render(visualization_panel):
+    """Keep a real application operation owned until the queued finish arrives."""
     from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
 
     panel = visualization_panel
-    run = SaliencyRunIdentity(
-        plan=SaliencyPlanIdentity(plan_index=0),
-        run_index=0,
+    request = SaliencyRenderRequest(
+        publication_generation=1,
+        run=SaliencyRunIdentity(SaliencyPlanIdentity(0), 0),
+        method="Gradient",
     )
-    active = _SaliencyRenderTask(
-        request=SaliencyRenderRequest(
-            publication_generation=1,
-            run=run,
-            method="Gradient",
-        ),
-    )
-    operation_id = panel._query_port.begin_saliency_render(active.request).operation_id
-    active = replace(active, operation_id=operation_id)
+    operation = panel._query_port.begin_saliency_render(request)
+    task = _SaliencyRenderTask(request, operation.operation_id)
+    worker = MagicMock()
+    worker.is_alive.return_value = False
+    panel._saliency_render_worker = worker
+    panel._saliency_render_active_task = task
+    yield panel, task, worker
+    panel._on_saliency_render_finished(worker)
+
+
+def test_saliency_worker_ownership_lasts_until_finished_callback(
+    active_render,
+):
+    panel, active, worker = active_render
     stale_pending = replace(
         active,
         request=replace(active.request, method="SmoothGrad"),
     )
-    worker = MagicMock()
-    worker.is_alive.return_value = False
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = active
     panel._saliency_render_pending_task = stale_pending
 
     assert panel.native_render_work_idle() is False
@@ -765,28 +789,10 @@ def test_saliency_worker_ownership_lasts_until_finished_callback(
 
 
 def test_saliency_worker_error_for_fresh_task_finishes_owned_operation(
-    visualization_panel,
+    active_render,
 ):
     """A current task without its owner ID is still the failed active render."""
-    from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
-
-    panel = visualization_panel
-    active = _SaliencyRenderTask(
-        request=SaliencyRenderRequest(
-            publication_generation=1,
-            run=SaliencyRunIdentity(
-                plan=SaliencyPlanIdentity(plan_index=0),
-                run_index=0,
-            ),
-            method="Gradient",
-        ),
-    )
-    operation_id = panel._query_port.begin_saliency_render(active.request).operation_id
-    active = replace(active, operation_id=operation_id)
-    worker = MagicMock()
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = active
-
+    panel, active, worker = active_render
     with patch.object(
         panel,
         "_current_saliency_render_task",
@@ -794,32 +800,16 @@ def test_saliency_worker_error_for_fresh_task_finishes_owned_operation(
     ):
         panel._on_saliency_render_error(worker, ("RuntimeError", "boom"))
 
-    failed = panel._query_port.get_owned_operation(operation_id)
+    failed = panel._query_port.get_owned_operation(active.operation_id)
     assert failed.phase is OwnedWorkPhase.FAILED
     assert failed.message == "boom"
     _current_widget(panel).show_error.assert_called_once()
 
 
 def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
-    visualization_panel,
+    active_render,
 ):
-    from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
-
-    panel = visualization_panel
-    run = SaliencyRunIdentity(
-        plan=SaliencyPlanIdentity(plan_index=0),
-        run_index=0,
-    )
-    active = _SaliencyRenderTask(
-        request=SaliencyRenderRequest(
-            publication_generation=1,
-            run=run,
-            method="Gradient",
-        ),
-    )
-    worker = MagicMock()
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = active
+    panel, active, worker = active_render
     different_selection = replace(
         active,
         request=replace(active.request, method="SmoothGrad"),
@@ -828,6 +818,7 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
         request=active.request,
         generation=active.request.publication_generation,
         training_generation=1,
+        operation_id=active.operation_id,
         data=_render_data(),
     )
 
@@ -855,30 +846,16 @@ def test_saliency_worker_requeues_active_task_after_its_result_was_discarded(
 
 
 def test_saliency_worker_terminal_for_current_result_avoids_duplicate_render(
-    visualization_panel,
+    active_render,
 ):
-    from XBrainLab.ui.panels.visualization.panel import _SaliencyRenderTask
-
-    panel = visualization_panel
-    active = _SaliencyRenderTask(
-        request=SaliencyRenderRequest(
-            publication_generation=1,
-            run=SaliencyRunIdentity(
-                plan=SaliencyPlanIdentity(plan_index=0),
-                run_index=0,
-            ),
-            method="Gradient",
-        ),
-    )
+    panel, active, worker = active_render
     publication = SaliencyRenderPublication(
         request=active.request,
         generation=active.request.publication_generation,
         training_generation=1,
+        operation_id=active.operation_id,
         data=_render_data(),
     )
-    worker = MagicMock()
-    panel._saliency_render_worker = worker
-    panel._saliency_render_active_task = active
 
     with (
         patch.object(
@@ -1598,8 +1575,10 @@ class TestRefreshCombos:
         assert panel._saliency_settings_review_required is False
         assert panel.saliency_settings_generation() == publication.generation
 
+    @pytest.mark.parametrize("initial_normalize", [False, True])
     def test_cross_fold_normalize_during_first_load_reschedules_owned_variant(
         self,
+        initial_normalize,
         visualization_panel,
         qtbot,
     ):
@@ -1640,9 +1619,12 @@ class TestRefreshCombos:
             with patch.object(
                 panel._query_port.get_saliency_render, "side_effect", get_render
             ):
-                panel.on_update()
+                if initial_normalize:
+                    panel.normalize_check.setChecked(True)
+                else:
+                    panel.on_update()
                 assert render_started.wait(timeout=2.0)
-                panel.normalize_check.setChecked(True)
+                panel.normalize_check.setChecked(not initial_normalize)
                 release_render.set()
                 qtbot.waitUntil(
                     lambda: current_widget.update_plot.call_count == 1
@@ -1657,10 +1639,10 @@ class TestRefreshCombos:
             run=identity,
             method="Gradient",
         )
-        assert requests == [expected_request, expected_request]
+        assert requests == [expected_request] * (1 if initial_normalize else 2)
         rendered = current_widget.update_plot.call_args.args[0]
-        assert rendered.request.normalize is True
-        assert rendered.data.normalized is True
+        assert rendered.request.normalize is not initial_normalize
+        assert rendered.data.normalized is not initial_normalize
 
     def test_preserves_selection_by_identity_across_publication_generation(
         self,
@@ -2180,35 +2162,38 @@ class TestOnUpdate:
             publication.generation + 1,
         ]
 
+    @pytest.mark.parametrize("stale_field", ["generation", "operation"])
     def test_stale_render_publication_is_rejected(
         self,
+        stale_field,
         visualization_panel,
         qtbot,
     ):
         panel = visualization_panel
-        publication = _publish_eegnet_run(panel)
-        run_identity = cast(
-            SaliencyRunIdentity,
-            panel.run_combo.currentData(),
-        )
-        stale_request = SaliencyRenderRequest(
-            publication_generation=publication.generation + 1,
-            run=run_identity,
-            method="Gradient",
-        )
-        stale_render = SaliencyRenderPublication(
-            request=stale_request,
-            generation=stale_request.publication_generation,
-            training_generation=8,
-            data=_render_data(),
-        )
+        _publish_eegnet_run(panel)
+
+        def stale_render(_context, operation_id, request, **_kwargs):
+            if stale_field == "generation":
+                request = replace(
+                    request, publication_generation=request.publication_generation + 1
+                )
+            else:
+                operation_id = "unrelated-render"
+            return SaliencyRenderPublication(
+                request=request,
+                generation=request.publication_generation,
+                operation_id=operation_id,
+                training_generation=8,
+                data=_render_data(),
+            ), None
+
         current_widget = _current_widget(panel)
         current_widget.show_message.reset_mock()
         current_widget.update_plot.reset_mock()
 
         with patch(
             "XBrainLab.ui.panels.visualization.panel.prepare_saliency_render_variants_operation",
-            return_value=(stale_render, None),
+            side_effect=stale_render,
         ):
             panel.on_update()
             qtbot.waitUntil(

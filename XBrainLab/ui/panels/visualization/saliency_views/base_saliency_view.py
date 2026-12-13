@@ -238,14 +238,6 @@ class _QueuedGuiOperation:
     operation: Callable[[], object]
 
 
-@dataclass(frozen=True)
-class _QueuedOwnedGuiOperation:
-    owner: _NativePlotCleanupOwner
-    owner_identity: int
-    key: str
-    operation: Callable[[], object]
-
-
 @dataclass
 class _ActiveRenderLease:
     view_identity: int
@@ -312,7 +304,7 @@ class _MatplotlibRenderCoordinator:
 
     def __init__(self) -> None:
         self._queue: deque[
-            _QueuedRenderStart | _QueuedGuiOperation | _QueuedOwnedGuiOperation
+            _QueuedRenderStart | _QueuedGuiOperation | _NativePlotCleanupOwner
         ] = deque()
         self._active: _ActiveRenderLease | None = None
         self._draining = False
@@ -323,18 +315,11 @@ class _MatplotlibRenderCoordinator:
         view: BaseSaliencyView,
         request: _RenderRequest,
     ) -> None:
-        identity = id(view)
-        self._queue = deque(
-            item
-            for item in self._queue
-            if not (
-                isinstance(item, _QueuedRenderStart) and item.view_identity == identity
-            )
-        )
+        self.cancel_render_requests(view)
         self._queue.append(
             _QueuedRenderStart(
                 view_ref=weakref.ref(view),
-                view_identity=identity,
+                view_identity=id(view),
                 request=request,
             )
         )
@@ -373,36 +358,12 @@ class _MatplotlibRenderCoordinator:
         )
         return False
 
-    def run_owned_gui_operation(
-        self,
-        owner: _NativePlotCleanupOwner,
-        operation: Callable[[], object],
-        *,
-        key: str,
-    ) -> bool:
-        """Queue cleanup by its independent owner, not a disposable view."""
-        identity = id(owner)
+    def finalize_plot(self, owner: _NativePlotCleanupOwner) -> None:
+        """Keep detached resources alive until GUI cleanup can run safely."""
         if self._active is None:
-            operation()
-            return True
-        self._queue = deque(
-            item
-            for item in self._queue
-            if not (
-                isinstance(item, _QueuedOwnedGuiOperation)
-                and item.owner_identity == identity
-                and item.key == key
-            )
-        )
-        self._queue.append(
-            _QueuedOwnedGuiOperation(
-                owner=owner,
-                owner_identity=identity,
-                key=key,
-                operation=operation,
-            )
-        )
-        return False
+            owner.finalize()
+        elif not any(item is owner for item in self._queue):
+            self._queue.append(owner)
 
     def cancel_render_requests(self, view: BaseSaliencyView) -> None:
         identity = id(view)
@@ -457,13 +418,12 @@ class _MatplotlibRenderCoordinator:
         try:
             while self._active is None and self._queue:
                 item = self._queue.popleft()
-                if isinstance(item, _QueuedOwnedGuiOperation):
+                if isinstance(item, _NativePlotCleanupOwner):
                     try:
-                        item.operation()
+                        item.finalize()
                     except Exception:
                         logger.exception(
-                            "Queued owned Matplotlib GUI cleanup failed: %s",
-                            item.key,
+                            "Queued owned Matplotlib GUI cleanup failed: teardown"
                         )
                     continue
                 view = item.view_ref()
@@ -829,7 +789,6 @@ class BaseSaliencyView(QWidget):
         self._active_render_cancellation: threading.Event | None = None
         self._render_shutdown_requested = False
         self._closed = False
-        self._native_resources_finalized = False
         self._native_plot_cleanup_owner: _NativePlotCleanupOwner | None = None
         self._native_plot_cleanup_state: _NativePlotCleanupState | None = None
         self._saliency_coverage: SaliencyMethodCoverageSnapshot | None = None
@@ -1440,9 +1399,7 @@ class BaseSaliencyView(QWidget):
     def native_render_resources_finalized(self) -> bool:
         """Return whether detached QTAgg resources reached terminal cleanup."""
         state = self._native_plot_cleanup_state
-        return bool(
-            self._native_resources_finalized and state is not None and state.finalized
-        )
+        return state is not None and state.finalized
 
     def _detach_native_plot_resources(self) -> _NativePlotCleanupOwner:
         owner = self._native_plot_cleanup_owner
@@ -1466,10 +1423,8 @@ class BaseSaliencyView(QWidget):
 
         def mark_view_finalized(finalized_owner: _NativePlotCleanupOwner) -> None:
             view = view_ref()
-            if view is not None:
-                view._native_resources_finalized = True
-                if view._native_plot_cleanup_owner is finalized_owner:
-                    view._native_plot_cleanup_owner = None
+            if view is not None and view._native_plot_cleanup_owner is finalized_owner:
+                view._native_plot_cleanup_owner = None
 
         owner = _NativePlotCleanupOwner(
             canvas,
@@ -1483,10 +1438,7 @@ class BaseSaliencyView(QWidget):
 
     def finalize_native_render_resources(self) -> bool:
         """Release QTAgg resources once on the owning GUI thread."""
-        state = self._native_plot_cleanup_state
-        if self._native_resources_finalized or (state is not None and state.finalized):
-            self._native_resources_finalized = True
-            self._native_plot_cleanup_owner = None
+        if self.native_render_resources_finalized():
             return True
         if QThread.currentThread() is not self.thread():
             logger.error(
@@ -1500,17 +1452,8 @@ class BaseSaliencyView(QWidget):
             self._render_cleanup_owner.detach_view()
             self._active_render_cancellation = None
         owner = self._detach_native_plot_resources()
-        _MATPLOTLIB_RENDER_COORDINATOR.run_owned_gui_operation(
-            owner,
-            owner.finalize,
-            key="teardown",
-        )
-        state = self._native_plot_cleanup_state
-        finalized = bool(state is not None and state.finalized)
-        self._native_resources_finalized = finalized
-        if finalized:
-            self._native_plot_cleanup_owner = None
-        return finalized
+        _MATPLOTLIB_RENDER_COORDINATOR.finalize_plot(owner)
+        return self.native_render_resources_finalized()
 
     def event(self, event):
         """Release render ownership before Qt destroys this widget."""

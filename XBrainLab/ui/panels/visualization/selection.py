@@ -22,7 +22,6 @@ from XBrainLab.ui.product_language import fold_display_label, run_display_label
 @dataclass(frozen=True, slots=True)
 class FoldGroup:
     plan_indexes: tuple[int, ...]
-    display_name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +80,14 @@ class SaliencyChoices:
     )
     evaluation_cohorts: frozenset[SaliencyCrossFoldIdentity] = frozenset()
 
+    def newest_group(self, previous: SaliencyChoices) -> FoldGroup | None:
+        """Prefer the newest newly admitted evaluation cohort on refresh."""
+        added = self.evaluation_cohorts - previous.evaluation_cohorts
+        if not added:
+            return None
+        newest = max(added, key=lambda run: run.members[-1].plan.plan_index)
+        return FoldGroup(tuple(member.plan.plan_index for member in newest.members))
+
     @classmethod
     def from_publication(
         cls, coverage: Sequence[SaliencyRunCoverageSnapshot], payload: dict | None
@@ -116,10 +123,9 @@ class SaliencyChoices:
             evaluation_cohorts = frozenset(choices)
             # The computed result replaces the placeholder for exactly the same run.
             choices.update(summaries(saliency))
-        groups: dict[tuple[int, ...], FoldGroup] = {}
         for cohort, summary in choices.items():
             indexes = tuple(member.plan.plan_index for member in cohort.members)
-            group = groups.setdefault(indexes, FoldGroup(indexes, summary.display_name))
+            group = FoldGroup(indexes)
             labels[group] = summary.display_name
             runs.setdefault(group, []).append((cohort, summary.run_label))
         for options in runs.values():

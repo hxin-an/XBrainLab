@@ -409,6 +409,12 @@ Visualization 的 visible `Compute Saliency` 會送出 explicit `SaliencyCommand
 目前 selection。Normalize、All Folds 與 plot preparation 仍各自執行 bounded cancel / stale checks；
 這不代表 attribution 的 scientific validity 已驗證。
 
+跨 fold 的 Evaluation 與 Saliency 使用同一組已比對測試遮罩的預測紀錄。
+有編碼標籤時，需按測試樣本順序相等。跨 fold 顯示只用通過檢查的 test 結果。
+單一 run 的歸因若因類別不完整而選 validation，後續增算方法就與該分割原有的歸因合併，
+保留原本的主要評估指標。`SaliencyUpdatePlan` 綁定原訓練器的追蹤物件及來源紀錄，
+`TrainingManager` 核對工作是否仍擁有發布權。整批紀錄缺漏、重複或被替換時不套用。
+
 Tiny synthetic training integration、checked-in GDF training smoke 與 successful OOM retry
 會在測試暫存目錄實際寫出 checkpoint／record／evaluation，並透過正式安全讀取入口重讀。
 這些證據涵蓋 persistence，不代表 GUI 關閉後重新開啟結果或完整 user-facing command journey。
