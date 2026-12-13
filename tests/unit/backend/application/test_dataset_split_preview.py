@@ -13,6 +13,7 @@ import mne
 import numpy as np
 import pytest
 
+from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitContextRequest,
     DatasetSplitPreviewPublisher,
@@ -20,6 +21,8 @@ from XBrainLab.backend.application.dataset_split_preview import (
 )
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.service import ApplicationService
+from XBrainLab.backend.application.state import ApplicationStateSnapshot
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import (
     Epochs,
@@ -69,30 +72,29 @@ def _unexpected_generation(_config):
     pytest.fail("Reading split choices must not start dataset generation.")
 
 
-def _view(generation: int = 4, *, usable: bool = True) -> SimpleNamespace:
-    return SimpleNamespace(generation=generation, usable=usable)
+def _view(generation: int = 4) -> ApplicationViewPublication:
+    state = ApplicationStateSnapshot.empty()
+    return ApplicationViewPublication(generation, state, build_capability_policy(state))
 
 
-def _specification() -> DatasetSplitSpecification:
+def _specification(
+    test_type: str = "By Trial",
+    unit: str = "K Fold",
+    value: str = "2",
+    *,
+    validation: bool = True,
+) -> DatasetSplitSpecification:
     return DatasetSplitSpecification.from_payload(
         {
             "train_type": "Full Data",
-            "is_cross_validation": True,
+            "is_cross_validation": unit == "K Fold",
             "val_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "0.2",
-                    "is_option": True,
-                }
-            ],
+                {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"}
+            ]
+            if validation
+            else [],
             "test_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "K Fold",
-                    "value": "2",
-                    "is_option": True,
-                }
+                {"split_type": test_type, "split_unit": unit, "value": value}
             ],
         }
     )
@@ -154,7 +156,7 @@ def test_context_publication_contains_only_detached_split_choices() -> None:
     publisher = DatasetSplitPreviewPublisher(
         dataset=dataset,
         generator_factory=_unexpected_generation,
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
 
     publication = publisher.publish_context(
@@ -188,7 +190,7 @@ def test_context_trial_group_count_accepts_array_like_groups_and_fails_safe(
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(_EpochDataWithTrialGroups(trial_groups)),
         generator_factory=_unexpected_generation,
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
 
     context = publisher.publish_context(
@@ -201,14 +203,15 @@ def test_context_trial_group_count_accepts_array_like_groups_and_fails_safe(
 def test_context_class_choices_keep_internal_keys_but_publish_real_display_names() -> (
     None
 ):
-    epoch_data = _EpochData()
-    epoch_data.get_subject_map = lambda: {7: "sub-A"}  # type: ignore[method-assign]
-    epoch_data.get_session_map = lambda: {3: "session-blue"}  # type: ignore[method-assign]
-    epoch_data.label_map = {2: "12 Hz"}
+    epoch_data = SimpleNamespace(
+        get_subject_map=lambda: {7: "sub-A"},
+        get_session_map=lambda: {3: "session-blue"},
+        label_map={2: "12 Hz"},
+    )
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=_unexpected_generation,
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
 
     context = publisher.publish_context(
@@ -224,7 +227,7 @@ def test_context_publication_represents_missing_epochs_without_live_payload() ->
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(None),
         generator_factory=_unexpected_generation,
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
 
     publication = publisher.publish_context(
@@ -271,8 +274,9 @@ def test_other_study_split_does_not_invalidate_prepared_preprocessing(monkeypatc
         service.close()
 
 
+@pytest.mark.parametrize("result", ["list", "tuple", "stored"])
 def test_real_preview_success_preserves_epoch_data(
-    monkeypatch: pytest.MonkeyPatch,
+    result: str,
 ) -> None:
     epoch_data = _real_epoch_data()
     original_arrays = {
@@ -280,10 +284,21 @@ def test_real_preview_success_preserves_epoch_data(
         for name in ("data", "label", "subject", "session", "idx", "trial_group")
     }
     original_provenance = epoch_data.epoch_window_provenance
+
+    def generate(config):
+        generator = DatasetGenerator(epoch_data, config)
+        if result == "list":
+            return generator
+        folds = generator.generate()
+        return SimpleNamespace(
+            generate=lambda: tuple(folds) if result == "tuple" else None,
+            datasets=folds if result == "stored" else [],
+        )
+
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
-        generator_factory=lambda config: DatasetGenerator(epoch_data, config),
-        get_publication=lambda: _view(),
+        generator_factory=generate,
+        get_publication=_view,
     )
 
     publication = publisher.publish_preview(
@@ -308,7 +323,7 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
     specification = _specification()
     if aliases:
@@ -338,30 +353,35 @@ def test_real_preview_row_exposes_allocation_and_saliency_evidence(
     assert row.validation_missing_class_names == ()
     assert row.saliency_source == "test"
 
+    # One-shot row iterators must not pass type checks and then disappear.
+    with pytest.raises(ValueError, match="truncated_count"):
+        replace(
+            publication.receipt,
+            rows=iter(publication.rows),
+            truncated_count=len(publication.rows),
+            train_count=0,
+        )
 
-def test_real_preview_rejects_invalid_split_amount(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    names = ["rest"]
+    rows = [replace(row, test_missing_class_names=names)]
+    receipt = replace(publication.receipt, rows=rows, total_count=1)
+    rows.clear()
+    names.clear()
+    payload = receipt.summary_payload()
+    payload["rows"][0]["test_missing_class_names"].clear()
+    assert receipt.rows[0].test_missing_class_names == ("rest",)
+    assert receipt.summary_payload()["rows"][0]["test_missing_class_names"] == ["rest"]
+
+
+def test_real_preview_rejects_invalid_split_amount() -> None:
     epoch_data = _real_epoch_data()
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
-    invalid_specification = DatasetSplitSpecification.from_payload(
-        {
-            "train_type": "Full Data",
-            "is_cross_validation": False,
-            "val_splitters": [],
-            "test_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "invalid-ratio",
-                    "is_option": True,
-                }
-            ],
-        }
+    invalid_specification = _specification(
+        unit="Ratio", value="invalid-ratio", validation=False
     )
 
     with pytest.raises(PreconditionError, match="invalid unit or amount"):
@@ -374,9 +394,7 @@ def test_real_preview_rejects_invalid_split_amount(
         )
 
 
-def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train() -> None:
     """A receipt cannot be published for a split Train would audit-block."""
     epoch_data = _real_epoch_data()
     epoch_data.session = np.repeat([0, 1], 5)
@@ -388,30 +406,9 @@ def test_real_preview_rejects_the_same_mixed_trial_provenance_risk_as_train(
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=lambda config: DatasetGenerator(epoch_data, config),
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
-    specification = DatasetSplitSpecification.from_payload(
-        {
-            "train_type": "Full Data",
-            "is_cross_validation": False,
-            "val_splitters": [
-                {
-                    "split_type": "By Trial",
-                    "split_unit": "Ratio",
-                    "value": "0.2",
-                    "is_option": True,
-                }
-            ],
-            "test_splitters": [
-                {
-                    "split_type": "By Session",
-                    "split_unit": "Ratio",
-                    "value": "0.5",
-                    "is_option": True,
-                }
-            ],
-        }
-    )
+    specification = _specification("By Session", "Ratio", "0.5")
 
     with pytest.raises(PreconditionError, match="temporal leakage"):
         publisher.publish_preview(
@@ -511,7 +508,7 @@ def test_real_preview_cancel_inside_allocator_rolls_back_generator_state(
     publisher = DatasetSplitPreviewPublisher(
         dataset=_DatasetState(epoch_data),
         generator_factory=generator_factory,
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
     errors: list[BaseException] = []
 
@@ -560,7 +557,7 @@ def test_real_preview_does_not_publish_when_cancelled_just_after_generation(
         generator_factory=lambda config: _CompletingDatasetGenerator(
             epoch_data, config, on_complete=cancel_after_generate
         ),
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
 
     with pytest.raises(PreconditionError, match="cancelled"):
@@ -582,7 +579,7 @@ def test_preview_completion_claim_linearizes_late_cancellation(
         generator_factory=lambda config: _CompletingDatasetGenerator(
             epoch_data, config, on_complete=lambda: None
         ),
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
     completion_retired = threading.Event()
     release = threading.Event()
@@ -670,7 +667,7 @@ def test_duplicate_active_preview_request_id_is_rejected() -> None:
             started=started,
             release=release,
         ),
-        get_publication=lambda: _view(),
+        get_publication=_view,
     )
     request = DatasetSplitPreviewRequest(
         request_id="preview-duplicate",

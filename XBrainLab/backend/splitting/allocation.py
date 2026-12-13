@@ -1,8 +1,9 @@
 """Dataset generator module for creating train/val/test splits from epoch data."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from itertools import islice, product
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import uuid4
 
 import numpy as np
@@ -12,7 +13,7 @@ from ..dataset.epochs import Epochs
 from ..utils import validate_type
 from ..utils.filesystem_identity import validate_filesystem_metadata
 from .config import DataSplittingConfig
-from .cross_validation import allocate_group_folds, repair_group_folds
+from .cross_validation import FoldMasks, allocate_group_folds, repair_group_folds
 from .options import (
     SplitByType,
     SplitUnit,
@@ -22,6 +23,44 @@ from .options import (
 
 MAX_CV_LOCAL_REPAIR_ATTEMPTS = 256
 MAX_PAIRED_LOCAL_REPAIR_ATTEMPTS = 256
+
+
+def generated_datasets(
+    result: object, *, preview_generator: Any | None = None
+) -> list[Dataset]:
+    """Detach the fold list. Only previews may use a generator's stored folds."""
+    if preview_generator is not None:
+        if not isinstance(result, Sequence):
+            return list(getattr(preview_generator, "datasets", []) or [])
+    elif not isinstance(result, list):
+        raise RuntimeError("Dataset generator returned an invalid prepared result.")
+    return list(result)
+
+
+@dataclass(frozen=True)
+class _GroupCounts:
+    """Seed-ordered groups and class counts shared by every retry in one scope."""
+
+    keys: list[int]
+    counts: np.ndarray
+    source: np.ndarray
+    remaining: np.ndarray
+
+    def offsets(self) -> list[int]:
+        """Prioritize different class supports, then retry equivalent starts."""
+        seen = set()
+        diverse, repeated = [], []
+        for index, counts in enumerate(self.counts):
+            support = (counts > 0).tobytes()
+            # Offset zero leaves the greedy pass unconstrained. A full rotation
+            # forces the first seeded group without changing the tie order.
+            offset = index or len(self.keys)
+            if support in seen:
+                repeated.append(offset)
+            else:
+                diverse.append(offset)
+                seen.add(support)
+        return [0, *diverse, *repeated][:32]
 
 
 class DatasetGenerator:
@@ -35,6 +74,7 @@ class DatasetGenerator:
         self.datasets: list[Dataset] = []
         self.interrupted = False
         self.preview_failed = False
+        self._trial_groups: np.ndarray | None = None
 
     def _generate_folds(self) -> Iterator[Dataset]:
         self.config.validate_strategy(
@@ -116,13 +156,14 @@ class DatasetGenerator:
         self, splitter, scope: np.ndarray
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         fold_count = self._fold_count(splitter, scope)
-        if fold_count == 1 and self.config.validation_rule is not None:
+        if fold_count > 1:
+            folds = self._cross_validation_folds(splitter, scope, fold_count)
+        elif self.config.validation_rule is not None:
             folds = [self._paired_masks(scope)]
         else:
-            folds = [
-                (test, self._validation_mask(scope, test))
-                for test in self._test_folds(splitter, scope, fold_count)
-            ]
+            keys = self._select_with_retries(splitter, scope, None, "test")
+            test = self._mask_for_keys(splitter, scope, keys)
+            folds = [(test, np.zeros_like(scope))]
         labels = self.epoch_data.get_label_list()
         for test, validation in folds:
             train = scope & ~test & ~validation
@@ -149,7 +190,10 @@ class DatasetGenerator:
     def _target_values(self, splitter) -> np.ndarray:
         split_type = splitter.split_type
         if split_type in (SplitByType.TRIAL, ValSplitByType.TRIAL):
-            return self.epoch_data.get_trial_group_list()
+            # Epochs returns a detached array. Share it within this allocation only.
+            if self._trial_groups is None:
+                self._trial_groups = self.epoch_data.get_trial_group_list()
+            return self._trial_groups
         if split_type in (SplitByType.SESSION, ValSplitByType.SESSION):
             # Allocation scopes isolate subjects; equal labels on different
             # subjects never force them into the same partition. Runs are not sessions.
@@ -183,40 +227,44 @@ class DatasetGenerator:
             )
         return count
 
-    def _test_folds(
+    def _cross_validation_folds(
         self, splitter, scope: np.ndarray, fold_count: int
-    ) -> list[np.ndarray]:
-        if fold_count == 1:
-            selected = self._select_with_retries(splitter, scope, None, "test")
-            return [self._mask_for_keys(splitter, scope, selected)]
+    ) -> list[FoldMasks]:
+        groups = self._group_counts(splitter, scope)
+        partitions = allocate_group_folds(
+            groups.keys, fold_count, groups.counts, self._raise_if_interrupted
+        )
         labels = self.epoch_data.get_label_list()
-        scope_labels = labels[scope]
-        all_labels = set(scope_labels.tolist())
+        all_labels = set(labels[scope].tolist())
 
-        def group_labels(key: int) -> np.ndarray:
-            self._raise_if_interrupted()
-            return labels[self._mask_for_keys(splitter, scope, [key])]
-
-        def train_classes_complete(fold_keys: list[int]) -> bool:
-            test_mask = self._mask_for_keys(splitter, scope, fold_keys)
-            remainder = scope & ~test_mask
+        def evaluate(keys: list[int]) -> FoldMasks | None:
+            test = self._mask_for_keys(splitter, scope, keys)
+            remainder = scope & ~test
             if set(labels[remainder].tolist()) != all_labels:
-                return False
+                return None
             try:
-                validation = self._validation_mask(scope, test_mask)
+                validation = self._validation_mask(scope, test)
             except ValueError:
-                return False
-            return set(labels[remainder & ~validation].tolist()) == all_labels
+                return None
+            if set(labels[remainder & ~validation].tolist()) != all_labels:
+                return None
+            return test, validation
 
-        keys = self._ordered_keys(self._target_values(splitter), scope)
-        partitions = allocate_group_folds(keys, fold_count, scope_labels, group_labels)
-        repair_group_folds(
+        masks = repair_group_folds(
             partitions,
-            is_complete=train_classes_complete,
+            evaluate=evaluate,
             check_interrupted=self._raise_if_interrupted,
             max_attempts=MAX_CV_LOCAL_REPAIR_ATTEMPTS,
         )
-        return [self._mask_for_keys(splitter, scope, group) for group in partitions]
+        folds = []
+        for keys, pair in zip(partitions, masks, strict=True):
+            if pair is None:
+                # Surface the original validation error in fold order after repair.
+                test = self._mask_for_keys(splitter, scope, keys)
+                folds.append((test, self._validation_mask(scope, test)))
+            else:
+                folds.append(pair)
+        return folds
 
     def _requested_count(self, splitter, scope: np.ndarray) -> int:
         total = len(self._keys(self._target_values(splitter), scope))
@@ -234,33 +282,30 @@ class DatasetGenerator:
             )
         return count
 
-    def _selection_offsets(
-        self,
-        splitter,
-        scope: np.ndarray,
-        excluded: np.ndarray | None = None,
-    ) -> list[int]:
-        """Try distinct class supports before spending retries on equivalent starts."""
+    def _group_counts(
+        self, splitter, scope: np.ndarray, excluded: np.ndarray | None = None
+    ) -> _GroupCounts:
         values = self._target_values(splitter)
-        candidates = self._ordered_keys(values, scope, excluded)
-        supports: dict[int, set[int]] = {key: set() for key in candidates}
-        labels = self.epoch_data.get_label_list()
-        for key, label in zip(values[scope], labels[scope], strict=True):
-            if int(key) in supports:
-                supports[int(key)].add(int(label))
-        seen = set()
-        diverse, repeated = [], []
-        for index, key in enumerate(candidates):
-            support = frozenset(supports[key])
-            # Zero means the ordinary proportional greedy pass; len(candidates)
-            # forces the first seeded key after rotating back to its position.
-            offset = index or len(candidates)
-            if support in seen:
-                repeated.append(offset)
-            else:
-                diverse.append(offset)
-                seen.add(support)
-        return [0, *diverse, *repeated][:32]
+        keys = self._ordered_keys(values, scope, excluded)
+        positions = {key: index for index, key in enumerate(keys)}
+        labels, label_indices, source = np.unique(
+            self.epoch_data.get_label_list()[scope],
+            return_inverse=True,
+            return_counts=True,
+        )
+        counts = np.zeros((len(keys), len(labels)), dtype=int)
+        # Same-unit validation excludes entire test groups but scores against
+        # the original distribution. Finer validation already has a reduced scope.
+        for key, label in zip(values[scope], label_indices, strict=True):
+            position = positions.get(int(key))
+            if position is not None:
+                counts[position, label] += 1
+        remaining = (
+            source
+            if excluded is None
+            else np.bincount(label_indices[~excluded[scope]], minlength=len(labels))
+        )
+        return _GroupCounts(keys, counts, source, remaining)
 
     def _select_with_retries(
         self,
@@ -268,80 +313,44 @@ class DatasetGenerator:
         scope: np.ndarray,
         excluded: np.ndarray | None,
         partition: str,
-        requested_count: int | None = None,
     ) -> list[int]:
+        self._raise_if_interrupted()
         last_error = None
-        for offset in self._selection_offsets(splitter, scope, excluded):
-            self._raise_if_interrupted()
-            try:
-                return self._select_non_cv_keys(
-                    splitter,
-                    scope,
-                    excluded,
-                    partition,
-                    requested_count=requested_count,
-                    candidate_offset=offset,
-                )
-            except ValueError as error:
-                last_error = error
+        try:
+            desired = self._requested_count(splitter, scope)
+        except ValueError as error:
+            last_error = error
+        else:
+            groups = self._group_counts(splitter, scope, excluded)
+            for offset in groups.offsets():
+                self._raise_if_interrupted()
+                try:
+                    return self._select_non_cv_keys(groups, desired, partition, offset)
+                except ValueError as error:
+                    last_error = error
         raise ValueError(
             f"{partition.title()} split is infeasible at the requested group count "
             f"while preserving all training classes: {last_error}"
         ) from last_error
 
     def _select_non_cv_keys(
-        self,
-        splitter,
-        scope: np.ndarray,
-        excluded: np.ndarray | None,
-        partition: str,
-        requested_count: int | None = None,
-        candidate_offset: int = 0,
+        self, groups: _GroupCounts, desired: int, partition: str, candidate_offset: int
     ) -> list[int]:
-        desired = (
-            self._requested_count(splitter, scope)
-            if requested_count is None
-            else requested_count
-        )
-        values = self._target_values(splitter)
-        candidates = self._ordered_keys(values, scope, excluded)
-        if candidates and candidate_offset:
-            offset = candidate_offset % len(candidates)
-            candidates = candidates[offset:] + candidates[:offset]
+        candidates = groups.keys
         if desired <= 0 or desired >= len(candidates):
             raise ValueError(
                 f"{partition.title()} cannot allocate {desired} of "
                 f"{len(candidates)} available groups and keep train non-empty"
             )
-        labels = self.epoch_data.get_label_list()
-        all_labels = sorted(set(labels[scope].tolist()))
-        label_positions = {label: index for index, label in enumerate(all_labels)}
-        candidate_positions = {key: index for index, key in enumerate(candidates)}
-        group_label_counts = np.zeros((len(candidates), len(all_labels)), dtype=int)
-        group_sizes = np.zeros(len(candidates), dtype=int)
-        remaining_label_counts = np.zeros(len(all_labels), dtype=int)
-        excluded_scope = np.zeros_like(scope) if excluded is None else excluded
-        # Summarize once: candidates are disjoint and never overlap Test.
-        # Subtracting their counts checks train class coverage without rebuilding
-        # one full epoch mask per candidate at every allocation step.
-        for value, label, is_excluded in zip(
-            values[scope], labels[scope], excluded_scope[scope], strict=True
-        ):
-            label_position = label_positions[label]
-            if not is_excluded:
-                remaining_label_counts[label_position] += 1
-            candidate_position = candidate_positions.get(int(value))
-            if candidate_position is None:
-                continue
-            group_sizes[candidate_position] += 1
-            group_label_counts[candidate_position, label_position] += 1
+        group_label_counts = groups.counts
+        # Rotate the seed-order tie breaker, leaving the counts in place.
+        tie_order = (np.arange(len(candidates)) - candidate_offset) % len(candidates)
+        group_sizes = group_label_counts.sum(axis=1)
+        remaining_label_counts = groups.remaining
         selected: list[int] = []
         selected_positions: set[int] = set()
-        selected_label_counts = np.zeros(len(all_labels), dtype=int)
-        # Same-unit validation retains the original source distribution; finer
-        # validation receives a remainder scope from _validation_mask.
-        _, source_counts = np.unique(labels[scope], return_counts=True)
-        source_proportions = source_counts / source_counts.sum()
+        selected_label_counts = np.zeros_like(groups.source)
+        source_proportions = groups.source / groups.source.sum()
 
         def select_if_class_complete(candidate_position: int) -> bool:
             nonlocal remaining_label_counts
@@ -358,7 +367,9 @@ class DatasetGenerator:
 
         # Retry a different first group when proportional greedy selection gets
         # stuck. Counts stay fixed; this is a bounded repair, not a solver.
-        if candidate_offset and not select_if_class_complete(0):
+        if candidate_offset and not select_if_class_complete(
+            candidate_offset % len(candidates)
+        ):
             raise ValueError(
                 f"{partition.title()} split is infeasible while preserving "
                 "all training classes",
@@ -390,7 +401,7 @@ class DatasetGenerator:
             position = admissible_positions[
                 np.lexsort(
                     (
-                        admissible_positions,
+                        tie_order[admissible_positions],
                         group_sizes[admissible_positions],
                         class_imbalance[admissible_positions],
                     )
@@ -417,18 +428,13 @@ class DatasetGenerator:
                 )
         last_error = None
         repair_keys = None
-        for offset in self._selection_offsets(test, scope):
+        self._raise_if_interrupted()
+        groups = self._group_counts(test, scope)
+        for offset in groups.offsets():
             self._raise_if_interrupted()
             test_keys = None
             try:
-                test_keys = self._select_non_cv_keys(
-                    test,
-                    scope,
-                    None,
-                    "test",
-                    requested_count=test_count,
-                    candidate_offset=offset,
-                )
+                test_keys = self._select_non_cv_keys(groups, test_count, "test", offset)
                 test_mask = self._mask_for_keys(test, scope, test_keys)
                 return test_mask, self._validation_mask(scope, test_mask)
             except ValueError as error:
@@ -436,7 +442,7 @@ class DatasetGenerator:
                 if repair_keys is None and test_keys is not None:
                     repair_keys = test_keys
         if repair_keys is not None:
-            repaired = self._repair_paired_masks(scope, repair_keys)
+            repaired = self._repair_paired_masks(scope, repair_keys, groups)
             if repaired is not None:
                 return repaired
         raise ValueError(
@@ -445,7 +451,7 @@ class DatasetGenerator:
         ) from last_error
 
     def _repair_paired_masks(
-        self, scope: np.ndarray, test_keys: list[int]
+        self, scope: np.ndarray, test_keys: list[int], groups: _GroupCounts
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Repair a failed paired split with bounded, count-preserving Test swaps.
 
@@ -455,16 +461,7 @@ class DatasetGenerator:
         """
         self._raise_if_interrupted()
         test = self.config.test_rule
-        keys, group_indices = np.unique(
-            self._target_values(test)[scope], return_inverse=True
-        )
-        labels, label_indices, source_counts = np.unique(
-            self.epoch_data.get_label_list()[scope],
-            return_inverse=True,
-            return_counts=True,
-        )
-        group_counts = np.zeros((len(keys), len(labels)), dtype=int)
-        np.add.at(group_counts, (group_indices, label_indices), 1)
+        keys, group_counts, source_counts = groups.keys, groups.counts, groups.source
         validation = self.config.validation_rule
         if (
             validation is not None
@@ -477,15 +474,11 @@ class DatasetGenerator:
             # Even disjoint class supports cannot cover every class within this
             # exact Train capacity. Avoid repeating expensive Validation searches
             # for swaps that cannot possibly repair the split.
-            if train_capacity * maximum_support < len(labels):
+            if train_capacity * maximum_support < len(source_counts):
                 return None
         positions = {int(key): index for index, key in enumerate(keys)}
         selected = set(test_keys)
-        remaining = [
-            key
-            for key in self._ordered_keys(self._target_values(test), scope)
-            if key not in selected
-        ]
+        remaining = [key for key in keys if key not in selected]
         test_counts = group_counts[[positions[key] for key in test_keys]].sum(axis=0)
         proportions = source_counts / source_counts.sum()
         candidates = []
@@ -573,6 +566,8 @@ class DatasetGenerator:
             except BaseException:
                 self.preview_failed = True
                 raise
+            finally:
+                self._trial_groups = None
             self.datasets = folds
         return self.datasets
 

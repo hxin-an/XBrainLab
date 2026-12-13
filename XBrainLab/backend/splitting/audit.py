@@ -24,6 +24,34 @@ from .options import SplitByType, ValSplitByType
 
 EPOCH_WINDOW_INTERVAL_SEMANTICS = "half-open [start, end) samples"
 MAX_DIAGNOSTIC_INDICES = 100
+_VALIDATION_PAIRS = (("train", "validation"),)
+_TEST_PAIRS = (("train", "test"), ("validation", "test"))
+_PARTITION_PAIRS = _VALIDATION_PAIRS + _TEST_PAIRS
+_TRIAL_PROTOCOLS = {"trial", "trial-wise", "trialwise"}
+
+
+def _protocol_pairs(
+    protocol: str, protocols: Mapping[str, str] | None
+) -> Iterable[tuple[str, tuple[tuple[str, str], ...]]]:
+    """Test isolates both other partitions. Validation only isolates train."""
+    if protocols is None:
+        yield protocol, _PARTITION_PAIRS
+        return
+    for role, pairs in (
+        ("test", _TEST_PAIRS),
+        ("validation", _VALIDATION_PAIRS),
+    ):
+        selected = protocols.get(role)
+        if selected is not None:
+            yield selected, pairs
+
+
+def _partitions(dataset: Dataset) -> dict[str, np.ndarray]:
+    return {
+        "train": dataset.train_mask,
+        "validation": dataset.val_mask,
+        "test": dataset.test_mask,
+    }
 
 
 def split_protocols_for_config(config: DataSplittingConfig) -> dict[str, str]:
@@ -78,14 +106,8 @@ def materialization_digest(datasets: Iterable[Dataset]) -> str:
         epoch_data = dataset.get_epoch_data()
         partitions: dict[str, dict[str, Any]] = {}
         counts: list[int] = []
-        for name, mask in (
-            ("train", dataset.train_mask),
-            ("validation", dataset.val_mask),
-            ("test", dataset.test_mask),
-        ):
-            indices = [
-                index for index, selected in enumerate(mask.tolist()) if selected
-            ]
+        for name, mask in _partitions(dataset).items():
+            indices = _mask_indices(mask)
             labels = sorted(
                 int(value)
                 for value in set(epoch_data.get_label_list_by_mask(mask).tolist())
@@ -152,13 +174,19 @@ def split_preview_rows(
                 ),
             }
         )
-    return [
-        {
-            key: list(value) if isinstance(value, tuple) else value
-            for key, value in row.items()
-        }
-        for row in rows
-    ]
+    return rows
+
+
+def audit_generated_splits(
+    datasets: list[Dataset], protocols: Mapping[str, str]
+) -> tuple[SplitAuditResult, list[SplitAuditIssue]]:
+    """Apply identical partition and blocking rules to preview and training."""
+    audit = audit_dataset_splits(
+        datasets, protocol=protocols["test"], protocols=protocols
+    )
+    return audit, blocking_split_audit_issues(
+        audit, validation_enabled="validation" in protocols
+    )
 
 
 def blocking_split_audit_issues(
@@ -195,7 +223,7 @@ def _partition_evidence(
             "selected_group_count": 0,
             "requested_unit": None,
             "requested_value": None,
-            "missing_class_names": (),
+            "missing_class_names": [],
         }
     split_type = _rule_value(rule, "split_type")
     return {
@@ -219,16 +247,12 @@ def audit_dataset_splits(
     issues: list[SplitAuditIssue] = []
     for dataset in datasets:
         name = dataset.get_name()
-        train = set(_mask_indices(dataset.train_mask))
-        val = set(_mask_indices(dataset.val_mask))
-        test = set(_mask_indices(dataset.test_mask))
-
-        for left_name, left, right_name, right in (
-            ("train", train, "validation", val),
-            ("train", train, "test", test),
-            ("validation", val, "test", test),
-        ):
-            overlap = sorted(left & right)
+        indices = {
+            role: set(_mask_indices(mask))
+            for role, mask in _partitions(dataset).items()
+        }
+        for left_name, right_name in _PARTITION_PAIRS:
+            overlap = sorted(indices[left_name] & indices[right_name])
             if overlap:
                 issues.append(
                     SplitAuditIssue(
@@ -242,11 +266,7 @@ def audit_dataset_splits(
                     )
                 )
 
-        for split_name, values in (
-            ("train", train),
-            ("validation", val),
-            ("test", test),
-        ):
+        for split_name, values in indices.items():
             if not values:
                 issues.append(
                     SplitAuditIssue(
@@ -267,6 +287,7 @@ def audit_dataset_splits(
         issues.extend(
             _epoch_window_leakage_issues(
                 dataset,
+                indices,
                 protocol=protocol,
                 protocols=protocols,
             ),
@@ -280,7 +301,7 @@ def audit_dataset_splits(
 
 
 def _mask_indices(mask: np.ndarray) -> list[int]:
-    return [int(idx) for idx in np.where(mask)[0]]
+    return np.where(mask)[0].tolist()
 
 
 def _unique_ints(values: np.ndarray) -> list[int]:
@@ -327,15 +348,13 @@ def _is_valid_epoch_window(value: Any) -> bool:
 
 def _epoch_window_leakage_issues(
     dataset: Dataset,
+    partitions: dict[str, set[int]],
     *,
     protocol: str,
     protocols: Mapping[str, str] | None = None,
 ) -> list[SplitAuditIssue]:
     provenance, reported_count = _epoch_window_provenance(dataset)
-    partition_indices = _indices_for_partition_pairs(
-        dataset,
-        (("train", "validation"), ("train", "test"), ("validation", "test")),
-    )
+    partition_indices = set().union(*partitions.values())
     unavailable_indices = [
         index
         for index in sorted(partition_indices)
@@ -348,7 +367,7 @@ def _epoch_window_leakage_issues(
     issues: list[SplitAuditIssue] = []
     if unavailable_indices:
         trial_indices, trial_protocol = _trial_protocol_epoch_indices(
-            dataset,
+            partitions,
             protocol=protocol,
             protocols=protocols,
         )
@@ -383,12 +402,8 @@ def _epoch_window_leakage_issues(
                 )
             )
 
-    split_windows = _split_epoch_windows(dataset, provenance)
-    for left_name, right_name in (
-        ("train", "validation"),
-        ("train", "test"),
-        ("validation", "test"),
-    ):
+    split_windows = _split_epoch_windows(partitions, provenance)
+    for left_name, right_name in _PARTITION_PAIRS:
         overlaps: list[dict[str, Any]] = []
         common_sources = sorted(
             set(split_windows[left_name]) & set(split_windows[right_name]),
@@ -460,50 +475,19 @@ def _epoch_window_leakage_issues(
 
 
 def _trial_protocol_epoch_indices(
-    dataset: Dataset,
+    partitions: dict[str, set[int]],
     *,
     protocol: str,
     protocols: Mapping[str, str] | None,
 ) -> tuple[set[int], str | None]:
     """Return only partitions whose pair is constrained by a Trial protocol."""
-    if protocols is None:
-        if protocol.strip().lower() not in {"trial", "trial-wise", "trialwise"}:
-            return set(), None
-        all_pairs = (("train", "validation"), ("train", "test"), ("validation", "test"))
-        return _indices_for_partition_pairs(dataset, all_pairs), protocol
-
-    trial_pairs: list[tuple[str, str]] = []
-    trial_protocol: str | None = None
-    for selected_protocol, pairs in (
-        (protocols.get("test"), (("train", "test"), ("validation", "test"))),
-        (protocols.get("validation"), (("train", "validation"),)),
-    ):
-        if selected_protocol is None or selected_protocol.strip().lower() not in {
-            "trial",
-            "trial-wise",
-            "trialwise",
-        }:
-            continue
-        trial_pairs.extend(pairs)
-        trial_protocol = selected_protocol
-    return _indices_for_partition_pairs(dataset, trial_pairs), trial_protocol
-
-
-def _indices_for_partition_pairs(
-    dataset: Dataset,
-    pairs: Iterable[tuple[str, str]],
-) -> set[int]:
-    masks = {
-        "train": dataset.train_mask,
-        "validation": dataset.val_mask,
-        "test": dataset.test_mask,
-    }
-    return {
-        index
-        for left_name, right_name in pairs
-        for mask in (masks[left_name], masks[right_name])
-        for index in _mask_indices(mask)
-    }
+    roles: set[str] = set()
+    trial_protocol = None
+    for selected, pairs in _protocol_pairs(protocol, protocols):
+        if selected.strip().lower() in _TRIAL_PROTOCOLS:
+            roles.update(role for pair in pairs for role in pair)
+            trial_protocol = selected
+    return set().union(*(partitions[role] for role in roles)), trial_protocol
 
 
 def _missing_epoch_window_issue(
@@ -552,17 +536,13 @@ def _missing_epoch_window_issue(
 
 
 def _split_epoch_windows(
-    dataset: Dataset,
+    partitions: dict[str, set[int]],
     provenance: list[EpochWindowProvenance | None],
 ) -> dict[str, dict[str, list[tuple[int, EpochWindowProvenance]]]]:
     result: dict[str, dict[str, list[tuple[int, EpochWindowProvenance]]]] = {}
-    for split_name, mask in (
-        ("train", dataset.train_mask),
-        ("validation", dataset.val_mask),
-        ("test", dataset.test_mask),
-    ):
+    for split_name, indices in partitions.items():
         by_source: dict[str, list[tuple[int, EpochWindowProvenance]]] = {}
-        for index in _mask_indices(mask):
+        for index in sorted(indices):
             item = provenance[index]
             if item is None or not item.source_coordinates_verified:
                 continue
@@ -641,11 +621,7 @@ def _class_coverage_issues(dataset: Dataset) -> list[SplitAuditIssue]:
         ]
 
     issues: list[SplitAuditIssue] = []
-    for split_name, mask in (
-        ("train", dataset.train_mask),
-        ("validation", dataset.val_mask),
-        ("test", dataset.test_mask),
-    ):
+    for split_name, mask in _partitions(dataset).items():
         if not np.asarray(mask).any():
             continue
         try:
@@ -696,13 +672,13 @@ def _missing_label_names(
     mask: np.ndarray,
     all_labels: list[int],
     label_names: Mapping[Any, Any],
-) -> tuple[str, ...]:
+) -> list[str]:
     present = set(_unique_ints(epoch_data.get_label_list_by_mask(mask)))
-    return tuple(
+    return [
         str(label_names.get(label, label))
         for label in all_labels
         if label not in present
-    )
+    ]
 
 
 def _label_names(epoch_data: Any) -> dict[Any, str]:
@@ -732,7 +708,7 @@ def _group_count(epoch_data: Any, mask: np.ndarray, split_type: object) -> int:
     if "subject" in normalized:
         values = epoch_data.get_subject_list_by_mask(mask)
     elif "session" in normalized:
-        return len(_subject_session_keys(epoch_data, mask))
+        return len(set(_group_values(epoch_data, mask, "session")))
     else:
         values = np.asarray(epoch_data.get_trial_group_list())[mask]
     return len(set(np.asarray(values).tolist()))
@@ -744,32 +720,18 @@ def _group_leakage_issues(
     protocol: str,
     protocols: Mapping[str, str] | None = None,
 ) -> list[SplitAuditIssue]:
-    rules = (
-        (
-            (protocols.get("test"), (("train", "test"), ("validation", "test"))),
-            (protocols.get("validation"), (("train", "validation"),)),
-        )
-        if protocols is not None
-        else (
-            (
-                protocol,
-                (("train", "validation"), ("train", "test"), ("validation", "test")),
-            ),
-        )
-    )
     issues: list[SplitAuditIssue] = []
-    for selected_protocol, pairs in rules:
-        if selected_protocol is None:
-            continue
+    groups_by_key: dict[str, dict[str, set[Any]]] = {}
+    for selected_protocol, pairs in _protocol_pairs(protocol, protocols):
         normalized = selected_protocol.strip().lower()
-        if normalized in {"trial", "trial-wise", "trialwise"}:
+        if normalized in _TRIAL_PROTOCOLS:
             if protocols is None:
                 continue
-            key, label = "trial", "trial"
+            key = "trial"
         elif normalized in {"subject", "subject-wise", "subjectwise"}:
-            key, label = "subject", "subject"
+            key = "subject"
         elif normalized in {"session", "session-wise", "sessionwise"}:
-            key, label = "session", "session"
+            key = "session"
         else:
             issues.append(
                 SplitAuditIssue(
@@ -782,7 +744,9 @@ def _group_leakage_issues(
                 )
             )
             continue
-        groups = _split_groups(dataset, key=key)
+        if key not in groups_by_key:
+            groups_by_key[key] = _split_groups(dataset, key=key)
+        groups = groups_by_key[key]
         for left_name, right_name in pairs:
             overlap = sorted(groups[left_name] & groups[right_name])
             if overlap:
@@ -791,7 +755,7 @@ def _group_leakage_issues(
                         dataset_name=dataset.get_name(),
                         severity="error",
                         message=(
-                            f"{label} groups overlap between {left_name} and "
+                            f"{key} groups overlap between {left_name} and "
                             f"{right_name}; this violates "
                             f"{selected_protocol} validation."
                         ),
@@ -801,71 +765,33 @@ def _group_leakage_issues(
     return issues
 
 
-def _split_groups(dataset: Dataset, *, key: str) -> dict[str, set[Any]]:
-    epoch_data = dataset.get_epoch_data()
-    result: dict[str, set[Any]] = {}
-    for split_name, mask in (
-        ("train", dataset.train_mask),
-        ("validation", dataset.val_mask),
-        ("test", dataset.test_mask),
-    ):
-        if key == "subject":
-            result[split_name] = {
-                int(value)
-                for value in np.asarray(
-                    epoch_data.get_subject_list_by_mask(mask),
-                ).tolist()
-            }
-        elif key == "session":
-            result[split_name] = _subject_session_keys(epoch_data, mask)
-        else:
-            result[split_name] = set(
-                np.asarray(epoch_data.get_trial_group_list())[mask].tolist()
-            )
-    return result
-
-
-def _indices_for_groups(
-    dataset: Dataset,
-    *,
-    groups: list[Any],
-    key: str,
-) -> list[int]:
-    epoch_data = dataset.get_epoch_data()
-    all_mask = np.ones_like(dataset.train_mask, dtype=bool)
+def _group_values(epoch_data: Any, mask: np.ndarray, key: str) -> Iterable[Any]:
     if key == "subject":
-        subject_values = np.asarray(epoch_data.get_subject_list_by_mask(all_mask))
-        subject_group_set = {int(group) for group in groups}
-        return [
-            int(idx)
-            for idx, value in enumerate(subject_values.tolist())
-            if int(value) in subject_group_set
-        ]
-
+        return (int(value) for value in epoch_data.get_subject_list_by_mask(mask))
     if key == "trial":
-        values = np.asarray(epoch_data.get_trial_group_list())
-        group_set = set(groups)
-        return [
-            int(idx) for idx, value in enumerate(values.tolist()) if value in group_set
-        ]
-
-    sessions = np.asarray(epoch_data.get_session_list_by_mask(all_mask))
-    subjects = np.asarray(epoch_data.get_subject_list_by_mask(all_mask))
-    session_group_set = set(groups)
-    return [
-        idx
-        for idx, (subject, session) in enumerate(zip(subjects, sessions, strict=True))
-        if (int(subject), int(session)) in session_group_set
-    ]
-
-
-def _subject_session_keys(epoch_data: Any, mask: np.ndarray) -> set[tuple[int, int]]:
-    """Session names identify sessions within a subject, not across people."""
-    return {
+        return np.asarray(epoch_data.get_trial_group_list())[mask].tolist()
+    # Session names identify sessions within a subject, not across people.
+    return (
         (int(subject), int(session))
         for subject, session in zip(
             epoch_data.get_subject_list_by_mask(mask),
             epoch_data.get_session_list_by_mask(mask),
             strict=True,
         )
+    )
+
+
+def _split_groups(dataset: Dataset, *, key: str) -> dict[str, set[Any]]:
+    epoch_data = dataset.get_epoch_data()
+    return {
+        role: set(_group_values(epoch_data, mask, key))
+        for role, mask in _partitions(dataset).items()
     }
+
+
+def _indices_for_groups(dataset: Dataset, *, groups: list[Any], key: str) -> list[int]:
+    values = _group_values(
+        dataset.get_epoch_data(), np.ones_like(dataset.train_mask, dtype=bool), key
+    )
+    selected = set(groups)
+    return [index for index, value in enumerate(values) if value in selected]

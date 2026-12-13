@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from enum import Enum
 from functools import partial
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 
+from XBrainLab.backend.splitting.allocation import generated_datasets
 from XBrainLab.backend.splitting.audit import (
-    audit_dataset_splits,
-    blocking_split_audit_issues,
+    audit_generated_splits,
     materialization_digest,
     split_preview_rows,
     split_protocols_for_config,
@@ -50,11 +49,6 @@ _MAX_FAILED_AUDIT_INDICES = 10
 _MAX_FAILED_DETAIL_ITEMS = 10
 
 
-class _DatasetReplacementMode(str, Enum):
-    CREATE = "create"
-    REPLACE_EXISTING = "replace_existing"
-
-
 @dataclass(frozen=True)
 class _SavedSplit:
     specification: DatasetSplitSpecification
@@ -65,6 +59,7 @@ class _SavedSplit:
 
 @dataclass(frozen=True)
 class _ActiveSplit:
+    protocol: str
     fingerprint: str
     epoch_revision: int
     dataset_identity: tuple[tuple[int, int, int, int, int, int], ...]
@@ -78,16 +73,18 @@ class PreparedDatasetSplitCandidate:
     candidate_id: str
     fingerprint: str
     epoch_revision: int
-    datasets: tuple[Any, ...]
-    generator: Any
     training_boundary: TrainingPipelineMutationBoundary | None
-    previous_publication: DatasetPublicationSnapshot | None
-    candidate_publication: DatasetPublicationSnapshot | None
+    previous_publication: DatasetPublicationSnapshot
+    candidate_publication: DatasetPublicationSnapshot
     previous_trainer_startup_snapshot: Any | None
     previous_active_split: _ActiveSplit | None
     protocol: str
     summary: dict[str, Any]
     already_committed: bool = False
+
+    @property
+    def datasets(self) -> tuple[Any, ...]:
+        return self.candidate_publication.datasets
 
 
 class DatasetGenerationCommandService:
@@ -150,7 +147,7 @@ class DatasetGenerationCommandService:
         if not isinstance(command, SaveDatasetSplitCommand):
             raise TypeError("Invalid command for configure_dataset_split")
         specification = self._specification_from_command(command)
-        specification.to_config()
+        config = specification.to_config()
         preview_summary = self._validated_preview_summary(
             command.preview_receipt,
             specification=specification,
@@ -158,29 +155,37 @@ class DatasetGenerationCommandService:
 
         epoch_revision = self._observe_epoch()
         datasets = list(getattr(self.study, "datasets", []) or [])
+        fingerprint = specification.fingerprint
         reuse_verified = self._active_matches(
-            fingerprint=specification.fingerprint,
+            fingerprint=fingerprint,
             epoch_revision=epoch_revision,
             datasets=datasets,
         )
-        self._saved_split = _SavedSplit(
-            specification=specification,
-            fingerprint=specification.fingerprint,
-            epoch_revision=epoch_revision,
-            preview_summary=deepcopy(preview_summary),
-        )
-        if not (
-            self._prepared_candidate is not None
-            and self._prepared_candidate.fingerprint == specification.fingerprint
-            and self._prepared_candidate.epoch_revision == epoch_revision
+        saved = _SavedSplit(specification, fingerprint, epoch_revision, preview_summary)
+        cached = self._prepared_candidate
+        if cached is not None and not self._candidate_matches_current_state(
+            cached, saved
         ):
-            self._prepared_candidate = None
+            cached = None
+        # A new review can describe different rows even when the split configuration
+        # is unchanged. Check before publishing it or retiring the prior decision.
+        if preview_summary:
+            if reuse_verified:
+                self._require_preview_evidence_matches(
+                    preview_summary, datasets, config
+                )
+            elif cached is not None:
+                self._require_preview_evidence_matches(
+                    preview_summary, cached.datasets, config
+                )
+        self._saved_split = saved
+        self._prepared_candidate = cached
         self._last_split_attempt = {}
         return (
             "Data splitting specification saved.",
             {
                 "split_specification": specification.to_payload(),
-                "split_specification_fingerprint": specification.fingerprint,
+                "split_specification_fingerprint": fingerprint,
                 "split_epoch_revision": epoch_revision,
                 "split_preview_summary": deepcopy(preview_summary),
                 "materialized": reuse_verified,
@@ -208,26 +213,21 @@ class DatasetGenerationCommandService:
             active = self._active_split
             if active is None:
                 raise RuntimeError("Verified dataset split cache is unavailable.")
+            publication = self._pipeline_transaction.capture_dataset_publication()
             return PreparedDatasetSplitCandidate(
                 candidate_id=(
                     f"active:{epoch_revision}:{saved.fingerprint}:{id(active)}"
                 ),
                 fingerprint=saved.fingerprint,
                 epoch_revision=epoch_revision,
-                datasets=tuple(datasets),
-                generator=getattr(self.study, "dataset_generator", None),
                 training_boundary=None,
-                previous_publication=(
-                    self._pipeline_transaction.capture_dataset_publication()
-                ),
-                candidate_publication=(
-                    self._pipeline_transaction.capture_dataset_publication()
-                ),
+                previous_publication=publication,
+                candidate_publication=publication,
                 previous_trainer_startup_snapshot=(
                     self._pipeline_transaction.capture_training_startup_snapshot()
                 ),
                 previous_active_split=active,
-                protocol=str(active.summary.get("protocol") or "trial-wise"),
+                protocol=active.protocol,
                 summary=deepcopy(active.summary),
                 already_committed=True,
             )
@@ -246,17 +246,11 @@ class DatasetGenerationCommandService:
             or previous_publication.dataset_generator is not None
             or previous_trainer_present
         )
-        replacement_mode = (
-            _DatasetReplacementMode.REPLACE_EXISTING
-            if replacement_required
-            else _DatasetReplacementMode.CREATE
-        )
-        candidate_publication: DatasetPublicationSnapshot | None = None
         self._materializing_key = (epoch_revision, saved.fingerprint)
         try:
             config = saved.specification.to_config()
             generator = self.study.get_datasets_generator(config)
-            datasets = self._prepare_datasets(generator)
+            datasets = generated_datasets(generator.generate())
             protocols = split_protocols_for_config(config)
             protocol = protocols["test"]
             self._require_preview_evidence_matches(
@@ -264,14 +258,7 @@ class DatasetGenerationCommandService:
                 datasets,
                 config,
             )
-            audit = audit_dataset_splits(
-                cast(list[Any], datasets),
-                protocol=protocol,
-                protocols=protocols,
-            )
-            blocking_issues = blocking_split_audit_issues(
-                audit, validation_enabled=bool(saved.specification.val_splitters)
-            )
+            audit, blocking_issues = audit_generated_splits(datasets, protocols)
             candidate_publication = replace(
                 previous_publication,
                 datasets=tuple(datasets),
@@ -280,25 +267,21 @@ class DatasetGenerationCommandService:
         except Exception as exc:
             self._raise_preserved_generation_error(
                 exc,
-                replacement_mode=replacement_mode,
                 replacement_required=replacement_required,
                 previous_trainer_present=previous_trainer_present,
             )
         finally:
             self._materializing_key = None
 
+        bounded_audit = self._bounded_audit(audit)
+        split_summary = self._build_split_summary(datasets, audit_payload=bounded_audit)
         if blocking_issues:
-            bounded_audit = self._bounded_audit(audit)
-            failed_split_summary = self._build_split_summary(
-                datasets,
-                audit_payload=bounded_audit,
-            )
             self._prepared_candidate = None
             self._last_split_attempt = {
                 "status": DatasetSplitLifecycle.FAILED.value,
                 "split_epoch_revision": epoch_revision,
                 "split_specification_fingerprint": saved.fingerprint,
-                "split_summary": deepcopy(failed_split_summary),
+                "split_summary": deepcopy(split_summary),
                 "audit": deepcopy(bounded_audit),
             }
             self._raise_preserved_generation_error(
@@ -311,8 +294,6 @@ class DatasetGenerationCommandService:
                     recoverable=True,
                     diagnostics={
                         "dataset_count": len(datasets),
-                        "replacement_mode": replacement_mode.value,
-                        "replacement_required": replacement_required,
                         "protocol": protocol,
                         "state_preserved": True,
                         "blocking_issue_kinds": sorted(
@@ -322,27 +303,19 @@ class DatasetGenerationCommandService:
                             },
                         ),
                         "split_audit": bounded_audit,
-                        "split_summary": failed_split_summary,
+                        "split_summary": split_summary,
                     },
                 ),
-                replacement_mode=replacement_mode,
                 replacement_required=replacement_required,
                 previous_trainer_present=previous_trainer_present,
             )
 
-        audit_payload = self._bounded_audit(audit)
-        split_summary = self._build_split_summary(
-            datasets,
-            audit_payload=audit_payload,
-        )
         candidate = PreparedDatasetSplitCandidate(
             candidate_id=(
                 f"candidate:{epoch_revision}:{saved.fingerprint}:{id(generator)}"
             ),
             fingerprint=saved.fingerprint,
             epoch_revision=epoch_revision,
-            datasets=tuple(datasets),
-            generator=generator,
             training_boundary=training_boundary,
             previous_publication=previous_publication,
             candidate_publication=candidate_publication,
@@ -384,12 +357,8 @@ class DatasetGenerationCommandService:
             )
         if (
             candidate is not self._prepared_candidate
-            or candidate.fingerprint != saved.fingerprint
-            or candidate.epoch_revision != epoch_revision
             or not self._candidate_matches_current_state(candidate, saved)
             or candidate.training_boundary is None
-            or candidate.previous_publication is None
-            or candidate.candidate_publication is None
         ):
             self._prepared_candidate = None
             raise PreconditionError(
@@ -420,7 +389,6 @@ class DatasetGenerationCommandService:
                 )
             self._raise_preserved_generation_error(
                 exc,
-                replacement_mode=_DatasetReplacementMode.REPLACE_EXISTING,
                 replacement_required=True,
                 previous_trainer_present=(
                     candidate.training_boundary.read_boundary.trainer_identity
@@ -428,11 +396,11 @@ class DatasetGenerationCommandService:
                 ),
             )
 
-        committed = list(candidate.datasets)
         self._active_split = _ActiveSplit(
+            protocol=candidate.protocol,
             fingerprint=saved.fingerprint,
             epoch_revision=epoch_revision,
-            dataset_identity=self._dataset_identity(committed),
+            dataset_identity=self._dataset_identity(candidate.datasets),
             summary=deepcopy(candidate.summary),
         )
         self._prepared_candidate = None
@@ -458,8 +426,6 @@ class DatasetGenerationCommandService:
         """Restore active data and history when admitted training cannot start."""
         if not isinstance(candidate, PreparedDatasetSplitCandidate):
             raise TypeError("candidate must be a PreparedDatasetSplitCandidate")
-        if candidate.previous_publication is None:
-            raise RuntimeError("Committed split candidate has no rollback publication.")
         self._pipeline_transaction.restore_training_startup_snapshot(
             candidate.previous_trainer_startup_snapshot,
         )
@@ -494,7 +460,6 @@ class DatasetGenerationCommandService:
         self,
         exc: Exception,
         *,
-        replacement_mode: _DatasetReplacementMode,
         replacement_required: bool,
         previous_trainer_present: bool,
     ) -> NoReturn:
@@ -506,7 +471,9 @@ class DatasetGenerationCommandService:
             diagnostics={
                 **mapped.diagnostics,
                 "state_preserved": True,
-                "replacement_mode": replacement_mode.value,
+                "replacement_mode": "replace_existing"
+                if replacement_required
+                else "create",
                 "replacement_required": replacement_required,
                 "previous_trainer_present": previous_trainer_present,
             },
@@ -533,13 +500,6 @@ class DatasetGenerationCommandService:
             "split_specification_fingerprint": candidate.fingerprint,
             "split_summary": deepcopy(candidate.summary),
         }
-
-    @staticmethod
-    def _prepare_datasets(generator: Any) -> list[Any]:
-        prepared = generator.generate()
-        if not isinstance(prepared, list):
-            raise RuntimeError("Dataset generator returned an invalid prepared result.")
-        return list(prepared)
 
     @staticmethod
     def _build_split_summary(
@@ -659,7 +619,8 @@ class DatasetGenerationCommandService:
                 "Dataset split preview receipt lacks a canonical materialization "
                 "digest. Review the split again."
             )
-        return receipt.summary_payload()
+        # Commands may carry mutable values even on a frozen row.
+        return deepcopy(receipt.summary_payload())
 
     def _observe_epoch(self) -> int:
         epoch = getattr(getattr(self.study, "data_manager", None), "epoch_data", None)
@@ -680,7 +641,7 @@ class DatasetGenerationCommandService:
 
     @staticmethod
     def _dataset_identity(
-        datasets: list[Any],
+        datasets: Sequence[Any],
     ) -> tuple[tuple[int, int, int, int, int, int], ...]:
         """Build a cheap token without invoking dataset or epoch accessors."""
         return tuple(
@@ -720,7 +681,6 @@ class DatasetGenerationCommandService:
             candidate.already_committed
             or candidate.fingerprint != saved.fingerprint
             or candidate.epoch_revision != saved.epoch_revision
-            or candidate.previous_publication is None
             or candidate.training_boundary is None
         ):
             return False
@@ -838,7 +798,7 @@ class DatasetGenerationCommandService:
     def _require_preview_evidence_matches(
         self,
         preview_summary: dict[str, Any],
-        datasets: list[Any],
+        datasets: Sequence[Any],
         config: DataSplittingConfig,
     ) -> None:
         expected_digest = preview_summary.get("materialization_digest")
@@ -855,8 +815,10 @@ class DatasetGenerationCommandService:
                     },
                 )
         expected_rows = preview_summary.get("rows")
-        if not expected_rows:
+        if not preview_summary:
             return
+        if not expected_rows:
+            raise PreconditionError("Dataset split preview has no reviewed rows.")
         actual_rows = split_preview_rows(
             datasets,
             test_rule=config.test_rule,

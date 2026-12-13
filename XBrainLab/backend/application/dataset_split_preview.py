@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, fields
 from threading import Lock
 from typing import Any
 
 import numpy as np
 
+from XBrainLab.backend.splitting.allocation import generated_datasets
 from XBrainLab.backend.splitting.audit import (
-    audit_dataset_splits,
-    blocking_split_audit_issues,
+    audit_generated_splits,
     materialization_digest,
     split_preview_rows,
     split_protocols_for_config,
@@ -185,6 +185,18 @@ class DatasetSplitPreviewRow:
     validation_missing_class_names: tuple[str, ...] = ()
     saliency_source: str = "unavailable"
 
+    def _to_payload(self) -> dict[str, Any]:
+        """Copy only the declared review fields, detaching both name lists."""
+        payload = {
+            field.name: getattr(self, field.name)
+            for field in fields(DatasetSplitPreviewRow)
+        }
+        payload["test_missing_class_names"] = list(self.test_missing_class_names)
+        payload["validation_missing_class_names"] = list(
+            self.validation_missing_class_names
+        )
+        return payload
+
     def __post_init__(self) -> None:
         name = str(self.name).strip()
         if not name:
@@ -194,6 +206,8 @@ class DatasetSplitPreviewRow:
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{field_name} must be a non-negative integer")
         object.__setattr__(self, "name", name)
+        for field in ("test_missing_class_names", "validation_missing_class_names"):
+            object.__setattr__(self, field, tuple(getattr(self, field)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,14 +230,7 @@ class DatasetSplitPreviewPublication:
             raise TypeError("request must be a DatasetSplitPreviewRequest")
         if self.generation != self.request.publication_generation:
             raise ValueError("preview generation must match its request")
-        if isinstance(self.epoch_token, bool) or not isinstance(self.epoch_token, int):
-            raise TypeError("epoch_token must be an integer")
-        if self.epoch_token < 1:
-            raise ValueError("epoch_token must be positive")
-        if not self.rows:
-            raise ValueError("A dataset split preview must contain at least one row")
-        if any(not isinstance(row, DatasetSplitPreviewRow) for row in self.rows):
-            raise TypeError("rows must contain DatasetSplitPreviewRow values")
+        _validate_epoch_token(self.epoch_token)
         _normalize_preview_totals(self)
         _validate_materialization_digest(self.materialization_digest)
 
@@ -268,46 +275,17 @@ class DatasetSplitPreviewReceipt:
         if not request_id:
             raise ValueError("request_id cannot be empty")
         _validate_generation(self.publication_generation)
-        if isinstance(self.epoch_token, bool) or not isinstance(self.epoch_token, int):
-            raise TypeError("epoch_token must be an integer")
-        if self.epoch_token < 1:
-            raise ValueError("epoch_token must be positive")
+        _validate_epoch_token(self.epoch_token)
         if not isinstance(self.specification, DatasetSplitSpecification):
             raise TypeError("specification must be DatasetSplitSpecification")
         if self.specification_fingerprint != self.specification.fingerprint:
             raise ValueError("specification_fingerprint does not match specification")
-        if not self.rows or any(
-            not isinstance(row, DatasetSplitPreviewRow) for row in self.rows
-        ):
-            raise TypeError("rows must contain DatasetSplitPreviewRow values")
         _normalize_preview_totals(self)
         _validate_materialization_digest(self.materialization_digest)
         object.__setattr__(self, "request_id", request_id)
 
     def summary_payload(self) -> dict[str, Any]:
         """Return JSON-safe aggregate counts plus detached per-dataset rows."""
-        rows = [
-            {
-                "name": row.name,
-                "train_count": row.train_count,
-                "validation_count": row.validation_count,
-                "test_count": row.test_count,
-                "test_scope_group_count": row.test_scope_group_count,
-                "test_selected_group_count": row.test_selected_group_count,
-                "test_requested_unit": row.test_requested_unit,
-                "test_requested_value": row.test_requested_value,
-                "validation_scope_group_count": row.validation_scope_group_count,
-                "validation_selected_group_count": row.validation_selected_group_count,
-                "validation_requested_unit": row.validation_requested_unit,
-                "validation_requested_value": row.validation_requested_value,
-                "test_missing_class_names": list(row.test_missing_class_names),
-                "validation_missing_class_names": list(
-                    row.validation_missing_class_names
-                ),
-                "saliency_source": row.saliency_source,
-            }
-            for row in self.rows
-        ]
         return {
             "dataset_count": self.total_count,
             "total_count": self.total_count,
@@ -317,12 +295,26 @@ class DatasetSplitPreviewReceipt:
             "test_count": self.test_count,
             "materialization_digest": self.materialization_digest,
             "split_seed": self.specification.seed,
-            "rows": rows,
+            "rows": [row._to_payload() for row in self.rows],
         }
 
 
-def _normalize_preview_totals(publication: Any) -> None:
-    rows = publication.rows
+def _validate_epoch_token(token: int) -> None:
+    if isinstance(token, bool) or not isinstance(token, int):
+        raise TypeError("epoch_token must be an integer")
+    if token < 1:
+        raise ValueError("epoch_token must be positive")
+
+
+def _normalize_preview_totals(
+    publication: DatasetSplitPreviewPublication | DatasetSplitPreviewReceipt,
+) -> None:
+    rows = tuple(publication.rows)
+    if not rows and isinstance(publication, DatasetSplitPreviewPublication):
+        raise ValueError("A dataset split preview must contain at least one row")
+    if not rows or any(not isinstance(row, DatasetSplitPreviewRow) for row in rows):
+        raise TypeError("rows must contain DatasetSplitPreviewRow values")
+    object.__setattr__(publication, "rows", rows)
     total_count = publication.total_count
     if total_count is None:
         total_count = len(rows)
@@ -336,18 +328,14 @@ def _normalize_preview_totals(publication: Any) -> None:
     if publication.truncated_count != expected_truncated:
         raise ValueError("truncated_count must equal total_count minus row count")
 
-    for field_name, row_field in (
-        ("train_count", "train_count"),
-        ("validation_count", "validation_count"),
-        ("test_count", "test_count"),
-    ):
+    for field_name in ("train_count", "validation_count", "test_count"):
         value = getattr(publication, field_name)
         if value is None:
             if expected_truncated:
                 raise ValueError(
                     f"{field_name} is required when preview rows are truncated"
                 )
-            value = sum(getattr(row, row_field) for row in rows)
+            value = sum(getattr(row, field_name) for row in rows)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{field_name} must be a non-negative integer")
         object.__setattr__(publication, field_name, value)
@@ -356,8 +344,24 @@ def _normalize_preview_totals(publication: Any) -> None:
 
 @dataclass(slots=True)
 class _ActivePreview:
+    request_id: str
     generator: Any
     cancelled: bool = False
+
+    def cancellation_error(self) -> PreconditionError:
+        return PreconditionError(
+            "Dataset split preview was cancelled.",
+            diagnostics={"request_id": self.request_id},
+        )
+
+    def checkpoint(self) -> None:
+        if self.cancelled:
+            raise self.cancellation_error()
+
+    def interrupt(self) -> None:
+        interrupt = getattr(self.generator, "set_interrupt", None)
+        if callable(interrupt):
+            interrupt()
 
 
 class DatasetSplitPreviewPublisher:
@@ -384,16 +388,13 @@ class DatasetSplitPreviewPublisher:
         """Publish detached split facts without transferring live Epochs."""
         if not isinstance(request, DatasetSplitContextRequest):
             raise TypeError("request must be a DatasetSplitContextRequest")
-        before = self._get_publication()
-        self._validate_generation(request.publication_generation, before)
+        self._validate_generation(
+            request.publication_generation, self._get_publication()
+        )
         epoch_data = self._dataset.get_epoch_data()
         context = self._copy_context(epoch_data)
         after = self._get_publication()
-        self._validate_stable_generation(
-            request.publication_generation,
-            before,
-            after,
-        )
+        self._validate_generation(request.publication_generation, after)
         return DatasetSplitContextPublication(
             request=request,
             generation=after.generation,
@@ -407,8 +408,9 @@ class DatasetSplitPreviewPublisher:
         """Generate temporary domain splits and publish detached count rows."""
         if not isinstance(request, DatasetSplitPreviewRequest):
             raise TypeError("request must be a DatasetSplitPreviewRequest")
-        before = self._get_publication()
-        self._validate_generation(request.publication_generation, before)
+        self._validate_generation(
+            request.publication_generation, self._get_publication()
+        )
         epoch_data = self._dataset.get_epoch_data()
         if epoch_data is None:
             raise PreconditionError(
@@ -422,44 +424,23 @@ class DatasetSplitPreviewPublisher:
                 f"Dataset split preview is infeasible: {exc}"
             ) from exc
         generator = self._generator_factory(config)
-        active = _ActivePreview(generator=generator)
+        active = _ActivePreview(request.request_id, generator)
         self._register(request.request_id, active)
         try:
             with self._generation_lock:
-                if active.cancelled:
-                    raise PreconditionError(
-                        "Dataset split preview was cancelled.",
-                        diagnostics={"request_id": request.request_id},
-                    )
+                active.checkpoint()
                 try:
                     generated = generator.generate()
                 except ValueError as exc:
                     if active.cancelled:
-                        raise PreconditionError(
-                            "Dataset split preview was cancelled.",
-                            diagnostics={"request_id": request.request_id},
-                        ) from exc
+                        raise active.cancellation_error() from exc
                     raise PreconditionError(
                         f"Dataset split preview is infeasible: {exc}"
                     ) from exc
-                datasets = (
-                    list(generated)
-                    if isinstance(generated, Sequence)
-                    else list(getattr(generator, "datasets", []) or [])
-                )
-                if active.cancelled:
-                    raise PreconditionError(
-                        "Dataset split preview was cancelled.",
-                        diagnostics={"request_id": request.request_id},
-                    )
-                protocols = split_protocols_for_config(config)
-                audit = audit_dataset_splits(
-                    datasets,
-                    protocol=protocols["test"],
-                    protocols=protocols,
-                )
-                blocking_issues = blocking_split_audit_issues(
-                    audit, validation_enabled=bool(request.specification.val_splitters)
+                datasets = generated_datasets(generated, preview_generator=generator)
+                active.checkpoint()
+                _, blocking_issues = audit_generated_splits(
+                    datasets, split_protocols_for_config(config)
                 )
                 if blocking_issues:
                     raise PreconditionError(
@@ -471,60 +452,23 @@ class DatasetSplitPreviewPublisher:
                     test_rule=config.test_rule,
                     validation_rule=config.validation_rule,
                 )
-                detached_rows = [
-                    DatasetSplitPreviewRow(
-                        **{
-                            **row,
-                            "test_missing_class_names": tuple(
-                                row["test_missing_class_names"]
-                            ),
-                            "validation_missing_class_names": tuple(
-                                row["validation_missing_class_names"]
-                            ),
-                        }
-                    )
-                    for row in row_payloads
-                ]
-                rows = tuple(detached_rows)
-                total_count = len(detached_rows)
-                train_count = sum(row.train_count for row in detached_rows)
-                validation_count = sum(row.validation_count for row in detached_rows)
-                test_count = sum(row.test_count for row in detached_rows)
+                rows = tuple(DatasetSplitPreviewRow(**row) for row in row_payloads)
                 digest = materialization_digest(datasets)
-                if active.cancelled:
-                    raise PreconditionError(
-                        "Dataset split preview was cancelled.",
-                        diagnostics={"request_id": request.request_id},
-                    )
+                active.checkpoint()
             after = self._get_publication()
-            self._validate_stable_generation(
-                request.publication_generation,
-                before,
-                after,
-            )
+            self._validate_generation(request.publication_generation, after)
             if not self._claim_preview_completion(request.request_id, active):
-                raise PreconditionError(
-                    "Dataset split preview was cancelled.",
-                    diagnostics={"request_id": request.request_id},
-                )
+                raise active.cancellation_error()
             return DatasetSplitPreviewPublication(
                 request=request,
                 generation=after.generation,
                 epoch_token=id(epoch_data),
                 rows=rows,
-                total_count=total_count,
-                truncated_count=total_count - len(rows),
-                train_count=train_count,
-                validation_count=validation_count,
-                test_count=test_count,
                 materialization_digest=digest,
             )
         except KeyboardInterrupt as exc:
             if active.cancelled:
-                raise PreconditionError(
-                    "Dataset split preview was cancelled.",
-                    diagnostics={"request_id": request.request_id},
-                ) from exc
+                raise active.cancellation_error() from exc
             raise
         finally:
             self._unregister(request.request_id, active)
@@ -539,10 +483,7 @@ class DatasetSplitPreviewPublisher:
             if active is None:
                 return False
             active.cancelled = True
-            generator = active.generator
-        interrupt = getattr(generator, "set_interrupt", None)
-        if callable(interrupt):
-            interrupt()
+        active.interrupt()
         return True
 
     def cancel_all(self) -> int:
@@ -552,9 +493,7 @@ class DatasetSplitPreviewPublisher:
             for active in active_items:
                 active.cancelled = True
         for active in active_items:
-            interrupt = getattr(active.generator, "set_interrupt", None)
-            if callable(interrupt):
-                interrupt()
+            active.interrupt()
         return len(active_items)
 
     def _register(self, request_id: str, active: _ActivePreview) -> None:
@@ -620,24 +559,6 @@ class DatasetSplitPreviewPublisher:
                 diagnostics={
                     "requested_generation": requested_generation,
                     "current_generation": publication.generation,
-                },
-            )
-
-    @classmethod
-    def _validate_stable_generation(
-        cls,
-        requested_generation: int,
-        before: ApplicationViewPublication,
-        after: ApplicationViewPublication,
-    ) -> None:
-        cls._validate_generation(requested_generation, after)
-        if after.generation != before.generation:
-            raise PreconditionError(
-                "The application data changed while dataset splitting was prepared.",
-                diagnostics={
-                    "requested_generation": requested_generation,
-                    "before_generation": before.generation,
-                    "after_generation": after.generation,
                 },
             )
 

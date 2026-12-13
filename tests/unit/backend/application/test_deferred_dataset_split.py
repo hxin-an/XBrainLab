@@ -740,8 +740,10 @@ def test_training_blocks_tampered_preview_coverage_evidence_even_when_digest_mat
             specification=specification,
         )
     )
+    mutable_value = []
     tampered_row = replace(
         preview.receipt.rows[0],
+        test_requested_value=mutable_value,
         test_selected_group_count=preview.receipt.rows[0].test_selected_group_count + 1,
         test_missing_class_names=("Left",),
         saliency_source="unavailable",
@@ -752,6 +754,9 @@ def test_training_blocks_tampered_preview_coverage_evidence_even_when_digest_mat
     )
     saved = _save_split(service, specification, generation, receipt=tampered_receipt)
     assert saved.ok is True
+    mutable_value.append("changed after save")
+    snapshot = service.dataset_generation.dataset_split_state([])
+    assert snapshot.split_preview_summary["rows"][0]["test_requested_value"] == []
     _configure_training(service)
     service.training.start_training = MagicMock(
         side_effect=lambda **_kwargs: _publish_training_identity(service)
@@ -763,6 +768,66 @@ def test_training_blocks_tampered_preview_coverage_evidence_even_when_digest_mat
     assert trained.ok is False
     assert "reviewed preview" in trained.message
     assert service.study.datasets == []
+
+
+@pytest.mark.parametrize(
+    "pending", [False, True], ids=["active", "awaiting-confirmation"]
+)
+def test_resaving_same_split_checks_preview_against_reusable_masks(
+    service_factory, monkeypatch, pending
+):
+    service, _ = service_factory(_split_matrix_epoch_data())
+    spec = _cross_validation_specification(
+        train_type=TrainingType.FULL,
+        test_type=SplitByType.SUBJECT,
+        validation_type=ValSplitByType.TRIAL,
+    )
+
+    def preview():
+        generation = service.get_view_publication().generation
+        return service.get_dataset_split_preview(
+            DatasetSplitPreviewRequest(
+                request_id=f"review-{generation}",
+                publication_generation=generation,
+                specification=spec,
+            )
+        ).receipt
+
+    original = preview()
+    assert _save_split(service, spec, original.publication_generation, original).ok
+    _configure_training(service)
+    service.training.start_training = MagicMock(
+        side_effect=lambda **_kwargs: _publish_training_identity(service)
+    )
+    if pending:
+        monkeypatch.setattr(
+            "XBrainLab.backend.application.training_service.check_training_resource_preflight",
+            lambda *_args: ResourcePreflightResult(
+                issues=(), warnings=("Confirm",), diagnostics={"risk_level": "warning"}
+            ),
+        )
+    else:
+        _allow_training_resources(monkeypatch)
+    first = service.execute(TrainCommand(confirmed=True))
+    if pending:
+        assert first.error_type.value == "confirmation_required"
+    else:
+        assert first.ok, first.message
+    reusable = service.dataset_generation.prepare_saved_split_candidate().datasets
+    current = preview()
+    row, *others = current.rows
+    forged = replace(
+        current, rows=(replace(row, test_selected_group_count=99), *others)
+    )
+    rejected = _save_split(service, spec, current.publication_generation, forged)
+    assert rejected.failed
+    assert "reviewed preview" in rejected.message
+    assert rejected.state.dataset.split_preview_summary == original.summary_payload()
+    reviewed = preview()
+    assert _save_split(service, spec, reviewed.publication_generation, reviewed).ok
+    reused = service.dataset_generation.prepare_saved_split_candidate()
+    assert reused.datasets[0] is reusable[0]
+    assert reused.protocol == "subject-wise"
 
 
 def test_preview_receipt_aggregate_evidence_rejects_tampering_after_many_rows(
@@ -929,7 +994,9 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
         )
 
     monkeypatch.setattr(split_service, "materialization_digest", unexpected_digest)
-    real_audit = split_service.audit_dataset_splits
+    from XBrainLab.backend.splitting import audit
+
+    real_audit = audit.audit_dataset_splits
     audit_calls = 0
 
     def counting_audit(*args, **kwargs):
@@ -937,7 +1004,7 @@ def test_train_materializes_once_and_state_reads_skip_epoch_payload(
         audit_calls += 1
         return real_audit(*args, **kwargs)
 
-    monkeypatch.setattr(split_service, "audit_dataset_splits", counting_audit)
+    monkeypatch.setattr(audit, "audit_dataset_splits", counting_audit)
     _allow_training_resources(monkeypatch)
 
     first = service.execute(TrainCommand(confirmed=True))
@@ -1183,7 +1250,7 @@ def test_train_failure_result_and_state_share_bounded_audit_and_preserve_old_sta
         to_dict=full_serializer,
     )
     monkeypatch.setattr(
-        "XBrainLab.backend.application.dataset_generation_service.audit_dataset_splits",
+        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
         lambda *_args, **_kwargs: audit,
     )
 

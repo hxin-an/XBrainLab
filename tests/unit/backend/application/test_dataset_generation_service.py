@@ -195,6 +195,21 @@ def _save_and_prepare(
     return saved, prepared
 
 
+@pytest.mark.parametrize("result", [None, ()])
+def test_train_rejects_non_list_generation_even_with_stored_datasets(
+    monkeypatch, result
+):
+    service, study, _ = _service()
+    previous = study.datasets
+    generator = SimpleNamespace(generate=lambda: result, datasets=[object()])
+    monkeypatch.setattr(study, "get_datasets_generator", lambda config: generator)
+    service.handle_save_dataset_split(SaveDatasetSplitCommand())
+    with pytest.raises(ApplicationError, match="invalid prepared result"):
+        service.prepare_saved_split_candidate()
+    assert study.datasets is previous
+    assert study.dataset_generator is None
+
+
 def test_dataset_generation_service_builds_config_audits_and_summarizes() -> None:
     service, study, training = _service()
     training.next_datasets = [
@@ -436,7 +451,7 @@ def test_failed_split_audit_snapshot_diagnostics_are_bounded(
         to_dict=lambda: {"ok": False, "dataset_count": 1, "issues": []},
     )
     monkeypatch.setattr(
-        "XBrainLab.backend.application.dataset_generation_service.audit_dataset_splits",
+        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
         lambda *_args, **_kwargs: audit,
     )
 

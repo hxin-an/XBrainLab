@@ -568,12 +568,7 @@ def test_impossible_train_class_capacity_does_not_repeat_validation_search(
     validation_attempts = 0
     # Existing ordinary allocation retries have a bounded number of starts.
     # A provably impossible class capacity must not multiply that work again.
-    ordinary_attempts = len(
-        generator._selection_offsets(
-            specification.test_splitter_list[0],
-            np.ones(epochs.get_data_length(), dtype=bool),
-        )
-    )
+    ordinary_attempts = 32
 
     def count_validation_attempts(scope, test_mask):
         nonlocal validation_attempts

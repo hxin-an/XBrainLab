@@ -110,7 +110,7 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
         return_value=replacement_generator,
     )
     monkeypatch.setattr(
-        "XBrainLab.backend.application.dataset_generation_service.audit_dataset_splits",
+        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
         lambda *_args, **_kwargs: SimpleNamespace(
             ok=True,
             dataset_count=1,
@@ -227,7 +227,7 @@ def test_training_split_preparation_rolls_back_stale_apply(monkeypatch):
     generator.generate.side_effect = prepare_after_new_trainer_started
     service.study.get_datasets_generator = MagicMock(return_value=generator)
     monkeypatch.setattr(
-        "XBrainLab.backend.application.dataset_generation_service.audit_dataset_splits",
+        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
         lambda *_args, **_kwargs: SimpleNamespace(
             ok=True,
             dataset_count=1,
