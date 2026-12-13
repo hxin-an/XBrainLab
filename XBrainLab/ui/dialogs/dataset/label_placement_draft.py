@@ -12,6 +12,11 @@ from XBrainLab.backend.load_data.choices import (
 )
 from XBrainLab.backend.load_data.pairing import reviewed_target_paths
 
+_REVIEW_FIELDS = CARRIER_CHOICE_FIELDS | {
+    "target_event_codes": "selected_target_event_codes",
+    "target_files": "selected_target_files",
+}
+
 
 @dataclass
 class CarrierPlacementDraft:
@@ -31,11 +36,7 @@ class CarrierPlacementDraft:
         recording_keys: dict[str, str],
     ) -> CarrierPlacementDraft:
         reviewed = dict(original)
-        fields = CARRIER_CHOICE_FIELDS | {
-            "target_event_codes": "selected_target_event_codes",
-            "target_files": "selected_target_files",
-        }
-        for key, field in fields.items():
+        for key, field in _REVIEW_FIELDS.items():
             if key in saved:
                 reviewed[field] = saved[key]
         target = str(reviewed.get("selected_target_file") or suggested_target).strip()
@@ -114,6 +115,11 @@ class CarrierPlacementDraft:
             or defaults
         )
 
+    def _original_value(self, key: str) -> str:
+        if key == "target_file":
+            return self.suggested_target
+        return str(self.original.get(CARRIER_CHOICE_FIELDS[key]) or "").strip()
+
     def edited_choices(
         self,
         rule: dict[str, str],
@@ -137,28 +143,24 @@ class CarrierPlacementDraft:
         )
         if target_codes and current["anchor"] not in target_codes:
             current["anchor"] = target_codes[0]
-        baseline = {
-            key: str(self.original.get(CARRIER_CHOICE_FIELDS[key]) or "").strip()
-            for key in current
-        }
-        baseline["target_file"] = self.suggested_target
         changed: dict[str, Any] = {
             key: value
             for key, value in current.items()
-            if value and value != baseline[key]
+            if value and value != self._original_value(key)
         }
         if decisions:
             changed["value_decisions"] = decisions
         if (
             placement == "time_field"
             and time_model
-            and time_model != str(self.original.get("time_model") or "").strip()
+            and time_model != self._original_value("time_model")
         ):
             changed["time_model"] = time_model
-        original_codes = carrier_targets(
-            self.original.get("selected_target_event_codes")
-        )
-        if target_codes and (changed or target_codes != original_codes):
+        if target_codes and (
+            changed
+            or target_codes
+            != carrier_targets(self.original.get("selected_target_event_codes"))
+        ):
             changed["target_event_codes"] = target_codes
         if changed:
             # A changed rule must replay on its own. Persist a target override

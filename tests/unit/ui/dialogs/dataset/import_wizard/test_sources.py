@@ -803,6 +803,9 @@ def test_skip_labels_only_rechecks_new_label_edits(
             "bids": {"is_bids": True},
             "eeg_files": ["/tmp/source/sub-01_task-mi_eeg.vhdr"],
         },
+        preview={
+            "metadata_preview": [_metadata("sub-01_task-mi_eeg.vhdr", subject="01")]
+        },
         validation_decision=_single_issue("blocked", target, "Needs review."),
         choices={"skip_labels": True} if already_skipped else {},
     )
@@ -813,8 +816,11 @@ def test_skip_labels_only_rechecks_new_label_edits(
     else:
         dialog.skip_labels_btn.click()
     assert dialog.get_result()["choices"]["skip_labels"] is True
-    assert dialog._edited_choices_can_resolve_blocker() is can_recheck
+    assert dialog.can_submit_for_backend_review() is can_recheck
     assert dialog.decision == "blocked"
+    assert dialog.get_result()["confirmed"] is can_recheck
+    # A missing recording identity still blocks an otherwise eligible recheck.
+    dialog.file_tree.topLevelItem(0).setText(1, "")
     assert not dialog.get_result()["confirmed"]
     if already_skipped:
         dialog.back_button.click()

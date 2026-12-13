@@ -329,7 +329,7 @@ class SuggestedLabelWizardDriver:
             if not modal.apply_button.isEnabled():
                 self._fail(
                     "Confirm and Import is disabled for suggested defaults: "
-                    f"facts={modal._submission_facts()!r}; "
+                    f"submission={modal._review_render().submission!r}; "
                     f"choices={modal.get_result().get('choices')!r}; "
                     f"placement={modal._review_label_placement_text()!r}",
                     modal,

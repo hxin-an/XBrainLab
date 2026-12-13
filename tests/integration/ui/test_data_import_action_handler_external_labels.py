@@ -193,7 +193,7 @@ class _WizardDriver:
             "action_items"
         ), modal.validation_decision
         assert modal.apply_button.isVisibleTo(modal)
-        assert modal.apply_button.isEnabled(), modal._submission_facts()
+        assert modal.apply_button.isEnabled(), modal._review_render().submission
         return True
 
     def start(self, advance: Callable[[DataInterpretationPreviewDialog], None]) -> None:

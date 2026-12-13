@@ -109,6 +109,9 @@ class DataInterpretationPreviewDialog(
     ):
         self.scan_result = dict(scan_result or {})
         self.preview = dict(preview or {})
+        self._recipe_remaps = self._replacement_options(
+            self.preview.get("recipe_reload_summary")
+        )
         self._recording_keys = file_choice_keys(self._selected_eeg_paths())
         self.validation_decision = dict(validation_decision or {})
         self._validation_review = adapt_serialized_validation_decision(
@@ -256,7 +259,7 @@ class DataInterpretationPreviewDialog(
 
         self.apply_button = QPushButton(
             "Apply Remap"
-            if self.decision == "blocked" and self._has_remap_options()
+            if self.decision == "blocked" and self._recipe_remaps
             else "Confirm and Import"
         )
         self.apply_button.setObjectName("DataImportConfirmButton")
@@ -2047,11 +2050,6 @@ class DataInterpretationPreviewDialog(
                 choices[saved] = str(value)
         return choices
 
-    def _has_remap_options(self) -> bool:
-        return bool(self._recipe_remap_options("eeg_file")) or (
-            bool(self._recipe_remap_options("label_carrier"))
-        )
-
     def _event_value_decisions_ready_for_recheck(self) -> bool:
         editor = self.event_value_editor
         return bool(editor is not None and editor.is_complete() and editor.has_edits())
@@ -2060,11 +2058,14 @@ class DataInterpretationPreviewDialog(
         """Return whether visible edits cover every current actionable review item."""
         review = self._validation_review
         actionable_targets = {item.target_step for item in review.actionable_items}
-        return bool(
-            review.is_valid
-            and actionable_targets
-            and actionable_targets.issubset(self._edited_action_targets())
-            and not self._has_unresolved_required_decisions()
+        if not review.is_valid or not actionable_targets:
+            return False
+        choices = self._edited_choices()
+        if not actionable_targets.issubset(self._edited_action_targets(choices)):
+            return False
+        selection = choices.get("internal_event_selection")
+        return not self._has_unresolved_required_decisions(
+            self._label_placement_needs_review(selection=selection)
         )
 
     def _event_value_carrier_plans(self) -> list[dict[str, Any]]:
@@ -2133,12 +2134,18 @@ class DataInterpretationPreviewDialog(
         self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
         self._refresh_review_import_summary()
 
-    def _recipe_remap_options(self, kind: str) -> list[dict[str, Any]]:
-        summary = self.preview.get("recipe_reload_summary")
+    @staticmethod
+    def _replacement_options(summary: Any) -> dict[str, list[dict[str, Any]]]:
+        """Bind the selectors and their required counts to the same reviewed options."""
         if not isinstance(summary, dict):
-            return []
-        options = summary.get(f"{kind}_remap_options") or []
-        return [item for item in options if isinstance(item, dict)]
+            return {}
+        result = {}
+        for kind in ("eeg_file", "label_carrier"):
+            options = summary.get(f"{kind}_remap_options") or []
+            rows = [item for item in options if isinstance(item, dict)]
+            if rows:
+                result[kind] = rows
+        return result
 
     @staticmethod
     def _label_choice_display(value: str) -> str:

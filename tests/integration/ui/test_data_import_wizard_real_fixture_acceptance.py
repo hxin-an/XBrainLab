@@ -506,7 +506,7 @@ def _drive_review(
 ) -> None:
     if driver.expect_blocked:
         assert not modal.apply_button.isEnabled(), (
-            f"Blocked BIDS review enabled Apply: facts={modal._submission_facts()!r}, "
+            f"Blocked BIDS review enabled Apply: submission={modal._review_render().submission!r}, "
             f"choices={modal._edited_choices()!r}, actions={modal.preview.get('action_items')!r}"
         )
         driver.blocked_reasons = [
@@ -544,7 +544,7 @@ def _drive_review(
         return
 
     assert modal.apply_button.isEnabled(), (
-        f"Reviewed import disabled Apply: facts={modal._submission_facts()!r}, "
+        f"Reviewed import disabled Apply: submission={modal._review_render().submission!r}, "
         f"decision={modal.validation_decision!r}"
     )
     if driver.fresh_review_count:

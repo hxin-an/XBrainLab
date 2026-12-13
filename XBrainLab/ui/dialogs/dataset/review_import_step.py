@@ -240,7 +240,7 @@ class ReviewImportStepMixin(WizardStepHost):
             recipe_status = "Will save"
             recipe_summary = "After successful import"
             recipe_action = "Cancel save"
-        elif self._has_loaded_import_recipe() and not self._has_remap_options():
+        elif self._has_loaded_import_recipe() and not self._recipe_remaps:
             recipe_status = "Loaded"
             recipe_summary = "Saved settings applied"
             recipe_action = "Save recipe"
@@ -568,14 +568,27 @@ class ReviewImportStepMixin(WizardStepHost):
         ):
             pairing = self._loaded_label_pairing_result()
         edited: set[str] = set()
-        if review.is_valid and review.decision == "blocked":
+        blocked = review.is_valid and review.decision == "blocked"
+        if blocked:
             if choices is None:
                 choices = self._edited_choices()
             edited = self._edited_action_targets(choices)
         selection = choices.get("internal_event_selection") if choices else None
         needs_review = self._label_placement_needs_review(pairing, selection)
         complete, resolved = self._remap_progress()
-        facts = self._submission_facts(needs_review, edited, complete)
+        blockers = review.blocking_action_targets if blocked else frozenset()
+        facts = SubmissionFacts(
+            validation=review,
+            resource_blocked=self._resource_check_blocks_import(),
+            has_unresolved_required_decisions=self._has_unresolved_required_decisions(
+                needs_review
+            ),
+            has_complete_remap_choices=complete,
+            event_values_ready_for_recheck=blocked
+            and self._event_value_decisions_ready_for_recheck(),
+            interpretation_choices_ready_for_recheck=bool(blockers)
+            and blockers <= edited,
+        )
         submission = project_submission(facts)
         if submission.recheck_kind:
             resolved.update(edited)
@@ -593,7 +606,7 @@ class ReviewImportStepMixin(WizardStepHost):
                 ("Load Labels", "Match Labels"),
             ),
         ):
-            count = len(self._recipe_remap_options(kind))
+            count = len(self._recipe_remaps.get(kind, ()))
             if count:
                 filled = len(self._remap_choices(widgets))
                 required += count
@@ -602,40 +615,7 @@ class ReviewImportStepMixin(WizardStepHost):
                     resolved.update(targets)
         return required > 0 and selected == required, resolved
 
-    def _submission_facts(
-        self,
-        needs_review: bool | None = None,
-        edited: set[str] | None = None,
-        complete_remap: bool | None = None,
-    ) -> SubmissionFacts:
-        if complete_remap is None:
-            complete_remap, _ = self._remap_progress()
-        return SubmissionFacts(
-            validation=self._validation_review,
-            resource_blocked=self._resource_check_blocks_import(),
-            has_unresolved_required_decisions=self._has_unresolved_required_decisions(
-                needs_review
-            ),
-            has_complete_remap_choices=complete_remap,
-            event_values_ready_for_recheck=self._event_value_decisions_ready_for_recheck(),
-            interpretation_choices_ready_for_recheck=self._edited_choices_can_resolve_blocker(
-                edited
-            ),
-        )
-
-    def _edited_choices_can_resolve_blocker(
-        self, edited: set[str] | None = None
-    ) -> bool:
-        review = self._validation_review
-        blockers = review.blocking_action_targets
-        if not review.is_valid or not blockers:
-            return False
-        return blockers.issubset(
-            edited if edited is not None else self._edited_action_targets()
-        )
-
-    def _edited_action_targets(self, edits: dict[str, Any] | None = None) -> set[str]:
-        choices = self._edited_choices() if edits is None else edits
+    def _edited_action_targets(self, choices: dict[str, Any]) -> set[str]:
         edited_targets: set[str] = set()
         if (
             self._is_bids_source()
@@ -1019,12 +999,12 @@ class ReviewImportStepMixin(WizardStepHost):
         groups = (
             (
                 "EEG",
-                self._recipe_remap_options("eeg_file"),
+                self._recipe_remaps.get("eeg_file", []),
                 self._eeg_file_remap_widgets,
             ),
             (
                 "label",
-                self._recipe_remap_options("label_carrier"),
+                self._recipe_remaps.get("label_carrier", []),
                 self._label_carrier_remap_widgets,
             ),
         )
@@ -1141,23 +1121,17 @@ class ReviewImportStepMixin(WizardStepHost):
         ]
 
     def _confirmation_text(self) -> str:
-        if self.decision == "blocked":
-            has_eeg_remap = bool(self._recipe_remap_options("eeg_file"))
-            has_label_remap = bool(self._recipe_remap_options("label_carrier"))
-            if has_eeg_remap and has_label_remap:
-                return (
-                    "Choose replacement EEG files and label/event carriers, then "
-                    "apply the remap to recheck this saved recipe."
-                )
-            if has_eeg_remap:
-                return (
-                    "Choose a replacement EEG file, then apply the remap "
-                    "to recheck this saved recipe."
-                )
-            if has_label_remap:
-                return (
-                    "Choose a replacement label/event carrier, then apply the remap "
-                    "to recheck this saved recipe."
-                )
+        if self.decision != "blocked" or not self._recipe_remaps:
             return ""
-        return ""
+        if len(self._recipe_remaps) == 2:
+            return (
+                "Choose replacement EEG files and label/event carriers, then "
+                "apply the remap to recheck this saved recipe."
+            )
+        target = (
+            "EEG file" if "eeg_file" in self._recipe_remaps else "label/event carrier"
+        )
+        return (
+            f"Choose a replacement {target}, then apply the remap "
+            "to recheck this saved recipe."
+        )
