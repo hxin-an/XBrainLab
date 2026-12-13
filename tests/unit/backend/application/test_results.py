@@ -316,3 +316,46 @@ def test_exception_mapping_rejects_hostile_message_properties_and_string_protoco
     assert mapped.error_type is ErrorType.INTERNAL
     assert mapped.recoverable is False
     assert mapped.message == "An unexpected application error occurred."
+
+
+def test_diagnostics_never_invoke_untrusted_type_protocols() -> None:
+    class UnsafeType(type):
+        def __hash__(cls):
+            raise AssertionError("hashing an untrusted type executes user code")
+
+        def __eq__(cls, other):
+            raise AssertionError("comparing an untrusted type executes user code")
+
+    class Opaque(metaclass=UnsafeType):
+        pass
+
+    result = CommandResult.success_result(
+        command_name="query_state",
+        message="ready",
+        state={"unknown": Opaque()},
+        changed_state=ChangedState(),
+        diagnostics={"count": 2, "nested": [Opaque()], Opaque(): "unknown"},
+    )
+
+    assert result.state == {}
+    assert result.diagnostics == {"count": 2}
+
+
+def test_snapshot_serialization_marks_cycles_without_dropping_repeated_values() -> None:
+    import numpy as np
+
+    from XBrainLab.backend.application.state import ApplicationStateSnapshot
+
+    recursive = np.empty(1, dtype=object)
+    recursive[0] = recursive
+    shared = {"channels": ("A", "B")}
+    state = ApplicationStateSnapshot.empty()
+    state.raw.diagnostics.update(first=shared, second=shared, recursive=recursive)
+
+    diagnostics = state.to_dict()["raw"]["diagnostics"]
+
+    assert diagnostics == {
+        "first": {"channels": ["A", "B"]},
+        "second": {"channels": ["A", "B"]},
+        "recursive": [{"object_type": "ndarray", "repr": "<recursive>"}],
+    }

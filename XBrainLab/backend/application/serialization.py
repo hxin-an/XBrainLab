@@ -27,39 +27,27 @@ def serialize_json_value(value: Any, *, _seen: set[int] | None = None) -> Any:
     if identity in seen:
         return {"object_type": type(value).__name__, "repr": "<recursive>"}
 
-    if is_dataclass(value) and not isinstance(value, type):
-        seen.add(identity)
-        try:
+    seen.add(identity)
+    try:
+        if is_dataclass(value) and not isinstance(value, type):
             return {
                 item.name: serialize_json_value(getattr(value, item.name), _seen=seen)
                 for item in fields(value)
             }
-        finally:
-            seen.remove(identity)
-    if isinstance(value, dict):
-        seen.add(identity)
-        try:
+        if isinstance(value, dict):
             return {
                 str(key): serialize_json_value(item, _seen=seen)
                 for key, item in value.items()
             }
-        finally:
-            seen.remove(identity)
-    if isinstance(value, (list, tuple, set, frozenset)):
-        seen.add(identity)
-        try:
+        if isinstance(value, (list, tuple, set, frozenset)):
             return [serialize_json_value(item, _seen=seen) for item in value]
-        finally:
-            seen.remove(identity)
-
-    module_name = type(value).__module__
-    if module_name.startswith("numpy"):
-        tolist = getattr(value, "tolist", None)
-        if callable(tolist):
-            return serialize_json_value(tolist(), _seen=seen)
-        item = getattr(value, "item", None)
-        if callable(item):
-            return serialize_json_value(item(), _seen=seen)
+        if type(value).__module__.startswith("numpy"):
+            for method in ("tolist", "item"):
+                convert = getattr(value, method, None)
+                if callable(convert):
+                    return serialize_json_value(convert(), _seen=seen)
+    finally:
+        seen.remove(identity)
 
     return {
         "object_type": type(value).__name__,
