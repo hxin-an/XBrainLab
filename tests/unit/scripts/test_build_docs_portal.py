@@ -33,7 +33,7 @@ def _write_site(
     )
     homepage_lines = [
         "<!doctype html>",
-        '<link rel="stylesheet" href="assets/stylesheets/main.test.min.css">',
+        '<link rel="stylesheet" href="assets/stylesheets/main.test.min.css" />',
         '<script src="assets/javascripts/bundle.test.min.js"></script>',
         f'<a href="{homepage_link}">{marker}</a>',
     ]
@@ -80,6 +80,7 @@ def test_assemble_portal_keeps_developer_root_and_isolates_user_assets(
     assert not (output / "guide/404.html").exists()
     assert not (output / "stale.txt").exists()
     assert validation.html_pages == 3
+    assert validation.local_references == 7
     assert validation.search_documents == 2
 
 
