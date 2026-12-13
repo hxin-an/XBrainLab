@@ -26,11 +26,6 @@ from .lifecycle import SaliencyDelivery
 from .lifecycle import (
     SaliencyTerminalDeliveryState as PostTrainingSaliencyTerminalDeliveryState,
 )
-from .saliency_update import (
-    IncompleteSaliencyUpdateError,
-    SaliencyUpdatePlan,
-    publish_prepared_saliency_updates,
-)
 from .state import (
     PostTrainingSaliencyPhase,
     PostTrainingSaliencyScheduleDisposition,
@@ -52,6 +47,7 @@ if TYPE_CHECKING:
     from .model_holder import ModelHolder
     from .option import TrainingOption
     from .record.train import TrainRecord
+    from .saliency_update import SaliencyUpdatePlan
     from .trainer import Trainer
     from .training_plan import TrainingPlanHolder
 
@@ -783,13 +779,15 @@ class TrainingManager:
                 lease = self._begin_training_operation_locked()
                 holders = tuple(trainer.get_training_plan_holders())
 
+            from . import saliency_update  # noqa: PLC0415
+
             updates = [holder.prepare_saliency_update(params) for holder in holders]
             self._require_finished_selection(
                 trainer, [update.plan for update in updates]
             )
             with self._training_pipeline_lock:
                 self._require_operation_current_locked(lease, StaleSaliencyUpdateError)
-                publish_prepared_saliency_updates(
+                saliency_update.publish_prepared_saliency_updates(
                     updates,
                     manager_params=params,
                     publish_manager_params=self._publish_saliency_params,
@@ -1052,6 +1050,8 @@ class TrainingManager:
         sequence = request.generation
         terminal_status: PostTrainingSaliencyStatus | None = None
         try:
+            from . import saliency_update  # noqa: PLC0415
+
             request.target.wait_for_command_completion()
             with self._saliency_job_lock:
                 if not self._saliency_job_is_current_locked(request):
@@ -1076,13 +1076,13 @@ class TrainingManager:
                 if not self._saliency_job_is_current_locked(request):
                     return
                 try:
-                    publish_prepared_saliency_updates(
+                    saliency_update.publish_prepared_saliency_updates(
                         updates,
                         expected_plans=plans,
                         manager_params=params,
                         publish_manager_params=self._publish_saliency_params,
                     )
-                except IncompleteSaliencyUpdateError as exc:
+                except saliency_update.IncompleteSaliencyUpdateError as exc:
                     terminal_status = self._transition_post_training_saliency_locked(
                         sequence,
                         PostTrainingSaliencyPhase.FAILED,

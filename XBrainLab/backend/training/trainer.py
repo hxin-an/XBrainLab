@@ -46,7 +46,6 @@ class TrainerStartupSnapshot:
     current_idx: int
     progress_text: Status | str
     run_sequence: int
-    active_run: TrainingRunIdentity | None
     terminal_outcome: TrainingTerminalOutcome
     active_run_start_index: int
     active_run_end_index: int
@@ -149,7 +148,6 @@ class Trainer:
                 current_idx=self.current_idx,
                 progress_text=self.progress_text,
                 run_sequence=self._run_sequence,
-                active_run=self._terminal_outcome.run,
                 terminal_outcome=self._terminal_outcome,
                 active_run_start_index=self._active_run_start_index,
                 active_run_end_index=self._active_run_end_index,

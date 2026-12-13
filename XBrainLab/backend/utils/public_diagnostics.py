@@ -1391,111 +1391,51 @@ def _path_subject_reference(value: str) -> str | None:
 
 
 def _redact_subject_identifiers(text: str) -> str:
-    text = _NATURAL_IDENTITY_FAILURE_PREFIX_PATTERN.sub(
-        _replace_natural_identity_failure_prefix,
-        text,
-    )
-    text = _NATURAL_CJK_IDENTITY_FAILURE_PREFIX_PATTERN.sub(
-        _replace_natural_cjk_identity_failure_prefix,
-        text,
-    )
-    text = _NATURAL_IDENTITY_CONTEXT_PATTERN.sub(
-        _replace_natural_identity_context,
-        text,
-    )
-    text = _NATURAL_CJK_IDENTITY_CONTEXT_PATTERN.sub(
-        _replace_natural_cjk_identity_context,
-        text,
-    )
-    text = _NATURAL_IDENTITY_STATUS_PATTERN.sub(
-        _replace_natural_identity_status,
-        text,
-    )
-    text = _NATURAL_IDENTITY_TERMINAL_PATTERN.sub(
-        _replace_natural_identity_terminal,
-        text,
-    )
-    text = _NATURAL_CJK_IDENTITY_STATUS_PATTERN.sub(
-        _replace_natural_cjk_identity_status,
-        text,
-    )
-    text = _QUOTED_IDENTITY_ASSIGNMENT_PATTERN.sub(
-        _replace_quoted_identity,
-        text,
-    )
-    text = _IDENTITY_ASSIGNMENT_PATTERN.sub(_replace_assigned_identity, text)
-    text = _BIDS_SUBJECT_PATTERN.sub(_replace_bids_subject, text)
-    return _PREFIXED_IDENTITY_PATTERN.sub(_replace_prefixed_identity, text)
+    for pattern, replace in (
+        (_NATURAL_IDENTITY_FAILURE_PREFIX_PATTERN, _replace_natural_identity),
+        (_NATURAL_CJK_IDENTITY_FAILURE_PREFIX_PATTERN, _replace_cjk_identity),
+        (_NATURAL_IDENTITY_CONTEXT_PATTERN, _replace_natural_identity),
+        (_NATURAL_CJK_IDENTITY_CONTEXT_PATTERN, _replace_cjk_identity),
+        (_NATURAL_IDENTITY_STATUS_PATTERN, _replace_natural_identity),
+        (_NATURAL_IDENTITY_TERMINAL_PATTERN, _replace_natural_identity),
+        (_NATURAL_CJK_IDENTITY_STATUS_PATTERN, _replace_cjk_identity),
+        (_QUOTED_IDENTITY_ASSIGNMENT_PATTERN, _replace_quoted_identity),
+        (_IDENTITY_ASSIGNMENT_PATTERN, _replace_assigned_identity),
+        (_BIDS_SUBJECT_PATTERN, _replace_bids_subject),
+        (_PREFIXED_IDENTITY_PATTERN, _replace_prefixed_identity),
+    ):
+        text = pattern.sub(replace, text)
+    return text
 
 
-def _replace_natural_identity_failure_prefix(match: re.Match[str]) -> str:
+def _replace_natural_identity(match: re.Match[str]) -> str:
     identifier = match.group("identifier").strip()
     if not _is_narrow_natural_identity(identifier):
         return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return (
-        f"{match.group('prefix')}{match.group('label')}"
-        f"{match.group('label_separator')}[SUBJECT_REF:{reference}]"
-    )
+    if match.re in (
+        _NATURAL_IDENTITY_CONTEXT_PATTERN,
+        _NATURAL_IDENTITY_TERMINAL_PATTERN,
+    ) and _is_subject_reference(identifier):
+        return match.group(0)
+    return _replace_identifier_span(match, identifier)
 
 
-def _replace_natural_cjk_identity_failure_prefix(match: re.Match[str]) -> str:
+def _replace_cjk_identity(match: re.Match[str]) -> str:
     identifier = match.group("identifier")
     if identifier in _NON_IDENTITY_NATURAL_CJK_TOKENS:
         return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return f"{match.group('prefix')}{match.group('label')}[SUBJECT_REF:{reference}]"
+    return _replace_identifier_span(match, identifier)
 
 
-def _replace_natural_identity_context(match: re.Match[str]) -> str:
-    identifier = match.group("identifier").strip()
-    if not _is_narrow_natural_identity(identifier) or _is_subject_reference(identifier):
-        return match.group(0)
+def _replace_identifier_span(match: re.Match[str], identifier: str) -> str:
+    """Keep the original label, spacing and action around a recognized subject."""
+    start, end = match.span("identifier")
     reference = _private_reference(identifier, namespace="subject")
     return (
-        f"{match.group('label')}{match.group('label_separator')}"
-        f"[SUBJECT_REF:{reference}]{match.group('context_separator')}"
-        f"{match.group('context')}"
+        match.string[match.start() : start]
+        + f"[SUBJECT_REF:{reference}]"
+        + match.string[end : match.end()]
     )
-
-
-def _replace_natural_cjk_identity_context(match: re.Match[str]) -> str:
-    identifier = match.group("identifier")
-    if identifier in _NON_IDENTITY_NATURAL_CJK_TOKENS:
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return f"{match.group('label')}[SUBJECT_REF:{reference}]{match.group('context')}"
-
-
-def _replace_natural_identity_status(match: re.Match[str]) -> str:
-    identifier = match.group("identifier").strip()
-    if not _is_narrow_natural_identity(identifier):
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return (
-        f"{match.group('label')}{match.group('label_separator')}"
-        f"[SUBJECT_REF:{reference}]{match.group('action_separator')}"
-        f"{match.group('action')}"
-    )
-
-
-def _replace_natural_identity_terminal(match: re.Match[str]) -> str:
-    identifier = match.group("identifier").strip()
-    if not _is_narrow_natural_identity(identifier) or _is_subject_reference(identifier):
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return (
-        f"{match.group('label')}{match.group('label_separator')}"
-        f"[SUBJECT_REF:{reference}]"
-    )
-
-
-def _replace_natural_cjk_identity_status(match: re.Match[str]) -> str:
-    identifier = match.group("identifier")
-    if identifier in _NON_IDENTITY_NATURAL_CJK_TOKENS:
-        return match.group(0)
-    reference = _private_reference(identifier, namespace="subject")
-    return f"{match.group('label')}[SUBJECT_REF:{reference}]{match.group('action')}"
 
 
 def _is_narrow_natural_identity(value: str) -> bool:

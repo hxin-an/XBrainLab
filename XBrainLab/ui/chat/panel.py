@@ -265,7 +265,6 @@ class ChatPanel(QWidget):
             QSizePolicy.Policy.Fixed,
         )
         composer_action_layout = QHBoxLayout(self.composer_actions)
-        self.composer_action_layout = composer_action_layout
         composer_action_layout.setContentsMargins(0, 0, 0, 0)
         composer_action_layout.setSpacing(0)
 

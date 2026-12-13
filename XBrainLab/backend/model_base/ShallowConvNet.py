@@ -5,7 +5,7 @@ import math
 import torch
 from torch import nn
 
-from XBrainLab.backend.model_requirements import minimum_samples_for_model
+from XBrainLab.backend.model_requirements import require_model_samples
 
 
 class ShallowConvNet(nn.Module):
@@ -64,22 +64,12 @@ class ShallowConvNet(nn.Module):
         self.spatial_filter = 40
         self.kernel = math.ceil(sfreq * 0.1)
 
-        requirement = minimum_samples_for_model(
+        require_model_samples(
             "ShallowConvNet",
+            samples,
             sfreq=sfreq,
             model_params={"pool_len": pool_len},
         )
-        if requirement is not None and samples < requirement.min_samples:
-            epoch_duration = samples / sfreq
-            raise ValueError(
-                f"Epoch duration is too short for ShallowConvNet. "
-                f"Current: {samples} samples ({epoch_duration:.3f}s at {sfreq}Hz). "
-                f"Minimum required: {requirement.min_samples} samples "
-                f"({requirement.min_duration_seconds:.3f}s). "
-                f"Please increase epoch length (tmax-tmin) to at least "
-                f"{requirement.min_duration_seconds:.2f}s or use a lower "
-                "sampling frequency.",
-            )
         self.conv1 = nn.Conv2d(1, self.temporal_filter, (1, self.kernel), bias=False)
         self.conv2 = nn.Conv2d(
             self.temporal_filter,

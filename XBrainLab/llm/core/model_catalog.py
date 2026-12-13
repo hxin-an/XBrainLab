@@ -311,7 +311,7 @@ def _artifact_size(path: Path, *, cache_root: Path) -> int | None:
     return size if size > 0 else None
 
 
-def _tree_has_unsafe_links(root: Path, *, cache_root: Path) -> bool:
+def _unsafe_cache_tree(root: Path, *, cache_root: Path, require_complete: bool) -> bool:
     try:
         resolved_cache = cache_root.resolve(strict=True)
 
@@ -324,6 +324,8 @@ def _tree_has_unsafe_links(root: Path, *, cache_root: Path) -> bool:
             onerror=_raise_walk_error,
         ):
             for name in (*directories, *files):
+                if require_complete and name.lower().endswith(_PARTIAL_SUFFIXES):
+                    return True
                 candidate = Path(current_root) / name
                 target = candidate.resolve(strict=True)
                 if not target.is_relative_to(resolved_cache):
@@ -336,28 +338,6 @@ def _tree_has_unsafe_links(root: Path, *, cache_root: Path) -> bool:
                 ):
                     return True
     except (OSError, RuntimeError):
-        return True
-    return False
-
-
-def _contains_partial_markers(root: Path) -> bool:
-    try:
-
-        def _raise_walk_error(error: OSError) -> None:
-            raise error
-
-        for current_root, directories, files in os.walk(
-            root,
-            followlinks=False,
-            onerror=_raise_walk_error,
-        ):
-            names = (*directories, *files)
-            if any(name.lower().endswith(_PARTIAL_SUFFIXES) for name in names):
-                return True
-            # ``os.walk`` does not follow directory symlinks by default.
-            if Path(current_root) == root and not names:
-                return False
-    except OSError:
         return True
     return False
 
@@ -439,8 +419,7 @@ def _model_artifacts_complete(
     if (
         not root.is_dir()
         or not resolved_root.is_relative_to(resolved_cache)
-        or _contains_partial_markers(root)
-        or _tree_has_unsafe_links(root, cache_root=cache_root)
+        or _unsafe_cache_tree(root, cache_root=cache_root, require_complete=True)
     ):
         return False
     if not all(
@@ -512,8 +491,8 @@ def _download_policy_error(repo_id: str, cache_dir: str) -> str | None:
             model_root,
             root / ".locks" / hf_model_cache_name(repo_id),
         ):
-            if artifact_root.exists() and _tree_has_unsafe_links(
-                artifact_root, cache_root=root
+            if artifact_root.exists() and _unsafe_cache_tree(
+                artifact_root, cache_root=root, require_complete=False
             ):
                 return "Model cache contains unsafe linked artifacts."
     except (OSError, RuntimeError):

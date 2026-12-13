@@ -5,7 +5,7 @@ import math
 import torch
 from torch import nn
 
-from XBrainLab.backend.model_requirements import minimum_samples_for_model
+from XBrainLab.backend.model_requirements import require_model_samples
 
 
 class EEGNet(nn.Module):
@@ -80,24 +80,12 @@ class EEGNet(nn.Module):
         self.n_class = n_classes
         self.half_sf = math.floor(self.sf / 2)
 
-        requirement = minimum_samples_for_model(
+        require_model_samples(
             "EEGNet",
+            samples,
             sfreq=sfreq,
             model_params={"pool_1": pool_1, "pool_2": pool_2},
         )
-        if requirement is not None and samples < requirement.min_samples:
-            epoch_duration = samples / sfreq
-            if requirement.unsupported_reason:
-                raise ValueError(requirement.unsupported_reason)
-            raise ValueError(
-                f"Epoch duration is too short for EEGNet. "
-                f"Current: {samples} samples ({epoch_duration:.3f}s at {sfreq}Hz). "
-                f"Minimum required: {requirement.min_samples} samples "
-                f"({requirement.min_duration_seconds:.3f}s). "
-                f"Please increase epoch length (tmax-tmin) to at least "
-                f"{requirement.min_duration_seconds:.2f}s or use a lower "
-                "sampling frequency.",
-            )
 
         self.F1 = f1
         self.F2 = f2

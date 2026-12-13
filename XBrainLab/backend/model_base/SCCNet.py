@@ -5,7 +5,7 @@ import math
 import numpy as np
 from torch import nn
 
-from XBrainLab.backend.model_requirements import minimum_samples_for_model
+from XBrainLab.backend.model_requirements import require_model_samples
 
 
 class SCCNet(nn.Module):
@@ -62,20 +62,7 @@ class SCCNet(nn.Module):
         self.n_class = n_classes
         self.octsf = math.floor(self.sf * 0.1)
 
-        requirement = minimum_samples_for_model("SCCNet", sfreq=sfreq)
-        if requirement is not None and requirement.unsupported_reason:
-            raise ValueError(requirement.unsupported_reason)
-        if requirement is not None and samples < requirement.min_samples:
-            epoch_duration = samples / sfreq
-            raise ValueError(
-                f"Epoch duration is too short for SCCNet. "
-                f"Current: {samples} samples ({epoch_duration:.3f}s at {sfreq}Hz). "
-                f"Minimum required: {requirement.min_samples} samples "
-                f"({requirement.min_duration_seconds:.3f}s). "
-                f"Please increase epoch length (tmax-tmin) to at least "
-                f"{requirement.min_duration_seconds:.2f}s or use a lower "
-                "sampling frequency.",
-            )
+        require_model_samples("SCCNet", samples, sfreq=sfreq)
 
         # (1, n_ch, kernelsize=(n_ch,1))
         self.conv1 = nn.Conv2d(1, ns, (self.ch, 1))
