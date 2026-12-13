@@ -79,8 +79,9 @@ class WorkflowUiHandoffSessionStatus(str, Enum):
 
 
 class WorkflowUiHandoffTransitionStatus(str, Enum):
-    """Result of applying one resolution to a handoff session."""
+    """Result of resolving a UI callback against the current handoff, if any."""
 
+    NO_PENDING = "no_pending"
     ADVANCED = "advanced"
     TERMINATED = "terminated"
     STALE = "stale"

@@ -757,75 +757,44 @@ class TestOnChunkReceived:
         ctrl.generation_event.emit.assert_not_called()
         assert turn.output_chars == 0
 
-    def test_buffers_short_response(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 1
-        ctrl._on_chunk_received(1, "hi")
-        assert ctrl.current_response == "hi"
-        ctrl.generation_event.emit.assert_called_once_with(
-            AssistantGenerationEvent(
-                generation_id=1,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text="hi",
-            )
-        )
-
-    def test_buffers_non_tool_until_generation_is_classified(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 2
-        ctrl.current_response = "a" * 10
-        ctrl._on_chunk_received(2, " more text")
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        ctrl.generation_event.emit.assert_called_once_with(
-            AssistantGenerationEvent(
-                generation_id=2,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text=" more text",
-            )
-        )
-
-    def test_buffers_tool_json(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 3
-        ctrl.current_response = '{"tool": "x"'
-        ctrl._on_chunk_received(3, "}")
-        assert ctrl.current_response == '{"tool": "x"}'
-        ctrl.generation_event.emit.assert_called_once_with(
-            AssistantGenerationEvent(
-                generation_id=3,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text="}",
-            )
-        )
-
-    def test_prose_prefix_and_cross_chunk_tool_json_never_stream_raw_trace(self, ctrl):
-        ctrl.is_processing = True
-        ctrl._turn_orchestrator.active_generation_id = 4
-        ctrl._on_chunk_received(4, "Sure, I will do that.\n")
-        ctrl._on_chunk_received(4, '{"tool_name":"query_')
-        ctrl._on_chunk_received(4, 'state","parameters":{}}')
-
-        ctrl.response_presentation_ready.emit.assert_not_called()
-        events = [
-            signal_call.args[0]
-            for signal_call in ctrl.generation_event.emit.call_args_list
-        ]
-        assert events == [
-            AssistantGenerationEvent(
-                generation_id=4,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text="Sure, I will do that.\n",
+    @pytest.mark.parametrize(
+        ("generation", "prefix", "chunks"),
+        [
+            (1, "", ["hi"]),
+            (2, "a" * 10, [" more text"]),
+            (3, '{"tool": "x"', ["}"]),
+            (
+                4,
+                "",
+                [
+                    "Sure, I will do that.\n",
+                    '{"tool_name":"query_',
+                    'state","parameters":{}}',
+                ],
             ),
-            AssistantGenerationEvent(
-                generation_id=4,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text='{"tool_name":"query_',
-            ),
-            AssistantGenerationEvent(
-                generation_id=4,
-                phase=AssistantGenerationEventPhase.CHUNK,
-                text='state","parameters":{}}',
-            ),
+        ],
+        ids=["short", "prose", "json", "prose-before-split-tool"],
+    )
+    def test_buffers_chunks_in_order_without_presenting_unclassified_text(
+        self, ctrl, generation, prefix, chunks
+    ):
+        ctrl.is_processing = True
+        ctrl._turn_orchestrator.active_generation_id = generation
+        ctrl.current_response = prefix
+        for chunk in chunks:
+            ctrl._on_chunk_received(generation, chunk)
+            ctrl.response_presentation_ready.emit.assert_not_called()
+
+        assert ctrl.current_response == prefix + "".join(chunks)
+        assert ctrl.generation_event.emit.call_args_list == [
+            call(
+                AssistantGenerationEvent(
+                    generation_id=generation,
+                    phase=AssistantGenerationEventPhase.CHUNK,
+                    text=chunk,
+                )
+            )
+            for chunk in chunks
         ]
 
     def test_ignores_chunk_from_stale_generation(self, ctrl):

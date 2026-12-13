@@ -60,7 +60,6 @@ from .parser import (
 from .pending_interaction import (
     PendingConfirmationDecision,
     PendingInteractionCoordinator,
-    PendingWorkflowHandoffDecision,
 )
 from .rag_process_lifecycle import ProcessRAGRetrieverLifecycle
 from .response_presentation import (
@@ -117,6 +116,7 @@ from .ui_handoff import (
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
     WorkflowUiHandoffSurfaceKind,
+    WorkflowUiHandoffTransitionStatus,
     build_tool_workflow_handoff,
     workflow_ui_handoff_route_for,
 )
@@ -299,14 +299,10 @@ class LLMController(QObject):
         # These receivers must be Qt slots: the dispatcher moves this controller
         # after construction. Undecorated Python proxies can retain the creating
         # GUI thread and run tool commands there despite the controller's affinity.
-        worker.generation_chunk_received.connect(self._on_chunk_received)
-        worker.generation_finished.connect(self._on_generation_finished)
-        worker.generation_error.connect(self._on_generation_error)
-        worker.generation_dispatch_acknowledged.connect(
-            self._on_generation_dispatch_acknowledged
-        )
-        worker.error.connect(self._on_runtime_error)
-        worker.log.connect(self.status_update)
+        for signal, slot in self._worker_callbacks(worker):
+            signal.connect(slot)
+        # Shutdown acknowledgement must survive the late-callback fence on timeout.
+        worker.shutdown_finished.connect(self._on_worker_shutdown_finished)
 
         # Connect control signals
         self.sig_initialize.connect(worker.initialize_agent)
@@ -315,11 +311,6 @@ class LLMController(QObject):
         self.sig_cancel_generation.connect(worker.cancel_generation)
         # Worker affinity is the dedicated thread, so AutoConnection queues cleanup.
         self.sig_shutdown_worker.connect(worker.shutdown)
-        worker.generation_stop_finished.connect(
-            self._on_generation_stop_finished,
-        )
-        worker.runtime_snapshot_changed.connect(self._on_runtime_snapshot_changed)
-        worker.shutdown_finished.connect(self._on_worker_shutdown_finished)
         self.sig_rag_context_ready.connect(self._on_rag_context_ready)
 
         # Start thread
@@ -1428,18 +1419,18 @@ class LLMController(QObject):
             )
         resolution = self.pending_interactions.resolve_workflow_handoff(payload)
         typed_payload = resolution.resolution
-        if resolution.decision is PendingWorkflowHandoffDecision.INVALID:
+        if resolution.decision is WorkflowUiHandoffTransitionStatus.INVALID:
             logger.warning("Ignored invalid workflow UI handoff transition")
             return
-        if resolution.decision is PendingWorkflowHandoffDecision.NO_PENDING:
+        if resolution.decision is WorkflowUiHandoffTransitionStatus.NO_PENDING:
             logger.warning("Ignored workflow UI resolution with no pending request")
             return
         if typed_payload is None:
             logger.error("Workflow handoff coordinator returned no typed resolution")
             return
         if resolution.decision in {
-            PendingWorkflowHandoffDecision.DUPLICATE,
-            PendingWorkflowHandoffDecision.STALE,
+            WorkflowUiHandoffTransitionStatus.DUPLICATE,
+            WorkflowUiHandoffTransitionStatus.STALE,
         }:
             logger.warning(
                 "Ignored %s workflow UI resolution for %s (%s)",
@@ -1453,7 +1444,7 @@ class LLMController(QObject):
         if request is None or outcome is None:
             logger.error("Workflow handoff resolution retained no interaction value")
             return
-        progress = resolution.decision is PendingWorkflowHandoffDecision.PROGRESS
+        progress = resolution.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
         self._record_ui_handoff_outcome(outcome, progress=progress)
         self.interaction_resolved.emit(outcome)
         if progress:
@@ -1831,10 +1822,9 @@ class LLMController(QObject):
         self._shutdown_timeout_timer.stop()
         worker = self.worker
         if worker is not None and not sip.isdeleted(worker):
-            self._disconnect_worker_callbacks(
-                worker,
-                preserve_shutdown_terminal=True,
-            )
+            for signal, slot in self._worker_callbacks(worker):
+                with suppress(RuntimeError, TypeError):
+                    signal.disconnect(slot)
         if not self._shutdown_retry_timer.isActive():
             self._shutdown_retry_timer.start(WORKER_SHUTDOWN_RETRY_INTERVAL_MS)
         self.shutdown_finished.emit(
@@ -1842,35 +1832,21 @@ class LLMController(QObject):
             "Assistant worker cleanup timed out; cleanup is still pending.",
         )
 
-    def _disconnect_worker_callbacks(
-        self,
-        worker: QObject,
-        *,
-        preserve_shutdown_terminal: bool = False,
-    ) -> None:
-        """Fence late worker signals while preserving terminal cleanup evidence."""
-        bindings = (
-            ("generation_chunk_received", self._on_chunk_received),
-            ("generation_finished", self._on_generation_finished),
-            ("generation_error", self._on_generation_error),
+    def _worker_callbacks(self, worker: AgentWorker):
+        """Worker notifications that must stop when cleanup times out."""
+        return (
+            (worker.generation_chunk_received, self._on_chunk_received),
+            (worker.generation_finished, self._on_generation_finished),
+            (worker.generation_error, self._on_generation_error),
             (
-                "generation_dispatch_acknowledged",
+                worker.generation_dispatch_acknowledged,
                 self._on_generation_dispatch_acknowledged,
             ),
-            ("error", self._on_runtime_error),
-            ("log", self.status_update),
-            ("generation_stop_finished", self._on_generation_stop_finished),
-            ("runtime_snapshot_changed", self._on_runtime_snapshot_changed),
-            ("shutdown_finished", self._on_worker_shutdown_finished),
+            (worker.error, self._on_runtime_error),
+            (worker.log, self.status_update),
+            (worker.generation_stop_finished, self._on_generation_stop_finished),
+            (worker.runtime_snapshot_changed, self._on_runtime_snapshot_changed),
         )
-        for signal_name, slot in bindings:
-            if preserve_shutdown_terminal and signal_name == "shutdown_finished":
-                continue
-            signal = getattr(worker, signal_name, None)
-            if signal is None:
-                continue
-            with suppress(RuntimeError, TypeError):
-                signal.disconnect(slot)
 
     def _finalize_shutdown(self) -> None:
         """Publish one terminal event without touching released Qt wrappers."""

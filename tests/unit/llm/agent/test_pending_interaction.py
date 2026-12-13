@@ -15,7 +15,6 @@ from XBrainLab.llm.agent.confirmation import (
 from XBrainLab.llm.agent.pending_interaction import (
     PendingConfirmationDecision,
     PendingInteractionCoordinator,
-    PendingWorkflowHandoffDecision,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
@@ -25,6 +24,7 @@ from XBrainLab.llm.agent.ui_handoff import (
     WorkflowUiHandoffRequest,
     WorkflowUiHandoffResolution,
     WorkflowUiHandoffResolutionStatus,
+    WorkflowUiHandoffTransitionStatus,
 )
 
 
@@ -196,12 +196,12 @@ def test_matching_workflow_handoff_is_consumed_exactly_once() -> None:
     consumed = session.resolve_workflow_handoff(resolution)
     duplicate = session.resolve_workflow_handoff(resolution)
 
-    assert consumed.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert consumed.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert consumed.request is request
     assert consumed.outcome is not None
     assert consumed.outcome.status.value == "completed_in_ui"
     assert consumed.outcome.command_name == "create_epochs"
-    assert duplicate.decision is PendingWorkflowHandoffDecision.DUPLICATE
+    assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
     assert duplicate.request is None
     assert duplicate.outcome is None
     assert session.workflow_handoff is None
@@ -219,7 +219,7 @@ def test_nonterminal_workflow_handoff_update_does_not_consume_request() -> None:
         )
     )
 
-    assert pending.decision is PendingWorkflowHandoffDecision.PROGRESS
+    assert pending.decision is WorkflowUiHandoffTransitionStatus.ADVANCED
     assert pending.request is request
     assert pending.outcome is not None
     assert pending.outcome.status.value == "deferred_to_ui"
@@ -230,7 +230,7 @@ def test_nonterminal_workflow_handoff_update_does_not_consume_request() -> None:
             status=WorkflowUiHandoffResolutionStatus.COMMAND_PENDING,
         )
     )
-    assert duplicate.decision is PendingWorkflowHandoffDecision.DUPLICATE
+    assert duplicate.decision is WorkflowUiHandoffTransitionStatus.DUPLICATE
     assert session.workflow_handoff is request
 
 
@@ -252,7 +252,7 @@ def test_terminal_workflow_handoff_callback_consumes_after_pending_update() -> N
         )
     )
 
-    assert terminal.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert terminal.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert terminal.request is request
     assert terminal.outcome is not None
     assert terminal.outcome.status.value == "completed_in_ui"
@@ -272,7 +272,7 @@ def test_stale_workflow_resolution_does_not_consume_current_request() -> None:
         )
     )
 
-    assert result.decision is PendingWorkflowHandoffDecision.STALE
+    assert result.decision is WorkflowUiHandoffTransitionStatus.STALE
     assert session.workflow_handoff is current
 
 
@@ -287,7 +287,7 @@ def test_clear_removes_pending_state_and_reset_forgets_duplicate_history() -> No
     session.resolve_workflow_handoff(resolution)
     assert (
         session.resolve_workflow_handoff(resolution).decision
-        is PendingWorkflowHandoffDecision.DUPLICATE
+        is WorkflowUiHandoffTransitionStatus.DUPLICATE
     )
 
     decision, confirmation_request = _confirmation_pair()
@@ -301,7 +301,7 @@ def test_clear_removes_pending_state_and_reset_forgets_duplicate_history() -> No
     session.reset()
     assert (
         session.resolve_workflow_handoff(resolution).decision
-        is PendingWorkflowHandoffDecision.NO_PENDING
+        is WorkflowUiHandoffTransitionStatus.NO_PENDING
     )
 
 
@@ -312,7 +312,7 @@ def test_untyped_handoff_fails_and_consumes_the_current_request() -> None:
 
     result = session.resolve_workflow_handoff({"status": "completed"})
 
-    assert result.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert result.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert result.request is request
     assert result.outcome is not None
     assert result.outcome.status.value == "failed"
@@ -351,7 +351,7 @@ def test_handoff_terminal_status_maps_to_one_interaction_outcome(
         )
     )
 
-    assert result.decision is PendingWorkflowHandoffDecision.TERMINAL
+    assert result.decision is WorkflowUiHandoffTransitionStatus.TERMINATED
     assert result.outcome is not None
     assert result.outcome.status.value == outcome_status
     assert result.outcome.command_name == "create_epoch"

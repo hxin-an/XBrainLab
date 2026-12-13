@@ -37,17 +37,6 @@ class PendingConfirmationDecision(str, Enum):
     DUPLICATE = "duplicate"
 
 
-class PendingWorkflowHandoffDecision(str, Enum):
-    """Host action produced by resolving one product-UI callback."""
-
-    PROGRESS = "progress"
-    TERMINAL = "terminal"
-    INVALID = "invalid"
-    NO_PENDING = "no_pending"
-    STALE = "stale"
-    DUPLICATE = "duplicate"
-
-
 @dataclass(frozen=True, slots=True)
 class PendingConfirmation:
     """One policy decision paired with its exact visible confirmation request."""
@@ -70,7 +59,7 @@ class PendingConfirmationResolutionResult:
 class PendingWorkflowHandoffResolutionResult:
     """Exact host decision for one product-UI handoff callback."""
 
-    decision: PendingWorkflowHandoffDecision
+    decision: WorkflowUiHandoffTransitionStatus
     request: WorkflowUiHandoffRequest | None = None
     resolution: WorkflowUiHandoffResolution | None = None
     outcome: AgentInteractionOutcome | None = None
@@ -188,12 +177,12 @@ class PendingInteractionCoordinator:
         if pending is None:
             if not isinstance(resolution, WorkflowUiHandoffResolution):
                 return PendingWorkflowHandoffResolutionResult(
-                    PendingWorkflowHandoffDecision.INVALID
+                    WorkflowUiHandoffTransitionStatus.INVALID
                 )
             decision = (
-                PendingWorkflowHandoffDecision.DUPLICATE
+                WorkflowUiHandoffTransitionStatus.DUPLICATE
                 if resolution.request_id == self._last_workflow_handoff_request_id
-                else PendingWorkflowHandoffDecision.NO_PENDING
+                else WorkflowUiHandoffTransitionStatus.NO_PENDING
             )
             return PendingWorkflowHandoffResolutionResult(
                 decision,
@@ -206,34 +195,14 @@ class PendingInteractionCoordinator:
                 message=("The settings command returned an invalid completion result."),
             )
         transition = pending.resolve(resolution)
-        if transition is WorkflowUiHandoffTransitionStatus.STALE:
+        if transition is WorkflowUiHandoffTransitionStatus.TERMINATED:
+            self._workflow_handoff = None
+            self._last_workflow_handoff_request_id = pending.request.request_id
+        elif transition is not WorkflowUiHandoffTransitionStatus.ADVANCED:
             return PendingWorkflowHandoffResolutionResult(
-                PendingWorkflowHandoffDecision.STALE,
-                resolution=resolution,
+                transition, resolution=resolution
             )
-        if transition is WorkflowUiHandoffTransitionStatus.INVALID:
-            return PendingWorkflowHandoffResolutionResult(
-                PendingWorkflowHandoffDecision.INVALID,
-                resolution=resolution,
-            )
-        if transition is WorkflowUiHandoffTransitionStatus.DUPLICATE:
-            return PendingWorkflowHandoffResolutionResult(
-                PendingWorkflowHandoffDecision.DUPLICATE,
-                resolution=resolution,
-            )
-        if transition is WorkflowUiHandoffTransitionStatus.ADVANCED:
-            return self._workflow_handoff_result(
-                PendingWorkflowHandoffDecision.PROGRESS,
-                pending.request,
-                resolution,
-            )
-        self._workflow_handoff = None
-        self._last_workflow_handoff_request_id = pending.request.request_id
-        return self._workflow_handoff_result(
-            PendingWorkflowHandoffDecision.TERMINAL,
-            pending.request,
-            resolution,
-        )
+        return self._workflow_handoff_result(transition, pending.request, resolution)
 
     def clear_workflow_handoff(self) -> WorkflowUiHandoffRequest | None:
         """Remove an unresolved UI handoff without marking it consumed."""
@@ -283,7 +252,7 @@ class PendingInteractionCoordinator:
 
     @staticmethod
     def _workflow_handoff_result(
-        decision: PendingWorkflowHandoffDecision,
+        decision: WorkflowUiHandoffTransitionStatus,
         request: WorkflowUiHandoffRequest,
         resolution: WorkflowUiHandoffResolution,
     ) -> PendingWorkflowHandoffResolutionResult:
