@@ -41,6 +41,7 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     UpdateMetadataCommand,
     ValidateInterpretationCommand,
+    data_interpretation_service,
 )
 from XBrainLab.backend.application.data_interpretation_apply import (
     DataInterpretationApplyService,
@@ -54,12 +55,15 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 
 
-def _pause_discovery(monkeypatch: pytest.MonkeyPatch, target_name: str):
-    from XBrainLab.backend.application import data_interpretation_service
-
+def _pause_import_step(
+    monkeypatch: pytest.MonkeyPatch,
+    target_name: str,
+    *,
+    owner=data_interpretation_service,
+):
     started = Event()
     release = Event()
-    original = getattr(data_interpretation_service, target_name)
+    original = getattr(owner, target_name)
 
     def paused(*args, **kwargs):
         if not release.is_set():
@@ -67,7 +71,7 @@ def _pause_discovery(monkeypatch: pytest.MonkeyPatch, target_name: str):
             assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(data_interpretation_service, target_name, paused)
+    monkeypatch.setattr(owner, target_name, paused)
     return started, release
 
 
@@ -161,12 +165,14 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     assert result.state.interpretation.has_applied_interpretation is False
 
 
-def _review_replacement(service: ApplicationService, eeg_path: Path) -> str:
+def _review_replacement(
+    service: ApplicationService, eeg_path: Path, *others: Path
+) -> str:
     assert service.execute(ScanSourceCommand(source_path=str(eeg_path.parent))).ok
     preview = service.execute(
         PreviewInterpretationCommand(
             choices={
-                "selected_eeg_files": [str(eeg_path)],
+                "selected_eeg_files": [str(path) for path in (eeg_path, *others)],
                 "skip_labels": True,
             }
         )
@@ -402,18 +408,7 @@ def _review_two_recordings(
     study = Study()
     study.set_loaded_data_list([old_raw], force_update=True)
     service = ApplicationService(study)
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path) for path in recording_paths],
-                "skip_labels": True,
-            },
-        )
-    )
-    assert preview.ok
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, *recording_paths)
     return (
         service,
         ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
@@ -423,7 +418,10 @@ def _review_two_recordings(
 
 @contextmanager
 def _pause_second_recording(
-    service: ApplicationService, command: ApplyInterpretationCommand
+    service: ApplicationService,
+    command: ApplyInterpretationCommand,
+    *,
+    fail_load: bool = False,
 ):
     """Keep the real apply in flight, releasing its worker even on assertion failure."""
     started = Event()
@@ -436,6 +434,8 @@ def _pause_second_recording(
         if load_count == 2:
             started.set()
             assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
+            if fail_load:
+                raise RuntimeError("detached loader failed")
         return _minimal_raw(Path(path))
 
     service.dataset._read_recording = read_recording
@@ -615,50 +615,19 @@ def test_apply_resource_admission_runs_without_holding_command_lock(
     eeg_path.write_bytes(b"reviewed EEG identity")
     service = ApplicationService(Study())
     _use_test_raw_factory(service)
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={"selected_eeg_files": [str(eeg_path)], "skip_labels": True}
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
-    from XBrainLab.backend.application import data_interpretation_service
-
-    admission_started = Event()
-    release_admission = Event()
-
+    candidate_id = _review_replacement(service, eeg_path)
     if blocked_phase == "resource_preflight":
-        original_preflight = data_interpretation_service.check_import_resource_preflight
         monkeypatch.setattr(
-            data_interpretation_service,
-            "available_ram_bytes",
-            lambda: 0,
+            data_interpretation_service, "available_ram_bytes", lambda: 0
         )
-
-        def _blocking_preflight(paths):
-            admission_started.set()
-            assert release_admission.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return original_preflight(paths)
-
-        monkeypatch.setattr(
-            data_interpretation_service,
-            "check_import_resource_preflight",
-            _blocking_preflight,
+        admission_started, release_admission = _pause_import_step(
+            monkeypatch, "check_import_resource_preflight"
         )
     else:
-        interpretation = service.interpretation
-        original_label_admission = interpretation._admitted_reviewed_label_resources
-
-        def _blocking_label_admission(candidate, preflight):
-            admission_started.set()
-            assert release_admission.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            return original_label_admission(candidate, preflight)
-
-        monkeypatch.setattr(
-            interpretation,
+        admission_started, release_admission = _pause_import_step(
+            monkeypatch,
             "_admitted_reviewed_label_resources",
-            _blocking_label_admission,
+            owner=service.interpretation,
         )
     command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     operation = service.begin_owned_operation(command)
@@ -692,14 +661,7 @@ def test_apply_commit_rejects_same_value_interpretation_revision_change(
     study.set_loaded_data_list([old_raw], force_update=True)
     service = ApplicationService(study)
     _use_test_raw_factory(service)
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={"selected_eeg_files": [str(eeg_path)], "skip_labels": True}
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
+    candidate_id = _review_replacement(service, eeg_path)
     interpretation = service.interpretation
     original_prepare = interpretation.prepare_apply_interpretation
 
@@ -732,63 +694,11 @@ def test_detached_apply_failure_preserves_concurrent_publication_truth(
     tmp_path: Path,
     failure_mode: str,
 ) -> None:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    recording_paths = [
-        source_dir / "subject01_run1.fif",
-        source_dir / "subject01_run2.fif",
-    ]
-    for path in recording_paths:
-        path.write_bytes(b"reviewed EEG identity")
-    old_path = tmp_path / "previous.fif"
-    old_path.write_bytes(b"previous EEG identity")
-    old_raw = _minimal_raw(old_path)
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
-
-    assert service.execute(ScanSourceCommand(source_path=str(source_dir))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(path) for path in recording_paths],
-                "skip_labels": True,
-            },
-        )
-    )
-    candidate_id = preview.diagnostics["candidate"]["candidate_id"]
-    assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
-
-    second_load_started = Event()
-    release_second_load = Event()
-    load_count = 0
-
-    class _BlockingFactory:
-        @staticmethod
-        def load(path: str) -> Raw:
-            nonlocal load_count
-            load_count += 1
-            if load_count == 2:
-                second_load_started.set()
-                assert release_second_load.wait(timeout=THREAD_WATCHDOG_SECONDS)
-                if failure_mode == "load_error":
-                    raise RuntimeError("detached loader failed")
-            return _minimal_raw(Path(path))
-
-    service.dataset._read_recording = _BlockingFactory.load
-    command = ApplyInterpretationCommand(
-        candidate_id=candidate_id,
-        confirmed=True,
-    )
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=second_load_started,
-        release=release_second_load,
-        name=f"apply-interpretation-{failure_mode}-after-concurrent-command",
-    ) as results:
+    service, command, _ = _review_two_recordings(tmp_path)
+    study = service.study
+    with _pause_second_recording(
+        service, command, fail_load=failure_mode == "load_error"
+    ) as (operation, results):
         concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
         assert concurrent.ok
         concurrent_publication = service.get_view_publication()
@@ -819,7 +729,7 @@ def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
 ) -> None:
     service, command, target = discovery
     before = service.get_view_publication()
-    scan_started, release_scan = _pause_discovery(monkeypatch, target)
+    scan_started, release_scan = _pause_import_step(monkeypatch, target)
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -873,7 +783,7 @@ def test_import_discovery_rejects_prepare_staled_by_concurrent_session_reset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service, command, target = discovery
-    scan_started, release_scan = _pause_discovery(monkeypatch, target)
+    scan_started, release_scan = _pause_import_step(monkeypatch, target)
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -914,7 +824,7 @@ def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
     source = tmp_path / "source"
     source.mkdir()
     (source / "subject01_run1.fif").write_bytes(b"scan fixture")
-    scan_started, release_scan = _pause_discovery(monkeypatch, "scan_source_path")
+    scan_started, release_scan = _pause_import_step(monkeypatch, "scan_source_path")
     command = ScanSourceCommand(source_path=str(source))
     operation = service.begin_owned_operation(command)
     with _paused_command(
@@ -951,7 +861,6 @@ def test_interpretation_review_failure_after_concurrent_reset_keeps_current_trut
     service = ApplicationService(Study())
     processing_started = Event()
     release_processing = Event()
-    from XBrainLab.backend.application import data_interpretation_service
 
     original_scan = data_interpretation_service.scan_source_path
 
