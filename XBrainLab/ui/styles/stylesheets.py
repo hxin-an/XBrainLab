@@ -380,13 +380,6 @@ class Stylesheets:
         }}
     """
 
-    # List Item Height
-    LIST_ITEM_HEIGHT = """
-        QListWidget::item {
-            height: 30px;
-        }
-    """
-
     # History Table
     HISTORY_TABLE = f"""
         QTableWidget {{

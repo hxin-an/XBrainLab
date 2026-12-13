@@ -34,12 +34,12 @@ def test_observer_bridge_emission(qtbot):
     assert received == [(("arg1",), {"key": "value"})]
 
 
-def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbot):
+def publication_delivery(**bridge_options):
     observable = Observable()
     bridge = QtObserverBridge(
         observable,
         "view_publication_changed",
-        require_slot_acknowledgement=True,
+        **bridge_options,
     )
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
@@ -47,6 +47,21 @@ def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbo
     publication = store.publish(
         replace(state, pipeline_stage="data_loaded"),
         TrainingReadBoundary.no_trainer(),
+    )
+    publisher = ApplicationViewEventPublisher(
+        initial_revision=initial.revision,
+        deliver=lambda candidate: observable.notify_delivery(
+            "view_publication_changed",
+            candidate,
+        ),
+    )
+
+    return bridge, publisher, publication
+
+
+def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbot):
+    bridge, publisher, publication = publication_delivery(
+        require_slot_acknowledgement=True
     )
     attempts: list[int] = []
 
@@ -57,13 +72,6 @@ def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbo
         return True
 
     bridge.connect_to(render)
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
-    )
 
     assert publisher.publish(publication) is False
     assert publisher.publish(publication) is True
@@ -73,21 +81,10 @@ def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbo
 
 
 def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
-    observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    publication = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
+    bridge, publisher, publication = publication_delivery(
+        require_slot_acknowledgement=True
     )
     attempts: list[int] = []
-    publisher: ApplicationViewEventPublisher
 
     def render(candidate) -> bool:
         attempts.append(candidate.revision)
@@ -95,13 +92,6 @@ def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
         return True
 
     bridge.connect_to(render)
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
-    )
     results: list[bool] = []
     worker = Thread(target=lambda: results.append(publisher.publish(publication)))
 
@@ -116,25 +106,8 @@ def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
 
 
 def test_background_publication_without_render_consumer_stays_unacknowledged(qtbot):
-    observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    publication = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
+    bridge, publisher, publication = publication_delivery(
+        require_slot_acknowledgement=True
     )
     results: list[bool] = []
     worker = Thread(target=lambda: results.append(publisher.publish(publication)))
@@ -209,24 +182,8 @@ def test_acknowledgement_bridge_preserves_explicit_deferred_delivery() -> None:
 
 
 def test_ordinary_bridge_does_not_acknowledge_view_publication() -> None:
-    observable = Observable()
-    bridge = QtObserverBridge(observable, "view_publication_changed")
+    bridge, publisher, publication = publication_delivery()
     bridge.connect_to(lambda _publication: True)
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    publication = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    publisher = ApplicationViewEventPublisher(
-        initial_revision=initial.revision,
-        deliver=lambda candidate: observable.notify_delivery(
-            "view_publication_changed",
-            candidate,
-        ),
-    )
-
     assert publisher.publish(publication) is False
     assert publisher.has_delivered_revision(publication.revision) is False
 

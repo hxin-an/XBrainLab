@@ -30,63 +30,19 @@ if TYPE_CHECKING:
 
 
 class BasePanel(QWidget):
-    """Abstract base class for all application panels.
-
-    Enforces a consistent interface for initialization, update, and
-    cleanup. Subclasses must call ``init_ui()`` and optionally
-    ``_setup_bridges()`` explicitly after their own setup.
-
-    Attributes:
-        main_window: Reference to the parent ``MainWindow``, or ``None``.
-
-    """
+    """Panels initialize their UI and bridges after their own setup."""
 
     def __init__(self, parent=None):
-        """Initialize the base panel.
-
-        Args:
-            parent: Optional parent widget (typically ``MainWindow``).
-
-        """
         super().__init__(parent)
-        # Attempt to resolve main_window from parent
         self.main_window = parent if getattr(parent, "study", None) else None
-
-        # Registry for bridges created via _create_bridge
         self._bridges: list[QtObserverBridge] = []
 
-        # Note: We do NOT call _setup_bridges() or init_ui() here to allow
-        # subclasses to perform necessary setup (like creating actions/helpers)
-        # before UI initialization. Subclasses must call these methods explicitly.
-
     def init_ui(self) -> None:
-        """Initialize UI components.
-
-        Must be implemented by subclasses.
-
-        Raises:
-            NotImplementedError: Always, unless overridden.
-
-        """
+        """Build the panel contents."""
         raise NotImplementedError
 
     def update_panel(self, *args, **kwargs) -> None:
-        """Refresh panel content when backend state changes.
-
-        Called by observers or the navigation system. Override in
-        subclasses to implement refresh logic.
-
-        Args:
-            *args: Variable positional arguments from observers.
-            **kwargs: Variable keyword arguments from observers.
-
-        """
-
-    def _setup_bridges(self) -> None:
-        """Set up observer bridges connecting controller events to UI.
-
-        Optional override for subclasses that need reactive updates.
-        """
+        """Refresh on observer or navigation events when needed."""
 
     _application_view_publication: ApplicationViewPublication | None
     _application_render_ledger: ApplicationPublicationRenderLedger
@@ -127,22 +83,7 @@ class BasePanel(QWidget):
         event: str,
         handler: Callable,
     ) -> QtObserverBridge | None:
-        """Create and register a ``QtObserverBridge``.
-
-        Convenience helper that reduces boilerplate in
-        ``_setup_bridges`` overrides.  All created bridges are stored in
-        ``self._bridges`` so they remain referenced for the lifetime of
-        the panel.
-
-        Args:
-            controller: The backend controller to observe.
-            event: The event name to subscribe to.
-            handler: Callback invoked when the event fires.
-
-        Returns:
-            The created ``QtObserverBridge`` instance.
-
-        """
+        """Keep the subscription alive until panel cleanup."""
         if controller is None:
             return None
         bridge = QtObserverBridge(controller, event, self)
@@ -160,12 +101,9 @@ class BasePanel(QWidget):
         if sip.isdeleted(self):
             return
         try:
-            if busy:
-                self.setCursor(Qt.CursorShape.WaitCursor)
-                self.setEnabled(False)
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-                self.setEnabled(True)
+            cursor = Qt.CursorShape.WaitCursor if busy else Qt.CursorShape.ArrowCursor
+            self.setCursor(cursor)
+            self.setEnabled(not busy)
         except RuntimeError:
             return
 
