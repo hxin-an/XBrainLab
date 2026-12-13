@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -142,8 +142,7 @@ def record_handoff_command(
         raise HandoffEvidenceError(
             f"Gate {check_name!r} argv does not match its exact registered argv."
         )
-    output_root.mkdir(parents=True, exist_ok=True)
-    logs_dir = output_root / "logs"
+    logs_dir = _contained_output_path(output_root, "logs")
     logs_dir.mkdir(parents=True, exist_ok=True)
 
     source_before = _recording_source_identity(
@@ -189,17 +188,17 @@ def record_handoff_command(
         duration_seconds = round(time.monotonic() - started, 3)
 
         stem = f"section-{section_name}-{check_name}"
-        stdout_path = logs_dir / f"{stem}.stdout.log"
-        stderr_path = logs_dir / f"{stem}.stderr.log"
-        _write_text_exact(stdout_path, stdout)
-        _write_text_exact(stderr_path, stderr)
+        stdout_path = _contained_output_path(output_root, f"logs/{stem}.stdout.log")
+        stderr_path = _contained_output_path(output_root, f"logs/{stem}.stderr.log")
+        _atomic_write_text(stdout_path, stdout)
+        _atomic_write_text(stderr_path, stderr)
         if spec.stdout_artifact_path:
             artifact_path = _contained_output_path(
                 output_root,
                 spec.stdout_artifact_path,
             )
             artifact_path.parent.mkdir(parents=True, exist_ok=True)
-            _write_text_exact(artifact_path, stdout)
+            _atomic_write_text(artifact_path, stdout)
         _redact_registered_text_artifacts(
             output_root,
             spec=spec,
@@ -449,19 +448,18 @@ def validate_handoff_dossier(
     checks = payload.get("checks")
     if not isinstance(checks, dict):
         return False, "Handoff dossier contains no command checks."
-    unregistered = sorted(set(checks).difference(HANDOFF_GATE_SPECS))
+    unregistered = sorted(checks.keys() - HANDOFF_GATE_SPECS.keys())
     if unregistered:
         return False, f"Handoff dossier contains unregistered checks: {unregistered}."
-    if set(checks) != set(required):
-        extras = sorted(set(checks).difference(required))
-        missing = sorted(set(required).difference(checks))
+    required_set = set(required)
+    if checks.keys() != required_set:
+        extras = sorted(checks.keys() - required_set)
+        missing = sorted(required_set - checks.keys())
         return False, (
             "Handoff dossier checks do not exactly match the selected profile "
             f"(missing={missing}, extras={extras})."
         )
-    execution_order = payload.get("execution_order")
-    expected_execution_order = list(required)
-    if execution_order != expected_execution_order:
+    if payload.get("execution_order") != list(required):
         return False, "Handoff dossier execution order is missing, stale, or edited."
     for check_id in required:
         ok, reason = _validate_check_record(
@@ -518,7 +516,9 @@ def _validate_check_record(
         required_environment,
     ):
         return False, f"Handoff check environment policy was edited: {check_id}."
-    if _contains_sensitive_path(json.dumps(raw_record), sensitive_redactions):
+    if sensitive_redactions and _contains_sensitive_path(
+        json.dumps(raw_record), sensitive_redactions
+    ):
         return False, f"Handoff check contains a sensitive cache path: {check_id}."
     if raw_record.get("sanitized_environment_names") != list(
         _SANITIZED_INHERITED_ENVIRONMENT
@@ -558,7 +558,7 @@ def _validate_check_record(
         if not valid:
             return False, f"{check_id} {reason}"
         logs[stream] = content.decode("utf-8", errors="replace")
-    if any(
+    if sensitive_redactions and any(
         _contains_sensitive_path(log, sensitive_redactions) for log in logs.values()
     ):
         return False, f"Handoff check log contains a sensitive cache path: {check_id}."
@@ -648,8 +648,7 @@ def read_checkout_identity(
     require_upstream: bool,
 ) -> dict[str, Any]:
     branch = _git(root, "branch", "--show-current")
-    commit = _git(root, "rev-parse", "HEAD")
-    tree = _git(root, "rev-parse", "HEAD^{tree}")
+    commit, tree = _git(root, "rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     if branch != expected_branch:
         raise HandoffEvidenceError(
             f"Expected branch {expected_branch!r}, found {branch!r}."
@@ -710,7 +709,7 @@ def _recording_source_identity(
 
 
 def _dirty_paths(root: Path) -> tuple[list[str], list[str]]:
-    status = _git_raw(root, "status", "--porcelain=v1", "--untracked-files=all")
+    status = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
     dirty: set[str] = set()
     protected: set[str] = set()
     for line in status.splitlines():
@@ -722,37 +721,26 @@ def _dirty_paths(root: Path) -> tuple[list[str], list[str]]:
         if path:
             target.add(path)
     settings_path = root / "settings.json"
-    if settings_path.exists() and not _git_path_is_tracked(root, "settings.json"):
+    if settings_path.exists() and not _git(root, "ls-files", "--", "settings.json"):
         protected.add("settings.json")
     return sorted(dirty), sorted(protected)
 
 
-def _git_path_is_tracked(root: Path, path: str) -> bool:
-    git = shutil.which("git")
-    if git is None:
-        raise HandoffEvidenceError("git executable is unavailable.")
-    completed = subprocess.run(  # noqa: S603 - fixed git query.
-        [git, "ls-files", "--error-unmatch", "--", path],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    return completed.returncode == 0
-
-
 def _git(root: Path, *args: str) -> str:
-    return _git_raw(root, *args).strip()
+    """Keep Git status column one intact when parsing porcelain output."""
+    completed = _run_git(root, *args)
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise HandoffEvidenceError(f"git query failed: {detail}")
+    return completed.stdout.rstrip("\r\n")
 
 
-def _git_raw(root: Path, *args: str) -> str:
-    """Return Git output without corrupting porcelain's leading status column."""
+def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     git = shutil.which("git")
     if git is None:
         raise HandoffEvidenceError("git executable is unavailable.")
     try:
-        completed = subprocess.run(  # noqa: S603 - resolved git, fixed query args.
+        return subprocess.run(  # noqa: S603 - resolved git, fixed query args.
             [git, *args],
             cwd=root,
             check=False,
@@ -763,10 +751,6 @@ def _git_raw(root: Path, *args: str) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise HandoffEvidenceError(f"git query failed: {args!r}") from error
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        raise HandoffEvidenceError(f"git query failed: {detail}")
-    return completed.stdout.rstrip("\r\n")
 
 
 def _require_clean_source(identity: dict[str, Any]) -> None:
@@ -815,17 +799,7 @@ def validate_evidence_root(
 
 
 def _git_path_is_ignored(root: Path, path: Path) -> bool:
-    git = shutil.which("git")
-    if git is None:
-        raise HandoffEvidenceError("git executable is unavailable.")
-    completed = subprocess.run(  # noqa: S603 - fixed git query.
-        [git, "check-ignore", "--quiet", "--", path.as_posix()],
-        cwd=root,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    completed = _run_git(root, "check-ignore", "--quiet", "--", path.as_posix())
     if completed.returncode not in {0, 1}:
         detail = completed.stderr.strip() or completed.stdout.strip()
         raise HandoffEvidenceError(f"git check-ignore failed: {detail}")
@@ -904,14 +878,11 @@ def _sensitive_environment_redactions(
     spec: GateSpec,
     required_environment: dict[str, str],
 ) -> dict[str, str]:
-    redactions: dict[str, str] = {}
-    for name in spec.environment.redacted_path_names:
-        value = required_environment.get(name)
-        if not value:
-            continue
-        marker = f"<redacted:{name}>"
-        redactions[value] = marker
-    return redactions
+    return {
+        value: f"<redacted:{name}>"
+        for name in spec.environment.redacted_path_names
+        if (value := required_environment.get(name))
+    }
 
 
 _TEXT_EVIDENCE_SUFFIXES = frozenset(
@@ -919,18 +890,28 @@ _TEXT_EVIDENCE_SUFFIXES = frozenset(
 )
 
 
-def _registered_text_files(root: Path, *, spec: GateSpec) -> list[Path]:
-    files: list[Path] = []
+def _registered_files(root: Path, path: Path) -> Iterator[Path]:
+    """Apply the same containment checks before redaction and hashing."""
+    candidates = (path,) if path.is_file() else path.rglob("*")
+    for child in candidates:
+        _contained_output_path(root, child.relative_to(root).as_posix())
+        if child.is_dir():
+            continue
+        if not child.is_file():
+            raise HandoffEvidenceError(
+                "Registered artifact contains a non-regular file."
+            )
+        if child.stat().st_nlink > 1:
+            raise HandoffEvidenceError("Registered artifact contains a hard link.")
+        yield child
+
+
+def _registered_text_files(root: Path, *, spec: GateSpec) -> Iterator[Path]:
     for relative_path in spec.required_artifact_paths:
         path = _contained_output_path(root, relative_path)
-        candidates = [path] if path.is_file() else list(path.rglob("*"))
-        files.extend(
-            candidate
-            for candidate in candidates
-            if candidate.is_file()
-            and candidate.suffix.casefold() in _TEXT_EVIDENCE_SUFFIXES
-        )
-    return files
+        for child in _registered_files(root, path):
+            if child.suffix.casefold() in _TEXT_EVIDENCE_SUFFIXES:
+                yield child
 
 
 def _redact_registered_text_artifacts(
@@ -950,33 +931,25 @@ def _redact_registered_text_artifacts(
             ) from error
         redacted = _redact_sensitive_text(original, redactions)
         if redacted != original:
-            _write_text_exact(path, redacted)
-
-
-def _write_text_exact(path: Path, content: str) -> None:
-    """Write evidence text without platform newline translation."""
-    with path.open("w", encoding="utf-8", newline="") as stream:
-        stream.write(content)
+            _atomic_write_text(path, redacted)
 
 
 def _contained_output_path(root: Path, relative_path: str) -> Path:
     relative = Path(relative_path)
     if relative.is_absolute():
         raise HandoffEvidenceError("Evidence artifact path must be relative.")
-    candidate = root / relative
-    resolved = candidate.resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError as error:
-        raise HandoffEvidenceError(
-            "Evidence artifact escapes its output root."
-        ) from error
     cursor = root
     for part in relative.parts:
         cursor /= part
         if cursor.is_symlink():
             raise HandoffEvidenceError("Evidence artifact path contains a symlink.")
-    return candidate
+    try:
+        cursor.resolve().relative_to(root)
+    except (ValueError, RuntimeError, OSError) as error:
+        raise HandoffEvidenceError(
+            "Evidence artifact escapes its output root."
+        ) from error
+    return cursor
 
 
 def _validated_id(value: str, *, field: str) -> str:
@@ -1120,26 +1093,12 @@ def _file_record(path: Path, *, root: Path) -> dict[str, Any]:
 
 
 def _registered_artifact_record(path: Path, *, root: Path) -> dict[str, Any]:
-    if path.is_symlink():
-        raise HandoffEvidenceError("Registered artifact must not be a symlink.")
-    if path.is_file():
-        return {"kind": "file", **_file_record(path, root=root)}
-    if not path.is_dir():
+    if not path.exists():
         raise HandoffEvidenceError("Registered artifact does not exist.")
-
-    files: list[dict[str, Any]] = []
-    for child in sorted(path.rglob("*"), key=lambda item: item.as_posix()):
-        if child.is_symlink():
-            raise HandoffEvidenceError(
-                "Registered artifact directory contains a symlink."
-            )
-        if child.is_dir():
-            continue
-        if not child.is_file():
-            raise HandoffEvidenceError(
-                "Registered artifact directory contains a non-regular file."
-            )
-        files.append(_file_record(child, root=root))
+    files = [_file_record(child, root=root) for child in _registered_files(root, path)]
+    if path.is_file():
+        return {"kind": "file", **files[0]}
+    files.sort(key=lambda file: file["relative_path"])
     if not files:
         raise HandoffEvidenceError("Registered artifact directory is empty.")
     encoded = json.dumps(
@@ -1246,13 +1205,10 @@ def _validate_file_record(
         return False, "file record path was edited.", b""
     try:
         path = _contained_output_path(root, expected_relative_path)
-    except HandoffEvidenceError:
-        return False, "file is missing or outside the dossier.", b""
-    if not path.is_file():
-        return False, "file is missing or outside the dossier.", b""
-    try:
+        if not path.is_file():
+            return False, "file is missing or outside the dossier.", b""
         content = path.read_bytes()
-    except OSError:
+    except (HandoffEvidenceError, OSError):
         return False, "file is missing or outside the dossier.", b""
     if hashlib.sha256(content).hexdigest() != raw_record.get("sha256") or len(
         content
@@ -1272,15 +1228,6 @@ def _dossier_before_gate(
     deferred: bool = False,
 ) -> dict[str, Any]:
     dossier_path = _contained_output_path(output_root, DOSSIER_NAME)
-    payload: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "profile": release_profile,
-        "generated_at": datetime.now(UTC).isoformat(),
-        "checkout": checkout,
-        "evidence_root_policy": evidence_root_policy,
-        "source_identity": source_identity,
-        "checks": {},
-    }
     if dossier_path.exists():
         try:
             existing = json.loads(dossier_path.read_text(encoding="utf-8"))
@@ -1302,8 +1249,15 @@ def _dossier_before_gate(
             raise HandoffEvidenceError(
                 "Existing handoff dossier belongs to a different source identity."
             )
-        payload = existing
-        payload["generated_at"] = datetime.now(UTC).isoformat()
+        payload: dict[str, Any] = existing
+    else:
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "profile": release_profile,
+            "checkout": checkout,
+            "evidence_root_policy": evidence_root_policy,
+            "source_identity": source_identity,
+        }
     checks = payload.setdefault("checks", {})
     if not isinstance(checks, dict):
         raise HandoffEvidenceError("Existing handoff dossier checks are malformed.")
@@ -1319,8 +1273,7 @@ def _dossier_before_gate(
         raise HandoffEvidenceError(
             "Dashboard is recorded. Rerun a preceding gate first."
         )
-    registry_order = tuple(HANDOFF_GATE_SPECS)
-    registry_index = {name: index for index, name in enumerate(registry_order)}
+    registry_index = {name: index for index, name in enumerate(HANDOFF_GATE_SPECS)}
     current_index = registry_index[check_id]
     retained_order = [
         name
@@ -1335,6 +1288,7 @@ def _dossier_before_gate(
     payload["execution_order"] = retained_order
     if retained_order != execution_order:
         # Invalidate superseded evidence before a command can fail or be interrupted.
+        payload["generated_at"] = datetime.now(UTC).isoformat()
         _atomic_write_json(dossier_path, payload)
     return payload
 
@@ -1364,19 +1318,30 @@ def withdraw_dashboard_latest(evidence_root: Path) -> None:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as handle:
-        temporary = Path(handle.name)
-        handle.write(encoded)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    _atomic_write_text(path, encoded, newline=None)
+
+
+def _atomic_write_text(path: Path, encoded: str, *, newline: str | None = "") -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline=newline,
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def _run_bounded_command(

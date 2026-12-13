@@ -1079,53 +1079,88 @@ def test_recorder_cleans_owned_child_after_parent_exits_normally(tmp_path) -> No
     assert not Path(f"/proc/{child_pid}").exists()
 
 
-def test_pytest_skip_summary_cannot_be_recorded_as_pass(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "loop"])
+def test_redaction_rejects_linked_shard_before_writing(tmp_path, kind):
+    root = tmp_path / "output"
+    shard = root / "complete-regression-shards" / "nested" / "report.log"
+    shard.parent.mkdir(parents=True)
+    other = tmp_path / "other.log"
+    value = "/path/to/local/cache"
+    other.write_text(value, encoding="utf-8")
+    if kind != "hardlink":
+        try:
+            shard.symlink_to(shard if kind == "loop" else other)
+        except OSError:
+            pytest.skip("Creating symlinks requires platform privileges")
+    else:
+        shard.hardlink_to(other)
+
+    with pytest.raises(HandoffEvidenceError, match=r"escapes|link"):
+        recorder_module._redact_registered_text_artifacts(
+            root,
+            spec=recorder_module.HANDOFF_GATE_SPECS["complete-regression"],
+            redactions={value: "[CACHE]"},
+        )
+    assert other.read_text(encoding="utf-8") == value
+
+
+def test_failed_evidence_replacement_leaves_no_temporary_file(tmp_path):
+    target = tmp_path / "occupied"
+    target.mkdir()
+    with pytest.raises(OSError):
+        recorder_module._atomic_write_text(target, "report")
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def _record_pytest_case(
+    tmp_path, monkeypatch, check_id, source, *, selectors=(), flags=()
+):
     repo, _sha, branch = make_handoff_checkout(tmp_path)
-    (repo / "test_required_gate.py").write_text(
-        "import pytest\n\n@pytest.mark.skip(reason='required fixture missing')\n"
-        "def test_required_case():\n    pass\n",
-        encoding="utf-8",
-    )
-    git_output(repo, "add", "test_required_gate.py")
+    filename = "test_required_gate.py"
+    (repo / filename).write_text(source, encoding="utf-8")
+    git_output(repo, "add", filename)
     git_output(repo, "commit", "-qm", "add required gate")
-    sha = git_output(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/pytest-with-skip.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    command = (
-        sys.executable,
-        str(runner),
-        "--result-json",
-        f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-        "--",
-        "-q",
-        "test_required_gate.py",
+    evidence_root = (
+        repo / "build" / "handoff-evidence" / git_output(repo, "rev-parse", "HEAD")
     )
+    attestation = f"pytest-attestations/{check_id}.json"
+    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
     spec = GateSpec(
-        check_id="pytest-with-skip",
+        check_id=check_id,
         section="7",
-        argv=command,
+        argv=(
+            sys.executable,
+            str(runner),
+            "--result-json",
+            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
+            "--",
+            *flags,
+            "-q",
+            filename,
+        ),
         timeout_seconds=30,
         outcome=OutcomePolicy.pytest_strict(),
         required_artifact_paths=(attestation,),
         pytest_attestation_path=attestation,
+        required_pytest_selectors=selectors,
     )
     _install_test_gates(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="7",
-        check_id="pytest-with-skip",
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
+    return _record_command(
+        repo, evidence_root, spec, spec.resolve_argv(evidence_root), branch
     )
 
+
+def test_pytest_skip_summary_cannot_be_recorded_as_pass(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = _record_pytest_case(
+        tmp_path,
+        monkeypatch,
+        "pytest-with-skip",
+        "import pytest\n\n@pytest.mark.skip(reason='required fixture missing')\n"
+        "def test_required_case():\n    pass\n",
+    )
     assert record["return_code"] == 1
     assert record["pytest_outcomes"]["skipped"] == 1
     assert record["passed"] is False
@@ -1136,48 +1171,13 @@ def test_pytest_required_selector_without_terminal_evidence_fails_closed(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, _sha, branch = make_handoff_checkout(tmp_path)
-    (repo / "test_required_gate.py").write_text(
+    record = _record_pytest_case(
+        tmp_path,
+        monkeypatch,
+        "pytest-required-selector",
         "def test_present():\n    pass\n",
-        encoding="utf-8",
+        selectors=("test_required_gate.py::test_missing",),
     )
-    git_output(repo, "add", "test_required_gate.py")
-    git_output(repo, "commit", "-qm", "add required gate")
-    sha = git_output(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/pytest-required-selector.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    spec = GateSpec(
-        check_id="pytest-required-selector",
-        section="7",
-        argv=(
-            sys.executable,
-            str(runner),
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            "-q",
-            "test_required_gate.py",
-        ),
-        timeout_seconds=30,
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=(attestation,),
-        pytest_attestation_path=attestation,
-        required_pytest_selectors=("test_required_gate.py::test_missing",),
-    )
-    _install_test_gates(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section="7",
-        check_id=spec.check_id,
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=30,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
     assert record["return_code"] == 0
     assert record["passed"] is False
     assert "no terminal evidence" in record["failure_reason"].lower()
@@ -1187,50 +1187,15 @@ def test_early_pytest_exit_with_fake_summary_cannot_be_recorded_as_pass(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo, _sha, branch = make_handoff_checkout(tmp_path)
-    (repo / "test_early_exit.py").write_text(
+    record = _record_pytest_case(
+        tmp_path,
+        monkeypatch,
+        "early-exit",
         "import os\n\ndef test_early_exit():\n"
         "    print('================ 1 passed in 0.01s ================', flush=True)\n"
         "    os._exit(0)\n",
-        encoding="utf-8",
+        flags=("-s",),
     )
-    git_output(repo, "add", "test_early_exit.py")
-    git_output(repo, "commit", "-qm", "add early-exit gate")
-    sha = git_output(repo, "rev-parse", "HEAD")
-    evidence_root = repo / "build" / "handoff-evidence" / sha
-    attestation = "pytest-attestations/early-exit.json"
-    runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    spec = GateSpec(
-        check_id="early-exit",
-        section="7",
-        argv=(
-            sys.executable,
-            str(runner),
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            "-s",
-            "-q",
-            "test_early_exit.py",
-        ),
-        timeout_seconds=30,
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=(attestation,),
-        pytest_attestation_path=attestation,
-    )
-    _install_test_gates(monkeypatch, spec)
-
-    record = record_handoff_command(
-        repo_root=repo,
-        evidence_root=evidence_root,
-        section=spec.section,
-        check_id=spec.check_id,
-        command=spec.resolve_argv(evidence_root),
-        timeout_seconds=spec.timeout_seconds,
-        expected_branch=branch,
-        require_upstream=False,
-    )
-
     assert record["return_code"] == 0
     assert record["passed"] is False
     assert record["pytest_outcomes"]["passed"] == 0

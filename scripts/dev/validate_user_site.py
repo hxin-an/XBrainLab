@@ -70,9 +70,7 @@ REQUIRED_PAGES = (
     "case-studies/index.md",
     "case-studies/graz-2a.md",
     "case-studies/openneuro-ds003061.md",
-    "case-studies/moabb-ofner2017.md",
-    "case-studies/moabb-physionetmi.md",
-    "case-studies/moabb-lee2021mobile-erp.md",
+    *(metadata["page"] for metadata in MOABB_CASES.values()),
     "faq-limits.md",
 )
 
@@ -972,70 +970,48 @@ def _new_moabb_record(
     dataset: dict[str, Any],
     existing: dict[str, Any] | None,
     *,
+    source_digest: str,
     published: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     metadata = MOABB_CASES[dataset["id"]]
     release = source["moabb_release"]
-    identity = {
-        "manifest_id": None,
-        "app_revision": None,
-        "run_id": None,
-        "dataset_revision": None,
-        "evidence_files": [],
-    }
-    stages = {
-        key: {"status": "unverified", "evidence_files": []} for _, key in CASE_STAGES
-    }
-    publication_status = "unverified"
-    publication = None
-    observations = None
-    if (
-        published is None
-        and isinstance(existing, dict)
-        and existing.get("publication_status") == "bounded"
-        and isinstance(existing.get("publication"), dict)
-        and isinstance(existing.get("observations"), dict)
-        and isinstance(existing.get("stages"), dict)
-        and isinstance(existing.get("identity"), dict)
-    ):
-        observations_existing = existing["observations"]
-        published = {
-            "publication_status": "bounded",
-            "identity": existing["identity"],
-            "publication": existing["publication"],
-            "metrics": observations_existing.get("metrics", []),
-            "limitations": observations_existing.get("limitations", []),
-            "saliency_methods": observations_existing.get("saliency_methods", []),
-            "stage_evidence": {
-                key: existing["stages"].get(key, {}).get("evidence_files", [])
-                for _, key in CASE_STAGES
-            },
-        }
+    observation_fields = ("metrics", "limitations", "saliency_methods")
     if published is not None:
         publication_status = str(published["publication_status"])
         identity = dict(published["identity"])
-        stage_evidence = published["stage_evidence"]
-        stages = {
-            key: {
-                "status": publication_status,
-                "evidence_files": list(stage_evidence[key]),
-            }
+        publication = dict(published["publication"])
+        observations = {field: list(published[field]) for field in observation_fields}
+        evidence = published["stage_evidence"]
+    elif (
+        existing
+        and existing.get("publication_status") == "bounded"
+        and all(
+            isinstance(existing.get(field), dict)
+            for field in ("publication", "observations", "stages", "identity")
+        )
+    ):
+        publication_status = "bounded"
+        identity = dict(existing["identity"])
+        publication = dict(existing["publication"])
+        observations = {
+            field: list(existing["observations"].get(field, []))
+            for field in observation_fields
+        }
+        evidence = {
+            key: existing["stages"].get(key, {}).get("evidence_files", [])
             for _, key in CASE_STAGES
         }
-        publication = dict(published["publication"])
-        observations = {
-            "metrics": list(published["metrics"]),
-            "limitations": list(published["limitations"]),
-            "saliency_methods": list(published["saliency_methods"]),
-        }
+    else:
+        publication_status = "unverified"
+        identity = {**dict.fromkeys(IDENTITY_FIELDS), "evidence_files": []}
+        publication = observations = None
+        evidence = dict.fromkeys((key for _, key in CASE_STAGES), ())
     record = {
         "schema_version": 1,
         "case_id": metadata["case_id"],
         "page": metadata["page"],
         "publication_status": publication_status,
-        "generated_from": _generator_identity(
-            source, dataset["id"], _source_digest(MOABB_SOURCE)
-        ),
+        "generated_from": _generator_identity(source, dataset["id"], source_digest),
         "identity": identity,
         "route": {
             "source": dataset["identity"]["title"],
@@ -1046,7 +1022,10 @@ def _new_moabb_record(
             "scope": _selection_scope(dataset),
             "followable_through": "planned execution guide; recorded checkpoints pending",
         },
-        "stages": stages,
+        "stages": {
+            key: {"status": publication_status, "evidence_files": list(evidence[key])}
+            for _, key in CASE_STAGES
+        },
     }
     if publication is not None:
         record["publication"] = publication
@@ -1125,6 +1104,11 @@ def _check_moabb_publication_record(
         "evaluation_screenshot",
         "saliency_screenshot",
     }
+    docs_root = publication_io_path(DOCS_DIR).resolve()
+    expected_prefix = (
+        f"assets/evidence/moabb/{record.get('case_id')}/"
+        f"{identity.get('run_id')}-{manifest_sha}/"
+    )
     for raw_receipt in receipts:
         if not isinstance(raw_receipt, dict):
             failures.append(f"{relative} has an invalid artifact receipt")
@@ -1133,10 +1117,6 @@ def _check_moabb_publication_record(
         digest = str(raw_receipt.get("sha256") or "")
         size = raw_receipt.get("size_bytes")
         kind = raw_receipt.get("kind")
-        expected_prefix = (
-            f"assets/evidence/moabb/{record.get('case_id')}/"
-            f"{identity.get('run_id')}-{manifest_sha}/"
-        )
         if (
             not reference.startswith(expected_prefix)
             or "latest" in reference.casefold()
@@ -1152,7 +1132,6 @@ def _check_moabb_publication_record(
         if reference in receipt_by_reference:
             failures.append(f"{relative} repeats an artifact receipt")
             continue
-        docs_root = publication_io_path(DOCS_DIR).resolve()
         candidate = docs_root / reference
         target = candidate.resolve()
         if (
@@ -1219,13 +1198,14 @@ def _check_moabb_publication_record(
 
 
 def _check_moabb_generated_cases(source: dict[str, Any], failures: list[str]) -> None:
+    registry = MOABB_SOURCE.read_bytes()
     if not MOABB_SITE_COPY.is_file():
         failures.append("missing user-facing MOABB source contract")
-    elif MOABB_SITE_COPY.read_bytes() != MOABB_SOURCE.read_bytes():
+    elif MOABB_SITE_COPY.read_bytes() != registry:
         failures.append("user-facing MOABB source contract has drifted from its source")
 
     datasets = _moabb_dataset_map(source, failures)
-    source_digest = _source_digest(MOABB_SOURCE)
+    source_digest = hashlib.sha256(registry).hexdigest()
     for dataset_id, metadata in MOABB_CASES.items():
         dataset = datasets.get(dataset_id)
         if not isinstance(dataset, dict):
@@ -1287,64 +1267,52 @@ def _check_case_studies(failures: list[str]) -> None:
             failures.append(f"case-study template is missing stage: {heading}")
 
 
-def _check_user_language(failures: list[str]) -> None:
-    for source in DOCS_DIR.rglob("*.md"):
-        if source.name.startswith("_"):
-            continue
-        text = source.read_text(encoding="utf-8").lower()
-        for term in FORBIDDEN_USER_TERMS:
-            if term.lower() in text:
-                failures.append(
-                    f"{source.relative_to(ROOT)} contains developer-facing term: {term}"
-                )
-
-
-def _check_local_links(failures: list[str]) -> None:
+def _check_markdown(failures: list[str]) -> None:
+    docs_root = DOCS_DIR.resolve()
+    language_errors: list[str] = []
+    link_errors: list[str] = []
     for source in DOCS_DIR.rglob("*.md"):
         text = source.read_text(encoding="utf-8")
+        if not source.name.startswith("_"):
+            lowered = text.lower()
+            for term in FORBIDDEN_USER_TERMS:
+                if term.lower() in lowered:
+                    language_errors.append(
+                        f"{source.relative_to(ROOT)} contains developer-facing term: {term}"
+                    )
         targets = MARKDOWN_LINK.findall(text) + HTML_ASSET.findall(text)
         for raw_target in targets:
             target = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
             if not target or target.startswith(("http://", "https://", "mailto:", "#")):
                 continue
             resolved = (source.parent / target).resolve()
-            if not resolved.is_relative_to(DOCS_DIR.resolve()):
-                failures.append(
+            if not resolved.is_relative_to(docs_root):
+                link_errors.append(
                     f"{source.relative_to(ROOT)} links outside user_docs: {raw_target}"
                 )
             elif not resolved.exists():
-                failures.append(
+                link_errors.append(
                     f"{source.relative_to(ROOT)} has missing local target: {raw_target}"
                 )
+    failures.extend(language_errors)
+    failures.extend(link_errors)
 
 
 def _check_built_site(built_dir: Path, failures: list[str]) -> None:
-    expected = (
-        "index.html",
-        "getting-started/index.html",
-        "workflow/index.html",
-        "assistant/index.html",
-        "troubleshooting/index.html",
-        "case-studies/index.html",
-        "case-studies/graz-2a/index.html",
-        "case-studies/openneuro-ds003061/index.html",
-        "case-studies/moabb-ofner2017/index.html",
-        "case-studies/moabb-physionetmi/index.html",
-        "case-studies/moabb-lee2021mobile-erp/index.html",
-        "faq-limits/index.html",
-    )
-    for relative in expected:
+    excluded_outputs = ["case-studies/_template/index.html"]
+    for page in REQUIRED_PAGES:
+        path = Path(page)
+        if path.stem == "index":
+            relative = path.with_suffix(".html").as_posix()
+        else:
+            relative = (path.with_suffix("") / "index.html").as_posix()
+            if path.parent == Path("case-studies"):
+                excluded_outputs.append(
+                    f"case-studies/manifests/{path.stem}/index.html"
+                )
         if not (built_dir / relative).is_file():
             failures.append(f"built site is missing {relative}")
 
-    excluded_outputs = (
-        "case-studies/_template/index.html",
-        "case-studies/manifests/graz-2a/index.html",
-        "case-studies/manifests/openneuro-ds003061/index.html",
-        "case-studies/manifests/moabb-ofner2017/index.html",
-        "case-studies/manifests/moabb-physionetmi/index.html",
-        "case-studies/manifests/moabb-lee2021mobile-erp/index.html",
-    )
     for relative in excluded_outputs:
         if (built_dir / relative).exists():
             failures.append(f"excluded publication source was rendered: {relative}")
@@ -1570,14 +1538,14 @@ def _write_bytes_durable(path: Path, content: bytes, *, mode: int | None) -> Non
 
 
 def _validate_existing_moabb_record(
-    record: dict[str, Any], record_path: Path, dataset_id: str
+    record: dict[str, Any], record_path: Path, dataset_id: str, source_digest: str
 ) -> None:
     failures: list[str] = []
     _check_moabb_publication_record(
         record,
         record_path,
         dataset_id=dataset_id,
-        source_digest=_source_digest(MOABB_SOURCE),
+        source_digest=source_digest,
         failures=failures,
     )
     if failures:
@@ -1592,8 +1560,10 @@ def _write_moabb_cases(
     outputs: list[tuple[Path, str]] = []
     created_assets: list[Path] = []
     published = None
+    registry = MOABB_SOURCE.read_bytes()
+    source_digest = hashlib.sha256(registry).hexdigest()
     if capture_manifest is None:
-        outputs.append((MOABB_SITE_COPY, MOABB_SOURCE.read_bytes().decode("utf-8")))
+        outputs.append((MOABB_SITE_COPY, registry.decode("utf-8")))
     else:
         publication = publish_capture_manifest(
             capture_manifest_path=capture_manifest,
@@ -1616,11 +1586,14 @@ def _write_moabb_cases(
                 and existing
                 and existing.get("publication_status") == "bounded"
             ):
-                _validate_existing_moabb_record(existing, record_path, dataset_id)
+                _validate_existing_moabb_record(
+                    existing, record_path, dataset_id, source_digest
+                )
             record = _new_moabb_record(
                 source,
                 datasets[dataset_id],
                 existing,
+                source_digest=source_digest,
                 published=published[dataset_id] if published is not None else None,
             )
             outputs.append(
@@ -1662,8 +1635,7 @@ def _run_site_checks(
     _check_required_pages(failures)
     _check_case_studies(failures)
     _check_moabb_generated_cases(source, failures)
-    _check_user_language(failures)
-    _check_local_links(failures)
+    _check_markdown(failures)
     if built_dir is not None:
         resolved = built_dir if built_dir.is_absolute() else ROOT / built_dir
         _check_built_site(resolved, failures)

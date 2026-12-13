@@ -551,6 +551,7 @@ def test_generated_case_renders_bounded_metrics_screenshots_and_limits() -> None
         source,
         dataset,
         existing=None,
+        source_digest=hashlib.sha256(user_site.MOABB_SOURCE.read_bytes()).hexdigest(),
         published=published,
     )
     page = user_site._render_moabb_page(source, dataset, record)
@@ -582,7 +583,12 @@ def test_sync_does_not_preserve_manual_evidence_promotion() -> None:
         },
     }
 
-    record = user_site._new_moabb_record(source, dataset, manually_promoted)
+    record = user_site._new_moabb_record(
+        source,
+        dataset,
+        manually_promoted,
+        source_digest=hashlib.sha256(user_site.MOABB_SOURCE.read_bytes()).hexdigest(),
+    )
 
     assert record["publication_status"] == "unverified"
     assert record["identity"]["evidence_files"] == []
