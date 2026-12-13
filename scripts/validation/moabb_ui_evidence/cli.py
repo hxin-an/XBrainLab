@@ -17,7 +17,6 @@ from scripts.validation.moabb_user_journeys.registry import (
 )
 from scripts.validation.moabb_user_journeys.storage import (
     RUN_ID_PATTERN,
-    default_plan_path,
     load_validated_plan,
     validate_plan_cache,
 )
@@ -56,11 +55,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     registry_path = args.registry.resolve()
     registry = load_registry(registry_path)
-    plan_path = (args.plan or default_plan_path(registry)).resolve()
     plan = load_validated_plan(
-        plan_path,
-        registry=registry,
-        registry_path=registry_path,
+        args.plan, registry=registry, registry_path=registry_path
     )
 
     # This is the exact-source fail-closed boundary. Qt is not imported until

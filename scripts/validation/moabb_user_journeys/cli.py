@@ -38,13 +38,17 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="action", required=True)
 
     plan = subparsers.add_parser("plan", help="Write a no-download resource plan.")
-    _add_dataset_selection(plan)
-    plan.add_argument("--output", type=Path)
-
     validate = subparsers.add_parser(
         "validate", help="Verify cache integrity and optionally review product import."
     )
-    _add_dataset_selection(validate)
+    for command in (plan, validate):
+        command.add_argument(
+            "--dataset",
+            action="append",
+            dest="dataset_ids",
+            help="Registry dataset id; repeat to select multiple. Defaults to all.",
+        )
+    plan.add_argument("--output", type=Path)
     validate.add_argument("--plan", type=Path)
     validate.add_argument("--files-only", action="store_true")
     validate.add_argument("--confirm-resource-plan", action="store_true")
@@ -57,20 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     registry_path = args.registry.resolve()
     registry = load_registry(registry_path)
-    if args.action == "plan":
-        return _plan(args, registry, registry_path)
     if args.action == "validate":
         return _validate(args, registry, registry_path)
-    raise AssertionError(f"Unhandled action: {args.action}")
-
-
-def _add_dataset_selection(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--dataset",
-        action="append",
-        dest="dataset_ids",
-        help="Registry dataset id; repeat to select multiple. Defaults to all.",
-    )
+    return _plan(args, registry, registry_path)
 
 
 def _plan(
@@ -105,7 +98,7 @@ def _validate(
     registry_path: Path,
 ) -> int:
     plan = load_validated_plan(
-        (args.plan or default_plan_path(registry)).resolve(),
+        args.plan,
         registry=registry,
         registry_path=registry_path,
         dataset_ids=args.dataset_ids,

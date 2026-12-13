@@ -103,13 +103,14 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 def load_validated_plan(
-    path: Path,
+    path: Path | None,
     *,
     registry: dict[str, Any],
     registry_path: Path = DEFAULT_REGISTRY_PATH,
     dataset_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Require the exact written plan for the current registry selection."""
+    """Require the exact plan, resolving the registry default for either CLI."""
+    path = (path or default_plan_path(registry)).resolve()
     if not path.exists():
         raise FileNotFoundError(f"Validated plan is missing: {path}")
     plan = json.loads(path.read_text(encoding="utf-8"))
@@ -118,23 +119,19 @@ def load_validated_plan(
         dataset_ids=dataset_ids,
         registry_path=registry_path,
     )
-    stable_keys = (
-        "schema_version",
-        "registry_sha256",
-        "registry_profile",
-        "moabb_release",
-        "dataset_ids",
-        "data_root",
-        "expected_download_bytes",
-        "max_download_bytes",
-        "minimum_free_space_after_fetch_bytes",
-        "serial_downloads",
-        "files",
-        "plan_id",
-    )
-    mismatches = [key for key in stable_keys if plan.get(key) != expected.get(key)]
-    if mismatches or plan.get("validated") is not True:
-        detail = ", ".join(mismatches) or "validated"
+    if not isinstance(plan, dict):
+        raise ValueError("Validated plan must be a JSON object")
+    # Disk space and time are observations. Compare the remaining JSON exactly,
+    # including nested types (Python considers True and 1 equal).
+    mismatches = [
+        key
+        for key, value in expected.items()
+        if key not in {"created_at", "free_bytes_at_plan"}
+        and json.dumps(plan.get(key), sort_keys=True)
+        != json.dumps(value, sort_keys=True)
+    ]
+    if mismatches:
+        detail = ", ".join(mismatches)
         raise ValueError(
             f"Plan does not match the current registry selection: {detail}"
         )

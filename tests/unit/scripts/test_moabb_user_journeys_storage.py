@@ -41,14 +41,20 @@ def test_plan_is_no_download_serial_and_below_cap(tmp_path, monkeypatch) -> None
     )
 
 
-def test_written_plan_fails_closed_after_tampering(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [("expected_download_bytes", 0), ("serial_downloads", 1), ("validated", 1)],
+)
+def test_written_plan_fails_closed_after_tampering(
+    tmp_path: Path, field, invalid
+) -> None:
     registry = load_registry()
     plan = build_plan(registry)
-    plan["expected_download_bytes"] += 1
+    plan[field] = invalid
     path = tmp_path / "plan.json"
     write_json_atomic(path, plan)
 
-    with pytest.raises(ValueError, match="expected_download_bytes"):
+    with pytest.raises(ValueError, match=field):
         load_validated_plan(path, registry=registry)
 
 
