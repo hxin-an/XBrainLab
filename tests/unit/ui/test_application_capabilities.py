@@ -1204,13 +1204,13 @@ def test_execute_application_command_async_ignores_result_after_widget_deleted(
     assert application_command_registry().active_count(widget) == 0
 
 
-def test_real_threadpool_cleanup_does_not_dereference_deleted_widget(
-    qtbot,
-    monkeypatch,
-):
-    study = Study()
+@pytest.mark.parametrize("teardown", ["delete", "window_closing"])
+def test_real_threadpool_suppresses_callbacks_during_teardown(qtbot, teardown):
     widget = QWidget()
-    cast(Any, widget).main_window = SimpleNamespace(study=study)
+    main_window = SimpleNamespace(study=Study(), _closing_in_progress=False)
+    cast(Any, widget).main_window = main_window
+    if teardown == "window_closing":
+        qtbot.addWidget(widget)
     worker_started = threading.Event()
     worker_release = threading.Event()
     callbacks = []
@@ -1232,9 +1232,14 @@ def test_real_threadpool_cleanup_does_not_dereference_deleted_widget(
     assert worker_started.wait(timeout=1.0)
     assert application_command_registry().active_count(widget) == 1
 
-    widget.deleteLater()
-    qtbot.waitUntil(lambda: sip.isdeleted(widget), timeout=1_000)
-    worker_release.set()
+    try:
+        if teardown == "delete":
+            widget.deleteLater()
+            qtbot.waitUntil(lambda: sip.isdeleted(widget), timeout=1_000)
+        else:
+            main_window._closing_in_progress = True
+    finally:
+        worker_release.set()
     qtbot.waitUntil(
         lambda: application_command_registry().active_count(widget) == 0,
         timeout=1_000,
@@ -1300,48 +1305,6 @@ def test_real_threadpool_delivers_terminal_callback_on_gui_thread(
     assert (results == [result]) is (outcome == "success")
     assert (len(errors) == 1) is (outcome == "error")
     assert busy_states == [True, False]
-
-
-def test_async_result_is_suppressed_after_main_window_starts_closing(
-    qtbot,
-    monkeypatch,
-):
-    study = Study()
-    widget = QWidget()
-    main_window = SimpleNamespace(study=study, _closing_in_progress=False)
-    cast(Any, widget).main_window = main_window
-    qtbot.addWidget(widget)
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    callbacks = []
-    refreshes = []
-    result = _query_result(raw_changed=True)
-
-    def execute(_command):
-        worker_started.set()
-        assert worker_release.wait(timeout=2.0)
-        return result
-
-    runtime = _ApplicationRuntimeFake(execute=execute)
-
-    assert execute_application_command_async(
-        widget,
-        QueryStateCommand(),
-        on_result=callbacks.append,
-        runtime=runtime,
-    )
-    assert worker_started.wait(timeout=1.0)
-    assert application_command_registry().active_count(widget) == 1
-
-    main_window._closing_in_progress = True
-    worker_release.set()
-    qtbot.waitUntil(
-        lambda: application_command_registry().active_count(widget) == 0,
-        timeout=1_000,
-    )
-
-    assert callbacks == []
-    assert refreshes == []
 
 
 def test_execute_application_command_async_returns_false_for_non_product_study(

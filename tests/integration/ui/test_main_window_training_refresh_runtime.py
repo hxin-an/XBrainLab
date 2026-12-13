@@ -367,7 +367,6 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
 
     def _drive_split(
         *,
-        action: str,
         edit_value: str | None = None,
         screenshot_dir: Path | None = None,
     ) -> dict[str, object]:
@@ -437,24 +436,18 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
                         str(screenshot_dir / "split-reopened-step2.png")
                     )
                     screenshot_written = True
-                if action == "back":
+                if edit_value is None:
                     assert step_two.btn_back is not None
                     phase = "close-step-one"
                     QTimer.singleShot(10, _advance)
                     step_two.btn_back.click()
                     return
-                elif action == "save":
-                    phase = "complete"
-                    step_two.btn_confirm.click()
-                elif action == "edit-save" and not changed_entry:
-                    assert edit_value is not None
+                if not changed_entry:
                     changed_entry = True
                     step_two.test_widgets[0][1].setText(edit_value)
-                elif action == "edit-save":
+                else:
                     phase = "complete"
                     step_two.btn_confirm.click()
-                else:  # pragma: no cover - test driver misuse
-                    raise AssertionError(f"Unexpected split action: {action}")
             elif phase == "close-step-one" and step_one is not None:
                 phase = "complete"
                 step_one.reject()
@@ -463,15 +456,15 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
 
         QTimer.singleShot(0, _advance)
         outcome = sidebar.split_data()
-        if action == "back":
+        if edit_value is None:
             assert outcome.status.value == "cancelled"
         else:
             assert outcome.status.value == "accepted"
         return observed
 
     try:
-        _drive_split(action="back")
-        _drive_split(action="edit-save", edit_value="0.25")
+        _drive_split()
+        _drive_split(edit_value="0.25")
         qtbot.waitUntil(
             lambda: service.get_view_publication().state.dataset.split_spec_saved,
             timeout=10_000,
@@ -483,7 +476,7 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
         saved_before_reopen = (
             service.get_view_publication().state.dataset.split_specification
         )
-        reopened_then_cancelled = _drive_split(action="back")
+        reopened_then_cancelled = _drive_split()
         expected_step_one = (
             saved_before_reopen["train_type"],
             saved_before_reopen["is_cross_validation"],
@@ -504,7 +497,6 @@ def test_saved_split_reopens_for_real_preview_and_edit_before_training(
             == saved_before_reopen
         )
         reopened_then_edited = _drive_split(
-            action="edit-save",
             edit_value="0.4",
             screenshot_dir=tmp_path,
         )

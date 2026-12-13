@@ -493,11 +493,10 @@ def test_deferred_view_ack_releases_retained_training_terminal_event() -> None:
     assert delivery.delivered_count == 1
 
 
-def test_saliency_delivery_waits_for_canonical_view_acknowledgement(
-    monkeypatch,
-) -> None:
+@pytest.mark.parametrize("stale", [False, True], ids=["unacknowledged", "stale"])
+def test_saliency_delivery_requires_a_current_acknowledged_view(monkeypatch, stale):
     service = ApplicationService(Study())
-    publish_view = MagicMock(return_value=False)
+    publish_view = MagicMock(return_value=stale)
     notify_visualization = MagicMock(return_value=True)
     monkeypatch.setattr(
         service.publication_lifecycle,
@@ -510,38 +509,11 @@ def test_saliency_delivery_waits_for_canonical_view_acknowledgement(
         notify_visualization,
     )
 
+    if stale:
+        service._view_coordinator.mark_stale("mutation in progress")
+        monkeypatch.setattr(service, "_mutation_in_progress", True)
     assert service.publication_lifecycle.notify_saliency_publication_changed() is False
-
-    publish_view.assert_called_once()
-    notify_visualization.assert_not_called()
-
-
-def test_saliency_delivery_does_not_publish_stale_view_during_mutation(
-    monkeypatch,
-) -> None:
-    service = ApplicationService(Study())
-    publish_view = MagicMock(return_value=True)
-    notify_visualization = MagicMock(return_value=True)
-    monkeypatch.setattr(
-        service.publication_lifecycle,
-        "_publish_view_changed",
-        publish_view,
-    )
-    monkeypatch.setattr(
-        service.publication_lifecycle._visualization,
-        "notify",
-        notify_visualization,
-    )
-    service._view_coordinator.mark_stale("mutation in progress")
-    service._mutation_in_progress = True
-    try:
-        assert (
-            service.publication_lifecycle.notify_saliency_publication_changed() is False
-        )
-    finally:
-        service._mutation_in_progress = False
-
-    publish_view.assert_not_called()
+    assert publish_view.call_count == (0 if stale else 1)
     notify_visualization.assert_not_called()
 
 
