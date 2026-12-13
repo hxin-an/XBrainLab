@@ -17,7 +17,7 @@ from .bids_montage_preparation import (
 from .montage_capability import (
     MontageCoordinateDimension,
     montage_geometry_capabilities,
-    montage_layout_issues,
+    review_montage_layout,
 )
 
 
@@ -171,7 +171,7 @@ class MontagePreparationLifecycle:
                     "No retained BIDS electrode layout is available to restore."
                 )
             aggregate = self._bids_restore_snapshot.aggregate
-            issues = montage_layout_issues(
+            _, issues = review_montage_layout(
                 selected_channels,
                 aggregate.channel_names,
                 aggregate.channel_names,

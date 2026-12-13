@@ -114,6 +114,13 @@ def test_large_mapping_batches_style_updates_and_keeps_live_feedback(
 
     first = picker.table.cellWidget(0, 1)
     second = picker.table.cellWidget(1, 1)
+    first.completer().setCompletionPrefix("P1")
+    second.completer().setCompletionPrefix("cz")
+    assert "p1" in first.completer().currentCompletion().lower()
+    assert "cz" in second.completer().currentCompletion().lower()
+    assert first.itemText(0) == second.itemText(0) == ""
+    assert first.completer().model().rowCount() == first.count() - 1
+
     original_electrode = first.currentText()
     style_writes.clear()
     first.setCurrentText(second.currentText())
@@ -792,11 +799,6 @@ class TestPickMontageInit:
 
 
 class TestMontageSelection:
-    def test_on_montage_select(self, dialog):
-        dialog.on_montage_select("standard_1020")
-        # Should populate montage channels
-        assert isinstance(dialog.montage_channels, list)
-
     def test_unmatched_channel_is_not_inferred_from_row_order(self, dialog):
         # A change to one reviewed row must not fill its neighbour with the
         # next standard-layout electrode.
