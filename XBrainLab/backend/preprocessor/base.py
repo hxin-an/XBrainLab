@@ -1,6 +1,6 @@
 """Base class for all EEG preprocessors."""
 
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any
 
@@ -143,33 +143,23 @@ class PreprocessBase:
                 )
                 self._process_recording(preprocessed_data, *args, **kwargs)
 
-        pending = iter(self.preprocessed_data_list)
         with ThreadPoolExecutor(
             max_workers=worker_count,
             thread_name_prefix="XBrainLab-preprocess-recording",
         ) as executor:
-            active: set[Future[None]] = set()
-            for _ in range(min(worker_count, total)):
-                active.add(executor.submit(process_one, next(pending)))
-            while active:
-                finished, _ = wait(active)
-                for future in finished:
-                    active.remove(future)
-                    # wait() drains this bounded batch; no queued futures remain
-                    # to cancel if one transform failed. Do not admit another batch.
+            # Submit only one bounded batch. Executor shutdown drains admitted
+            # workers before propagating a transform failure or cancellation.
+            for start in range(0, total, worker_count):
+                batch = self.preprocessed_data_list[start : start + worker_count]
+                futures = [executor.submit(process_one, row) for row in batch]
+                for future in futures:
                     future.result()
-                completed += len(finished)
+                completed += len(batch)
                 owned_work_checkpoint(
                     "Preprocessing EEG recordings",
                     completed=completed,
                     total=total,
                 )
-                for _ in finished:
-                    try:
-                        preprocessed_data = next(pending)
-                    except StopIteration:
-                        break
-                    active.add(executor.submit(process_one, preprocessed_data))
         return self.preprocessed_data_list
 
     def _has_distinct_mne_instances(self) -> bool:

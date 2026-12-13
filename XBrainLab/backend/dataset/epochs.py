@@ -186,6 +186,15 @@ def _source_sampling_frequency(data: mne.BaseEpochs, epoch_sfreq: float) -> floa
     return source_sfreq
 
 
+def _source_window(
+    tmin: float, sample_count: int, source_sfreq: float, epoch_sfreq: float
+) -> tuple[int, int]:
+    """Return start offset and width on the original event grid after resampling."""
+    return int(np.rint(tmin * source_sfreq)), int(
+        np.rint(sample_count * source_sfreq / epoch_sfreq)
+    )
+
+
 def _computed_epoch_window_provenance(
     preprocessed_data: Raw,
     data: mne.BaseEpochs,
@@ -211,9 +220,8 @@ def _computed_epoch_window_provenance(
 
     tmin_seconds = float(times[0])
     tmax_seconds = float(times[-1])
-    start_offset = int(np.rint(tmin_seconds * source_sfreq))
-    source_window_samples = int(
-        np.rint(len(times) * source_sfreq / epoch_sfreq),
+    start_offset, source_window_samples = _source_window(
+        tmin_seconds, len(times), source_sfreq, epoch_sfreq
     )
     if source_window_samples <= 0:
         raise ValueError("MNE epoch window must contain at least one source sample")
@@ -376,14 +384,10 @@ def read_verified_epoch_window_provenance(
             fif_bounds = (first / fif_sfreq, (first + len(times) - 1) / fif_sfreq)
             if bounds != fif_bounds:
                 return None
-        expected_start = item.event_sample + int(
-            np.rint(item.tmin_seconds * item.source_sfreq),
+        offset, expected_samples = _source_window(
+            item.tmin_seconds, len(times), item.source_sfreq, item.epoch_sfreq
         )
-        expected_samples = int(
-            np.rint(
-                len(times) * item.source_sfreq / item.epoch_sfreq,
-            ),
-        )
+        expected_start = item.event_sample + offset
         if (
             expected_samples <= 0
             or item.window_start_sample != expected_start
@@ -442,8 +446,10 @@ def resampled_epoch_source_metadata(
     tmin, tmax = float(data.times[0]), float(data.times[-1])
     updated: list[str] = []
     for item in provenance:
-        start = item.event_sample + int(np.rint(tmin * item.source_sfreq))
-        samples = int(np.rint(len(data.times) * item.source_sfreq / epoch_sfreq))
+        offset, samples = _source_window(
+            tmin, len(data.times), item.source_sfreq, epoch_sfreq
+        )
+        start = item.event_sample + offset
         updated.append(
             _serialize_epoch_window_provenance(
                 replace(
@@ -584,12 +590,8 @@ class Epochs:
             remapped.append((events, event_id))
             subject_name = preprocessed_data.get_subject_name()
             session_name = preprocessed_data.get_session_name()
-            if subject_name not in map_subject:
-                map_subject[subject_name] = len(map_subject)
-            if session_name not in map_session:
-                map_session[session_name] = len(map_session)
-            subject_idx = map_subject[subject_name]
-            session_idx = map_session[session_name]
+            subject_idx = map_subject.setdefault(subject_name, len(map_subject))
+            session_idx = map_session.setdefault(session_name, len(map_session))
 
             subject_parts.append(np.full(epoch_len, subject_idx))
             session_parts.append(np.full(epoch_len, session_idx))
@@ -618,8 +620,8 @@ class Epochs:
                 self.epoch_window_provenance,
             )
 
-        self.session_map = {map_session[i]: i for i in map_session}
-        self.subject_map = {map_subject[i]: i for i in map_subject}
+        self.session_map = {code: name for name, code in map_session.items()}
+        self.subject_map = {code: name for name, code in map_subject.items()}
         self.label_map = {code: name for name, code in self.event_id.items()}
         for source, (events, event_id) in zip(
             preprocessed_data_list, remapped, strict=True
@@ -973,10 +975,7 @@ class Epochs:
         events[:, 0] = np.arange(n_epochs) * 1000  # distinct onset
         events[:, 2] = self.label.astype(int)
 
-        # event_id might need to be inverted or checked if values match label indices
-        # self.event_id is {name: int}. self.label is int.
-
-        epochs = mne.EpochsArray(
+        return mne.EpochsArray(
             data=self.data,
             info=info,
             events=events,
@@ -984,5 +983,3 @@ class Epochs:
             tmin=self.tmin,
             verbose=False,
         )
-
-        return epochs

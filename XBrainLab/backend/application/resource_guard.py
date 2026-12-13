@@ -14,7 +14,13 @@ from itertools import islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from XBrainLab.backend.load_data import import_resource_estimation
+from XBrainLab.backend.preprocessor.epoch_validation import (
+    epoch_event_selection,
+    epoch_sample_offsets,
+)
 from XBrainLab.backend.utils.cuda_errors import (
     is_cuda_oom_error as _is_cuda_oom_error,
 )
@@ -579,11 +585,6 @@ class ResourceChecker:
         if tmax_value < tmin_value:
             raise ValueError("Epoch end time must not be before its start time.")
 
-        selected_names = (
-            None
-            if selected_event_names is None
-            else {str(name) for name in selected_event_names}
-        )
         source_details: list[dict[str, Any]] = []
         total_selected_events = 0
         total_channel_samples = 0
@@ -592,20 +593,17 @@ class ResourceChecker:
             events, event_id = source.get_event_list()
             if not isinstance(event_id, dict):
                 raise ValueError("Epoch event identifiers could not be inspected.")
-            selected_ids = {
-                int(identifier)
-                for name, identifier in event_id.items()
-                if selected_names is None or str(name) in selected_names
-            }
-            selected_count = sum(
-                1 for event in events if int(event[-1]) in selected_ids
+            mask, _ = epoch_event_selection(
+                np.asarray(events), event_id, selected_event_names
             )
+            selected_count = int(np.count_nonzero(mask))
             channel_count = int(source.get_nchan())
             sfreq = float(source.get_sfreq())
             if channel_count <= 0 or not math.isfinite(sfreq) or sfreq <= 0:
                 raise ValueError("Epoch channel or sampling metadata is invalid.")
-            start_offset = round(tmin_value * sfreq)
-            stop_offset = round(tmax_value * sfreq)
+            start_offset, stop_offset = epoch_sample_offsets(
+                tmin_value, tmax_value, sfreq
+            )
             window_samples = stop_offset - start_offset + 1
             if window_samples <= 0:
                 raise ValueError("Epoch window does not contain any samples.")

@@ -5,30 +5,15 @@ import pytest
 from XBrainLab.backend import preprocessor
 from XBrainLab.backend.dataset.recording import Raw
 
-from .test_base import (
-    _generate_mne,
-    base_fs,
-    raw,  # noqa: F401
-)
 
-
-# epoch
 @pytest.fixture
-def mne_epoch():
-    mne_raw = _generate_mne(base_fs, ["Fp1", "Fp2", "F3", "F4"], "eeg")
-
+def epoch(raw):
     events = np.array([[1, 0, 1], [2, 0, 2], [3, 0, 3], [4, 0, 4]])
     event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
     epochs = mne.Epochs(
-        mne_raw, events, event_id, tmin=0, tmax=5, baseline=None, preload=True
+        raw.get_mne(), events, event_id, tmin=0, tmax=5, baseline=None, preload=True
     )
-    return epochs
-
-
-@pytest.fixture
-def epoch(mne_epoch):
-    path = "tests/test_data/sub-01_ses-01_task-rest_eeg.fif"
-    return Raw(path, mne_epoch)
+    return Raw(raw.get_filepath(), epochs)
 
 
 # edit event
@@ -55,7 +40,7 @@ def test_filtering(target_str, request):
     fs = 100
     processor.data_preprocess(1, fs)
     result = processor.get_preprocessed_data_list()[0]
-    assert target.get_filter_range() == (0, base_fs / 2)
+    assert target.get_filter_range() == (0, 250)
     assert result.get_filter_range() == (1, fs)
     assert result.get_preprocess_history()[0] == "Filtering 1 ~ " + str(fs) + " Hz"
 
@@ -68,7 +53,7 @@ def test_resample(target_str, request):
     fs = 50
     processor.data_preprocess(fs)
     result = processor.get_preprocessed_data_list()[0]
-    assert target.get_sfreq() == base_fs
+    assert target.get_sfreq() == 500
     assert result.get_sfreq() == fs
     assert result.get_preprocess_history()[-1] == "Resample to " + str(fs) + "Hz"
 
@@ -97,12 +82,12 @@ def test_epoch_wrong_type(method, epoch):
 
 
 @pytest.mark.parametrize("method", [preprocessor.TimeEpoch, preprocessor.WindowEpoch])
-def test_epoch_wrong_events(method, raw):  # noqa: F811
+def test_epoch_wrong_events(method, raw):
     with pytest.raises(ValueError, match=r"No event markers found.*"):
         method([raw])
 
 
-def test_sliding_epoch_error(raw):  # noqa: F811
+def test_sliding_epoch_error(raw):
     events = np.array([[1, 0, 1], [2, 0, 2], [3, 0, 3], [4, 0, 4]])
     event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
     raw.set_event(events, event_id)
@@ -123,14 +108,6 @@ def annotated_raw():
     event_id = {"a": 1, "b": 2, "c": 3, "d": 4}
     annotated_raw.set_event(events, event_id)
     return annotated_raw
-
-
-def test_time_epoch_no_epochs(annotated_raw):
-    processor = preprocessor.TimeEpoch([annotated_raw])
-    with pytest.raises(ValueError, match=r"No event markers found."):
-        processor.data_preprocess(
-            baseline=None, selected_event_names=["g"], tmin=0, tmax=1
-        )
 
 
 def test_time_epoch_without_baseline(annotated_raw):
@@ -210,7 +187,7 @@ def test_window_epoch(annotated_raw):
 
 # normalization
 def test_raw_normalization_is_deferred_without_reading_recording_statistics(
-    raw,  # noqa: F811
+    raw,
 ):
     original = raw.get_mne().get_data().copy()
     processor = preprocessor.Normalize([raw])

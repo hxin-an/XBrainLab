@@ -15,7 +15,11 @@ from XBrainLab.backend.dataset.recording import Raw
 from ..application.owned_work import owned_work_checkpoint
 from ..dataset.epochs import mark_xbrainlab_raw_event_source_epochs
 from .base import PreprocessBase
-from .epoch_validation import validate_epoch_events
+from .epoch_validation import (
+    epoch_event_selection,
+    epoch_sample_offsets,
+    validate_epoch_events,
+)
 from .normalize import Normalize
 
 
@@ -60,12 +64,6 @@ def summarize_epoch_boundaries(
     selected_total = 0
     excluded_total = 0
     affected_recordings = 0
-    requested_names = (
-        set(selected_event_names)
-        if isinstance(selected_event_names, (list, dict))
-        else None
-    )
-
     total = len(data_list)
     for index, data in enumerate(data_list):
         owned_work_checkpoint(
@@ -76,29 +74,15 @@ def summarize_epoch_boundaries(
         events, event_id = data.get_event_list()
         event_array = np.asarray(events)
         if event_array.ndim == 2 and event_array.shape[1] >= 3:
-            selected_codes = {
-                int(code)
-                for name, code in event_id.items()
-                if requested_names is None or str(name) in requested_names
-            }
-            if selected_codes:
-                selected = event_array[
-                    np.isin(
-                        event_array[:, -1].astype(int, copy=False),
-                        list(selected_codes),
-                    )
-                ]
-                selected_total += len(selected)
-                if len(selected):
-                    raw = data.get_mne()
-                    excluded = TimeEpoch._boundary_drop_count(
-                        raw,
-                        selected,
-                        tmin=tmin,
-                        tmax=tmax,
-                    )
-                    excluded_total += excluded
-                    affected_recordings += int(excluded > 0)
+            mask, _ = epoch_event_selection(event_array, event_id, selected_event_names)
+            selected = event_array[mask]
+            selected_total += len(selected)
+            if len(selected):
+                excluded = TimeEpoch._boundary_drop_count(
+                    data.get_mne(), selected, tmin=tmin, tmax=tmax
+                )
+                excluded_total += excluded
+                affected_recordings += int(excluded > 0)
         owned_work_checkpoint(
             "Checking EEG epoch boundaries",
             completed=index + 1,
@@ -245,21 +229,9 @@ class TimeEpoch(PreprocessBase):
         """
         raw_events, raw_event_id = preprocessed_data.get_event_list()
 
-        selected_event_id = {}
-        if selected_event_names is None:
-            # If None, select all available events
-            selected_event_id = raw_event_id.copy()
-        else:
-            for event_name in selected_event_names:
-                if event_name in raw_event_id:
-                    selected_event_id[event_name] = raw_event_id[event_name]
-
-        selection_mask = np.zeros(raw_events.shape[0], dtype=bool)
-        for event_id in selected_event_id.values():
-            selection_mask = np.logical_or(
-                selection_mask,
-                raw_events[:, -1] == event_id,
-            )
+        selection_mask, selected_event_id = epoch_event_selection(
+            raw_events, raw_event_id, selected_event_names
+        )
         selected_events = raw_events[selection_mask]
 
         if len(selected_events) == 0:
@@ -350,24 +322,23 @@ class TimeEpoch(PreprocessBase):
             aliases[event_name] = label_name
         return aliases
 
-    @classmethod
+    @staticmethod
     def _apply_event_label_aliases(
-        cls,
         selected_events: np.ndarray,
-        selected_event_id: Mapping[str, int],
-        event_label_aliases: Mapping[str, str] | None,
+        selected_event_id: dict[str, int],
+        aliases: Mapping[str, str] | None,
     ) -> tuple[np.ndarray, dict[str, int]]:
-        aliases = cls._normalized_event_label_aliases(event_label_aliases)
         if not aliases:
-            return selected_events, dict(selected_event_id)
+            return selected_events, selected_event_id
 
-        semantic_events = selected_events.copy()
+        # Boolean indexing detached these rows from the source event table.
         semantic_event_id: dict[str, int] = {}
         for raw_name, raw_code in selected_event_id.items():
             display_name = aliases.get(str(raw_name), str(raw_name))
             semantic_code = semantic_event_id.setdefault(display_name, int(raw_code))
-            semantic_events[semantic_events[:, -1] == raw_code, -1] = semantic_code
-        return semantic_events, semantic_event_id
+            if raw_code != semantic_code:
+                selected_events[selected_events[:, -1] == raw_code, -1] = semantic_code
+        return selected_events, semantic_event_id
 
     @staticmethod
     def _boundary_drop_count(
@@ -379,8 +350,7 @@ class TimeEpoch(PreprocessBase):
     ) -> int:
         """Count selected events whose fixed window exceeds recording bounds."""
         sfreq = float(mne_raw.info["sfreq"])
-        start_offset = round(float(tmin) * sfreq)
-        stop_offset = round(float(tmax) * sfreq)
+        start_offset, stop_offset = epoch_sample_offsets(tmin, tmax, sfreq)
         first_sample = int(mne_raw.first_samp)
         last_sample = int(mne_raw.last_samp)
         event_samples = selected_events[:, 0].astype(int, copy=False)

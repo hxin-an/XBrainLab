@@ -167,7 +167,7 @@ class PreprocessStateService(Observable):
         source_data: Sequence[Any],
     ) -> PreparedPreprocessData:
         return self._prepare_processor(
-            self._processor("Filtering"),
+            self._processor_provider("Filtering"),
             l_freq,
             h_freq,
             notch_freqs=notch_freqs,
@@ -179,7 +179,7 @@ class PreprocessStateService(Observable):
         self, rate: float, *, source_data: Sequence[Any]
     ) -> PreparedPreprocessData:
         return self._prepare_processor(
-            self._processor("Resample"),
+            self._processor_provider("Resample"),
             rate,
             source_data=source_data,
             progress_stage="Resampling EEG recordings",
@@ -192,7 +192,7 @@ class PreprocessStateService(Observable):
         source_data: Sequence[Any],
     ) -> PreparedPreprocessData:
         return self._prepare_processor(
-            self._processor("Rereference"),
+            self._processor_provider("Rereference"),
             ref_channels=channels,
             source_data=source_data,
             progress_stage="Rereferencing EEG recordings",
@@ -202,7 +202,7 @@ class PreprocessStateService(Observable):
         self, method: str, *, source_data: Sequence[Any]
     ) -> PreparedPreprocessData:
         return self._prepare_processor(
-            self._processor("Normalize"),
+            self._processor_provider("Normalize"),
             norm=method,
             source_data=source_data,
             progress_stage="Normalizing EEG recordings",
@@ -230,7 +230,7 @@ class PreprocessStateService(Observable):
             # copy here only duplicates memory traffic before that boundary.
             working_list = self._process_working_list(
                 data_list,
-                self._processor("Filtering"),
+                self._processor_provider("Filtering"),
                 l_freq,
                 h_freq,
                 notch_freqs=None,
@@ -239,7 +239,7 @@ class PreprocessStateService(Observable):
             if notch_freq:
                 working_list = self._process_working_list(
                     working_list,
-                    self._processor("Filtering"),
+                    self._processor_provider("Filtering"),
                     None,
                     None,
                     notch_freqs=[notch_freq],
@@ -248,21 +248,21 @@ class PreprocessStateService(Observable):
             if rate:
                 working_list = self._process_working_list(
                     working_list,
-                    self._processor("Resample"),
+                    self._processor_provider("Resample"),
                     rate,
                     progress_stage="Resampling EEG recordings",
                 )
             if ref_channels:
                 working_list = self._process_working_list(
                     working_list,
-                    self._processor("Rereference"),
+                    self._processor_provider("Rereference"),
                     ref_channels=ref_channels,
                     progress_stage="Rereferencing EEG recordings",
                 )
             if normalization:
                 working_list = self._process_working_list(
                     working_list,
-                    self._processor("Normalize"),
+                    self._processor_provider("Normalize"),
                     norm=normalization,
                     progress_stage="Normalizing EEG recordings",
                 )
@@ -292,8 +292,8 @@ class PreprocessStateService(Observable):
             epoch_options["event_label_aliases_by_source"] = (
                 event_label_aliases_by_source
             )
-        prepared = self._prepare_processor(
-            self._processor("TimeEpoch"),
+        return self._prepare_processor(
+            self._processor_provider("TimeEpoch"),
             baseline,
             selected_events,
             tmin,
@@ -302,10 +302,6 @@ class PreprocessStateService(Observable):
             **epoch_options,
             source_data=source_data,
             progress_stage="Creating EEG epochs",
-        )
-        return PreparedPreprocessData(
-            source_identity=prepared.source_identity,
-            data=prepared.data,
             lock_dataset=True,
         )
 
@@ -350,6 +346,7 @@ class PreprocessStateService(Observable):
         *args: Any,
         source_data: Sequence[Any],
         progress_stage: str,
+        lock_dataset: bool = False,
         **kwargs: Any,
     ) -> PreparedPreprocessData:
         data_list = list(source_data)
@@ -375,10 +372,8 @@ class PreprocessStateService(Observable):
         return PreparedPreprocessData(
             source_identity=source_identity,
             data=tuple(result),
+            lock_dataset=lock_dataset,
         )
-
-    def _processor(self, name: str) -> Any:
-        return self._processor_provider(name)
 
     @staticmethod
     def _process_working_list(

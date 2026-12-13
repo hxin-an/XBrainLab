@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from time import perf_counter
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import mne
 import numpy as np
@@ -17,9 +17,8 @@ from XBrainLab.backend.application import (
     get_application_service,
     resource_guard,
 )
-from XBrainLab.backend.application.resource_guard import ResourceCheckResult
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.dialogs.preprocess.epoching_dialog import EpochingDialog
 from XBrainLab.ui.interaction_outcome import InteractionStatus
 from XBrainLab.ui.main_window import MainWindow
 
@@ -30,6 +29,13 @@ def _switch_and_wait_for_panel(window: MainWindow, index: int, qtbot) -> Any:
     window.switch_page(index, on_ready=ready_panels.append)
     qtbot.waitUntil(lambda: len(ready_panels) == 1, timeout=5_000)
     return ready_panels[0]
+
+
+def _accept_epoch_defaults(dialog: EpochingDialog) -> int:
+    assert dialog.create_button is not None and dialog.create_button.isEnabled()
+    dialog.accept()
+    assert dialog.get_result() is not None
+    return dialog.result()
 
 
 def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
@@ -103,25 +109,9 @@ def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
     )
     assert selected_events == ["769", "770", "771", "772"]
 
-    class FakeEpochingDialog:
-        def __init__(self, _parent, **kwargs):
-            assert isinstance(kwargs["epoch_context"], dict)
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            return ((-0.2, 0.0), selected_events, -0.2, 1.0)
-
-        def get_confirmation_receipt(self):
-            return None
-
     start = perf_counter()
     with (
-        patch(
-            "XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog",
-            FakeEpochingDialog,
-        ),
+        patch.object(EpochingDialog, "exec", _accept_epoch_defaults),
         patch(
             "XBrainLab.ui.panels.preprocess.sidebar.show_error",
         ) as error_dialog,
@@ -207,40 +197,14 @@ def test_epoch_ram_block_is_shown_without_copy_or_materialization(
     qtbot.waitExposed(window)
     preprocess_panel = _switch_and_wait_for_panel(window, 1, qtbot)
 
-    class FakeEpochingDialog:
-        def __init__(self, _parent, **kwargs):
-            assert isinstance(kwargs["epoch_context"], dict)
-
-        def exec(self):
-            return True
-
-        def get_result(self):
-            return (None, ["left", "right"], -0.2, 1.0)
-
-        def get_confirmation_receipt(self):
-            return None
-
-    blocking = ResourceCheckResult(
-        required_memory_bytes=10_000,
-        available_memory_bytes=1_000,
-        total_memory_bytes=2_000,
-        used_memory_bytes=1_000,
-        risk_level=resource_guard.RISK_BLOCKING,
-        message="EEG epoch data is too large for available RAM.",
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker,
+        "get_system_ram_status",
+        staticmethod(lambda: {"available_bytes": 1000, "total_bytes": 2000}),
     )
-    copy_spy = MagicMock(side_effect=AssertionError("Raw.copy must not run"))
-    monkeypatch.setattr(Raw, "copy", copy_spy)
-
     with (
-        patch(
-            "XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog",
-            FakeEpochingDialog,
-        ),
-        patch.object(
-            resource_guard.ResourceChecker,
-            "check_epoch_materialization_safe",
-            return_value=blocking,
-        ),
+        patch.object(EpochingDialog, "exec", _accept_epoch_defaults),
+        patch("XBrainLab.backend.preprocessor.base.deepcopy") as copy_spy,
         patch(
             "XBrainLab.backend.preprocessor.time_epoch.mne.Epochs",
         ) as epoch_constructor,

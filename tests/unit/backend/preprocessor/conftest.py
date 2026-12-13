@@ -22,3 +22,12 @@ def recording():
         return raw
 
     return create
+
+
+@pytest.fixture
+def raw():
+    info = mne.create_info(["Fp1", "Fp2", "F3", "F4"], sfreq=500, ch_types="eeg")
+    data = np.random.RandomState(0).randn(4, 5000)
+    return Raw(
+        "tests/test_data/sub-01_ses-01_task-rest_eeg.fif", mne.io.RawArray(data, info)
+    )

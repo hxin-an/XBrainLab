@@ -517,45 +517,34 @@ def _available_events(data_list: list[Any]) -> list[dict[str, Any]]:
             events, event_id = data.get_event_list()
             if not isinstance(event_id, dict):
                 continue
-            event_values = _event_values(events)
+            by_code = _event_counts(events)
             for name, event_code in event_id.items():
                 event_name = str(name).strip()
                 if not event_name:
                     continue
                 seen.add(event_name)
-                count = _count_event_code(event_values, event_code)
-                if count is None:
+                if by_code is None:
                     unknown_count_names.add(event_name)
                 else:
-                    counts[event_name] += count
+                    counts[event_name] += by_code[event_code]
     return [
         {
             "name": name,
             "count": None if name in unknown_count_names else counts.get(name, 0),
         }
-        for name in sorted(seen, key=_event_sort_key)
+        for name in sorted(seen, key=event_code_sort_key)
     ]
 
 
-def _event_values(events: Any) -> np.ndarray | None:
-    if events is None:
-        return None
+def _event_counts(events: Any) -> Counter[int] | None:
+    """Count a recording once, preserving unknown counts for unreadable events."""
     try:
         array = np.asarray(events)
+        if array.ndim == 2 and array.shape[1] >= 3:
+            return Counter(array[:, -1])
     except Exception:
         return None
-    if array.ndim != 2 or array.shape[1] < 3:
-        return None
-    return array[:, -1]
-
-
-def _count_event_code(event_values: np.ndarray | None, event_code: Any) -> int | None:
-    if event_values is None:
-        return None
-    try:
-        return int(np.sum(event_values == event_code))
-    except Exception:
-        return None
+    return None
 
 
 def _aggregate_epoch_hints(hints: list[dict[str, Any]]) -> dict[str, Any]:
@@ -599,7 +588,7 @@ def _aggregate_epoch_hints(hints: list[dict[str, Any]]) -> dict[str, Any]:
     }
     result["recommended_events"] = sorted(
         recommended_events,
-        key=_event_sort_key,
+        key=event_code_sort_key,
     )
     duration_stats, duration_ranges = _aggregate_duration_stats(hints)
     result["duration_stats"] = duration_stats
@@ -615,19 +604,17 @@ def _aggregate_epoch_hints(hints: list[dict[str, Any]]) -> dict[str, Any]:
         for hint in hints
         if (error := _epoch_hint_semantic_error(hint)) is not None
     ]
-    for field_name in ("source", "placement_method"):
-        values = _unique_text_values(hint.get(field_name) for hint in hints)
-        if len(values) != 1:
-            semantic_errors.append(
-                f"selected recordings disagree about {field_name.replace('_', ' ')}"
-            )
+    semantic_errors.extend(
+        f"selected recordings disagree about {field_name.replace('_', ' ')}"
+        for field_name in ("source", "placement_method")
+        if field_name not in result
+    )
     if all(_hint_source_kind(hint) == "bids" for hint in hints):
-        for field_name in ("time_field", "duration_field"):
-            values = _unique_text_values(hint.get(field_name) for hint in hints)
-            if len(values) != 1:
-                semantic_errors.append(
-                    f"selected BIDS runs disagree about {field_name.replace('_', ' ')}"
-                )
+        semantic_errors.extend(
+            f"selected BIDS runs disagree about {field_name.replace('_', ' ')}"
+            for field_name in ("time_field", "duration_field")
+            if field_name not in result
+        )
     result["semantic_errors"] = sorted(set(semantic_errors), key=str.casefold)
     return result
 
@@ -926,14 +913,13 @@ def _suggested_window(
     sampling_frequencies_hz: list[float],
 ) -> _EpochWindowSuggestion:
     sampling_frequency_warning = _sampling_frequency_warning(sampling_frequencies_hz)
+    is_bids = _is_bids_events_hint(hint)
     placement_method = str(hint.get("placement_method") or "").strip()
     if placement_method == "interval":
         duration_stats = hint.get("duration_stats")
         duration_field = str(hint.get("duration_field") or "").strip()
         bids_duration_status = (
-            _bids_duration_evidence_status(hint)
-            if _is_bids_events_hint(hint)
-            else "not_bids"
+            _bids_duration_evidence_status(hint) if is_bids else "not_bids"
         )
         if bids_duration_status == "invalid":
             return _EpochWindowSuggestion(
@@ -958,14 +944,14 @@ def _suggested_window(
         )
         if max_duration is not None:
             hint_count = _nonnegative_int(hint.get("hint_count"))
-            multi_run_bids = hint_count > 1 and _is_bids_events_hint(hint)
+            multi_run_bids = hint_count > 1 and is_bids
             warning = _combined_duration_policy_warning(
                 hint,
                 min_duration=min_duration,
                 max_duration=max_duration,
                 multi_run_bids=multi_run_bids,
             )
-            confirmation_message = warning if _is_bids_events_hint(hint) else ""
+            confirmation_message = warning if is_bids else ""
             evidence = f"Suggested from imported {duration_field} field."
             if multi_run_bids:
                 evidence = (
@@ -974,7 +960,7 @@ def _suggested_window(
                     "observed duration."
                 )
             suggested_t_max = max_duration
-            if _is_bids_events_hint(hint) and len(sampling_frequencies_hz) == 1:
+            if is_bids:
                 suggested_t_max = _inclusive_tmax_for_half_open_duration(
                     max_duration,
                     sampling_frequencies_hz=sampling_frequencies_hz,
@@ -1035,7 +1021,7 @@ def _suggested_window(
     explanation = (
         "Event-locked window. EEG epochs are anchored to each reviewed event onset."
     )
-    if _is_bids_events_hint(hint):
+    if is_bids:
         explanation = (
             "Event-locked window. EEG epochs are anchored to each reviewed BIDS "
             "event onset; the analysis window remains a user decision."
@@ -1130,19 +1116,13 @@ def _tmax_decimal_places(
     """Keep Qt spinbox rounding on the same MNE sample offset."""
     if len(sampling_frequencies_hz) != 1:
         return 2
-    expected_offsets = [round(tmax * sfreq) for sfreq in sampling_frequencies_hz]
+    sfreq = sampling_frequencies_hz[0]
+    expected_offset = round(tmax * sfreq)
     decimal_value = Decimal(str(tmax))
     for places in range(2, 10):
         quantum = Decimal(1).scaleb(-places)
         displayed = float(decimal_value.quantize(quantum, rounding=ROUND_HALF_UP))
-        if all(
-            round(displayed * sfreq) == expected
-            for sfreq, expected in zip(
-                sampling_frequencies_hz,
-                expected_offsets,
-                strict=True,
-            )
-        ):
+        if round(displayed * sfreq) == expected_offset:
             return places
     return 9
 
@@ -1240,7 +1220,3 @@ def _placement_label(method: str) -> str:
         "interval": "Label interval",
         "event_code": "Label event code",
     }.get(method, "Manual event selection")
-
-
-def _event_sort_key(value: str) -> tuple[int, int | str]:
-    return event_code_sort_key(str(value).strip())

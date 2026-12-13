@@ -650,30 +650,32 @@ def test_bids_multi_run_epoch_hint_uses_all_runs_independent_of_file_order():
     assert "longest observed duration" in forward["window_warning"]
 
 
-def test_bids_mixed_sampling_rates_require_resampling_before_epoching():
+@pytest.mark.parametrize(
+    ("duration_stats", "unknown_count"),
+    [
+        ({"numeric_count": 1, "min": 0.5, "max": 0.5}, 0),
+        ({"numeric_count": 1, "min": 0.0, "max": 0.0}, 0),
+        ({"numeric_count": 0, "min": None, "max": None}, 1),
+        ({}, 1),
+    ],
+)
+def test_mixed_rates_require_resampling_regardless_of_bids_duration(
+    duration_stats, unknown_count
+):
     hint = {
         "source": "BIDS events.tsv",
         "placement_method": "interval",
         "duration_field": "duration",
-        "duration_stats": {"numeric_count": 1, "min": 0.5, "max": 0.5},
+        "duration_stats": duration_stats,
     }
-    run_one = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        hint,
-        sfreq=100.0,
+    if duration_stats.get("min") != 0.5:
+        hint.update(placement_event_count=1, unknown_duration_count=unknown_count)
+    context = _build_ready_context(
+        [
+            _Data(np.array([[0, 0, 1]], dtype=np.int32), {"left": 1}, hint, sfreq=rate)
+            for rate in (100.0, 256.0)
+        ]
     )
-    run_two = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        hint,
-        sfreq=256.0,
-    )
-
-    context = _build_ready_context([run_one, run_two])
-
-    assert context["suggested_t_max"] == 0.5
-    assert context["suggested_t_max_decimals"] == 2
     assert context["requires_common_sampling_frequency"] is True
     assert "Resample them to one shared rate" in context["window_warning"]
     availability = context["context_availability"]
@@ -681,49 +683,11 @@ def test_bids_mixed_sampling_rates_require_resampling_before_epoching():
     assert availability["code"] == "sampling_frequency_mismatch"
     assert "different sampling frequencies (100 Hz, 256 Hz)" in availability["reason"]
     assert context["recommended_events"] == []
-
-
-@pytest.mark.parametrize(
-    ("duration_stats", "placement_count", "unknown_count"),
-    [
-        ({"numeric_count": 1, "min": 0.0, "max": 0.0}, 1, 0),
-        ({"numeric_count": 0, "min": None, "max": None}, 1, 1),
-        ({}, 1, 1),
-    ],
-)
-def test_bids_mixed_sampling_rates_warn_when_duration_is_not_positive(
-    duration_stats,
-    placement_count,
-    unknown_count,
-):
-    hint = {
-        "source": "BIDS events.tsv",
-        "placement_method": "interval",
-        "duration_field": "duration",
-        "duration_stats": duration_stats,
-        "placement_event_count": placement_count,
-        "unknown_duration_count": unknown_count,
-    }
-    run_one = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        hint,
-        sfreq=100.0,
-    )
-    run_two = _Data(
-        np.array([[0, 0, 1]], dtype=np.int32),
-        {"left": 1},
-        hint,
-        sfreq=256.0,
-    )
-
-    context = _build_ready_context([run_one, run_two])
-
-    assert context["window_mode"] == "event_locked"
-    assert context["requires_common_sampling_frequency"] is True
-    assert "Resample them to one shared rate" in context["window_warning"]
-    assert context["context_availability"]["available"] is False
-    assert context["context_availability"]["code"] == ("sampling_frequency_mismatch")
+    if duration_stats.get("min") == 0.5:
+        assert context["suggested_t_max"] == 0.5
+        assert context["suggested_t_max_decimals"] == 2
+    else:
+        assert context["window_mode"] == "event_locked"
 
 
 def test_epoching_context_maps_internal_class_codes_to_event_names():
@@ -746,11 +710,11 @@ def test_epoching_context_maps_internal_class_codes_to_event_names():
     assert context["suggested_baseline"] == (-0.2, 0.0)
 
 
-def test_epoching_context_tolerates_mock_like_event_objects():
+def test_event_names_survive_an_unavailable_event_count():
     data = SimpleNamespace(
         get_event_list=lambda: (None, {"left": 1}),
         get_runtime_detail=lambda _name: None,
-        get_filename=lambda: "mock.fif",
+        get_filename=lambda: "missing-events.fif",
     )
 
     context = build_epoching_context([data])

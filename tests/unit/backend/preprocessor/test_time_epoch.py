@@ -10,6 +10,7 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
     OwnedWorkRegistry,
 )
+from XBrainLab.backend.application.resource_guard import ResourceChecker
 from XBrainLab.backend.preprocessor.time_epoch import (
     TimeEpoch,
     summarize_epoch_boundaries,
@@ -28,6 +29,24 @@ def test_epoch_selection_returns_one_trial_and_preserves_source(recording, event
     assert result.get_mne().event_id == {"Event1": 1}
     assert raw.is_raw()
     np.testing.assert_array_equal(raw.get_event_list()[0], events)
+
+
+def test_resource_and_boundary_counts_match_inclusive_mne_samples(recording):
+    # Rounding the duration instead of both endpoints would give 26 samples.
+    raw = recording(((13, 0, 2), (100, 0, 1), (986, 0, 2)), sfreq=126, samples=1000)
+    selection = {"Event2": 99}  # The recording owns the numeric code.
+    window = {"tmin": -0.1, "tmax": 0.1}
+    estimate = ResourceChecker.estimate_epoch_ram(
+        [raw], selected_event_names=selection, **window
+    )
+    summary = summarize_epoch_boundaries([raw], selection, **window)
+    epochs = TimeEpoch([raw]).data_preprocess(None, selection, **window)[0].get_mne()
+
+    assert summary.selected_event_count == estimate["selected_event_count"] == 2
+    assert summary.excluded_event_count == 0
+    assert epochs.get_data().shape == (2, 1, 27)
+    assert estimate["epoch_payload_bytes"] == epochs.get_data().nbytes
+    np.testing.assert_array_equal(epochs.events[:, 0], [13, 986])
 
 
 def test_epoch_rejects_unknown_class(recording):

@@ -1,6 +1,5 @@
 from threading import Event, Thread, current_thread
 
-import mne
 import numpy as np
 import pytest
 
@@ -13,22 +12,6 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.preprocessor.base import PreprocessBase
-
-base_fs = 500
-base_duration = 10
-
-
-def _generate_mne(fs, ch_names, ch_types, length=base_duration):
-    info = mne.create_info(ch_names=ch_names, sfreq=fs, ch_types=ch_types)
-    data = np.random.RandomState(0).randn(len(ch_names), fs * length)
-    return mne.io.RawArray(data, info)
-
-
-# raw without event
-@pytest.fixture
-def raw():
-    mne_raw = _generate_mne(base_fs, ["Fp1", "Fp2", "F3", "F4"], "eeg")
-    return Raw("tests/test_data/sub-01_ses-01_task-rest_eeg.fif", mne_raw)
 
 
 def test_base(raw):
@@ -233,7 +216,6 @@ def test_parallel_preprocess_falls_back_when_detached_rows_share_one_buffer(raw)
 
     processor.data_preprocess()
 
-    assert processor._has_distinct_mne_instances() is False
     assert execution_threads == ["MainThread", "MainThread"]
 
 
