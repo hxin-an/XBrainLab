@@ -2,23 +2,36 @@
 
 from __future__ import annotations
 
+import csv
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Literal
 
+import mne
 import pytest
 
 from scripts.validation.fetch_public_eeg_fixtures import (
     fixture_file_is_valid,
     fixture_groups_for_profile,
+    fixture_profile_size_bytes,
     resolve_public_fixture_dir,
+    validate_fixture_set,
 )
-from scripts.validation.report_teacher_dataset_preflight import (
-    build_teacher_preflight_snapshot,
+from scripts.validation.report_data_interpretation_format_matrix import (
+    run_report_import,
 )
+from tests.integration.io.p300 import p300_choices
+from XBrainLab.backend.application import (
+    ApplicationService,
+    CreateEpochCommand,
+    PreviewInterpretationCommand,
+    ScanSourceCommand,
+)
+from XBrainLab.backend.dataset.recording import Raw
 
 pytestmark = pytest.mark.optional_public_fixture
 
-ROOT = Path(__file__).resolve().parents[3]
 PUBLIC_DIR = resolve_public_fixture_dir()
 TEACHER_ENTRYPOINTS = (
     PUBLIC_DIR
@@ -67,7 +80,8 @@ def _teacher_fixture_missing_state(
     return "absent"
 
 
-def test_teacher_dataset_preflight_real_application_workflows() -> None:
+@pytest.fixture(scope="module")
+def verified_profile() -> None:
     missing = [str(path) for path in TEACHER_ENTRYPOINTS if not path.exists()]
     if missing:
         missing_state = _teacher_fixture_missing_state(PUBLIC_DIR)
@@ -88,77 +102,167 @@ def test_teacher_dataset_preflight_real_application_workflows() -> None:
             "`scripts/validation/fetch_public_eeg_fixtures.py --profile "
             "teacher-preflight`. Missing: " + ", ".join(missing)
         )
-    snapshot = build_teacher_preflight_snapshot(ROOT)
-    results = {result["case_id"]: result for result in snapshot["results"]}
+    groups = fixture_groups_for_profile("teacher-preflight")
+    assert {"openneuro-ds003061-p300", "chbmit-chb01", "sleep-edfx-st7011"} <= {
+        group["name"] for group in groups
+    }
+    assert len(groups) == 10
+    assert fixture_profile_size_bytes(groups) == 277_106_963
+    validate_fixture_set(PUBLIC_DIR, groups)
 
-    assert snapshot["manifest"]["all_files_verified"] is True
-    assert snapshot["manifest"]["group_count"] == 10
-    assert snapshot["manifest"]["size_bytes"] == 277_106_963
-    assert snapshot["summary"]["strict_ok"] is True
-    assert snapshot["summary"]["passed_required_case_count"] == 3
-    assert (
-        results["openneuro_p300_bids"]["stages"]["post_apply_background"]["ok"] is True
+
+@contextmanager
+def _service() -> Iterator[ApplicationService]:
+    with ExitStack() as stack:
+        service = ApplicationService()
+
+        @stack.callback
+        def verify_closed() -> None:
+            assert service.is_closed
+
+        stack.callback(service.close)
+        try:
+            yield service
+        finally:
+            for data in service.study.loaded_data_list:
+                stack.callback(lambda item: item.get_mne().close(), data)
+
+
+def _assert_p300_events(data: Raw, events_path: Path, count: int) -> None:
+    raw = data.get_mne()
+    expected = []
+    with events_path.open(encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            label = row["value"].strip().removesuffix("_with_reponse")
+            if label in {"noise", "oddball", "standard"}:
+                index = raw.time_as_index([float(row["onset"])], use_rounding=True)[0]
+                expected.append((int(index + raw.first_samp), label))
+    events, event_id = data.get_event_list()
+    assert sorted(event_id) == ["noise", "oddball", "standard"]
+    assert len(events) == count
+    labels = {code: name for name, code in event_id.items()}
+    assert sorted((int(sample), labels[code]) for sample, _, code in events) == sorted(
+        expected
     )
-    assert results["openneuro_p300_bids"]["observations"]["usable_events_by_run"] == [
-        747,
-        750,
-        748,
-    ]
-    assert results["openneuro_p300_bids"]["observations"]["supervised_ready"] is True
-    assert (
-        results["openneuro_p300_bids"]["observations"]["event_timing_all_match"] is True
+
+
+@pytest.mark.usefixtures("verified_profile")
+def test_openneuro_p300_preserves_each_sample_and_class_through_import() -> None:
+    root = PUBLIC_DIR / "openneuro-ds003061-p300"
+    folder = root / "sub-001" / "eeg"
+    recordings = sorted(folder.glob("*_eeg.set"))
+    events = sorted(folder.glob("*_events.tsv"))
+    assert len(recordings) == len(events) == 3
+    choices = p300_choices(("001",), [str(path.resolve()) for path in events])
+    choices["selected_eeg_files"] = [str(path.resolve()) for path in recordings]
+    classes = ["noise", "oddball", "standard"]
+    counts = [747, 750, 748]
+    with _service() as service:
+        scan, _, decision, applied = run_report_import(
+            service,
+            {},
+            ScanSourceCommand(
+                source_path=str(root),
+                source_hint="bids",
+                selected_bids_subjects=["001"],
+            ),
+            lambda: PreviewInterpretationCommand(choices=choices),
+        )
+        assert service.wait_for_background_tasks(timeout=30.0)
+        source = scan.diagnostics["scan_result"]
+        assert len(source["eeg_files"]) == len(source["label_carriers"]) == 3
+        assert decision["decision"] == "safe"
+        assert applied.state.raw.count == 3
+        assert applied.state.interpretation.bids["is_bids"]
+        labels = applied.diagnostics["label_apply"]
+        assert labels["status"] == "applied"
+        assert [row["usable_event_count"] for row in labels["bids_placement"]] == counts
+        handoff = applied.state.interpretation.epoch_handoff
+        assert handoff["ready"] and handoff["supervised_ready"]
+        assert sorted(handoff["default_epoch_events"]) == classes
+        for run, (data, count) in enumerate(
+            zip(service.study.loaded_data_list, counts, strict=True), 1
+        ):
+            stem = f"sub-001_task-P300_run-{run}"
+            assert Path(data.get_filepath()).name == f"{stem}_eeg.set"
+            _assert_p300_events(data, folder / f"{stem}_events.tsv", count)
+        epoch = service.execute(
+            CreateEpochCommand(t_min=-0.2, t_max=0.5, event_ids=classes)
+        )
+        assert epoch.ok, epoch.message
+        assert epoch.state.epoch.epoch_count == 2_243
+        assert sorted(epoch.state.epoch.event_ids) == classes
+        assert epoch.diagnostics["epoch_boundary_check"]["excluded_event_count"] == 2
+
+
+@pytest.mark.usefixtures("verified_profile")
+@pytest.mark.parametrize(
+    ("recording", "sidecar", "format_name", "status", "dimensions"),
+    [
+        (
+            TEACHER_ENTRYPOINTS[1],
+            "chb01_03.edf.seizures",
+            "Seizure annotation sidecar",
+            "unsupported",
+            (23, 921_600, 256.0),
+        ),
+        (
+            TEACHER_ENTRYPOINTS[2],
+            "ST7011JP-Hypnogram.edf",
+            "EDF+ annotations",
+            "limited",
+            (5, 3_590_000, 100.0),
+        ),
+    ],
+    ids=["chbmit", "sleep-edfx"],
+)
+def test_edf_sidecars_are_not_supervised_labels(
+    recording: Path,
+    sidecar: str,
+    format_name: str,
+    status: str,
+    dimensions: tuple[int, int, float],
+) -> None:
+    companion = recording.with_name(sidecar)
+    with _service() as scanner:
+        scan = scanner.execute(
+            ScanSourceCommand(source_path=str(recording.parent), source_hint="folder")
+        )
+        assert scan.ok, scan.message
+        source = scan.diagnostics["scan_result"]
+        assert source["eeg_files"] == [str(recording.resolve())]
+        assert source["label_carriers"] == []
+        capability = next(
+            item
+            for item in source["format_capabilities"]
+            if item.get("path") == str(companion.resolve())
+        )
+        assert capability["format"] == format_name
+        assert capability["role"] == "sidecar"
+        assert capability["status"] == status
+    with _service() as service:
+        _, _, _, applied = run_report_import(
+            service,
+            {},
+            ScanSourceCommand(source_path=str(recording), source_hint="file"),
+            PreviewInterpretationCommand,
+        )
+        assert applied.state.raw.count == 1
+        raw = service.study.loaded_data_list[0].get_mne()
+        assert (len(raw.ch_names), raw.n_times, raw.info["sfreq"]) == dimensions
+        assert not applied.state.interpretation.epoch_handoff["supervised_ready"]
+
+
+@pytest.mark.usefixtures("verified_profile")
+def test_sleep_edfx_hypnogram_has_reviewed_intervals() -> None:
+    annotations = mne.read_annotations(
+        PUBLIC_DIR / "sleep-edfx-st7011" / "ST7011JP-Hypnogram.edf"
     )
-    timing_checks = results["openneuro_p300_bids"]["observations"][
-        "event_timing_checks"
-    ]
-    assert len(timing_checks) == 3
-    assert all(
-        check["source_sample_label_digest"] == check["stored_sample_label_digest"]
-        for check in timing_checks
-    )
-    assert results["openneuro_p300_bids"]["observations"]["epoch_count"] == 2_243
-    assert (
-        results["openneuro_p300_bids"]["observations"]["boundary_events_excluded"] == 2
-    )
-    assert results["openneuro_p300_bids"]["observations"]["epoch_event_ids"] == [
-        "noise",
-        "oddball",
-        "standard",
-    ]
-    assert results["openneuro_p300_bids"]["observations"]["stored_events_by_run"] == [
-        {
-            "file": "sub-001_task-P300_run-1_eeg.set",
-            "count": 747,
-            "labels": ["noise", "oddball", "standard"],
-        },
-        {
-            "file": "sub-001_task-P300_run-2_eeg.set",
-            "count": 750,
-            "labels": ["noise", "oddball", "standard"],
-        },
-        {
-            "file": "sub-001_task-P300_run-3_eeg.set",
-            "count": 748,
-            "labels": ["noise", "oddball", "standard"],
-        },
-    ]
-    assert results["chbmit_raw_edf"]["observations"]["supervised_ready"] is False
-    assert results["chbmit_raw_edf"]["observations"]["label_carriers"] == []
-    assert results["chbmit_raw_edf"]["observations"]["context_format"] == (
-        "Seizure annotation sidecar"
-    )
-    assert results["chbmit_raw_edf"]["observations"]["context_status"] == "unsupported"
-    assert (
-        results["sleep_edfx_psg"]["observations"]["context_format"]
-        == "EDF+ annotations"
-    )
-    assert results["sleep_edfx_psg"]["observations"]["supervised_ready"] is False
-    assert (
-        results["sleep_edfx_psg"]["observations"]["sidecar_evidence"][
-            "annotation_count"
-        ]
-        == 231
-    )
+    assert len(annotations) == 231
+    assert all(value > 0 for value in annotations.duration)
+    assert set(annotations.description) == {
+        f"Sleep stage {stage}" for stage in "1234RW"
+    }
 
 
 def test_missing_teacher_entrypoints_allow_a_valid_required_ci_profile(

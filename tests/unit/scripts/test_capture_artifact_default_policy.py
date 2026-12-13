@@ -11,7 +11,6 @@ CAPTURE_SOURCES = (
     *sorted(VALIDATION.glob("capture_*.py")),
     *sorted(VALIDATION.glob("chatpanel_*/*.py")),
     VALIDATION / "report_data_interpretation_format_matrix.py",
-    VALIDATION / "report_teacher_dataset_preflight.py",
     VALIDATION / "run_chatpanel_ui_dpi_gate.py",
     ROOT / "scripts/dev/update_quality_dashboard.py",
 )
