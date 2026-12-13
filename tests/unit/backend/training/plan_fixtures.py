@@ -18,10 +18,16 @@ from XBrainLab.backend.splitting.options import (
 )
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.record import EvalRecord
 
 CLASS_NUM = 4
 REPEAT = 5
 BS = 2
+
+
+def prediction_record(labels, outputs, *, split="unknown") -> EvalRecord:
+    """New predictions with independent, empty stores for all attribution methods."""
+    return EvalRecord(labels, outputs, {}, {}, {}, {}, {}, evaluation_split=split)
 
 
 class FakeModel(torch.nn.Module):

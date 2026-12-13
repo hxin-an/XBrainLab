@@ -10,7 +10,13 @@ import pytest
 import torch
 
 from tests.unit.backend.training import plan_fixtures
-from tests.unit.backend.training.plan_fixtures import BS, CLASS_NUM, REPEAT, FakeModel
+from tests.unit.backend.training.plan_fixtures import (
+    BS,
+    CLASS_NUM,
+    REPEAT,
+    FakeModel,
+    prediction_record,
+)
 from XBrainLab.backend.application.training_history import project_training_history_rows
 from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
@@ -1216,27 +1222,13 @@ def test_saliency_uses_validation_when_test_split_misses_a_model_class(
     """A held-out split without every class cannot produce complete saliency."""
     record = base_holder.get_plans()[0]
     record.epoch = base_holder.option.epoch
-    record.eval_record = EvalRecord(
-        np.array([0, 0]),
-        np.array([[0.8, 0.2], [0.7, 0.3]]),
-        {},
-        {},
-        {},
-        {},
-        {},
-        evaluation_split="test",
+    record.eval_record = prediction_record(
+        np.array([0, 0]), np.array([[0.8, 0.2], [0.7, 0.3]]), split="test"
     )
     record.evaluation_records = {
         "test": record.eval_record,
-        "validation": EvalRecord(
-            np.array([0, 1]),
-            np.array([[0.8, 0.2], [0.3, 0.7]]),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split="validation",
+        "validation": prediction_record(
+            np.array([0, 1]), np.array([[0.8, 0.2], [0.3, 0.7]]), split="validation"
         ),
     }
     _bind_selected_evaluation_checkpoint(base_holder, record)
@@ -1273,25 +1265,11 @@ def test_saliency_marks_a_fold_unavailable_when_every_evaluation_split_lacks_cla
     """Known incomplete coverage is expected split evidence, not a worker failure."""
     record = base_holder.get_plans()[0]
     record.evaluation_records = {
-        "test": EvalRecord(
-            np.array([0, 0]),
-            np.array([[0.8, 0.2], [0.7, 0.3]]),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split="test",
+        "test": prediction_record(
+            np.array([0, 0]), np.array([[0.8, 0.2], [0.7, 0.3]]), split="test"
         ),
-        "validation": EvalRecord(
-            np.array([1, 1]),
-            np.array([[0.2, 0.8], [0.3, 0.7]]),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split="validation",
+        "validation": prediction_record(
+            np.array([1, 1]), np.array([[0.2, 0.8], [0.3, 0.7]]), split="validation"
         ),
     }
 
@@ -1303,14 +1281,8 @@ def test_saliency_marks_a_fold_unavailable_when_every_evaluation_split_lacks_cla
 def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
     record = base_holder.get_plans()[0]
     record.epoch = base_holder.option.epoch
-    record.eval_record = EvalRecord(
-        np.array([0]),
-        np.array([[1.0, 0.0, 0.0, 0.0]]),
-        {},
-        {},
-        {},
-        {},
-        {},
+    record.eval_record = prediction_record(
+        np.array([0]), np.array([[1.0, 0.0, 0.0, 0.0]])
     )
     _bind_selected_evaluation_checkpoint(base_holder, record)
     prepared = EvalRecord(
@@ -1357,16 +1329,7 @@ def _recommended_gradient_params():
 def _mark_finished_records(base_holder, count: int, split="test"):
     records = base_holder.get_plans()[:count]
     eval_records = [
-        EvalRecord(
-            np.arange(CLASS_NUM),
-            np.eye(CLASS_NUM),
-            {},
-            {},
-            {},
-            {},
-            {},
-            evaluation_split=split,
-        )
+        prediction_record(np.arange(CLASS_NUM), np.eye(CLASS_NUM), split=split)
         for _ in records
     ]
     for record, eval_record in zip(records, eval_records, strict=True):
@@ -1662,7 +1625,7 @@ def test_direct_update_never_publishes_only_the_covered_repeat(base_holder):
     records, previous = _mark_finished_records(base_holder, 2)
     manager = TrainingManager()
     manager.trainer = Trainer([base_holder])
-    incomplete = EvalRecord(np.array([0]), np.eye(CLASS_NUM)[:1], {}, {}, {}, {}, {})
+    incomplete = prediction_record(np.array([0]), np.eye(CLASS_NUM)[:1])
     records[1].evaluation_records = {"test": incomplete, "validation": incomplete}
 
     with pytest.raises(ValueError, match="incomplete evaluation coverage"):
