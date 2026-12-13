@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 from PyQt6.QtWidgets import QBoxLayout, QDialog, QGroupBox, QMainWindow
@@ -42,8 +42,11 @@ from XBrainLab.ui.application_capabilities import (
 )
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
 from XBrainLab.ui.interaction_outcome import InteractionStatus
+from XBrainLab.ui.panels.dataset import sidebar as dataset
 from XBrainLab.ui.panels.dataset.sidebar import DatasetSidebar
+from XBrainLab.ui.panels.preprocess import sidebar as preprocess
 from XBrainLab.ui.panels.preprocess.sidebar import PreprocessSidebar
+from XBrainLab.ui.panels.training import sidebar as training
 from XBrainLab.ui.panels.training.sidebar import TrainingSidebar
 
 
@@ -203,34 +206,28 @@ class TestPreprocessSidebar:
     def test_update_sidebar_reads_one_atomic_capability_publication(self, sidebar):
         publication = get_application_service(Study()).get_view_publication()
 
-        class Runtime:
-            def __init__(self) -> None:
-                self.publication_reads = 0
-
-            def get_view_publication(self):
-                self.publication_reads += 1
-                return publication
-
-        runtime = Runtime()
+        runtime = SimpleNamespace(get_view_publication=Mock(return_value=publication))
         with patch(
             "XBrainLab.ui.application_capabilities.application_ui_runtime",
             return_value=runtime,
         ):
             sidebar.update_sidebar()
 
-        assert runtime.publication_reads == 1
+        runtime.get_view_publication.assert_called_once_with()
 
     def test_open_filtering_dispatches_reviewed_parameters_asynchronously(
         self, sidebar, loaded_publication
     ):
         with (
-            patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
+            patch.object(preprocess, "FilteringDialog") as dialog,
+            patch.object(
+                preprocess,
+                "execute_application_command_async",
                 return_value=True,
             ) as dispatch,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
+            patch.object(
+                preprocess,
+                "execute_application_command",
             ) as sync_execute,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
@@ -275,21 +272,25 @@ class TestPreprocessSidebar:
             raise AssertionError(f"unexpected command: {command!r}")
 
         with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_command_review_context",
+            patch.object(
+                preprocess,
+                "get_command_review_context",
                 return_value=review_context,
             ),
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.RereferenceDialog",
+            patch.object(
+                preprocess,
+                "RereferenceDialog",
             ) as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
+            patch.object(
+                preprocess,
+                "execute_application_command_async",
                 side_effect=lambda *_args, **kwargs: (
                     kwargs["on_result"](_command_result()) or True
                 ),
             ) as execute_async,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
+            patch.object(
+                preprocess,
+                "execute_application_command",
                 autospec=True,
                 side_effect=execute_for,
             ),
@@ -309,11 +310,9 @@ class TestPreprocessSidebar:
         window.update_info_panel = MagicMock()
         window.agent_manager = SimpleNamespace(refresh_backend_status=MagicMock())
         with (
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command"
-            ) as execute,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
+            patch.object(preprocess, "EpochingDialog") as dialog,
+            patch.object(preprocess, "execute_application_command") as execute,
+            patch.object(preprocess, "show_warning") as warning,
         ):
             outcome = sidebar.open_epoching()
 
@@ -324,19 +323,6 @@ class TestPreprocessSidebar:
         assert warning.call_args.args[1] == "Create EEG Epochs Blocked"
         window.update_info_panel.assert_not_called()
         window.agent_manager.refresh_backend_status.assert_not_called()
-
-    def test_open_epoching_dialog_rejection_returns_cancelled(self, sidebar):
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
-                return_value=_usable_epoch_dialog_context(),
-            ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
-            outcome = sidebar.open_epoching()
-
-        assert outcome.status is InteractionStatus.CANCELLED
 
     def test_preprocess_busy_surface_keeps_visible_cancel_enabled(self, sidebar):
         protected_controls = (
@@ -356,177 +342,113 @@ class TestPreprocessSidebar:
         assert sidebar.btn_cancel_operation.isEnabled() is True
         assert all(control.isEnabled() is False for control in protected_controls)
 
-    def test_open_epoching_accepts_schedule_then_reports_nonrecoverable_failure(
-        self,
-        sidebar,
+    def test_open_epoching_reads_one_context_and_cancels_without_dispatch(
+        self, sidebar
     ):
-        failure = SimpleNamespace(
-            failed=True,
-            recoverable=False,
-            message="epoch command failed",
+        context = replace(_usable_epoch_dialog_context(), publication_generation=19)
+        runtime = SimpleNamespace(
+            get_epoch_dialog_context=Mock(return_value=context), execute=Mock()
         )
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
-                return_value=_usable_epoch_dialog_context(),
-            ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar."
-                "execute_application_command_async",
-                return_value=True,
-            ) as schedule,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_error"),
-        ):
-            dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            dialog.return_value.get_result.return_value = (
-                None,
-                ["left"],
-                -0.5,
-                1.0,
-            )
-            outcome = sidebar.open_epoching()
-            assert outcome.status is InteractionStatus.ACCEPTED
-            schedule.assert_called_once()
-            assert schedule.call_args.kwargs["busy_target"] is sidebar
-            terminal_outcome = schedule.call_args.kwargs["on_result"](failure)
-
-        assert terminal_outcome.status is InteractionStatus.FAILED
-
-    def test_open_epoching_uses_detached_context(
-        self,
-        sidebar,
-    ):
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
-                return_value=_usable_epoch_dialog_context(),
-            ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as MockDlg,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
-                side_effect=lambda *_args, **kwargs: (
-                    kwargs["on_result"](_command_result()) or True
-                ),
-            ) as execute_async,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.show_warning"
-            ) as mock_warning,
-        ):
-            MockDlg.return_value.exec.return_value = True
-            MockDlg.return_value.get_result.return_value = (
-                (None, 0),
-                ["left", "right"],
-                -0.5,
-                1.0,
-            )
-            sidebar.open_epoching()
-
-        mock_warning.assert_not_called()
-        assert isinstance(execute_async.call_args.args[1], CreateEpochCommand)
-        assert execute_async.call_args.kwargs["expected_publication_generation"] == 1
-        MockDlg.assert_called_once_with(
-            sidebar,
-            epoch_context={
-                "available_events": [{"name": "left", "count": 2}],
-                "recommended_events": ["left"],
-            },
-        )
-
-    def test_open_epoching_reads_exactly_one_detached_context(self, sidebar):
-        from dataclasses import replace
-
-        dialog_context = replace(
-            _usable_epoch_dialog_context(),
-            publication_generation=19,
-        )
-
-        class Runtime:
-            def __init__(self) -> None:
-                self.context_reads = 0
-                self.commands: list[object] = []
-
-            def get_epoch_dialog_context(self):
-                self.context_reads += 1
-                return dialog_context
-
-            def execute(
-                self,
-                command,
-                *,
-                expected_publication_generation=None,
-            ):
-                assert expected_publication_generation == 19
-                self.commands.append(command)
-                return _command_result()
-
-        runtime = Runtime()
         with (
             patch(
                 "XBrainLab.ui.application_capabilities.application_ui_runtime",
                 return_value=runtime,
             ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
+            patch.object(preprocess, "EpochingDialog") as dialog,
+            patch.object(preprocess, "execute_application_command_async") as schedule,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.open_epoching()
 
         assert outcome.status is InteractionStatus.CANCELLED
-        assert runtime.context_reads == 1
-        assert runtime.commands == []
-        dialog.assert_called_once_with(
-            sidebar,
-            epoch_context=dialog_context.epoch_setup,
-        )
+        runtime.get_epoch_dialog_context.assert_called_once_with()
+        runtime.execute.assert_not_called()
+        schedule.assert_not_called()
+        dialog.assert_called_once_with(sidebar, epoch_context=context.epoch_setup)
 
-    def test_epoch_confirmation_binds_generation_and_stale_result_requires_review(
-        self,
-        sidebar,
-    ):
-        dialog_context = replace(
-            _usable_epoch_dialog_context(),
-            publication_generation=23,
-        )
-        stale_result = _stale_publication_result(CommandName.CREATE_EPOCH)
-
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
-                return_value=dialog_context,
+    @pytest.mark.parametrize(
+        ("generation", "baseline", "events", "result", "expected"),
+        [
+            (
+                1,
+                (None, 0),
+                ["left", "right"],
+                _command_result(),
+                InteractionStatus.COMPLETED,
             ),
-            patch("XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar."
-                "execute_application_command_async",
-                return_value=True,
+            (
+                1,
+                None,
+                ["left"],
+                _command_failure(CommandName.CREATE_EPOCH, "epoch command failed"),
+                InteractionStatus.FAILED,
+            ),
+            (
+                23,
+                None,
+                ["left"],
+                _stale_publication_result(CommandName.CREATE_EPOCH),
+                InteractionStatus.BLOCKED,
+            ),
+        ],
+    )
+    def test_epoch_confirmation_binds_generation_and_reports_terminal_outcome(
+        self, sidebar, generation, baseline, events, result, expected
+    ):
+        context = replace(
+            _usable_epoch_dialog_context(), publication_generation=generation
+        )
+        with (
+            patch.object(preprocess, "get_epoch_dialog_context", return_value=context),
+            patch.object(preprocess, "EpochingDialog") as dialog,
+            patch.object(
+                preprocess, "execute_application_command_async", return_value=True
             ) as schedule,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_error") as critical,
+            patch.object(preprocess, "show_warning") as warning,
+            patch.object(preprocess, "show_error") as error,
             patch.object(sidebar, "_show_status") as success,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             dialog.return_value.get_result.return_value = (
-                None,
-                ["left"],
+                baseline,
+                events.copy(),
                 -0.5,
                 1.0,
             )
             outcome = sidebar.open_epoching()
-
+            assert outcome.status is InteractionStatus.ACCEPTED
+            dialog.assert_called_once_with(
+                sidebar,
+                epoch_context={
+                    "available_events": [{"name": "left", "count": 2}],
+                    "recommended_events": ["left"],
+                },
+            )
             schedule.assert_called_once()
+            assert schedule.call_args.args[1] == CreateEpochCommand(
+                t_min=-0.5,
+                t_max=1.0,
+                baseline=baseline,
+                event_ids=events,
+                confirmation_receipt=dialog.return_value.get_confirmation_receipt.return_value,
+            )
             dispatch = schedule.call_args.kwargs
-            assert dispatch["expected_publication_generation"] == 23
-            terminal = dispatch["on_result"](stale_result)
+            assert dispatch["busy_target"] is sidebar
+            assert dispatch["expected_publication_generation"] == generation
+            terminal = dispatch["on_result"](result)
 
-        assert outcome.status is InteractionStatus.ACCEPTED
-        assert terminal.status is InteractionStatus.BLOCKED
-        warning.assert_called_once_with(
-            sidebar,
-            "Review EEG Epoch Setup Again",
-            stale_result.message,
-        )
-        critical.assert_not_called()
-        success.assert_not_called()
+        assert terminal.status is expected
+        if expected is InteractionStatus.COMPLETED:
+            success.assert_called_once_with(
+                "EEG epochs created. Preprocessing is now locked."
+            )
+        elif expected is InteractionStatus.FAILED:
+            error.assert_called_once_with(sidebar, "Error", result.message)
+        else:
+            warning.assert_called_once_with(
+                sidebar, "Review EEG Epoch Setup Again", result.message
+            )
+        assert success.call_count + warning.call_count + error.call_count == 1
 
     def test_open_epoching_blocks_typed_unavailable_context_without_defaults(
         self,
@@ -542,17 +464,14 @@ class TestPreprocessSidebar:
         )
 
         with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
+            patch.object(
+                preprocess,
+                "get_epoch_dialog_context",
                 return_value=unavailable,
             ) as read_dialog_context,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command"
-            ) as execute_command,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog"
-            ) as epoch_dialog,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
+            patch.object(preprocess, "execute_application_command") as execute_command,
+            patch.object(preprocess, "EpochingDialog") as epoch_dialog,
+            patch.object(preprocess, "show_warning") as warning,
         ):
             outcome = sidebar.open_epoching()
 
@@ -563,40 +482,14 @@ class TestPreprocessSidebar:
         warning.assert_called_once()
         assert "temporarily unavailable" in warning.call_args.args[2]
 
-    def test_open_epoching_fails_closed_when_context_is_unavailable(
-        self,
-        sidebar,
-    ):
-        with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.get_epoch_dialog_context",
-                return_value=_usable_epoch_dialog_context(),
-            ),
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.EpochingDialog"
-            ) as mock_dialog,
-        ):
-            mock_dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
-            outcome = sidebar.open_epoching()
-
-        assert outcome.status is InteractionStatus.CANCELLED
-        mock_dialog.assert_called_once_with(
-            sidebar,
-            epoch_context={
-                "available_events": [{"name": "left", "count": 2}],
-                "recommended_events": ["left"],
-            },
-        )
-
     def test_reset_preprocess(self, sidebar):
         with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.ask_confirmation",
+            patch.object(
+                preprocess,
+                "ask_confirmation",
                 return_value=True,
             ),
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.show_warning"
-            ) as mock_warning,
+            patch.object(preprocess, "show_warning") as mock_warning,
         ):
             sidebar.reset_preprocess()
 
@@ -619,16 +512,18 @@ class TestPreprocessSidebar:
         )
 
         with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.ask_confirmation",
+            patch.object(
+                preprocess,
+                "ask_confirmation",
                 return_value=True,
             ),
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
+            patch.object(
+                preprocess,
+                "execute_application_command",
                 return_value=stale_result,
             ) as execute,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.preprocess.sidebar.show_error") as critical,
+            patch.object(preprocess, "show_warning") as warning,
+            patch.object(preprocess, "show_error") as critical,
             patch.object(sidebar, "_show_status") as show_status,
         ):
             sidebar.reset_preprocess()
@@ -656,15 +551,15 @@ class TestPreprocessSidebar:
         study.data_manager.epoch_data = MagicMock()
         sidebar.panel.main_window.study = study
         with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.ask_confirmation",
+            patch.object(
+                preprocess,
+                "ask_confirmation",
                 return_value=True,
             ) as mock_question,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.show_warning"
-            ) as mock_warning,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command",
+            patch.object(preprocess, "show_warning") as mock_warning,
+            patch.object(
+                preprocess,
+                "execute_application_command",
                 return_value=_command_result(),
             ) as mock_execute,
         ):
@@ -682,12 +577,8 @@ class TestPreprocessSidebar:
     ):
         sidebar.panel.main_window.study = Study()
         with (
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.ask_confirmation"
-            ) as mock_question,
-            patch(
-                "XBrainLab.ui.panels.preprocess.sidebar.show_warning"
-            ) as mock_warning,
+            patch.object(preprocess, "ask_confirmation") as mock_question,
+            patch.object(preprocess, "show_warning") as mock_warning,
         ):
             sidebar.reset_preprocess()
 
@@ -771,10 +662,8 @@ class TestTrainingSidebar:
     ):
         suggestions = {"training_mode": "individual", "split_strategy": "subject"}
         with (
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as dispatch,
+            patch.object(training, "DataSplittingDialog") as dialog,
+            patch.object(training, "execute_application_command_async") as dispatch,
         ):
             dialog.return_value.exec.return_value = accepted
             dialog.return_value.get_result.return_value = split_config_payload()
@@ -827,17 +716,14 @@ class TestTrainingSidebar:
             return receipt
 
         with (
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as confirm,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_capability"
-            ) as requery,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
+            patch.object(training, "DataSplittingDialog") as dialog,
+            patch.object(training, "ask_confirmation") as confirm,
+            patch.object(training, "show_warning") as warning,
+            patch.object(training, "get_command_capability") as requery,
+            patch.object(training, "execute_application_command") as sync,
+            patch.object(
+                training,
+                "execute_application_command_async",
                 return_value=True,
             ) as dispatch,
         ):
@@ -884,16 +770,15 @@ class TestTrainingSidebar:
     ):
         generation = split_service.get_view_publication().generation
         with (
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
+            patch.object(training, "DataSplittingDialog") as dialog,
+            patch.object(
+                training,
+                "execute_application_command_async",
                 return_value=failure != "not-started",
             ) as dispatch,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as sync,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as alert,
+            patch.object(training, "execute_application_command") as sync,
+            patch.object(training, "show_warning") as warning,
+            patch.object(training, "show_alert") as alert,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             dialog.return_value.get_result.return_value = split_config_payload()
@@ -938,8 +823,8 @@ class TestTrainingSidebar:
 
     def test_split_data_requires_epochs_before_dialog(self, sidebar):
         with (
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch.object(training, "DataSplittingDialog") as dialog,
+            patch.object(training, "show_warning") as warning,
         ):
             outcome = sidebar.split_data()
 
@@ -954,12 +839,13 @@ class TestTrainingSidebar:
     def test_split_data_refuses_missing_dialog_binding(self, sidebar, split_service):
         generation = split_service.get_view_publication().generation
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_dataset_split_dialog_binding",
+            patch.object(
+                training,
+                "get_dataset_split_dialog_binding",
                 return_value=None,
             ) as get_binding,
-            patch("XBrainLab.ui.panels.training.sidebar.DataSplittingDialog") as dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch.object(training, "DataSplittingDialog") as dialog,
+            patch.object(training, "show_warning") as warning,
         ):
             outcome = sidebar.split_data()
 
@@ -981,9 +867,7 @@ class TestTrainingSidebar:
         sidebar,
     ):
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as dialog,
+            patch.object(training, "ModelSelectionDialog") as dialog,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.select_model("sccnet")
@@ -1033,15 +917,9 @@ class TestTrainingSidebar:
         service = get_application_service(study)
         before = service.get_state().training
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as model_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as setting_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as execute,
+            patch.object(training, "ModelSelectionDialog") as model_dialog,
+            patch.object(training, "TrainingSettingDialog") as setting_dialog,
+            patch.object(training, "execute_application_command") as execute,
         ):
             model_dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
             model_dialog.return_value.get_result.return_value = ModelHolder(EEGNet, {})
@@ -1077,14 +955,11 @@ class TestTrainingSidebar:
         option.evaluation_option = SimpleNamespace(value="val_acc")
 
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as model_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as setting_dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+            patch.object(training, "ModelSelectionDialog") as model_dialog,
+            patch.object(training, "TrainingSettingDialog") as setting_dialog,
+            patch.object(
+                training,
+                "execute_application_command",
                 return_value=_command_result(),
             ) as execute_command,
         ):
@@ -1123,9 +998,7 @@ class TestTrainingSidebar:
         sidebar,
     ):
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ModelSelectionDialog"
-            ) as dialog,
+            patch.object(training, "ModelSelectionDialog") as dialog,
         ):
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             sidebar.btn_model.click()
@@ -1179,14 +1052,15 @@ class TestTrainingSidebar:
             selection = ModelHolder(EEGNet, {"f1": 8})
         publication = service.get_view_publication()
         with (
-            patch(f"XBrainLab.ui.panels.training.sidebar.{dialog_name}") as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+            patch.object(training, dialog_name) as dialog,
+            patch.object(
+                training,
+                "execute_application_command",
                 wraps=execute_application_command,
             ) as execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as error,
-            patch("XBrainLab.ui.panels.training.sidebar.show_alert") as alert,
+            patch.object(training, "show_warning") as warning,
+            patch.object(training, "show_error") as error,
+            patch.object(training, "show_alert") as alert,
         ):
             if status is InteractionStatus.BLOCKED:
                 execute.return_value = None
@@ -1259,8 +1133,8 @@ class TestTrainingSidebar:
         study.training_manager.trainer = _running_trainer()
         assert get_application_service(study).get_state().active_training.is_running
         with (
-            patch(f"XBrainLab.ui.panels.training.sidebar.{dialog_name}") as dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch.object(training, dialog_name) as dialog,
+            patch.object(training, "show_warning") as warning,
         ):
             outcome = getattr(sidebar, action)()
 
@@ -1282,39 +1156,35 @@ class TestTrainingSidebar:
                 "TrainingSettingDialog",
                 "Training Configuration Blocked",
             ),
+            ("stop_training", "ask_confirmation", "Stop Training Blocked"),
+            ("clear_history", "ask_confirmation", "Clear History Blocked"),
         ],
     )
     @pytest.mark.parametrize(
         "partial", [False, True], ids=["missing-publication", "missing-key"]
     )
-    def test_configuration_requires_published_capability(
+    def test_training_actions_require_published_capability(
         self, sidebar, action, dialog_name, title, partial
     ):
+        publication = None
         if partial:
             publication = replace(
                 sidebar.panel._publication_port.get_view_publication(),
                 capabilities=CapabilityPolicy({}),
             )
-            sidebar.panel._publication_port = SimpleNamespace(
-                get_view_publication=lambda: publication
-            )
-        else:
-            sidebar.panel._publication_port = SimpleNamespace(
-                get_view_publication=lambda: None
-            )
+        sidebar.panel._publication_port = SimpleNamespace(
+            get_view_publication=lambda: publication
+        )
         with (
-            patch(f"XBrainLab.ui.panels.training.sidebar.{dialog_name}") as dialog,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as sync,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as dispatch,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch.object(training, dialog_name) as dialog,
+            patch.object(training, "execute_application_command") as sync,
+            patch.object(training, "execute_application_command_async") as dispatch,
+            patch.object(training, "show_warning") as warning,
         ):
             outcome = getattr(sidebar, action)()
 
-        assert outcome.status is InteractionStatus.BLOCKED
+        if dialog_name != "ask_confirmation":
+            assert outcome.status is InteractionStatus.BLOCKED
         warning.assert_called_once_with(
             sidebar, title, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
         )
@@ -1328,8 +1198,9 @@ class TestTrainingSidebar:
         assert get_application_service(study).get_state().active_training.is_running
         sidebar.on_training_started()
         assert sidebar.btn_stop.isEnabled()
-        with patch(
-            "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+        with patch.object(
+            training,
+            "execute_application_command",
             return_value=_command_result(),
         ) as execute:
             sidebar.btn_stop.click()
@@ -1341,43 +1212,6 @@ class TestTrainingSidebar:
         )
         sidebar.on_training_stopped()
         assert not sidebar.btn_stop.isEnabled()
-
-    @pytest.mark.parametrize("partial", [False, True])
-    @pytest.mark.parametrize(
-        ("action", "title"),
-        [
-            ("stop_training", "Stop Training Blocked"),
-            ("clear_history", "Clear History Blocked"),
-        ],
-    )
-    def test_training_controls_require_their_published_capability(
-        self, sidebar, partial, action, title
-    ):
-        publication = (
-            replace(
-                sidebar.panel._publication_port.get_view_publication(),
-                capabilities=CapabilityPolicy({}),
-            )
-            if partial
-            else None
-        )
-        sidebar.panel._publication_port = SimpleNamespace(
-            get_view_publication=lambda: publication
-        )
-        with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as execute,
-            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as confirm,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-        ):
-            getattr(sidebar, action)()
-
-        warning.assert_called_once_with(
-            sidebar, title, CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-        )
-        execute.assert_not_called()
-        confirm.assert_not_called()
 
     @pytest.mark.parametrize(
         ("action", "title", "reason"),
@@ -1394,11 +1228,9 @@ class TestTrainingSidebar:
         self, sidebar, action, title, reason
     ):
         with (
-            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as confirm,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch.object(training, "ask_confirmation") as confirm,
+            patch.object(training, "execute_application_command") as execute,
+            patch.object(training, "show_warning") as warning,
         ):
             getattr(sidebar, action)()
 
@@ -1431,15 +1263,17 @@ class TestTrainingSidebar:
             else _command_result()
         )
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.ask_confirmation",
+            patch.object(
+                training,
+                "ask_confirmation",
                 return_value=response != "cancelled",
             ) as confirm,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command",
+            patch.object(
+                training,
+                "execute_application_command",
                 return_value=result,
             ) as execute,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
+            patch.object(training, "show_warning") as warning,
         ):
             sidebar.clear_history()
 
@@ -1499,13 +1333,9 @@ class TestTrainingSidebar:
         query = MagicMock(return_value=failure)
         sidebar.panel._query_port = SimpleNamespace(query_training_state=query)
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-            ) as dialog,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command"
-            ) as execute,
+            patch.object(training, "TrainingSettingDialog") as dialog,
+            patch.object(training, "show_warning") as warning,
+            patch.object(training, "execute_application_command") as execute,
         ):
             outcome = sidebar.training_setting(suggestions)
 
@@ -1548,9 +1378,7 @@ class TestTrainingSidebar:
                 state={"training": {"training_option": snapshot}}
             )
         )
-        with patch(
-            "XBrainLab.ui.panels.training.sidebar.TrainingSettingDialog"
-        ) as dialog:
+        with patch.object(training, "TrainingSettingDialog") as dialog:
             dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
             outcome = sidebar.training_setting(suggestions)
 
@@ -1575,11 +1403,9 @@ class TestTrainingSidebar:
         self, sidebar
     ):
         with (
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as error,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async"
-            ) as execute,
+            patch.object(training, "show_warning") as warning,
+            patch.object(training, "show_error") as error,
+            patch.object(training, "execute_application_command_async") as execute,
         ):
             sidebar.start_training_ui_action()
 
@@ -1608,18 +1434,20 @@ class TestTrainingSidebar:
             return scheduled
 
         with (
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.get_command_review_context",
+            patch.object(
+                training,
+                "get_command_review_context",
                 return_value=review,
             ),
-            patch("XBrainLab.ui.panels.training.sidebar.ask_confirmation") as prompt,
-            patch(
-                "XBrainLab.ui.panels.training.sidebar.execute_application_command_async",
+            patch.object(training, "ask_confirmation") as prompt,
+            patch.object(
+                training,
+                "execute_application_command_async",
                 side_effect=dispatch,
             ) as execute,
             patch.object(sidebar, "check_ready_to_train") as check_ready,
-            patch("XBrainLab.ui.panels.training.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.training.sidebar.show_error") as error,
+            patch.object(training, "show_warning") as warning,
+            patch.object(training, "show_error") as error,
         ):
             sidebar.start_training_ui_action()
 
@@ -1677,13 +1505,9 @@ class TestDatasetSidebar:
         if not missing_port:
             sidebar.panel.main_window.study = Study()
         with (
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog"
-            ) as dialog,
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.execute_application_command"
-            ) as execute,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
+            patch.object(dataset, "ChannelSelectionDialog") as dialog,
+            patch.object(dataset, "execute_application_command") as execute,
+            patch.object(dataset, "show_warning") as warning,
         ):
             outcome = sidebar.open_channel_selection()
 
@@ -1700,15 +1524,14 @@ class TestDatasetSidebar:
         self, sidebar, loaded_publication, available
     ):
         with (
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.ChannelSelectionDialog"
-            ) as dialog,
-            patch(
-                "XBrainLab.ui.panels.dataset.sidebar.execute_application_command",
+            patch.object(dataset, "ChannelSelectionDialog") as dialog,
+            patch.object(
+                dataset,
+                "execute_application_command",
                 wraps=execute_application_command,
             ) as execute,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_warning") as warning,
-            patch("XBrainLab.ui.panels.dataset.sidebar.show_error") as error,
+            patch.object(dataset, "show_warning") as warning,
+            patch.object(dataset, "show_error") as error,
         ):
             if not available:
                 execute.return_value = None

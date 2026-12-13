@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from tests.qt_lifecycle import latest_visible_bubble
+from tests.unit.ui.chat.support import saliency_request
 from XBrainLab.chat_contract import MAX_CHAT_MESSAGE_CONTENT_LENGTH
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantDecisionOwner,
@@ -81,17 +82,6 @@ def chat_controller(chat_panel):
     return controller
 
 
-def _saliency_request(label, description, params, *, generation=7):
-    return AgentConfirmationRequest.for_action(
-        command_name="compute_saliency",
-        params=params,
-        action_label=label,
-        description=description,
-        destructive=False,
-        publication_generation=generation,
-    )
-
-
 def _show_panel(qtbot, panel, width, height):
     panel.resize(width, height)
     panel.show()
@@ -105,15 +95,19 @@ def _wait_for_rows(qtbot, panel, expected):
         == [row.message_id for row in expected],
         timeout=3000,
     )
-    assert [bubble.get_text() for bubble in view.message_bubbles()] == [
-        row.content for row in expected
-    ]
+    _assert_rows(view, expected)
 
 
-def _history(count):
+def _assert_rows(view, expected):
+    assert [
+        (b.property("chatMessageId"), b.get_text()) for b in view.message_bubbles()
+    ] == [(row.message_id, row.content) for row in expected]
+
+
+def _history(count, prefix="Snapshot message"):
     controller = ChatController()
     for index in range(count):
-        controller.add_user_message(f"Snapshot message {index}")
+        controller.add_user_message(f"{prefix} {index}")
     return controller
 
 
@@ -418,7 +412,7 @@ class TestChatPanelInit:
         qtbot,
     ) -> None:
         # Extra details exercise rendering, not the tool's zero-parameter schema.
-        request = _saliency_request(
+        request = saliency_request(
             "Apply training settings",
             "Reduce GPU memory pressure before training.",
             {"batch_size": 16},
@@ -451,7 +445,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        request = _saliency_request(
+        request = saliency_request(
             "Compute saliency", "Use the current model and Visualization settings.", {}
         )
 
@@ -472,7 +466,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        request = _saliency_request(
+        request = saliency_request(
             "Apply change",
             "The current configuration may exceed available VRAM.",
             {"batch_size": 16},
@@ -505,7 +499,7 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        request = _saliency_request(
+        request = saliency_request(
             "Apply reviewed settings",
             "Use the reviewed training configuration.",
             {"batch_size": 16},
@@ -529,7 +523,7 @@ class TestChatPanelInit:
             )
 
     def test_confirmation_card_shows_stale_context_warning(self, chat_panel) -> None:
-        request = _saliency_request(
+        request = saliency_request(
             "Apply change",
             "Use the reviewed output path.",
             {"output_path": "/tmp/new/output/path"},
@@ -557,7 +551,7 @@ class TestChatPanelInit:
         params = {
             f"parameter_{index:02d}": f"{index}-" + ("W" * 160) for index in range(12)
         }
-        request = _saliency_request(
+        request = saliency_request(
             "Apply reviewed settings",
             ("Review every proposed setting before applying this configuration."),
             params,
@@ -624,7 +618,7 @@ class TestChatPanelInit:
         self,
         chat_panel,
     ) -> None:
-        first = _saliency_request(
+        first = saliency_request(
             "Apply training settings",
             "Use the selected batch size.",
             {"batch_size": 32},
@@ -760,7 +754,7 @@ class TestChatPanelInit:
         if event == "runtime-ready":
             chat_panel.set_runtime_state("ready")
         else:
-            request = _saliency_request("Compute saliency", "Review settings.", {})
+            request = saliency_request("Compute saliency", "Review settings.", {})
             chat_panel.show_confirmation_request(request)
             assert chat_panel.confirmation_card_widget.request_id == request.request_id
             chat_panel.clear_confirmation_request()
@@ -1069,12 +1063,8 @@ class TestChatPanelInit:
         chat_panel,
         qtbot,
     ) -> None:
-        previous = ChatController()
-        current = ChatController()
-        for index in range(96):
-            previous.add_user_message(f"Previous history {index}")
-        for index in range(24):
-            current.add_user_message(f"Current history {index}")
+        previous = _history(96, "Previous history")
+        current = _history(24, "Current history")
         chat_panel.connect_controller(previous)
         rebound_while_rebuilding: list[bool] = []
 
@@ -1095,23 +1085,14 @@ class TestChatPanelInit:
         )
 
         assert rebound_while_rebuilding == [True]
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        records = current.get_typed_history()
-        assert [bubble.property("chatMessageId") for bubble in bubbles] == [
-            record.message_id for record in records
-        ]
-        assert [bubble.get_text() for bubble in bubbles] == [
-            record.content for record in records
-        ]
+        _assert_rows(chat_panel.transcript_view, current.get_typed_history())
         assert chat_panel.is_processing is False
         assert chat_panel.send_btn.text() == "Send"
 
         previous.clear_conversation()
         current.add_agent_message("Still connected exactly once.")
         qtbot.waitUntil(lambda: not chat_panel.transcript_view._history_rebuild_active)
-        assert [
-            bubble.get_text() for bubble in chat_panel.transcript_view.message_bubbles()
-        ] == [record.content for record in current.get_typed_history()]
+        _assert_rows(chat_panel.transcript_view, current.get_typed_history())
 
     def test_rapid_history_replacements_keep_only_latest_snapshot_and_delta(
         self,
@@ -1141,10 +1122,7 @@ class TestChatPanelInit:
 
         expected = (*latest, tail)
         assert controller.get_typed_history() == expected
-        bubbles = chat_panel.transcript_view.message_bubbles()
-        assert [(b.property("chatMessageId"), b.get_text()) for b in bubbles] == [
-            (row.message_id, row.content) for row in expected
-        ]
+        _assert_rows(chat_panel.transcript_view, expected)
         assert chat_panel.transcript_view.message_bubbles()[0] is retained_bubble
 
     def test_restore_reorders_rows_and_rebuilds_changed_sender(
@@ -1176,9 +1154,7 @@ class TestChatPanelInit:
         qapp,
     ) -> None:
         chat_panel = ChatPanel()
-        controller = ChatController()
-        for index in range(96):
-            controller.add_user_message(f"Pending history {index}")
+        controller = _history(96, "Pending history")
         chat_panel.connect_controller(controller)
         timer = chat_panel.transcript_view._history_rebuild_timer
         assert chat_panel.transcript_view._history_rebuild_active
@@ -1266,48 +1242,53 @@ class TestChatPanelInit:
 
         _wait_for_rows(qtbot, chat_panel, retained)
 
+    @pytest.mark.parametrize("live", [True, False], ids=["live", "restored"])
     def test_connected_panel_clear_and_restore_use_typed_replacements(
-        self,
-        chat_panel,
-        qtbot,
-    ) -> None:
+        self, chat_panel, qtbot, live
+    ):
         controller = ChatController()
-        controller.add_user_message("Inspect the imported EEG data.")
-        controller.add_agent_message(
-            "The import is ready for review.",
-            presentation_kind=ChatMessagePresentationKind.CLARIFICATION,
-        )
+        if live:
+            chat_panel.connect_controller(controller)
+            controller.add_user_message("msg1")
+            controller.add_agent_message("msg2")
+        else:
+            controller.add_user_message("Inspect the imported EEG data.")
+            controller.add_agent_message(
+                "The import is ready for review.",
+                presentation_kind=ChatMessagePresentationKind.CLARIFICATION,
+            )
+            chat_panel.connect_controller(controller)
         persisted = controller.get_history()
-        expected_ids = [record["message_id"] for record in persisted]
-        chat_panel.connect_controller(controller)
-        qtbot.waitUntil(
-            lambda: len(chat_panel.transcript_view.message_bubbles()) == 2,
-            timeout=3_000,
+        expected = controller.get_typed_history()
+        assert [row.content for row in expected] == (
+            ["msg1", "msg2"]
+            if live
+            else ["Inspect the imported EEG data.", "The import is ready for review."]
         )
+        assert [row.message_id for row in expected] == [
+            row["message_id"] for row in persisted
+        ]
+        _wait_for_rows(qtbot, chat_panel, expected)
+        view = chat_panel.transcript_view
+        stale_bubbles = view.message_bubbles()
+
         controller.clear_conversation()
         qtbot.waitUntil(
-            lambda: not chat_panel.transcript_view.message_bubbles(),
-            timeout=3_000,
+            lambda: not view._history_rebuild_active and not view.message_bubbles(),
+            timeout=3000,
         )
         assert controller.get_typed_history() == ()
         assert controller.get_history() == []
+        assert latest_visible_bubble(view) is None
         assert chat_panel.empty_state_widget.isVisibleTo(chat_panel)
+        assert not chat_panel.empty_state_widget.isHidden()
+        assert all(
+            sip.isdeleted(bubble) or bubble.parent() is None or not bubble.isVisible()
+            for bubble in stale_bubbles
+        )
 
         assert controller.restore_history(persisted) == 2
-        qtbot.waitUntil(
-            lambda: [
-                bubble.property("chatMessageId")
-                for bubble in chat_panel.transcript_view.message_bubbles()
-            ]
-            == expected_ids,
-            timeout=3_000,
-        )
-        assert [
-            bubble.get_text() for bubble in chat_panel.transcript_view.message_bubbles()
-        ] == [
-            "Inspect the imported EEG data.",
-            "The import is ready for review.",
-        ]
+        _wait_for_rows(qtbot, chat_panel, expected)
 
     @pytest.mark.parametrize("with_confirmation", [False, True])
     def test_prune_preserves_retained_reader_anchor(
@@ -1340,7 +1321,7 @@ class TestChatPanelInit:
         qtbot.wait(30)
         if with_confirmation:
             chat_panel.show_confirmation_request(
-                _saliency_request(
+                saliency_request(
                     "Compute saliency", "Review before computing saliency.", {}
                 )
             )
@@ -1855,19 +1836,34 @@ class TestChatPanelInit:
             "This XBrainLab action has already started and cannot be stopped safely."
         )
 
-    def test_waiting_for_decision_is_locked_without_claiming_active_work(
-        self,
-        chat_panel,
-    ) -> None:
+    @pytest.mark.parametrize(
+        ("owner", "command", "request_id", "hint"),
+        [
+            (
+                AssistantDecisionOwner.GUI_DIALOG,
+                "scan_source",
+                "import-review-1",
+                "Finish or cancel in the open Import EEG Data dialog.",
+            ),
+            (
+                AssistantDecisionOwner.CONFIRMATION_CARD,
+                "new_session",
+                "confirmation-1",
+                "Use the confirmation card to continue or cancel.",
+            ),
+        ],
+    )
+    def test_waiting_for_decision_is_locked_and_names_the_decision_surface(
+        self, chat_panel, owner, command, request_id, hint
+    ):
         presentation = present_assistant_activity(
             AssistantTurnActivity(
                 AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name="scan_source",
-                request_id="import-review-1",
-                decision_owner=AssistantDecisionOwner.GUI_DIALOG,
+                command_name=command,
+                request_id=request_id,
+                decision_owner=owner,
             )
         )
-
         chat_panel.set_turn_activity(presentation)
 
         assert chat_panel.is_processing is True
@@ -1875,85 +1871,40 @@ class TestChatPanelInit:
         assert chat_panel.send_btn.text() == "Waiting"
         assert chat_panel.send_btn.accessibleName() == "Waiting for your decision"
         assert chat_panel.send_btn.isEnabled() is False
-        assert chat_panel.send_btn.toolTip() == (
-            "Finish or cancel in the open Import EEG Data dialog."
-        )
+        assert chat_panel.send_btn.toolTip() == hint
         assert chat_panel.header_status_text == "Local · Waiting"
-        assert chat_panel.turn_activity_step.text() == (
-            "Current step: Continue in Import EEG Data"
-        )
-        assert chat_panel.turn_activity_cancelability.text() == (
-            "Finish or cancel in the open Import EEG Data dialog."
-        )
-
-    def test_inline_confirmation_waiting_copy_names_the_visible_card(
-        self,
-        chat_panel,
-    ) -> None:
-        presentation = present_assistant_activity(
-            AssistantTurnActivity(
-                AssistantTurnActivityPhase.WAITING_FOR_DECISION,
-                command_name="new_session",
-                request_id="confirmation-1",
-                decision_owner=AssistantDecisionOwner.CONFIRMATION_CARD,
+        assert chat_panel.turn_activity_cancelability.text() == hint
+        if owner is AssistantDecisionOwner.GUI_DIALOG:
+            assert chat_panel.turn_activity_step.text() == (
+                "Current step: Continue in Import EEG Data"
             )
-        )
 
-        chat_panel.set_turn_activity(presentation)
-
-        assert chat_panel.send_btn.text() == "Waiting"
-        assert chat_panel.send_btn.isEnabled() is False
-        assert chat_panel.send_btn.toolTip() == (
-            "Use the confirmation card to continue or cancel."
-        )
-        assert chat_panel.turn_activity_cancelability.text() == (
-            "Use the confirmation card to continue or cancel."
-        )
-
-    def test_workflow_status_fits_in_narrow_dock(
-        self,
-        chat_panel,
-        qtbot,
-        chat_controller,
-    ):
-        chat_panel.resize(320, 620)
-        chat_panel.show()
-        chat_controller.set_processing(True)
-        chat_panel.set_turn_activity(
-            ChatTurnPresentation.application_command("Waiting for decision")
-        )
-        qtbot.wait(0)
-
-        status = chat_panel.turn_activity_step
-        required = status.fontMetrics().boundingRect(
-            QRect(0, 0, max(status.width(), 1), 1000),
-            int(Qt.TextFlag.TextWordWrap),
-            status.text(),
-        )
-        assert status.isVisible()
-        assert status.height() >= required.height()
-        assert chat_panel.turn_activity_widget.width() <= (
-            chat_panel.transcript_view.viewport().width()
-        )
-
+    @pytest.mark.parametrize(
+        ("status_text", "wait_ms"),
+        [
+            ("Waiting for decision", 0),
+            (
+                "Checking the selected EEG files and preparing a detailed workflow decision",
+                20,
+            ),
+        ],
+    )
     def test_processing_status_wraps_in_narrow_dock(
-        self,
-        chat_panel,
-        qtbot,
-        chat_controller,
+        self, chat_panel, qtbot, chat_controller, status_text, wait_ms
     ):
-        status_text = (
-            "Checking the selected EEG files and preparing a detailed workflow decision"
-        )
         chat_panel.resize(320, 620)
         chat_panel.show()
         chat_controller.set_processing(True)
         chat_panel.set_turn_activity(
             ChatTurnPresentation.application_command(status_text)
         )
-        qtbot.wait(20)
+        qtbot.wait(wait_ms)
 
         status = chat_panel.turn_activity_step
+        assert (
+            chat_panel.turn_activity_widget.width()
+            <= chat_panel.transcript_view.viewport().width()
+        )
         required = status.fontMetrics().boundingRect(
             QRect(0, 0, max(status.width(), 1), 1000),
             int(Qt.TextFlag.TextWordWrap),
@@ -2473,25 +2424,6 @@ class TestChatPanelCallbacks:
             Qt.ToolButtonStyle.ToolButtonTextOnly
         )
         assert chat_panel.input_field.isEnabled() is True
-
-    def test_controller_clear_removes_visible_transcript(self, chat_panel, qtbot):
-        controller = ChatController()
-        chat_panel.connect_controller(controller)
-        controller.add_user_message("msg1")
-        controller.add_agent_message("msg2")
-        qtbot.waitUntil(lambda: len(chat_panel.transcript_view.message_bubbles()) == 2)
-        stale_bubbles = chat_panel.transcript_view.message_bubbles()
-        assert stale_bubbles
-        controller.clear_conversation()
-        qtbot.waitUntil(lambda: not chat_panel.transcript_view._history_rebuild_active)
-        assert controller.get_typed_history() == ()
-        assert not chat_panel.transcript_view.message_bubbles()
-        assert latest_visible_bubble(chat_panel.transcript_view) is None
-        assert chat_panel.empty_state_widget.isHidden() is False
-        assert all(
-            sip.isdeleted(bubble) or bubble.parent() is None or not bubble.isVisible()
-            for bubble in stale_bubbles
-        )
 
     def test_controller_clear_discards_stale_reader_anchor(self, chat_panel) -> None:
         controller = ChatController()

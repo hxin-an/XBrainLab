@@ -596,13 +596,13 @@ class TestMessageBubble:
             >= ceil(layout.documentSize().height()) + 8
         )
 
-    @pytest.mark.parametrize("text", ["hi", "hello"])
-    def test_short_user_message_fits_content_without_trailing_void(
-        self,
-        qtbot,
-        text,
-    ) -> None:
-        bubble = MessageBubble(text, is_user=True)
+    @pytest.mark.parametrize(
+        ("is_user", "text"), [(True, "hi"), (True, "hello"), (False, "hello")]
+    )
+    def test_short_message_fits_content_without_trailing_void(
+        self, qtbot, is_user, text
+    ):
+        bubble = MessageBubble(text, is_user=is_user)
         qtbot.addWidget(bubble)
 
         bubble.ensurePolished()
@@ -618,28 +618,15 @@ class TestMessageBubble:
         assert bubble.get_text() == text
         assert text_edit.toPlainText() == text
         # Tiny text may reach the bubble's 50 px safety floor before fitting snugly.
-        assert (
-            bubble_frame.width() == 50
-            or text_edit.width() - ceil(natural_text_width) <= 2
-        )
+        assert (is_user and bubble_frame.width() == 50) or text_edit.width() - ceil(
+            natural_text_width
+        ) <= 2
         document = text_edit.document()
         layout = document.documentLayout() if document is not None else None
         assert layout is not None
         assert (
             layout.documentSize().height() <= text_edit.fontMetrics().lineSpacing() + 3
         )
-
-    def test_short_assistant_message_fits_content_without_trailing_void(self, qtbot):
-        bubble = MessageBubble("hello", is_user=False)
-        qtbot.addWidget(bubble)
-
-        bubble.ensurePolished()
-        bubble.content_view.ensurePolished()
-        natural_text_width = bubble.content_view.natural_content_width()
-        bubble.adjust_width(380)
-
-        assert bubble.content_view.text_views[0] is not None
-        assert bubble.content_view.text_views[0].width() - ceil(natural_text_width) <= 2
 
     def test_short_two_word_message_stays_on_one_visual_line(self, qtbot) -> None:
         bubble = MessageBubble("EEG ready", is_user=False)

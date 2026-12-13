@@ -8,6 +8,7 @@ import pytest
 from PyQt6.QtCore import QPoint, QRect, Qt
 from PyQt6.QtWidgets import QBoxLayout
 
+from tests.unit.ui.chat.support import saliency_request
 from XBrainLab.llm.agent.confirmation import (
     AgentConfirmationRequest,
     AgentConfirmationRisk,
@@ -43,13 +44,11 @@ def test_compact_actions_share_a_row_when_their_measured_widths_fit(
     confirmation_card,
     qtbot,
 ) -> None:
-    request = AgentConfirmationRequest.for_action(
-        command_name="compute_saliency",
+    request = saliency_request(
         params={"batch_size": 16},
-        action_label="Apply reviewed settings",
+        label="Apply reviewed settings",
         description="Use the reviewed training configuration.",
-        destructive=False,
-        publication_generation=7,
+        generation=7,
     )
     confirmation_card.present(request)
     confirmation_card.ensurePolished()
@@ -89,8 +88,7 @@ def test_action_details_use_human_labels_and_structured_values_at_target_widths(
     qtbot,
     width: int,
 ) -> None:
-    request = AgentConfirmationRequest.for_action(
-        command_name="compute_saliency",
+    request = saliency_request(
         params={
             "evaluation_option": "val_auc",
             "optimizer_settings": {
@@ -102,20 +100,14 @@ def test_action_details_use_human_labels_and_structured_values_at_target_widths(
             ),
             "save_checkpoints_every": 5,
         },
-        action_label=(
+        label=(
             "Apply the complete reviewed training configuration and checkpoint policy"
         ),
         description="Use the reviewed settings for the next training run.",
-        destructive=False,
-        publication_generation=8,
+        generation=8,
     )
 
-    _show_card(
-        confirmation_card,
-        qtbot,
-        request,
-        width=width,
-    )
+    _show_card(confirmation_card, qtbot, request, width=width)
 
     card = confirmation_card
     assert card.details_title.text() == "Action details"
@@ -167,13 +159,11 @@ def test_large_action_details_delegate_vertical_scroll_and_keep_every_value(
         )
         for index in range(14)
     }
-    request = AgentConfirmationRequest.for_action(
-        command_name="compute_saliency",
+    request = saliency_request(
         params=params,
-        action_label="Apply reviewed settings",
+        label="Apply reviewed settings",
         description="Review every setting before applying the configuration.",
-        destructive=False,
-        publication_generation=11,
+        generation=11,
     )
 
     _show_card(confirmation_card, qtbot, request, width=width)
@@ -221,15 +211,11 @@ def test_confirmation_buttons_use_compact_complete_labels_without_overflow(
     qtbot,
     width: int,
 ) -> None:
-    request = AgentConfirmationRequest.for_action(
-        command_name="compute_saliency",
+    request = saliency_request(
         params={"batch_size": 16},
-        action_label=(
-            "Apply every reviewed training parameter and checkpoint setting now"
-        ),
+        label=("Apply every reviewed training parameter and checkpoint setting now"),
         description="Use the reviewed training configuration.",
-        destructive=False,
-        publication_generation=4,
+        generation=4,
     )
 
     _show_card(confirmation_card, qtbot, request, width=width)

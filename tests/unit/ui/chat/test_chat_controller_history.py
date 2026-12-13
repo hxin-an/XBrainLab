@@ -252,6 +252,7 @@ def test_prepared_turn_reserves_capacity_before_reentrant_signal():
 def test_clear_publishes_typed_empty_replacement(qtbot) -> None:
     controller = ChatController()
     controller.add_user_message("Clear me.")
+    assert len(controller.messages) == 1
     replacements: list[ChatHistoryReplacement] = []
     controller.history_replaced.connect(replacements.append)
 
@@ -260,7 +261,8 @@ def test_clear_publishes_typed_empty_replacement(qtbot) -> None:
     assert replacements == [
         ChatHistoryReplacement(kind=ChatHistoryReplacementKind.CLEAR, records=())
     ]
-    assert controller.get_history() == []
+    assert controller.get_history() == controller.messages == []
+    assert replacements[0].kind is ChatHistoryReplacementKind.CLEAR
 
 
 def test_processing_state_remains_a_typed_ui_signal() -> None:
@@ -269,8 +271,9 @@ def test_processing_state_remains_a_typed_ui_signal() -> None:
     controller.processing_state_changed.connect(states.append)
 
     controller.set_processing(True)
+    assert controller.is_processing is states[-1] is True
     controller.set_processing(False)
-
+    assert controller.is_processing is states[-1] is False
     assert states == [True, False]
 
 

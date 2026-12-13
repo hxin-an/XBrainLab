@@ -2,7 +2,6 @@ import pytest
 
 from XBrainLab.ui.chat.controller import (
     ChatController,
-    ChatHistoryReplacementKind,
     ChatMessageRole,
 )
 
@@ -16,53 +15,26 @@ class TestChatController:
         assert controller.messages == []
         assert controller.is_processing is False
 
-    def test_add_user_message(self, controller):
-        # 監聽信號
-        signal_received = []
-        controller.message_record_added.connect(
-            lambda record: signal_received.append((record.content, record.role))
-        )
+    @pytest.mark.parametrize(
+        ("append", "role", "wire_role", "text"),
+        [
+            (ChatController.add_user_message, ChatMessageRole.USER, "user", "Hello"),
+            (
+                ChatController.add_agent_message,
+                ChatMessageRole.ASSISTANT,
+                "assistant",
+                "Hi there",
+            ),
+        ],
+    )
+    def test_append_publishes_one_typed_record(
+        self, controller, append, role, wire_role, text
+    ):
+        added = []
+        controller.message_record_added.connect(added.append)
+        record = append(controller, text)
 
-        controller.add_user_message("Hello")
-
-        assert len(controller.messages) == 1
-        assert controller.messages[0] == {"role": "user", "content": "Hello"}
-        assert signal_received == [("Hello", ChatMessageRole.USER)]
-
-    def test_add_agent_message(self, controller):
-        signal_received = []
-        controller.message_record_added.connect(
-            lambda record: signal_received.append((record.content, record.role))
-        )
-
-        controller.add_agent_message("Hi there")
-
-        assert len(controller.messages) == 1
-        assert controller.messages[0] == {"role": "assistant", "content": "Hi there"}
-        assert signal_received == [("Hi there", ChatMessageRole.ASSISTANT)]
-
-    def test_clear_conversation(self, controller):
-        controller.add_user_message("Test")
-        assert len(controller.messages) == 1
-
-        cleared_signal = []
-        controller.history_replaced.connect(cleared_signal.append)
-
-        controller.clear_conversation()
-
-        assert len(controller.messages) == 0
-        assert len(cleared_signal) == 1
-        assert cleared_signal[0].kind is ChatHistoryReplacementKind.CLEAR
-        assert cleared_signal[0].records == ()
-
-    def test_set_processing(self, controller):
-        processing_signal = []
-        controller.processing_state_changed.connect(processing_signal.append)
-
-        controller.set_processing(True)
-        assert controller.is_processing is True
-        assert processing_signal[-1] is True
-
-        controller.set_processing(False)
-        assert controller.is_processing is False
-        assert processing_signal[-1] is False
+        assert controller.messages == [{"role": wire_role, "content": text}]
+        assert added == [record]
+        assert record.role is role
+        assert record.content == text
