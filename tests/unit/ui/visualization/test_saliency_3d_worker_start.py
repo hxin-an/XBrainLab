@@ -704,7 +704,7 @@ def test_3d_worker_is_owned_until_finished_and_serializes_replacement(
     ("replacement", "expected_message"),
     [
         ("message", "new status"),
-        ("clear", None),
+        ("invalidate", None),
         ("error", "Error: new failure"),
     ],
 )
@@ -724,7 +724,7 @@ def test_new_plot_state_invalidates_old_engine_completion(
     elif replacement == "error":
         widget.show_error("new failure")
     else:
-        widget.clear_plot()
+        widget.invalidate_render_publication()
 
     invalidated_request_id = widget._engine_request_id
     assert invalidated_request_id > old_request_id

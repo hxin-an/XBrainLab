@@ -339,11 +339,6 @@ class Saliency3DPlotWidget(QWidget):
         lbl.setMinimumHeight(80)
         return lbl
 
-    def clear_plot(self):
-        self._invalidate_async_requests()
-        self._clear_prepared_engine_cache()
-        self._clear_plot_widgets()
-
     @staticmethod
     def _native_plotter_close_verified(plotter: object) -> bool:
         if isinstance(plotter, QObject) and sip.isdeleted(plotter):

@@ -635,7 +635,7 @@ class TestSaliency3DPlotWidget:
         assert [label.text() for label in labels] == ["Error: Scene unavailable"]
         assert labels[0].isVisibleTo(widget)
 
-    def test_clear_plot_twice_releases_children_and_closes_plotter_once(self, qtbot):
+    def test_finalize_twice_releases_children_and_closes_plotter_once(self, qtbot):
         from PyQt6.QtCore import QCoreApplication, QEvent
         from PyQt6.QtWidgets import QWidget
 
@@ -665,7 +665,7 @@ class TestSaliency3DPlotWidget:
         widget.scene_controls.show()
         assert widget.scene_ready
 
-        widget.clear_plot()
+        assert widget.finalize_native_render_resources()
 
         assert widget.plot_layout.count() == 0
         assert widget.plotter_widget is None
@@ -675,7 +675,7 @@ class TestSaliency3DPlotWidget:
             QCoreApplication.sendPostedEvents(child, QEvent.Type.DeferredDelete)
             assert sip.isdeleted(child)
 
-        widget.clear_plot()
+        assert widget.finalize_native_render_resources()
 
         assert plotter.close_count == 1
         assert widget.plot_layout.count() == 0

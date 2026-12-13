@@ -13,7 +13,7 @@ import pytest
 from matplotlib.figure import Figure
 from PyQt6 import sip
 from PyQt6.QtCore import QThread, QTimer
-from PyQt6.QtGui import QCloseEvent
+from PyQt6.QtGui import QCloseEvent, QResizeEvent
 from PyQt6.QtWidgets import QWidget
 
 from XBrainLab.ui.panels.visualization.saliency_views import base_saliency_view
@@ -204,7 +204,7 @@ def test_cross_view_worker_waits_until_gui_install_is_terminal(qtbot):
     qtbot.waitUntil(lambda: second_view.fig is second_figure, timeout=3000)
 
 
-def test_gui_clear_is_queued_behind_another_views_worker(qtbot):
+def test_gui_resizes_coalesce_behind_another_views_worker(qtbot):
     first_view = BaseSaliencyView()
     second_view = BaseSaliencyView()
     qtbot.addWidget(first_view)
@@ -221,14 +221,16 @@ def test_gui_clear_is_queued_behind_another_views_worker(qtbot):
     assert render_started.wait(timeout=1.0)
 
     with patch.object(
-        second_view,
-        "_clear_plot_now",
-        wraps=second_view._clear_plot_now,
-    ) as clear_now:
-        second_view.clear_plot()
-        clear_now.assert_not_called()
-        release_render.set()
-        qtbot.waitUntil(lambda: clear_now.call_count == 1, timeout=3000)
+        second_view, "_fit_current_figure", wraps=second_view._fit_current_figure
+    ) as fit:
+        try:
+            size = second_view.size()
+            for amount in (1, 2, 3):
+                second_view.resizeEvent(QResizeEvent(size * amount, size))
+            fit.assert_not_called()
+        finally:
+            release_render.set()
+        qtbot.waitUntil(lambda: fit.call_count == 1, timeout=3000)
 
 
 def test_stale_saliency_render_is_closed_instead_of_installed(qtbot):

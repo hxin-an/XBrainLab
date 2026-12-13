@@ -211,16 +211,12 @@ class _RenderRequest:
 @dataclass(frozen=True)
 class _QueuedRenderStart:
     view_ref: weakref.ReferenceType[BaseSaliencyView]
-    view_identity: int
     request: _RenderRequest
 
 
 @dataclass(frozen=True)
-class _QueuedGuiOperation:
+class _QueuedResize:
     view_ref: weakref.ReferenceType[BaseSaliencyView]
-    view_identity: int
-    key: str
-    operation: Callable[[], object]
 
 
 @dataclass
@@ -289,11 +285,10 @@ class _MatplotlibRenderCoordinator:
 
     def __init__(self) -> None:
         self._queue: deque[
-            _QueuedRenderStart | _QueuedGuiOperation | _NativePlotCleanupOwner
+            _QueuedRenderStart | _QueuedResize | _NativePlotCleanupOwner
         ] = deque()
         self._active: _ActiveRenderLease | None = None
         self._draining = False
-        self._drain_requested = False
 
     def submit_render(
         self,
@@ -301,47 +296,23 @@ class _MatplotlibRenderCoordinator:
         request: _RenderRequest,
     ) -> None:
         self.cancel_render_requests(view)
-        self._queue.append(
-            _QueuedRenderStart(
-                view_ref=weakref.ref(view),
-                view_identity=id(view),
-                request=request,
-            )
-        )
+        self._queue.append(_QueuedRenderStart(weakref.ref(view), request))
         self._drain()
 
-    def run_gui_operation(
-        self,
-        view: BaseSaliencyView,
-        operation: Callable[[], object],
-        *,
-        key: str,
-    ) -> bool:
-        identity = id(view)
+    def resize(self, view: BaseSaliencyView) -> None:
+        """Coalesce resizes without retaining views behind an active render."""
         active = self._active
         if active is None or (
-            active.view_identity == identity and active.phase == "gui"
+            active.view_identity == id(view) and active.phase == "gui"
         ):
-            operation()
-            return True
+            view._fit_current_figure()
+            return
         self._queue = deque(
             item
             for item in self._queue
-            if not (
-                isinstance(item, _QueuedGuiOperation)
-                and item.view_identity == identity
-                and item.key == key
-            )
+            if not (isinstance(item, _QueuedResize) and item.view_ref() is view)
         )
-        self._queue.append(
-            _QueuedGuiOperation(
-                view_ref=weakref.ref(view),
-                view_identity=identity,
-                key=key,
-                operation=operation,
-            )
-        )
-        return False
+        self._queue.append(_QueuedResize(weakref.ref(view)))
 
     def finalize_plot(self, owner: _NativePlotCleanupOwner) -> None:
         """Keep detached resources alive until GUI cleanup can run safely."""
@@ -351,13 +322,10 @@ class _MatplotlibRenderCoordinator:
             self._queue.append(owner)
 
     def cancel_render_requests(self, view: BaseSaliencyView) -> None:
-        identity = id(view)
         self._queue = deque(
             item
             for item in self._queue
-            if not (
-                isinstance(item, _QueuedRenderStart) and item.view_identity == identity
-            )
+            if not (isinstance(item, _QueuedRenderStart) and item.view_ref() is view)
         )
 
     def enter_gui_phase(self, view_identity: int, generation: int) -> bool:
@@ -388,16 +356,14 @@ class _MatplotlibRenderCoordinator:
         if active is not None and active.view_identity == identity:
             return True
         return any(
-            isinstance(item, (_QueuedRenderStart, _QueuedGuiOperation))
-            and item.view_identity == identity
+            isinstance(item, (_QueuedRenderStart, _QueuedResize))
+            and item.view_ref() is view
             for item in self._queue
         )
 
     def _drain(self) -> None:
-        if self._draining:
-            self._drain_requested = True
-            return
-        if self._active is not None:
+        # The outer loop observes synchronous completion and newly queued work.
+        if self._draining or self._active is not None:
             return
         self._draining = True
         try:
@@ -414,19 +380,16 @@ class _MatplotlibRenderCoordinator:
                 view = item.view_ref()
                 if view is None or sip.isdeleted(view):
                     continue
-                if isinstance(item, _QueuedGuiOperation):
+                if isinstance(item, _QueuedResize):
                     try:
-                        item.operation()
+                        view._fit_current_figure()
                     except Exception:
-                        logger.exception(
-                            "Queued Matplotlib GUI cleanup failed: %s",
-                            item.key,
-                        )
+                        logger.exception("Queued saliency figure resize failed.")
                     continue
                 if not view._is_current_render_request(item.request):
                     continue
                 lease = _ActiveRenderLease(
-                    view_identity=item.view_identity,
+                    view_identity=id(view),
                     generation=item.request.generation,
                 )
                 self._active = lease
@@ -443,9 +406,6 @@ class _MatplotlibRenderCoordinator:
                     return
         finally:
             self._draining = False
-        if self._drain_requested:
-            self._drain_requested = False
-            self._drain()
 
 
 _MATPLOTLIB_RENDER_COORDINATOR = _MatplotlibRenderCoordinator()
@@ -841,27 +801,6 @@ class BaseSaliencyView(QWidget):
         self.error_label.setText(message)
         self.error_label.show()
 
-    def clear_plot(self):
-        """Clear the plot and reset error state."""
-        self._cancel_pending_render()
-        _MATPLOTLIB_RENDER_COORDINATOR.run_gui_operation(
-            self,
-            self._clear_plot_now,
-            key="clear-plot",
-        )
-
-    def _clear_plot_now(self) -> None:
-        """Clear native Matplotlib state while holding the GUI render phase."""
-        self.error_label.hide()
-        self.error_label.setStyleSheet(
-            f"color: {Theme.ACCENT_ERROR}; font-size: 14px; font-weight: bold;",
-        )
-        self._set_plot_surface_visible(True)
-        if self.fig is None or self.canvas is None:
-            return
-        self.fig.clear()
-        self._draw_canvas_now()
-
     def _set_plot_surface_visible(self, visible: bool) -> None:
         """Toggle the widget which actually reserves plot layout space."""
         surface = self._canvas_scroll_area or self.canvas
@@ -1117,11 +1056,7 @@ class BaseSaliencyView(QWidget):
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self.main_layout.activate()
-        _MATPLOTLIB_RENDER_COORDINATOR.run_gui_operation(
-            self,
-            self._fit_current_figure,
-            key="fit-current-figure",
-        )
+        _MATPLOTLIB_RENDER_COORDINATOR.resize(self)
 
     def _render_figure_async(
         self,
