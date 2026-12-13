@@ -1,6 +1,6 @@
-import os
-from unittest.mock import patch
+from pathlib import Path
 
+import numpy as np
 import pytest
 
 from XBrainLab.backend.application import (
@@ -19,13 +19,10 @@ from XBrainLab.backend.application import (
     TrainCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.training.record import RecordKey
+from XBrainLab.backend.training.record import EvalRecord, RecordKey
+from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
 
-# Path to real test data stored under tests/fixtures/data in the repo
-TEST_DATA_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "data"),
-)
-GDF_FILE = os.path.join(TEST_DATA_DIR, "A01T.gdf")
+GDF_FILE = str(Path(__file__).resolve().parents[2] / "fixtures/data/A01T.gdf")
 EXPECTED_A01T_CLASS_EVENT_NAMES = ["769", "770", "771", "772"]
 EXPECTED_A01T_CLASS_EVENT_IDS = {
     "769": 0,
@@ -47,13 +44,9 @@ EXPECTED_A01T_SPLIT_SUMMARY = {
 }
 
 
-@pytest.mark.skipif(not os.path.exists(GDF_FILE), reason="Real test data not found")
+@pytest.mark.skipif(not Path(GDF_FILE).is_file(), reason="Real test data not found")
 def test_real_data_command_spine(tmp_path, request: pytest.FixtureRequest):
-    """Run real A01T data through the ApplicationService command spine.
-
-    Artifact writers are isolated here, so persistence/reload evidence belongs
-    to the public cross-source training smoke rather than this test.
-    """
+    """Train on A01T and read the selected checkpoint and held-out predictions."""
     service = ApplicationService()
     request.addfinalizer(service.close)
 
@@ -179,15 +172,7 @@ def test_real_data_command_spine(tmp_path, request: pytest.FixtureRequest):
     assert training_result.state.training.has_training_option is True
     assert service.get_capabilities().get(CommandName.TRAIN).available is True
 
-    with (
-        patch("matplotlib.pyplot.savefig"),
-        patch("torch.save"),
-        patch("numpy.savetxt"),
-        patch("os.makedirs"),
-    ):
-        train_result = service.execute(
-            TrainCommand(confirmed=True, interactive=False),
-        )
+    train_result = service.execute(TrainCommand(confirmed=True, interactive=False))
 
     assert train_result.ok is True
     assert train_result.diagnostics["split_preparation"]["materialized"] is True
@@ -224,3 +209,10 @@ def test_real_data_command_spine(tmp_path, request: pytest.FixtureRequest):
     assert evaluation_plan["finished_run_count"] == 1
     assert evaluation_plan["evaluation_splits"]
     assert evaluation_plan["runs"][0]["finished"] is True
+
+    (checkpoint,) = (tmp_path / "training-output").rglob("best_val_accuracy_model")
+    assert load_model_state_dict(checkpoint)
+    saved = EvalRecord.load(str(checkpoint.parent))
+    assert saved is not None and saved.evaluation_split == "test"
+    assert saved.output.shape == (EXPECTED_A01T_SPLIT_SUMMARY["test_count"], 4)
+    assert np.isfinite(saved.output).all()

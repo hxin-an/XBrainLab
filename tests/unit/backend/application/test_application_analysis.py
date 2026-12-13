@@ -116,13 +116,10 @@ def test_evaluate_command_returns_typed_service_backed_summary():
         lambda split: eval_record if split == "test" else None
     )
     run.class_weighting = _off_class_weighting()
-    plan = MagicMock()
+    plan = MagicMock(spec=TrainingPlanHolder)
     plan.get_name.return_value = "Plan A"
     plan.get_plans.return_value = [run]
-    trainer = Trainer([])
-    trainer.get_training_plan_holders = MagicMock(return_value=[plan])
-    service.study.training_manager.trainer = trainer
-    service.training_runtime.training_plan_holders = MagicMock(return_value=(plan,))
+    service.study.training_manager.trainer = Trainer([plan])
 
     result = service.execute(EvaluateCommand())
 
@@ -192,9 +189,7 @@ def test_model_summary_preserves_cpu_model_and_releases_it(
     assert model_ref() is None
 
 
-def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _model_summary_service(build_model):
     study = Study()
     epoch_data = SimpleNamespace(
         get_model_args=lambda: {
@@ -206,22 +201,25 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
         get_data=lambda: SimpleNamespace(shape=(8, 2, 16)),
     )
     dataset = SimpleNamespace(get_epoch_data=lambda: epoch_data)
-    model = torch.nn.Identity()
     run = MagicMock()
     run.is_finished.return_value = True
     run.get_name.return_value = "Repeat-0"
     run.eval_record.evaluation_split = "test"
     run.class_weighting = _off_class_weighting()
-    plan = MagicMock()
+    plan = MagicMock(spec=TrainingPlanHolder)
     plan.dataset = dataset
-    plan.model_holder = SimpleNamespace(get_model=lambda _args: model)
+    plan.model_holder = SimpleNamespace(get_model=build_model)
     plan.get_name.return_value = "Plan A"
     plan.get_plans.return_value = [run]
-    trainer = Trainer([])
-    trainer.get_training_plan_holders = MagicMock(return_value=[plan])
-    study.training_manager.trainer = trainer
-    service = ApplicationService(study)
-    service.training_runtime.training_plan_holders = MagicMock(return_value=(plan,))
+    study.training_manager.trainer = Trainer([plan])
+    return ApplicationService(study)
+
+
+def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = torch.nn.Identity()
+    service = _model_summary_service(lambda _args: model)
     summary_started = Event()
     release_summary = Event()
     summary_calls = 0
@@ -300,17 +298,6 @@ def test_model_summary_shutdown_cancel_is_terminal_and_retryable(
 def test_model_summary_model_construction_does_not_hold_command_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    epoch_data = SimpleNamespace(
-        get_model_args=lambda: {
-            "n_classes": 2,
-            "channels": 2,
-            "samples": 16,
-            "sfreq": 128,
-        },
-        get_data=lambda: SimpleNamespace(shape=(8, 2, 16)),
-    )
-    dataset = SimpleNamespace(get_epoch_data=lambda: epoch_data)
     model = torch.nn.Identity()
     constructor_started = Event()
     release_constructor = Event()
@@ -320,20 +307,7 @@ def test_model_summary_model_construction_does_not_hold_command_lock(
         assert release_constructor.wait(timeout=THREAD_WATCHDOG_SECONDS)
         return model
 
-    run = MagicMock()
-    run.is_finished.return_value = True
-    run.eval_record.evaluation_split = "test"
-    run.class_weighting = _off_class_weighting()
-    plan = MagicMock()
-    plan.dataset = dataset
-    plan.model_holder = SimpleNamespace(get_model=build_model)
-    plan.get_name.return_value = "Plan A"
-    plan.get_plans.return_value = [run]
-    trainer = Trainer([])
-    trainer.get_training_plan_holders = MagicMock(return_value=[plan])
-    study.training_manager.trainer = trainer
-    service = ApplicationService(study)
-    service.training_runtime.training_plan_holders = MagicMock(return_value=(plan,))
+    service = _model_summary_service(build_model)
     monkeypatch.setattr("torchinfo.summary", lambda *_args, **_kwargs: "Summary")
     command = EvaluateCommand(
         summary_identity=EvaluationSummaryIdentity(
@@ -377,10 +351,10 @@ def test_query_rejects_training_generation_change_during_read(query):
         if query == "evaluate":
             run = MagicMock(class_weighting=_off_class_weighting())
             run.is_finished.return_value = True
-            plan = MagicMock()
+            plan = MagicMock(spec=TrainingPlanHolder)
             plan.get_name.return_value = "Plan A"
             plan.get_plans.return_value = [run]
-            trainer.get_training_plan_holders = MagicMock(return_value=[plan])
+            trainer.add_training_plan_holders([plan])
             command = EvaluateCommand()
             handler = service.analysis.handle_evaluate
         else:
@@ -407,13 +381,10 @@ def test_evaluation_catalog_keeps_the_generation_read_under_command_lock() -> No
     run.get_name.return_value = "Repeat-0"
     run.eval_record.evaluation_split = "test"
     run.class_weighting = _off_class_weighting()
-    plan = MagicMock()
+    plan = MagicMock(spec=TrainingPlanHolder)
     plan.get_name.return_value = "Old plan"
     plan.get_plans.return_value = [run]
-    trainer = Trainer([])
-    trainer.get_training_plan_holders = MagicMock(return_value=[plan])
-    service.study.training_manager.trainer = trainer
-    service.training_runtime.training_plan_holders = MagicMock(return_value=(plan,))
+    service.study.training_manager.trainer = Trainer([plan])
 
     command_lock_released = Event()
     allow_evaluate_to_return = Event()
