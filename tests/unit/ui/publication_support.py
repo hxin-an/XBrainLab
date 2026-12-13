@@ -1,0 +1,69 @@
+"""Exercise the same queued render failures through each panel's real subscription."""
+
+from XBrainLab.backend.application import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+    ApplicationViewPublication,
+)
+from XBrainLab.backend.utils.observer import Observable
+
+
+class PublicationPort(Observable):
+    def __init__(self, publication: ApplicationViewPublication) -> None:
+        super().__init__()
+        self.publication = publication
+        self.unsubscribe_calls = 0
+
+    def get_view_publication(self) -> ApplicationViewPublication:
+        return self.publication
+
+    def publish(self, publication: ApplicationViewPublication) -> None:
+        self.publication = publication
+        self.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, publication)
+
+    def unsubscribe(self, event_name, callback) -> None:
+        self.unsubscribe_calls += 1
+        super().unsubscribe(event_name, callback)
+
+
+def check_render_retry(qtbot, panel, publish, revision, scenario, *, updates=1):
+    """Inject a failed update, then observe retries and the committed revision."""
+    ledger = panel._application_render_ledger
+    initial = ledger.last_rendered_revision
+    assert scenario in {"transient", "rearm", "exhausted", "cleanup"}
+    attempts = []
+    update = panel.update_panel
+
+    def render():
+        current = panel._application_view_publication.revision
+        attempts.append(current)
+        if current == revision and (scenario != "transient" or len(attempts) == 1):
+            raise RuntimeError("render failed")
+        update()
+
+    panel.update_panel = render
+    publish(revision)
+    if scenario == "transient":
+        qtbot.waitUntil(lambda: ledger.last_rendered_revision == revision)
+        assert attempts == [revision] * (1 + updates), attempts
+    else:
+        failures = [revision] * (3 if scenario == "exhausted" else 1)
+        qtbot.waitUntil(lambda: attempts == failures)
+        if scenario == "exhausted":
+            qtbot.wait(100)
+            assert attempts == failures
+        assert ledger.last_rendered_revision == initial
+        assert getattr(panel, "_last_application_revision", initial) == initial
+        assert ledger.pending_publication.revision == revision
+        assert ledger.timer.isActive()
+        if scenario == "cleanup":
+            panel.cleanup()
+            qtbot.wait(100)
+            assert attempts == failures
+            assert ledger.last_rendered_revision == initial
+        else:
+            publish(revision + 1)
+            qtbot.waitUntil(lambda: ledger.last_rendered_revision == revision + 1)
+            assert attempts == failures + [revision + 1] * updates, attempts
+    assert ledger.pending_publication is None
+    assert not ledger.timer.isActive()
+    return ledger.last_rendered_revision

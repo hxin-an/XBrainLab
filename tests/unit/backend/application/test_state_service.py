@@ -218,11 +218,6 @@ class _PreprocessController:
         return ["C3", "C4"]
 
 
-class _BrokenPreprocessEpochedController(_PreprocessController):
-    def is_epoched(self) -> bool:
-        raise RuntimeError("epoch state unavailable")
-
-
 class _BrokenPreprocessChannelController(_PreprocessController):
     def get_channel_names(self) -> list[str]:
         raise RuntimeError("preprocess channels unavailable")
@@ -335,11 +330,6 @@ class _TrainingRuntime:
 
     def set_saliency_status(self, status: PostTrainingSaliencyStatus) -> None:
         self._saliency_status = status
-
-
-class _BrokenTrainingRequirementsController(_TrainingController):
-    def get_missing_requirements(self) -> list[str]:
-        raise RuntimeError("training requirements unavailable")
 
 
 class _BrokenTrainingProgressController(_TrainingController):
@@ -1323,62 +1313,52 @@ def test_state_snapshot_records_critical_read_failures_and_fails_closed() -> Non
 
 
 @pytest.mark.parametrize(
-    ("read_label", "expected_error", "configure", "assert_fallback"),
+    ("owner", "method", "field", "error", "has_fallback"),
     [
         (
+            "preprocess",
+            "is_epoched",
             "preprocess.is_epoched",
             "epoch state unavailable",
-            lambda service: setattr(
-                service,
-                "preprocess",
-                _BrokenPreprocessEpochedController(),
-            ),
             lambda state: state.preprocessed.is_epoched is False,
         ),
         (
+            "preprocess",
+            "get_channel_names",
             "preprocess.channel_names",
             "preprocess channels unavailable",
-            lambda service: setattr(
-                service,
-                "preprocess",
-                _BrokenPreprocessChannelController(),
-            ),
             lambda state: state.preprocessed.channel_names == [],
         ),
         (
+            "training_state",
+            "get_missing_requirements",
             "training.missing_requirements",
             "training requirements unavailable",
-            lambda service: setattr(
-                service,
-                "training_state",
-                _BrokenTrainingRequirementsController(),
-            ),
             lambda state: state.training.missing_requirements == [],
         ),
     ],
 )
 def test_authoritative_controller_read_failure_fails_state_and_publication_closed(
-    read_label: str,
-    expected_error: str,
-    configure,
-    assert_fallback,
-) -> None:
-    state_builder = _snapshot_service()
-    configure(state_builder)
+    owner,
+    method,
+    field,
+    error,
+    has_fallback,
+):
+    service = _snapshot_service()
+    with patch.object(getattr(service, owner), method, side_effect=RuntimeError(error)):
+        state = service.build()
+    assert has_fallback(state)
+    _assert_unreliable_publication(state, field, error)
 
-    state = state_builder.build()
 
-    assert assert_fallback(state)
+def _assert_unreliable_publication(state, field, error):
     assert state.state_reliable is False
-    assert state.read_errors == [f"{read_label}: {expected_error}"]
-
-    publication = ApplicationViewStore(
-        state,
-        TrainingReadBoundary.no_trainer(),
-    ).read()
+    assert state.read_errors == [f"{field}: {error}"]
+    publication = ApplicationViewStore(state, TrainingReadBoundary.no_trainer()).read()
     assert publication.verified is False
     assert publication.stale is True
-    assert read_label in str(publication.refresh_error)
+    assert field in str(publication.refresh_error)
     assert publication.effective_capabilities.get(CommandName.TRAIN).enabled is False
 
 
@@ -1493,70 +1473,44 @@ def test_authoritative_read_failure_marks_committed_publication_stale() -> None:
     assert committed.effective_capabilities.get(CommandName.TRAIN).enabled is False
 
 
-def test_state_snapshot_records_plan_run_list_failure_and_fails_closed() -> None:
-    state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [_BrokenPlan()]
-
-    state = state_builder.build()
-
+@pytest.mark.parametrize(
+    ("plan", "field", "error", "total", "finished"),
+    [
+        (_BrokenPlan(), "runs", "plan run list unavailable", 0, 0),
+        (
+            _Plan([_BrokenRun()]),
+            "run[0].is_finished",
+            "run completion unavailable",
+            1,
+            0,
+        ),
+        (
+            _Plan([_BrokenEvalRecordRun()]),
+            "run[0].eval_record",
+            "evaluation record unavailable",
+            1,
+            1,
+        ),
+    ],
+)
+def test_evaluation_read_failure_preserves_known_counts_and_disables_actions(
+    plan, field, error, total, finished
+):
+    service = _snapshot_service()
+    cast(_TrainingRuntime, service.training_runtime).plans = [plan]
+    state = service.build()
     assert state.evaluation.total_plans == 1
-    assert state.evaluation.total_runs == 0
-    assert state.state_reliable is False
-    assert state.read_errors == [
-        "evaluation.plan[0].runs: plan run list unavailable",
-    ]
-
-    policy = build_capability_policy(state)
-    assert policy.get(CommandName.UPDATE_METADATA).enabled is False
-    assert policy.get(CommandName.TRAIN).enabled is False
-
-    publication = ApplicationViewStore(
-        state,
-        TrainingReadBoundary.no_trainer(),
-    ).read()
-    assert publication.verified is False
-    assert publication.stale is True
-    assert "evaluation.plan[0].runs" in str(publication.refresh_error)
-    assert publication.effective_capabilities.get(CommandName.TRAIN).enabled is False
-
-
-def test_state_snapshot_records_run_completion_failure_and_fails_closed() -> None:
-    state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_BrokenRun()])
-    ]
-
-    state = state_builder.build()
-
-    assert state.evaluation.total_plans == 1
-    assert state.evaluation.total_runs == 1
-    assert state.evaluation.finished_runs == 0
-    assert state.state_reliable is False
-    assert state.read_errors == [
-        "evaluation.plan[0].run[0].is_finished: run completion unavailable",
-    ]
-
-    policy = build_capability_policy(state)
-    assert policy.get(CommandName.EVALUATE).enabled is False
-    assert policy.get(CommandName.TRAIN).enabled is False
-
-
-def test_state_snapshot_records_run_evaluation_record_failure() -> None:
-    state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_BrokenEvalRecordRun()])
-    ]
-
-    state = state_builder.build()
-
-    assert state.evaluation.total_plans == 1
-    assert state.evaluation.total_runs == 1
-    assert state.evaluation.finished_runs == 1
+    assert state.evaluation.total_runs == total
+    assert state.evaluation.finished_runs == finished
     assert state.evaluation.metrics_available is False
-    assert state.state_reliable is False
-    assert state.read_errors == [
-        "evaluation.plan[0].run[0].eval_record: evaluation record unavailable",
-    ]
+    _assert_unreliable_publication(state, f"evaluation.plan[0].{field}", error)
+    policy = build_capability_policy(state)
+    for command in (
+        CommandName.UPDATE_METADATA,
+        CommandName.TRAIN,
+        CommandName.EVALUATE,
+    ):
+        assert policy.get(command).enabled is False
 
 
 def test_state_snapshot_lock_failure_blocks_raw_edits() -> None:
@@ -1579,48 +1533,47 @@ def test_state_snapshot_lock_failure_blocks_raw_edits() -> None:
     )
 
 
-def test_state_snapshot_requires_real_saliency_arrays_for_availability() -> None:
-    state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).set_saliency_params({})
-    empty_eval = type("Eval", (), {"gradient": {0: []}})()
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_FinishedRun(empty_eval)])
-    ]
-
-    state = state_builder.build()
-
+def _finished_snapshot(eval_record, *, projector=None, params=None):
+    service = _snapshot_service(saliency_coverage_projector=projector)
+    runtime = cast(_TrainingRuntime, service.training_runtime)
+    if params is not None:
+        runtime.set_saliency_params(params)
+    runtime.plans = [_Plan([_FinishedRun(eval_record)])]
+    state = service.build()
     assert state.evaluation.finished_runs == 1
+    return state
+
+
+def test_state_snapshot_requires_real_saliency_arrays_for_availability():
+    state = _finished_snapshot(SimpleNamespace(gradient={0: []}), params={})
     assert state.visualization.saliency_configured is False
     assert state.visualization.saliency_available is False
 
 
-def test_state_snapshot_reports_saliency_available_only_with_output_data() -> None:
-    state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).set_saliency_params(
-        {"SmoothGrad": {"nt_samples": 1}}
-    )
-    eval_record = SimpleNamespace(
+@pytest.mark.parametrize("compatible", [False, True])
+def test_only_verified_saliency_output_is_available(compatible):
+    record = SimpleNamespace(
         saliency_context=SimpleNamespace(
             class_map=((1, "left"),),
             channel_names=("C3", "C4"),
             epoch_sample_count=2,
         ),
-        saliency_context_status="verified",
+        saliency_context_status="verified" if compatible else "incompatible",
         gradient={0: np.ones((1, 2, 2), dtype=np.float32)},
     )
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_FinishedRun(eval_record)])
-    ]
-
-    state = state_builder.build()
-
-    assert state.evaluation.finished_runs == 1
-    assert state.visualization.saliency_configured is True
-    assert state.visualization.saliency_available is True
+    if not compatible:
+        record.saliency_recompute_reason = "Saliency context integrity check failed."
+    params = {"SmoothGrad": {"nt_samples": 1}} if compatible else None
+    view = _finished_snapshot(record, params=params).visualization
+    assert view.saliency_configured is True
+    assert view.saliency_available is compatible
+    gradient = view.saliency_coverage[0].methods[0]
+    assert gradient.method == "Gradient"
+    assert gradient.available is compatible
+    assert gradient.complete is compatible
 
 
 def test_state_snapshot_reports_saliency_coverage_per_method_and_class() -> None:
-    state_builder = _snapshot_service()
     eval_record = SimpleNamespace(
         saliency_context=SimpleNamespace(
             class_map=((769, "Left hand"), (770, "Right hand")),
@@ -1640,12 +1593,7 @@ def test_state_snapshot_reports_saliency_coverage_per_method_and_class() -> None
         smoothgrad_sq={},
         vargrad={},
     )
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_FinishedRun(eval_record)])
-    ]
-
-    state = state_builder.build()
-
+    state = _finished_snapshot(eval_record)
     assert state.visualization.saliency_available is True
     assert len(state.visualization.saliency_coverage) == 1
     run_coverage = state.visualization.saliency_coverage[0]
@@ -1715,31 +1663,6 @@ def test_state_snapshot_consumes_injected_saliency_coverage_projector() -> None:
     assert state.visualization.saliency_available is True
 
 
-def test_state_snapshot_does_not_publish_incompatible_saliency_arrays() -> None:
-    state_builder = _snapshot_service()
-    eval_record = SimpleNamespace(
-        saliency_context=SimpleNamespace(
-            class_map=((1, "left"),),
-            channel_names=("C3", "C4"),
-            epoch_sample_count=2,
-        ),
-        saliency_context_status="incompatible",
-        saliency_recompute_reason="Saliency context integrity check failed.",
-        gradient={0: np.ones((1, 2, 2), dtype=np.float32)},
-    )
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_FinishedRun(eval_record)])
-    ]
-
-    state = state_builder.build()
-
-    gradient = state.visualization.saliency_coverage[0].methods[0]
-    assert gradient.method == "Gradient"
-    assert gradient.available is False
-    assert gradient.complete is False
-    assert state.visualization.saliency_available is False
-
-
 @pytest.mark.parametrize(
     ("available", "complete"),
     [(True, False), (False, True)],
@@ -1761,24 +1684,12 @@ def test_state_snapshot_requires_consistent_complete_saliency_coverage_for_publi
             ),
         ],
     )
-    state_builder = _snapshot_service(saliency_coverage_projector=projector)
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_FinishedRun(SimpleNamespace())])
-    ]
-
-    state = state_builder.build()
-
+    state = _finished_snapshot(SimpleNamespace(), projector=projector)
     assert state.visualization.saliency_available is False
 
 
 def test_state_snapshot_saliency_coverage_is_backward_compatible_when_empty() -> None:
-    state_builder = _snapshot_service()
-    cast(_TrainingRuntime, state_builder.training_runtime).plans = [
-        _Plan([_FinishedRun(SimpleNamespace(gradient={}))])
-    ]
-
-    state = state_builder.build()
-
+    state = _finished_snapshot(SimpleNamespace(gradient={}))
     assert state.visualization.saliency_available is False
     assert len(state.visualization.saliency_coverage) == 1
     assert all(

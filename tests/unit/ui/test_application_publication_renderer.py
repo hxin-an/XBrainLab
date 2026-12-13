@@ -143,58 +143,36 @@ def test_false_acknowledgements_retain_revision_through_recovery_until_success(
     assert render.call_count == DESKTOP_PUBLICATION_RENDER_MAX_ATTEMPTS + 1
 
 
-def test_transient_render_exception_retains_revision_until_success(
-    qtbot, service, desktop
-) -> None:
+@pytest.mark.parametrize(
+    ("failure", "success"),
+    [
+        (RuntimeError("transient"), True),
+        (ObserverDeliveryStatus.FAILED, ObserverDeliveryStatus.DELIVERED),
+    ],
+    ids=["exception", "failed-status"],
+)
+def test_render_failure_is_observable_and_recovers(service, desktop, failure, success):
     initial = service.get_view_publication()
     publication = replace(initial, revision=initial.revision + 1)
-    render = MagicMock(side_effect=[RuntimeError("transient"), True])
+    render = MagicMock(side_effect=[failure, success])
     renderer = desktop(render)
-
-    assert renderer._render_and_acknowledge(publication) is not True
-    assert renderer.pending_publication == publication
-    assert renderer.retry_timer.isActive() is True
-
-    assert renderer._attempt_pending_render() is True
-    assert renderer.pending_publication is None
-    assert service._view_event_publisher.has_delivered_revision(publication.revision)
-
-
-def test_explicit_render_failure_is_observable_and_recovers(
-    qtbot, service, desktop
-) -> None:
-    initial = service.get_view_publication()
-    publication = replace(initial, revision=initial.revision + 1)
-    render = MagicMock(
-        side_effect=[
-            ObserverDeliveryStatus.FAILED,
-            ObserverDeliveryStatus.DELIVERED,
-        ]
-    )
-    renderer = desktop(render)
-
-    with patch(
-        "XBrainLab.ui.application_publication_renderer.logger.error"
-    ) as log_error:
+    delivered = service._view_event_publisher.has_delivered_revision
+    with patch("XBrainLab.ui.application_publication_renderer.logger.error") as error:
         assert (
             renderer._render_and_acknowledge(publication)
             is ObserverDeliveryStatus.DEFERRED
         )
-
-        log_error.assert_called_once()
-        assert log_error.call_args.args[1] == publication.revision
+        if failure is ObserverDeliveryStatus.FAILED:
+            error.assert_called_once()
+            assert error.call_args.args[1] == publication.revision
         assert renderer.pending_publication == publication
-        assert renderer.retry_timer.isActive() is True
-        assert (
-            service._view_event_publisher.has_delivered_revision(publication.revision)
-            is False
-        )
-
+        assert renderer.retry_timer.isActive()
+        assert delivered(publication.revision) is False
         assert renderer._attempt_pending_render() is True
 
     assert renderer.pending_publication is None
-    assert renderer.retry_timer.isActive() is False
-    assert service._view_event_publisher.has_delivered_revision(publication.revision)
+    assert not renderer.retry_timer.isActive()
+    assert delivered(publication.revision)
 
 
 def test_aggregate_render_runtime_error_does_not_acknowledge_revision(
@@ -250,56 +228,38 @@ def test_retry_budget_never_abandons_unacknowledged_revision(
     )
 
 
-def test_shutdown_pause_retains_publication_without_render_retry_or_rejection(
-    qtbot,
-    service,
-    desktop,
-) -> None:
-    render = MagicMock(return_value=True)
-    renderer = desktop(render)
-    initial = service.get_view_publication()
-    publication = replace(
-        initial,
-        generation=initial.generation + 1,
-        revision=initial.revision + 1,
-    )
-
-    renderer.pause_for_shutdown()
-
-    assert service._publish_view_changed(publication) is False
-    qtbot.wait(50)
-
-    render.assert_not_called()
-    assert renderer.pending_publication == publication
-    assert renderer.retry_timer.isActive() is False
-
-
-def test_non_owner_success_cannot_acknowledge_paused_desktop_publication(
-    qtbot,
-    service,
-    desktop,
-) -> None:
+@pytest.mark.parametrize("other_observer", [False, True])
+def test_shutdown_pause_blocks_render_and_acknowledgement(
+    qtbot, service, desktop, other_observer
+):
     non_owner = MagicMock(return_value=True)
-    service.subscribe("view_publication_changed", non_owner)
+    if other_observer:
+        service.subscribe("view_publication_changed", non_owner)
     render = MagicMock(return_value=True)
     renderer = desktop(render)
-    initial = service.get_view_publication()
-    publication = replace(
-        initial,
-        generation=initial.generation + 1,
-        revision=initial.revision + 1,
-    )
-
+    publication = _next_publication(service.get_view_publication())
     renderer.pause_for_shutdown()
 
     assert service._publish_view_changed(publication) is False
+    if other_observer:
+        non_owner.assert_called_once_with(publication)
+        assert (
+            service.acknowledge_view_publication_delivery(publication.revision) is False
+        )
+    qtbot.wait(50)
     assert (
         service._view_event_publisher.has_delivered_revision(publication.revision)
         is False
     )
-    assert service.acknowledge_view_publication_delivery(publication.revision) is False
-    non_owner.assert_called_once_with(publication)
     render.assert_not_called()
+    assert renderer.pending_publication == publication
+    assert not renderer.retry_timer.isActive()
+
+
+def _next_publication(previous):
+    return replace(
+        previous, generation=previous.generation + 1, revision=previous.revision + 1
+    )
 
 
 def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
@@ -307,17 +267,8 @@ def test_cancelled_shutdown_resumes_and_acknowledges_latest_publication(
 ) -> None:
     render = MagicMock(return_value=True)
     renderer = desktop(render)
-    initial = service.get_view_publication()
-    first = replace(
-        initial,
-        generation=initial.generation + 1,
-        revision=initial.revision + 1,
-    )
-    latest = replace(
-        first,
-        generation=first.generation + 1,
-        revision=first.revision + 1,
-    )
+    first = _next_publication(service.get_view_publication())
+    latest = _next_publication(first)
 
     renderer.pause_for_shutdown()
     assert service._publish_view_changed(first) is False

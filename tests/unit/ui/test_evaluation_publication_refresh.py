@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.publication_support import PublicationPort, check_render_retry
 from XBrainLab.backend.application import ApplicationError
 from XBrainLab.backend.application.commands import Command, EvaluateCommand
 from XBrainLab.backend.application.evaluation_render import (
@@ -40,7 +41,6 @@ from XBrainLab.backend.training.state import (
     TrainingStateToken,
     TrainingTerminalOutcome,
 )
-from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
 
@@ -108,13 +108,11 @@ def _publication(
     )
 
 
-class _EvaluationApplicationPort(Observable):
+class _EvaluationApplicationPort(PublicationPort):
     def __init__(self) -> None:
-        super().__init__()
-        self.publication = _publication(generation=4, revision=4)
+        super().__init__(_publication(generation=4, revision=4))
         self.available = True
         self.query_calls = 0
-        self.unsubscribe_calls = 0
         self.render: Callable[
             [EvaluationRenderRequest], EvaluationRenderPublication
         ] = self._reject_render
@@ -174,9 +172,6 @@ class _EvaluationApplicationPort(Observable):
             },
         )
 
-    def get_view_publication(self) -> ApplicationViewPublication:
-        return self.publication
-
     def get_evaluation_render(
         self,
         request: EvaluationRenderRequest,
@@ -207,10 +202,6 @@ class _EvaluationApplicationPort(Observable):
 
     def fail_owned_operation(self, operation_id: str, *, message: str):
         return self.owned_work.fail(operation_id, message=message)
-
-    def unsubscribe(self, event_name, callback) -> None:
-        self.unsubscribe_calls += 1
-        super().unsubscribe(event_name, callback)
 
 
 def _panel(
@@ -301,44 +292,33 @@ def _track_updates(panel, port):
     return renders
 
 
-def test_evaluation_renders_once_for_one_new_application_revision(qtbot) -> None:
+@pytest.mark.parametrize(
+    "redeliver", [False, True], ids=["single", "duplicate-and-stale"]
+)
+@pytest.mark.parametrize("available", [False, True], ids=["empty", "available"])
+def test_evaluation_renders_once_for_one_new_application_revision(
+    qtbot, redeliver, available
+):
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle)
     assert port.query_calls == 1
-
     renders = _track_updates(panel, port)
-    port.available = False
-    port.publication = _publication(generation=5, revision=5)
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-
+    port.available = available
+    port.publish(_publication(generation=5, revision=5))
+    if redeliver:
+        port.publish(port.publication)
+        port.notify(
+            APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+            _publication(generation=4, revision=3),
+        )
     assert renders == []
     assert port.query_calls == 1
     qtbot.waitUntil(lambda: renders == [5])
-    assert renders == [5]
     assert port.query_calls == 2
-    assert panel.model_combo.count() == 0
-
-
-def test_evaluation_ignores_duplicate_and_stale_application_revisions(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    qtbot.waitUntil(panel.evaluation_background_work_idle)
-
-    renders = _track_updates(panel, port)
-    port.publication = _publication(generation=5, revision=5)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    stale = _publication(generation=4, revision=3)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, stale)
-
-    assert renders == []
-    qtbot.waitUntil(lambda: renders == [5])
-    assert renders == [5]
-    assert port.query_calls == 2
+    if not port.available:
+        assert panel.model_combo.count() == 0
 
 
 @pytest.mark.parametrize(
@@ -522,10 +502,8 @@ def test_evaluation_coalesces_multiple_semantic_revisions_to_the_latest(qtbot) -
     panel.update_panel()
 
     renders = _track_updates(panel, port)
-    port.publication = _publication(generation=5, revision=5)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    port.publication = _publication(generation=6, revision=6)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    port.publish(_publication(generation=5, revision=5))
+    port.publish(_publication(generation=6, revision=6))
 
     assert renders == []
     qtbot.waitUntil(lambda: renders == [6])
@@ -587,8 +565,7 @@ def test_evaluation_close_unsubscribes_publication_safely(qtbot) -> None:
 
     panel.close()
     panel.cleanup()
-    port.publication = _publication(generation=5, revision=5)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    port.publish(_publication(generation=5, revision=5))
 
     assert port.unsubscribe_calls == 1
     panel.update_panel.assert_not_called()
@@ -601,9 +578,7 @@ def test_evaluation_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
     panel.update_panel = MagicMock()
     panel.matrix_widget.cleanup = MagicMock()
     panel.bar_chart.cleanup = MagicMock()
-    port.publication = _publication(generation=5, revision=5)
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    port.publish(_publication(generation=5, revision=5))
     assert panel._application_refresh_timer.isActive()
     panel.cleanup()
     qtbot.wait(25)
@@ -614,27 +589,18 @@ def test_evaluation_cleanup_cancels_queued_publication_refresh(qtbot) -> None:
     panel.bar_chart.cleanup.assert_called_once_with()
 
 
-def test_evaluation_render_exception_retries_internally_and_commits_on_success(
-    qtbot,
-) -> None:
+@pytest.mark.parametrize("scenario", ["transient", "exhausted", "cleanup"])
+def test_evaluation_render_retry(qtbot, scenario):
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
-    port.publication = _publication(generation=5, revision=5)
-    render_attempts: list[int] = []
+    assert panel._application_render_ledger.last_rendered_revision == 4
 
-    def render() -> None:
-        render_attempts.append(port.publication.revision)
-        if len(render_attempts) == 1:
-            raise RuntimeError("transient Evaluation render failure")
+    def publish(revision):
+        port.publish(_publication(generation=revision, revision=revision))
 
-    panel.update_panel = render
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: render_attempts == [5, 5])
-
-    assert panel._last_application_revision == 5
-    assert panel._application_render_ledger.pending_publication is None
+    committed = check_render_retry(qtbot, panel, publish, 5, scenario)
+    assert panel._last_application_revision == committed
 
 
 def _selected_test_panel(qtbot):
@@ -776,9 +742,7 @@ def test_evaluation_publication_ledger_does_not_wait_for_detached_chart_render(
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
-    port.publication = _publication(generation=5, revision=5)
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    port.publish(_publication(generation=5, revision=5))
     qtbot.waitUntil(lambda: panel._last_application_revision == 5)
 
     assert panel._application_render_ledger.pending_publication is None
@@ -809,56 +773,3 @@ def test_evaluation_cleanup_does_not_retry_stale_render(
     qtbot.wait(100)
 
     assert attempts == 1
-
-
-def test_evaluation_exhausted_revision_recovers_from_newer_publication(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    render_attempts: list[int] = []
-
-    def render() -> None:
-        render_attempts.append(port.publication.revision)
-        if port.publication.revision == 5:
-            raise RuntimeError("persistent Evaluation render failure")
-
-    panel.update_panel = render
-    port.publication = _publication(generation=5, revision=5)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: render_attempts == [5, 5, 5])
-    qtbot.wait(100)
-
-    assert render_attempts == [5, 5, 5]
-    assert panel._last_application_revision == 4
-    pending = panel._application_render_ledger.pending_publication
-    assert pending is not None
-    assert pending.revision == 5
-
-    port.publication = _publication(generation=6, revision=6)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: render_attempts[-1] == 6)
-
-    assert panel._last_application_revision == 6
-
-
-def test_evaluation_cleanup_cancels_scheduled_render_retry(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    attempts: list[int] = []
-
-    def render() -> None:
-        attempts.append(port.publication.revision)
-        raise RuntimeError("retryable Evaluation render failure")
-
-    panel.update_panel = render
-    port.publication = _publication(generation=5, revision=5)
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-    qtbot.waitUntil(lambda: attempts == [5])
-    assert panel._application_refresh_timer.isActive()
-
-    panel.cleanup()
-    qtbot.wait(100)
-
-    assert attempts == [5]
-    assert panel._application_render_ledger.pending_publication is None
