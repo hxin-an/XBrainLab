@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from XBrainLab.backend.application import (
     ClearTrainingHistoryCommand,
@@ -31,6 +32,7 @@ from XBrainLab.backend.training.input_contract import (
     TrainingInputContractError,
     normalize_strict_boolean,
 )
+from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.llm.action_contracts import (
     AGENT_ACTION_CONTRACTS,
     AgentExecutionKind,
@@ -120,22 +122,42 @@ class ApplicationToolRuntime(Protocol):
 
 @dataclass(frozen=True)
 class _StudyApplicationToolRuntime:
-    """Production adapter from a real Study to ApplicationService."""
+    """The two operations used by tool policy, execution, and state recovery."""
 
-    study: Study
-
-    def get_view_publication(self) -> ApplicationViewPublication:
-        return get_application_service(self.study).get_view_publication()
+    get_view_publication: Callable[[], ApplicationViewPublication]
+    dispatch: Callable[[Command], CommandResult]
 
     def execute(self, command: Command) -> CommandResult:
-        return get_application_service(self.study).execute(command)
+        return self.dispatch(command)
 
 
-def application_tool_runtime(study: Any) -> ApplicationToolRuntime | None:
-    """Return the production runtime only for a genuine Study implementation."""
+def application_tool_runtime(
+    study: Any,
+    *,
+    generation: int | None = None,
+    expected_training_run: TrainingRunIdentity | None = None,
+) -> ApplicationToolRuntime | None:
+    """Resolve the current service lazily for prompts and pin it for execution."""
     if not issubclass(type(study), Study):
         return None
-    return _StudyApplicationToolRuntime(cast(Study, study))
+    if generation is None:
+        return _StudyApplicationToolRuntime(
+            lambda: get_application_service(study).get_view_publication(),
+            lambda command: get_application_service(study).execute(command),
+        )
+
+    service = get_application_service(study)
+
+    def execute_reviewed(command: Command) -> CommandResult:
+        if isinstance(command, StopTrainingCommand):
+            if expected_training_run is None:
+                raise ValueError(
+                    "A verified training run is required for assistant stop."
+                )
+            command = replace(command, expected_run=expected_training_run)
+        return service.execute(command, expected_publication_generation=generation)
+
+    return _StudyApplicationToolRuntime(service.get_view_publication, execute_reviewed)
 
 
 def _resolve_application_tool_runtime(

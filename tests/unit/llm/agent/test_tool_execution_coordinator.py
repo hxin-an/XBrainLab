@@ -27,11 +27,6 @@ from XBrainLab.llm.tools.base import BaseTool
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
 
-class _BlockPolicy:
-    def blocked_result(self, command_name, context):
-        raise AssertionError("enabled tool must not use blocked-result path")
-
-
 class _StudyProxy:
     def __init__(self) -> None:
         self.study = Study()
@@ -68,7 +63,6 @@ def test_unknown_tool_name_is_redacted_from_status_metrics_and_payload() -> None
         object(),
         registry,
         metrics,
-        block_policy=_BlockPolicy(),
         emit_status=statuses.append,
         emit_application_command_started=lambda: None,
         emit_application_command_completed=lambda _result: None,
@@ -109,7 +103,6 @@ def test_all_mapped_target_names_fail_closed_without_runtime(
             study_factory(),
             tool_catalog(),
             AgentMetricsTracker(),
-            block_policy=_BlockPolicy(),
             emit_status=lambda _message: None,
             emit_application_command_started=lambda starts=starts: starts.append(True),
             emit_application_command_completed=completions.append,
@@ -146,7 +139,6 @@ def test_unclassified_tool_cannot_fall_through_to_direct_execution(
         object(),
         registry,
         AgentMetricsTracker(),
-        block_policy=_BlockPolicy(),
         emit_status=lambda _message: None,
         emit_application_command_started=lambda: starts.append(True),
         emit_application_command_completed=completions.append,
@@ -180,7 +172,6 @@ def test_execution_exception_completes_one_command_and_recovers_current_state(
         study,
         tool_catalog(),
         metrics,
-        block_policy=_BlockPolicy(),
         emit_status=lambda _message: None,
         emit_application_command_started=lambda: events.append("started"),
         emit_application_command_completed=events.append,
@@ -237,7 +228,6 @@ def test_stop_execution_carries_reviewed_run_and_rejects_replacement():
         study,
         tool_catalog(),
         AgentMetricsTracker(),
-        block_policy=_BlockPolicy(),
         emit_status=lambda _message: None,
         emit_application_command_started=lambda: None,
         emit_application_command_completed=completed.append,
@@ -304,3 +294,25 @@ def test_bound_stop_result_never_attributes_replacement_outcome_to_reviewed_run(
         assert old.wait_for_completion(timeout=3)
         assert replacement.wait_for_completion(timeout=3)
         service.close()
+
+
+def test_unbound_publication_blocks_before_starting_command():
+    events = []
+    coordinator = ToolExecutionCoordinator(
+        Study(),
+        tool_catalog(),
+        AgentMetricsTracker(),
+        emit_status=events.append,
+        emit_application_command_started=lambda: events.append("started"),
+        emit_application_command_completed=events.append,
+    )
+    context = replace(_enabled_context("reset_preprocessing"), generation=None)
+    outcome = coordinator.execute(
+        "reset_preprocessing", {"confirmed": True}, context=context
+    )
+    assert not outcome.success
+    assert isinstance(outcome.result, ToolCommandResult)
+    assert outcome.result.error_type == "runtime"
+    assert "generation is unavailable" in outcome.result.message
+    assert len(events) == 1
+    assert "I could not complete" in events[0]

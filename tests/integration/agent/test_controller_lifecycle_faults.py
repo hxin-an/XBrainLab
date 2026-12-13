@@ -6,7 +6,7 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 
 import pytest
@@ -79,100 +79,80 @@ class _InMemoryEngine:
         return True
 
 
-@pytest.fixture
-def lifecycle_harness(
-    qtbot, monkeypatch
-) -> Iterator[tuple[AssistantRuntimeLifecycle, LLMController]]:
+def _assert_released(manager, lifecycle):
+    assert lifecycle.turn_in_flight is False
+    assert manager._assistant_turn_state.lease is None
+    assert manager.chat_controller.is_processing is False
+
+
+def _assert_controller_idle(controller):
+    assert controller.is_processing is False
+    turn = controller._turn_orchestrator
+    assert turn.active_rag_turn_id is None
+    assert turn.stopping_generation_id is None
+    assert turn.active_generation_id is None
+    assert turn.host_turn_id is None
+    assert turn.host_turn_generation is None
+
+
+@contextmanager
+def _running_lifecycle(
+    qtbot, monkeypatch, *, with_manager=False, rag_factory=EmptyRagLifecycle
+):
     monkeypatch.setattr(
-        "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
-        _InMemoryEngine,
+        "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner", _InMemoryEngine
     )
-
-    def _controller_factory(study: object) -> LLMController:
-        return LLMController(
-            study,
-            rag_lifecycle=cast(
-                ProcessRAGRetrieverLifecycle,
-                EmptyRagLifecycle(),
-            ),
-        )
-
+    study = Study()
     lifecycle = AssistantRuntimeLifecycle(
-        Study(),
-        controller_factory=_controller_factory,
+        study,
+        controller_factory=lambda owner: LLMController(
+            owner, rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_factory())
+        ),
     )
-    assert lifecycle.start(launch_spec=local_test_launch_spec()) is True
-    qtbot.waitUntil(
-        lambda: lifecycle.current.phase is AssistantRuntimePhase.READY,
-        timeout=2_000,
-    )
-    controller = lifecycle.controller
-    assert isinstance(controller, LLMController)
-    worker = controller.worker
-    worker_thread = controller.worker_thread
-    yield lifecycle, controller
-
-    closed = lifecycle.close()
-    if not closed:
+    manager = None
+    if with_manager:
+        window = QMainWindow()
+        qtbot.addWidget(window)
+        manager = AgentManager(window, study, runtime_lifecycle=lifecycle)
+    try:
+        assert lifecycle.start(launch_spec=local_test_launch_spec()) is True
         qtbot.waitUntil(
-            lambda: lifecycle.state is AssistantRuntimeLifecycleState.CLOSED,
-            timeout=5_000,
+            lambda: lifecycle.current.phase is AssistantRuntimePhase.READY,
+            timeout=2_000,
         )
+        controller = lifecycle.controller
+        assert isinstance(controller, LLMController)
+        worker = controller.worker
+        thread = controller.worker_thread
+        yield manager, lifecycle, controller
+    finally:
+        owner = manager if manager is not None else lifecycle
+        if not owner.close():
+            qtbot.waitUntil(
+                lambda: lifecycle.state is AssistantRuntimeLifecycleState.CLOSED,
+                timeout=5_000,
+            )
     assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
-    assert worker_thread.isRunning() is False
+    assert not thread.isRunning()
     assert worker is not None
     qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
+
+
+@pytest.fixture
+def lifecycle_harness(qtbot, monkeypatch):
+    with _running_lifecycle(qtbot, monkeypatch) as (_, lifecycle, controller):
+        yield lifecycle, controller
 
 
 @pytest.fixture
 def manager_lifecycle_harness(qtbot, monkeypatch, request):
-    monkeypatch.setattr(
-        "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
-        _InMemoryEngine,
-    )
-    study = Study()
-
-    def _controller_factory(controller_study: object) -> LLMController:
-        return LLMController(
-            controller_study,
-            rag_lifecycle=cast(
-                ProcessRAGRetrieverLifecycle,
-                getattr(request, "param", EmptyRagLifecycle)(),
-            ),
-        )
-
-    lifecycle = AssistantRuntimeLifecycle(
-        study,
-        controller_factory=_controller_factory,
-    )
-    main_window = QMainWindow()
-    qtbot.addWidget(main_window)
-    manager = AgentManager(
-        main_window,
-        study,
-        runtime_lifecycle=lifecycle,
-    )
-    assert lifecycle.start(launch_spec=local_test_launch_spec()) is True
-    qtbot.waitUntil(
-        lambda: lifecycle.current.phase is AssistantRuntimePhase.READY,
-        timeout=2_000,
-    )
-    controller = lifecycle.controller
-    assert isinstance(controller, LLMController)
-    worker = controller.worker
-    worker_thread = controller.worker_thread
-    yield manager, lifecycle, controller
-
-    closed = manager.close()
-    if not closed:
-        qtbot.waitUntil(
-            lambda: lifecycle.state is AssistantRuntimeLifecycleState.CLOSED,
-            timeout=5_000,
-        )
-    assert lifecycle.state is AssistantRuntimeLifecycleState.CLOSED
-    assert worker_thread.isRunning() is False
-    assert worker is not None
-    qtbot.waitUntil(lambda: sip.isdeleted(worker), timeout=2_000)
+    with _running_lifecycle(
+        qtbot,
+        monkeypatch,
+        with_manager=True,
+        rag_factory=getattr(request, "param", EmptyRagLifecycle),
+    ) as harness:
+        yield harness
 
 
 @pytest.mark.parametrize("fail_preparation", [False, True], ids=["success", "failure"])
@@ -419,9 +399,7 @@ def test_manager_queued_controller_slot_exception_releases_and_next_turn_succeed
     assert terminals[0].outcome == "delivery_error"
     assert delivery_threads == [command_thread]
     assert uncaught == []
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     assert controller._turn_orchestrator.host_turn_id is None
     assert controller._turn_orchestrator.host_turn_generation is None
     assert controller._turn_orchestrator.active_generation_id is None
@@ -442,9 +420,7 @@ def test_manager_queued_controller_slot_exception_releases_and_next_turn_succeed
     assert terminals[1].correlation == second_correlation
     assert terminals[1].outcome == "completed"
     assert delivery_threads == [command_thread, command_thread]
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     assert len(visible_errors) == 2
 
 
@@ -470,9 +446,7 @@ def test_manager_queued_controller_rejection_shows_recoverable_error(
             outcome="rejected_busy",
         )
     ]
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     response = manager.chat_controller.get_typed_history()[-1]
     assert response.presentation_kind is ChatMessagePresentationKind.ERROR
     assert "did not accept this request" in response.content.lower()
@@ -569,9 +543,7 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
             outcome="delivery_timeout",
         )
     ]
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     assert len(visible_errors) == 1
     assert "did not acknowledge" in visible_errors[0].lower()
     assert "retry" in visible_errors[0].lower()
@@ -617,9 +589,7 @@ def test_manager_delivery_watchdog_fences_retry_until_terminal_exactly_once(
         correlation=recovered_correlation,
         outcome="completed",
     )
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     assert len(visible_errors) == 2
 
 
@@ -660,9 +630,7 @@ def test_manager_controller_turn_setup_exception_releases_and_retries(
     assert controller_terminals == runtime_terminals
     assert runtime_terminals[0].correlation == first_correlation
     assert runtime_terminals[0].outcome == "delivery_error"
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     assert controller.is_processing is False
     assert controller._turn_orchestrator.host_turn_id is None
     assert controller._turn_orchestrator.host_turn_generation is None
@@ -677,9 +645,7 @@ def test_manager_controller_turn_setup_exception_releases_and_retries(
     assert attempts == 2
     assert runtime_terminals[1].correlation == second_correlation
     assert runtime_terminals[1].outcome == "completed"
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
 
 
 def test_slow_generation_diagnostic_observer_cannot_delay_worker_dispatch(
@@ -791,12 +757,7 @@ def test_prompt_assembly_failure_emits_one_terminal_and_releases_runtime_lease(
     assert runtime_terminals[0].correlation == first.correlation
     assert runtime_terminals[0].outcome == "generation_request_failed"
     assert lifecycle.turn_in_flight is False
-    assert controller.is_processing is False
-    assert controller._turn_orchestrator.active_rag_turn_id is None
-    assert controller._turn_orchestrator.stopping_generation_id is None
-    assert controller._turn_orchestrator.active_generation_id is None
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    _assert_controller_idle(controller)
     assert [
         event
         for event in generation_events
@@ -868,15 +829,8 @@ def test_post_rag_context_failure_releases_full_topology_leases_and_next_turn(
     assert len(runtime_terminals) == 1
     assert runtime_terminals[0].correlation == first_correlation
     assert runtime_terminals[0].outcome == "generation_request_failed"
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
-    assert controller.is_processing is False
-    assert controller._turn_orchestrator.active_rag_turn_id is None
-    assert controller._turn_orchestrator.stopping_generation_id is None
-    assert controller._turn_orchestrator.active_generation_id is None
-    assert controller._turn_orchestrator.host_turn_id is None
-    assert controller._turn_orchestrator.host_turn_generation is None
+    _assert_released(manager, lifecycle)
+    _assert_controller_idle(controller)
     assert generation_events == []
 
     manager.handle_user_input("Explain event-related potentials in one sentence.")
@@ -890,9 +844,7 @@ def test_post_rag_context_failure_releases_full_topology_leases_and_next_turn(
     assert context_injection_count == 2
     assert runtime_terminals[1].correlation == second_correlation
     assert runtime_terminals[1].outcome == "completed"
-    assert lifecycle.turn_in_flight is False
-    assert manager._assistant_turn_state.lease is None
-    assert manager.chat_controller.is_processing is False
+    _assert_released(manager, lifecycle)
     assert controller.is_processing is False
     assert [event.phase for event in generation_events] == [
         AssistantGenerationEventPhase.STARTED,
@@ -949,67 +901,50 @@ def test_worker_dispatch_setup_and_model_faults_release_manager_turns(
 
     def _assert_turn_ownership_released() -> None:
         qtbot.waitUntil(lambda: worker.generation_thread is None, timeout=2_000)
-        assert lifecycle.turn_in_flight is False
-        assert manager._assistant_turn_state.lease is None
-        assert manager.chat_controller.is_processing is False
-        assert controller.is_processing is False
-        assert controller._turn_orchestrator.active_generation_id is None
+        _assert_released(manager, lifecycle)
+        _assert_controller_idle(controller)
         assert controller._turn_orchestrator.dispatch_phase is None
-        assert controller._turn_orchestrator.stopping_generation_id is None
-        assert controller._turn_orchestrator.host_turn_id is None
-        assert controller._turn_orchestrator.host_turn_generation is None
         assert worker._active_generation_id is None
         assert worker._generation_thread_id is None
 
-    manager.handle_user_input("Explain alpha EEG rhythms.")
-    first_correlation = manager._assistant_turn_state.lease
-    assert first_correlation is not None
-
-    qtbot.waitUntil(lambda: len(runtime_terminals) == 1, timeout=2_000)
-
-    assert runtime_terminals[0].correlation == first_correlation
-    assert runtime_terminals[0].outcome == "generation_error"
-    _assert_turn_ownership_released()
-    assert [event.phase for event in dispatch_events] == [
-        AssistantGenerationDispatchPhase.ACCEPTED
+    dispatch = AssistantGenerationDispatchPhase
+    event = AssistantGenerationEventPhase
+    # Keep the same worker across setup failure, inference failure and recovery.
+    turns = [
+        (
+            "Explain alpha EEG rhythms.",
+            "generation_error",
+            [dispatch.ACCEPTED],
+            [event.ERROR],
+        ),
+        (
+            "Explain beta EEG rhythms.",
+            "generation_error",
+            [dispatch.ACCEPTED, dispatch.STARTED],
+            [event.STARTED, event.ERROR],
+        ),
+        (
+            "Explain event-related potentials.",
+            "completed",
+            [dispatch.ACCEPTED, dispatch.STARTED],
+            [event.STARTED, event.CHUNK, event.FINISHED],
+        ),
     ]
-    assert [event.phase for event in generation_events] == [
-        AssistantGenerationEventPhase.ERROR
-    ]
+    seen = set()
+    expected_dispatch = []
+    expected_generation = []
+    for index, (text, outcome, phases, events) in enumerate(turns, 1):
+        manager.handle_user_input(text)
+        correlation = manager._assistant_turn_state.lease
+        assert correlation is not None and correlation not in seen
+        seen.add(correlation)
+        qtbot.waitUntil(
+            lambda count=index: len(runtime_terminals) == count, timeout=2_000
+        )
 
-    manager.handle_user_input("Explain beta EEG rhythms.")
-    second_correlation = manager._assistant_turn_state.lease
-    assert second_correlation is not None
-    assert second_correlation != first_correlation
-
-    qtbot.waitUntil(lambda: len(runtime_terminals) == 2, timeout=2_000)
-
-    assert runtime_terminals[1].correlation == second_correlation
-    assert runtime_terminals[1].outcome == "generation_error"
-    _assert_turn_ownership_released()
-    assert [event.phase for event in dispatch_events] == [
-        AssistantGenerationDispatchPhase.ACCEPTED,
-        AssistantGenerationDispatchPhase.ACCEPTED,
-        AssistantGenerationDispatchPhase.STARTED,
-    ]
-    assert [event.phase for event in generation_events] == [
-        AssistantGenerationEventPhase.ERROR,
-        AssistantGenerationEventPhase.STARTED,
-        AssistantGenerationEventPhase.ERROR,
-    ]
-
-    manager.handle_user_input("Explain event-related potentials.")
-    third_correlation = manager._assistant_turn_state.lease
-    assert third_correlation is not None
-    assert third_correlation not in {first_correlation, second_correlation}
-
-    qtbot.waitUntil(lambda: len(runtime_terminals) == 3, timeout=2_000)
-
-    assert runtime_terminals[2].correlation == third_correlation
-    assert runtime_terminals[2].outcome == "completed"
-    _assert_turn_ownership_released()
-    assert [event.phase for event in generation_events[-3:]] == [
-        AssistantGenerationEventPhase.STARTED,
-        AssistantGenerationEventPhase.CHUNK,
-        AssistantGenerationEventPhase.FINISHED,
-    ]
+        assert runtime_terminals[-1] == AssistantTurnTerminal(correlation, outcome)
+        _assert_turn_ownership_released()
+        expected_dispatch.extend(phases)
+        expected_generation.extend(events)
+        assert [item.phase for item in dispatch_events] == expected_dispatch
+        assert [item.phase for item in generation_events] == expected_generation

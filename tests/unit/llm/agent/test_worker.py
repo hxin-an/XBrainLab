@@ -266,6 +266,10 @@ def owned_worker(qtbot):
     qtbot.wait(0)
 
 
+def _wait_for_load(worker, qtbot):
+    qtbot.waitUntil(lambda: worker.runtime_load_thread is None, timeout=2_000)
+
+
 class TestInitializeAgent:
     def test_noop_if_already_initialized(self, worker):
         spec = _launch_spec()
@@ -291,9 +295,7 @@ class TestInitializeAgent:
             ) as factory,
         ):
             owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
+            _wait_for_load(owned_worker, qtbot)
         reload_settings.assert_not_called()
         launch_config = factory.call_args.args[0]
         assert launch_config is not spec.settings
@@ -352,9 +354,7 @@ class TestInitializeAgent:
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner", return_value=engine
         ):
             owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
+            _wait_for_load(owned_worker, qtbot)
 
         assert logs[0].startswith("Local runtime ready. GPU execution is unavailable")
         assert engine.load_calls == 1
@@ -373,74 +373,46 @@ class TestInitializeAgent:
         assert "boom" not in snapshot.error
         worker.error.emit.assert_called_once()
 
-    def test_load_failure_releases_engine_and_retry_can_succeed(
-        self, owned_worker, qtbot
-    ):
-        spec = _launch_spec()
-        failed_engine = _OwnedProcessEngine(
-            spec.build_config(), RuntimeError("load failed")
-        )
-        working_engine = _OwnedProcessEngine(spec.build_config())
-        with (
-            patch(
-                "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
-                side_effect=[failed_engine, working_engine],
-            ),
-        ):
-            owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
-            assert owned_worker.engine is None
-            assert failed_engine.close_calls == 1
-
-            owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
-
-        assert owned_worker.engine is working_engine
-        assert working_engine.load_calls == 1
-
-    def test_recoverable_model_oom_publishes_retryable_runtime_failure(
-        self, owned_worker, qtbot
-    ):
-        spec = _launch_spec()
-        failed_engine = _OwnedProcessEngine(
-            spec.build_config(),
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RuntimeError("load failed"),
             LocalRuntimeLoadError(
-                "Local model loading ran out of GPU memory. Close other GPU "
-                "applications and retry.",
+                "Local model loading ran out of GPU memory. Close other GPU applications and retry.",
                 error_code="precondition",
                 recoverable=True,
             ),
-        )
-        working_engine = _OwnedProcessEngine(spec.build_config())
-        snapshots: list[AssistantRuntimeSnapshot] = []
+        ],
+        ids=["load-error", "recoverable-oom"],
+    )
+    def test_load_failure_releases_engine_and_retry_can_succeed(
+        self, owned_worker, qtbot, error
+    ):
+        spec = _launch_spec()
+        failed = _OwnedProcessEngine(spec.build_config(), error)
+        working = _OwnedProcessEngine(spec.build_config())
+        snapshots = []
         owned_worker.runtime_snapshot_changed.connect(snapshots.append)
         with patch(
             "XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner",
-            side_effect=[failed_engine, working_engine],
+            side_effect=[failed, working],
         ):
             owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
-            failed_snapshot = snapshots[-1]
+            _wait_for_load(owned_worker, qtbot)
+            assert owned_worker.engine is None
+            assert failed.close_calls == 1
+            assert snapshots[-1].phase is AssistantRuntimePhase.FAILED
+            assert snapshots[-1].initialized is False
+            if isinstance(error, LocalRuntimeLoadError):
+                assert "GPU memory" in snapshots[-1].error
+                assert "retry" in snapshots[-1].error.lower()
 
             owned_worker.initialize_agent(spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
+            _wait_for_load(owned_worker, qtbot)
 
-        assert failed_snapshot.phase is AssistantRuntimePhase.FAILED
-        assert failed_snapshot.initialized is False
-        assert "GPU memory" in failed_snapshot.error
-        assert "retry" in failed_snapshot.error.lower()
-        assert failed_engine.close_calls == 1
-        assert working_engine.load_calls == 1
-        ready_snapshot = snapshots[-1]
-        assert ready_snapshot.phase is AssistantRuntimePhase.READY
+        assert owned_worker.engine is working
+        assert working.load_calls == 1
+        assert snapshots[-1].phase is AssistantRuntimePhase.READY
 
 
 class TestGenerateFromMessages:
@@ -505,132 +477,66 @@ class TestGenerateFromMessages:
         assert private_prompt not in log_text
         assert "SECRET_EEG_SUBJECT_42" not in log_text
 
-    def test_request_normalization_failure_is_correlated_and_releases_ids(
-        self,
-        worker,
+    @pytest.mark.parametrize(
+        ("request_id", "fault", "detail"),
+        [
+            (24, "normalization", "normalization failed"),
+            (25, "setup", "thread setup failed"),
+            (26, "start", "thread start failed"),
+        ],
+    )
+    def test_generation_setup_error_is_correlated_redacted_and_released(
+        self, worker, request_id, fault, detail
     ):
-        engine = MagicMock()
-        engine.config = MagicMock(timeout=30, inference_mode="local")
-        worker.engine = engine
-        request = _request("normalization fault", generation_id=24)
-
-        with patch.object(
-            AssistantGenerationRequest,
-            "to_model_messages",
-            side_effect=RuntimeError("fault injection: normalization failed"),
-        ):
-            worker.generate_from_messages(request)
-
-        worker.generation_dispatch_acknowledged.emit.assert_called_once_with(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=24,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        worker.generation_error.emit.assert_called_once()
-        generation_id, message = worker.generation_error.emit.call_args.args
-        assert generation_id == 24
-        assert message == SAFE_UNEXPECTED_FAILURE_MESSAGE
-        assert "normalization failed" not in message
-        assert worker._active_generation_id is None
-        assert worker._generation_thread_id is None
-        assert worker.generation_thread is None
-
-    def test_thread_construction_failure_is_correlated_and_releases_ids(
-        self,
-        worker,
-    ):
-        engine = MagicMock()
-        engine.config = MagicMock(timeout=30, inference_mode="local")
-        worker.engine = engine
-        request = _request("setup fault", generation_id=25)
-
+        worker.engine = MagicMock(config=MagicMock(timeout=30, inference_mode="local"))
+        request = _request(f"{fault} fault", generation_id=request_id)
+        error = RuntimeError(f"fault injection: {detail}")
         with (
-            patch(
-                "XBrainLab.llm.agent.worker.GenerationThread",
-                side_effect=RuntimeError("fault injection: thread setup failed"),
-            ),
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=None,
-            ),
-        ):
-            worker.generate_from_messages(request)
-
-        worker.generation_dispatch_acknowledged.emit.assert_called_once_with(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=25,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        worker.generation_error.emit.assert_called_once()
-        generation_id, message = worker.generation_error.emit.call_args.args
-        assert generation_id == 25
-        assert message == SAFE_UNEXPECTED_FAILURE_MESSAGE
-        assert "thread setup failed" not in message
-        assert worker._active_generation_id is None
-        assert worker._generation_thread_id is None
-        assert worker.generation_thread is None
-
-    def test_thread_start_failure_is_correlated_and_releases_ids(
-        self,
-        worker,
-    ):
-        engine = MagicMock()
-        engine.config = MagicMock(timeout=30, inference_mode="local")
-        worker.engine = engine
-        request = _request("start fault", generation_id=26)
-
-        with (
-            patch("XBrainLab.llm.agent.worker.GenerationThread") as thread_class,
+            patch("XBrainLab.llm.agent.worker.GenerationThread") as thread,
             patch("XBrainLab.llm.agent.worker.QTimer"),
-            patch(
-                "XBrainLab.llm.agent.worker.LLMConfig.load_from_file",
-                return_value=None,
-            ),
+            patch.object(LLMConfig, "load_from_file", return_value=None),
         ):
-            thread_class.return_value.start.side_effect = RuntimeError(
-                "fault injection: thread start failed"
-            )
-            worker.generate_from_messages(request)
+            if fault == "normalization":
+                with patch.object(
+                    AssistantGenerationRequest, "to_model_messages", side_effect=error
+                ) as normalize:
+                    worker.generate_from_messages(request)
+                    normalize.assert_called_once()
+            else:
+                failing_step = thread if fault == "setup" else thread.return_value.start
+                failing_step.side_effect = error
+                worker.generate_from_messages(request)
+                failing_step.assert_called_once()
 
         worker.generation_dispatch_acknowledged.emit.assert_called_once_with(
             AssistantGenerationDispatchAcknowledgement(
-                generation_id=26,
+                generation_id=request_id,
                 phase=AssistantGenerationDispatchPhase.ACCEPTED,
             )
         )
-        worker.generation_error.emit.assert_called_once()
-        generation_id, message = worker.generation_error.emit.call_args.args
-        assert generation_id == 26
-        assert message == SAFE_UNEXPECTED_FAILURE_MESSAGE
-        assert "thread start failed" not in message
+        worker.generation_error.emit.assert_called_once_with(
+            request_id, SAFE_UNEXPECTED_FAILURE_MESSAGE
+        )
+        assert detail not in worker.generation_error.emit.call_args.args[1]
         assert worker._active_generation_id is None
         assert worker._generation_thread_id is None
         assert worker.generation_thread is None
 
-    def test_rejects_untyped_generation_payload(self, worker):
+    @pytest.mark.parametrize(
+        ("typed", "reason"),
+        [(False, "a typed request"), (True, "a positive correlation ID")],
+    )
+    def test_rejects_invalid_generation_request(self, worker, typed, reason):
         worker.engine = MagicMock()
-
-        worker.generate_from_messages([{"role": "user", "content": "test"}])
-
-        worker.error.emit.assert_called_once_with(
-            "Assistant generation requires a typed request."
-        )
-        worker.generation_finished.emit.assert_not_called()
-        worker.generation_chunk_received.emit.assert_not_called()
-        worker.generation_error.emit.assert_not_called()
-
-    def test_rejects_request_without_positive_correlation_id(self, worker):
-        worker.engine = MagicMock()
-        request = AssistantGenerationRequest.from_messages(
-            [{"role": "user", "content": "test"}],
+        messages = [{"role": "user", "content": "test"}]
+        payload = (
+            AssistantGenerationRequest.from_messages(messages) if typed else messages
         )
 
-        worker.generate_from_messages(request)
+        worker.generate_from_messages(payload)
 
         worker.error.emit.assert_called_once_with(
-            "Assistant generation requires a positive correlation ID."
+            f"Assistant generation requires {reason}."
         )
         worker.generation_finished.emit.assert_not_called()
         worker.generation_chunk_received.emit.assert_not_called()
@@ -931,9 +837,7 @@ class TestReinitializeAgent:
             ) as factory,
         ):
             owned_worker.reinitialize_agent(request)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
+            _wait_for_load(owned_worker, qtbot)
 
         reload_settings.assert_not_called()
         assert factory.call_args.args[0].model_name == LOWER_MEMORY_LOCAL_MODEL_ID
@@ -994,9 +898,7 @@ class TestReinitializeAgent:
             return_value=replacement,
         ):
             owned_worker.reinitialize_agent(target_spec)
-            qtbot.waitUntil(
-                lambda: owned_worker.runtime_load_thread is None, timeout=2_000
-            )
+            _wait_for_load(owned_worker, qtbot)
 
         assert owned_worker.engine is None
         assert engine.close_calls == 1

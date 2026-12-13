@@ -11,13 +11,13 @@ from itertools import pairwise
 from math import ceil
 from time import monotonic
 from typing import Any, cast
-from unittest.mock import patch
 
 import mne
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
-from PyQt6.QtWidgets import QAbstractButton, QMainWindow
+from PyQt6.QtTest import QSignalSpy
+from PyQt6.QtWidgets import QMainWindow, QPushButton
 
 from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
 from tests.qt_lifecycle import EmptyRagLifecycle
@@ -37,7 +37,6 @@ from XBrainLab.chat_contract import (
     MAX_CHAT_HISTORY_ROWS,
     MAX_CHAT_MODEL_REQUEST_UTF8_BYTES,
 )
-from XBrainLab.llm.agent.confirmation import AgentConfirmationResolution
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
 from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.rag_process_lifecycle import ProcessRAGRetrieverLifecycle
@@ -625,18 +624,9 @@ def _prepare_preprocessed_confirmation_state(
     return source_bytes, service.study.loaded_data_list[0]
 
 
-def _open_reset_preprocessing_confirmation(
-    qtbot: Any,
-    tmp_path: Any,
-) -> tuple[
-    Any,
-    Any,
-    AssistantRuntimeLifecycle,
-    LLMController,
-    _ResetPreprocessingProposalWorker,
-    bytes,
-    Any,
-]:
+@pytest.fixture
+def reset_prompt(qtbot, tmp_path):
+    """Show the real confirmation card and keep the manager alive through replay."""
     study = Study()
     service = get_application_service(study)
     source_bytes, loaded_raw = _prepare_preprocessed_confirmation_state(
@@ -645,14 +635,8 @@ def _open_reset_preprocessing_confirmation(
     )
     rag_lifecycle = _CountingRag()
     main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = type(
-        "AssistantButton",
-        (),
-        {
-            "blockSignals": lambda _self, _blocked: None,
-            "setChecked": lambda _self, _checked: None,
-        },
-    )()
+    main_window.ai_btn = QPushButton(main_window)
+    main_window.ai_btn.setCheckable(True)
     main_window.assistant_navigation_requests = []
 
     def switch_page(panel_index, *, on_ready=None, on_failed=None):
@@ -664,14 +648,11 @@ def _open_reset_preprocessing_confirmation(
 
     main_window.switch_page = switch_page
     qtbot.addWidget(main_window)
-    with patch(
-        "XBrainLab.llm.agent.controller.AgentWorker",
-        _ResetPreprocessingProposalWorker,
-    ):
-        controller = LLMController(
-            study,
-            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-        )
+    controller = LLMController(
+        study,
+        worker_factory=_ResetPreprocessingProposalWorker,
+        rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
+    )
     worker = controller.worker
     assert isinstance(worker, _ResetPreprocessingProposalWorker)
     runtime = AssistantRuntimeLifecycle(
@@ -705,197 +686,97 @@ def _open_reset_preprocessing_confirmation(
         assert manager.chat_panel.confirmation_card_widget.command_name == (
             "reset_preprocessing"
         )
-    except BaseException:
+        yield service, manager, runtime, controller, worker, source_bytes, loaded_raw
+    finally:
         if manager is not None:
             _close_manager(qtbot, manager)
         else:
             controller.close()
-        raise
-    else:
-        return service, manager, runtime, controller, worker, source_bytes, loaded_raw
 
 
-def _click_confirmation_and_wait_for_terminal(
-    qtbot: Any,
-    manager: AgentManager,
-    runtime: AssistantRuntimeLifecycle,
-    button: QAbstractButton,
-    outcome: str,
-) -> None:
-    correlation = manager._assistant_turn_state.lease
-    assert correlation is not None
-    with qtbot.waitSignal(runtime.turn_finished, timeout=2_000) as finished:
-        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
-    assert finished.args == [AssistantTurnTerminal(correlation, outcome)]
-    assert manager._assistant_turn_state.lease is None
-
-
-def test_model_confirmation_card_approval_resets_preprocessing_once(
-    qtbot: Any,
-    tmp_path: Any,
-) -> None:
+@pytest.mark.parametrize("outcome", ["completed", "cancelled", "blocked"])
+def test_model_confirmation_card_only_resets_the_reviewed_recording(
+    qtbot, tmp_path, reset_prompt, outcome
+):
     service, manager, runtime, controller, worker, source_bytes, loaded_raw = (
-        _open_reset_preprocessing_confirmation(qtbot, tmp_path)
+        reset_prompt
     )
     panel = manager.chat_panel
-    assert panel is not None
     card = panel.confirmation_card_widget
-    emitted_resolutions: list[AgentConfirmationResolution] = []
-    panel.confirmation_decision_requested.connect(emitted_resolutions.append)
-    starts: list[object] = []
-    completions: list[object] = []
-    controller.application_command_started.connect(lambda: starts.append(object()))
-    controller.application_command_completed.connect(
-        lambda *_args: completions.append(object())
-    )
+    request_id = card.request_id
+    assert request_id is not None
+    resolutions = QSignalSpy(panel.confirmation_decision_requested)
+    starts = QSignalSpy(controller.application_command_started)
+    completions = QSignalSpy(controller.application_command_completed)
     before = service.get_view_publication()
-    request_id = card.request_id
-    assert request_id is not None
-
-    try:
-        _click_confirmation_and_wait_for_terminal(
-            qtbot, manager, runtime, card.primary_button, "completed"
-        )
-        assert len(emitted_resolutions) == 1
-        assert not controller.is_processing
-        qtbot.waitUntil(
-            lambda: service.study.preprocessed_data_list[0].get_sfreq() == 256.0,
-            timeout=2_000,
-        )
-
-        approved = emitted_resolutions[0]
-        # Reset also starts backend montage preparation. Its independent terminal
-        # publication must settle before a duplicate's no-mutation baseline.
-        qtbot.waitUntil(
-            lambda: service.get_view_publication().state.visualization.montage_preparation_state
-            == "not_applicable",
-            timeout=2_000,
-        )
-        after_approval = service.get_view_publication()
-        assert approved.request_id == request_id
-        assert approved.command_name == "reset_preprocessing"
-        # These observers receive queued GUI callbacks from the command thread.
-        qtbot.waitUntil(lambda: bool(starts and completions), timeout=2_000)
-        assert len(starts) == 1
-        assert len(completions) == 1
-        assert after_approval.generation > before.generation
-        assert after_approval.revision > before.revision
-        assert service.study.loaded_data_list[0] is loaded_raw
-        assert loaded_raw.get_mne().info["sfreq"] == 256.0
-        assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
-        assert service.study.preprocessed_data_list[0] is loaded_raw
-        assert service.study.preprocessed_data_list[0].get_preprocess_history() == []
-        qtbot.waitUntil(
-            lambda: bool(manager.main_window.assistant_navigation_requests),
-            timeout=2_000,
-        )
-
-        assert runtime.confirm(approved).accepted
-        # The next completed model turn drains the same dispatcher queue.
-        worker.proposed_action = None
-        terminals = []
-        runtime.turn_finished.connect(terminals.append)
-        _send_ui_turn(manager, terminals, "Explain an EEG epoch.", qtbot)
-        replay = service.get_view_publication()
-        assert replay.generation == after_approval.generation
-        assert replay.revision == after_approval.revision
-        assert len(starts) == 1
-        assert len(completions) == 1
-    finally:
-        _close_manager(qtbot, manager)
-
-
-def test_model_confirmation_card_cancellation_keeps_preprocessing(
-    qtbot: Any,
-    tmp_path: Any,
-) -> None:
-    service, manager, runtime, controller, _worker, source_bytes, loaded_raw = (
-        _open_reset_preprocessing_confirmation(qtbot, tmp_path)
-    )
-    panel = manager.chat_panel
-    assert panel is not None
-    card = panel.confirmation_card_widget
-    emitted_resolutions: list[AgentConfirmationResolution] = []
-    panel.confirmation_decision_requested.connect(emitted_resolutions.append)
-    starts: list[object] = []
-    controller.application_command_started.connect(lambda: starts.append(object()))
-    before = service.get_view_publication()
-    request_id = card.request_id
-    assert request_id is not None
-
-    try:
-        _click_confirmation_and_wait_for_terminal(
-            qtbot, manager, runtime, card.secondary_button, "cancelled"
-        )
-        assert len(emitted_resolutions) == 1
-        assert not controller.is_processing
-
-        after = service.get_view_publication()
-        assert emitted_resolutions[0].request_id == request_id
-        assert after.generation == before.generation
-        assert after.revision == before.revision
-        assert after.state.preprocessed.available is True
-        assert service.study.preprocessed_data_list[0].get_sfreq() == 128.0
-        assert service.study.loaded_data_list[0] is loaded_raw
-        assert loaded_raw.get_mne().info["sfreq"] == 256.0
-        assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
-        assert starts == []
-    finally:
-        _close_manager(qtbot, manager)
-
-
-def test_stale_model_confirmation_cannot_reset_new_preprocessing(
-    qtbot: Any,
-    tmp_path: Any,
-) -> None:
-    service, manager, runtime, controller, _worker, source_bytes, loaded_raw = (
-        _open_reset_preprocessing_confirmation(qtbot, tmp_path)
-    )
-    panel = manager.chat_panel
-    assert panel is not None
-    card = panel.confirmation_card_widget
-    emitted_resolutions: list[AgentConfirmationResolution] = []
-    panel.confirmation_decision_requested.connect(emitted_resolutions.append)
-    starts: list[object] = []
-    completions: list[object] = []
-    controller.application_command_started.connect(lambda: starts.append(object()))
-    controller.application_command_completed.connect(
-        lambda *_args: completions.append(object())
-    )
-    pending = service.get_view_publication()
-    request_id = card.request_id
-    assert request_id is not None
-
-    try:
+    if outcome == "blocked":
+        # Invalidate the proposal while the card is visible.
         external = service.execute(
             PreprocessCommand(operation=PreprocessOperation.RESAMPLE, rate=64.0)
         )
         assert external.success is True
         current = service.get_view_publication()
-        assert current.generation > pending.generation
-        assert current.revision > pending.revision
+        assert current.generation > before.generation
+        assert current.revision > before.revision
         assert current.state.preprocessed.available is True
         assert service.study.preprocessed_data_list[0].get_sfreq() == 64.0
+        before = current
 
-        _click_confirmation_and_wait_for_terminal(
-            qtbot, manager, runtime, card.primary_button, "blocked"
-        )
-        assert len(emitted_resolutions) == 1
-        assert not controller.is_processing
+    correlation = manager._assistant_turn_state.lease
+    assert correlation is not None
+    button = card.secondary_button if outcome == "cancelled" else card.primary_button
+    with qtbot.waitSignal(runtime.turn_finished, timeout=2_000) as finished:
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert finished.args == [AssistantTurnTerminal(correlation, outcome)]
+    assert manager._assistant_turn_state.lease is None
+    assert not controller.is_processing
+    assert len(resolutions) == 1
+    resolution = resolutions[0][0]
+    assert resolution.request_id == request_id
+    assert resolution.command_name == "reset_preprocessing"
+    assert service.study.loaded_data_list[0] is loaded_raw
+    assert loaded_raw.get_mne().info["sfreq"] == 256.0
+    assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
 
+    if outcome != "completed":
         after = service.get_view_publication()
-        assert emitted_resolutions[0].request_id == request_id
-        assert after.generation == current.generation
-        assert after.revision == current.revision
+        assert after.generation == before.generation
+        assert after.revision == before.revision
         assert after.state.preprocessed.available is True
-        assert service.study.preprocessed_data_list[0].get_sfreq() == 64.0
-        assert service.study.loaded_data_list[0] is loaded_raw
-        assert loaded_raw.get_mne().info["sfreq"] == 256.0
-        assert (tmp_path / "confirmation-source_raw.fif").read_bytes() == source_bytes
-        assert starts == []
-        assert completions == []
-    finally:
-        _close_manager(qtbot, manager)
+        expected_rate = 64.0 if outcome == "blocked" else 128.0
+        assert service.study.preprocessed_data_list[0].get_sfreq() == expected_rate
+        assert len(starts) == len(completions) == 0
+        return
+
+    # Settle montage preparation before measuring the duplicate's side effects.
+    qtbot.waitUntil(
+        lambda: service.study.preprocessed_data_list[0].get_sfreq() == 256.0,
+        timeout=2_000,
+    )
+    qtbot.waitUntil(
+        lambda: service.get_view_publication().state.visualization.montage_preparation_state
+        == "not_applicable",
+        timeout=2_000,
+    )
+    after = service.get_view_publication()
+    assert after.generation > before.generation
+    assert after.revision > before.revision
+    assert service.study.preprocessed_data_list[0] is loaded_raw
+    assert loaded_raw.get_preprocess_history() == []
+    qtbot.waitUntil(
+        lambda: bool(manager.main_window.assistant_navigation_requests), timeout=2_000
+    )
+    assert len(starts) == len(completions) == 1
+    assert runtime.confirm(resolution).accepted
+    # Drain the same dispatcher with a second user turn.
+    worker.proposed_action = None
+    terminals = []
+    runtime.turn_finished.connect(terminals.append)
+    _send_ui_turn(manager, terminals, "Explain an EEG epoch.", qtbot)
+    replay = service.get_view_publication()
+    assert replay.generation == after.generation
+    assert replay.revision == after.revision
+    assert len(starts) == len(completions) == 1
 
 
 def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
@@ -906,14 +787,8 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
     service = get_application_service(study)
     rag_lifecycle = _CountingRag()
     main_window = cast(Any, QMainWindow())
-    main_window.ai_btn = type(
-        "AssistantButton",
-        (),
-        {
-            "blockSignals": lambda _self, _blocked: None,
-            "setChecked": lambda _self, _checked: None,
-        },
-    )()
+    main_window.ai_btn = QPushButton(main_window)
+    main_window.ai_btn.setCheckable(True)
     qtbot.addWidget(main_window)
     manager: AgentManager | None = None
     controller: LLMController | None = None
@@ -923,14 +798,11 @@ def test_long_session_uses_real_policy_and_stays_bounded_across_two_prunes(
     heartbeat.timeout.connect(lambda: heartbeat_ticks.append(monotonic()))
 
     try:
-        with patch(
-            "XBrainLab.llm.agent.controller.AgentWorker",
-            _DeterministicModelWorker,
-        ):
-            controller = LLMController(
-                study,
-                rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
-            )
+        controller = LLMController(
+            study,
+            worker_factory=_DeterministicModelWorker,
+            rag_lifecycle=cast(ProcessRAGRetrieverLifecycle, rag_lifecycle),
+        )
         worker = controller.worker
         assert isinstance(worker, _DeterministicModelWorker)
         runtime = AssistantRuntimeLifecycle(

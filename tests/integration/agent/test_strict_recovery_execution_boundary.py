@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import deque
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -123,7 +122,6 @@ class _RecordingExecutionCoordinator(ToolExecutionCoordinator):
             controller.study,
             controller.registry,
             controller.metrics,
-            block_policy=controller._tool_attempt_coordinator,
             emit_status=controller.status_update.emit,
             emit_application_command_started=controller.application_command_started.emit,
             emit_application_command_completed=controller.application_command_completed.emit,
@@ -151,17 +149,9 @@ def _controller_with_script(
     outputs: list[str],
 ) -> tuple[LLMController, _ScriptedWorker, _RecordingExecutionCoordinator]:
     worker = _ScriptedWorker(outputs)
-    with (
-        patch(
-            "XBrainLab.llm.agent.controller.AgentWorker",
-            new=lambda: worker,
-        ),
-        patch(
-            "XBrainLab.llm.agent.controller.ProcessRAGRetrieverLifecycle",
-            new=EmptyRagLifecycle,
-        ),
-    ):
-        controller = LLMController(Study())
+    controller = LLMController(
+        Study(), worker_factory=lambda: worker, rag_lifecycle=EmptyRagLifecycle()
+    )
     coordinator = _RecordingExecutionCoordinator(controller)
     controller._tool_execution_coordinator = coordinator
     return controller, worker, coordinator
@@ -418,5 +408,33 @@ def test_adjacent_objects_never_execute_even_inside_one_fence(qtbot, fenced):
         assert controller.pending_interactions.workflow_handoff is None
         assert len(responses) == 1
         assert "one action at a time" in responses[0].text
+    finally:
+        close_controller_and_wait(controller, qtbot)
+
+
+def test_synchronous_handoff_resolution_completes_once(qtbot):
+    controller, worker, coordinator = _controller_with_script([_IMPORT_PROPOSAL])
+    terminals = []
+    completions = []
+
+    def cancel(request):
+        resolution = WorkflowUiHandoffResolution.for_request(
+            request, status=WorkflowUiHandoffResolutionStatus.CANCELLED
+        )
+        controller.on_workflow_ui_handoff_resolved(resolution)
+        controller.on_workflow_ui_handoff_resolved(resolution)
+
+    controller.workflow_ui_handoff_requested.connect(cancel)
+    controller.turn_finished.connect(terminals.append)
+    controller.processing_finished.connect(lambda: completions.append(True))
+    try:
+        _submit_user_turn(controller, "Import EEG data.")
+        qtbot.waitUntil(lambda: bool(terminals), timeout=3_000)
+
+        assert worker.generation_count == 1
+        assert coordinator.commands == ["import_eeg_data"]
+        assert not controller.pending_interactions.has_pending
+        assert [terminal.outcome for terminal in terminals] == ["cancelled"]
+        assert completions == [True]
     finally:
         close_controller_and_wait(controller, qtbot)

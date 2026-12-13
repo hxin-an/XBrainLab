@@ -189,18 +189,10 @@ class ToolAttemptCoordinator:
     @staticmethod
     def build_confirmation_request(
         decision: ToolAttemptDecision,
-        context: ToolAvailabilityContext | None = None,
     ) -> AgentConfirmationRequest:
-        """Build the typed request paired with one confirmation decision."""
+        """Bind the request to the same publication that admitted the decision."""
         cmd = decision.command_name
-        # Keep the prompt-time generation on the request. Resolution re-reads a
-        # fresh context and ApplicationService performs the final locked check.
-        tool_context = context
-        if tool_context is None and isinstance(
-            decision.context,
-            ToolAvailabilityContext,
-        ):
-            tool_context = decision.context
+        tool_context = decision.context
         label = tool_action_label(cmd)
         availability = tool_context.availability if tool_context is not None else None
         risk = AgentConfirmationRisk.from_policy(
@@ -438,57 +430,61 @@ class ToolAttemptCoordinator:
         )
 
     @staticmethod
-    def confirmed_params(
-        command_name: str,
-        params: dict[str, Any],
-        *,
-        requires_command_confirmation: bool = True,
-        confirmation_kind: str | None = None,
-        resource_preflight_receipt: ResourceConfirmationChallenge | None = None,
-    ) -> dict[str, Any]:
-        """Inject backend confirmation fields after explicit user approval."""
-        confirmed = dict(params)
-        if requires_command_confirmation:
+    def confirmation_context(
+        decision: ToolAttemptDecision,
+        request: AgentConfirmationRequest,
+        current: ToolAvailabilityContext,
+    ) -> ToolAvailabilityContext | None:
+        """Recheck approval against the live publication before dispatch."""
+        if decision.command_name != "stop_training":
+            return (
+                current
+                if current.generation == request.publication_generation
+                else None
+            )
+
+        # Progress can advance the publication. Stop must still address exactly
+        # the run that was reviewed, including at the final locked service check.
+        reviewed = decision.context
+        run = request.expected_training_run
+        if reviewed is None or run is None:
+            return None
+        for context in (reviewed, current):
+            if (
+                not context.availability.enabled
+                or context.policy_error is not None
+                or running_training_identity(context.state) != run
+            ):
+                return None
+        return reviewed
+
+    @staticmethod
+    def approved_params(decision: ToolAttemptDecision) -> dict[str, Any]:
+        """Inject backend confirmation fields only after explicit user approval."""
+        confirmed = dict(decision.params)
+        context = decision.context
+        availability = context.availability if context is not None else None
+        if _needs_confirmation(decision.tool, availability):
             confirmed["confirmed"] = True
-        if confirmation_kind != "resource_preflight":
+        if decision.confirmation_kind != "resource_preflight":
             return confirmed
-        if resource_preflight_receipt is None:
+        receipt = decision.resource_preflight_receipt
+        if receipt is None:
             raise ValueError("Resource confirmation requires an authoritative receipt.")
-        if command_name != "start_training":
+        if decision.command_name != "start_training":
             raise ValueError(
-                f"Tool '{command_name}' does not support receipt-bound resource "
-                "confirmation."
+                f"Tool '{decision.command_name}' does not support "
+                "receipt-bound resource confirmation."
             )
         contract_error = _resource_receipt_contract_error(
-            command_name,
-            resource_preflight_receipt,
+            decision.command_name, receipt
         )
         if contract_error is not None:
             raise ValueError(contract_error)
 
         confirmed["resource_preflight_confirmed"] = True
-        confirmed["resource_preflight_token"] = resource_preflight_receipt.challenge_id
+        confirmed["resource_preflight_token"] = receipt.challenge_id
         return confirmed
-
-    def approved_params(
-        self,
-        decision: ToolAttemptDecision,
-    ) -> dict[str, Any]:
-        """Inject approval while preserving the opaque backend receipt."""
-        receipt = decision.resource_preflight_receipt
-        if decision.confirmation_kind == "resource_preflight" and receipt is None:
-            raise ValueError("Resource confirmation requires an authoritative receipt.")
-        context = decision.context
-        availability = context.availability if context is not None else None
-        return self.confirmed_params(
-            decision.command_name,
-            decision.params,
-            requires_command_confirmation=_needs_confirmation(
-                decision.tool, availability
-            ),
-            confirmation_kind=decision.confirmation_kind,
-            resource_preflight_receipt=receipt,
-        )
 
     @staticmethod
     def resource_confirmation(

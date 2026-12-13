@@ -24,7 +24,6 @@ from XBrainLab.llm.action_contracts import (
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchSpec
 from XBrainLab.llm.tools import tool_catalog
 from XBrainLab.llm.tools.application_surface import (
-    APPLICATION_COMMAND_TOOLS,
     ToolAvailabilityContext,
 )
 from XBrainLab.llm.tools.result_contract import (
@@ -350,7 +349,6 @@ class LLMController(QObject):
             self.study,
             self.registry,
             self.metrics,
-            block_policy=self._tool_attempt_coordinator,
             emit_status=self.status_update.emit,
             emit_application_command_started=self.application_command_started.emit,
             emit_application_command_completed=self.application_command_completed.emit,
@@ -1152,13 +1150,10 @@ class LLMController(QObject):
     def _request_tool_confirmation(
         self,
         decision: ToolAttemptDecision,
-        context: ToolAvailabilityContext | None = None,
     ) -> None:
         """Pause one proposal at its backend or tool confirmation boundary."""
         cmd = decision.command_name
-        request = self._tool_attempt_coordinator.build_confirmation_request(
-            decision, context
-        )
+        request = self._tool_attempt_coordinator.build_confirmation_request(decision)
         self.pending_interactions.begin_confirmation(decision, request)
         self.status_update.emit(f"Waiting for confirmation: {cmd}")
         self._publish_activity(
@@ -1199,45 +1194,20 @@ class LLMController(QObject):
                 AssistantPanelNavigationRequest(target=companion_target)
             )
         self._tool_attempt_session.begin_execution()
-        if expected_publication_generation is None:
-            outcome = self._execute_tool_no_loop(
-                cmd,
-                params,
-                context=tool_context,
-            )
-        else:
-            outcome = self._execute_tool_no_loop(
-                cmd,
-                params,
-                context=tool_context,
-                expected_publication_generation=expected_publication_generation,
-            )
-        presented = self._present_tool_execution_outcome(decision, outcome)
-        if presented is None:
-            return
-        success, result, requested_ui = presented
-        if requested_ui:
-            is_panel_navigation = (
-                isinstance(result, UiRequest)
-                and result.kind is UiRequestKind.SWITCH_PANEL
-            )
-            if (
-                not is_panel_navigation
-                and self.pending_interactions.workflow_handoff is None
-            ):
-                self._finalize_turn_after_tool("failed")
-            return
-        if not success:
-            self._handle_tool_failure(result)
-            return
-        self._handle_tool_success(command_name=cmd)
+        outcome = self._tool_execution_coordinator.execute(
+            cmd,
+            params,
+            context=tool_context,
+            expected_publication_generation=expected_publication_generation,
+        )
+        self._present_tool_execution_outcome(decision, outcome)
 
     def _present_tool_execution_outcome(
         self,
         decision: ToolAttemptDecision,
         outcome: ToolExecutionOutcome,
-    ) -> tuple[bool, ToolCommandResult | UiRequest, bool] | None:
-        """Publish one result or pause it at the resource confirmation boundary."""
+    ) -> None:
+        """Publish once, before any UI signal that can synchronously finish the turn."""
         cmd = decision.command_name
         success, result = outcome.success, outcome.result
         self._tool_attempt_session.record_summary(
@@ -1248,28 +1218,23 @@ class LLMController(QObject):
             decision,
             result,
         )
-        if resource_boundary is not None:
-            if resource_boundary.action is ToolAttemptAction.CONFIRMATION_REQUIRED:
-                context = cast(ToolAvailabilityContext, resource_boundary.context)
-                self._request_tool_confirmation(resource_boundary, context)
-                self._append_history(
-                    "internal",
-                    f"Tool Output: {format_tool_output(cmd, success, result)}",
-                )
-            else:
-                blocked_result = cast(ToolCommandResult, resource_boundary.result)
-                self._handle_tool_attempt_blocked(
-                    cmd,
-                    blocked_result,
-                    feedback=resource_boundary.feedback,
-                )
-            return None
-        requested_ui = self._handle_tool_result_logic(result)
+        if resource_boundary is not None and (
+            resource_boundary.action is not ToolAttemptAction.CONFIRMATION_REQUIRED
+        ):
+            self._present_tool_attempt_boundary(resource_boundary)
+            return
         self._append_history(
             "internal",
             f"Tool Output: {format_tool_output(cmd, success, result)}",
         )
-        return success, result, requested_ui
+        if resource_boundary is not None:
+            self._request_tool_confirmation(resource_boundary)
+            return
+        if isinstance(result, UiRequest) and self._handle_tool_result_logic(result):
+            # Completion belongs to the correlated UI callback even if it has
+            # already consumed the pending request by the time emit returns.
+            return
+        self._finalize_turn_after_tool(terminal_outcome_for_result(success, result))
 
     def _handle_tool_attempt_blocked(
         self,
@@ -1313,25 +1278,6 @@ class LLMController(QObject):
             response_kind,
         )
         self._finalize_turn_after_tool("blocked" if blocked else "failed")
-
-    def _handle_tool_failure(
-        self,
-        result: ToolCommandResult | UiRequest,
-    ) -> None:
-        """Finish after one executed command failure without model continuation."""
-        self._finalize_turn_after_tool(terminal_outcome_for_result(False, result))
-
-    def _handle_tool_success(
-        self,
-        *,
-        command_name: str,
-    ) -> None:
-        """Finish after one trusted tool result; each user turn owns one action."""
-        logger.info(
-            "Assistant completed one action for this turn: %s",
-            redact_public_text(command_name),
-        )
-        self._finalize_turn_after_tool()
 
     def _finalize_turn_after_tool(self, outcome: str = "completed"):
         """Finalizes the turn after tool execution.
@@ -1417,24 +1363,10 @@ class LLMController(QObject):
             return
 
         current_context = self._tool_attempt_coordinator.context_for(cmd)
-        stale = current_context.generation != request.publication_generation
-        if cmd == "stop_training":
-            original_context = pending.context
-            original_run = (
-                running_training_identity(original_context.state)
-                if isinstance(original_context, ToolAvailabilityContext)
-                and original_context.availability.enabled
-                and original_context.policy_error is None
-                else None
-            )
-            stale = (
-                original_run is None
-                or request.expected_training_run != original_run
-                or running_training_identity(current_context.state) != original_run
-                or not current_context.availability.enabled
-                or current_context.policy_error is not None
-            )
-        if stale:
+        execution_context = self._tool_attempt_coordinator.confirmation_context(
+            pending, request, current_context
+        )
+        if execution_context is None:
             message = (
                 "Workflow state changed while this confirmation was open. "
                 "Review the action again before continuing."
@@ -1483,9 +1415,7 @@ class LLMController(QObject):
             after_confirmation=True,
             request_id=request.request_id,
             execution_params=confirmed_params,
-            execution_context=(
-                pending.context if cmd == "stop_training" else current_context
-            ),
+            execution_context=execution_context,
             expected_publication_generation=request.publication_generation,
         )
 
@@ -1634,51 +1564,6 @@ class LLMController(QObject):
         self._publish_activity(AssistantTurnActivityPhase.IDLE)
         self.is_processing = False
         self._emit_processing_finished()
-
-    def _execute_tool_no_loop(
-        self,
-        command_name,
-        params,
-        *,
-        context: ToolAvailabilityContext | None = None,
-        expected_publication_generation: int | None = None,
-    ) -> ToolExecutionOutcome:
-        """Executes a single tool call without triggering generation.
-
-        Performs an ApplicationService capability-policy check before
-        execution to reject tool calls that are not allowed in the
-        current backend state.
-
-        Args:
-            command_name: Name of the tool to execute.
-            params: Dictionary of parameters to pass to the tool.
-
-        Returns:
-            A typed outcome containing success and the structured tool result.
-
-        """
-        tool_context = context or self._tool_attempt_coordinator.context_for(
-            command_name
-        )
-        bound_generation = expected_publication_generation
-        generation_required = (
-            command_name in APPLICATION_COMMAND_TOOLS
-            and tool_context.availability.enabled
-        )
-        if bound_generation is None and generation_required:
-            bound_generation = tool_context.generation
-        if generation_required and bound_generation is None:
-            tool_context = self._tool_attempt_coordinator.unavailable_context(
-                command_name,
-                "Backend publication generation is unavailable; execution is "
-                "blocked until workflow state can be verified.",
-            )
-        return self._tool_execution_coordinator.execute(
-            command_name,
-            params,
-            context=tool_context,
-            expected_publication_generation=bound_generation,
-        )
 
     def _handle_tool_result_logic(
         self,

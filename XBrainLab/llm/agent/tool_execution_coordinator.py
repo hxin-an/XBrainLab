@@ -5,11 +5,9 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from dataclasses import dataclass
+from typing import Any
 
-from XBrainLab.backend.application import StopTrainingCommand, get_application_service
-from XBrainLab.backend.training.state import TrainingRunIdentity
 from XBrainLab.backend.utils.public_diagnostics import (
     PUBLIC_DIAGNOSTIC_TRUNCATED_MARKER,
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
@@ -26,6 +24,7 @@ from XBrainLab.llm.tools.application_surface import (
     TOOL_TO_COMMAND,
     ApplicationToolRuntime,
     ToolAvailabilityContext,
+    application_tool_runtime,
     checked_application_result,
     execute_application_tool_command,
 )
@@ -42,6 +41,7 @@ from XBrainLab.llm.tools.result_contract import (
 
 from .confirmation import running_training_identity
 from .metrics import AgentMetricsTracker
+from .tool_attempt_coordinator import ToolAttemptCoordinator
 from .tool_feedback import summarize_tool_result
 
 logger = logging.getLogger(__name__)
@@ -101,45 +101,6 @@ class ToolExecutionOutcome:
     result: ToolCommandResult | UiRequest
 
 
-class _ExpectedPublicationApplicationRuntime:
-    """Immutable tool runtime binding execution to one reviewed publication."""
-
-    def __init__(
-        self,
-        service: Any,
-        generation: int,
-        expected_training_run: TrainingRunIdentity | None = None,
-    ) -> None:
-        self._service = service
-        self._generation = generation
-        self._expected_training_run = expected_training_run
-
-    def get_view_publication(self) -> Any:
-        return self._service.get_view_publication()
-
-    def execute(self, command: Any) -> Any:
-        if isinstance(command, StopTrainingCommand):
-            if self._expected_training_run is None:
-                raise ValueError(
-                    "A verified training run is required for assistant stop."
-                )
-            command = replace(command, expected_run=self._expected_training_run)
-        return self._service.execute(
-            command,
-            expected_publication_generation=self._generation,
-        )
-
-
-class ToolBlockPolicy(Protocol):
-    """Policy surface required when execution sees a stale capability block."""
-
-    def blocked_result(
-        self,
-        command_name: str,
-        context: ToolAvailabilityContext,
-    ) -> ToolCommandResult: ...
-
-
 class ToolExecutionCoordinator:
     """Execute one already-verified command and normalize its result envelope."""
 
@@ -149,7 +110,6 @@ class ToolExecutionCoordinator:
         registry: Mapping[str, BaseTool],
         metrics: AgentMetricsTracker,
         *,
-        block_policy: ToolBlockPolicy,
         emit_status: Callable[[str], None],
         emit_application_command_started: Callable[[], None],
         emit_application_command_completed: Callable[[ToolCommandResult], None],
@@ -157,7 +117,6 @@ class ToolExecutionCoordinator:
         self.study = study
         self.registry = registry
         self.metrics = metrics
-        self.block_policy = block_policy
         self._emit_status = emit_status
         self._emit_application_command_started = emit_application_command_started
         self._emit_application_command_completed = emit_application_command_completed
@@ -171,17 +130,6 @@ class ToolExecutionCoordinator:
         expected_publication_generation: int | None = None,
     ) -> ToolExecutionOutcome:
         command_name = _public_tool_name(command_name)
-        runtime = (
-            _ExpectedPublicationApplicationRuntime(
-                get_application_service(self.study),
-                expected_publication_generation,
-                running_training_identity(context.state)
-                if command_name == "stop_training"
-                else None,
-            )
-            if expected_publication_generation is not None
-            else None
-        )
         if self.registry.get(command_name) is None:
             self._record(command_name, False, 0, "unknown tool")
             self._emit_status(f"Unknown tool: {command_name}")
@@ -213,9 +161,26 @@ class ToolExecutionCoordinator:
                 ),
             )
 
-        availability = context.availability
-        if not availability.enabled:
-            blocked_result = self.block_policy.blocked_result(command_name, context)
+        is_application_command = (
+            contract.execution_kind is AgentExecutionKind.APPLICATION_COMMAND
+        )
+        generation = expected_publication_generation
+        if generation is None:
+            generation = context.generation
+        if (
+            is_application_command
+            and context.availability.enabled
+            and generation is None
+        ):
+            context = ToolAttemptCoordinator.unavailable_context(
+                command_name,
+                "Backend publication generation is unavailable; execution is "
+                "blocked until workflow state can be verified.",
+            )
+        if not context.availability.enabled:
+            blocked_result = ToolAttemptCoordinator.blocked_result(
+                command_name, context
+            )
             logger.warning(redact_public_text(blocked_result.message))
             self._record(command_name, False, 0, blocked_result.message)
             self._emit_status(
@@ -223,10 +188,34 @@ class ToolExecutionCoordinator:
             )
             return ToolExecutionOutcome(False, blocked_result)
 
-        started_at = time.monotonic()
+        # Pin before notifying observers. A started callback may replace the
+        # Study's active service, but cannot redirect this admitted command.
+        runtime = None
+        if is_application_command:
+            runtime = application_tool_runtime(
+                self.study,
+                generation=generation,
+                expected_training_run=(
+                    running_training_identity(context.state)
+                    if command_name == "stop_training"
+                    else None
+                ),
+            )
+        return self._dispatch(contract, params, context, runtime)
+
+    def _dispatch(
+        self,
+        contract: AgentActionContract,
+        params: dict[str, Any],
+        context: ToolAvailabilityContext,
+        runtime: ApplicationToolRuntime | None,
+    ) -> ToolExecutionOutcome:
+        """Pair each started command with its single terminal publication."""
+        command_name = contract.canonical_tool
         is_application_command = (
             contract.execution_kind is AgentExecutionKind.APPLICATION_COMMAND
         )
+        started_at = time.monotonic()
         if is_application_command:
             self._emit_application_command_started()
         terminal_result: ToolCommandResult | None = None
@@ -237,7 +226,7 @@ class ToolExecutionCoordinator:
                     self.study,
                     command_name,
                     params,
-                    availability=availability,
+                    availability=context.availability,
                     state=context.state,
                     runtime=runtime,
                 )
@@ -247,23 +236,14 @@ class ToolExecutionCoordinator:
                 execution_result = terminal_result
             else:
                 execution_result = _ui_request(contract, params)
-            success = (
-                execution_result.ok
-                if type(execution_result) is ToolCommandResult
-                else True
-            )
-
+            failure_code = None
+            success = True
+            if type(execution_result) is ToolCommandResult:
+                success = execution_result.ok
+                if not success:
+                    failure_code = execution_result.error_code
             elapsed = (time.monotonic() - started_at) * 1000
-            self._record(
-                command_name,
-                success,
-                elapsed,
-                None
-                if success
-                else execution_result.error_code
-                if type(execution_result) is ToolCommandResult
-                else "tool_request_failed",
-            )
+            self._record(command_name, success, elapsed, failure_code)
             if not success:
                 self._emit_status(
                     summarize_tool_result(command_name, success, execution_result)

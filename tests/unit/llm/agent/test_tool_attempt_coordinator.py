@@ -1,20 +1,19 @@
-"""Focused decision-order tests for ``ToolAttemptCoordinator``."""
+"""Receipt validation and approval after backend resource warnings."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
-from XBrainLab.llm.agent.assembler import PromptToolPublication
+from XBrainLab.backend.application.resource_preflight import (
+    ResourceConfirmationChallenge,
+)
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptAction,
     ToolAttemptCoordinator,
     ToolAttemptDecision,
-    ToolAttemptRequest,
 )
-from XBrainLab.llm.agent.verifier import VerificationResult
 from XBrainLab.llm.tools.application_surface import (
     ToolAvailability,
     ToolAvailabilityContext,
@@ -22,108 +21,22 @@ from XBrainLab.llm.tools.application_surface import (
 from XBrainLab.llm.tools.result_contract import ToolCommandResult
 
 
-@dataclass(frozen=True)
-class _Tool:
-    requires_confirmation: bool = False
-    description: str = "Demo tool"
-    parameters: dict[str, Any] | None = None
-
-
-class _Registry:
-    def __init__(self, tool: _Tool | None = None) -> None:
-        self.tool = tool or _Tool()
-        self.reads = 0
-
-    def get(self, name: str) -> Any:
-        del name
-        self.reads += 1
-        return self.tool
-
-
-class _Verifier:
-    def __init__(
-        self,
-        valid: bool = True,
-        error_message: str = "schema mismatch",
-    ) -> None:
-        self.valid = valid
-        self.error_message = error_message
-        self.calls = 0
-
-    def verify_tool_call(
-        self,
-        tool_call: tuple[str, dict[str, Any]],
-    ) -> VerificationResult:
-        del tool_call
-        self.calls += 1
-        return VerificationResult(
-            self.valid,
-            None if self.valid else self.error_message,
-        )
-
-
-class _Source:
-    def __init__(self, context: ToolAvailabilityContext | None) -> None:
-        self.context = context
-        self.reads = 0
-
-    def get_context(self, tool_name: str) -> ToolAvailabilityContext | None:
-        del tool_name
-        self.reads += 1
-        return self.context
-
-
-def _context(
-    *,
-    tool_name: str = "query_state",
-    enabled: bool = True,
-    confirmation: bool = False,
-) -> ToolAvailabilityContext:
-    return ToolAvailabilityContext(
-        availability=ToolAvailability(
-            tool_name=tool_name,
-            enabled=enabled,
-            reasons=() if enabled else ("State is unavailable.",),
-            command_name=tool_name,
-            requires_confirmation=confirmation,
+def _execution(name="start_training", *, confirmation=False, **params):
+    return ToolAttemptDecision(
+        ToolAttemptAction.EXECUTE,
+        name,
+        params,
+        context=ToolAvailabilityContext(
+            availability=ToolAvailability(
+                tool_name=name,
+                enabled=True,
+                command_name=name,
+                requires_confirmation=confirmation,
+            ),
+            state={"state_reliable": True},
+            generation=17,
         ),
-        state={"state_reliable": True},
-        generation=17,
     )
-
-
-def _request(
-    *,
-    tool_name: str = "query_state",
-    params: dict[str, Any] | None = None,
-    text: str = "Show current workflow state",
-) -> ToolAttemptRequest:
-    return ToolAttemptRequest(
-        command_name=tool_name,
-        params=params or {},
-        publication=PromptToolPublication(
-            tool_names=frozenset({tool_name}),
-            backend_generation=17,
-        ),
-        latest_user_text=text,
-    )
-
-
-def _coordinator(
-    context: ToolAvailabilityContext | None,
-    *,
-    verifier: _Verifier | None = None,
-    registry: _Registry | None = None,
-) -> tuple[ToolAttemptCoordinator, _Source, _Verifier, _Registry]:
-    source = _Source(context)
-    actual_verifier = verifier or _Verifier()
-    actual_registry = registry or _Registry()
-    coordinator = ToolAttemptCoordinator(
-        registry=actual_registry,
-        verifier=actual_verifier,
-        context_source=source,
-    )
-    return coordinator, source, actual_verifier, actual_registry
 
 
 def _training_preflight() -> dict[str, Any]:
@@ -145,166 +58,10 @@ def _training_preflight() -> dict[str, Any]:
     }
 
 
-def test_schema_rejection_prevents_registry_and_confirmation_checks() -> None:
-    coordinator, source, verifier, registry = _coordinator(
-        _context(),
-        verifier=_Verifier(valid=False),
-    )
-
-    decision = coordinator.evaluate(_request())
-
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.message == "schema mismatch"
-    assert decision.result.error_type == "input"
-    assert decision.result.state == {"state_reliable": True}
-    assert decision.result.capability == _context().availability.to_dict()
-    assert decision.result.diagnostics == {"publication_generation": 17}
-    assert source.reads == 1
-    assert verifier.calls == 1
-    assert registry.reads == 0
-
-
-def test_published_action_with_explicit_values_is_not_host_reclassified() -> None:
-    tool_name = "apply_bandpass_filter"
-    coordinator, source, verifier, registry = _coordinator(
-        _context(tool_name=tool_name),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            tool_name=tool_name,
-            params={"low_freq": 4.0, "high_freq": 38.0},
-            text="Apply a 4 to 38 Hz bandpass filter.",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert decision.params == {"low_freq": 4.0, "high_freq": 38.0}
-    assert source.reads == 1
-    assert verifier.calls == 1
-    assert registry.reads == 1
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "params", "text"),
-    [
-        (
-            "apply_bandpass_filter",
-            {"low_freq": 4, "high_freq": 18},
-            "Band-pass filter the recording between four hertz and eighteen hertz.",
-        ),
-        ("apply_notch_filter", {"freq": 50}, "Notch filter at fifty hertz."),
-        ("resample_data", {"rate": 128}, "Resample to one hundred twenty-eight Hz."),
-        ("apply_notch_filter", {"freq": 50}, "Apply the requested notch filter."),
-    ],
-)
-def test_numeric_admission_does_not_reparse_user_numbers(tool_name, params, text):
-    coordinator, _, verifier, _ = _coordinator(_context(tool_name=tool_name))
-    decision = coordinator.evaluate(
-        _request(tool_name=tool_name, params=params, text=text)
-    )
-    assert decision.action is ToolAttemptAction.EXECUTE
-    assert decision.params == params
-    assert verifier.calls == 1
-
-
-def test_capability_block_prevents_registry_lookup() -> None:
-    coordinator, source, verifier, registry = _coordinator(_context(enabled=False))
-
-    decision = coordinator.evaluate(_request())
-
-    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.result is not None
-    assert decision.result.diagnostics["publication_generation"] == 17
-    assert source.reads == 1
-    assert verifier.calls == 1
-    assert registry.reads == 0
-
-
-def test_schema_rejection_does_not_rewrite_verifier_message_from_prompt(
-    tmp_path,
-) -> None:
-    eeg_path = tmp_path / "A01T.gdf"
-    eeg_path.touch()
-    coordinator, _source, _verifier, _registry = _coordinator(
-        _context(tool_name="scan_source"),
-        verifier=_Verifier(
-            valid=False,
-            error_message="Missing required parameter(s): source_path",
-        ),
-    )
-
-    decision = coordinator.evaluate(
-        _request(
-            tool_name="scan_source",
-            params={"source_path": str(eeg_path)},
-            text=f"Load {eeg_path}",
-        )
-    )
-
-    assert decision.action is ToolAttemptAction.VERIFICATION_BLOCKED
-    assert decision.result is not None
-    assert decision.result.message == "Required input: source_path"
-
-
-def test_tool_and_backend_confirmation_metadata_share_one_boundary() -> None:
-    registry = _Registry(_Tool(requires_confirmation=True))
-    coordinator, source, verifier, _registry = _coordinator(
-        _context(confirmation=True),
-        registry=registry,
-    )
-
-    decision = coordinator.evaluate(_request())
-
-    assert decision.action is ToolAttemptAction.CONFIRMATION_REQUIRED
-    assert decision.context is not None
-    assert decision.context.generation == 17
-    assert source.reads == 1
-    assert verifier.calls == 1
-    assert registry.reads == 1
-
-
-def test_missing_context_fails_closed_without_controller_fallback() -> None:
-    coordinator, source, verifier, registry = _coordinator(None)
-
-    decision = coordinator.evaluate(_request())
-
-    assert decision.action is ToolAttemptAction.CAPABILITY_BLOCKED
-    assert decision.context is not None
-    assert decision.context.policy_error is not None
-    assert decision.result is not None
-    assert decision.result.error_type == "runtime"
-    assert source.reads == 1
-    assert verifier.calls == 1
-    assert registry.reads == 0
-
-
-def test_admission_preserves_the_exact_proposal_and_detaches_parameters() -> None:
-    coordinator, _source, _verifier, _registry = _coordinator(_context())
-    params = {"rate": 128}
-
-    command = coordinator.admit_proposal(
-        ("resample_data", params),
-        execution_count=0,
-        cancelled=False,
-    )
-
-    assert command == ("resample_data", {"rate": 128})
-    assert command[1] is not params
-
-
-def test_start_training_warning_creates_command_bound_resource_receipt() -> None:
+@pytest.mark.parametrize("confirmation", [False, True])
+def test_resource_receipt_only_confirms_reviewed_fields(confirmation):
     preflight = _training_preflight()
-    coordinator, _source, _verifier, _registry = _coordinator(
-        _context(tool_name="start_training"),
-    )
-    initial = ToolAttemptDecision(
-        action=ToolAttemptAction.EXECUTE,
-        command_name="start_training",
-        params={"append": True},
-        context=_context(tool_name="start_training"),
-    )
+    initial = _execution(confirmation=confirmation, append=True)
     warning = ToolCommandResult.failure(
         "start_training",
         preflight["message"],
@@ -312,51 +69,28 @@ def test_start_training_warning_creates_command_bound_resource_receipt() -> None
         error_type="confirmation_required",
         diagnostics={"resource_preflight": preflight},
     )
-
-    pending = coordinator.resource_confirmation(initial, warning)
+    pending = ToolAttemptCoordinator.resource_confirmation(initial, warning)
 
     assert pending is not None
     assert pending.action is ToolAttemptAction.CONFIRMATION_REQUIRED
-    receipt = pending.resource_preflight_receipt
-    assert receipt is not None
-    assert receipt.command_name == "start_training"
-    assert receipt.candidate_id is None
-    assert receipt.challenge_id == "training-receipt-1"
-    assert receipt.configuration_fingerprint == "configuration-1"
-    assert receipt.preflight_fingerprint == "preflight-1"
-    assert receipt.scope_fingerprint == "scope-1"
-    assert receipt.ttl_seconds == 120.0
-
-
-def test_start_training_receipt_approval_injects_resource_confirmation() -> None:
-    preflight = _training_preflight()
-    coordinator, _source, _verifier, _registry = _coordinator(
-        _context(tool_name="start_training", confirmation=True)
-    )
-    initial = ToolAttemptDecision(
-        action=ToolAttemptAction.EXECUTE,
+    assert pending.resource_preflight_receipt == ResourceConfirmationChallenge(
         command_name="start_training",
-        params={"append": True},
-        context=_context(tool_name="start_training", confirmation=True),
+        challenge_id="training-receipt-1",
+        candidate_id=None,
+        configuration_fingerprint="configuration-1",
+        preflight_fingerprint="preflight-1",
+        scope_fingerprint="scope-1",
+        ttl_seconds=120.0,
     )
-    warning = ToolCommandResult.failure(
-        "start_training",
-        str(preflight["message"]),
-        command_name="train",
-        error_type="confirmation_required",
-        diagnostics={"resource_preflight": preflight},
-    )
-    pending = coordinator.resource_confirmation(initial, warning)
-    assert pending is not None
-
-    params = coordinator.approved_params(pending)
-
-    assert params == {
+    expected = {
         "append": True,
-        "confirmed": True,
         "resource_preflight_confirmed": True,
         "resource_preflight_token": "training-receipt-1",
     }
+    if confirmation:
+        expected["confirmed"] = True
+    assert ToolAttemptCoordinator.approved_params(pending) == expected
+    assert pending.params == initial.params == {"append": True}
 
 
 @pytest.mark.parametrize(
@@ -372,12 +106,7 @@ def test_training_resource_warning_requires_complete_matching_receipt(
     field: str, value: str
 ) -> None:
     preflight = {**_training_preflight(), field: value}
-    initial = ToolAttemptDecision(
-        action=ToolAttemptAction.EXECUTE,
-        command_name="start_training",
-        params={},
-        context=_context(tool_name="start_training"),
-    )
+    initial = _execution()
     warning = ToolCommandResult.failure(
         "start_training",
         "Training needs resource confirmation.",
@@ -395,15 +124,7 @@ def test_training_resource_warning_requires_complete_matching_receipt(
 
 
 def test_blocking_resource_result_never_becomes_approvable_confirmation() -> None:
-    coordinator, _source, _verifier, _registry = _coordinator(
-        _context(tool_name="start_training"),
-    )
-    initial = ToolAttemptDecision(
-        action=ToolAttemptAction.EXECUTE,
-        command_name="start_training",
-        params={},
-        context=_context(tool_name="start_training"),
-    )
+    initial = _execution()
     blocking = ToolCommandResult.failure(
         "start_training",
         "Training exceeds available GPU memory.",
@@ -420,19 +141,11 @@ def test_blocking_resource_result_never_becomes_approvable_confirmation() -> Non
         },
     )
 
-    assert coordinator.resource_confirmation(initial, blocking) is None
+    assert ToolAttemptCoordinator.resource_confirmation(initial, blocking) is None
 
 
 def test_resource_receipts_are_restricted_to_explicit_command_allowlist() -> None:
-    coordinator, _source, _verifier, _registry = _coordinator(
-        _context(tool_name="resample_data")
-    )
-    initial = ToolAttemptDecision(
-        action=ToolAttemptAction.EXECUTE,
-        command_name="resample_data",
-        params={"rate": 128},
-        context=_context(tool_name="resample_data"),
-    )
+    initial = _execution("resample_data", rate=128)
     warning = ToolCommandResult.failure(
         "resample_data",
         "Loading may use most available memory.",
@@ -447,7 +160,7 @@ def test_resource_receipts_are_restricted_to_explicit_command_allowlist() -> Non
         },
     )
 
-    blocked = coordinator.resource_confirmation(initial, warning)
+    blocked = ToolAttemptCoordinator.resource_confirmation(initial, warning)
 
     assert blocked is not None
     assert blocked.action is ToolAttemptAction.RESOURCE_CONFIRMATION_BLOCKED
