@@ -317,7 +317,6 @@ class BidsEventsJsonReader:
     budget: BidsEventsJsonReadBudget = field(default_factory=BidsEventsJsonReadBudget)
     candidates_by_carrier: dict[str, tuple[str, ...]] = field(default_factory=dict)
     canonical_path_aliases: dict[str, str] = field(default_factory=dict)
-    _parsed_paths: set[str] = field(default_factory=set, init=False)
     _materialized_objects: dict[str, dict[str, Any]] = field(
         default_factory=dict,
         init=False,
@@ -351,7 +350,7 @@ class BidsEventsJsonReader:
         # file; uncached candidates are parsed once. Every parser read verifies
         # its bytes against the admission digest exported below.
         for path in expected:
-            self.read_object(Path(path))
+            self._verified_object(Path(path))
         return {
             path: {
                 "file_bytes": self.admitted_files[path].file_bytes,
@@ -368,7 +367,6 @@ class BidsEventsJsonReader:
             candidates_by_carrier=dict(self.candidates_by_carrier),
             canonical_path_aliases=dict(self.canonical_path_aliases),
         )
-        reader._parsed_paths = set(self._parsed_paths)
         reader._materialized_objects = dict(self._materialized_objects)
         return reader
 
@@ -545,26 +543,18 @@ class BidsEventsJsonReader:
 
     def read_object(self, path: Path) -> dict[str, Any]:
         """Return a fresh projection of one stable, cached admitted JSON object."""
+        return copy.deepcopy(self._verified_object(path))
+
+    def _verified_object(self, path: Path) -> dict[str, Any]:
+        """Only the reader may retain this value. Each new command checks the bytes."""
         key = self._path_key(path)
-        admitted_identity = self.admitted_files.get(key)
+        admitted = self.admitted_files.get(key)
         try:
-            current_stat = path.stat()
+            info = path.stat()
         except FileNotFoundError as exc:
-            if admitted_identity is not None:
-                raise self._error(
-                    code="events_json_sidecar_changed_after_admission",
-                    message=(
-                        "BIDS events sidecar disappeared after resource admission: "
-                        f"{path}."
-                    ),
-                    path=path,
-                    parse_started=False,
-                    details={
-                        "admitted_bytes": admitted_identity.file_bytes,
-                        "observed_bytes": None,
-                    },
-                ) from exc
-            return {}
+            if admitted is None:
+                return {}
+            raise self._changed(path, admitted, None, "disappeared") from exc
         except OSError as exc:
             raise self._error(
                 code="events_json_sidecar_unavailable",
@@ -573,136 +563,31 @@ class BidsEventsJsonReader:
                 parse_started=False,
                 details={"os_error": str(exc)},
             ) from exc
-        if not stat.S_ISREG(current_stat.st_mode):
-            if admitted_identity is None:
+        if admitted is None:
+            if not stat.S_ISREG(info.st_mode):
                 return {}
-            raise self._error(
-                code="events_json_sidecar_changed_after_admission",
-                message=(
-                    "BIDS events sidecar is no longer a regular file after resource "
-                    f"admission: {path}."
-                ),
-                path=path,
-                parse_started=False,
-                details={
-                    "admitted_bytes": admitted_identity.file_bytes,
-                    "observed_bytes": max(int(current_stat.st_size), 0),
-                },
-            )
-        if admitted_identity is None:
             raise self._error(
                 code="events_json_sidecar_not_admitted",
                 message=f"BIDS events sidecar was not admitted for reading: {path}.",
                 path=path,
                 parse_started=False,
-                details={"observed_bytes": max(int(current_stat.st_size), 0)},
+                details={"observed_bytes": max(info.st_size, 0)},
             )
-        admitted_bytes = admitted_identity.file_bytes
-        if max(int(current_stat.st_size), 0) != admitted_bytes:
-            raise self._error(
-                code="events_json_sidecar_changed_after_admission",
-                message=(
-                    f"BIDS events sidecar changed after resource admission: {path}."
-                ),
-                path=path,
-                parse_started=False,
-                details={
-                    "admitted_bytes": admitted_bytes,
-                    "observed_bytes": max(int(current_stat.st_size), 0),
-                    "bytes_read": 0,
-                },
-            )
-        if key in self._parsed_paths and key in self._verified_cache_keys:
-            materialized = self._materialized_objects.get(key)
-            if materialized is not None:
-                return copy.deepcopy(materialized)
-        try:
-            with path.open("rb") as handle:
-                opened_stat = os.fstat(handle.fileno())
-                if not stat.S_ISREG(opened_stat.st_mode):
-                    raise self._error(
-                        code="events_json_sidecar_changed_after_admission",
-                        message=(
-                            "BIDS events sidecar is no longer a regular file after "
-                            f"resource admission: {path}."
-                        ),
-                        path=path,
-                        parse_started=False,
-                        details={
-                            "admitted_bytes": admitted_bytes,
-                            "observed_bytes": max(int(opened_stat.st_size), 0),
-                        },
-                    )
-                if max(int(opened_stat.st_size), 0) != admitted_bytes:
-                    raise self._error(
-                        code="events_json_sidecar_changed_after_admission",
-                        message=(
-                            "BIDS events sidecar changed after resource admission: "
-                            f"{path}."
-                        ),
-                        path=path,
-                        parse_started=False,
-                        details={
-                            "admitted_bytes": admitted_bytes,
-                            "observed_bytes": max(int(opened_stat.st_size), 0),
-                            "bytes_read": 0,
-                        },
-                    )
-                # Read one byte beyond the admitted length so a same-prefix
-                # append cannot pass the content check as the old sidecar.
-                encoded = handle.read(admitted_bytes + 1)
-        except PreconditionError:
-            raise
-        except OSError as exc:
-            raise self._error(
-                code="events_json_sidecar_unavailable",
-                message=f"BIDS events sidecar could not be read: {path}.",
-                path=path,
-                parse_started=False,
-                details={"os_error": str(exc)},
-            ) from exc
-        if len(encoded) != admitted_bytes:
-            raise self._error(
-                code="events_json_sidecar_changed_after_admission",
-                message=(
-                    f"BIDS events sidecar changed after resource admission: {path}."
-                ),
-                path=path,
-                parse_started=False,
-                details={
-                    "admitted_bytes": admitted_bytes,
-                    "bytes_read": len(encoded),
-                    "observed_bytes": len(encoded),
-                },
-            )
-        observed_sha256 = hashlib.sha256(encoded).hexdigest()
-        if observed_sha256 != admitted_identity.content_sha256:
-            raise self._error(
-                code="events_json_sidecar_changed_after_admission",
-                message=(
-                    f"BIDS events sidecar changed after resource admission: {path}."
-                ),
-                path=path,
-                parse_started=False,
-                details={
-                    "admitted_bytes": admitted_bytes,
-                    "observed_bytes": len(encoded),
-                    "bytes_read": 0,
-                    "changed_identity_fields": ["content_sha256"],
-                },
-            )
-        self.budget.record(len(encoded))
+        self._check_file_stat(path, info, admitted)
+        cached = self._materialized_objects.get(key)
+        if cached is not None and key in self._verified_cache_keys:
+            return cached
+        encoded = self._read_verified_bytes(path, admitted)
         self._verified_cache_keys.add(key)
-        materialized = self._materialized_objects.get(key)
-        if materialized is not None:
-            return copy.deepcopy(materialized)
+        if cached is not None:
+            return cached
         try:
             payload, _parsed_key = (
                 default_parsed_content_cache().json_value_from_verified_bytes(
                     encoded,
                     parser_id="bids-events-json",
                     schema_version=1,
-                    expected_sha256=admitted_identity.content_sha256,
+                    expected_sha256=admitted.content_sha256,
                 )
             )
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -720,9 +605,70 @@ class BidsEventsJsonReader:
                 path=path,
                 parse_started=True,
             )
-        self._parsed_paths.add(key)
-        self._materialized_objects[key] = copy.deepcopy(payload)
-        return copy.deepcopy(payload)
+        self._materialized_objects[key] = payload
+        return payload
+
+    def _check_file_stat(
+        self,
+        path: Path,
+        info: os.stat_result,
+        admitted: _AdmittedFileIdentity,
+    ) -> None:
+        # Check both the path and the open handle to catch replacement during open.
+        size = max(int(info.st_size), 0)
+        if not stat.S_ISREG(info.st_mode):
+            raise self._changed(path, admitted, size, "is no longer a regular file")
+        if size != admitted.file_bytes:
+            raise self._changed(path, admitted, size, bytes_read=0)
+
+    def _read_verified_bytes(
+        self, path: Path, admitted: _AdmittedFileIdentity
+    ) -> bytes:
+        try:
+            with path.open("rb") as handle:
+                self._check_file_stat(path, os.fstat(handle.fileno()), admitted)
+                # A matching prefix is insufficient if the file grew after fstat.
+                encoded = handle.read(admitted.file_bytes + 1)
+        except OSError as exc:
+            raise self._error(
+                code="events_json_sidecar_unavailable",
+                message=f"BIDS events sidecar could not be read: {path}.",
+                path=path,
+                parse_started=False,
+                details={"os_error": str(exc)},
+            ) from exc
+        if len(encoded) != admitted.file_bytes:
+            raise self._changed(path, admitted, len(encoded), bytes_read=len(encoded))
+        if hashlib.sha256(encoded).hexdigest() != admitted.content_sha256:
+            raise self._changed(
+                path,
+                admitted,
+                len(encoded),
+                bytes_read=0,
+                changed_identity_fields=["content_sha256"],
+            )
+        self.budget.record(len(encoded))
+        return encoded
+
+    def _changed(
+        self,
+        path: Path,
+        admitted: _AdmittedFileIdentity,
+        observed: int | None,
+        change: str = "changed",
+        **details: Any,
+    ) -> PreconditionError:
+        return self._error(
+            code="events_json_sidecar_changed_after_admission",
+            message=f"BIDS events sidecar {change} after resource admission: {path}.",
+            path=path,
+            parse_started=False,
+            details={
+                "admitted_bytes": admitted.file_bytes,
+                "observed_bytes": observed,
+                **details,
+            },
+        )
 
     def _path_key(self, path: Path) -> str:
         lexical = lexical_path_identity(path)
@@ -733,7 +679,7 @@ class BidsEventsJsonReader:
             "read_limit_bytes": self.budget.limit_bytes,
             "bytes_read": self.budget.bytes_read,
             "admitted_path_count": len(self.admitted_files),
-            "cached_path_count": len(self._parsed_paths),
+            "cached_path_count": len(self._materialized_objects),
         }
 
     def _error(

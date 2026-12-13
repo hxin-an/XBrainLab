@@ -21,7 +21,7 @@ from XBrainLab.backend.load_data.content_identity import (
     build_review_content_identity,
 )
 from XBrainLab.backend.load_data.path_identity import (
-    resolve_scan_path,
+    resolve_scan_paths,
 )
 
 
@@ -538,7 +538,9 @@ def test_saved_wsl_recording_matches_its_exact_case_below_the_share(
 ) -> None:
     wanted = authority + r"\EEG\Run.set"
     other = authority + r"\EEG\run.set"
-    match = resolve_scan_path(authority.lower() + r"\EEG\Run.set", [other, wanted])
+    (match,) = resolve_scan_paths(
+        [authority.lower() + r"\EEG\Run.set"], [other, wanted]
+    )
     assert match.status == "exact"
     assert match.resolved == wanted
 
@@ -546,6 +548,6 @@ def test_saved_wsl_recording_matches_its_exact_case_below_the_share(
 @pytest.mark.parametrize("root", [r"D:\Study", r"\\NAS\Share"])
 def test_saved_windows_recordings_keep_case_insensitive_matching(root: str) -> None:
     stored = root + r"\EEG\Straße.set"
-    match = resolve_scan_path(root.upper() + r"\eeg\STRASSE.SET", [stored])
+    (match,) = resolve_scan_paths([root.upper() + r"\eeg\STRASSE.SET"], [stored])
     assert match.status == "exact"
     assert match.resolved == stored

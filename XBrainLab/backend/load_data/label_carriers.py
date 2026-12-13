@@ -51,7 +51,7 @@ from .formats import label_carrier_format
 from .pairing import LabelPairingResult, resolve_label_file_pairing
 from .path_identity import (
     path_basename,
-    resolve_scan_path,
+    resolve_scan_paths,
     resolved_path_identity,
 )
 from .public_projection import (
@@ -224,19 +224,24 @@ def _bind_label_carrier_choices(
     if not choices:
         return {}
     known = list(dict.fromkeys(known_carriers))
+    names = [key.strip() for key in choices if key.strip() == path_basename(key)]
+    bare = {
+        match.requested: list(match.candidates)
+        for match in resolve_scan_paths(names, known)
+    }
+    # Full paths can refer to aliases but cannot match by basename.
     paths_by_identity: dict[str, list[str]] = {}
-    for carrier in known:
-        paths_by_identity.setdefault(resolved_path_identity(carrier), []).append(
-            carrier
-        )
+    if len(names) != len(choices):
+        for carrier in known:
+            paths_by_identity.setdefault(resolved_path_identity(carrier), []).append(
+                carrier
+            )
+
     result: dict[str, dict[str, Any]] = {}
     for raw_key, choice in choices.items():
         key = raw_key.strip()
-        if key == path_basename(key):
-            matches = list(resolve_scan_path(key, known).candidates)
-        else:
-            # Full paths must identify the admitted file. A same-name file
-            # elsewhere cannot inherit its choices through basename fallback.
+        matches = bare.get(key)
+        if matches is None:
             matches = paths_by_identity.get(resolved_path_identity(key), [])
         code = ""
         message = ""
@@ -1291,10 +1296,10 @@ def _read_mat_preview(path: Path) -> dict[str, Any]:
     except Exception:
         return {}
     variables = {}
-    for key in payload:
+    for key, raw in payload.items():
         if key.startswith("__"):
             continue
-        value = payload[key]
+        value = raw
         # Keep singleton cell previews without squeezing numeric dimensions.
         while (
             isinstance(value, np.ndarray) and value.dtype == object and value.size == 1
@@ -1310,11 +1315,7 @@ def _mat_values(
     requested = str(field).strip()
     if not requested:
         return
-    if requested in mat:
-        value = mat[requested]
-    else:
-        normalized = requested.lower()
-        value = next((v for key, v in mat.items() if key.lower() == normalized), None)
+    value = _case_insensitive_mapping_value(mat, requested)
     if value is None:
         return
     array = np.asarray(value)
@@ -1338,13 +1339,10 @@ def _mat_variables(mat: dict[str, Any]) -> list[str]:
 def _default_time_model(path: Path, anchor_candidates: list[str]) -> str:
     if is_bids_events_name(path.name):
         return "seconds"
-    if any("sample" in candidate.lower() for candidate in anchor_candidates):
+    names = [candidate.lower() for candidate in anchor_candidates]
+    if any("sample" in name for name in names):
         return "sample_index"
-    if any(
-        token in candidate.lower()
-        for candidate in anchor_candidates
-        for token in ("time", "onset", "timestamp")
-    ):
+    if any("time" in name or "onset" in name for name in names):
         return "relative_time"
     return "trial_order"
 

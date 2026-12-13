@@ -75,13 +75,11 @@ def path_basename(value: str) -> str:
 
 def file_choice_keys(paths: Iterable[str]) -> dict[str, str]:
     """Use the short recipe key only when it identifies exactly one recording."""
-    unique = dict.fromkeys(paths)
-    counts = Counter(path_basename(path).casefold() for path in unique)
+    names = {path: path_basename(path) for path in paths}
+    counts = Counter(name.casefold() for name in names.values())
     return {
-        path: path_basename(path)
-        if counts[path_basename(path).casefold()] == 1
-        else path
-        for path in unique
+        path: name if counts[name.casefold()] == 1 else path
+        for path, name in names.items()
     }
 
 
@@ -195,10 +193,6 @@ def resolve_scan_paths(requested: list[str], scanned: list[str]) -> list[ScanPat
             )
         )
     return matches
-
-
-def resolve_scan_path(requested: str, scanned: list[str]) -> ScanPathMatch:
-    return resolve_scan_paths([requested], scanned)[0]
 
 
 def resolve_required_paths(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
 from dataclasses import fields as dc_fields
@@ -50,7 +51,7 @@ from .path_identity import (
     normalized_path_identity,
     path_basename,
     resolve_required_paths,
-    resolve_scan_path,
+    resolve_scan_paths,
     unresolved_scan_path_descriptions,
 )
 from .placement import (
@@ -115,6 +116,7 @@ class InterpretationResourceScope:
 
     selected_eeg_files: list[str] = dc_field(default_factory=list)
     materializable_eeg_files: list[str] = dc_field(default_factory=list)
+    selection: dict[str, str] = dc_field(default_factory=dict)
     eeg_matches: list[ScanPathMatch] = dc_field(default_factory=list)
     eeg_dependencies_by_file: dict[str, list[str]] = dc_field(default_factory=dict)
     label_carriers: list[str] = dc_field(default_factory=list)
@@ -159,7 +161,7 @@ def selected_eeg_paths(choices: dict[str, Any]) -> dict[str, str]:
     if raw and not paths:
         raise PreconditionError("No EEG files were selected for interpretation.")
     remap = string_mapping(choices.get("eeg_file_remap"))
-    return {path: _mapped_path(path, remap, known_paths=paths) for path in paths}
+    return _remap_paths(paths, remap)
 
 
 def _label_mode(choices: dict[str, Any]) -> Literal["skip", "embedded", "external"]:
@@ -216,6 +218,7 @@ def resolve_interpretation_resource_scope(
     return InterpretationResourceScope(
         selected_eeg_files=selected_files,
         materializable_eeg_files=materializable_files,
+        selection=selection,
         eeg_matches=matches,
         eeg_dependencies_by_file=eeg_dependencies_by_file,
         label_carriers=active_label_carriers,
@@ -284,7 +287,7 @@ def build_interpretation_candidate(
     sidecar_reader = bids_events_json_reader or BidsEventsJsonReader.from_paths(
         resource_scope.bids_events_json_files,
     )
-    selection = selected_eeg_paths(choices)
+    selection = resource_scope.selection
     # Remaps for deselected recordings cannot move their metadata or labels.
     eeg_file_remap = {
         source: target for source, target in selection.items() if source != target
@@ -373,63 +376,44 @@ def build_interpretation_candidate(
         label_carrier_plan
     )
     warnings.extend(carrier_warnings)
+    is_bids = bool(scan.bids.get("is_bids"))
     event_roles: dict[str, str] = {}
     if active_label_carriers:
         event_roles["label_carrier"] = "external label or event source"
     internal_event_preview: dict[str, Any] = {}
     internal_event_selection: dict[str, Any] = {}
-    complete_event_selection = False
-    if scan.bids.get("is_bids") and active_label_carriers and label_mode == "external":
+    complete = False
+    if is_bids and active_label_carriers and label_mode == "external":
         event_roles.update(
-            {
-                "onset": "time anchor",
-                "duration": "event duration",
-                "trial_type": "class label candidate",
-            },
+            onset="time anchor",
+            duration="event duration",
+            trial_type="class label candidate",
         )
         event_roles.update(string_mapping(choices.get("event_roles")))
     elif label_mode != "skip":
-        extensions = {Path(item).suffix.lower() for item in materializable_files}
         internal_event_preview = _internal_events.build_internal_event_preview(
             materializable_files,
             resource_reader=resource_reader,
         )
-        internal_event_warnings = internal_event_preview.get("scan_warnings", [])
+        internal_event_warnings = internal_event_preview.get("scan_warnings")
         if isinstance(internal_event_warnings, list):
-            warnings.extend(str(item) for item in internal_event_warnings)
-        has_internal_event_rows = bool(
-            internal_event_preview.get("candidate_label_events")
-            or internal_event_preview.get("not_used_events")
-        )
-        internal_event_review_context = (
-            bool(extensions & {".gdf", ".edf", ".bdf", ".set", ".vhdr"})
-            or has_internal_event_rows
-        )
-        if internal_event_review_context:
+            warnings.extend(map(str, internal_event_warnings))
+        explicit = choices.get("internal_event_selection")
+        needs_review = _needs_event_review(internal_event_preview, materializable_files)
+        if needs_review:
             event_roles["internal_events"] = "event role candidates"
         event_roles.update(string_mapping(choices.get("event_roles")))
-        explicit_selection = choices.get("internal_event_selection")
-        if label_mode == "embedded" or (
-            isinstance(explicit_selection, dict) and explicit_selection
-        ):
+        if label_mode == "embedded" or (isinstance(explicit, dict) and explicit):
             internal_event_selection = _internal_event_selection(
-                internal_event_preview,
-                explicit_selection,
-                event_roles,
+                internal_event_preview, explicit, event_roles
             )
-        complete_event_selection = _internal_event_selection_is_complete(
-            internal_event_preview,
-            explicit_selection,
-            choices.get("event_roles"),
+        complete = _internal_event_selection_is_complete(
+            internal_event_preview, explicit, choices.get("event_roles")
         )
-        if (
-            internal_event_review_context
-            and not active_label_carriers
-            and not complete_event_selection
-        ):
+        if needs_review and not active_label_carriers and not complete:
             confirmation_items.append(
                 "Confirm which events are trial anchors, class cues, responses, "
-                "artifacts, or boundaries.",
+                "artifacts, or boundaries."
             )
 
     class_map: dict[str, str] = {}
@@ -437,33 +421,17 @@ def build_interpretation_candidate(
     if label_mode == "external":
         blocked_reasons.extend(carrier_blockers)
         class_map, run_class_maps = derive_class_views(label_carrier_plan)
-        # A per-run class may have conflicting names across recordings.
         if run_class_maps:
             class_map_source = "value_decisions"
     elif label_mode == "embedded":
-        class_map = string_mapping(choices.get("class_map"))
-        selection_map = string_mapping(internal_event_selection.get("class_map"))
-        if class_map:
-            class_map_source = "user_choices"
-        elif selection_map:
-            class_map = selection_map
-            class_map_source = "internal_events"
-        if scan.bids.get("is_bids"):
-            selected_codes = internal_event_selection.get("label_event_codes")
-            if (
-                complete_event_selection
-                and selected_codes
-                and set(class_map) == set(selected_codes)
-                and class_map == selection_map
-            ):
-                event_roles.update(selected_event_roles(internal_event_selection))
-            else:
-                blocked_reasons.append(
-                    "Review all observed internal events and provide a class name "
-                    "for every selected label event before importing BIDS with "
-                    "embedded labels. "
-                    "Alternatively, choose Continue without labels."
-                )
+        class_map, class_map_source = _review_embedded_classes(
+            choices,
+            internal_event_selection,
+            event_roles,
+            blocked_reasons,
+            is_bids=is_bids,
+            complete=complete,
+        )
 
     label_carrier_plan = _annotate_label_carrier_placements(
         label_carrier_plan,
@@ -715,13 +683,13 @@ def _bids_selected_scope_has_events(bids: dict[str, Any]) -> bool:
 def _label_carrier_plan_messages(
     label_carrier_plan: list[dict[str, Any]],
 ) -> tuple[list[str], list[str]]:
-    warnings: list[str] = []
+    warnings: dict[str, None] = {}
     blockers: list[str] = []
     for carrier in label_carrier_plan:
         for item in carrier.get("warnings", []) or []:
             text = str(item).strip()
-            if text and text not in warnings:
-                warnings.append(text)
+            if text:
+                warnings[text] = None
         unresolved = [
             str(value)
             for value in carrier.get("unresolved_values", [])
@@ -734,7 +702,7 @@ def _label_carrier_plan_messages(
                 + ", ".join(unresolved)
                 + "."
             )
-    return warnings, blockers
+    return list(warnings), blockers
 
 
 def _override_field(
@@ -772,6 +740,42 @@ def _metadata_for_selected_files(
         for item in metadata
         if normalized_path_identity(item.file) in selected or item.file in short_keys
     ]
+
+
+def _needs_event_review(preview: dict[str, Any], files: list[str]) -> bool:
+    """Some recording formats require review even when no event could be read."""
+    if preview.get("candidate_label_events") or preview.get("not_used_events"):
+        return True
+    return any(
+        Path(path).suffix.lower() in {".gdf", ".edf", ".bdf", ".set", ".vhdr"}
+        for path in files
+    )
+
+
+def _review_embedded_classes(
+    choices: dict[str, Any],
+    selection: dict[str, Any],
+    roles: dict[str, str],
+    blockers: list[str],
+    *,
+    is_bids: bool,
+    complete: bool,
+) -> tuple[dict[str, str], str]:
+    labels = string_mapping(choices.get("class_map"))
+    reviewed = string_mapping(selection.get("class_map"))
+    source = "user_choices" if labels else "internal_events"
+    labels = labels or reviewed
+    if is_bids:
+        codes = selection.get("label_event_codes")
+        if complete and codes and set(labels) == set(codes) and labels == reviewed:
+            roles.update(selected_event_roles(selection))
+        else:
+            blockers.append(
+                "Review all observed internal events and provide a class name "
+                "for every selected label event before importing BIDS with "
+                "embedded labels. Alternatively, choose Continue without labels."
+            )
+    return labels, source if labels else ""
 
 
 def _internal_event_selection(
@@ -902,18 +906,22 @@ def _remapped_per_file_choices(
 ) -> Any:
     if not isinstance(payload, dict) or not (remap or unavailable):
         return payload
+    keys = [str(key) for key in payload]
+    ambiguous = {
+        match.requested
+        for match in resolve_scan_paths(
+            [key for key in keys if key == path_basename(key)], known_paths
+        )
+        if match.status == "ambiguous"
+    }
+    # A rename cannot turn an ambiguous alias into consent.
+    eligible = [key for key in keys if key not in unavailable and key not in ambiguous]
+    mapped_paths = _remap_paths(eligible, remap, [*known_paths, *keys])
     result: dict[str, Any] = {}
-    for file_key, fields in payload.items():
-        key = str(file_key)
-        if key in unavailable:
+    for key, fields in zip(keys, payload.values(), strict=True):
+        if key not in mapped_paths:
             continue
-        if (
-            key == path_basename(key)
-            and resolve_scan_path(key, known_paths).status == "ambiguous"
-        ):
-            # A rename cannot turn an unreviewed ambiguous alias into consent.
-            continue
-        mapped = _mapped_path(key, remap, known_paths=[*known_paths, *payload])
+        mapped = mapped_paths[key]
         if mapped == key:
             result.setdefault(mapped, fields)
         elif mapped:
@@ -941,14 +949,7 @@ def _reviewable_carrier_choices(
         else []
     )
     original_paths = list(dict.fromkeys([*required, *chosen]))
-    mapped = (
-        {
-            path: _mapped_path(path, remap, known_paths=original_paths)
-            for path in original_paths
-        }
-        if remap
-        else {}
-    )
+    mapped = _remap_paths(original_paths, remap) if remap else {}
 
     # Optional choices can outlive their selection. Check collisions against
     # every saved identity, but require active membership only for required paths.
@@ -973,81 +974,76 @@ def _reviewable_carrier_choices(
 def _exclude_paths(paths: list[str], excluded: list[str]) -> list[str]:
     if not excluded:
         return list(paths)
-    excluded_exact = {str(item) for item in excluded}
-    basename_counts: dict[str, int] = {}
-    for path in paths:
-        name = Path(str(path)).name or str(path)
-        basename_counts[name] = basename_counts.get(name, 0) + 1
-    compatible_unique_names = {
-        text
-        for item in excluded
-        if (text := str(item)) == (Path(text).name or text)
-        and basename_counts.get(text) == 1
-    }
-    result: list[str] = []
-    for path in paths:
-        text = str(path)
-        name = Path(text).name or text
-        if text in excluded_exact or name in compatible_unique_names:
-            continue
-        result.append(text)
-    return result
+    excluded_paths = set(excluded)
+    names = [Path(path).name or path for path in paths]
+    counts = Counter(names)
+    return [
+        path
+        for path, name in zip(paths, names, strict=True)
+        if path not in excluded_paths
+        and not (counts[name] == 1 and name in excluded_paths)
+    ]
 
 
-def _mapped_path(path: str, remap: dict[str, str], *, known_paths: list[str]) -> str:
-    text = str(path).strip()
-    if not text:
-        return ""
+def _remap_paths(
+    paths: list[str], remap: dict[str, str], known: list[str] | None = None
+) -> dict[str, str]:
+    """Resolve saved aliases once per selection, preserving explicit full paths."""
     if not remap:
-        return text
-    if text in remap:
-        return remap[text]
-    match = resolve_scan_path(text, list(remap))
-    if match.status == "exact":
-        return str(remap[match.resolved])
-    if match.status == "unique_basename":
-        # A partial remap must not redirect another recording with the same name.
-        # Retain bare-name convenience only when the original identities agree.
-        name = path_basename(text).casefold()
-        identities = {
-            normalized_path_identity(item)
-            for item in [text, *known_paths, *remap]
-            if path_basename(item).casefold() == name and item != path_basename(item)
-        }
-        if len(identities) <= 1:
-            return str(remap[match.resolved])
-    return text
+        return {path: path.strip() for path in paths}
+    mapped: dict[str, str] = {}
+    unresolved: list[str] = []
+    for path in paths:
+        key = path.strip()
+        mapped[path] = remap[key] if key and key in remap else key
+        if key and key not in remap:
+            unresolved.append(path)
+    if not unresolved:
+        return mapped
+
+    # A partial remap must not redirect another recording with the same name.
+    identities: dict[str, set[str]] = {}
+    for item in [*(known or paths), *remap]:
+        name = path_basename(item)
+        if name != item:
+            identities.setdefault(name.casefold(), set()).add(
+                normalized_path_identity(item)
+            )
+    for path, match in zip(
+        unresolved, resolve_scan_paths(unresolved, list(remap)), strict=True
+    ):
+        if match.status == "exact" or (
+            match.status == "unique_basename"
+            and len(identities.get(path_basename(path).casefold(), ())) <= 1
+        ):
+            mapped[path] = remap[match.resolved]
+    return mapped
 
 
 def _choice_recipe_trace(
     choices: dict[str, Any], had_carrier_choices: bool
 ) -> list[str]:
-    traces: list[str] = []
-    mode = _label_mode(choices)
-    skip_labels = mode == "skip"
-    metadata_overrides = choices.get("metadata_overrides")
-    if isinstance(metadata_overrides, dict) and metadata_overrides:
-        traces.append("choices:metadata_overrides")
-    if not skip_labels and string_mapping(choices.get("class_map")):
-        traces.append("choices:class_map")
-    if not skip_labels and string_mapping(choices.get("event_roles")):
-        traces.append("choices:event_roles")
-    if had_carrier_choices:
-        traces.append("choices:label_carriers")
-    if not skip_labels and str(choices.get("label_carrier") or "").strip():
-        traces.append("choices:label_carrier")
-    if not skip_labels and choice_strings(choices.get("label_sources")):
-        traces.append("choices:label_sources")
-    if not skip_labels and choice_strings(choices.get("excluded_label_carriers")):
-        traces.append("choices:excluded_label_carriers")
-    if skip_labels:
-        traces.append("choices:skip_labels")
-    if string_mapping(choices.get("eeg_file_remap")):
-        traces.append("choices:eeg_file_remap")
-    if not skip_labels and string_mapping(choices.get("label_carrier_remap")):
-        traces.append("choices:label_carrier_remap")
-    if not skip_labels and nested_string_mapping(choices.get("run_event_mappings")):
-        traces.append("choices:run_event_mappings")
-    if not skip_labels and isinstance(choices.get("internal_event_selection"), dict):
-        traces.append("choices:internal_event_selection")
+    skip = _label_mode(choices) == "skip"
+    labels = {} if skip else choices
+    metadata = choices.get("metadata_overrides")
+    # Preserve the order recorded in saved recipes, including empty selections.
+    selected = {
+        "metadata_overrides": isinstance(metadata, dict) and metadata,
+        "class_map": string_mapping(labels.get("class_map")),
+        "event_roles": string_mapping(labels.get("event_roles")),
+        "label_carriers": had_carrier_choices,
+        "label_carrier": str(labels.get("label_carrier") or "").strip(),
+        "label_sources": choice_strings(labels.get("label_sources")),
+        "excluded_label_carriers": choice_strings(
+            labels.get("excluded_label_carriers")
+        ),
+        "skip_labels": skip,
+        "eeg_file_remap": string_mapping(choices.get("eeg_file_remap")),
+        "label_carrier_remap": string_mapping(labels.get("label_carrier_remap")),
+        "run_event_mappings": nested_string_mapping(labels.get("run_event_mappings")),
+        "internal_event_selection": isinstance(
+            labels.get("internal_event_selection"), dict
+        ),
+    }
+    traces = [f"choices:{key}" for key, value in selected.items() if value]
     return traces
