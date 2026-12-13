@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
+from unittest.mock import Mock
 
 import pytest
 
@@ -480,93 +481,48 @@ def test_application_background_idle_includes_owned_command_work() -> None:
     assert service.wait_for_background_tasks(timeout=0.0) is True
 
 
-def test_application_rejects_terminal_operation_id_replay_before_handler(
-    monkeypatch,
-) -> None:
-    service = ApplicationService(Study())
-    command = ReviewInterpretationCommand(source_path="/unused", source_hint="bids")
-    operation = service.begin_owned_operation(command)
-    handler_calls: list[object] = []
-    successful = CommandResult.success_result(
-        command_name="review_interpretation",
-        message="Review ready.",
-        state=service.get_state(),
-        changed_state=ChangedState(interpretation_changed=True),
-    )
-
-    def _execute_once(observed, **_kwargs):
-        handler_calls.append(observed)
-        return successful
-
-    monkeypatch.setattr(service, "_execute_command", _execute_once)
-
-    first = service.execute(command, operation_id=operation.operation_id)
-    replay = service.execute(command, operation_id=operation.operation_id)
-
-    assert first.ok
-    assert replay.failed
-    assert replay.error_type is ErrorType.PRECONDITION
-    assert replay.diagnostics["operation_claim_reason"] == "terminal_replay"
-    assert replay.diagnostics["state_preserved"] is True
-    assert handler_calls == [command]
-
-
 @pytest.mark.parametrize(
-    ("wrong_command", "expected_reason"),
+    ("wrong_command", "reason"),
     [
-        (
-            PreprocessCommand(operation=PreprocessOperation.BANDPASS),
-            "kind_mismatch",
-        ),
+        (PreprocessCommand(operation=PreprocessOperation.BANDPASS), "kind_mismatch"),
         (ScanSourceCommand(source_path="/unused"), "command_mismatch"),
+        (None, "unknown_operation"),
+        (None, "terminal_replay"),
     ],
 )
-def test_application_rejects_mismatched_operation_before_handler(
-    monkeypatch,
-    wrong_command: object,
-    expected_reason: str,
-) -> None:
-    service = ApplicationService(Study())
-    scheduled = ReviewInterpretationCommand(
-        source_path="/unused",
-        source_hint="bids",
-    )
-    operation = service.begin_owned_operation(scheduled)
-
-    def _unexpected_handler(*_args, **_kwargs):
-        raise AssertionError("a mismatched operation reached its command handler")
-
-    monkeypatch.setattr(service, "_execute_command", _unexpected_handler)
-
-    result = service.execute(wrong_command, operation_id=operation.operation_id)
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["operation_claim_reason"] == expected_reason
-    assert result.diagnostics["state_preserved"] is True
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
-    assert service.wait_for_background_tasks(timeout=0.0)
-
-
-def test_application_rejects_unknown_operation_id_as_structured_precondition(
-    monkeypatch,
-) -> None:
+def test_application_rejects_invalid_operation_before_handler(
+    monkeypatch, wrong_command, reason
+):
     service = ApplicationService(Study())
     command = ReviewInterpretationCommand(source_path="/unused", source_hint="bids")
-
-    def _unexpected_handler(*_args, **_kwargs):
-        raise AssertionError("an unknown operation reached its command handler")
-
-    monkeypatch.setattr(service, "_execute_command", _unexpected_handler)
-
-    result = service.execute(command, operation_id="unknown-operation")
-
+    operation_id = (
+        "unknown-operation"
+        if reason == "unknown_operation"
+        else service.begin_owned_operation(command).operation_id
+    )
+    handler = Mock(
+        return_value=CommandResult.success_result(
+            command_name="review_interpretation",
+            message="Review ready.",
+            state=service.get_state(),
+            changed_state=ChangedState(interpretation_changed=True),
+        )
+    )
+    monkeypatch.setattr(service, "_execute_command", handler)
+    if reason == "terminal_replay":
+        assert service.execute(command, operation_id=operation_id).ok
+        handler.assert_called_once()
+        assert handler.call_args.args[0] == command
+        handler.reset_mock()
+    result = service.execute(wrong_command or command, operation_id=operation_id)
+    handler.assert_not_called()
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["operation_claim_reason"] == "unknown_operation"
+    assert result.diagnostics["operation_claim_reason"] == reason
     assert result.diagnostics["state_preserved"] is True
+    if wrong_command:
+        assert service.get_owned_operation(operation_id).phase is OwnedWorkPhase.FAILED
+    assert service.wait_for_background_tasks(timeout=0.0)
 
 
 def test_stop_training_control_does_not_wait_for_command_lock(monkeypatch) -> None:
@@ -610,9 +566,8 @@ def test_shutdown_fence_cancels_active_owned_work() -> None:
     assert service.get_owned_operation(operation.operation_id).cancel_requested is True
 
 
-def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
-    monkeypatch,
-) -> None:
+@pytest.fixture
+def scheduled_saliency(monkeypatch):
     service = ApplicationService(Study())
     command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
     operation = service.begin_owned_operation(command)
@@ -628,6 +583,15 @@ def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
             },
         },
     )
+    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
+    return service, command, operation
+
+
+def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
+    monkeypatch,
+    scheduled_saliency,
+) -> None:
+    service, command, operation = scheduled_saliency
     job_finished = Event()
     delivery_wait_calls: list[float | None] = []
     status = PostTrainingSaliencyStatus(
@@ -637,7 +601,6 @@ def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
         training_generation=4,
         methods=("Gradient",),
     )
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(
         service.training_runtime,
         "wait_for_saliency_job",
@@ -781,32 +744,16 @@ def test_old_monitor_does_not_join_new_worker_on_same_trainer():
 
 
 def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = ApplicationService(Study())
-    command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
-    operation = service.begin_owned_operation(command)
-    scheduled_generation = 9
-    result = CommandResult.success_result(
-        command_name="saliency",
-        message="Saliency scheduled.",
-        state=service.get_state(),
-        changed_state=ChangedState(),
-        diagnostics={
-            "action": "schedule",
-            "post_training_saliency_schedule": {
-                "status": {"generation": scheduled_generation},
-            },
-        },
-    )
+    monkeypatch, scheduled_saliency
+):
+    service, command, operation = scheduled_saliency
     mismatched_status = PostTrainingSaliencyStatus(
-        generation=scheduled_generation + 1,
+        generation=10,
         phase=PostTrainingSaliencyPhase.SUCCEEDED,
         run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
         training_generation=4,
         methods=("Gradient",),
     )
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(
         service.training_runtime,
         "wait_for_saliency_job",
@@ -847,34 +794,13 @@ def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
 
 
 def test_owned_saliency_monitor_start_failure_terminalizes_without_monitor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed monitor start cannot leave scheduled Saliency work active."""
-    service = ApplicationService(Study())
-    command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
-    operation = service.begin_owned_operation(command)
-    result = CommandResult.success_result(
-        command_name="saliency",
-        message="Saliency scheduled.",
-        state=service.get_state(),
-        changed_state=ChangedState(),
-        diagnostics={
-            "action": "schedule",
-            "post_training_saliency_schedule": {"status": {"generation": 9}},
-        },
-    )
-
-    class _FailingMonitorThread:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
-
-        def start(self) -> None:
-            raise RuntimeError("monitor start failed")
-
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
+    monkeypatch, scheduled_saliency
+):
+    service, command, operation = scheduled_saliency
+    thread = Mock()
+    thread.return_value.start.side_effect = RuntimeError("monitor start failed")
     monkeypatch.setattr(
-        "XBrainLab.backend.application.training_operation_monitor.Thread",
-        _FailingMonitorThread,
+        "XBrainLab.backend.application.training_operation_monitor.Thread", thread
     )
 
     observed = service.execute(command, operation_id=operation.operation_id)
@@ -904,6 +830,7 @@ def test_owned_training_monitor_wait_rejects_its_own_thread(
             "training_handoff_generation": 4,
         },
     )
+    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
     self_wait_complete = Event()
     self_wait_result: dict[str, bool] = {}
 
@@ -914,7 +841,6 @@ def test_owned_training_monitor_wait_rejects_its_own_thread(
         service.owned_work.complete(operation_id)
         self_wait_complete.set()
 
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(
         service.training_operation_monitor, "_monitor_training", monitor
     )

@@ -16,7 +16,7 @@ import pytest
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
     _paused_command,
-    _raw_mock,
+    _review_rest_recording,
     _use_test_raw_factory,
 )
 from tests.unit.backend.application.preprocess_test_support import (
@@ -117,36 +117,15 @@ def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
     eeg_path.write_bytes(b"scan-only fixture")
     study = Study()
     manager = study.data_manager
-    old_raw = _raw_mock()
-    old_raw.get_filepath.return_value = "/previous/active.fif"
-    old_backup = _raw_mock()
-    old_preprocessed = _raw_mock()
-    old_preprocessed.get_preprocess_history.return_value = []
+    old_raw = _minimal_raw(Path("/previous/active.fif"))
+    old_backup = _minimal_raw(Path("/tmp/sample.fif"))
+    old_preprocessed = _minimal_raw(Path("/tmp/sample.fif"))
     manager.loaded_data_list = [old_raw]
     manager.backup_loaded_data_list = [old_backup]
     manager.preprocessed_data_list = [old_preprocessed]
     service = ApplicationService(study)
-    imported_raw = _raw_mock()
-    imported_raw.get_filename.return_value = eeg_path.name
-    imported_raw.get_filepath.return_value = str(eeg_path)
-
-    _use_test_raw_factory(service, cast(Raw, imported_raw))
-    service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    eeg_path.name: {
-                        "subject": "subject01",
-                        "session": "session-01",
-                        "task": "rest",
-                        "run": "1",
-                    },
-                },
-            },
-        ),
-    )
-    service.execute(ValidateInterpretationCommand())
+    _use_test_raw_factory(service, _minimal_raw(eeg_path))
+    _review_rest_recording(service, eeg_path, "subject01")
     service.dataset.notify = MagicMock(side_effect=RuntimeError("notify failed"))
 
     with patch.object(
@@ -181,6 +160,12 @@ def _review_replacement(
     candidate_id = preview.diagnostics["candidate"]["candidate_id"]
     assert service.execute(ValidateInterpretationCommand(candidate_id=candidate_id)).ok
     return candidate_id
+
+
+def _replacement_command(service, eeg):
+    return ApplyInterpretationCommand(
+        candidate_id=_review_replacement(service, eeg), confirmed=True
+    )
 
 
 def test_apply_retirement_failure_restores_pipeline_and_training_history(
@@ -484,31 +469,35 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
     assert progress_during_second_load.completed == 1
     assert progress_during_second_load.total is None
     assert progress_during_second_load.indeterminate is True
-    assert len(results) == 1
-    cancelled_result = results[0]
-    assert cancelled_result.failed
-    assert cancelled_result.error_type is ErrorType.CANCELLED
-    assert cancelled_result.recoverable is True
-    assert cancelled_result.diagnostics["operation_cancelled"] is True
-    assert cancelled_result.diagnostics["state_preserved"] is True
-    assert cancelled_result.diagnostics["control_flow_outcome"] is True
-    assert cancelled_result.changed_state == ChangedState()
-    assert cancelled_result.state == before_apply.state
-    assert service._last_error is None
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
-    )
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert study.data_manager.preprocessed_data_list == [old_raw]
-    assert cancelled_result.state.interpretation.has_applied_interpretation is False
-    assert cancelled_result.state.interpretation.latest_candidate_id == candidate_id
-    assert cancelled_result.state.interpretation.validation_decision is not None
-    cancelled_publication = service.get_view_publication()
-    assert cancelled_publication == before_apply
-    assert all(
-        not publication.state.interpretation.has_applied_interpretation
-        for publication in publications
-    )
+
+    def assert_preserved(operation, results):
+        [cancelled_result] = results
+        assert cancelled_result.failed
+        assert cancelled_result.error_type is ErrorType.CANCELLED
+        assert cancelled_result.recoverable is True
+        assert cancelled_result.diagnostics["operation_cancelled"] is True
+        assert cancelled_result.diagnostics["state_preserved"] is True
+        assert cancelled_result.diagnostics["control_flow_outcome"] is True
+        assert cancelled_result.changed_state == ChangedState()
+        assert cancelled_result.state == before_apply.state
+        assert service._last_error is None
+        assert (
+            service.get_owned_operation(operation.operation_id).phase
+            is OwnedWorkPhase.CANCELLED
+        )
+        assert study.data_manager.loaded_data_list == [old_raw]
+        assert study.data_manager.preprocessed_data_list == [old_raw]
+        review = cancelled_result.state.interpretation
+        assert review.has_applied_interpretation is False
+        assert review.latest_candidate_id == candidate_id
+        assert review.validation_decision is not None
+        assert service.get_view_publication() == before_apply
+        assert all(
+            not publication.state.interpretation.has_applied_interpretation
+            for publication in publications
+        )
+
+    assert_preserved(operation, results)
 
     interpretation = service.interpretation
     original_label_verification = interpretation._ensure_label_apply_succeeded
@@ -537,24 +526,7 @@ def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
         assert study.data_manager.loaded_data_list == [old_raw]
         assert service.cancel_owned_operation(commit_operation.operation_id) is True
 
-    assert len(commit_results) == 1
-    assert commit_results[0].error_type is ErrorType.CANCELLED
-    assert commit_results[0].changed_state == ChangedState()
-    assert commit_results[0].state == before_apply.state
-    assert service._last_error is None
-    assert service.get_owned_operation(commit_operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
-    )
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert study.data_manager.preprocessed_data_list == [old_raw]
-    assert commit_results[0].state.interpretation.has_applied_interpretation is False
-    commit_cancelled_publication = service.get_view_publication()
-    assert commit_cancelled_publication.generation == before_apply.generation
-    assert commit_cancelled_publication.state == before_apply.state
-    assert all(
-        not publication.state.interpretation.has_applied_interpretation
-        for publication in publications
-    )
+    assert_preserved(commit_operation, commit_results)
 
     monkeypatch.setattr(
         interpretation,
@@ -1013,9 +985,7 @@ def test_missing_parent_during_apply_preserves_review_diagnostics(
     eeg = folder / "subject01_run1_raw.fif"
     _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
     service = ApplicationService(Study())
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
+    command = _replacement_command(service, eeg)
     admit = service.interpretation._admitted_reviewed_label_resources
 
     def move_after_admission(*args):
@@ -1041,9 +1011,7 @@ def test_apply_cannot_commit_without_final_content_verification(
     eeg.write_bytes(b"reviewed EEG")
     service = ApplicationService(Study())
     _use_test_raw_factory(service)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
+    command = _replacement_command(service, eeg)
     with monkeypatch.context() as patcher:
         patcher.setattr(
             service.interpretation, "verify_prepared_apply_content", lambda data: data
@@ -1095,9 +1063,7 @@ def test_apply_keeps_source_parent_in_place_only_while_loading(
     held = tmp_path / "held"
     study = Study()
     service = ApplicationService(study)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
+    command = _replacement_command(service, eeg)
     read = getattr(service.dataset, entry)
 
     def attempt_swap(path):
@@ -1141,9 +1107,7 @@ def test_apply_rejects_fif_restored_after_loading_different_channels(
     study = Study()
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
+    command = _replacement_command(service, eeg)
     read = service.dataset._read_recording
     loaded_channels = []
 
@@ -1186,9 +1150,7 @@ def test_apply_rejects_source_changed_after_its_final_hash(
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
     _use_test_raw_factory(service)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
+    command = _replacement_command(service, eeg)
     original_hash = content_identity._stable_stream_sha256
     hashed = []
 
@@ -1339,9 +1301,7 @@ def test_apply_never_verifies_a_different_fif_than_it_loaded(
     previous = _minimal_raw(root / "previous.fif")
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
+    command = _replacement_command(service, eeg)
     admit = service.interpretation._admitted_reviewed_label_resources
 
     def swap_before_load(*args):
@@ -1454,9 +1414,7 @@ def test_brainvision_apply_uses_only_reviewed_marker(
 
     study = Study()
     service = ApplicationService(study)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, header), confirmed=True
-    )
+    command = _replacement_command(service, header)
     read = service.dataset._read_recording
 
     def load(path):
@@ -1557,9 +1515,7 @@ def test_eeglab_apply_uses_reviewed_external_samples(
 
     study = Study()
     service = ApplicationService(study)
-    command = ApplyInterpretationCommand(
-        candidate_id=_review_replacement(service, header), confirmed=True
-    )
+    command = _replacement_command(service, header)
     if mode in {"swap", "junction"}:
         other = tmp_path / "other"
         other.mkdir()

@@ -169,6 +169,10 @@ def _discovery_payload(service, command) -> dict[str, Any]:
     return _payload(run_discovery(service, command))
 
 
+def _scan_payload(service, source):
+    return _discovery_payload(service, ScanSourceCommand(source_path=str(source)))
+
+
 def _discovery_challenge(service, command) -> dict[str, Any]:
     with pytest.raises(resource_guard.ResourceConfirmationRequiredError) as raised:
         run_discovery(service, command)
@@ -288,9 +292,7 @@ def test_scan_preview_validate_and_clear_are_owned_by_interpretation_service(
     events_path.write_text("onset\ttrial_type\n0.0\tleft\n", encoding="utf-8")
     service = _service()
 
-    scan_payload = _discovery_payload(
-        service, ScanSourceCommand(source_path=str(source_dir))
-    )
+    scan_payload = _scan_payload(service, source_dir)
     preview_payload = _discovery_payload(
         service,
         PreviewInterpretationCommand(
@@ -985,9 +987,7 @@ def test_preview_warning_receipt_is_bound_to_exact_scan_candidate(
     first_eeg.write_bytes(b"first header")
     second_eeg.write_bytes(b"second header")
     service = _service()
-    first_scan_payload = _discovery_payload(
-        service, ScanSourceCommand(source_path=str(first_eeg))
-    )
+    first_scan_payload = _scan_payload(service, first_eeg)
     first_scan_id = first_scan_payload["scan_result"]["scan_id"]
     track_preflight(monkeypatch, risk="warning")
 
@@ -995,9 +995,7 @@ def test_preview_warning_receipt_is_bound_to_exact_scan_candidate(
         service, PreviewInterpretationCommand(scan_id=first_scan_id)
     )
 
-    second_scan_payload = _discovery_payload(
-        service, ScanSourceCommand(source_path=str(second_eeg))
-    )
+    second_scan_payload = _scan_payload(service, second_eeg)
     second_scan_id = second_scan_payload["scan_result"]["scan_id"]
     changed_challenge = _discovery_challenge(
         service,
@@ -1341,51 +1339,35 @@ def test_reload_recipe_blocks_large_label_before_candidate_materialization(
     assert diagnostics["label_carrier_count"] == 1
 
 
-def test_reload_rejects_oversized_recipe_before_json_loader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recipe_path = tmp_path / "oversized-recipe.json"
-    recipe_path.write_text("{}", encoding="utf-8")
-    with recipe_path.open("ab") as handle:
-        handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 1)
-    service = _service()
-
-    def _must_not_load_recipe(_path: str) -> Any:
-        pytest.fail("oversized recipe reached the full JSON loader")
-
-    monkeypatch.setattr(service_module, "parse_import_recipe", _must_not_load_recipe)
-
-    with pytest.raises(PreconditionError) as raised:
-        _reload(service, recipe_path)
-
-    diagnostics = raised.value.diagnostics["recipe_input"]
-    assert diagnostics["risk_level"] == "blocking"
-    assert diagnostics["file_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES + 1
-    assert diagnostics["max_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES
-    assert "smaller recipe" in raised.value.message.lower()
-    assert service.snapshot().has_scan_result is False
-
-
-def test_reload_admits_recipe_before_json_loader(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize(
+    "oversized", [True, False], ids=["size-limit", "resource-limit"]
+)
+def test_reload_admits_recipe_before_json_loader(tmp_path, monkeypatch, oversized):
     recipe_path = tmp_path / "recipe.json"
     recipe_path.write_text("{}", encoding="utf-8")
+    if oversized:
+        with recipe_path.open("ab") as handle:
+            handle.truncate(service_module.IMPORT_RECIPE_MAX_BYTES + 1)
+    else:
+        scopes = _record_preflight_scopes(monkeypatch, "blocking")
+
+    parser = Mock(
+        side_effect=pytest.fail.Exception("recipe JSON loaded before admission")
+    )
+    monkeypatch.setattr(service_module, "parse_import_recipe", parser)
     service = _service()
-    scopes = _record_preflight_scopes(monkeypatch, "blocking")
-
-    def _must_not_load_recipe(_path: str) -> Any:
-        pytest.fail("recipe JSON loaded before its resource admission")
-
-    monkeypatch.setattr(service_module, "parse_import_recipe", _must_not_load_recipe)
-
-    with pytest.raises(PreconditionError):
+    with pytest.raises(PreconditionError) as raised:
         _reload(service, recipe_path)
-
-    assert scopes == [(str(recipe_path.resolve()),)]
+    parser.assert_not_called()
     assert service.snapshot().has_scan_result is False
+    if oversized:
+        diagnostics = raised.value.diagnostics["recipe_input"]
+        assert diagnostics["risk_level"] == "blocking"
+        assert diagnostics["file_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES + 1
+        assert diagnostics["max_bytes"] == service_module.IMPORT_RECIPE_MAX_BYTES
+        assert "smaller recipe" in raised.value.message.lower()
+    else:
+        assert scopes == [(str(recipe_path.resolve()),)]
 
 
 def test_reload_includes_bounded_recipe_file_in_resource_admission(

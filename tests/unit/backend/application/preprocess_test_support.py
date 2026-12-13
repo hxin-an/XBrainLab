@@ -22,13 +22,14 @@ def _minimal_raw(
     *,
     sfreq: float = 100.0,
     duration_seconds: float = 5.0,
+    channel_names: tuple[str, ...] = ("Cz",),
 ) -> Raw:
     sample_count = max(1, round(sfreq * duration_seconds))
     return Raw(
         str(filepath),
         mne.io.RawArray(
-            np.zeros((1, sample_count)),
-            mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg"),
+            np.zeros((len(channel_names), sample_count)),
+            mne.create_info(list(channel_names), sfreq=sfreq, ch_types="eeg"),
             verbose="ERROR",
         ),
     )

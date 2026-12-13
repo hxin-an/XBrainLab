@@ -88,7 +88,7 @@ def test_synchronous_train_command_allows_stop_command_to_reach_active_worker() 
     train_thread.start()
     assert plan.started.wait(timeout=THREAD_WATCHDOG_SECONDS)
     stop_thread.start()
-    stop_reached_worker = plan._interrupt.wait(timeout=0.25)
+    stop_reached_worker = plan.interrupt_requested.wait(timeout=0.25)
     if not stop_reached_worker:
         # Release only this test's worker so a red assertion cannot leak a thread.
         plan.set_interrupt()
@@ -164,33 +164,6 @@ def test_train_command_requires_confirmation_before_long_running_start():
     service.training.start_training.assert_called_once()
 
 
-class _SynchronousFailingTrainingPlan(TrainingPlanHolder):
-    """Real Trainer-compatible plan that publishes one terminal failure."""
-
-    def __init__(self, message: str) -> None:
-        self.error: str | None = None
-        self._message = message
-        self._tracker: Any | None = None
-
-    def bind_state_tracker(self, tracker: Any) -> None:
-        self._tracker = tracker
-
-    def get_name(self) -> str:
-        return "Failing plan"
-
-    def get_plans(self) -> list[Any]:
-        return []
-
-    def train(self) -> None:
-        self.error = self._message
-
-    def set_interrupt(self) -> None:
-        return None
-
-    def clear_interrupt(self) -> None:
-        return None
-
-
 @pytest.mark.parametrize(
     ("failure_message", "is_oom"),
     [
@@ -204,17 +177,13 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
 ) -> None:
     service = _configured_training_service()
 
-    def install_failing_plan(
-        *,
-        force_update: bool = False,
-        append: bool = False,
-    ) -> None:
-        del force_update, append
-        service.study.training_manager.trainer = Trainer(
-            [cast(TrainingPlanHolder, _SynchronousFailingTrainingPlan(failure_message))]
-        )
+    plan = _SlowCancellationPlan()
 
-    service.study.generate_plan = install_failing_plan  # type: ignore[method-assign]
+    def fail():
+        plan.error = failure_message
+
+    plan.train = fail
+    _use_trainer_for_plan_generation(service, Trainer([plan]))
 
     result = _train_synchronously(service)
 
@@ -226,64 +195,6 @@ def test_synchronous_train_command_returns_failed_result_for_plan_failure(
     assert result.diagnostics["training_failed"] is True
     assert result.diagnostics["cuda_oom"] is is_oom
     assert result.state.training.progress_message == f"Error: {failure_message}"
-
-
-def test_synchronous_training_failure_waits_for_exact_terminal_handoff(
-    monkeypatch,
-) -> None:
-    """Worker failure is not returned until its monitor publication is terminal."""
-    service = _configured_training_service()
-    failure_message = "training data loader failed"
-    plan = _SynchronousFailingTrainingPlan(failure_message)
-    trainer = Trainer([cast(TrainingPlanHolder, plan)])
-    plan_started = Event()
-    release_plan = Event()
-    monitor_waiting = Event()
-    release_monitor_poll = Event()
-    results: list[CommandResult] = []
-
-    def controlled_monitor_wait(_timeout: float | None = None) -> bool:
-        monitor_waiting.set()
-        assert release_monitor_poll.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return False
-
-    def blocking_failure() -> None:
-        plan_started.set()
-        assert release_plan.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        plan.error = failure_message
-
-    plan.train = blocking_failure  # type: ignore[method-assign]
-    _use_trainer_for_plan_generation(service, trainer)
-    training_state = cast(Any, service.training)
-    monkeypatch.setattr(
-        training_state._shutdown_event,
-        "wait",
-        controlled_monitor_wait,
-    )
-    train_thread = Thread(
-        target=lambda: results.append(_train_synchronously(service)),
-        name="synchronous-failing-train",
-    )
-
-    train_thread.start()
-    assert plan_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert monitor_waiting.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    release_plan.set()
-    worker = trainer.job_thread
-    assert worker is not None
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-    assert not worker.is_alive()
-    returned_before_terminal_handoff = not train_thread.is_alive()
-
-    release_monitor_poll.set()
-    train_thread.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert returned_before_terminal_handoff is False
-    assert not train_thread.is_alive()
-    assert len(results) == 1
-    assert results[0].failed is True
-    assert results[0].error_type is ErrorType.TRAINING
-    assert results[0].message == failure_message
 
 
 def test_train_restart_cleanup_waits_before_command_lock_and_fails_recoverably(
@@ -323,36 +234,37 @@ def test_train_restart_cleanup_waits_before_command_lock_and_fails_recoverably(
 
 def test_wait_for_background_tasks_waits_for_saliency_job() -> None:
     service = ApplicationService(Study())
-    call_order: list[str] = []
-    service.training.wait_for_terminal_notification = MagicMock(
-        side_effect=lambda generation=None, timeout=None: (
-            call_order.append(f"monitor_terminal:{generation}") or True
-        ),
+    call_order = []
+    timeouts = []
+
+    def record(stage):
+        def wait(timeout=None):
+            call_order.append(stage)
+            timeouts.append(timeout)
+            return True
+
+        return wait
+
+    def monitor(generation=None, timeout=None):
+        return record(f"monitor_terminal:{generation}")(timeout)
+
+    service.training.wait_for_terminal_notification = monitor
+    service.publication_lifecycle.publish_training_terminal_state = record(
+        "terminal_reconcile"
     )
-    service.publication_lifecycle.publish_training_terminal_state = MagicMock(
-        side_effect=lambda: call_order.append("terminal_reconcile") or True,
+    service.training_publications.wait_for_training_delivery = record(
+        "training_terminal"
     )
-    service.training_publications.wait_for_training_delivery = MagicMock(
-        side_effect=lambda timeout=None: call_order.append("training_terminal") or True,
-    )
-    service.training_runtime.wait_for_saliency_job = MagicMock(
-        side_effect=lambda timeout=None: call_order.append("saliency") or True,
-    )
-    service.training_runtime.wait_for_saliency_delivery = MagicMock(
-        side_effect=lambda timeout=None: call_order.append("manager_terminal") or True,
-    )
-    service.training_publications.wait_for_saliency_delivery = MagicMock(
-        side_effect=lambda timeout=None: call_order.append("saliency_terminal") or True,
+    service.training_runtime.wait_for_saliency_job = record("saliency")
+    service.training_runtime.wait_for_saliency_delivery = record("manager_terminal")
+    service.training_publications.wait_for_saliency_delivery = record(
+        "saliency_terminal"
     )
 
     assert (
-        service.wait_for_background_tasks(
-            timeout=1.0,
-            training_handoff_generation=23,
-        )
+        service.wait_for_background_tasks(timeout=1.0, training_handoff_generation=23)
         is True
     )
-
     assert call_order == [
         "monitor_terminal:23",
         "terminal_reconcile",
@@ -361,24 +273,8 @@ def test_wait_for_background_tasks_waits_for_saliency_job() -> None:
         "manager_terminal",
         "saliency_terminal",
     ]
-    monitor_terminal_timeout = (
-        service.training.wait_for_terminal_notification.call_args.kwargs["timeout"]
-    )
-    training_terminal_timeout = (
-        service.training_publications.wait_for_training_delivery.call_args.kwargs[
-            "timeout"
-        ]
-    )
-    saliency_timeout = service.training_runtime.wait_for_saliency_job.call_args.kwargs[
-        "timeout"
-    ]
-    assert (
-        0.0
-        <= saliency_timeout
-        <= training_terminal_timeout
-        <= monitor_terminal_timeout
-        <= 1.0
-    )
+    monitor_timeout, _, training_timeout, saliency_timeout, *_ = timeouts
+    assert 0.0 <= saliency_timeout <= training_timeout <= monitor_timeout <= 1.0
 
 
 @pytest.mark.parametrize("recovered", [False, True])
@@ -396,10 +292,22 @@ def test_background_wait_requires_terminal_reconciliation_after_empty_ledger(
     assert reconcile.call_count == 2
 
 
-def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) -> None:
+@pytest.mark.parametrize("failed", [False, True], ids=["success", "plan-failure"])
+def test_synchronous_train_waits_for_real_monitor_terminal_handoff(
+    monkeypatch, failed
+) -> None:
     """Worker exit alone is not completion until monitor callbacks have returned."""
     service = _configured_training_service()
     plan = _SlowCancellationPlan()
+    failure_message = "training data loader failed"
+    if failed:
+        train = plan.train
+
+        def fail_after_release():
+            train()
+            plan.error = failure_message
+
+        monkeypatch.setattr(plan, "train", fail_after_release)
     trainer = Trainer([cast(TrainingPlanHolder, plan)])
     monitor_waiting = Event()
     release_monitor_poll = Event()
@@ -435,6 +343,7 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) 
     worker = trainer.job_thread
     assert worker is not None
     worker.join(timeout=THREAD_WATCHDOG_SECONDS)
+    assert not worker.is_alive()
     returned_before_terminal_handoff = not train_thread.is_alive()
     release_monitor_poll.set()
     train_thread.join(timeout=THREAD_WATCHDOG_SECONDS)
@@ -443,6 +352,11 @@ def test_synchronous_train_waits_for_real_monitor_terminal_handoff(monkeypatch) 
     assert not train_thread.is_alive()
     assert failures == []
     assert len(results) == 1
+    if failed:
+        assert results[0].failed is True
+        assert results[0].error_type is ErrorType.TRAINING
+        assert results[0].message == failure_message
+        return
     assert results[0].ok is True
     assert isinstance(results[0].diagnostics["training_handoff_generation"], int)
     assert len(terminal_events) == 1
@@ -463,85 +377,47 @@ def test_parallel_services_keep_synchronous_training_handoffs_isolated() -> None
         "second": [],
     }
 
-    def started_result(generation: int, identity: str) -> CommandResult:
-        return CommandResult.success_result(
+    def command_thread(service, owner, run, generation):
+        evidence = {
+            "training_handoff_generation": generation,
+            "training_trainer_identity": f"trainer-{run}",
+        }
+        started = CommandResult.success_result(
             command_name=CommandName.TRAIN.value,
             message="Training started.",
             state=state,
             changed_state=ChangedState(training_changed=True),
-            diagnostics={
-                "synchronous_completion_deferred": True,
-                "training_handoff_generation": generation,
-                "training_trainer_identity": identity,
-            },
+            diagnostics={"synchronous_completion_deferred": True, **evidence},
         )
 
-    def complete_first(started: CommandResult) -> CommandResult:
-        assert started.diagnostics["training_handoff_generation"] == 41
-        assert started.diagnostics["training_trainer_identity"] == "trainer-A"
-        assert study._synchronous_training_lifecycle_lock.locked() is False
-        first_waiting.set()
-        assert release_first.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return replace(
-            started,
-            message="Training A completed.",
-            diagnostics={
-                "training_handoff_generation": 41,
-                "training_trainer_identity": "trainer-A",
-            },
-        )
+        def complete(result):
+            assert result.diagnostics["training_handoff_generation"] == generation
+            assert result.diagnostics["training_trainer_identity"] == f"trainer-{run}"
+            assert study._synchronous_training_lifecycle_lock.locked() is False
+            if owner == "first":
+                first_waiting.set()
+                assert release_first.wait(timeout=THREAD_WATCHDOG_SECONDS)
+            else:
+                second_completed.set()
+            return replace(
+                result, message=f"Training {run} completed.", diagnostics=evidence
+            )
 
-    def complete_second(started: CommandResult) -> CommandResult:
-        assert started.diagnostics["training_handoff_generation"] == 42
-        assert started.diagnostics["training_trainer_identity"] == "trainer-B"
-        assert study._synchronous_training_lifecycle_lock.locked() is False
-        second_completed.set()
-        return replace(
-            started,
-            message="Training B completed.",
-            diagnostics={
-                "training_handoff_generation": 42,
-                "training_trainer_identity": "trainer-B",
-            },
-        )
-
-    def background_wait(owner: str):
-        def wait(
-            timeout: float | None = None,
-            *,
-            training_handoff_generation: int | None = None,
-        ) -> bool:
+        def wait(timeout=None, *, training_handoff_generation=None):
             assert timeout is not None and timeout > 0
             waited_generations[owner].append(training_handoff_generation)
             return True
 
-        return wait
+        def execute():
+            results[owner] = service.execute(TrainCommand(interactive=False))
 
-    first_service._execute_serialized = MagicMock(  # type: ignore[method-assign]
-        return_value=started_result(41, "trainer-A")
-    )
-    second_service._execute_serialized = MagicMock(  # type: ignore[method-assign]
-        return_value=started_result(42, "trainer-B")
-    )
-    first_service.synchronous_training_lifecycle.complete_deferred = complete_first  # type: ignore[method-assign]
-    second_service.synchronous_training_lifecycle.complete_deferred = complete_second  # type: ignore[method-assign]
-    first_service.wait_for_background_tasks = background_wait("first")  # type: ignore[method-assign]
-    second_service.wait_for_background_tasks = background_wait("second")  # type: ignore[method-assign]
+        service._execute_serialized = MagicMock(return_value=started)
+        service.synchronous_training_lifecycle.complete_deferred = complete
+        service.wait_for_background_tasks = wait
+        return Thread(target=execute, name=f"{owner}-synchronous-train")
 
-    first = Thread(
-        target=lambda: results.__setitem__(
-            "first",
-            first_service.execute(TrainCommand(interactive=False)),
-        ),
-        name="first-synchronous-train",
-    )
-    second = Thread(
-        target=lambda: results.__setitem__(
-            "second",
-            second_service.execute(TrainCommand(interactive=False)),
-        ),
-        name="second-synchronous-train",
-    )
+    first = command_thread(first_service, "first", "A", 41)
+    second = command_thread(second_service, "second", "B", 42)
     first.start()
     assert first_waiting.wait(timeout=THREAD_WATCHDOG_SECONDS)
     second.start()

@@ -410,26 +410,19 @@ def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
     publisher = _publisher_for_holders((holder,), montage_provider=lambda: montage)
     identity = SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
 
-    map_render = publisher.publish(
-        SaliencyRenderRequest(
-            publication_generation=4,
-            run=identity,
-            method="Gradient",
-            view="channel_time",
+    def render(view):
+        return publisher.publish(
+            SaliencyRenderRequest(
+                publication_generation=4, run=identity, method="Gradient", view=view
+            )
         )
-    )
+
+    map_render = render("channel_time")
     assert map_render.data.channel_names == ("C3", "C4", "Cz", "EOG")
     assert map_render.data.channel_positions == ()
     assert map_render.data.saliency_by_class[0].shape == (1, 4, 4)
     with pytest.raises(PreconditionError, match="compatible electrode positions"):
-        publisher.publish(
-            SaliencyRenderRequest(
-                publication_generation=4,
-                run=identity,
-                method="Gradient",
-                view="topographic_map",
-            )
-        )
+        render("topographic_map")
 
     montage.channel_names = ("C3", "C4", "Cz", "EOG")
     montage.positions_m = (
@@ -438,101 +431,50 @@ def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
         (0.0, 0.04, 0.09),
         (0.0, -0.04, 0.1),
     )
-    topographic_render = publisher.publish(
-        SaliencyRenderRequest(
-            publication_generation=4,
-            run=identity,
-            method="Gradient",
-            view="topographic_map",
-        )
-    )
+    topographic_render = render("topographic_map")
     assert topographic_render.data.channel_names == ("C3", "C4", "Cz", "EOG")
     assert topographic_render.data.channel_positions == montage.positions_m
     assert topographic_render.data.saliency_by_class[0].shape == (1, 4, 4)
 
 
-@pytest.mark.parametrize(
-    "positions",
-    [
-        (
-            (-0.04, -0.04, 0.0),
-            (0.04, -0.04, 0.0),
-            (-0.04, 0.04, 0.0),
-            (0.04, 0.04, 0.0),
-        ),
-        (
-            (-0.04, 0.0, 0.0),
-            (-0.01, 0.0, 0.0),
-            (0.01, 0.0, 0.0),
-            (0.04, 0.0, 0.0),
-        ),
-    ],
-    ids=("planar", "degenerate"),
+PLANAR = (
+    (-0.04, -0.04, 0.0),
+    (0.04, -0.04, 0.0),
+    (-0.04, 0.04, 0.0),
+    (0.04, 0.04, 0.0),
 )
-def test_direct_render_query_blocks_non_3d_manual_geometry(
-    positions: tuple[tuple[float, float, float], ...],
-) -> None:
+COLLINEAR = ((-0.04, 0.0, 0.0), (-0.01, 0.0, 0.0), (0.01, 0.0, 0.0), (0.04, 0.0, 0.0))
+SPATIAL = ((0.0, 0.0, 0.0), (0.04, 0.0, 0.0), (0.0, 0.04, 0.0), (0.0, 0.0, 0.04))
+
+
+@pytest.mark.parametrize(
+    ("positions", "view", "accepted"),
+    [
+        (PLANAR, "topographic_map", True),
+        (PLANAR, "three_dimensional", False),
+        (COLLINEAR, "three_dimensional", False),
+        (SPATIAL, "three_dimensional", True),
+    ],
+    ids=["planar-map", "planar-3d", "degenerate-3d", "spatial-3d"],
+)
+def test_manual_geometry_must_support_selected_view(positions, view, accepted):
     publisher, identity = _manual_geometry_publisher(positions)
-
+    request = SaliencyRenderRequest(
+        publication_generation=4, run=identity, method="Gradient", view=view
+    )
+    if accepted:
+        assert publisher.publish(request).data.channel_positions == positions
+        return
     with pytest.raises(PreconditionError) as exc_info:
-        publisher.publish(
-            SaliencyRenderRequest(
-                publication_generation=4,
-                run=identity,
-                method="Gradient",
-                view="three_dimensional",
-            )
-        )
-
-    assert str(exc_info.value) == (
-        "The selected visualization requires compatible electrode positions."
+        publisher.publish(request)
+    assert (
+        str(exc_info.value)
+        == "The selected visualization requires compatible electrode positions."
     )
     assert exc_info.value.diagnostics == {
         "retryable": True,
         "view": "three_dimensional",
     }
-
-
-def test_direct_render_query_allows_valid_2d_manual_geometry() -> None:
-    positions = (
-        (-0.04, -0.04, 0.0),
-        (0.04, -0.04, 0.0),
-        (-0.04, 0.04, 0.0),
-        (0.04, 0.04, 0.0),
-    )
-    publisher, identity = _manual_geometry_publisher(positions)
-
-    render = publisher.publish(
-        SaliencyRenderRequest(
-            publication_generation=4,
-            run=identity,
-            method="Gradient",
-            view="topographic_map",
-        )
-    )
-
-    assert render.data.channel_positions == positions
-
-
-def test_direct_render_query_allows_true_3d_manual_geometry() -> None:
-    positions = (
-        (0.0, 0.0, 0.0),
-        (0.04, 0.0, 0.0),
-        (0.0, 0.04, 0.0),
-        (0.0, 0.0, 0.04),
-    )
-    publisher, identity = _manual_geometry_publisher(positions)
-
-    render = publisher.publish(
-        SaliencyRenderRequest(
-            publication_generation=4,
-            run=identity,
-            method="Gradient",
-            view="three_dimensional",
-        )
-    )
-
-    assert render.data.channel_positions == positions
 
 
 def test_cross_fold_choices_reject_distinct_subject_cohorts() -> None:

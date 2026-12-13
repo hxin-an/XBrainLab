@@ -142,100 +142,48 @@ def test_training_fingerprint_never_materializes_array_bytes_and_is_bounded() ->
 
 
 @pytest.mark.parametrize(
-    "mutation",
+    "change",
     [
-        pytest.param(
-            lambda dataset: dataset.epoch_data.labels.mutate(0, 99),
-            id="label-content",
-        ),
-        pytest.param(
-            lambda dataset: dataset.train_mask.mutate(0, True),
-            id="train-mask-content",
-        ),
-        pytest.param(
-            lambda dataset: dataset.val_mask.mutate(0, True),
-            id="validation-mask-content",
-        ),
-        pytest.param(
-            lambda dataset: dataset.test_mask.mutate(0, True),
-            id="test-mask-content",
-        ),
-        pytest.param(
-            lambda dataset: setattr(
-                dataset.epoch_data.labels,
-                "shape",
-                (dataset.epoch_data.labels.shape[0] + 1,),
-            ),
-            id="shape",
-        ),
-        pytest.param(
-            lambda dataset: setattr(
-                dataset.epoch_data.labels,
-                "dtype",
-                "int32",
-            ),
-            id="dtype",
-        ),
-        pytest.param(
-            lambda dataset: setattr(
-                dataset.epoch_data.labels,
-                "size",
-                dataset.epoch_data.labels.size + 1,
-            ),
-            id="count",
-        ),
+        "labels",
+        "train_mask",
+        "val_mask",
+        "test_mask",
+        "shape",
+        "dtype",
+        "size",
+        "unsampled-revision",
+        "dataset-revision",
     ],
 )
-def test_training_fingerprint_invalidates_after_training_scope_mutation(
-    mutation,
-) -> None:
+def test_changed_training_scope_invalidates_fingerprint_and_warning_receipt(change):
     context, dataset = _context()
     before = _fingerprint(context)
-
-    mutation(dataset)
-
-    assert _fingerprint(context) != before
-
-
-def test_training_fingerprint_revision_catches_unsampled_tracked_mutation() -> None:
-    context, dataset = _context()
-    before = _fingerprint(context)
-
-    dataset.train_mask.mutate(123_456_789, True, tracked=True)
-
-    assert _fingerprint(context) != before
-
-
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        pytest.param(
-            lambda dataset: dataset.epoch_data.labels.mutate(0, 99),
-            id="labels",
-        ),
-        pytest.param(
-            lambda dataset: dataset.train_mask.mutate(0, True),
-            id="split-mask",
-        ),
-        pytest.param(
-            lambda dataset: setattr(
-                dataset,
-                "_resource_fingerprint_revision",
-                dataset._resource_fingerprint_revision + 1,
-            ),
-            id="dataset-revision",
-        ),
-    ],
-)
-def test_changed_training_scope_cannot_reuse_warning_receipt(mutate) -> None:
-    context, dataset = _context()
     authority = receipt_module.TrainingResourceReceiptAuthority()
     initial = authority.annotate(TrainCommand(), context, _warning_preflight())
     with pytest.raises(ResourceConfirmationRequiredError) as issued:
         authority.authorize(TrainCommand(), initial)
     old_challenge = issued.value.diagnostics["resource_preflight"]
 
-    mutate(dataset)
+    labels = dataset.epoch_data.labels
+    if change == "labels":
+        labels.mutate(0, 99)
+    elif change.endswith("_mask"):
+        getattr(dataset, change).mutate(0, True)
+    elif change == "unsampled-revision":
+        dataset.train_mask.mutate(123_456_789, True, tracked=True)
+    elif change == "dataset-revision":
+        dataset._resource_fingerprint_revision += 1
+    else:
+        setattr(
+            labels,
+            change,
+            {
+                "shape": (labels.shape[0] + 1,),
+                "dtype": "int32",
+                "size": labels.size + 1,
+            }[change],
+        )
+    assert _fingerprint(context) != before
     confirmed = TrainCommand(
         resource_preflight_confirmed=True,
         resource_preflight_token=old_challenge["confirmation_token"],

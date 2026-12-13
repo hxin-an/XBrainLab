@@ -368,7 +368,7 @@ def _epoch_ready_state_with_missing_import_defaults() -> ApplicationStateSnapsho
     )
 
 
-def test_saved_split_projection_advances_without_claiming_a_generated_dataset() -> None:
+def test_deferred_split_projection_advances_from_configuration_to_training() -> None:
     base = _epoch_ready_state_with_missing_import_defaults()
     state = replace(
         base,
@@ -388,16 +388,8 @@ def test_saved_split_projection_advances_without_claiming_a_generated_dataset() 
         "training starts.",
     )
 
-
-def test_configured_saved_split_projects_train_with_deferred_dataset_evidence() -> None:
-    base = _epoch_ready_state_with_missing_import_defaults()
     state = replace(
-        base,
-        dataset=DatasetStateSnapshot(
-            available=False,
-            split_spec_saved=True,
-        ),
-        active_dataset=replace(base.active_dataset, has_saved_split=True),
+        state,
         training=TrainingStateSnapshot(
             has_model=True,
             has_training_option=True,
@@ -418,144 +410,59 @@ def test_configured_saved_split_projects_train_with_deferred_dataset_evidence() 
     )
 
 
-def test_concrete_multiclass_epoch_contract_supersedes_missing_import_defaults() -> (
-    None
-):
-    state = _epoch_ready_state_with_missing_import_defaults()
-
-    capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
-    projection = _projection(state)
-
-    assert capability.enabled is True
-    assert capability.reasons == []
-    assert projection.recommended_command == "configure_dataset_split"
-    assert projection.blocked_command is None
-    assert projection.decision_fields == ("split_strategy", "training_mode")
-
-
-def test_epoch_override_uses_typed_blocker_code_not_display_text() -> None:
-    state = _epoch_ready_state_with_missing_import_defaults()
-    state = replace(
-        state,
-        interpretation=replace(
-            state.interpretation,
-            epoch_handoff={
-                **state.interpretation.epoch_handoff,
-                "supervised_blockers": ["Import did not provide default class labels."],
-            },
-        ),
-    )
-
-    capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
-
-    assert capability.enabled is True
-    assert capability.reasons == []
-
-
-def test_concrete_epoch_also_supersedes_missing_reviewed_class_defaults() -> None:
-    state = _epoch_ready_state_with_missing_import_defaults()
-    state = replace(
-        state,
-        interpretation=replace(
-            state.interpretation,
-            epoch_handoff={
-                "supervised_ready": False,
-                "supervised_blocker_codes": ["missing_reviewed_target"],
-                "supervised_blockers": [
-                    "No reviewed class target is available for supervised EEG epoch "
-                    "defaults."
-                ],
-                "class_map": {},
-                "default_epoch_events": [],
-            },
-        ),
-    )
-
-    capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
-    projection = _projection(state)
-
-    assert capability.enabled is True
-    assert projection.recommended_command == "configure_dataset_split"
+_NO_DEFAULTS = "No class labels are available for supervised EEG epoch defaults."
+_NO_EPOCH = "Create EEG epochs before building the training dataset."
+_INVALID_CLASSES = "EEG epoch class-label mapping is incomplete or invalid."
 
 
 @pytest.mark.parametrize(
-    "blocker_code",
-    ["labels_not_applied", "future_policy_blocker"],
+    ("code", "message", "allowed"),
+    [
+        ("missing_class_labels", _NO_DEFAULTS, True),
+        ("missing_class_labels", "Import did not provide default class labels.", True),
+        (
+            "missing_reviewed_target",
+            "No reviewed class target is available for supervised EEG epoch defaults.",
+            True,
+        ),
+        ("labels_not_applied", _NO_DEFAULTS, False),
+        ("future_policy_blocker", _NO_DEFAULTS, False),
+        (None, _NO_DEFAULTS, False),
+        (None, "External event values remain unresolved: unknown.", False),
+    ],
+    ids=[
+        "no-defaults",
+        "changed-description",
+        "no-reviewed-target",
+        "unapplied",
+        "future",
+        "legacy",
+        "unresolved-values",
+    ],
 )
-def test_concrete_epoch_does_not_override_other_typed_blockers(
-    blocker_code: str,
-) -> None:
+def test_concrete_epoch_overrides_only_typed_missing_defaults(code, message, allowed):
     state = _epoch_ready_state_with_missing_import_defaults()
+    handoff = {**state.interpretation.epoch_handoff, "supervised_blockers": [message]}
+    if code is None:
+        del handoff["supervised_blocker_codes"]
+    else:
+        handoff["supervised_blocker_codes"] = [code]
     state = replace(
-        state,
-        interpretation=replace(
-            state.interpretation,
-            epoch_handoff={
-                **state.interpretation.epoch_handoff,
-                "supervised_blocker_codes": [blocker_code],
-                # Deliberately reuse old display text: policy must trust the code.
-                "supervised_blockers": [
-                    "No class labels are available for supervised EEG epoch defaults."
-                ],
-            },
-        ),
+        state, interpretation=replace(state.interpretation, epoch_handoff=handoff)
     )
-
-    capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
-
-    assert capability.enabled is False
-    assert capability.reasons == [
-        "No class labels are available for supervised EEG epoch defaults."
-    ]
-
-
-def test_legacy_handoff_without_typed_codes_remains_readable_and_fail_closed() -> None:
-    state = _epoch_ready_state_with_missing_import_defaults()
-    legacy_handoff = dict(state.interpretation.epoch_handoff)
-    legacy_handoff.pop("supervised_blocker_codes")
-    state = replace(
-        state,
-        interpretation=replace(
-            state.interpretation,
-            epoch_handoff=legacy_handoff,
-        ),
-    )
-
-    capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
-
-    assert capability.enabled is False
-    assert capability.reasons == [
-        "No class labels are available for supervised EEG epoch defaults."
-    ]
-
-
-def test_concrete_epoch_does_not_hide_unresolved_external_label_mapping() -> None:
-    state = _epoch_ready_state_with_missing_import_defaults()
-    state = replace(
-        state,
-        interpretation=replace(
-            state.interpretation,
-            epoch_handoff={
-                "supervised_ready": False,
-                "supervised_blockers": [
-                    "External event values remain unresolved: unknown."
-                ],
-                "class_map": {},
-                "default_epoch_events": [],
-            },
-        ),
-    )
-
     capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
     projection = _projection(state)
-
-    assert capability.enabled is False
-    assert capability.reasons == ["External event values remain unresolved: unknown."]
-    assert projection.recommended_command is None
-    assert projection.blocked_command == "configure_dataset_split"
-    assert projection.blocked_reasons == (
-        "External event values remain unresolved: unknown.",
-    )
+    assert capability.enabled is allowed
+    if allowed:
+        assert capability.reasons == []
+        assert projection.recommended_command == "configure_dataset_split"
+        assert projection.blocked_command is None
+        assert projection.decision_fields == ("split_strategy", "training_mode")
+    else:
+        assert capability.reasons == [message]
+        assert projection.recommended_command is None
+        assert projection.blocked_command == "configure_dataset_split"
+        assert projection.blocked_reasons == (message,)
 
 
 def test_import_default_blockers_remain_before_epoch_creation() -> None:
@@ -578,76 +485,51 @@ def test_import_default_blockers_remain_before_epoch_creation() -> None:
     assert projection.recommended_command == "create_epoch"
 
 
-def test_invalid_epoch_contract_remains_fail_closed_with_exact_reason() -> None:
-    base = _epoch_ready_state_with_missing_import_defaults()
-    invalid_epochs = (
+@pytest.mark.parametrize(
+    ("changes", "reasons"),
+    [
+        ({"epoch_count": 0}, [_NO_EPOCH, _NO_DEFAULTS]),
+        ({"available": False}, [_NO_EPOCH, _NO_DEFAULTS]),
+        ({"exists": False}, [_NO_EPOCH, _NO_DEFAULTS]),
+        ({"event_names": [], "event_ids": None}, [_INVALID_CLASSES]),
         (
-            replace(base.epoch, epoch_count=0),
-            [
-                "Create EEG epochs before building the training dataset.",
-                "No class labels are available for supervised EEG epoch defaults.",
-            ],
-        ),
-        (
-            replace(base.epoch, available=False),
-            [
-                "Create EEG epochs before building the training dataset.",
-                "No class labels are available for supervised EEG epoch defaults.",
-            ],
-        ),
-        (
-            replace(base.epoch, exists=False),
-            [
-                "Create EEG epochs before building the training dataset.",
-                "No class labels are available for supervised EEG epoch defaults.",
-            ],
-        ),
-        (
-            replace(base.epoch, event_names=[], event_ids=None),
-            ["EEG epoch class-label mapping is incomplete or invalid."],
-        ),
-        (
-            replace(base.epoch, event_names=["left"], event_ids={"left": 0}),
+            {"event_names": ["left"], "event_ids": {"left": 0}},
             [insufficient_usable_classes_message(["left"])],
         ),
         (
-            replace(
-                base.epoch,
-                event_names=["", "right"],
-                event_ids={"": 0, "right": 1},
-            ),
+            {"event_names": ["", "right"], "event_ids": {"": 0, "right": 1}},
             [insufficient_usable_classes_message(["right"])],
         ),
         (
-            replace(
-                base.epoch,
-                event_names=["left", "right"],
-                event_ids={"left": 0, "right": 0},
-            ),
-            ["EEG epoch class-label mapping is incomplete or invalid."],
+            {"event_names": ["left", "right"], "event_ids": {"left": 0, "right": 0}},
+            [_INVALID_CLASSES],
         ),
         (
-            replace(
-                base.epoch,
-                event_names=["left", "right"],
-                event_ids={"left": 0, "other": 1},
-            ),
-            ["EEG epoch class-label mapping is incomplete or invalid."],
+            {"event_names": ["left", "right"], "event_ids": {"left": 0, "other": 1}},
+            [_INVALID_CLASSES],
         ),
-    )
-
-    for epoch, expected_reasons in invalid_epochs:
-        state = replace(base, epoch=epoch)
-        capability = build_capability_policy(state).get(
-            CommandName.CONFIGURE_DATASET_SPLIT
-        )
-        projection = _projection(state)
-
-        assert capability.enabled is False
-        assert capability.reasons == expected_reasons
-        assert projection.recommended_command is None
-        assert projection.blocked_command == "configure_dataset_split"
-        assert projection.blocked_reasons == tuple(capability.reasons)
+    ],
+    ids=[
+        "empty",
+        "unavailable",
+        "absent",
+        "unmapped",
+        "single",
+        "blank",
+        "duplicate",
+        "mismatch",
+    ],
+)
+def test_invalid_epoch_contract_remains_fail_closed_with_exact_reason(changes, reasons):
+    base = _epoch_ready_state_with_missing_import_defaults()
+    state = replace(base, epoch=replace(base.epoch, **changes))
+    capability = build_capability_policy(state).get(CommandName.CONFIGURE_DATASET_SPLIT)
+    projection = _projection(state)
+    assert capability.enabled is False
+    assert capability.reasons == reasons
+    assert projection.recommended_command is None
+    assert projection.blocked_command == "configure_dataset_split"
+    assert projection.blocked_reasons == tuple(reasons)
 
 
 def test_zero_epoch_payload_cannot_configure_dataset_split_without_import_blocker() -> (

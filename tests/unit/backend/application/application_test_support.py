@@ -17,7 +17,10 @@ from tests.unit.backend.application.preprocess_test_support import (
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandResult,
+    PreviewInterpretationCommand,
     SaveDatasetSplitCommand,
+    ScanSourceCommand,
+    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
 from XBrainLab.backend.dataset.recording import Raw
@@ -55,6 +58,19 @@ def _paused_command(
         release.set()
         worker.join(timeout=THREAD_WATCHDOG_SECONDS)
         assert not worker.is_alive()
+
+
+def _review_rest_recording(service: ApplicationService, eeg: Path, subject="subject01"):
+    assert service.execute(ScanSourceCommand(source_path=str(eeg.parent))).ok
+    metadata = {"subject": subject, "session": "session-01", "task": "rest", "run": "1"}
+    assert service.execute(
+        PreviewInterpretationCommand(
+            choices={"metadata_overrides": {eeg.name: metadata}}
+        )
+    ).ok
+    result = service.execute(ValidateInterpretationCommand())
+    assert result.ok
+    return result
 
 
 def _use_test_raw_factory(
@@ -196,32 +212,15 @@ class _SlowCancellationPlan(TrainingPlanHolder):
         self.interrupt_requested.clear()
 
 
-class _RecoveryBlockingPlan(TrainingPlanHolder):
-    """Minimal real Trainer plan that exits only after StopTraining interrupts it."""
+class _RecoveryBlockingPlan(_SlowCancellationPlan):
+    """Only a stop request releases this plan."""
 
-    def __init__(self) -> None:
-        self.started = Event()
-        self._interrupt = Event()
-        self.tracker = None
+    def __init__(self):
+        super().__init__()
+        self.release = self.interrupt_requested
 
-    def bind_state_tracker(self, tracker) -> None:
-        self.tracker = tracker
-
-    def get_name(self) -> str:
+    def get_name(self):
         return "Blocking plan"
-
-    def get_plans(self) -> list[Any]:
-        return []
-
-    def train(self) -> None:
-        self.started.set()
-        self._interrupt.wait(timeout=THREAD_WATCHDOG_SECONDS)
-
-    def set_interrupt(self) -> None:
-        self._interrupt.set()
-
-    def clear_interrupt(self) -> None:
-        self._interrupt.clear()
 
 
 def _raw_mock():

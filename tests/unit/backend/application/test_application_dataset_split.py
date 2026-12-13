@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock
 
@@ -11,8 +11,8 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     _positive_epoch_data,
-    _raw_mock,
 )
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application import (
     ApplicationService,
     ClearDatasetsCommand,
@@ -28,53 +28,61 @@ from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
 
 
-def test_configure_dataset_split_save_preserves_existing_dataset_without_confirmation():
+def _split_service(*, recording=False):
     service = ApplicationService(Study())
-    raw = _raw_mock()
-    existing_dataset = MagicMock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.study.data_manager.datasets = [existing_dataset]
+    manager = service.study.data_manager
+    if recording:
+        raw = _minimal_raw(Path("/tmp/sample.fif"), channel_names=("C3", "C4"))
+        raw.set_subject_name("S01")
+        raw.set_session_name("001")
+        manager.loaded_data_list = [raw]
+        manager.preprocessed_data_list = [raw]
+    manager.epoch_data = _positive_epoch_data()
+    return service
 
-    result = service.execute(
-        SaveDatasetSplitCommand(),
+
+def _split(service, name="replacement_split"):
+    dataset = Dataset(
+        service.study.epoch_data, DataSplittingConfig(TrainingType.IND, False, [], [])
     )
-
-    assert result.ok is True
-    assert service.study.data_manager.datasets == [existing_dataset]
-    capability = service.get_capabilities().get(CommandName.CONFIGURE_DATASET_SPLIT)
-    assert capability.enabled is True
-    assert capability.requires_confirmation is False
-    assert capability.destructive is False
+    dataset.name = name
+    dataset.train_mask[:2] = True
+    dataset.val_mask[2:4] = True
+    dataset.test_mask[4:] = True
+    return dataset
 
 
-def test_configure_dataset_split_save_is_non_destructive_with_existing_generator():
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.study.data_manager.dataset_generator = MagicMock()
+@pytest.mark.parametrize("existing", ["generator", "dataset"])
+def test_saving_split_without_confirmation_preserves_existing_inputs(existing):
+    service = _split_service(recording=True)
+    manager = service.study.data_manager
+    if existing == "dataset":
+        previous = _split(service)
+        manager.datasets = [previous]
+    else:
+        previous = MagicMock()
+        manager.dataset_generator = previous
     service.get_state()
-
     capability = service.get_capabilities().get(CommandName.CONFIGURE_DATASET_SPLIT)
-
     assert capability.enabled is True
     assert capability.requires_confirmation is False
     assert capability.destructive is False
+    assert service.execute(SaveDatasetSplitCommand()).ok is True
+    if existing == "dataset":
+        assert manager.datasets == [previous]
+        assert manager.datasets[0] is previous
+    else:
+        assert manager.dataset_generator is previous
+    assert (
+        service.get_capabilities().get(CommandName.CONFIGURE_DATASET_SPLIT)
+        == capability
+    )
 
 
 def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     monkeypatch,
 ):
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    epoch_data = _positive_epoch_data()
-    service.study.data_manager.epoch_data = epoch_data
-
+    service = _split_service(recording=True)
     old_dataset = MagicMock(name="old_dataset")
     old_dataset.get_name.return_value = "existing_split"
     old_dataset.train_mask = np.array([True, False, False])
@@ -89,12 +97,7 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     service.study.data_manager.dataset_generator = old_generator
     service.study.training_manager.trainer = old_trainer
 
-    replacement_dataset = MagicMock(name="replacement_dataset")
-    replacement_dataset.get_name.return_value = "replacement_split"
-    replacement_dataset.get_epoch_data.return_value = epoch_data
-    replacement_dataset.train_mask = np.array([True, True, False, False, False, False])
-    replacement_dataset.val_mask = np.array([False, False, True, True, False, False])
-    replacement_dataset.test_mask = np.array([False, False, False, False, True, True])
+    replacement_dataset = _split(service)
     replacement_generator = MagicMock(name="replacement_generator")
     replacement_generator.generate.return_value = [replacement_dataset]
     partial_dataset = MagicMock(name="partial_dataset")
@@ -108,14 +111,6 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
 
     service.study.get_datasets_generator = MagicMock(
         return_value=replacement_generator,
-    )
-    monkeypatch.setattr(
-        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            ok=True,
-            dataset_count=1,
-            issues=[],
-        ),
     )
     monkeypatch.setattr(
         service.study.data_manager, "set_datasets", fail_after_partial_publication
@@ -141,45 +136,37 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     assert exc_info.value.diagnostics["replacement_mode"] == "replace_existing"
 
 
-def test_configure_dataset_split_blocks_while_training_is_running():
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.study.training_manager.is_training = MagicMock(return_value=True)
-
-    result = service.execute(SaveDatasetSplitCommand())
-
-    assert result.failed is True
-    assert result.error_type == ErrorType.PRECONDITION
-    assert "Stop training before changing data splitting." in result.message
-
-
-def test_clear_datasets_blocks_while_training_is_running():
-    service = ApplicationService(Study())
-    service.study.data_manager.datasets = [MagicMock()]
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (SaveDatasetSplitCommand(), "Stop training before changing data splitting."),
+        (
+            ClearDatasetsCommand(confirmed=True),
+            "Stop training before clearing generated datasets.",
+        ),
+    ],
+)
+def test_dataset_change_blocks_while_training_is_running(command, reason):
+    if isinstance(command, SaveDatasetSplitCommand):
+        service = _split_service(recording=True)
+    else:
+        service = ApplicationService(Study())
+        service.study.data_manager.datasets = [MagicMock()]
     service.study.training_manager.is_training = MagicMock(return_value=True)
     service.training.clean_datasets = MagicMock()
-
-    result = service.execute(ClearDatasetsCommand(confirmed=True))
-
+    result = service.execute(command)
     assert result.failed is True
     assert result.error_type == ErrorType.PRECONDITION
-    assert "Stop training before clearing generated datasets." in result.message
+    assert reason in result.message
     service.training.clean_datasets.assert_not_called()
 
 
 def test_training_split_preparation_fails_for_empty_or_leaking_splits():
-    service = ApplicationService(Study())
-    epoch_data = _positive_epoch_data()
-    service.study.data_manager.epoch_data = epoch_data
-    leaking = MagicMock()
-    leaking.get_name.return_value = "bad_split"
-    leaking.train_mask = np.array([True, True, False, False, False, False])
-    leaking.val_mask = np.array([False, True, False, False, False, False])
-    leaking.test_mask = np.zeros(6, dtype=bool)
-    leaking.get_epoch_data.return_value = epoch_data
+    service = _split_service()
+    leaking = _split(service, "bad_split")
+    leaking.val_mask[:] = False
+    leaking.val_mask[1] = True
+    leaking.test_mask[:] = False
     generator = MagicMock()
     generator.generate.return_value = [leaking]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
@@ -207,16 +194,9 @@ def test_training_split_preparation_fails_for_empty_or_leaking_splits():
     )
 
 
-def test_training_split_preparation_rolls_back_stale_apply(monkeypatch):
-    service = ApplicationService(Study())
-    epoch_data = _positive_epoch_data()
-    service.study.data_manager.epoch_data = epoch_data
-    replacement_dataset = MagicMock(name="replacement_dataset")
-    replacement_dataset.get_name.return_value = "replacement_split"
-    replacement_dataset.get_epoch_data.return_value = epoch_data
-    replacement_dataset.train_mask = np.array([True, True, False, False, False, False])
-    replacement_dataset.val_mask = np.array([False, False, True, True, False, False])
-    replacement_dataset.test_mask = np.array([False, False, False, False, True, True])
+def test_training_split_preparation_rolls_back_stale_apply():
+    service = _split_service()
+    replacement_dataset = _split(service)
     replacement_trainer = Trainer([])
 
     def prepare_after_new_trainer_started():
@@ -226,14 +206,6 @@ def test_training_split_preparation_rolls_back_stale_apply(monkeypatch):
     generator = MagicMock()
     generator.generate.side_effect = prepare_after_new_trainer_started
     service.study.get_datasets_generator = MagicMock(return_value=generator)
-    monkeypatch.setattr(
-        "XBrainLab.backend.splitting.audit.audit_dataset_splits",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            ok=True,
-            dataset_count=1,
-            issues=[],
-        ),
-    )
 
     saved = service.execute(SaveDatasetSplitCommand())
 
@@ -249,43 +221,22 @@ def test_training_split_preparation_rolls_back_stale_apply(monkeypatch):
 
 
 def test_training_split_preparation_audits_custom_trial_protocol():
-    service = ApplicationService(Study())
-    epoch_data = _positive_epoch_data()
-    service.study.data_manager.epoch_data = epoch_data
-    dataset = Dataset(
-        epoch_data,
-        DataSplittingConfig(TrainingType.IND, False, [], []),
-    )
-    dataset.name = "trial_split"
-    dataset.train_mask = np.array([True, True, False, False, False, False])
-    dataset.val_mask = np.array([False, False, True, True, False, False])
-    dataset.test_mask = np.array([False, False, False, False, True, True])
+    service = _split_service()
+    dataset = _split(service, "trial_split")
     generator = MagicMock()
     generator.generate.return_value = [dataset]
     service.study.get_datasets_generator = MagicMock(return_value=generator)
+    rule = {"split_type": "By Trial", "split_unit": "Ratio", "value": "0.2"}
     saved = service.execute(
         SaveDatasetSplitCommand(
             split_config={
                 "train_type": "Individual",
                 "is_cross_validation": False,
-                "val_splitters": [
-                    {
-                        "split_type": "By Trial",
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                    },
-                ],
-                "test_splitters": [
-                    {
-                        "split_type": "By Trial",
-                        "split_unit": "Ratio",
-                        "value": "0.2",
-                    },
-                ],
-            },
-        ),
+                "val_splitters": [dict(rule)],
+                "test_splitters": [dict(rule)],
+            }
+        )
     )
-
     assert saved.ok is True
     candidate = service.dataset_generation.prepare_saved_split_candidate()
     prepared = service.dataset_generation.commit_prepared_split(candidate)

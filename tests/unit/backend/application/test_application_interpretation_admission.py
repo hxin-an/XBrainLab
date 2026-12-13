@@ -11,6 +11,7 @@ import pytest
 
 from tests.interpretation_choices import class_value_decisions
 from tests.unit.backend.application.application_test_support import (
+    _review_rest_recording,
     _use_test_raw_factory,
 )
 from tests.unit.backend.application.discovery_commands import (
@@ -699,27 +700,9 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     service = ApplicationService(Study())
     manager = service.study.data_manager
 
-    prepared_by_path: dict[str, Raw] = {}
-    for path in (old_eeg, new_eeg):
-        prepared = _minimal_raw(path)
-        prepared_by_path[str(path)] = prepared
+    prepared_by_path = {str(path): _minimal_raw(path) for path in (old_eeg, new_eeg)}
     _use_test_raw_factory(service, prepared_by_path)
-    service.execute(ScanSourceCommand(source_path=str(old_source)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    old_eeg.name: {
-                        "subject": "subject01",
-                        "session": "session-01",
-                        "task": "rest",
-                        "run": "1",
-                    },
-                },
-            },
-        ),
-    )
-    service.execute(ValidateInterpretationCommand())
+    _review_rest_recording(service, old_eeg, "subject01")
     first_apply = service.execute(ApplyInterpretationCommand(confirmed=True))
     saved = service.execute(
         SaveInterpretationRecipeCommand(recipe_path=str(recipe_path)),
@@ -730,22 +713,7 @@ def test_failed_replacement_restores_raw_interpretation_and_recipe(
     old_interpretation_id = first_apply.state.interpretation.latest_interpretation_id
     old_recipe_id = saved.state.interpretation.latest_recipe_id
 
-    service.execute(ScanSourceCommand(source_path=str(new_source)))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "metadata_overrides": {
-                    new_eeg.name: {
-                        "subject": "subject02",
-                        "session": "session-01",
-                        "task": "rest",
-                        "run": "1",
-                    },
-                },
-            },
-        ),
-    )
-    service.execute(ValidateInterpretationCommand())
+    _review_rest_recording(service, new_eeg, "subject02")
     interpretation = service.interpretation
     monkeypatch.setattr(
         DataInterpretationApplyService,

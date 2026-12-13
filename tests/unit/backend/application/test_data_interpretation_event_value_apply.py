@@ -358,86 +358,42 @@ def test_bids_preview_decisions_apply_through_admitted_pandas_reader(
     assert raw.is_labels_imported() is True
 
 
-def test_bids_epoch_duration_stats_include_only_class_rows() -> None:
-    plan = {
-        "bids_event_review": {
-            "row_evidence": [
-                {
-                    "row": 0,
-                    "placement_status": "usable",
-                    "duration_provenance": "known",
-                    "raw_duration": 1.5,
-                    "value_decision": {"use_as_class": True},
-                },
-                {
-                    "row": 1,
-                    "placement_status": "usable",
-                    "duration_provenance": "known",
-                    "raw_duration": 20.0,
-                    "value_decision": {"use_as_class": False, "role": "artifact"},
-                },
-            ],
-        },
-    }
+@pytest.mark.parametrize(
+    ("duration", "excluded", "unknown"), [(1.5, 20.0, False), (0.0, 2.0, True)]
+)
+def test_bids_epoch_duration_evidence_counts_only_selected_class_rows(
+    duration, excluded, unknown
+):
+    def row(index, seconds, **decision):
+        return {
+            "row": index,
+            "placement_status": "usable",
+            "duration_provenance": "unknown" if seconds is None else "known",
+            "raw_duration": seconds,
+            "value_decision": decision,
+        }
 
+    rows = [row(0, duration, use_as_class=True)]
+    if unknown:
+        rows.extend(
+            [row(1, None, use_as_class=True), row(2, excluded, use_as_class=False)]
+        )
+    else:
+        rows.append(row(1, excluded, use_as_class=False, role="artifact"))
+
+    plan = {"bids_event_review": {"row_evidence": rows}}
     evidence = DataInterpretationApplyService._bids_duration_epoch_evidence(plan)
-
     assert evidence == {
         "duration_stats": {
             "row_count": 1,
-            "value_counts": {"1.5": 1},
+            "value_counts": {"0" if unknown else "1.5": 1},
             "numeric_count": 1,
-            "min": 1.5,
-            "max": 1.5,
+            "min": duration,
+            "max": duration,
         },
-        "placement_event_count": 1,
-        "unknown_duration_count": 0,
-        "unknown_duration_rows": [],
-    }
-
-
-def test_bids_epoch_duration_evidence_counts_only_selected_class_rows() -> None:
-    plan = {
-        "bids_event_review": {
-            "row_evidence": [
-                {
-                    "row": 0,
-                    "placement_status": "usable",
-                    "duration_provenance": "known",
-                    "raw_duration": 0.0,
-                    "value_decision": {"use_as_class": True},
-                },
-                {
-                    "row": 1,
-                    "placement_status": "usable",
-                    "duration_provenance": "unknown",
-                    "raw_duration": None,
-                    "value_decision": {"use_as_class": True},
-                },
-                {
-                    "row": 2,
-                    "placement_status": "usable",
-                    "duration_provenance": "known",
-                    "raw_duration": 2.0,
-                    "value_decision": {"use_as_class": False},
-                },
-            ],
-        },
-    }
-
-    evidence = DataInterpretationApplyService._bids_duration_epoch_evidence(plan)
-
-    assert evidence == {
-        "duration_stats": {
-            "row_count": 1,
-            "value_counts": {"0": 1},
-            "numeric_count": 1,
-            "min": 0.0,
-            "max": 0.0,
-        },
-        "placement_event_count": 2,
-        "unknown_duration_count": 1,
-        "unknown_duration_rows": [1],
+        "placement_event_count": 2 if unknown else 1,
+        "unknown_duration_count": 1 if unknown else 0,
+        "unknown_duration_rows": [1] if unknown else [],
     }
 
 

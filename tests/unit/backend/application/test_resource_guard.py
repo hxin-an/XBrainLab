@@ -8,9 +8,12 @@ from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
+import torch
 
+from tests.split_data import materialized_dataset
 from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import resource_guard
 from XBrainLab.backend.application.owned_work import (
@@ -19,71 +22,49 @@ from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
     OwnedWorkRegistry,
 )
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.load_data import import_resource_estimation
 from XBrainLab.backend.load_data import resource_label_estimation as label_estimation
+from XBrainLab.backend.training.model_holder import ModelHolder
 
 
-class _ArrayLike:
-    def __init__(
-        self,
-        *,
-        nbytes: int,
-        shape: tuple[int, ...],
-        dtype: Any | None = None,
-    ) -> None:
-        self.nbytes = nbytes
-        self.shape = shape
-        if dtype is not None:
-            self.dtype = dtype
+def _model_holder():
+    def EEGNet(**kwargs):
+        return torch.nn.Linear(100, 10, bias=False)
+
+    return ModelHolder(EEGNet, {})
 
 
-class _EpochData:
-    def __init__(self, data: Any, labels: Any) -> None:
-        self.data = data
-        self.labels = labels
-
-    def get_data(self) -> Any:
-        return self.data
-
-    def get_label_list(self) -> Any:
-        return self.labels
-
-    def get_model_args(self) -> dict[str, int]:
-        return {"n_channels": 22, "n_times": 301, "n_classes": 4}
+def _epoch(data=None, labels=None):
+    epoch = Epochs([])
+    epoch.data = np.zeros((10, 1000), dtype=np.float32) if data is None else data
+    epoch.label = np.zeros(10, dtype=np.int64) if labels is None else labels
+    epoch.get_model_args = lambda: {"n_channels": 22, "n_times": 301, "n_classes": 4}
+    return epoch
 
 
-class _Dataset:
-    def __init__(self, epoch_data: _EpochData) -> None:
-        self.epoch_data = epoch_data
-        self.train_mask = [True] * 20
-        self.val_mask = [True] * 4
-        self.test_mask = [True] * 4
-
-    def get_epoch_data(self) -> _EpochData:
-        return self.epoch_data
+def _dataset(epoch):
+    dataset = materialized_dataset(epoch)
+    dataset.train_mask = [True] * 20
+    dataset.val_mask = [True] * 4
+    dataset.test_mask = [True] * 4
+    return dataset
 
 
-class _Parameter:
-    def numel(self) -> int:
-        return 1_000
+def _gpu_memory(monkeypatch, available, total):
+    def status(_gpu_idx=None):
+        return {
+            "available_bytes": available,
+            "total_bytes": total,
+            "used_bytes": total - available,
+            "allocated_bytes": 0,
+            "reserved_bytes": 0,
+            "gpu_name": "Test GPU",
+        }
 
-    def element_size(self) -> int:
-        return 4
-
-
-class _Model:
-    def parameters(self):
-        return [_Parameter()]
-
-    def cpu(self) -> None:
-        return None
-
-
-class _ModelHolder:
-    target_model = type("EEGNet", (), {})
-
-    def get_model(self, _args):
-        return _Model()
+    monkeypatch.setattr(
+        resource_guard.ResourceChecker, "get_gpu_vram_status", staticmethod(status)
+    )
 
 
 def _gpu_status(*, available_bytes: int | None) -> dict[str, Any]:
@@ -1064,9 +1045,9 @@ def test_import_resource_preflight_cancellation_stops_before_next_resource(
 
 
 def test_training_preflight_keeps_warning_and_unknown_details(monkeypatch) -> None:
-    data = _ArrayLike(nbytes=10_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=1_000, shape=(10,))
-    datasets = [_Dataset(_EpochData(data, labels))]
+    data = np.zeros((10, 1000), dtype=np.uint8)
+    labels = np.zeros(10, dtype="S100")
+    datasets = [_dataset(_epoch(data, labels))]
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
     stub_system_ram(monkeypatch, available=90_000, total=180_000)
     monkeypatch.setattr(
@@ -1078,7 +1059,7 @@ def test_training_preflight_keeps_warning_and_unknown_details(monkeypatch) -> No
     preflight = resource_guard.check_training_resource_preflight(
         datasets,
         option,
-        _ModelHolder(),
+        _model_holder(),
     )
 
     assert preflight.risk_level is resource_guard.ResourceRiskLevel.WARNING
@@ -1094,24 +1075,22 @@ def test_training_preflight_model_and_dataset_work(
     monkeypatch, use_cpu, expected_estimates
 ) -> None:
     import numpy as np
-    import torch
-
-    from XBrainLab.backend.training.model_holder import ModelHolder
 
     constructions = []
     data_reads = []
-
-    class CountingEpoch(_EpochData):
-        def get_data(self):
-            data_reads.append(True)
-            return super().get_data()
 
     def model_factory(**kwargs):
         constructions.append(kwargs)
         return torch.nn.Linear(2, 2)
 
-    epoch = CountingEpoch(np.zeros((10, 2, 5)), np.zeros(10))
-    first, second = _Dataset(epoch), _Dataset(epoch)
+    epoch = _epoch(np.zeros((10, 2, 5)), np.zeros(10))
+
+    def read():
+        data_reads.append(True)
+        return epoch.data
+
+    epoch.get_data = read
+    first, second = _dataset(epoch), _dataset(epoch)
     first.train_mask = [True] * 2 + [False] * 8
     second.train_mask = [True] * 8 + [False] * 2
     option = SimpleNamespace(use_cpu=use_cpu, gpu_idx=0, bs=4, optim="Adam")
@@ -1198,25 +1177,12 @@ def test_training_vram_missing_settings_does_not_read_estimate_or_gpu(monkeypatc
 
 
 def test_training_preflight_materializes_dataset_iterable_once(monkeypatch) -> None:
-    data = _ArrayLike(nbytes=10_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=1_000, shape=(10,))
-    dataset = _Dataset(_EpochData(data, labels))
+    data = np.zeros((10, 1000), dtype=np.uint8)
+    labels = np.zeros(10, dtype="S100")
+    dataset = _dataset(_epoch(data, labels))
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=4, optim=object)
     stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(
-            lambda _gpu_idx=None: {
-                "available_bytes": 10_000_000,
-                "total_bytes": 20_000_000,
-                "used_bytes": 10_000_000,
-                "allocated_bytes": 0,
-                "reserved_bytes": 0,
-                "gpu_name": "Test GPU",
-            }
-        ),
-    )
+    _gpu_memory(monkeypatch, 10_000_000, 20_000_000)
 
     preflight = resource_guard.check_training_resource_preflight(
         (item for item in [dataset]),
@@ -1228,29 +1194,14 @@ def test_training_preflight_materializes_dataset_iterable_once(monkeypatch) -> N
 
 
 def test_training_vram_check_uses_peak_batch_not_fold_sum(monkeypatch) -> None:
-    data = _ArrayLike(nbytes=40_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=80, shape=(10,))
-    datasets = [_Dataset(_EpochData(data, labels)), _Dataset(_EpochData(data, labels))]
+    datasets = [_dataset(_epoch()), _dataset(_epoch())]
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=5, optim=object)
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(
-            lambda _gpu_idx=None: {
-                "available_bytes": 100_000_000,
-                "total_bytes": 120_000_000,
-                "used_bytes": 20_000_000,
-                "allocated_bytes": 0,
-                "reserved_bytes": 0,
-                "gpu_name": "Test GPU",
-            },
-        ),
-    )
+    _gpu_memory(monkeypatch, 100_000_000, 120_000_000)
     stub_system_ram(monkeypatch, available=10_000_000, total=20_000_000)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
         resource_guard.estimate_training_resources(
-            datasets, option, model_holder=_ModelHolder()
+            datasets, option, model_holder=_model_holder()
         ),
         option,
     )
@@ -1264,24 +1215,22 @@ def test_training_vram_check_uses_peak_batch_not_fold_sum(monkeypatch) -> None:
     assert result.details["model_parameter_estimate_source"] == "instantiated"
 
 
-def test_training_vram_estimate_does_not_multiply_folds_or_repeats() -> None:
-    data = _ArrayLike(nbytes=40_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=80, shape=(10,))
-    shared_epoch_data = _EpochData(data, labels)
-    one_fold = [_Dataset(shared_epoch_data)]
-    five_folds = [_Dataset(shared_epoch_data) for _index in range(5)]
+def test_more_folds_and_repeats_grow_retained_ram_but_not_peak_vram() -> None:
+    shared_epoch_data = _epoch()
+    one_fold = [_dataset(shared_epoch_data)]
+    five_folds = [_dataset(shared_epoch_data) for _index in range(5)]
     one_repeat = SimpleNamespace(bs=5, optim=object, repeat_num=1)
     nine_repeats = SimpleNamespace(bs=5, optim=object, repeat_num=9)
 
     baseline = resource_guard.estimate_training_resources(
         one_fold,
         one_repeat,
-        model_holder=_ModelHolder(),
+        model_holder=_model_holder(),
     )
     repeated = resource_guard.estimate_training_resources(
         five_folds,
         nine_repeats,
-        model_holder=_ModelHolder(),
+        model_holder=_model_holder(),
     )
 
     assert (
@@ -1293,25 +1242,6 @@ def test_training_vram_estimate_does_not_multiply_folds_or_repeats() -> None:
     assert repeated["repeat_count"] == 9
     assert repeated["peak_execution_scope"] == "one_fold_one_repeat_one_batch"
     assert repeated["folds_repeats_concurrent"] is False
-
-
-def test_training_ram_estimate_includes_retained_fold_repeat_records() -> None:
-    data = _ArrayLike(nbytes=40_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=80, shape=(10,))
-    shared_epoch_data = _EpochData(data, labels)
-    one_fold = [_Dataset(shared_epoch_data)]
-    five_folds = [_Dataset(shared_epoch_data) for _index in range(5)]
-
-    baseline = resource_guard.estimate_training_resources(
-        one_fold,
-        SimpleNamespace(bs=5, optim=object, repeat_num=1),
-        model_holder=_ModelHolder(),
-    )
-    repeated = resource_guard.estimate_training_resources(
-        five_folds,
-        SimpleNamespace(bs=5, optim=object, repeat_num=9),
-        model_holder=_ModelHolder(),
-    )
 
     assert repeated["training_record_count"] == 45
     assert repeated["retained_model_bytes"] == 4_000 * 45
@@ -1327,19 +1257,13 @@ def test_training_ram_estimate_includes_retained_fold_repeat_records() -> None:
         repeated["estimated_ram_working_set_bytes"]
         > baseline["estimated_ram_working_set_bytes"]
     )
-    assert (
-        repeated["estimated_gpu_batch_working_set_bytes"]
-        == baseline["estimated_gpu_batch_working_set_bytes"]
-    )
 
 
 def test_training_ram_preflight_blocks_retained_plan_history(
     monkeypatch,
 ) -> None:
-    data = _ArrayLike(nbytes=40_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=80, shape=(10,))
-    shared_epoch_data = _EpochData(data, labels)
-    datasets = [_Dataset(shared_epoch_data) for _index in range(5)]
+    shared_epoch_data = _epoch()
+    datasets = [_dataset(shared_epoch_data) for _index in range(5)]
     option = SimpleNamespace(
         use_cpu=True,
         bs=5,
@@ -1351,7 +1275,7 @@ def test_training_ram_preflight_blocks_retained_plan_history(
     preflight = resource_guard.check_training_resource_preflight(
         datasets,
         option,
-        _ModelHolder(),
+        _model_holder(),
     )
 
     assert preflight.issues
@@ -1361,13 +1285,32 @@ def test_training_ram_preflight_blocks_retained_plan_history(
     assert preflight.diagnostics["training_record_count"] == 45
 
 
-def test_training_vram_formula_uses_one_peak_batch() -> None:
-    data = _ArrayLike(nbytes=40_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=80, shape=(10,))
+def test_training_estimate_preserves_bytes_when_label_values_are_unavailable():
+    # Shape-only inputs have no class metadata and cannot be scanned.
+    data = SimpleNamespace(nbytes=40_000, shape=(10, 1000))
+    labels = SimpleNamespace(nbytes=80, shape=(10,))
+    epoch = SimpleNamespace(get_data=lambda: data, get_label_list=lambda: labels)
+    dataset = SimpleNamespace(
+        get_epoch_data=lambda: epoch,
+        train_mask=[True] * 20,
+        val_mask=[True] * 4,
+        test_mask=[True] * 4,
+    )
     estimate = resource_guard.estimate_training_resources(
-        [_Dataset(_EpochData(data, labels))],
+        [dataset],
+        SimpleNamespace(bs=5, optim=object, repeat_num=1),
+        model_holder=_model_holder(),
+    )
+    assert estimate["dataset_bytes"] == 40080
+    assert estimate["class_count"] == 1
+    assert estimate["logits_bytes"] == 5 * 4 * 3
+
+
+def test_training_vram_formula_uses_one_peak_batch() -> None:
+    estimate = resource_guard.estimate_training_resources(
+        [_dataset(_epoch())],
         SimpleNamespace(bs=5, optim=object, repeat_num=3),
-        model_holder=_ModelHolder(),
+        model_holder=_model_holder(),
     )
 
     expected_peak_batch = max(
@@ -1400,28 +1343,13 @@ def test_training_vram_formula_uses_one_peak_batch() -> None:
 def test_training_vram_check_is_unknown_when_model_cannot_be_estimated(
     monkeypatch,
 ) -> None:
-    data = _ArrayLike(nbytes=40_000, shape=(10, 1_000))
-    labels = _ArrayLike(nbytes=80, shape=(10,))
-    datasets = [_Dataset(_EpochData(data, labels))]
+    datasets = [_dataset(_epoch())]
     option = SimpleNamespace(use_cpu=False, gpu_idx=0, bs=5, optim=object)
     model_holder = SimpleNamespace(
         target_model=type("BrokenModel", (), {}),
         get_model=lambda _args: (_ for _ in ()).throw(ValueError("bad model args")),
     )
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_gpu_vram_status",
-        staticmethod(
-            lambda _gpu_idx=None: {
-                "available_bytes": 1_000_000_000,
-                "total_bytes": 2_000_000_000,
-                "used_bytes": 1_000_000_000,
-                "allocated_bytes": 0,
-                "reserved_bytes": 0,
-                "gpu_name": "Test GPU",
-            }
-        ),
-    )
+    _gpu_memory(monkeypatch, 1_000_000_000, 2_000_000_000)
 
     result = resource_guard.ResourceChecker.check_training_config_safe(
         resource_guard.estimate_training_resources(
@@ -1453,65 +1381,43 @@ def test_training_vram_check_unknown_when_cuda_memory_unavailable(monkeypatch) -
     assert "Unable to estimate GPU memory" in result.message
 
 
-def test_gpu_status_explains_cuda_unavailable(monkeypatch) -> None:
-    cuda = SimpleNamespace(is_available=lambda: False)
-    monkeypatch.setattr(
-        resource_guard,
-        "_torch_module",
-        lambda: SimpleNamespace(cuda=cuda),
-    )
+@pytest.mark.parametrize(
+    ("available", "index", "reason"),
+    [
+        (False, 0, "cuda_not_available"),
+        (True, 3, "invalid_gpu_index"),
+        (True, 0, "gpu_memory_query_failed"),
+    ],
+)
+def test_gpu_status_reports_cause_and_queries_only_valid_devices(
+    monkeypatch, available, index, reason
+):
+    queries = []
 
-    result = resource_guard.ResourceChecker.get_gpu_vram_status(0)
-
-    assert result["available_bytes"] is None
-    assert result["reason"] == "cuda_not_available"
-
-
-def test_gpu_status_rejects_invalid_device_before_memory_query(monkeypatch) -> None:
-    memory_queries: list[int] = []
-    cuda = SimpleNamespace(
-        is_available=lambda: True,
-        device_count=lambda: 1,
-        mem_get_info=lambda index: memory_queries.append(index),
-    )
-    monkeypatch.setattr(
-        resource_guard,
-        "_torch_module",
-        lambda: SimpleNamespace(cuda=cuda),
-    )
-
-    result = resource_guard.ResourceChecker.get_gpu_vram_status(3)
-
-    assert result["available_bytes"] is None
-    assert result["reason"] == "invalid_gpu_index"
-    assert result["gpu_index"] == 3
-    assert result["device_count"] == 1
-    assert memory_queries == []
-
-
-def test_gpu_status_explains_memory_query_failure(monkeypatch) -> None:
-    def _raise_query(_index: int) -> tuple[int, int]:
+    def query(device):
+        queries.append(device)
         raise RuntimeError("driver query failed")
 
     cuda = SimpleNamespace(
-        is_available=lambda: True,
+        is_available=lambda: available,
         device_count=lambda: 1,
-        mem_get_info=_raise_query,
+        mem_get_info=query,
         memory_allocated=lambda _index: 0,
         memory_reserved=lambda _index: 0,
         get_device_name=lambda _index: "Test GPU",
     )
     monkeypatch.setattr(
-        resource_guard,
-        "_torch_module",
-        lambda: SimpleNamespace(cuda=cuda),
+        resource_guard, "_torch_module", lambda: SimpleNamespace(cuda=cuda)
     )
-
-    result = resource_guard.ResourceChecker.get_gpu_vram_status(0)
-
+    result = resource_guard.ResourceChecker.get_gpu_vram_status(index)
     assert result["available_bytes"] is None
-    assert result["reason"] == "gpu_memory_query_failed"
-    assert result["query_error_type"] == "RuntimeError"
+    assert result["reason"] == reason
+    assert queries == ([0] if reason == "gpu_memory_query_failed" else [])
+    if reason == "invalid_gpu_index":
+        assert result["gpu_index"] == 3
+        assert result["device_count"] == 1
+    if reason == "gpu_memory_query_failed":
+        assert result["query_error_type"] == "RuntimeError"
 
 
 def test_cuda_oom_detection_matches_common_runtime_errors(monkeypatch) -> None:
@@ -1544,9 +1450,6 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
     monkeypatch, batch_size
 ):
     import numpy as np
-    import torch
-
-    from XBrainLab.backend.training.model_holder import ModelHolder
 
     context = resource_guard.TrainingResourcePreviewContext(
         input_shape=(2, 32), sample_count=9, class_count=3, sampling_frequency=128.0
@@ -1558,12 +1461,10 @@ def test_draft_preview_matches_full_gpu_estimate_for_same_epoch_input(
         calls.append(kwargs)
         return torch.nn.Linear(kwargs["samples"], kwargs["n_classes"])
 
-    class Epoch(_EpochData):
-        def get_model_args(self):
-            return model_args
-
     holder = ModelHolder(model_factory, {})
-    dataset = _Dataset(Epoch(np.zeros((9, 2, 32)), np.arange(9) % 3))
+    epoch = _epoch(np.zeros((9, 2, 32)), np.arange(9) % 3)
+    epoch.get_model_args = lambda: model_args
+    dataset = _dataset(epoch)
     dataset.train_mask = [True] * 9
     dataset.val_mask = dataset.test_mask = [False] * 9
     estimate = resource_guard.estimate_training_resources(

@@ -315,8 +315,11 @@ def test_training_resource_preview_rejects_epoch_mutation_after_estimation() -> 
     service.close()
 
 
-def test_resource_adjusted_batch_provenance_survives_configure_snapshot_and_reopen() -> (
-    None
+@pytest.mark.parametrize(
+    "submit_receipt", [False, True], ids=["coincidental-match", "accepted-refinement"]
+)
+def test_only_receipted_adjustment_survives_configure_snapshot_and_reopen(
+    submit_receipt,
 ):
     service = ApplicationService(Study())
     service.study.data_manager.epoch_data = _positive_epoch_data()
@@ -337,7 +340,7 @@ def test_resource_adjusted_batch_provenance_survives_configure_snapshot_and_reop
             available_vram_bytes=2048,
             risk_level="warning",
             vram_known=True,
-            warning="Batch size was resource-adjusted.",
+            warning="Batch size was resource-adjusted." if submit_receipt else None,
             refinement=refinement,
         )
     )
@@ -345,74 +348,26 @@ def test_resource_adjusted_batch_provenance_survives_configure_snapshot_and_reop
     preview = service.get_training_resource_preview(request)
     assert preview.refinement == refinement
     assert preview.receipt is not None
-    configured = service.execute(
-        attach_training_submission_provenance(
-            ConfigureTrainingCommand(
-                epoch=3,
-                batch_size=4,
-                learning_rate=0.001,
-                optimizer="Adam",
-                device="cpu",
-            ),
-            frozenset(),
-            resource_preview_receipt=preview.receipt,
-        ),
-        expected_publication_generation=publication.generation,
+    command = ConfigureTrainingCommand(
+        epoch=3, batch_size=4, learning_rate=0.001, optimizer="Adam", device="cpu"
     )
-
-    assert configured.ok is True
-    recommendation = configured.state.training.recommendation
-    assert recommendation is not None
-    assert recommendation.values.batch_size == 4
-    assert recommendation.provenance["batch_size"].value == "resource_adjusted"
-    reopened = service.get_training_recommendation()
-    assert reopened.values.batch_size == 4
-    assert reopened.provenance["batch_size"].value == "resource_adjusted"
-    service.close()
-
-
-def test_matching_configuration_without_preview_receipt_is_not_resource_adjusted() -> (
-    None
-):
-    service = ApplicationService(Study())
-    service.study.data_manager.epoch_data = _positive_epoch_data()
-    service.get_state()
-    publication = service.get_view_publication()
-    request = _cpu_preview_request(publication)
-    service.training_resource_preview._estimate = lambda draft, _context: (
-        TrainingResourcePreviewResult(
-            request_generation=draft.request_generation,
-            publication_generation=draft.publication_generation,
-            requested_batch_size=draft.batch_size,
-            suggested_batch_size=4,
-            estimated_vram_bytes=1024,
-            available_vram_bytes=2048,
-            risk_level="warning",
-            vram_known=True,
-            refinement=TrainingResourceRefinement.batch_size(
-                requested=16,
-                refined=4,
-            ),
+    if submit_receipt:
+        command = attach_training_submission_provenance(
+            command, frozenset(), resource_preview_receipt=preview.receipt
         )
-    )
-    preview = service.get_training_resource_preview(request)
-    assert preview.receipt is not None
-
     configured = service.execute(
-        ConfigureTrainingCommand(
-            epoch=3,
-            batch_size=4,
-            learning_rate=0.001,
-            optimizer="Adam",
-            device="cpu",
-        ),
-        expected_publication_generation=publication.generation,
+        command, expected_publication_generation=publication.generation
     )
-
     assert configured.ok is True
-    recommendation = configured.state.training.recommendation
-    assert recommendation is not None
-    assert recommendation.provenance["batch_size"].value != "resource_adjusted"
+    for recommendation in (
+        configured.state.training.recommendation,
+        service.get_training_recommendation(),
+    ):
+        assert recommendation is not None
+        assert recommendation.values.batch_size == 4
+        assert (
+            recommendation.provenance["batch_size"].value == "resource_adjusted"
+        ) is submit_receipt
     service.close()
 
 

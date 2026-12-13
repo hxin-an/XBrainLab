@@ -4,6 +4,8 @@ import inspect
 from threading import Event, Thread
 from time import monotonic
 
+import pytest
+
 from XBrainLab.backend.application import ApplicationService
 from XBrainLab.backend.application.application_publication_lifecycle import (
     ApplicationPublicationLifecycle,
@@ -30,23 +32,23 @@ from XBrainLab.backend.training.state import (
 
 def _training_event(
     *,
-    token_generation: int,
-    run_id: int,
-    publication_generation: int,
+    token: int,
+    run: int,
+    publication: int,
 ) -> TrainingLifecycleEvent:
     return TrainingLifecycleEvent(
         token=TrainingStateToken(
-            generation=token_generation,
+            generation=token,
             stable=True,
         ),
         outcome=TrainingTerminalOutcome(
             state=TrainingOutcomeState.COMPLETED,
             run=TrainingRunIdentity(
                 trainer_id="publication-coordinator",
-                run_id=run_id,
+                run_id=run,
             ),
         ),
-        publication_generation=publication_generation,
+        publication_generation=publication,
     )
 
 
@@ -113,11 +115,7 @@ def test_training_terminal_delivery_retries_once_before_acknowledgement() -> Non
         return next(acknowledgements)
 
     coordinator = _coordinator(publish_training_terminal=publish)
-    event = _training_event(
-        token_generation=1,
-        run_id=1,
-        publication_generation=11,
-    )
+    event = _training_event(token=1, run=1, publication=11)
 
     assert coordinator.publish_training_terminal(event) is True
     assert coordinator.publish_training_terminal(event) is True
@@ -129,68 +127,49 @@ def test_training_terminal_delivery_retries_once_before_acknowledgement() -> Non
     assert state.retry_count == 1
 
 
-def test_training_terminal_delivery_retains_persistent_failure_for_later_retry() -> (
-    None
+@pytest.mark.parametrize("manual", [True, False], ids=["explicit", "autonomous"])
+def test_training_terminal_delivery_retains_persistent_failure_until_acknowledged(
+    manual,
 ):
-    attempts: list[TrainingLifecycleEvent] = []
-    acknowledge = False
+    attempts = []
+    accepted = Event()
+    retry_enabled = False
 
-    def publish(event: TrainingLifecycleEvent) -> bool:
+    def publish(event):
         attempts.append(event)
-        return acknowledge
+        if retry_enabled or (not manual and len(attempts) == 3):
+            accepted.set()
+            return True
+        return False
 
     coordinator = _coordinator(publish_training_terminal=publish)
-    event = _training_event(
-        token_generation=2,
-        run_id=2,
-        publication_generation=12,
+    event = (
+        _training_event(token=2, run=2, publication=12)
+        if manual
+        else _training_event(token=3, run=3, publication=13)
     )
-
-    assert coordinator.publish_training_terminal(event) is False
-    failed_state = coordinator.training_delivery_state()
-    assert failed_state.pending_count == 1
-    assert failed_state.active_count == 0
-    assert failed_state.retry_count == 2
-
-    acknowledge = True
-    assert coordinator.retry_training_terminal_delivery() is True
-    assert coordinator.wait_for_training_delivery(timeout=0.1) is True
-
-    delivered_state = coordinator.training_delivery_state()
-    assert delivered_state.pending_count == 0
-    assert delivered_state.delivered_count == 1
-    assert attempts == [event, event, event]
-
-
-def test_training_terminal_delivery_autonomously_retries_persistent_failure() -> None:
-    attempts: list[TrainingLifecycleEvent] = []
-    autonomous_attempt = Event()
-
-    def publish(event: TrainingLifecycleEvent) -> bool:
-        attempts.append(event)
-        if len(attempts) < 3:
-            return False
-        autonomous_attempt.set()
-        return True
-
-    coordinator = _coordinator(publish_training_terminal=publish)
-    event = _training_event(
-        token_generation=3,
-        run_id=3,
-        publication_generation=13,
-    )
-
-    assert coordinator.publish_training_terminal(event) is False
-    assert autonomous_attempt.wait(timeout=1.0)
-    assert coordinator.wait_for_training_delivery(timeout=1.0) is True
-
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.active_count == 0
-    assert state.delivered_count == 1
-    assert attempts == [event, event, event]
-
-    coordinator.close()
+    try:
+        assert coordinator.publish_training_terminal(event) is False
+        if manual:
+            pending = coordinator.training_delivery_state()
+            assert pending.pending_count == 1
+            assert pending.active_count == 0
+            assert pending.retry_count == 2
+            retry_enabled = True
+            assert coordinator.retry_training_terminal_delivery() is True
+        else:
+            assert accepted.wait(timeout=1.0)
+        assert (
+            coordinator.wait_for_training_delivery(timeout=0.1 if manual else 1.0)
+            is True
+        )
+        state = coordinator.training_delivery_state()
+        assert state.pending_count == 0
+        assert state.active_count == 0
+        assert state.delivered_count == 1
+        assert attempts == [event, event, event]
+    finally:
+        coordinator.close()
 
 
 def test_close_fences_active_callback_without_waiting_or_committing() -> None:
@@ -207,11 +186,7 @@ def test_close_fences_active_callback_without_waiting_or_committing() -> None:
         return released
 
     coordinator = _coordinator(publish_training_terminal=publish)
-    event = _training_event(
-        token_generation=4,
-        run_id=4,
-        publication_generation=14,
-    )
+    event = _training_event(token=4, run=4, publication=14)
     publisher = Thread(
         target=lambda: publish_results.append(
             coordinator.publish_training_terminal(event)
@@ -252,11 +227,7 @@ def test_close_rejects_new_training_terminal_delivery() -> None:
     coordinator = _coordinator(
         publish_training_terminal=lambda event: attempts.append(event) or True
     )
-    event = _training_event(
-        token_generation=5,
-        run_id=5,
-        publication_generation=15,
-    )
+    event = _training_event(token=5, run=5, publication=15)
 
     coordinator.close()
 
@@ -277,11 +248,7 @@ def test_close_stops_the_pending_autonomous_retry_owner() -> None:
     coordinator = _coordinator(
         publish_training_terminal=lambda event: attempts.append(event) or False
     )
-    event = _training_event(
-        token_generation=6,
-        run_id=6,
-        publication_generation=16,
-    )
+    event = _training_event(token=6, run=6, publication=16)
 
     assert coordinator.publish_training_terminal(event) is False
     assert coordinator.training_delivery_state().retry_owner_active is True
@@ -308,11 +275,7 @@ def test_active_callback_can_close_without_deadlocking_or_committing() -> None:
         return True
 
     coordinator = _coordinator(publish_training_terminal=publish)
-    event = _training_event(
-        token_generation=7,
-        run_id=7,
-        publication_generation=17,
-    )
+    event = _training_event(token=7, run=7, publication=17)
     publisher = Thread(
         target=lambda: publish_results.append(
             coordinator.publish_training_terminal(event)
@@ -334,21 +297,9 @@ def test_training_terminal_delivery_is_monotonic_across_publications() -> None:
     coordinator = _coordinator(
         publish_training_terminal=lambda event: delivered.append(event) or True
     )
-    first = _training_event(
-        token_generation=4,
-        run_id=1,
-        publication_generation=20,
-    )
-    second = _training_event(
-        token_generation=5,
-        run_id=2,
-        publication_generation=21,
-    )
-    stale = _training_event(
-        token_generation=3,
-        run_id=3,
-        publication_generation=19,
-    )
+    first = _training_event(token=4, run=1, publication=20)
+    second = _training_event(token=5, run=2, publication=21)
+    stale = _training_event(token=3, run=3, publication=19)
 
     assert coordinator.publish_training_terminal(first) is True
     assert coordinator.publish_training_terminal(second) is True
@@ -361,16 +312,8 @@ def test_training_terminal_delivery_is_monotonic_across_publications() -> None:
 
 
 def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
-    first = _training_event(
-        token_generation=6,
-        run_id=1,
-        publication_generation=30,
-    )
-    second = _training_event(
-        token_generation=7,
-        run_id=2,
-        publication_generation=31,
-    )
+    first = _training_event(token=6, run=1, publication=30)
+    second = _training_event(token=7, run=2, publication=31)
     delivered: list[TrainingLifecycleEvent] = []
     nested_results: list[bool] = []
     coordinator: TrainingPublicationLifecycleCoordinator
@@ -401,16 +344,8 @@ def test_newer_training_publication_preserves_older_pending_delivery() -> None:
     attempts: list[TrainingLifecycleEvent] = []
     new_delivered = Event()
     allow_old = False
-    old = _training_event(
-        token_generation=8,
-        run_id=1,
-        publication_generation=40,
-    )
-    new = _training_event(
-        token_generation=9,
-        run_id=2,
-        publication_generation=41,
-    )
+    old = _training_event(token=8, run=1, publication=40)
+    new = _training_event(token=9, run=2, publication=41)
 
     def publish(event: TrainingLifecycleEvent) -> bool:
         attempts.append(event)
@@ -442,16 +377,8 @@ def test_newer_training_publication_preserves_older_pending_delivery() -> None:
 
 
 def test_newer_terminal_for_same_run_supersedes_unrendered_revision() -> None:
-    old = _training_event(
-        token_generation=10,
-        run_id=1,
-        publication_generation=42,
-    )
-    new = _training_event(
-        token_generation=11,
-        run_id=1,
-        publication_generation=43,
-    )
+    old = _training_event(token=10, run=1, publication=42)
+    new = _training_event(token=11, run=1, publication=43)
     coordinator = _coordinator(
         publish_training_terminal=lambda event: event == new,
     )
@@ -472,16 +399,8 @@ def test_later_token_for_delivered_run_is_acknowledged_without_redelivery() -> N
     coordinator = _coordinator(
         publish_training_terminal=lambda event: delivered.append(event) or True,
     )
-    first = _training_event(
-        token_generation=12,
-        run_id=1,
-        publication_generation=44,
-    )
-    later = _training_event(
-        token_generation=13,
-        run_id=1,
-        publication_generation=44,
-    )
+    first = _training_event(token=12, run=1, publication=44)
+    later = _training_event(token=13, run=1, publication=44)
 
     assert coordinator.publish_training_terminal(first) is True
     assert coordinator.publish_training_terminal(later) is True
@@ -498,11 +417,7 @@ def test_persistent_failure_exhausts_autonomous_retry_without_hanging() -> None:
     coordinator = _coordinator(
         publish_training_terminal=lambda event: attempts.append(event) or False
     )
-    event = _training_event(
-        token_generation=10,
-        run_id=10,
-        publication_generation=50,
-    )
+    event = _training_event(token=10, run=10, publication=50)
 
     assert coordinator.publish_training_terminal(event) is False
 
@@ -535,11 +450,7 @@ def test_saliency_partial_acknowledgement_retries_only_missing_event() -> None:
         publish_saliency_changed=publish_visualization,
     )
     status = _saliency_status(generation=7)
-    event = _training_event(
-        token_generation=7,
-        run_id=7,
-        publication_generation=17,
-    )
+    event = _training_event(token=7, run=7, publication=17)
     notification = SaliencyTerminalNotification(
         status=status,
         analysis_event=event,
@@ -557,11 +468,7 @@ def test_saliency_partial_acknowledgement_retries_only_missing_event() -> None:
 
 def test_saliency_retry_plan_retains_pending_generation() -> None:
     status = _saliency_status(generation=8)
-    event = _training_event(
-        token_generation=8,
-        run_id=8,
-        publication_generation=18,
-    )
+    event = _training_event(token=8, run=8, publication=18)
     coordinator = _coordinator(
         plan_saliency_delivery=lambda _notification: (
             SaliencyTerminalDeliveryPlan(

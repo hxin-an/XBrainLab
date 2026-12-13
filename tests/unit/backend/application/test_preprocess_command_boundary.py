@@ -9,7 +9,6 @@ from threading import Event, Thread
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
-import mne
 import numpy as np
 import pytest
 
@@ -49,6 +48,29 @@ from XBrainLab.backend.preprocessor.normalize import Normalize
 from XBrainLab.backend.preprocessor.time_epoch import TimeEpoch
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
+
+
+def _loaded_study(filename="recording.fif", *, sfreq=100.0):
+    study = Study()
+    study.set_loaded_data_list(
+        [_minimal_raw(Path(filename), sfreq=sfreq)], force_update=True
+    )
+    return study
+
+
+def _normalize():
+    return PreprocessCommand(PreprocessOperation.NORMALIZE, method="z-score")
+
+
+def _reviewed_service(path, *channels):
+    _write_reviewed_epoch_fixture(path, *channels)
+    service = ApplicationService(Study())
+    _apply_reviewed_epoch_fixture(service, path)
+    return service
+
+
+def _epoch_command():
+    return CreateEpochCommand(t_min=0.0, t_max=0.2, event_ids=["left", "right"])
 
 
 @pytest.mark.parametrize(
@@ -615,10 +637,7 @@ def test_preprocess_heavy_prepare_releases_command_lock_and_cancel_can_retry(
     study.set_loaded_data_list(rows, force_update=True)
     service = ApplicationService(study)
     original = study.preprocessed_data_list
-    command = PreprocessCommand(
-        operation=PreprocessOperation.NORMALIZE,
-        method="z-score",
-    )
+    command = _normalize()
     progress = _cancel_during_prepare(service, command, monkeypatch, Normalize)
     assert progress.stage == "Preparing working EEG recordings"
     assert progress.completed == 2
@@ -646,25 +665,13 @@ def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
     expected_error: ErrorType,
     monkeypatch,
 ) -> None:
-    study = Study()
-    raw = _minimal_raw(Path("recording.fif"))
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _loaded_study()
     service = ApplicationService(study)
     processing_started, release_processing = _pause_processing(
         monkeypatch, Normalize, fail=failure_mode == "error"
     )
-    command = PreprocessCommand(
-        operation=PreprocessOperation.NORMALIZE,
-        method="z-score",
-    )
+    command = _normalize()
     operation = service.begin_owned_operation(command)
-    results: list[CommandResult] = []
-    worker = Thread(
-        target=lambda: results.append(
-            service.execute(command, operation_id=operation.operation_id)
-        ),
-        name="preprocess-stale-prepare",
-    )
     concurrent_results: list[CommandResult] = []
     concurrent_done = Event()
 
@@ -674,19 +681,21 @@ def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
         )
         concurrent_done.set()
 
-    worker.start()
-    assert processing_started.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    command_lock_available = service._command_lock.acquire(blocking=False)
-    if command_lock_available:
-        service._command_lock.release()
     concurrent_worker = Thread(target=_update_metadata, name="concurrent-metadata")
-    concurrent_worker.start()
-    concurrent_committed_while_prepare_blocked = concurrent_done.wait(timeout=0.5)
-    release_processing.set()
-    worker.join(timeout=THREAD_WATCHDOG_SECONDS)
+    with _paused_command(
+        service,
+        command,
+        operation,
+        started=processing_started,
+        release=release_processing,
+        name="preprocess-stale-prepare",
+    ) as results:
+        command_lock_available = service._command_lock.acquire(blocking=False)
+        if command_lock_available:
+            service._command_lock.release()
+        concurrent_worker.start()
+        concurrent_committed_while_prepare_blocked = concurrent_done.wait(timeout=0.5)
     concurrent_worker.join(timeout=THREAD_WATCHDOG_SECONDS)
-
-    assert not worker.is_alive()
     assert not concurrent_worker.is_alive()
     assert command_lock_available is True
     assert concurrent_committed_while_prepare_blocked is True
@@ -721,9 +730,7 @@ def test_preprocess_prepare_after_concurrent_mutation_preserves_current_truth(
 def test_preprocess_allows_background_montage_status_to_settle_during_prepare(
     monkeypatch,
 ) -> None:
-    study = Study()
-    raw = _minimal_raw(Path("recording.fif"))
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _loaded_study()
     service = ApplicationService(study)
     processing_started, release_processing = _pause_processing(monkeypatch, Normalize)
     montage_status = [
@@ -736,10 +743,7 @@ def test_preprocess_allows_background_montage_status_to_settle_during_prepare(
     pending_state = service.get_state()
     assert pending_state.visualization.montage_preparation_state == "pending"
 
-    command = PreprocessCommand(
-        operation=PreprocessOperation.NORMALIZE,
-        method="z-score",
-    )
+    command = _normalize()
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -771,14 +775,7 @@ def test_preprocess_allows_background_montage_status_to_settle_during_prepare(
 
 def _two_channel_study() -> Study:
     study = Study()
-    raw = Raw(
-        "channels.fif",
-        mne.io.RawArray(
-            np.zeros((2, 500)),
-            mne.create_info(["C3", "C4"], sfreq=100.0, ch_types="eeg"),
-            verbose="ERROR",
-        ),
-    )
+    raw = _minimal_raw(Path("channels.fif"), channel_names=("C3", "C4"))
     study.set_loaded_data_list([raw], force_update=True)
     return study
 
@@ -897,9 +894,7 @@ def test_channel_selection_reviewed_boundary_rejects_unusable_publication() -> N
 def test_preprocess_commit_failure_rolls_back_complete_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    raw = _minimal_raw(Path("recording.fif"))
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _loaded_study()
     service = ApplicationService(study)
     snapshot = service.pipeline_transaction.capture()
     original_set = study.set_preprocessed_data_list
@@ -913,12 +908,7 @@ def test_preprocess_commit_failure_rolls_back_complete_pipeline(
 
     monkeypatch.setattr(study, "set_preprocessed_data_list", _mutate_then_fail)
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        )
-    )
+    result = service.execute(_normalize())
 
     assert result.failed
     assert result.error_type is ErrorType.INTERNAL
@@ -937,9 +927,7 @@ def test_preprocess_commit_failure_rolls_back_complete_pipeline(
 def test_preprocess_retirement_failure_restores_pipeline_and_training_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    raw = _minimal_raw(Path("recording.fif"))
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _loaded_study()
     trainer = Trainer([])
     history_holder = MagicMock(name="completed_training_history")
     trainer.training_plan_holders = cast(Any, [history_holder])
@@ -961,12 +949,7 @@ def test_preprocess_retirement_failure_restores_pipeline_and_training_history(
         _mutate_training_then_fail,
     )
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        )
-    )
+    result = service.execute(_normalize())
 
     assert result.failed
     assert result.error_type is ErrorType.INTERNAL
@@ -989,9 +972,7 @@ def test_preprocess_retirement_failure_restores_pipeline_and_training_history(
 def test_preprocess_stale_training_boundary_preserves_newer_training_truth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    study = Study()
-    raw = _minimal_raw(Path("recording.fif"))
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _loaded_study()
     previous_trainer = Trainer([])
     replacement_trainer = Trainer([])
     study.training_manager.trainer = previous_trainer
@@ -1017,12 +998,7 @@ def test_preprocess_stale_training_boundary_preserves_newer_training_truth(
         _replace_training_then_reject,
     )
 
-    result = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.NORMALIZE,
-            method="z-score",
-        )
-    )
+    result = service.execute(_normalize())
 
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
@@ -1039,9 +1015,7 @@ def test_preprocess_base_exception_survives_best_effort_rollback_failure(
     class _SentinelControlFlow(BaseException):
         pass
 
-    study = Study()
-    raw = _minimal_raw(Path("recording.fif"))
-    study.set_loaded_data_list([raw], force_update=True)
+    study = _loaded_study()
     study.training_manager.trainer = Trainer([])
     service = ApplicationService(study)
     pipeline_before = service.pipeline_transaction.capture()
@@ -1073,12 +1047,7 @@ def test_preprocess_base_exception_survives_best_effort_rollback_failure(
     )
 
     with pytest.raises(_SentinelControlFlow) as exc_info:
-        service.execute(
-            PreprocessCommand(
-                operation=PreprocessOperation.NORMALIZE,
-                method="z-score",
-            )
-        )
+        service.execute(_normalize())
 
     assert exc_info.value is sentinel
     restore_training.assert_called_once()
@@ -1116,18 +1085,20 @@ def test_channel_selection_heavy_prepare_cancel_preserves_and_can_retry(
     assert study.is_locked() is True
 
 
-def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
-    monkeypatch,
-) -> None:
-    study = _two_channel_study()
-    service = ApplicationService(study)
-    processing_started, release_processing = _pause_processing(
-        monkeypatch, ChannelSelection
-    )
-    command = PreprocessCommand(
-        operation=PreprocessOperation.SELECT_CHANNELS,
-        channels=["C3"],
-    )
+@pytest.mark.parametrize("processor", [ChannelSelection, TimeEpoch])
+def test_concurrent_metadata_edit_invalidates_prepared_channels_or_epochs(
+    tmp_path, monkeypatch, processor
+):
+    if processor is TimeEpoch:
+        service = _reviewed_service(tmp_path / "stale-epoch_raw.fif")
+        command = _epoch_command()
+    else:
+        service = ApplicationService(_two_channel_study())
+        command = PreprocessCommand(
+            operation=PreprocessOperation.SELECT_CHANNELS, channels=["C3"]
+        )
+    study = service.study
+    processing_started, release_processing = _pause_processing(monkeypatch, processor)
     operation = service.begin_owned_operation(command)
     with _paused_command(
         service,
@@ -1135,7 +1106,7 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
         operation,
         started=processing_started,
         release=release_processing,
-        name="channel-selection-stale",
+        name=f"{processor.__name__}-stale",
     ) as results:
         assert service._command_lock.acquire(blocking=False) is True
         service._command_lock.release()
@@ -1150,9 +1121,15 @@ def test_channel_selection_rejects_prepare_staled_by_concurrent_metadata(
     assert stale.changed_state == ChangedState()
     assert stale.state == concurrent.state
     assert study.loaded_data_list[0].get_subject_name() == "S99"
-    assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
-    assert study.data_manager.backup_loaded_data_list is None
+    if processor is ChannelSelection:
+        assert study.loaded_data_list[0].get_mne().ch_names == ["C3", "C4"]
+        assert study.data_manager.backup_loaded_data_list is None
+    assert study.epoch_data is None
     assert study.is_locked() is False
+    assert (
+        service.get_owned_operation(operation.operation_id).phase
+        is OwnedWorkPhase.FAILED
+    )
 
 
 def test_channel_selection_commit_failure_restores_backup_and_pipeline(
@@ -1198,16 +1175,9 @@ def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    path = tmp_path / "reviewed-epoch_raw.fif"
-    _write_reviewed_epoch_fixture(path)
-    service = ApplicationService(Study())
-    _apply_reviewed_epoch_fixture(service, path)
+    service = _reviewed_service(tmp_path / "reviewed-epoch_raw.fif")
     original = service.study.preprocessed_data_list
-    command = CreateEpochCommand(
-        t_min=0.0,
-        t_max=0.2,
-        event_ids=["left", "right"],
-    )
+    command = _epoch_command()
     _cancel_during_prepare(service, command, monkeypatch, TimeEpoch)
     assert service.study.preprocessed_data_list is original
     assert service.study.epoch_data is None
@@ -1222,10 +1192,7 @@ def test_epoch_heavy_prepare_releases_command_lock_and_cancel_can_retry(
 def test_epoch_projection_failure_restores_pipeline(
     tmp_path: Path, monkeypatch
 ) -> None:
-    path = tmp_path / "projection-failure_raw.fif"
-    _write_reviewed_epoch_fixture(path)
-    service = ApplicationService(Study())
-    _apply_reviewed_epoch_fixture(service, path)
+    service = _reviewed_service(tmp_path / "projection-failure_raw.fif")
     before = service.pipeline_transaction.capture()
 
     def fail_projection(epoch):
@@ -1235,9 +1202,7 @@ def test_epoch_projection_failure_restores_pipeline(
     monkeypatch.setattr(
         service.bids_montage_preparation, "project_to_epoch", fail_projection
     )
-    result = service.execute(
-        CreateEpochCommand(t_min=0.0, t_max=0.2, event_ids=["left", "right"])
-    )
+    result = service.execute(_epoch_command())
     assert result.failed
     restored = service.pipeline_transaction.capture()
     assert restored.epoch_data is before.epoch_data
@@ -1253,10 +1218,9 @@ def test_epoch_projection_failure_restores_pipeline(
 def test_raw_layout_projects_after_prepared_epoch_commit_without_reordering(
     tmp_path: Path,
 ) -> None:
-    path = tmp_path / "layout-before-epoch_raw.fif"
-    _write_reviewed_epoch_fixture(path, ("C3", "Cz", "C4"))
-    service = ApplicationService(Study())
-    _apply_reviewed_epoch_fixture(service, path)
+    service = _reviewed_service(
+        tmp_path / "layout-before-epoch_raw.fif", ("C3", "Cz", "C4")
+    )
 
     layout = service.execute(
         ApplyMontageCommand(
@@ -1265,9 +1229,7 @@ def test_raw_layout_projects_after_prepared_epoch_commit_without_reordering(
             montage_name="manual",
         )
     )
-    created = service.execute(
-        CreateEpochCommand(t_min=0.0, t_max=0.2, event_ids=["left", "right"])
-    )
+    created = service.execute(_epoch_command())
 
     assert layout.ok is True
     assert created.ok is True
@@ -1280,46 +1242,3 @@ def test_raw_layout_projects_after_prepared_epoch_commit_without_reordering(
         (0.0, 0.08, 0.0),
         (0.08, 0.0, 0.0),
     ]
-
-
-def test_epoch_rejects_prepare_staled_by_concurrent_mutation(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    path = tmp_path / "stale-epoch_raw.fif"
-    _write_reviewed_epoch_fixture(path)
-    service = ApplicationService(Study())
-    _apply_reviewed_epoch_fixture(service, path)
-    processing_started, release_processing = _pause_processing(monkeypatch, TimeEpoch)
-    command = CreateEpochCommand(
-        t_min=0.0,
-        t_max=0.2,
-        event_ids=["left", "right"],
-    )
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=processing_started,
-        release=release_processing,
-        name="epoch-stale-prepare",
-    ) as results:
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
-
-    assert len(results) == 1
-    stale = results[0]
-    assert stale.failed
-    assert stale.error_type is ErrorType.PRECONDITION
-    assert stale.diagnostics["stale_prepared_preprocess"] is True
-    assert stale.changed_state == ChangedState()
-    assert stale.state == concurrent.state
-    assert service.study.loaded_data_list[0].get_subject_name() == "S99"
-    assert service.study.epoch_data is None
-    assert service.study.is_locked() is False
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
