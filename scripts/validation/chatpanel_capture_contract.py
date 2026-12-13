@@ -31,9 +31,7 @@ EXPECTED_SCREEN_FILES = (
     "narrow-command-progress.png",
     "narrow-error-action.png",
     *DPI_CONTENT_SCREENSHOTS,
-    "ordinary-confirmation-320.png",
-    "ordinary-confirmation-420.png",
-    "ordinary-confirmation-760.png",
+    *(f"ordinary-confirmation-{width}.png" for width in DPI_CONTENT_WIDTHS),
     "responsive-320-idle.png",
     "responsive-320-multiline-composer.png",
     "responsive-320-long-clarification-action-520.png",
@@ -263,16 +261,14 @@ def render_content_passed(record: dict[str, Any]) -> bool:
         return False
     full_frame = content.get("full_frame")
     regions = content.get("regions")
-    if not _region_passed(full_frame):
-        return False
-    if not isinstance(regions, dict) or not all(
-        _region_passed(region) for region in regions.values()
-    ):
-        return False
     filename = record.get("file")
-    if not isinstance(filename, str):
-        return False
-    return _REQUIRED_REGIONS.get(filename, set()) <= regions.keys()
+    return (
+        isinstance(filename, str)
+        and _region_passed(full_frame)
+        and isinstance(regions, dict)
+        and _REQUIRED_REGIONS.get(filename, set()) <= regions.keys()
+        and all(map(_region_passed, regions.values()))
+    )
 
 
 def machine_checks_passed(value: object, required: Collection[str] = ()) -> bool:
@@ -371,10 +367,9 @@ def first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
         if not isinstance(evidence, dict):
             failures.append(f"{label} evidence is missing")
             continue
-        dock_checks = (
-            first_paint_dock_checks(evidence) if surface == "real_dock" else {}
-        )
         initial = first_paint_panel_checks(evidence)
+        if surface == "real_dock":
+            initial.update(first_paint_dock_checks(evidence))
         captured = frame_geometry_checks(evidence.get("captured_frame_geometry"))
         paint_count = evidence.get("paint_events_observed_before_capture")
         required = bool(
@@ -393,7 +388,6 @@ def first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
                 evidence.get("checks"),
                 {
                     *initial,
-                    *dock_checks,
                     "first_paint_event_is_first",
                     "no_horizontal_scroll",
                     "observation_captured_first_paint",
@@ -401,7 +395,6 @@ def first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
                     "captured_frame_geometry_ready",
                 },
             )
-            and all(dock_checks.values())
             and all(initial.values())
             and _first_paint_size_matches(evidence)
             and machine_checks_passed(
@@ -413,14 +406,14 @@ def first_paint_contract_failures(payload: dict[str, Any]) -> list[str]:
         )
         if not required:
             checks = evidence.get("checks")
-            failed_checks = (
-                [name for name, passed in checks.items() if passed is not True]
-                if isinstance(checks, dict)
-                else ["checks_missing"]
-            )
+            if not isinstance(checks, dict):
+                checks = {"checks_missing": False}
+            failed_checks = [
+                name for name, passed in checks.items() if passed is not True
+            ]
             failed_checks.extend(
                 name
-                for name, passed in dock_checks.items()
+                for name, passed in initial.items()
                 if not passed and name not in failed_checks
             )
             failures.append(

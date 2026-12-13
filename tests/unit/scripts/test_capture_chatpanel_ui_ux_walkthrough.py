@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -50,30 +51,15 @@ def test_scenario_contract_covers_required_surfaces_once() -> None:
     )
     assert len({spec.name for spec in SCENARIOS}) == len(SCENARIOS)
     assert len({spec.filename for spec in SCENARIOS}) == len(SCENARIOS)
-    responsive_states = {
-        (spec.logical_width, spec.review_state)
-        for spec in SCENARIOS
-        if spec.review_state
-    }
-    assert {
-        (width, state)
-        for width in (320, 760, 1280)
-        for state in (
-            "idle",
-            "long_clarification_action",
-            "processing_stop",
-            "runtime_unavailable",
-        )
-    }.issubset(responsive_states)
-    assert {
-        spec.logical_height
-        for spec in SCENARIOS
-        if spec.logical_width == 320
-        and spec.review_state == "long_clarification_action"
-    } == {520, 650}
-    message_boundaries = next(
-        spec for spec in SCENARIOS if spec.review_state == "message_content_boundaries"
-    )
+    by_name = {spec.name: spec for spec in SCENARIOS}
+    for width in (320, 760, 1280):
+        for state in ("idle", "processing_stop", "runtime_unavailable"):
+            assert by_name[f"responsive_{width}_{state}"].logical_width == width
+        for height in (520, 650) if width == 320 else (650,):
+            suffix = f"_{height}" if width == 320 else ""
+            spec = by_name[f"responsive_{width}_long_clarification_action{suffix}"]
+            assert (spec.logical_width, spec.logical_height) == (width, height)
+    message_boundaries = by_name["narrow_message_content_boundaries"]
     assert message_boundaries.logical_width == 320
     assert message_boundaries.scroll_to_bottom is True
     assert message_boundaries.required_kinds == ("user", "assistant")
@@ -115,30 +101,7 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
     payload = capture_walkthrough(qapp, tmp_path)
     current_fingerprint = payload["source_identity"]["source_digest"]
 
-    failed_screens = [
-        {
-            "name": screen["name"],
-            "failures": screen["failures"],
-            "failed_buttons": [
-                button
-                for button in screen["visible_buttons"]
-                if not button["text_fits"]
-            ],
-        }
-        for screen in payload["screens"]
-        if screen["failures"]
-    ]
-    if payload["status"] != "passed":
-        pytest.fail(
-            json.dumps(
-                {
-                    "failures": payload["failures"],
-                    "failed_screens": failed_screens,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
+    assert payload["status"] == "passed", payload["failures"]
     assert payload["failures"] == []
     assert payload["source_fingerprint"] == current_fingerprint
     assert payload["capture_source"] == {
@@ -245,7 +208,12 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         ("failures", ["damaged"]),
     ):
         assert not capture_passed({**stored, key: value})
-    _assert_mutations_fail(stored, tmp_path, payload["source_identity"])
+    # Only the JSON changes until the final file-corruption probes.
+    with pytest.MonkeyPatch.context() as patch:
+        inspect = cache(walkthrough_module.inspect_screenshot_artifact)
+        patch.setattr(walkthrough_module, "inspect_screenshot_artifact", inspect)
+        _assert_mutations_fail(stored, payload["source_identity"])
+    _assert_file_mutations_fail(stored, tmp_path, payload["source_identity"])
     readme = (tmp_path / README_ARTIFACT).read_text(encoding="utf-8")
     assert "[walkthrough.json](walkthrough.json)" in readme
     for screen in payload["assistant_settings"]["screens"]:
@@ -253,7 +221,7 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         assert f"({screen['file']})" in readme
 
 
-def _assert_mutations_fail(report, tmp_path, source_identity):
+def _assert_mutations_fail(report, source_identity):
     def rejected(expected, *context):
         failures = walkthrough_module._validate_observations(
             report, current_source_identity=source_identity
@@ -442,12 +410,22 @@ def _assert_mutations_fail(report, tmp_path, source_identity):
             patch.setitem(owner, key, bad_value)
             rejected(expected, key, bad_value)
 
+
+def _assert_file_mutations_fail(report, tmp_path, source_identity):
+    screen = report["screens"][0]
+
+    def rejected(reason):
+        failures = walkthrough_module._validate_observations(
+            report, current_source_identity=source_identity
+        )
+        assert any(reason in failure for failure in failures), failures
+
     # A matching digest alone cannot establish the PNG dimensions or encoding.
     screenshot = tmp_path / screen["file"]
     for image_format, size in (("PNG", (1, 2)), ("BMP", tuple(screen["pixel_size"]))):
         Image.new("RGB", size).save(screenshot, format=image_format)
         screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
-        rejected("PNG", image_format)
+        rejected("PNG")
     screenshot.write_bytes(b"tampered screenshot")
     rejected("screenshot hash does not match")
 

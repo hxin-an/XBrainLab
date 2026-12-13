@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,9 +9,6 @@ from PIL import Image
 
 import scripts.validation.run_chatpanel_ui_dpi_gate as dpi_gate
 from scripts.validation import capture_artifacts as artifact_integrity
-from scripts.validation.capture_artifacts import (
-    source_identity_digest,
-)
 from scripts.validation.chatpanel_capture_contract import image_content_evidence
 from scripts.validation.run_chatpanel_ui_dpi_gate import (
     DPI_CONTENT_SCREENSHOTS,
@@ -110,26 +106,6 @@ def _payload(scale: float = 1.25) -> dict:
             *content,
         ],
     }
-
-
-def _source_identity() -> dict:
-    identity = {
-        "version": 3,
-        "repo_root": str(dpi_gate.ROOT.resolve()),
-        "branch": "test",
-        "commit_sha": "a" * 40,
-        "head_tree_sha": "b" * 40,
-        "dirty": True,
-        "dirty_digest": "c" * 64,
-        "source_content_digest": "d" * 64,
-        "untracked_source_count": 0,
-        "excluded_generated_prefixes": ["artifacts/", "build/"],
-        "excluded_local_paths": ["settings.json"],
-        "included_file_policy": "test-source-policy",
-        "error": "",
-    }
-    identity["source_digest"] = source_identity_digest(identity)
-    return identity
 
 
 def test_interrupted_publication_restores_the_last_capture(tmp_path, monkeypatch):
@@ -297,11 +273,11 @@ def test_dpi_manifest_binds_source_environment_roles_and_hashes(
             )
             image.save(path)
             screen["image_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-        return subprocess.CompletedProcess([], 0, "", ""), payload
+        return 0, payload
 
     monkeypatch.setattr(dpi_gate, "_run_scale_capture", fake_capture)
+    source_identity = artifact_integrity.collect_source_identity(refresh=True)
     monkeypatch.setattr(dpi_gate.sys, "platform", "linux")
-    source_identity = _source_identity()
     monkeypatch.setattr(
         dpi_gate,
         "collect_source_identity",

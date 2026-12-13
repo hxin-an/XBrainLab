@@ -252,66 +252,56 @@ def _validate_dpi_content_record(
     return failures
 
 
-def _scale_failures(
-    payload: Mapping[str, Any],
-    screens: Mapping[str, Mapping[str, Any]],
-    *,
-    expected_scale: float,
-) -> list[str]:
-    """Check subprocess success and selected DPI surfaces.
-
-    The subprocess validates the complete walkthrough before publishing its
-    status. Only the selected surfaces are retained for cross-scale checks.
-    """
-    failures: list[str] = []
-    if not capture_passed(payload):
-        failures.append("focused ChatPanel capture failed")
-    if not _matches_scale(
-        payload.get("configured_qt_scale_factor"), expected_scale, 0.01
-    ):
-        failures.append(f"configured QT scale factor does not match {expected_scale:g}")
-    observed = payload.get("observed_screen_device_pixel_ratio")
-    if observed is None or not _matches_scale(observed, expected_scale, 0.02):
-        return [
-            *failures,
-            f"observed Qt device pixel ratio does not match {expected_scale:g}",
-        ]
-    capture_source = _mapping(payload.get("capture_source"))
-    if capture_source.get("stable") is not True:
-        failures.append("capture source changed during the DPI subprocess")
-    if not payload.get("source_fingerprint"):
-        failures.append("capture source fingerprint is missing")
-    for filename in SELECTED_SCREENSHOTS:
-        record = screens.get(filename, {})
-        failures.extend(_surface_failures(filename, record, float(observed)))
-        if record:
-            failures.extend(_live_window_failures(filename, record))
-    return failures
-
-
 def _scale_record(
     payload: Mapping[str, Any], scale: float, returncode: int
 ) -> dict[str, Any]:
-    """Validate the same observations we retain, including the separate dock paint."""
+    """Select and check each retained observation directly from the child report."""
     screens = _index_screens(payload.get("screens"), "file")
     first = _mapping(_mapping(payload.get("first_paint_320_contract")).get("real_dock"))
     dock_name = FIRST_PAINT_SCREEN_FILES[1]
     screens[dock_name] = first if first.get("file") == dock_name else {}
-    failures = _scale_failures(payload, screens, expected_scale=scale)
+
+    configured = payload.get("configured_qt_scale_factor")
+    observed = payload.get("observed_screen_device_pixel_ratio")
+    fingerprint = payload.get("source_fingerprint", "")
+    failures: list[str] = []
+    if not capture_passed(payload):
+        failures.append("focused ChatPanel capture failed")
+    if not _matches_scale(configured, scale, 0.01):
+        failures.append(f"configured QT scale factor does not match {scale:g}")
+    dpr = (
+        float(observed)
+        if observed is not None and _matches_scale(observed, scale, 0.02)
+        else None
+    )
+    if dpr is None:
+        failures.append(f"observed Qt device pixel ratio does not match {scale:g}")
+    else:
+        if _mapping(payload.get("capture_source")).get("stable") is not True:
+            failures.append("capture source changed during the DPI subprocess")
+        if not fingerprint:
+            failures.append("capture source fingerprint is missing")
+
+    groups = {}
+    for role, names in _SCREEN_GROUPS.items():
+        retained = []
+        for name in names:
+            screen = screens.get(name, {})
+            if dpr is not None:
+                failures.extend(_surface_failures(name, screen, dpr))
+                if screen:
+                    failures.extend(_live_window_failures(name, screen))
+            retained.append(_compact_surface(name, screen))
+        groups[role] = retained
     if returncode != 0:
         failures.append(f"capture subprocess exited with {returncode}")
     return {
         "scale": scale,
         "failures": failures,
-        "configured_qt_scale_factor": payload.get("configured_qt_scale_factor"),
-        "observed_screen_device_pixel_ratio": payload.get(
-            "observed_screen_device_pixel_ratio"
-        ),
-        "source_fingerprint": payload.get("source_fingerprint", ""),
-        **{
-            role: [_compact_surface(name, screens.get(name, {})) for name in names]
-            for role, names in _SCREEN_GROUPS.items()
-        },
+        "configured_qt_scale_factor": configured,
+        "observed_screen_device_pixel_ratio": observed,
+        "source_fingerprint": fingerprint,
+        **groups,
         "subprocess_returncode": returncode,
     }
 
@@ -339,31 +329,23 @@ def validate_cross_scale_records(
     return failures
 
 
-def _capture_command(output_dir: Path) -> list[str]:
+def _run_scale_capture(*, scale: float, output_dir: Path) -> tuple[int, dict[str, Any]]:
     prlimit = shutil.which("prlimit")
     if not prlimit:
         raise RuntimeError("prlimit is required for the native Qt DPI gate.")
-    return [
-        prlimit,
-        "--core=0",
-        "--",
-        sys.executable,
-        str(CAPTURE_SCRIPT),
-        "--output-dir",
-        str(output_dir),
-    ]
-
-
-def _run_scale_capture(
-    *,
-    scale: float,
-    output_dir: Path,
-) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
     env["QT_SCALE_FACTOR"] = f"{scale:g}"
     completed = subprocess.run(  # noqa: S603 - fixed local interpreter/script
-        _capture_command(output_dir),
+        [
+            prlimit,
+            "--core=0",
+            "--",
+            sys.executable,
+            str(CAPTURE_SCRIPT),
+            "--output-dir",
+            str(output_dir),
+        ],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -377,15 +359,21 @@ def _run_scale_capture(
         if payload_path.is_file()
         else {}
     )
-    return completed, payload
+    return completed.returncode, payload
 
 
-def _scale_environment(platform: str, scales: Sequence[float]) -> dict[str, Any]:
+def _scale_scope() -> dict[str, Any]:
     return {
+        "required_scales": list(REQUIRED_QT_SCALE_FACTORS),
+        "selected_scales": list(REQUIRED_QT_SCALE_FACTORS),
+    }
+
+
+def _scale_environment(platform: str) -> dict[str, Any]:
+    return {
+        **_scale_scope(),
         "platform": platform,
         "qt_platform": "offscreen",
-        "required_scales": list(REQUIRED_QT_SCALE_FACTORS),
-        "selected_scales": list(scales),
         "scale_variable": "QT_SCALE_FACTOR",
         "full_window_dock_surfaces": list(FULL_WINDOW_DOCK_SCREENSHOTS),
         "narrow_crop_surfaces": list(NARROW_CROP_SCREENSHOTS),
@@ -393,19 +381,31 @@ def _scale_environment(platform: str, scales: Sequence[float]) -> dict[str, Any]
     }
 
 
-def run_dpi_gate(
-    output_dir: Path,
-    *,
-    scales: Sequence[float] = REQUIRED_QT_SCALE_FACTORS,
-) -> dict[str, Any]:
+def _capture_scale(root: Path, publication: Path, scale: float) -> dict[str, Any]:
+    prefix = f"scale-{dpi_scale_label(scale)}"
+    directory = root / prefix
+    code, payload = _run_scale_capture(scale=scale, output_dir=directory)
+    record = _scale_record(payload, scale, code)
+    retained = []
+    for filename in SELECTED_SCREENSHOTS:
+        source = directory / filename
+        if not source.is_file():
+            record["failures"].append(f"missing selected screenshot: {filename}")
+            continue
+        name = f"{prefix}-{filename}"
+        shutil.copy2(source, publication / name)
+        retained.append(name)
+    record["selected_screenshots"] = retained
+    record["status"] = "failed" if record["failures"] else "passed"
+    return record
+
+
+def run_dpi_gate(output_dir: Path) -> dict[str, Any]:
     """Run all required scales and atomically publish one source-bound manifest."""
     output_dir = output_dir.expanduser().absolute()
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
-    records: list[dict[str, Any]] = []
-    retained_filenames: list[str] = []
-    selected_scales = tuple(float(scale) for scale in scales)
     with tempfile.TemporaryDirectory(
         prefix=f".{output_dir.name}-capture-",
         dir=output_dir.parent,
@@ -413,29 +413,13 @@ def run_dpi_gate(
         root = Path(temporary_root)
         publication_dir = root / "publication"
         publication_dir.mkdir()
-        for scale in selected_scales:
-            scale_dir = root / f"scale-{dpi_scale_label(scale)}"
-            completed, capture_payload = _run_scale_capture(
-                scale=scale,
-                output_dir=scale_dir,
-            )
-            record = _scale_record(capture_payload, scale, completed.returncode)
-            retained: list[str] = []
-            for filename in SELECTED_SCREENSHOTS:
-                source = scale_dir / filename
-                destination_name = f"scale-{dpi_scale_label(scale)}-{filename}"
-                if not source.is_file():
-                    record["failures"].append(
-                        f"missing selected screenshot: {filename}"
-                    )
-                    continue
-                shutil.copy2(source, publication_dir / destination_name)
-                retained.append(destination_name)
-            record["status"] = "failed" if record["failures"] else "passed"
-            record["selected_screenshots"] = retained
-            records.append(record)
-            retained_filenames.extend(retained)
-
+        records = [
+            _capture_scale(root, publication_dir, scale)
+            for scale in REQUIRED_QT_SCALE_FACTORS
+        ]
+        retained_filenames = [
+            name for record in records for name in record["selected_screenshots"]
+        ]
         failures = [
             f"scale {record['scale']:g}: {failure}"
             for record in records
@@ -447,10 +431,6 @@ def run_dpi_gate(
         )
         if sys.platform != "linux":
             failures.append("ChatPanel DPI evidence requires Linux Qt offscreen.")
-        if selected_scales != REQUIRED_QT_SCALE_FACTORS:
-            failures.append(
-                "required DPI scales must be exactly 100, 125, and 150 percent"
-            )
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)
         completed_at = datetime.now(UTC)
         payload: dict[str, Any] = {
@@ -466,12 +446,8 @@ def run_dpi_gate(
                 capture_started_at=capture_started_at,
                 completed_at=completed_at,
             ),
-            "capture_environment": _scale_environment(sys.platform, selected_scales),
-            "capture_scope": {
-                "complete": selected_scales == REQUIRED_QT_SCALE_FACTORS,
-                "required_scales": list(REQUIRED_QT_SCALE_FACTORS),
-                "selected_scales": list(selected_scales),
-            },
+            "capture_environment": _scale_environment(sys.platform),
+            "capture_scope": {"complete": True, **_scale_scope()},
             "claims": list(CLAIMS),
             "limitations": list(LIMITATIONS),
             "claim_boundary": CLAIM_BOUNDARY,
@@ -500,34 +476,15 @@ def run_dpi_gate(
     return payload
 
 
-def _retained_surface_failure(
-    record: Mapping[str, Any], scale: float, screenshots: Mapping[str, Any]
-) -> str:
-    for role, names in _SCREEN_GROUPS.items():
-        entries = list(map(_mapping, _sequence(record.get(role))))
-        if [entry.get("source_file") for entry in entries] != list(names):
-            return f"DPI {role} evidence inventory is incomplete."
-        for name, entry in zip(names, entries, strict=True):
-            image = _mapping(screenshots.get(f"scale-{dpi_scale_label(scale)}-{name}"))
-            if image.get("dimensions") != entry.get("pixel_size"):
-                return f"DPI {name} dimensions do not match the retained image."
-            if image.get("sha256") != entry.get("image_sha256"):
-                return f"DPI {name} fingerprint does not match the retained image."
-            if failures := _surface_failures(
-                name, entry, float(record["observed_screen_device_pixel_ratio"])
-            ):
-                return failures[0]
-    return ""
-
-
-def _scale_records_failure(
-    payload: Mapping[str, Any], screenshots: Mapping[str, Any]
-) -> str:
+def _validate_records(payload: Mapping[str, Any], output_dir: Path) -> tuple[bool, str]:
+    screenshots = _mapping(payload.get("screenshots"))
+    filenames = []
+    checks = {}
     records = list(map(_mapping, _sequence(payload.get("records"))))
     if not matches_dpi_scales(
         [record.get("scale") for record in records], REQUIRED_QT_SCALE_FACTORS
     ):
-        return "DPI scale records are incomplete or out of order."
+        return False, "DPI scale records are incomplete or out of order."
     for scale, record in zip(REQUIRED_QT_SCALE_FACTORS, records, strict=True):
         if (
             not capture_passed(record)
@@ -538,19 +495,46 @@ def _scale_records_failure(
                 record.get("observed_screen_device_pixel_ratio"), scale, 0.02
             )
         ):
-            return f"DPI capture status or scale observation failed at {scale:g}."
+            return (
+                False,
+                f"DPI capture status or scale observation failed at {scale:g}.",
+            )
         if (
             record.get("source_fingerprint")
             != payload["source_identity"]["source_digest"]
         ):
-            return f"DPI capture at {scale:g} used a different source."
-        reason = _retained_surface_failure(record, scale, screenshots)
-        if reason:
-            return reason
+            return False, f"DPI capture at {scale:g} used a different source."
+        for role, names in _SCREEN_GROUPS.items():
+            entries = list(map(_mapping, _sequence(record.get(role))))
+            if [entry.get("source_file") for entry in entries] != list(names):
+                return False, f"DPI {role} evidence inventory is incomplete."
+            for name, entry in zip(names, entries, strict=True):
+                filename = f"scale-{dpi_scale_label(scale)}-{name}"
+                filenames.append(filename)
+                image = _mapping(screenshots.get(filename))
+                if image.get("dimensions") != entry.get("pixel_size"):
+                    return (
+                        False,
+                        f"DPI {name} dimensions do not match the retained image.",
+                    )
+                if image.get("sha256") != entry.get("image_sha256"):
+                    return (
+                        False,
+                        f"DPI {name} fingerprint does not match the retained image.",
+                    )
+                if failures := _surface_failures(
+                    name, entry, float(record["observed_screen_device_pixel_ratio"])
+                ):
+                    return False, failures[0]
+                if name in _DPI_WIDTHS:
+                    checks[filename] = partial(
+                        _dpi_pixels_match, entry["render_content"]
+                    )
     if failures := validate_cross_scale_records(records):
-        return failures[0]
-
-    return ""
+        return False, failures[0]
+    return validate_screenshots(
+        output_dir, screenshots, filenames, "ChatPanel DPI gate", check_pixels=checks
+    )
 
 
 def _dpi_pixels_match(content: dict[str, Any], image: Image.Image) -> bool:
@@ -596,7 +580,7 @@ def validate_dpi_manifest(
 
     environment = _mapping(payload.get("capture_environment"))
     scope = _mapping(payload.get("capture_scope"))
-    expected = _scale_environment("linux", REQUIRED_QT_SCALE_FACTORS)
+    expected = _scale_environment("linux")
     if (
         any(environment.get(key) != value for key, value in expected.items())
         or scope.get("complete") is not True
@@ -615,27 +599,7 @@ def validate_dpi_manifest(
     if payload.get("limitations") != list(LIMITATIONS):
         return False, "DPI limitations are missing or unsupported."
 
-    screenshots = _mapping(payload.get("screenshots"))
-    if reason := _scale_records_failure(payload, screenshots):
-        return False, reason
-
-    filenames = [
-        f"scale-{dpi_scale_label(scale)}-{filename}"
-        for scale in REQUIRED_QT_SCALE_FACTORS
-        for filename in SELECTED_SCREENSHOTS
-    ]
-    checks = {
-        f"scale-{dpi_scale_label(scale)}-{entry['source_file']}": partial(
-            _dpi_pixels_match, entry["render_content"]
-        )
-        for scale, record in zip(
-            REQUIRED_QT_SCALE_FACTORS, payload["records"], strict=True
-        )
-        for entry in record["dpi_content"]
-    }
-    return validate_screenshots(
-        output_dir, screenshots, filenames, "ChatPanel DPI gate", check_pixels=checks
-    )
+    return _validate_records(payload, output_dir)
 
 
 def _render_readme(payload: Mapping[str, Any]) -> str:
@@ -649,8 +613,7 @@ def _render_readme(payload: Mapping[str, Any]) -> str:
         "| QT scale | Observed DPR | Status | Full window | Narrow | Content |",
         "| ---: | ---: | --- | ---: | ---: | ---: |",
     ]
-    for value in _sequence(payload.get("records")):
-        record = _mapping(value)
+    for record in payload["records"]:
         lines.append(
             f"| {record['scale']:g} | "
             f"{record['observed_screen_device_pixel_ratio']} | "

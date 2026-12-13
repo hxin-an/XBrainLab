@@ -71,6 +71,7 @@ from scripts.validation.capture_artifacts import (
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.chatpanel_capture_contract import (
     ASSISTANT_SETTINGS_SCREEN_FILES,
+    DPI_CONTENT_SCREENSHOTS,
     DPI_CONTENT_WIDTHS,
     EXPECTED_SCREEN_FILES,
     FIRST_PAINT_SCREEN_FILES,
@@ -187,7 +188,6 @@ class ScenarioSpec:
     expected_confirmation_actions: tuple[str, ...] = ()
     expected_composer_text: str = ""
     minimum_composer_height: int = 0
-    review_state: str = ""
     scroll_to_bottom: bool = False
 
     @property
@@ -489,7 +489,6 @@ def _responsive_scenarios(width: int) -> Iterable[ScenarioSpec]:
         width,
         650,
         lambda panel: panel.set_runtime_state("ready"),
-        review_state="idle",
     )
     if width == 320:
         yield ScenarioSpec(
@@ -500,7 +499,6 @@ def _responsive_scenarios(width: int) -> Iterable[ScenarioSpec]:
             expected_send_enabled=True,
             expected_composer_text=_MULTILINE_COMPOSER_TEXT,
             minimum_composer_height=68,
-            review_state="multiline_composer",
         )
     heights = (520, 650) if width == 320 else (650,)
     for height in heights:
@@ -511,7 +509,6 @@ def _responsive_scenarios(width: int) -> Iterable[ScenarioSpec]:
             height,
             _LONG_CLARIFICATION,
             required_kinds=("user", "clarification"),
-            review_state="long_clarification_action",
         )
     yield replace(
         _CANCELLABLE,
@@ -522,14 +519,12 @@ def _responsive_scenarios(width: int) -> Iterable[ScenarioSpec]:
             "Check the current EEG workflow before taking the next action.",
             then=_working,
         ),
-        review_state="processing_stop",
     )
     yield replace(
         _UNAVAILABLE,
         name=prefix + "runtime_unavailable",
         logical_width=width,
         logical_height=650,
-        review_state="runtime_unavailable",
     )
 
 
@@ -607,7 +602,6 @@ SCENARIOS = (
             ),
         ),
         required_kinds=("user", "assistant"),
-        review_state="message_content_boundaries",
         scroll_to_bottom=True,
     ),
     ScenarioSpec(
@@ -684,7 +678,6 @@ SCENARIOS = (
             required_kinds=("user", "error"),
             expected_confirmation_title="Start training",
             expected_confirmation_actions=("Cancel", "Confirm"),
-            review_state="dpi_evidence",
         )
         for width in DPI_CONTENT_WIDTHS
     ),
@@ -700,7 +693,6 @@ SCENARIOS = (
             required_kinds=("user",),
             expected_confirmation_title="Compute saliency",
             expected_confirmation_actions=("Cancel", "Compute saliency"),
-            review_state="ordinary_confirmation",
         )
         for width in DPI_CONTENT_WIDTHS
     ),
@@ -829,7 +821,7 @@ def _no_horizontal_scroll(panel: ChatPanel) -> bool:
 def _dpi_content_widgets(
     panel: ChatPanel, spec: ScenarioSpec, bubbles: list[MessageBubble]
 ) -> dict[str, QWidget] | None:
-    if spec.review_state != "dpi_evidence":
+    if spec.filename not in DPI_CONTENT_SCREENSHOTS:
         return None
     messages = {bubble.presentation_kind.value: bubble for bubble in reversed(bubbles)}
     if "user" not in messages or "error" not in messages:
@@ -838,6 +830,15 @@ def _dpi_content_widgets(
         "message_content": messages["user"],
         "warning_or_error": messages["error"],
         "confirmation_card": panel.confirmation_card_widget,
+    }
+
+
+def _surface_checks(
+    name: str, visible: bool, title: str, expected: str
+) -> dict[str, bool]:
+    return {
+        f"expected_{name}_visibility_present": visible is bool(expected),
+        f"expected_{name}_title_present": not expected or title == expected,
     }
 
 
@@ -957,7 +958,7 @@ def _screen_evidence(
     evidence["checks"] = {
         "prose_has_no_horizontal_scroll": not any(prose_scroll_maxima),
         "code_block_scrolls_inside_message": (
-            spec.review_state != "message_content_boundaries"
+            spec.name != "narrow_message_content_boundaries"
             or any(value > 0 for value in code_scroll_maxima)
         ),
         "expected_message_kinds_present": message_kinds == list(spec.required_kinds),
@@ -991,31 +992,27 @@ def _screen_evidence(
             not spec.minimum_composer_height
             or evidence["composer_height"] >= spec.minimum_composer_height
         ),
-        "expected_runtime_visibility_present": (
-            panel.runtime_state_widget.isVisibleTo(panel)
-            is bool(spec.expected_runtime_title)
+        **_surface_checks(
+            "runtime",
+            panel.runtime_state_widget.isVisibleTo(panel),
+            panel.runtime_state_title.text(),
+            spec.expected_runtime_title,
         ),
-        "expected_runtime_title_present": (
-            not spec.expected_runtime_title
-            or panel.runtime_state_title.text() == spec.expected_runtime_title
+        **_surface_checks(
+            "activity",
+            activity["visible"],
+            activity["primary_status"],
+            spec.expected_activity_title,
         ),
-        "expected_activity_visibility_present": (
-            activity["visible"] is bool(spec.expected_activity_title)
-        ),
-        "expected_activity_title_present": (
-            not spec.expected_activity_title
-            or activity["primary_status"] == spec.expected_activity_title
+        **_surface_checks(
+            "confirmation",
+            confirmation["visible"],
+            confirmation["title"],
+            spec.expected_confirmation_title,
         ),
         "expected_cancelability_present": (
             not spec.expected_activity_title
             or activity["cancelability"] == spec.expected_cancelability.value
-        ),
-        "expected_confirmation_visibility_present": (
-            confirmation["visible"] is bool(spec.expected_confirmation_title)
-        ),
-        "expected_confirmation_title_present": (
-            not spec.expected_confirmation_title
-            or confirmation["title"] == spec.expected_confirmation_title
         ),
         "expected_confirmation_values_present": all(
             value in confirmation_values for value in spec.expected_confirmation_values
@@ -1891,94 +1888,63 @@ def _capture_assistant_settings(
     screens: list[dict[str, Any]] = []
     exact_fields = (dialog.temperature_spin, dialog.top_p_spin, dialog.max_tokens_spin)
 
-    def record(
-        state: str,
-        expected_status: str,
-        expected_action: str,
-        *,
-        advanced: bool = False,
-        save_enabled: bool = False,
-        expected_primary_action: str = "Save Changes",
-    ) -> None:
+    def record(state: str, expected_status: str, expected_action: str) -> None:
+        advanced = state == "advanced"
+        enabled = state != "disabled"
+        primary_action = "Save Changes" if enabled else "Enable Assistant"
         filename = f"assistant-settings-{state}.png"
         _settle_layout(app, dialog)
         body_viewport = dialog.settings_body_scroll.viewport()
         if body_viewport is None:
             raise RuntimeError("Assistant Settings scroll viewport is unavailable.")
-        visible_segment_buttons = [
-            button
-            for control in (
-                dialog.response_style_control,
-                dialog.response_length_control,
-            )
-            for button in control.findChildren(QAbstractButton)
-            if button.isVisibleTo(dialog)
-        ]
-        segment_text_fits = all(
-            button.fontMetrics().horizontalAdvance(button.text()) + 20
-            <= button.contentsRect().width() + 2
-            for button in visible_segment_buttons
-        )
-        footer_inside = all(
-            human_evidence._widget_inside(dialog, button)
-            for button in (dialog.btn_cancel, dialog.btn_activate)
-        )
-        status_text_fits = (
-            dialog.local_status_label.fontMetrics().horizontalAdvance(
-                dialog.local_status_label.text()
-            )
-            <= dialog.local_status_label.contentsRect().width() + 2
-        )
-        fields_inside_viewport = not advanced or all(
-            human_evidence._widget_inside(body_viewport, field)
-            for field in exact_fields
-        )
+        status = dialog.local_status_label
+        footer = (dialog.btn_cancel, dialog.btn_activate)
+        segments = (dialog.response_style_control, dialog.response_length_control)
+        horizontal = dialog.settings_body_scroll.horizontalScrollBar()
         checks = {
             "dialog_title_complete": dialog.windowTitle() == "Assistant Settings",
             "heading_complete": dialog.heading_label.text() == "Assistant Settings",
             "model_status_matches": (
-                dialog.local_status_label.text() == expected_status
+                status.text() == expected_status
                 and dialog.local_action_btn.text() == expected_action
             ),
             "responsive_width_preserved": dialog.width() == expected_width,
-            "status_text_fits": status_text_fits,
+            "status_text_fits": status.fontMetrics().horizontalAdvance(status.text())
+            <= status.contentsRect().width() + 2,
             "raw_download_detail_absent": all(
-                marker not in dialog.local_status_label.text()
+                marker not in status.text()
                 for marker in ("ibm-granite/", "estimated", "projected cache")
             ),
             "primary_controls_selected": (
                 dialog.response_style_control.selected_key() == "balanced"
                 and dialog.response_length_control.selected_key() == "standard"
             ),
-            "segment_text_fits": segment_text_fits,
-            "horizontal_scroll_absent": (
-                (horizontal_scroll := dialog.settings_body_scroll.horizontalScrollBar())
-                is not None
-                and horizontal_scroll.maximum() == 0
+            "segment_text_fits": all(
+                button.fontMetrics().horizontalAdvance(button.text()) + 20
+                <= button.contentsRect().width() + 2
+                for control in segments
+                for button in control.findChildren(QAbstractButton)
+                if button.isVisibleTo(dialog)
             ),
-            "footer_inside_dialog": footer_inside,
-            "primary_content_inside_viewport": (
-                advanced
-                or human_evidence._widget_inside(
-                    body_viewport,
-                    dialog.heading_label,
-                )
+            "horizontal_scroll_absent": horizontal is not None
+            and horizontal.maximum() == 0,
+            "footer_inside_dialog": all(
+                human_evidence._widget_inside(dialog, button) for button in footer
             ),
+            "primary_content_inside_viewport": advanced
+            or human_evidence._widget_inside(body_viewport, dialog.heading_label),
             "model_action_inside_dialog": (
                 advanced
                 or human_evidence._widget_inside(dialog, dialog.local_action_btn)
             ),
-            "buttons_text_only": (
-                dialog.btn_activate.icon().isNull()
-                and dialog.btn_cancel.icon().isNull()
-            ),
+            "buttons_text_only": all(button.icon().isNull() for button in footer),
             "local_only_primary_action": (
                 not hasattr(dialog, "local_enable_chk")
-                and dialog.btn_activate.text() == expected_primary_action
+                and dialog.btn_activate.text() == primary_action
             ),
             "save_state_matches": (
                 dialog.btn_activate.objectName() == "AssistantPrimaryButton"
-                and dialog.btn_activate.isEnabled() is save_enabled
+                and dialog.btn_activate.isEnabled() is (expected_status == "Ready")
             ),
             "advanced_visibility_matches": (
                 dialog.advanced_content.isVisibleTo(dialog) is advanced
@@ -1992,15 +1958,15 @@ def _capture_assistant_settings(
                 and dialog.exact_values_group_label.text() == "Exact response values"
                 and dialog.assistant_group_label.text() == "Assistant"
                 and dialog.assistant_state_label.text()
-                == (
-                    "Assistant is disabled"
-                    if state == "disabled"
-                    else "Assistant is enabled"
-                )
+                == ("Assistant is disabled" if not enabled else "Assistant is enabled")
                 and dialog.disable_assistant_btn.text() == "Disable"
                 and dialog.disable_assistant_btn.isVisibleTo(dialog) is advanced
             ),
-            "advanced_fields_inside_viewport": fields_inside_viewport,
+            "advanced_fields_inside_viewport": not advanced
+            or all(
+                human_evidence._widget_inside(body_viewport, field)
+                for field in exact_fields
+            ),
             "spinbox_strips_absent": (
                 not advanced
                 or all(
@@ -2009,35 +1975,28 @@ def _capture_assistant_settings(
                 )
             ),
         }
+        regions: dict[str, QWidget] = {"footer": dialog.footer_widget}
+        if advanced:
+            regions["advanced_fields"] = dialog.max_tokens_spin
+        else:
+            regions.update(
+                heading=dialog.heading_label,
+                model=dialog.local_model_combo,
+                response_style=dialog.response_style_control,
+            )
         capture = _capture_widget(
             dialog,
             output_dir / filename,
-            required_content_widgets={
-                "footer": dialog.footer_widget,
-                **(
-                    {"advanced_fields": dialog.max_tokens_spin}
-                    if advanced
-                    else {
-                        "heading": dialog.heading_label,
-                        "model": dialog.local_model_combo,
-                        "response_style": dialog.response_style_control,
-                    }
-                ),
-            },
-            text_content_regions=("heading",) if not advanced else (),
+            required_content_widgets=regions,
+            text_content_regions=() if advanced else ("heading",),
         )
-        screens.append(
-            _finish_screen(
-                {
-                    "file": filename,
-                    "state": state,
-                    "logical_size": [dialog.width(), dialog.height()],
-                    "checks": checks,
-                },
-                capture,
-                settings=True,
-            )
-        )
+        evidence = {
+            "file": filename,
+            "state": state,
+            "logical_size": [dialog.width(), dialog.height()],
+            "checks": checks,
+        }
+        screens.append(_finish_screen(evidence, capture, settings=True))
 
     record("not-installed", "Not installed", "Install Model")
     dialog.local_action_btn.click()
@@ -2048,7 +2007,7 @@ def _capture_assistant_settings(
     record("failed", "Install failed", "Retry")
     dialog.check_local_model_status()
     lifecycle.publish_inspection(installed=True)
-    record("ready", "Ready", "Delete", save_enabled=True)
+    record("ready", "Ready", "Delete")
     runtime.publish(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.LOADING,
@@ -2057,7 +2016,7 @@ def _capture_assistant_settings(
             requested_model_id=config.model_name,
         )
     )
-    record("runtime-loading", "Ready", "Loading…", save_enabled=True)
+    record("runtime-loading", "Ready", "Loading…")
     runtime.publish(
         AssistantRuntimeSnapshot(
             phase=AssistantRuntimePhase.READY,
@@ -2072,17 +2031,11 @@ def _capture_assistant_settings(
     vertical_scroll = dialog.settings_body_scroll.verticalScrollBar()
     if vertical_scroll is not None:
         vertical_scroll.setValue(vertical_scroll.maximum())
-    record("advanced", "Ready", "Delete", advanced=True, save_enabled=True)
+    record("advanced", "Ready", "Delete")
     dialog.advanced_toggle.setChecked(False)
     config.local_model_enabled = False
     dialog.update_validation_state()
-    record(
-        "disabled",
-        "Ready",
-        "Delete",
-        save_enabled=True,
-        expected_primary_action="Enable Assistant",
-    )
+    record("disabled", "Ready", "Delete")
     result = {
         "screens": screens,
         "passed": all(not screen["failures"] for screen in screens),
@@ -2119,30 +2072,11 @@ def _screenshot_failures(
     return []
 
 
-def _assistant_settings_contract_failures(payload: dict[str, Any]) -> list[str]:
-    settings = payload.get("assistant_settings")
-    if not isinstance(settings, dict):
-        return ["Assistant Settings presentation evidence is missing"]
-    screens = settings.get("screens")
-    if (
-        not isinstance(screens, list)
-        or not all(isinstance(screen, dict) for screen in screens)
-        or tuple(screen.get("file") for screen in screens)
-        != ASSISTANT_SETTINGS_SCREEN_FILES
-    ):
-        return ["Assistant Settings screenshot set is incomplete or out of order"]
-    failures: list[str] = []
-    artifact_directory = Path(str(payload.get("artifact_directory") or ""))
-    for record in screens:
-        name = str(record.get("state") or record.get("file") or "settings")
-        label = f"Assistant Settings {name}"
-        failures.extend(screen_observation_failures(record, label, settings=True))
-        failures.extend(
-            _screenshot_failures(artifact_directory, record, label, settings=True)
-        )
-    if settings.get("passed") is not True:
-        failures.append("Assistant Settings presentation contract failed")
-    return failures
+def _screens(section: object) -> list[dict[str, Any]] | None:
+    screens = section.get("screens") if isinstance(section, dict) else None
+    if isinstance(screens, list) and all(isinstance(item, dict) for item in screens):
+        return screens
+    return None
 
 
 def _display_scale_failures(
@@ -2299,8 +2233,7 @@ def _source_failures(
 def _validate_observations(
     payload: dict[str, Any], *, current_source_identity: Mapping[str, Any] | None
 ) -> list[str]:
-    failures: list[str] = []
-    failures.extend(first_paint_contract_failures(payload))
+    failures = first_paint_contract_failures(payload)
     teardown = payload.get("teardown")
     if (
         not isinstance(teardown, dict)
@@ -2320,13 +2253,31 @@ def _validate_observations(
         or transition["first_data"].get("file") != METRIC_TAB_SCREEN_FILES[1]
     ):
         failures.append("MetricTab empty-state to first-data contract failed")
-    failures.extend(_assistant_settings_contract_failures(payload))
-    screens = payload.get("screens")
-    if not isinstance(screens, list) or not all(
-        isinstance(screen, dict) for screen in screens
-    ):
-        return ["screens payload is missing"]
     artifact_directory = Path(str(payload.get("artifact_directory") or ""))
+    settings = payload.get("assistant_settings")
+    preferences = _screens(settings)
+    if not isinstance(settings, dict):
+        failures.append("Assistant Settings presentation evidence is missing")
+    elif (
+        not preferences
+        or tuple(item.get("file") for item in preferences)
+        != ASSISTANT_SETTINGS_SCREEN_FILES
+    ):
+        failures.append(
+            "Assistant Settings screenshot set is incomplete or out of order"
+        )
+    else:
+        for item in preferences:
+            label = f"Assistant Settings {item.get('state') or item['file']}"
+            failures.extend(screen_observation_failures(item, label, settings=True))
+            failures.extend(
+                _screenshot_failures(artifact_directory, item, label, settings=True)
+            )
+        if settings.get("passed") is not True:
+            failures.append("Assistant Settings presentation contract failed")
+    screens = _screens(payload)
+    if screens is None:
+        return [*failures, "screens payload is missing"]
     if not artifact_directory.is_dir():
         failures.append("artifact directory is missing")
     if tuple(screen.get("file") for screen in screens) != EXPECTED_SCREEN_FILES:
@@ -2413,8 +2364,7 @@ def capture_walkthrough(
 ) -> dict[str, Any]:
     """Capture all focused and composed scenarios, then write validated evidence."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    identity_at_start = collect_source_identity(ROOT, refresh=True)
-    fingerprint_at_start = identity_at_start["source_digest"]
+    fingerprint_at_start = collect_source_identity(ROOT, refresh=True)["source_digest"]
     app.setStyle("Fusion")
     standalone_first_paint = _capture_standalone_first_paint(app, output_dir)
     metric_tab_transition = _capture_metric_tab_transition(app, output_dir)
@@ -2498,7 +2448,8 @@ def capture_walkthrough(
     )
     payload["status"] = "passed" if not failures else "failed"
     payload["failures"] = failures
-    _write_artifacts(output_dir, payload)
+    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
+    (output_dir / README_ARTIFACT).write_text(render_readme(payload), encoding="utf-8")
     return payload
 
 
@@ -2521,14 +2472,6 @@ def render_readme(payload: dict[str, Any]) -> str:
     for screen in payload["assistant_settings"]["screens"]:
         lines.append(f"- [Assistant settings: {screen['file']}]({screen['file']})")
     return "\n".join(lines) + "\n"
-
-
-def _write_artifacts(output_dir: Path, payload: dict[str, Any]) -> None:
-    write_capture_manifest(output_dir / JSON_ARTIFACT, payload)
-    (output_dir / README_ARTIFACT).write_text(
-        render_readme(payload),
-        encoding="utf-8",
-    )
 
 
 def main() -> int:
