@@ -199,14 +199,16 @@ def _read_markdown(path: Path, failures: list[str]) -> tuple[dict[str, Any], str
     return front_matter, body
 
 
-def _section(text: str, level: int, heading: str) -> str:
-    marker = f"{'#' * level} {heading}"
-    match = re.search(rf"^{re.escape(marker)}\s*$", text, re.MULTILINE)
-    if not match:
-        return ""
-    remaining = text[match.end() :]
-    next_heading = re.search(rf"^{'#' * level}\s+", remaining, re.MULTILINE)
-    return remaining[: next_heading.start()] if next_heading else remaining
+def _sections(text: str, level: int) -> dict[str, str]:
+    """Keep the first exact heading, stopping at any heading of the same level."""
+    matches = list(re.finditer(rf"^{'#' * level}(?=\s)(.*)\s*$", text, re.MULTILINE))
+    sections: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        title = match[1]
+        if title.startswith(" "):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            sections.setdefault(title[1:].rstrip(), text[match.end() : end])
+    return sections
 
 
 def _ordered_headings(text: str, level: int) -> list[str]:
@@ -366,7 +368,8 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
             f"{record_path.relative_to(ROOT)} has an incomplete route contract"
         )
 
-    run_section = _section(body, 2, "Run this dataset")
+    sections = _sections(body, 2)
+    run_section = sections.get("Run this dataset", "")
     if not run_section:
         failures.append(f"{path.relative_to(ROOT)} has no Run this dataset section")
     else:
@@ -375,7 +378,7 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
             failures.append(f"{path.relative_to(ROOT)} has an incomplete run contract")
 
     identity_complete = _check_manifest_identity(manifest, record_path, failures)
-    identity_section = _section(body, 2, "Evidence identity")
+    identity_section = sections.get("Evidence identity", "")
     if not identity_section:
         failures.append(
             f"{path.relative_to(ROOT)} has no user-facing evidence identity"
@@ -395,11 +398,12 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
     ):
         failures.append(f"{path.relative_to(ROOT)} must show its incomplete identity")
 
-    evidence_section = _section(body, 2, "Evidence and limits")
+    evidence_section = sections.get("Evidence and limits", "")
     if not evidence_section:
         failures.append(f"{path.relative_to(ROOT)} has no Evidence and limits section")
         return record_path
 
+    stage_sections = _sections(evidence_section, 3)
     stage_headings = _ordered_headings(evidence_section, 3)
     expected_headings = [heading for heading, _ in CASE_STAGES]
     if stage_headings[: len(expected_headings)] != expected_headings:
@@ -444,7 +448,7 @@ def _check_case_page(path: Path, failures: list[str]) -> Path | None:
                 f"{record_path.relative_to(ROOT)} unverified {key} must have no files"
             )
 
-        page_stage = _section(evidence_section, 3, heading)
+        page_stage = stage_sections.get(heading, "")
         expected_status = f"**Status:** {str(stage_status).capitalize()}"
         if expected_status not in page_stage:
             failures.append(
@@ -483,68 +487,23 @@ def _mapping_lines(dataset: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _workflow_lines(dataset: dict[str, Any]) -> list[str]:
-    workflow = dataset["workflow"]
-    preprocessing = []
-    for operation in workflow["preprocessing"]:
-        if operation["operation"] == "bandpass":
-            preprocessing.append(
-                f"band-pass {_code(operation['low_freq'])} to "
-                f"{_code(operation['high_freq'])} Hz"
-            )
-        else:
-            preprocessing.append(str(operation["operation"]))
-    epoch = workflow["epoch"]
-    split = workflow["split"]
-    training = workflow["training_profiles"]["showcase"]
-    return [
-        f"Preprocess: {', '.join(preprocessing)}.",
-        (
-            f"Epoch: {_code(epoch['t_min'])} to {_code(epoch['t_max'])} s, "
-            f"baseline {_code(epoch['baseline'])}."
-        ),
-        (
-            f"Split: {_code(split['test_ratio'])} test and {_code(split['val_ratio'])} "
-            f"validation by {_code(split['split_strategy'])}; "
-            f"{_code(split['training_mode'])} training."
-        ),
-        (
-            f"Planned training: {_code(training['name'])} on {_code(training['device'])}, "
-            f"up to {_code(training['epochs'])} epochs, batch {_code(training['batch_size'])}, "
-            f"learning rate {_code(training['learning_rate'])}, "
-            f"checkpoint choice {_code(training['evaluation_option'])}."
-        ),
-    ]
-
-
 def _evidence_value(value: Any) -> str:
     if isinstance(value, str) and value.strip():
         return _code(value)
     return "Not published"
 
 
-def _page_reference(reference: str) -> str:
-    return f"../{reference}"
-
-
-def _evidence_links(references: Any, *, from_case_page: bool = False) -> str:
+def _evidence_links(references: Any) -> str:
     if not isinstance(references, list) or not references:
         return "None published"
-    links = [
-        _page_reference(reference) if from_case_page else reference
-        for reference in references
-    ]
-    return "<br>".join(
-        f"[{html.escape(reference)}]({link})"
-        for reference, link in zip(references, links, strict=True)
-    )
+    return "<br>".join(f"[{html.escape(ref)}](../{ref})" for ref in references)
 
 
 def _safe_text(value: Any) -> str:
     return html.escape(re.sub(r"\s+", " ", str(value)).strip())
 
 
-def _metric_label(name: str) -> str:
+def _display_label(name: str) -> str:
     return name.replace("_", " ").capitalize()
 
 
@@ -553,16 +512,19 @@ def _render_observed_metrics(record: dict[str, Any]) -> str:
     metrics = observations.get("metrics") if isinstance(observations, dict) else None
     if not isinstance(metrics, list) or not metrics:
         return ""
-    metric_names: list[str] = []
-    for row in metrics:
-        if not isinstance(row, dict) or not isinstance(row.get("values"), dict):
-            continue
-        for name in row["values"]:
-            if name not in metric_names:
-                metric_names.append(name)
+    rows = [
+        (index, row, row.get("values", {}))
+        for index, row in enumerate(metrics)
+        if isinstance(row, dict) and isinstance(row.get("values", {}), dict)
+    ]
+    metric_names = dict.fromkeys(name for _, _, values in rows for name in values)
     if not metric_names:
         return ""
-    headings = ["Test plan", "Samples", *(_metric_label(name) for name in metric_names)]
+    headings = [
+        "Test plan",
+        "Samples",
+        *(_display_label(name) for name in metric_names),
+    ]
     lines = [
         "#### Observed held-out metrics",
         "",
@@ -571,12 +533,7 @@ def _render_observed_metrics(record: dict[str, Any]) -> str:
         "| " + " | ".join(headings) + " |",
         "| " + " | ".join("---" for _ in headings) + " |",
     ]
-    for fallback_index, row in enumerate(metrics):
-        if not isinstance(row, dict):
-            continue
-        values = row.get("values", {})
-        if not isinstance(values, dict):
-            continue
+    for fallback_index, row, values in rows:
         cells = [
             str(int(row.get("plan_index", fallback_index)) + 1),
             str(row.get("sample_count", "")),
@@ -589,28 +546,24 @@ def _render_observed_metrics(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _render_stage_screenshots(record: dict[str, Any], stage_key: str) -> str:
-    publication = record.get("publication", {})
-    artifacts = (
-        publication.get("published_artifacts", [])
-        if isinstance(publication, dict)
-        else []
-    )
-    expected_kind = f"{stage_key}_screenshot"
-    if stage_key == "import_scope":
-        expected_kind = "import_review_screenshot"
-    screenshots = [
-        item.get("reference")
-        for item in artifacts
-        if isinstance(item, dict) and item.get("kind") == expected_kind
-    ]
-    if not screenshots:
-        return ""
-    label = stage_key.replace("_", " ").capitalize()
-    return "\n\n".join(
-        f"![{label} evidence]({_page_reference(str(reference))})"
-        for reference in screenshots
-    )
+def _stage_screenshots(record: dict[str, Any]) -> dict[str, list[str]]:
+    publication = record.get("publication")
+    screenshots: dict[str, list[str]] = {}
+    if isinstance(publication, dict):
+        kinds = {
+            "import_review_screenshot"
+            if key == "import_scope"
+            else f"{key}_screenshot": key
+            for _, key in CASE_STAGES
+        }
+        for item in publication.get("published_artifacts", []):
+            if not isinstance(item, dict) or not isinstance(item.get("kind"), str):
+                continue
+            if key := kinds.get(item["kind"]):
+                screenshots.setdefault(key, []).append(
+                    f"![{_display_label(key)} evidence](../{item.get('reference')})"
+                )
+    return screenshots
 
 
 def _render_limitations(record: dict[str, Any]) -> str:
@@ -625,9 +578,44 @@ def _render_limitations(record: dict[str, Any]) -> str:
     )
 
 
-def _stage_details(
-    dataset: dict[str, Any], source_digest: str, record: dict[str, Any]
-) -> dict[str, list[str]]:
+_OBSERVED_STAGE_NOTES = {
+    "source_and_dataset": (
+        "Observed source files matched the exact registry inventory, byte sizes, "
+        "declared checksums, and recorded SHA-256 values."
+    ),
+    "import_scope": "Observed import/review state in the identified Qt run.",
+    "labels_and_metadata": (
+        "Observed route labels matched the predeclared dataset semantics."
+    ),
+    "preprocess": "Observed successful preprocessing commands in the run trace.",
+    "epoch": "Observed successful epoch creation in the run trace.",
+    "split": "Observed successful dataset split creation in the run trace.",
+    "model_and_training": (
+        "Observed completed showcase training with immutable multi-point curve data."
+    ),
+    "evaluation": (
+        "Observed accepted held-out test metrics; values are shown below and apply "
+        "only to this identified run."
+    ),
+    "saliency": (
+        "Observed successful ApplicationService saliency output and a decoded Qt "
+        "screenshot for this run."
+    ),
+    "reproducibility_and_limitations": (
+        "The run is bound to a clean application source digest, registry digest, "
+        "dataset revision, seed, and immutable published files."
+    ),
+}
+
+
+def _workflow_text(
+    dataset: dict[str, Any],
+    record: dict[str, Any],
+    selected_files: str,
+    labels: str,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Render choices and stage details from the same reviewed workflow."""
+    source_digest = record["generated_from"]["source_sha256"]
     import_contract = dataset["import"]
     choices = import_contract["choices"]
     workflow = dataset["workflow"]
@@ -637,11 +625,38 @@ def _stage_details(
     quality = workflow["quality_acceptance"]
     saliency = workflow["saliency"]
     source_files = ", ".join(_code(item["relative_path"]) for item in dataset["files"])
-    selected_files = ", ".join(
-        _code(item) for item in import_contract["selected_eeg_files"]
+    preprocessing = []
+    for operation in workflow["preprocessing"]:
+        if operation["operation"] == "bandpass":
+            preprocessing.append(
+                f"band-pass {_code(operation['low_freq'])} to "
+                f"{_code(operation['high_freq'])} Hz"
+            )
+        else:
+            preprocessing.append(str(operation["operation"]))
+    preprocessing_text = ", ".join(preprocessing)
+    mappings = _mapping_lines(dataset)
+    epoch_window = f"{_code(epoch['t_min'])} to {_code(epoch['t_max'])} s"
+    baseline = _code(epoch["baseline"])
+    split_text = (
+        f"{_code(split['test_ratio'])} test and {_code(split['val_ratio'])} "
+        f"validation by {_code(split['split_strategy'])}; {_code(split['training_mode'])}"
     )
-    labels = ", ".join(_code(item) for item in epoch["event_ids"])
-    preprocessing = _workflow_lines(dataset)[0].removeprefix("Preprocess: ")
+    training_params = (
+        f"up to {_code(training['epochs'])} epochs, batch {_code(training['batch_size'])}, "
+        f"learning rate {_code(training['learning_rate'])}"
+    )
+    choice_lines = [
+        *mappings,
+        f"Preprocess: {preprocessing_text}.",
+        f"Epoch: {epoch_window}, baseline {baseline}.",
+        f"Split: {split_text} training.",
+        (
+            f"Planned training: {_code(training['name'])} on {_code(training['device'])}, "
+            f"{training_params}, checkpoint choice {_code(training['evaluation_option'])}."
+        ),
+    ]
+
     acceptance = "; ".join(
         (
             f"{_code(rule['metric'])} {rule['operator']} "
@@ -661,28 +676,17 @@ def _stage_details(
         ],
         "labels_and_metadata": [
             f"Label carrier: {_code(choices['label_carrier'])}.",
-            *_mapping_lines(dataset),
+            *mappings,
         ],
-        "preprocess": [f"Planned setting: {preprocessing}"],
+        "preprocess": [f"Planned setting: {preprocessing_text}."],
         "epoch": [
-            (
-                f"Planned window: {_code(epoch['t_min'])} to {_code(epoch['t_max'])} s; "
-                f"baseline {_code(epoch['baseline'])}; labels {labels}."
-            )
+            f"Planned window: {epoch_window}; baseline {baseline}; labels {labels}."
         ],
-        "split": [
-            (
-                f"Planned split: {_code(split['test_ratio'])} test and "
-                f"{_code(split['val_ratio'])} validation by "
-                f"{_code(split['split_strategy'])}; {_code(split['training_mode'])} mode."
-            )
-        ],
+        "split": [f"Planned split: {split_text} mode."],
         "model_and_training": [
             (
                 f"Planned profile: {_code(training['name'])}, {_code(training['device'])}, "
-                f"up to {_code(training['epochs'])} epochs, batch "
-                f"{_code(training['batch_size'])}, learning rate "
-                f"{_code(training['learning_rate'])}, {_code(training['optimizer'])}."
+                f"{training_params}, {_code(training['optimizer'])}."
             ),
             f"Stopping boundary from the source contract: {training['stopping_budget']}",
         ],
@@ -690,13 +694,11 @@ def _stage_details(
             f"Planned held-out split: {_code(quality['held_out_split'])}.",
             f"Planned acceptance comparisons: {acceptance}.",
             quality["test_access_policy"],
-            "No measured value is published on this page.",
         ],
         "saliency": [
             "Planned methods: "
             + ", ".join(_code(item) for item in saliency["methods"])
             + ".",
-            "No saliency image is published on this page.",
         ],
         "reproducibility_and_limitations": [
             f"Planned seed: {_code(workflow['seed'])}.",
@@ -705,47 +707,12 @@ def _stage_details(
         ],
     }
     if record.get("publication_status") == "bounded":
-        observed = {
-            "source_and_dataset": (
-                "Observed source files matched the exact registry inventory, byte sizes, "
-                "declared checksums, and recorded SHA-256 values."
-            ),
-            "import_scope": "Observed import/review state in the identified Qt run.",
-            "labels_and_metadata": (
-                "Observed route labels matched the predeclared dataset semantics."
-            ),
-            "preprocess": "Observed successful preprocessing commands in the run trace.",
-            "epoch": "Observed successful epoch creation in the run trace.",
-            "split": "Observed successful dataset split creation in the run trace.",
-            "model_and_training": (
-                "Observed completed showcase training with immutable multi-point curve data."
-            ),
-            "evaluation": (
-                "Observed accepted held-out test metrics; values are shown below and apply "
-                "only to this identified run."
-            ),
-            "saliency": (
-                "Observed successful ApplicationService saliency output and a decoded Qt "
-                "screenshot for this run."
-            ),
-            "reproducibility_and_limitations": (
-                "The run is bound to a clean application source digest, registry digest, "
-                "dataset revision, seed, and immutable published files."
-            ),
-        }
-        details["evaluation"] = [
-            line
-            for line in details["evaluation"]
-            if line != "No measured value is published on this page."
-        ]
-        details["saliency"] = [
-            line
-            for line in details["saliency"]
-            if line != "No saliency image is published on this page."
-        ]
-        for key, line in observed.items():
+        for key, line in _OBSERVED_STAGE_NOTES.items():
             details[key].append(line)
-    return details
+    else:
+        details["evaluation"].append("No measured value is published on this page.")
+        details["saliency"].append("No saliency image is published on this page.")
+    return choice_lines, details
 
 
 def _render_moabb_page(
@@ -775,7 +742,10 @@ def _render_moabb_page(
     event_labels = ", ".join(
         _code(item) for item in dataset["workflow"]["epoch"]["event_ids"]
     )
-    stage_details = _stage_details(dataset, source_digest, record)
+    choice_lines, stage_details = _workflow_text(
+        dataset, record, selected_files, event_labels
+    )
+    screenshots = _stage_screenshots(record)
     stage_sections = []
     for heading, key in CASE_STAGES:
         stage = record["stages"][key]
@@ -783,16 +753,14 @@ def _render_moabb_page(
         detail_lines = "\n".join(f"- {line}" for line in stage_details[key])
         if stage["evidence_files"]:
             detail_lines += "\n- Published files: " + _evidence_links(
-                stage["evidence_files"], from_case_page=True
+                stage["evidence_files"]
             )
         else:
             detail_lines += "\n- Published XBrainLab run evidence: None."
         supplements = []
         if key == "evaluation":
             supplements.append(_render_observed_metrics(record))
-        screenshots = _render_stage_screenshots(record, key)
-        if screenshots:
-            supplements.append(screenshots)
+        supplements.extend(screenshots.get(key, []))
         if key == "reproducibility_and_limitations":
             supplements.append(_render_limitations(record))
         supplement = "\n\n".join(item for item in supplements if item)
@@ -896,8 +864,7 @@ def _render_moabb_page(
                 "### Choices",
                 "",
                 f"- Use {_code(choices['label_carrier'])} as the label carrier.",
-                *[f"- {line}" for line in _mapping_lines(dataset)],
-                *[f"- {line}" for line in _workflow_lines(dataset)],
+                *[f"- {line}" for line in choice_lines],
                 "",
                 "### Expected checkpoint",
                 "",
@@ -934,7 +901,7 @@ def _render_moabb_page(
                 f"    - **Dataset revision:** {_evidence_value(evidence_identity['dataset_revision'])}",
                 (
                     f"    - **Evidence files:** "
-                    f"{_evidence_links(evidence_identity['evidence_files'], from_case_page=True)}"
+                    f"{_evidence_links(evidence_identity['evidence_files'])}"
                 ),
                 "",
                 '!!! warning "Claim boundary"',
