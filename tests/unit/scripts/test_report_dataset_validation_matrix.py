@@ -3,15 +3,18 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from scripts.validation import report_dataset_validation_matrix as validation_matrix
 from scripts.validation.report_data_interpretation_format_matrix import (
-    REQUIRED_EXTERNAL_LABEL_CONTRACTS,
-    REQUIRED_INTERNAL_EVENT_PROFILES,
+    GENERATED_CONTRACT_CASES,
+    REAL_WORKFLOW_CASES,
     REQUIRED_REVIEWED_LABEL_CASE_IDS,
-    REQUIRED_TIER_FORMATS,
+    REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS,
+    summarize_real_workflow_results,
+    workflow_case_contract,
 )
 from scripts.validation.report_dataset_validation_matrix import (
     PUBLIC_EPOCH_ONLY_FIXTURES,
@@ -46,86 +49,26 @@ def test_public_fixture_dir_uses_canonical_data_root_without_moving_tracked_data
     )
 
 
-def _workflow_snapshot(*, passed: bool = True) -> dict[str, object]:
-    return {
-        "summary": {
-            "all_required_passed": passed,
-            "required_case_count": 20,
-            "passed_required_case_count": 20 if passed else 19,
-            "public_source_family_count": 5,
-            "passed_public_case_count": 7,
-            "public_source_families": [
-                "BBCI",
-                "MNE testing-data",
-                "MNE-BIDS",
-                "PhysioNet",
-                "SCCN / EEGLAB",
-            ],
-            "missing_public_source_families": [],
-            "required_format_count": len(REQUIRED_TIER_FORMATS),
-            "passed_required_format_count": (
-                len(REQUIRED_TIER_FORMATS) if passed else len(REQUIRED_TIER_FORMATS) - 1
-            ),
-            "passed_required_formats": (
-                sorted(REQUIRED_TIER_FORMATS)
-                if passed
-                else sorted(REQUIRED_TIER_FORMATS)[:-1]
-            ),
-            "missing_required_formats": (
-                [] if passed else [sorted(REQUIRED_TIER_FORMATS)[-1]]
-            ),
-            "required_external_label_contract_count": len(
-                REQUIRED_EXTERNAL_LABEL_CONTRACTS
-            ),
-            "passed_external_label_contract_count": (
-                len(REQUIRED_EXTERNAL_LABEL_CONTRACTS)
-                if passed
-                else len(REQUIRED_EXTERNAL_LABEL_CONTRACTS) - 1
-            ),
-            "passed_external_label_contracts": (
-                sorted(REQUIRED_EXTERNAL_LABEL_CONTRACTS)
-                if passed
-                else sorted(REQUIRED_EXTERNAL_LABEL_CONTRACTS)[:-1]
-            ),
-            "missing_external_label_contracts": (
-                [] if passed else [sorted(REQUIRED_EXTERNAL_LABEL_CONTRACTS)[-1]]
-            ),
-            "required_internal_event_profile_count": len(
-                REQUIRED_INTERNAL_EVENT_PROFILES
-            ),
-            "passed_internal_event_profile_count": (
-                len(REQUIRED_INTERNAL_EVENT_PROFILES)
-                if passed
-                else len(REQUIRED_INTERNAL_EVENT_PROFILES) - 1
-            ),
-            "passed_internal_event_profiles": (
-                sorted(REQUIRED_INTERNAL_EVENT_PROFILES)
-                if passed
-                else sorted(REQUIRED_INTERNAL_EVENT_PROFILES)[:-1]
-            ),
-            "missing_internal_event_profiles": (
-                [] if passed else [sorted(REQUIRED_INTERNAL_EVENT_PROFILES)[-1]]
-            ),
-            "reviewed_label_case_count": 11,
-            "passed_reviewed_label_case_count": 11 if passed else 10,
-            "required_reviewed_label_case_count": 11,
-            "required_reviewed_label_case_ids": sorted(
-                REQUIRED_REVIEWED_LABEL_CASE_IDS
-            ),
-            "passed_required_reviewed_label_case_count": 11 if passed else 10,
-            "passed_required_reviewed_label_case_ids": (
-                sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS)
-                if passed
-                else sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS)[:-1]
-            ),
-            "missing_required_reviewed_label_case_ids": (
-                [] if passed else [sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS)[-1]]
-            ),
-            "downgraded_required_reviewed_label_case_ids": [],
-            "choice_preservation_failure_case_ids": [],
-        },
-        "cases": [],
-    }
+def _workflow_snapshot(*, passed: bool = True) -> dict[str, Any]:
+    """Drop one format/internal review and one external contract in the failure case."""
+    omitted = set() if passed else {"public_mne_cnt", "generated_txt_event_order"}
+    rows = []
+    for case in (*REAL_WORKFLOW_CASES, *GENERATED_CONTRACT_CASES):
+        if case.case_id in omitted:
+            continue
+        requirement = REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.get(case.case_id)
+        rows.append(
+            {
+                **workflow_case_contract(case),
+                "status": "passed",
+                "fixture_facts": {"status": "passed"},
+                "reviewed_evidence_tier": requirement.evidence_tier
+                if requirement
+                else "not_required",
+                "reviewed_choice_preserved": True,
+            }
+        )
+    return {"summary": summarize_real_workflow_results(rows), "cases": rows}
 
 
 def test_matrix_protocol_matches_strict_cross_source_runner():
@@ -148,49 +91,18 @@ def test_matrix_protocol_matches_strict_cross_source_runner():
 def test_build_dataset_validation_rows_reports_checked_in_and_public_layers(
     tmp_path: Path,
 ):
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "A01T.gdf")
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / "A01T.mat")
-    _touch(
-        tmp_path / "tests" / "fixtures" / "data" / "multiformat" / "A01T-mini-real.edf"
-    )
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "physionet-eegmmidb-S008R01.edf"
-    )
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "physionet-eegmmidb-S008R04.edf"
-    )
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "bbci-competition-iii-O3VR.gdf"
-    )
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / "sccn-eeglab_data.set")
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "public" / "scan41_short.cnt")
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "mne-bids-tiny-eeg"
-        / "sub-01"
-        / "ses-eeg"
-        / "eeg"
-        / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-    )
+    for filename in (
+        "A01T.gdf",
+        "label/A01T.mat",
+        "multiformat/A01T-mini-real.edf",
+        "public/physionet-eegmmidb-S008R01.edf",
+        "public/physionet-eegmmidb-S008R04.edf",
+        "public/bbci-competition-iii-O3VR.gdf",
+        "public/sccn-eeglab_data.set",
+        "public/scan41_short.cnt",
+        "public/mne-bids-tiny-eeg/sub-01/ses-eeg/eeg/sub-01_ses-eeg_task-rest_eeg.vhdr",
+    ):
+        _touch(tmp_path / "tests/fixtures/data" / filename)
 
     rows = _dataset_rows(_fixture_inventory(tmp_path), None)
 
@@ -284,6 +196,8 @@ def test_checked_in_matrix_requires_nonempty_recordings_and_paired_labels(
         else:
             path.mkdir()
     snapshot = build_snapshot(tmp_path, workflow_snapshot=_workflow_snapshot())
+    assert isinstance(snapshot["rows"], list)
+    assert isinstance(snapshot["strict_validation"], dict)
     assert snapshot["rows"][0]["representative_data"] == "missing"
     assert snapshot["rows"][1]["representative_data"] == "missing"
     requirements = {
@@ -346,16 +260,10 @@ def test_required_dataset_matrix_passes_only_with_source_diverse_fixtures(
 
 
 def test_required_dataset_matrix_rejects_single_source_only(tmp_path: Path):
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "A01T.gdf")
-    _touch(tmp_path / "tests" / "fixtures" / "data" / "label" / "A01T.mat")
-    _touch(
-        tmp_path
-        / "tests"
-        / "fixtures"
-        / "data"
-        / "public"
-        / "physionet-eegmmidb-S008R04.edf"
-    )
+    data = tmp_path / "tests/fixtures/data"
+    _touch(data / "A01T.gdf")
+    _touch(data / "label/A01T.mat")
+    _touch(data / "public/physionet-eegmmidb-S008R04.edf")
 
     requirements = _dataset_requirements(
         _fixture_inventory(tmp_path),

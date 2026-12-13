@@ -57,8 +57,26 @@ def test_source_entry_resolution_rewrites_only_repo_public_fixture_prefix(
     )
 
 
-def test_build_format_capability_snapshot_covers_import_boundary_formats():
+@pytest.fixture
+def report_services(monkeypatch):
+    created = []
+    get_service = format_matrix.get_application_service
+
+    def observe(*args, **kwargs):
+        service = get_service(*args, **kwargs)
+        created.append(service)
+        return service
+
+    monkeypatch.setattr(format_matrix, "get_application_service", observe)
+    return created
+
+
+def test_build_format_capability_snapshot_covers_import_boundary_formats(
+    report_services,
+):
     snapshot = build_format_capability_snapshot()
+    assert len(report_services) == len(format_matrix.FORMAT_CASES)
+    assert all(service.is_closed for service in report_services)
 
     labels = set(snapshot["summary"]["coverage_labels"])
     assert {
@@ -158,7 +176,9 @@ def test_empty_synthetic_matrix_cannot_vacuously_pass(
     assert snapshot["summary"]["all_expected_capabilities_match"] is False
 
 
-def test_real_workflow_case_proves_scan_preview_validate_and_apply(tmp_path: Path):
+def test_real_workflow_case_proves_scan_preview_validate_and_apply(
+    tmp_path: Path, report_services
+):
     fixture = tmp_path / "tiny_raw.fif"
     info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
     raw = mne.io.RawArray(np.zeros((1, 500)), info, verbose="ERROR")
@@ -175,6 +195,7 @@ def test_real_workflow_case_proves_scan_preview_validate_and_apply(tmp_path: Pat
     )
 
     result = run_real_workflow_case(case, tmp_path)
+    assert len(report_services) == 1 and report_services[0].is_closed
 
     assert result["status"] == "passed"
     assert result["evidence_level"] == "real_application_workflow"
@@ -194,8 +215,26 @@ def test_real_workflow_case_proves_scan_preview_validate_and_apply(tmp_path: Pat
     assert result["observations"]["label_apply_status"] == "not_applicable"
 
 
+def test_applied_workflow_fails_if_service_cannot_close(monkeypatch):
+    case = next(
+        case for case in REAL_WORKFLOW_CASES if case.case_id == "derived_fif_raw"
+    )
+    service = format_matrix.get_application_service()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(format_matrix, "get_application_service", lambda: service)
+            patch.setattr(service, "close", lambda: None)
+            result = run_real_workflow_case(case)
+        assert result["stages"]["apply"]["ok"]
+        assert result["status"] == "failed"
+        assert result["failed_stage"] == "cleanup"
+    finally:
+        service.close()
+
+
 def test_nonempty_fake_fixture_does_not_count_as_real_workflow_evidence(
     tmp_path: Path,
+    report_services,
 ):
     fixture = tmp_path / "looks-real.edf"
     fixture.write_bytes(b"not an EDF file")
@@ -211,6 +250,7 @@ def test_nonempty_fake_fixture_does_not_count_as_real_workflow_evidence(
     )
 
     result = run_real_workflow_case(case, tmp_path)
+    assert len(report_services) == 1 and report_services[0].is_closed
 
     assert result["status"] == "failed"
     assert result["failed_stage"] in {"preview", "apply"}
@@ -284,6 +324,7 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
     assert summary["choice_preservation_failure_case_ids"] == []
     assert summary["public_source_families"] == []
     assert summary["all_required_passed"] is False
+    assert summary["duplicate_case_ids"] == []
     assert summary["evidence_layers"] == {
         "checked_in_and_derived_formats": {
             "required_case_count": 8,
@@ -310,12 +351,7 @@ def test_real_workflow_snapshot_exercises_hermetic_label_contracts(
             "counts_toward_public_source_diversity": True,
         },
     }
-    generated_cases = [
-        case
-        for case in snapshot["cases"]
-        if case["evidence_scope"] == "generated_contract"
-    ]
-    assert {case["reviewed_evidence_tier"] for case in generated_cases} == {
+    assert {case["reviewed_evidence_tier"] for case in cases.values()} == {
         "generated_supervised_contract"
     }
 
@@ -457,7 +493,7 @@ def test_sccn_review_marks_rt_and_square_as_non_class_events():
     case = next(
         case for case in REAL_WORKFLOW_CASES if case.case_id == "public_sccn_eeglab"
     )
-    choices = _workflow_choices(case, Path.cwd())
+    choices = _workflow_choices(case, Path.cwd() / case.source_entry, Path.cwd())
 
     assert case.expected_supervised_ready is False
     assert choices["internal_event_selection"] == {

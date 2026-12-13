@@ -12,7 +12,7 @@ import logging
 import tempfile
 import warnings
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -42,7 +42,6 @@ from XBrainLab.backend.application.commands import (
 from XBrainLab.backend.application.results import CommandResult
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.logger import logger as xbrainlab_logger
 
 WORKFLOW_STAGES = ("scan", "preview", "validate", "apply")
@@ -791,29 +790,47 @@ EXPECTED_INTERNAL_CHOICE_SIGNATURES = {
     },
 }
 
-EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
-    "checked_in_graz_gdf_mat": {
-        "selected_label_field": "classlabel",
-        "selected_anchor": "768",
-        "selected_target_event_codes": ["768"],
-        "selected_duration_field": "",
-        "placement_method": "eeg_event",
-        "time_model": "trial_order",
-        "sample_index_base": "",
-        "sample_index_origin": "",
-        "class_map": {"1": "1", "2": "2", "3": "3", "4": "4"},
-    },
-    "public_mne_bids_eeg": {
-        "selected_label_field": "trial_type",
-        "selected_anchor": "onset",
+
+def _external_signature(
+    field: str,
+    anchor: str,
+    placement: str,
+    time_model: str,
+    classes: dict[str, str],
+    **details: Any,
+) -> dict[str, Any]:
+    """Specify expected applied choices independently of the submitted preview."""
+    return {
+        "selected_label_field": field,
+        "selected_anchor": anchor,
         "selected_target_event_codes": [],
-        "selected_duration_field": "duration",
-        "placement_method": "interval",
-        "time_model": "seconds",
+        "selected_duration_field": "",
+        "placement_method": placement,
+        "time_model": time_model,
         "sample_index_base": "",
         "sample_index_origin": "",
-        "class_map": {"show_stimulus": "show stimulus"},
-        "value_decisions": {
+        "class_map": classes,
+        **details,
+    }
+
+
+EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
+    "checked_in_graz_gdf_mat": _external_signature(
+        "classlabel",
+        "768",
+        "eeg_event",
+        "trial_order",
+        {"1": "1", "2": "2", "3": "3", "4": "4"},
+        selected_target_event_codes=["768"],
+    ),
+    "public_mne_bids_eeg": _external_signature(
+        "trial_type",
+        "onset",
+        "interval",
+        "seconds",
+        {"show_stimulus": "show stimulus"},
+        selected_duration_field="duration",
+        value_decisions={
             "show_stimulus": {
                 "role": "stimulus",
                 "keep_event": True,
@@ -827,63 +844,49 @@ EXPECTED_EXTERNAL_CHOICE_SIGNATURES = {
                 "class_name": None,
             },
         },
-    },
-    "generated_csv_event_order": {
-        "selected_label_field": "label",
-        "selected_anchor": "768",
-        "selected_target_event_codes": ["768"],
-        "selected_duration_field": "",
-        "placement_method": "eeg_event",
-        "time_model": "trial_order",
-        "sample_index_base": "",
-        "sample_index_origin": "",
-        "class_map": {"1": "Left", "2": "Right"},
-    },
-    "generated_csv_sample_time": {
-        "selected_label_field": "label",
-        "selected_anchor": "sample",
-        "selected_target_event_codes": [],
-        "selected_duration_field": "",
-        "placement_method": "time_field",
-        "time_model": "sample_index",
-        "sample_index_base": "zero_based",
-        "sample_index_origin": "recording_relative",
-        "class_map": {"left": "Left", "right": "Right"},
-    },
-    "generated_tsv_interval": {
-        "selected_label_field": "label",
-        "selected_anchor": "onset",
-        "selected_target_event_codes": [],
-        "selected_duration_field": "duration",
-        "placement_method": "interval",
-        "time_model": "seconds",
-        "sample_index_base": "",
-        "sample_index_origin": "",
-        "class_map": {"left": "Left", "right": "Right"},
-    },
-    "generated_csv_event_code": {
-        "selected_label_field": "label",
-        "selected_anchor": "event_code",
-        "selected_target_event_codes": [],
-        "selected_duration_field": "",
-        "placement_method": "event_code",
-        "time_model": "seconds",
-        "sample_index_base": "",
-        "sample_index_origin": "",
-        "class_map": {"left": "Left", "right": "Right"},
-    },
-    "generated_txt_event_order": {
-        "selected_label_field": "line label sequence",
-        "selected_anchor": "768",
-        "selected_target_event_codes": ["768"],
-        "selected_duration_field": "",
-        "placement_method": "eeg_event",
-        "time_model": "trial_order",
-        "sample_index_base": "",
-        "sample_index_origin": "",
-        "class_map": {"1": "Left", "2": "Right"},
-    },
+    ),
+    "generated_csv_event_order": _external_signature(
+        "label",
+        "768",
+        "eeg_event",
+        "trial_order",
+        {"1": "Left", "2": "Right"},
+        selected_target_event_codes=["768"],
+    ),
+    "generated_csv_sample_time": _external_signature(
+        "label",
+        "sample",
+        "time_field",
+        "sample_index",
+        {"left": "Left", "right": "Right"},
+        sample_index_base="zero_based",
+        sample_index_origin="recording_relative",
+    ),
+    "generated_tsv_interval": _external_signature(
+        "label",
+        "onset",
+        "interval",
+        "seconds",
+        {"left": "Left", "right": "Right"},
+        selected_duration_field="duration",
+    ),
+    "generated_csv_event_code": _external_signature(
+        "label",
+        "event_code",
+        "event_code",
+        "seconds",
+        {"left": "Left", "right": "Right"},
+    ),
+    "generated_txt_event_order": _external_signature(
+        "line label sequence",
+        "768",
+        "eeg_event",
+        "trial_order",
+        {"1": "Left", "2": "Right"},
+        selected_target_event_codes=["768"],
+    ),
 }
+
 
 GENERATED_LABEL_FILENAMES = {
     "generated_csv_event_order": "sub-01_task-mi_run-1_labels.csv",
@@ -1002,12 +1005,8 @@ def _canonical_channel_unit(value: object) -> str:
 
 def _source_unit_counts(mne_data: Any, channel_count: int) -> dict[str, int]:
     raw_units = getattr(mne_data, "_orig_units", {})
-    units = (
-        [str(item) for item in raw_units.values()]
-        if isinstance(raw_units, Mapping)
-        else []
-    )
-    counts = Counter(_normalize_source_unit(item) for item in units)
+    units = raw_units.values() if isinstance(raw_units, Mapping) else ()
+    counts = Counter(_normalize_source_unit(str(item)) for item in units)
     unknown_count = max(0, channel_count - len(units))
     if unknown_count:
         counts["unknown"] += unknown_count
@@ -1157,6 +1156,15 @@ def run_report_import(
     return scan, preview, decision, applied
 
 
+@contextlib.contextmanager
+def _report_service() -> Iterator[ApplicationService]:
+    """Detach the temporary study's observers on success, rejection or error."""
+    with contextlib.closing(get_application_service()) as service:
+        yield service
+    if not service.is_closed:
+        raise ReportStageError("cleanup", "ApplicationService close did not complete.")
+
+
 def run_real_workflow_case(
     case: RealWorkflowCase,
     repo_root: Path = ROOT,
@@ -1173,7 +1181,7 @@ def run_real_workflow_case(
     }
     fixture_evidence = _fixture_manifest_evidence(case, repo_root)
     result["fixture_evidence"] = fixture_evidence
-    if not source_path.exists() or not (source_path.is_file() or source_path.is_dir()):
+    if not (source_path.is_file() or source_path.is_dir()):
         result["status"] = "missing"
         result["reason"] = f"Required source is missing: {source_path}"
         return result
@@ -1187,138 +1195,103 @@ def run_real_workflow_case(
         result["reason"] = "; ".join(fixture_facts["mismatches"])
         return result
 
-    service: ApplicationService | None = None
     with _suppress_application_info_logs(), mne.use_log_level("ERROR"):
         try:
-            service = get_application_service(Study())
-            scan, preview, validation_payload, apply_result = run_report_import(
-                service,
-                stages,
-                ScanSourceCommand(
-                    source_path=str(source_path), source_hint=case.source_hint
-                ),
-                lambda: PreviewInterpretationCommand(
-                    choices=_workflow_choices(case, repo_root)
-                ),
-            )
-            scan_payload = scan.diagnostics.get("scan_result", {})
-            preview_payload = preview.diagnostics.get("preview", {})
-            candidate_payload = preview.diagnostics.get("candidate", {})
-            label_apply = apply_result.diagnostics.get("label_apply", {})
-            applied_payload = apply_result.diagnostics.get(
-                "applied_interpretation",
-                {},
-            )
-            handoff = apply_result.state.interpretation.epoch_handoff
-            internal_event_count = int(
-                candidate_payload.get("internal_event_preview", {}).get(
-                    "event_count",
-                    0,
+            with _report_service() as service:
+                scan, preview, decision, applied = run_report_import(
+                    service,
+                    stages,
+                    ScanSourceCommand(
+                        source_path=str(source_path), source_hint=case.source_hint
+                    ),
+                    lambda: PreviewInterpretationCommand(
+                        choices=_workflow_choices(case, source_path, repo_root)
+                    ),
                 )
-                or 0
-            )
-            source_event_count = _source_event_count(
-                case,
-                candidate_payload,
-                internal_event_count,
-            )
-            choice_evidence = _reviewed_choice_evidence(
-                case.case_id,
-                applied_payload,
-            )
-            observations = {
-                "eeg_file_count": len(scan_payload.get("eeg_files", [])),
-                "label_carrier_count": len(
-                    scan_payload.get("label_carriers", []),
-                ),
-                "preview_summary": str(preview_payload.get("summary", "")),
-                "validation_decision": str(
-                    validation_payload.get("decision", ""),
-                ),
-                "required_confirmation_count": len(
-                    validation_payload.get("required_confirmations", []),
-                ),
-                "blocked_reasons": list(
-                    validation_payload.get("blocked_reasons", []),
-                ),
-                "scan_warnings": list(scan_payload.get("warnings", [])),
-                "interpretation_warnings": list(
-                    candidate_payload.get("warnings", []),
-                ),
-                "internal_event_count": internal_event_count,
-                "source_event_count": source_event_count,
-                "selected_internal_events": list(
-                    candidate_payload.get("internal_event_selection", {}).get(
-                        "label_event_codes",
-                        [],
-                    )
-                ),
-                "run_event_mapping_count": len(
-                    handoff.get("run_event_mappings", {}),
-                ),
-                "label_apply_status": str(label_apply.get("status", "")),
-                "raw_file_count": apply_result.state.raw.count,
-                "applied_interpretation": (
-                    apply_result.state.interpretation.has_applied_interpretation
-                ),
-                "bids": bool(
-                    apply_result.state.interpretation.bids.get("is_bids", False),
-                ),
-                "epoch_handoff_ready": bool(handoff.get("ready", False)),
-                "supervised_ready": bool(
-                    handoff.get("supervised_ready", False),
-                ),
-                "label_source": str(handoff.get("label_source", "")),
-                "default_epoch_events": list(
-                    handoff.get("default_epoch_events", []),
-                ),
-                "reviewed_choice_signature": choice_evidence["observed"],
-                "reviewed_choice_expected": choice_evidence["expected"],
-                "reviewed_choice_preserved": choice_evidence["preserved"],
-                "fixture_facts_verified": fixture_facts["status"]
-                in {
-                    "not_applicable",
-                    "passed",
-                },
-            }
-            observations["reviewed_evidence_tier"] = _reviewed_evidence_tier(
-                case.case_id,
-                observations,
+            observations = _workflow_observations(
+                case, scan, preview, decision, applied, fixture_facts["status"]
             )
             result["reviewed_evidence_tier"] = observations["reviewed_evidence_tier"]
             result["reviewed_choice_preserved"] = observations[
                 "reviewed_choice_preserved"
             ]
             result["observations"] = observations
-            mismatches = workflow_expectation_mismatches(case, observations)
-            if mismatches:
-                result["failed_stage"] = "evidence_assertion"
-                result["reason"] = "; ".join(mismatches)
-                return result
-            result.update(
-                {
-                    "status": "passed",
-                    "failed_stage": "",
-                    "reason": "Real ApplicationService lifecycle passed.",
-                }
-            )
+            if mismatches := workflow_expectation_mismatches(case, observations):
+                return _failed_workflow_result(
+                    result, "evidence_assertion", "; ".join(mismatches)
+                )
         except ReportStageError as exc:
             return _failed_workflow_result(result, exc.stage, str(exc))
         except Exception as exc:
             failed_stage = next(
-                (stage for stage in WORKFLOW_STAGES if not bool(stages[stage]["ok"])),
+                (stage for stage in WORKFLOW_STAGES if not stages[stage]["ok"]),
                 "evidence_assertion",
             )
             return _failed_workflow_result(
-                result,
-                failed_stage,
-                f"{type(exc).__name__}: {exc}",
+                result, failed_stage, f"{type(exc).__name__}: {exc}"
             )
+
         else:
+            result.update(
+                status="passed",
+                failed_stage="",
+                reason="Real ApplicationService lifecycle passed.",
+            )
             return result
-        finally:
-            service = None
-            gc.collect()
+
+
+def _workflow_observations(
+    case: RealWorkflowCase,
+    scan: CommandResult,
+    preview: CommandResult,
+    decision: dict[str, Any],
+    applied: CommandResult,
+    facts_status: str,
+) -> dict[str, Any]:
+    source = scan.diagnostics.get("scan_result", {})
+    candidate = preview.diagnostics.get("candidate", {})
+    interpretation = applied.state.interpretation
+    handoff = interpretation.epoch_handoff
+    choice = _reviewed_choice_evidence(
+        case.case_id, applied.diagnostics.get("applied_interpretation", {})
+    )
+    events = candidate.get("internal_event_preview", {})
+    selection = candidate.get("internal_event_selection", {})
+    count = int(events.get("event_count", 0) or 0)
+    observations = {
+        "eeg_file_count": len(source.get("eeg_files", [])),
+        "label_carrier_count": len(source.get("label_carriers", [])),
+        "preview_summary": str(
+            preview.diagnostics.get("preview", {}).get("summary", "")
+        ),
+        "validation_decision": str(decision.get("decision", "")),
+        "required_confirmation_count": len(decision.get("required_confirmations", [])),
+        "blocked_reasons": list(decision.get("blocked_reasons", [])),
+        "scan_warnings": list(source.get("warnings", [])),
+        "interpretation_warnings": list(candidate.get("warnings", [])),
+        "internal_event_count": count,
+        "source_event_count": _source_event_count(case, candidate, count),
+        "selected_internal_events": list(selection.get("label_event_codes", [])),
+        "run_event_mapping_count": len(handoff.get("run_event_mappings", {})),
+        "label_apply_status": str(
+            applied.diagnostics.get("label_apply", {}).get("status", "")
+        ),
+        "raw_file_count": applied.state.raw.count,
+        "applied_interpretation": interpretation.has_applied_interpretation,
+        "bids": bool(interpretation.bids.get("is_bids", False)),
+        "epoch_handoff_ready": bool(handoff.get("ready", False)),
+        "supervised_ready": bool(handoff.get("supervised_ready", False)),
+        "label_source": str(handoff.get("label_source", "")),
+        "default_epoch_events": list(handoff.get("default_epoch_events", [])),
+        "reviewed_choice_signature": choice["observed"],
+        "reviewed_choice_expected": choice["expected"],
+        "reviewed_choice_preserved": choice["preserved"],
+        "fixture_facts_verified": facts_status in {"not_applicable", "passed"},
+    }
+    observations["reviewed_evidence_tier"] = _reviewed_evidence_tier(
+        case.case_id, observations
+    )
+    return observations
 
 
 def build_real_workflow_snapshot(
@@ -1338,6 +1311,8 @@ def build_real_workflow_snapshot(
                 run_real_workflow_case(case, generated_root)
                 for case in GENERATED_CONTRACT_CASES
             )
+    # Release native handles held in reader cycles once per batch.
+    gc.collect()
     summary = summarize_real_workflow_results(results)
     return {
         "evidence_level": "layered_application_workflow_evidence",
@@ -1403,84 +1378,55 @@ def summarize_real_workflow_results(
         ):
             profiles.add(str(row["protocol_choice_profile"]))
 
-    duplicate_case_ids = sorted(duplicates)
-    evidence_scope_mismatch_case_ids = sorted(
+    # The last row drives the per-case projection. Repeats still fail strict
+    # validation, and rows above retain their independent format failures.
+    required = REQUIRED_REAL_WORKFLOW_CASE_IDS & by_id.keys()
+    reviewed = REQUIRED_REVIEWED_LABEL_CASE_IDS & by_id.keys()
+    facts = REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS & by_id.keys()
+    statuses = [by_id[key].get("status") for key in required]
+    passed = {key for key, row in by_id.items() if row.get("status") == "passed"}
+    scope_errors = {
         key
-        for key, scope in REQUIRED_CASE_EVIDENCE_SCOPES.items()
-        if key in by_id and by_id[key].get("evidence_scope") != scope
-    )
-    missing_required_case_ids = sorted(
-        REQUIRED_REAL_WORKFLOW_CASE_IDS.difference(by_id)
-    )
-    passed_ids = {key for key, row in by_id.items() if row.get("status") == "passed"}
-    passed_required_case_ids = sorted(
-        REQUIRED_REAL_WORKFLOW_CASE_IDS.intersection(passed_ids).difference(
-            evidence_scope_mismatch_case_ids
-        )
-    )
-    public_ids = REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS.intersection(
-        passed_required_case_ids
-    )
-    public_families = sorted(
-        {str(by_id[key].get("source_family")) for key in public_ids}
-    )
-    missing_public_families = sorted(
-        REQUIRED_PUBLIC_SOURCE_FAMILIES.difference(public_families)
-    )
-    passed_formats = sorted(observed_formats - failed_formats)
-    passed_required_formats = sorted(REQUIRED_TIER_FORMATS.intersection(passed_formats))
-    missing_required_formats = sorted(REQUIRED_TIER_FORMATS.difference(passed_formats))
-    passed_external_label_contracts = sorted(
-        REQUIRED_EXTERNAL_LABEL_CONTRACTS & contracts
-    )
-    unexpected_passed_external_label_contracts = sorted(
-        contracts - REQUIRED_EXTERNAL_LABEL_CONTRACTS
-    )
-    missing_external_label_contracts = sorted(
-        REQUIRED_EXTERNAL_LABEL_CONTRACTS - contracts
-    )
-    passed_internal_event_profiles = sorted(profiles)
-    missing_internal_event_profiles = sorted(
-        REQUIRED_INTERNAL_EVENT_PROFILES - profiles
-    )
-    missing_reviewed_case_ids = sorted(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS.difference(by_id)
-    )
-    downgraded_reviewed_case_ids = sorted(
-        case_id
-        for case_id, requirement in REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS.items()
-        if case_id in by_id
-        and by_id[case_id].get("reviewed_evidence_tier") != requirement.evidence_tier
-    )
-    choice_failure_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_REVIEWED_LABEL_CASE_IDS
-        if case_id in by_id
-        and not bool(by_id[case_id].get("reviewed_choice_preserved"))
-    )
-    passed_reviewed_case_ids = sorted(
-        REQUIRED_REVIEWED_LABEL_CASE_IDS.intersection(passed_ids).difference(
-            downgraded_reviewed_case_ids, choice_failure_case_ids
-        )
-    )
-    missing_public_fact_case_ids = sorted(
-        REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(by_id)
-    )
-    failed_public_fact_case_ids = sorted(
-        case_id
-        for case_id in REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS
-        if case_id in by_id
-        and by_id[case_id].get("fixture_facts", {}).get("status") != "passed"
-    )
-    passed_public_fact_case_ids = sorted(
-        REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS.difference(
-            missing_public_fact_case_ids, failed_public_fact_case_ids
-        )
-    )
+        for key in required
+        if by_id[key].get("evidence_scope") != REQUIRED_CASE_EVIDENCE_SCOPES[key]
+    }
+    passed_cases = (required & passed) - scope_errors
+    downgraded = {
+        key
+        for key in reviewed
+        if by_id[key].get("reviewed_evidence_tier")
+        != REQUIRED_REVIEWED_LABEL_CASE_REQUIREMENTS[key].evidence_tier
+    }
+    lost_choices = {
+        key for key in reviewed if not by_id[key].get("reviewed_choice_preserved")
+    }
+    passed_reviews = (reviewed & passed) - downgraded - lost_choices
+    failed_facts = {
+        key
+        for key in facts
+        if by_id[key].get("fixture_facts", {}).get("status") != "passed"
+    }
+    strict_failures = [
+        f"{key}: {by_id[key].get('reason', by_id[key].get('status', 'missing'))}"
+        for key in sorted(required - passed)
+    ]
+    missing_cases = REQUIRED_REAL_WORKFLOW_CASE_IDS - required
+    missing_reviews = REQUIRED_REVIEWED_LABEL_CASE_IDS - reviewed
+    missing_facts = REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS - facts
+    passed_facts = facts - failed_facts
+    public_ids = REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS & passed_cases
+    families = {str(by_id[key].get("source_family")) for key in public_ids}
+    missing_families = REQUIRED_PUBLIC_SOURCE_FAMILIES - families
+    passed_formats = observed_formats - failed_formats
+    required_formats = REQUIRED_TIER_FORMATS & passed_formats
+    missing_formats = REQUIRED_TIER_FORMATS - passed_formats
+    passed_contracts = REQUIRED_EXTERNAL_LABEL_CONTRACTS & contracts
+    missing_contracts = REQUIRED_EXTERNAL_LABEL_CONTRACTS - contracts
+    missing_profiles = REQUIRED_INTERNAL_EVENT_PROFILES - profiles
     evidence_layers = {
         name: _summarize_evidence_layer(
             by_id,
-            passed_required_case_ids,
+            passed_cases,
             ids,
             counts_toward_public_source_diversity=public,
         )
@@ -1495,101 +1441,89 @@ def summarize_real_workflow_results(
         )
     }
 
-    strict_failures = [
-        f"{case_id}: {result.get('reason', result.get('status', 'missing'))}"
-        for case_id, result in sorted(by_id.items())
-        if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
-        and result.get("status") != "passed"
-    ]
     for label, values in (
-        ("Duplicate workflow evidence is not allowed", duplicate_case_ids),
+        ("Duplicate workflow evidence is not allowed", duplicates),
         (
             "Evidence scope does not match the fixed case contract",
-            evidence_scope_mismatch_case_ids,
+            scope_errors,
         ),
-        ("Required real-workflow cases are missing", missing_required_case_ids),
-        ("Public source diversity is incomplete", missing_public_families),
-        ("Tier format lifecycle coverage is incomplete", missing_required_formats),
+        ("Required real-workflow cases are missing", missing_cases),
+        ("Public source diversity is incomplete", missing_families),
+        ("Tier format lifecycle coverage is incomplete", missing_formats),
         (
             "External label placement coverage is incomplete",
-            missing_external_label_contracts,
+            missing_contracts,
         ),
         (
             "Reviewed internal-event coverage is incomplete",
-            missing_internal_event_profiles,
+            missing_profiles,
         ),
-        ("Required reviewed-label cases are missing", missing_reviewed_case_ids),
+        ("Required reviewed-label cases are missing", missing_reviews),
         (
             "Required reviewed-label evidence was downgraded",
-            downgraded_reviewed_case_ids,
+            downgraded,
         ),
-        ("Reviewed choices were not preserved", choice_failure_case_ids),
+        ("Reviewed choices were not preserved", lost_choices),
         (
             "Required public fixture fact cases are missing",
-            missing_public_fact_case_ids,
+            missing_facts,
         ),
-        ("Pinned public fixture facts failed", failed_public_fact_case_ids),
+        ("Pinned public fixture facts failed", failed_facts),
     ):
         if values:
-            strict_failures.append(f"{label}: {', '.join(values)}.")
+            strict_failures.append(f"{label}: {', '.join(sorted(values))}.")
 
-    statuses = [
-        result.get("status")
-        for case_id, result in by_id.items()
-        if case_id in REQUIRED_REAL_WORKFLOW_CASE_IDS
-    ]
     return {
         "workflow_stages": list(WORKFLOW_STAGES),
         "required_case_count": len(REQUIRED_REAL_WORKFLOW_CASE_IDS),
         "required_case_ids": sorted(REQUIRED_REAL_WORKFLOW_CASE_IDS),
-        "passed_required_case_count": len(passed_required_case_ids),
-        "passed_required_case_ids": passed_required_case_ids,
-        "missing_required_case_ids": missing_required_case_ids,
-        "duplicate_case_ids": duplicate_case_ids,
-        "evidence_scope_mismatch_case_ids": evidence_scope_mismatch_case_ids,
-        "missing_case_count": statuses.count("missing")
-        + len(missing_required_case_ids),
+        "passed_required_case_count": len(passed_cases),
+        "passed_required_case_ids": sorted(passed_cases),
+        "missing_required_case_ids": sorted(missing_cases),
+        "duplicate_case_ids": sorted(duplicates),
+        "evidence_scope_mismatch_case_ids": sorted(scope_errors),
+        "missing_case_count": statuses.count("missing") + len(missing_cases),
         "failed_case_count": statuses.count("failed"),
         "public_case_count": len(REQUIRED_PUBLIC_SOURCE_WORKFLOW_CASE_IDS),
         "passed_public_case_count": len(public_ids),
-        "public_source_family_count": len(public_families),
-        "public_source_families": public_families,
-        "missing_public_source_families": missing_public_families,
+        "public_source_family_count": len(families),
+        "public_source_families": sorted(families),
+        "missing_public_source_families": sorted(missing_families),
         "observed_format_count": len(observed_formats),
-        "passed_formats": passed_formats,
+        "passed_formats": sorted(passed_formats),
         "required_format_count": len(REQUIRED_TIER_FORMATS),
-        "passed_required_format_count": len(passed_required_formats),
-        "passed_required_formats": passed_required_formats,
-        "missing_required_formats": missing_required_formats,
+        "passed_required_format_count": len(required_formats),
+        "passed_required_formats": sorted(required_formats),
+        "missing_required_formats": sorted(missing_formats),
         "required_external_label_contract_count": len(
             REQUIRED_EXTERNAL_LABEL_CONTRACTS
         ),
-        "passed_external_label_contract_count": len(passed_external_label_contracts),
-        "passed_external_label_contracts": passed_external_label_contracts,
+        "passed_external_label_contract_count": len(passed_contracts),
+        "passed_external_label_contracts": sorted(passed_contracts),
         "unexpected_passed_external_label_contracts": (
-            unexpected_passed_external_label_contracts
+            sorted(contracts - REQUIRED_EXTERNAL_LABEL_CONTRACTS)
         ),
-        "missing_external_label_contracts": missing_external_label_contracts,
+        "missing_external_label_contracts": sorted(missing_contracts),
         "required_internal_event_profile_count": len(REQUIRED_INTERNAL_EVENT_PROFILES),
-        "passed_internal_event_profile_count": len(passed_internal_event_profiles),
-        "passed_internal_event_profiles": passed_internal_event_profiles,
-        "missing_internal_event_profiles": missing_internal_event_profiles,
+        "passed_internal_event_profile_count": len(profiles),
+        "passed_internal_event_profiles": sorted(profiles),
+        "missing_internal_event_profiles": sorted(missing_profiles),
         "required_reviewed_label_case_count": len(REQUIRED_REVIEWED_LABEL_CASE_IDS),
         "required_reviewed_label_case_ids": sorted(REQUIRED_REVIEWED_LABEL_CASE_IDS),
-        "passed_required_reviewed_label_case_count": len(passed_reviewed_case_ids),
-        "passed_required_reviewed_label_case_ids": passed_reviewed_case_ids,
-        "missing_required_reviewed_label_case_ids": missing_reviewed_case_ids,
-        "downgraded_required_reviewed_label_case_ids": (downgraded_reviewed_case_ids),
-        "choice_preservation_failure_case_ids": choice_failure_case_ids,
+        "passed_required_reviewed_label_case_count": len(passed_reviews),
+        "passed_required_reviewed_label_case_ids": sorted(passed_reviews),
+        "missing_required_reviewed_label_case_ids": sorted(missing_reviews),
+        "downgraded_required_reviewed_label_case_ids": sorted(downgraded),
+        "choice_preservation_failure_case_ids": sorted(lost_choices),
         "reviewed_label_case_count": len(REQUIRED_REVIEWED_LABEL_CASE_IDS),
-        "passed_reviewed_label_case_count": len(passed_reviewed_case_ids),
+        "passed_reviewed_label_case_count": len(passed_reviews),
         "required_public_fixture_fact_count": len(
             REQUIRED_PUBLIC_FIXTURE_FACT_CASE_IDS
         ),
-        "passed_public_fixture_fact_count": len(passed_public_fact_case_ids),
-        "passed_public_fixture_fact_case_ids": passed_public_fact_case_ids,
-        "missing_public_fixture_fact_case_ids": missing_public_fact_case_ids,
-        "failed_public_fixture_fact_case_ids": failed_public_fact_case_ids,
+        "passed_public_fixture_fact_count": len(passed_facts),
+        "passed_public_fixture_fact_case_ids": sorted(passed_facts),
+        "missing_public_fixture_fact_case_ids": sorted(missing_facts),
+        "failed_public_fixture_fact_case_ids": sorted(failed_facts),
         "evidence_layers": evidence_layers,
         "strict_failures": strict_failures,
         "all_required_passed": not strict_failures,
@@ -1598,7 +1532,7 @@ def summarize_real_workflow_results(
 
 def _summarize_evidence_layer(
     by_id: dict[str, dict[str, Any]],
-    passed_required_case_ids: list[str],
+    passed_required_case_ids: frozenset[str],
     required_case_ids: frozenset[str],
     *,
     counts_toward_public_source_diversity: bool,
@@ -1623,49 +1557,34 @@ def _summarize_evidence_layer(
 
 
 def _write_generated_contract_fixtures(root: Path) -> None:
-    """Create valid, tiny EEG and label files for external-carrier contracts."""
+    """Exercise each label parser on its own recording with known event timing."""
+    labels = {
+        "generated_csv_event_order": "label\n1\n2\n1\n2\n",
+        "generated_csv_sample_time": "sample,label\n50,left\n150,right\n",
+        "generated_tsv_interval": "onset\tduration\tlabel\n0.5\t0.2\tleft\n1.5\t0.3\tright\n",
+        "generated_csv_event_code": "event_code,label\n11,left\n12,right\n",
+        "generated_txt_event_order": "1\n2\n1\n2\n",
+    }
     for case in GENERATED_CONTRACT_CASES:
+        profile = case.choice_profile
         case_dir = root / case.source_entry
         case_dir.mkdir(parents=True, exist_ok=True)
-        eeg_path = case_dir / GENERATED_EEG_FILENAME
-        label_path = case_dir / GENERATED_LABEL_FILENAMES[case.choice_profile]
-
-        if case.choice_profile in {
-            "generated_csv_event_order",
-            "generated_txt_event_order",
-        }:
-            data = np.zeros((2, 500), dtype=np.float64)
-            data[1, [50, 150, 250, 350]] = 768
-            info = mne.create_info(
-                ["Cz", "STI 014"],
-                sfreq=100.0,
-                ch_types=cast(Any, ["eeg", "stim"]),
-            )
-        elif case.choice_profile == "generated_csv_event_code":
-            data = np.zeros((2, 500), dtype=np.float64)
-            data[1, [50, 250]] = 11
-            data[1, 150] = 12
-            info = mne.create_info(
-                ["Cz", "STI 014"],
-                sfreq=100.0,
-                ch_types=cast(Any, ["eeg", "stim"]),
-            )
-        else:
-            data = np.zeros((1, 500), dtype=np.float64)
-            info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
+        pulses: tuple[int, ...] = ()
+        if profile in {"generated_csv_event_order", "generated_txt_event_order"}:
+            pulses = (768, 768, 768, 768)
+        elif profile == "generated_csv_event_code":
+            pulses = (11, 12, 11)
+        names = ["Cz", "STI 014"] if pulses else ["Cz"]
+        types = ["eeg", "stim"] if pulses else ["eeg"]
+        data = np.zeros((len(names), 500), dtype=np.float64)
+        if pulses:
+            data[1, 50 : 50 + 100 * len(pulses) : 100] = pulses
+        info = mne.create_info(names, sfreq=100.0, ch_types=cast(Any, types))
         raw = mne.io.RawArray(data, info, verbose="ERROR")
-        raw.save(eeg_path, overwrite=True, verbose="ERROR")
-
-        contents = {
-            "generated_csv_event_order": "label\n1\n2\n1\n2\n",
-            "generated_csv_sample_time": "sample,label\n50,left\n150,right\n",
-            "generated_tsv_interval": (
-                "onset\tduration\tlabel\n0.5\t0.2\tleft\n1.5\t0.3\tright\n"
-            ),
-            "generated_csv_event_code": ("event_code,label\n11,left\n12,right\n"),
-            "generated_txt_event_order": "1\n2\n1\n2\n",
-        }
-        label_path.write_text(contents[case.choice_profile], encoding="utf-8")
+        raw.save(case_dir / GENERATED_EEG_FILENAME, overwrite=True, verbose="ERROR")
+        (case_dir / GENERATED_LABEL_FILENAMES[profile]).write_text(
+            labels[profile], encoding="utf-8"
+        )
 
 
 def build_data_interpretation_validation_snapshot(
@@ -1764,10 +1683,8 @@ def _fixture_manifest_evidence(
 
 
 def _workflow_choices(
-    case: RealWorkflowCase,
-    repo_root: Path,
+    case: RealWorkflowCase, source_path: Path, repo_root: Path
 ) -> dict[str, Any]:
-    source_path = _resolve_source_entry(case.source_entry, repo_root)
     if case.choice_profile == "a01t_external_labels":
         label_path = (repo_root / "tests/fixtures/data/label/A01T.mat").resolve()
         return {
@@ -1924,79 +1841,69 @@ def _reviewed_choice_evidence(
     case_id: str,
     applied_payload: dict[str, Any],
 ) -> dict[str, Any]:
+    expected = EXPECTED_INTERNAL_CHOICE_SIGNATURES.get(
+        case_id
+    ) or EXPECTED_EXTERNAL_CHOICE_SIGNATURES.get(case_id)
+    if expected is None:
+        return {"expected": {}, "observed": {}, "preserved": True}
+    classes = _label_map(applied_payload.get("class_map", {}))
     if case_id in EXPECTED_INTERNAL_CHOICE_SIGNATURES:
-        expected = EXPECTED_INTERNAL_CHOICE_SIGNATURES[case_id]
         selection = applied_payload.get("internal_event_selection", {})
-        raw_run_mappings = applied_payload.get("run_event_mappings", {})
-        run_mappings = {
-            Path(str(path)).name: {
-                str(code): str(label) for code, label in sorted(mapping.items())
-            }
-            for path, mapping in sorted(raw_run_mappings.items())
-            if isinstance(mapping, Mapping)
-        }
-        observed = {
+        observed: dict[str, Any] = {
             "label_event_codes": sorted(
-                str(item) for item in selection.get("label_event_codes", [])
+                map(str, selection.get("label_event_codes", []))
             ),
             "not_label_event_codes": sorted(
-                str(item) for item in selection.get("not_label_event_codes", [])
+                map(str, selection.get("not_label_event_codes", []))
             ),
-            "class_map": {
-                str(code): str(label)
-                for code, label in sorted(
-                    applied_payload.get("class_map", {}).items(),
+            "class_map": classes,
+            "run_event_mappings": {
+                Path(str(path)).name: _label_map(mapping)
+                for path, mapping in sorted(
+                    applied_payload.get("run_event_mappings", {}).items()
                 )
+                if isinstance(mapping, Mapping)
             },
-            "run_event_mappings": run_mappings,
         }
-        return {
-            "expected": expected,
-            "observed": observed,
-            "preserved": observed == expected,
-        }
-    if case_id in EXPECTED_EXTERNAL_CHOICE_SIGNATURES:
-        expected = EXPECTED_EXTERNAL_CHOICE_SIGNATURES[case_id]
+    else:
         plans = applied_payload.get("label_carrier_plan", [])
         plan = plans[0] if isinstance(plans, list) and plans else {}
         observed = {
             "selected_label_field": str(plan.get("selected_label_field", "")),
             "selected_anchor": str(plan.get("selected_anchor", "")),
             "selected_target_event_codes": sorted(
-                str(item) for item in plan.get("selected_target_event_codes", [])
+                map(str, plan.get("selected_target_event_codes", []))
             ),
-            "selected_duration_field": str(
-                plan.get("selected_duration_field", ""),
-            ),
-            "placement_method": str(plan.get("placement_method", "")),
-            "time_model": str(plan.get("time_model", "")),
-            "sample_index_base": str(plan.get("sample_index_base", "")),
-            "sample_index_origin": str(plan.get("sample_index_origin", "")),
-            "class_map": {
-                str(code): str(label)
-                for code, label in sorted(
-                    applied_payload.get("class_map", {}).items(),
+            **{
+                key: str(plan.get(key, ""))
+                for key in (
+                    "selected_duration_field",
+                    "placement_method",
+                    "time_model",
+                    "sample_index_base",
+                    "sample_index_origin",
                 )
             },
+            "class_map": classes,
         }
         if "value_decisions" in expected:
-            raw_decisions = plan.get("value_decisions", {})
             observed["value_decisions"] = {
                 str(value): {
-                    "role": decision.get("role"),
-                    "keep_event": decision.get("keep_event"),
-                    "use_as_class": decision.get("use_as_class"),
-                    "class_name": decision.get("class_name"),
+                    key: decision.get(key)
+                    for key in ("role", "keep_event", "use_as_class", "class_name")
                 }
-                for value, decision in sorted(raw_decisions.items())
+                for value, decision in sorted(plan.get("value_decisions", {}).items())
                 if isinstance(decision, Mapping)
             }
-        return {
-            "expected": expected,
-            "observed": observed,
-            "preserved": observed == expected,
-        }
-    return {"expected": {}, "observed": {}, "preserved": True}
+    return {
+        "expected": expected,
+        "observed": observed,
+        "preserved": observed == expected,
+    }
+
+
+def _label_map(mapping: Mapping[Any, Any]) -> dict[str, str]:
+    return {str(code): str(label) for code, label in sorted(mapping.items())}
 
 
 def _reviewed_evidence_tier(
@@ -2170,16 +2077,14 @@ def render_markdown(snapshot: dict[str, Any]) -> str:
 
 def _run_case(case_dir: Path, case: FormatCase) -> dict[str, Any]:
     source_path = case_dir / case.source_entry
-    service = get_application_service(Study())
-
-    scan = service.execute(
-        ScanSourceCommand(
-            source_path=str(source_path),
-            source_hint=case.source_hint,
+    with _report_service() as service:
+        scan = service.execute(
+            ScanSourceCommand(
+                source_path=str(source_path), source_hint=case.source_hint
+            )
         )
-    )
-    preview = service.execute(PreviewInterpretationCommand())
-    validation = service.execute(ValidateInterpretationCommand())
+        preview = service.execute(PreviewInterpretationCommand())
+        validation = service.execute(ValidateInterpretationCommand())
 
     scan_result = scan.diagnostics["scan_result"]
     preview_payload = preview.diagnostics["preview"]

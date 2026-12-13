@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -115,7 +116,11 @@ class DatasetMatrixRequirement:
 
 
 def _nonempty_file(path: Path) -> bool:
-    return path.exists() and path.is_file() and path.stat().st_size > 0
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
 @dataclass
@@ -197,8 +202,7 @@ def _dataset_rows(
                 ("checked_in_graz_gdf_mat",),
             ),
             label_attach=_label_workflow_status(
-                workflow_cases,
-                ("checked_in_graz_gdf_mat",),
+                workflow_cases, "checked_in_graz_gdf_mat"
             ),
             dataset_generation="separate pipeline integration gate",
             training_smoke="separate one-epoch runner",
@@ -297,10 +301,7 @@ def _dataset_rows(
                 workflow_cases,
                 ("public_mne_bids_eeg",),
             ),
-            label_attach=_label_workflow_status(
-                workflow_cases,
-                ("public_mne_bids_eeg",),
-            ),
+            label_attach=_label_workflow_status(workflow_cases, "public_mne_bids_eeg"),
             dataset_generation="epoch handoff; creation checked separately",
             training_smoke="no",
             notes=(
@@ -331,26 +332,18 @@ def _workflow_status(
 ) -> str:
     if not cases:
         return "workflow not run"
-    present = [cases[case_id] for case_id in case_ids if case_id in cases]
-    passed = sum(case.get("status") == "passed" for case in present)
+    passed = sum(cases.get(key, {}).get("status") == "passed" for key in case_ids)
     return f"scan/preview/validate/apply: {passed}/{len(case_ids)} passed"
 
 
 def _label_workflow_status(
     cases: dict[str, dict[str, Any]],
-    case_ids: tuple[str, ...],
+    case_id: str,
 ) -> str:
     if not cases:
         return "workflow not run"
-    statuses = [
-        str(
-            cases.get(case_id, {})
-            .get("observations", {})
-            .get("label_apply_status", "not run")
-        )
-        for case_id in case_ids
-    ]
-    return ", ".join(statuses)
+    observations = cases.get(case_id, {}).get("observations", {})
+    return str(observations.get("label_apply_status", "not run"))
 
 
 def _dataset_requirements(
