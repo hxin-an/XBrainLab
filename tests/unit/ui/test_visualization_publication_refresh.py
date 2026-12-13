@@ -158,7 +158,7 @@ class _VisualizationApplicationPort(Observable):
     def get_view_publication(self) -> ApplicationViewPublication:
         return self.publication
 
-    def get_saliency_render(self, request):
+    def begin_saliency_render(self, request):
         del request
         raise AssertionError("An empty run catalog must not request render data.")
 
