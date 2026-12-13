@@ -125,7 +125,6 @@ def validate_ci_source_provenance(
     expected_job_key: str,
     expected_github_job: str | None = None,
     expected_runner_os: str | None = None,
-    expected_runner_arch: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate one exact-source payload without accepting partial evidence."""
     try:
@@ -169,11 +168,6 @@ def validate_ci_source_provenance(
         return None, "CI source provenance producer job does not match."
     if expected_runner_os is not None and payload["runner_os"] != expected_runner_os:
         return None, "CI source provenance runner OS does not match."
-    if (
-        expected_runner_arch is not None
-        and payload["runner_arch"] != expected_runner_arch
-    ):
-        return None, "CI source provenance runner architecture does not match."
     return payload, None
 
 

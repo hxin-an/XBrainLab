@@ -1078,8 +1078,6 @@ def run_report_import(
     stages: dict[str, Any],
     source: ScanSourceCommand,
     preview_command: Callable[[], PreviewInterpretationCommand],
-    *,
-    blocked_message: str | None = None,
 ) -> tuple[CommandResult, CommandResult, dict[str, Any], CommandResult]:
     """Resolve choices only after scan succeeds and stop before a blocked apply."""
     scan = report_stage(stages, "scan", service.execute(source))
@@ -1091,8 +1089,7 @@ def run_report_import(
     if decision.get("decision") == "blocked":
         raise ReportStageError(
             "validate",
-            blocked_message
-            or "Validation blocked apply: "
+            "Validation blocked apply: "
             + "; ".join(decision.get("blocked_reasons", [])),
         )
     applied = report_stage(
@@ -1498,12 +1495,10 @@ def _write_generated_contract_fixtures(root: Path) -> None:
         (case_dir / fixture.filename).write_text(fixture.text, encoding="utf-8")
 
 
-def build_data_interpretation_validation_snapshot(
-    repo_root: Path = ROOT,
-) -> dict[str, Any]:
+def build_data_interpretation_validation_snapshot() -> dict[str, Any]:
     """Combine synthetic capability boundaries with real workflow evidence."""
     snapshot = build_format_capability_snapshot()
-    real_workflows = build_real_workflow_snapshot(repo_root)
+    real_workflows = build_real_workflow_snapshot()
     snapshot["real_workflows"] = real_workflows
     summary = snapshot["summary"]
     matched = bool(summary["all_expected_capabilities_match"])

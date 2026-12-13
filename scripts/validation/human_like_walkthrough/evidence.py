@@ -37,6 +37,8 @@ from scripts.validation.human_like_walkthrough.validation import (
 )
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 
+_TOLERANCE_PX = 2
+
 
 @dataclass(frozen=True)
 class VisibleMessage:
@@ -134,18 +136,17 @@ def assistant_main_window_handoff_evidence(
 
 
 def _widget_rect_in(parent: QWidget, child: QWidget) -> QRect:
-    origin = child.mapTo(parent, QPoint(0, 0))
-    return QRect(origin.x(), origin.y(), child.width(), child.height())
+    return QRect(child.mapTo(parent, QPoint(0, 0)), child.size())
 
 
-def _rect_inside(parent: QWidget, rect: QRect, tolerance: int = 2) -> bool:
-    bounds = parent.rect().adjusted(-tolerance, -tolerance, tolerance, tolerance)
-    return bounds.contains(rect)
+def _rect_inside(parent: QWidget, rect: QRect) -> bool:
+    margin = _TOLERANCE_PX
+    return parent.rect().adjusted(-margin, -margin, margin, margin).contains(rect)
 
 
-def _rects_overlap(first: QRect, second: QRect, tolerance: int = 2) -> bool:
+def _rects_overlap(first: QRect, second: QRect) -> bool:
     intersection = first.intersected(second)
-    return intersection.width() > tolerance and intersection.height() > tolerance
+    return min(intersection.width(), intersection.height()) > _TOLERANCE_PX
 
 
 def assistant_main_window_evidence(
@@ -751,13 +752,12 @@ def assistant_error_evidence(panel: Any) -> dict[str, Any]:
     }
 
 
-def _widget_inside(parent: QWidget, child: QWidget, tolerance: int = 2) -> bool:
+def _widget_inside(parent: QWidget, child: QWidget) -> bool:
     origin = child.mapTo(parent, QPoint(0, 0))
     return (
-        origin.x() >= -tolerance
-        and origin.y() >= -tolerance
-        and origin.x() + child.width() <= parent.width() + tolerance
-        and origin.y() + child.height() <= parent.height() + tolerance
+        min(origin.x(), origin.y()) >= -_TOLERANCE_PX
+        and origin.x() + child.width() <= parent.width() + _TOLERANCE_PX
+        and origin.y() + child.height() <= parent.height() + _TOLERANCE_PX
     )
 
 

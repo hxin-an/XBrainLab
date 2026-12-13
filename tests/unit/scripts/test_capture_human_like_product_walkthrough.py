@@ -1194,7 +1194,7 @@ def test_frame_change_uses_the_largest_channel_difference(tmp_path) -> None:
     image.putdata([(0, 0, 18), (0, 0, 19), (19, 0, 0)])
     image.save(second)
     assert _assert_consecutive_complete_frames(
-        first, second, difference_threshold=18, max_changed_pixel_ratio=1
+        first, second, max_changed_pixel_ratio=1
     ) == pytest.approx(2 / 3, abs=1e-6)
 
 

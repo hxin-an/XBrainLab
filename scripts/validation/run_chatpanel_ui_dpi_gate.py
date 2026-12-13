@@ -556,7 +556,6 @@ def validate_dpi_manifest(
     payload: Mapping[str, Any],
     *,
     output_dir: Path,
-    refresh_source_identity: bool = True,
     current_source_identity: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Reject incomplete, stale, or tampered DPI evidence."""
@@ -571,7 +570,7 @@ def validate_dpi_manifest(
     source_ok, source_reason = validate_capture_source_binding(
         payload,
         repo_root=ROOT,
-        refresh_source_identity=refresh_source_identity,
+        refresh_source_identity=True,
         current_source_identity=current_source_identity,
         artifact_name="ChatPanel DPI gate",
     )

@@ -150,11 +150,9 @@ def _validate_search_index(site_root: Path) -> int:
     return len(documents)
 
 
-def validate_portal(
-    portal_root: Path, guide_subpath: Path = GUIDE_SUBPATH
-) -> PortalValidation:
+def validate_portal(portal_root: Path) -> PortalValidation:
     portal_root = portal_root.resolve()
-    guide_root = portal_root / guide_subpath
+    guide_root = portal_root / GUIDE_SUBPATH
     developer_index = portal_root / "index.html"
     developer_testing = portal_root / "developer/testing/index.html"
     user_index = guide_root / "index.html"
@@ -170,7 +168,7 @@ def validate_portal(
 
     developer_refs = _references(developer_index)
     user_refs = _references(user_index)
-    if f"{guide_subpath.as_posix()}/" not in developer_refs:
+    if f"{GUIDE_SUBPATH.as_posix()}/" not in developer_refs:
         raise PortalBuildError("developer homepage does not link to the user guide")
     if "developer/testing/" not in developer_refs:
         raise PortalBuildError(
@@ -231,20 +229,17 @@ def assemble_portal(
     developer_site: Path,
     user_site: Path,
     output_dir: Path,
-    guide_subpath: Path = GUIDE_SUBPATH,
 ) -> PortalValidation:
     developer_site = developer_site.resolve()
     user_site = user_site.resolve()
     output_dir = output_dir.resolve()
 
-    if guide_subpath.is_absolute() or ".." in guide_subpath.parts:
-        raise PortalBuildError(f"invalid user-guide subpath: {guide_subpath}")
     for site in (developer_site, user_site):
         if not (site / "index.html").is_file():
             raise PortalBuildError(f"MkDocs build has no index.html: {site}")
-    if (developer_site / guide_subpath).exists():
+    if (developer_site / GUIDE_SUBPATH).exists():
         raise PortalBuildError(
-            f"developer build already owns reserved route: /{guide_subpath.as_posix()}/"
+            f"developer build already owns reserved route: /{GUIDE_SUBPATH.as_posix()}/"
         )
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -253,10 +248,10 @@ def assemble_portal(
     ) as temporary:
         staged = Path(temporary) / "portal"
         shutil.copytree(developer_site, staged)
-        shutil.copytree(user_site, staged / guide_subpath)
+        shutil.copytree(user_site, staged / GUIDE_SUBPATH)
         # A nested MkDocs 404 assumes a domain root and cannot serve /guide/ URLs.
-        (staged / guide_subpath / "404.html").unlink(missing_ok=True)
-        validation = validate_portal(staged, guide_subpath)
+        (staged / GUIDE_SUBPATH / "404.html").unlink(missing_ok=True)
+        validation = validate_portal(staged)
         _replace_directory(staged, output_dir)
     return validation
 

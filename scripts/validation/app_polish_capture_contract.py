@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from scripts.validation.capture_artifacts import ROOT, collect_source_identity
-from scripts.validation.capture_manifest import DEFAULT_MAX_AGE, SurfaceManifest
+from scripts.validation.capture_manifest import SurfaceManifest
 
 MANIFEST_NAME = "app-polish-evidence.json"
 POLISH_MANIFEST = SurfaceManifest(
@@ -103,7 +103,6 @@ def build_app_polish_evidence(
     expected_surfaces: Sequence[str],
     selected_surfaces: Sequence[str],
     surface_contracts: Mapping[str, Mapping[str, Any]],
-    generated_at: datetime | None = None,
     capture_started_at: datetime | None = None,
     source_identity: Mapping[str, Any] | None = None,
     source_identity_at_start: Mapping[str, Any] | None = None,
@@ -113,7 +112,7 @@ def build_app_polish_evidence(
     observed_device_pixel_ratio: float = 1.0,
 ) -> dict[str, Any]:
     """Build a content-addressed manifest after every capture has settled."""
-    completed = generated_at or datetime.now(UTC)
+    completed = datetime.now(UTC)
     evidence = POLISH_MANIFEST.build(
         output_dir,
         expected_surfaces=expected_surfaces,
@@ -144,7 +143,6 @@ def validate_app_polish_evidence(
     *,
     output_dir: Path,
     require_complete: bool = True,
-    max_age: timedelta | None = DEFAULT_MAX_AGE,
     now: datetime | None = None,
     refresh_source_identity: bool = True,
     current_source_identity: Mapping[str, Any] | None = None,
@@ -155,7 +153,6 @@ def validate_app_polish_evidence(
         output_dir=output_dir,
         expected_surfaces=APP_POLISH_SURFACES,
         require_complete=require_complete,
-        max_age=max_age,
         now=now,
         refresh_source_identity=refresh_source_identity,
         current_source_identity=current_source_identity,

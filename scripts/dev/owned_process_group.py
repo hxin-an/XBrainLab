@@ -347,18 +347,14 @@ def _abort_waiting_bootstrap(process: subprocess.Popen[Any]) -> None:
     _wait_for_exact_process(process)
 
 
-def _wait_for_exact_process(
-    process: subprocess.Popen[Any],
-    *,
-    grace_seconds: float = DEFAULT_TERMINATION_GRACE_SECONDS,
-) -> None:
+def _wait_for_exact_process(process: subprocess.Popen[Any]) -> None:
     try:
-        process.wait(timeout=grace_seconds)
+        process.wait(timeout=DEFAULT_TERMINATION_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
         with suppress(OSError):
             process.kill()
         with suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=grace_seconds)
+            process.wait(timeout=DEFAULT_TERMINATION_GRACE_SECONDS)
 
 
 def signal_owned_group(process: OwnedProcess, *, force: bool) -> None:

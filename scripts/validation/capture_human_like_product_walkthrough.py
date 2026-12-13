@@ -2284,8 +2284,6 @@ def _assert_region_foreground_content(
     bounds: tuple[int, int, int, int],
     *,
     surface_name: str,
-    minimum_foreground_ratio: float = 0.012,
-    minimum_component_count: int = 3,
 ) -> None:
     """Reject sparse line noise that does not resemble painted UI content."""
     with open_frame(screenshot) as captured:
@@ -2304,7 +2302,7 @@ def _assert_region_foreground_content(
 
     foreground = np.asarray(_foreground_mask(region))
     foreground_ratio = np.count_nonzero(foreground) / foreground.size
-    if foreground_ratio < minimum_foreground_ratio:
+    if foreground_ratio < 0.012:
         raise RuntimeError(
             f"{surface_name} foreground coverage is too sparse in "
             f"{_frame_name(screenshot)}: {foreground_ratio:.2%}."
@@ -2331,7 +2329,7 @@ def _assert_region_foreground_content(
     ]
     meaningful_components = len(meaningful)
     component_ratio = sum(meaningful) / foreground.size
-    if meaningful_components < minimum_component_count or component_ratio < 0.004:
+    if meaningful_components < 3 or component_ratio < 0.004:
         raise RuntimeError(
             f"{surface_name} component paint is incomplete in {_frame_name(screenshot)}: "
             f"components={meaningful_components}, coverage={component_ratio:.2%}."

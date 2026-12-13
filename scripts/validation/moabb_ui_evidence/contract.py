@@ -80,13 +80,10 @@ def build_capture_manifest(
     application_source_at_start: Mapping[str, Any] | None = None,
     qt_platform: str,
     datasets: Sequence[Mapping[str, Any]],
-    started_at_utc: str | None = None,
-    completed_at_utc: str | None = None,
     failures: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a manifest whose publication ceiling is derived from stage evidence."""
-    completed = completed_at_utc or datetime.now(UTC).isoformat()
-    started = started_at_utc or completed
+    timestamp = datetime.now(UTC).isoformat()
     dataset_rows = [dict(item) for item in datasets]
     source_at_start = dict(application_source_at_start or application_source)
     source_stable = bool(
@@ -115,8 +112,8 @@ def build_capture_manifest(
         "generator": GENERATOR,
         "run_id": str(run_id),
         "status": status,
-        "started_at_utc": str(started),
-        "completed_at_utc": str(completed),
+        "started_at_utc": timestamp,
+        "completed_at_utc": timestamp,
         "registry": {
             "profile_id": str(registry_profile),
             "sha256": str(registry_sha256),
@@ -151,7 +148,6 @@ def validate_capture_manifest(
     payload: Mapping[str, Any],
     *,
     output_dir: Path,
-    required_dataset_ids: Sequence[str] = REQUIRED_DATASET_IDS,
 ) -> tuple[bool, str]:
     """Validate exact sources, Qt screenshots, and derived site qualification."""
     if payload.get("schema_version") != SCHEMA_VERSION:
@@ -200,7 +196,7 @@ def validate_capture_manifest(
     ):
         return False, "MOABB Qt dataset evidence list is invalid."
     observed_ids = [str(item.get("dataset_id") or "") for item in rows]
-    if observed_ids != list(required_dataset_ids):
+    if observed_ids != list(REQUIRED_DATASET_IDS):
         return False, "MOABB Qt evidence does not cover the exact dataset inventory."
     root = output_dir.expanduser().resolve()
     for item in rows:

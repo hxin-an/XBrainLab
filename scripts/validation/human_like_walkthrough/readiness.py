@@ -62,7 +62,6 @@ def assert_region_has_no_unpainted_block(
     bounds: tuple[int, int, int, int],
     *,
     surface_name: str,
-    black_threshold: int = 5,
     max_black_ratio: float = 0.14,
 ) -> None:
     """Reject pure-black backing-store gaps inside a required product region."""
@@ -70,7 +69,7 @@ def assert_region_has_no_unpainted_block(
     if region.width <= 0 or region.height <= 0:
         raise RuntimeError(f"{surface_name} required region is outside {filename}.")
 
-    dark = np.asarray(_brightest_channel(region)) <= black_threshold
+    dark = np.asarray(_brightest_channel(region)) <= 5
     size = max(min(24, region.width, region.height), 8)
     counts = _tile_counts(dark, size)
     black_ratio = int(counts.sum()) / (region.width * region.height)
@@ -116,7 +115,6 @@ def assert_consecutive_complete_frames(
     second: Path,
     *,
     max_changed_pixel_ratio: float = MAX_CHANGED_PIXEL_RATIO,
-    difference_threshold: int = 18,
 ) -> float:
     """Require two complete captures to settle without a large repaint transition."""
     with Image.open(first) as first_source, Image.open(second) as second_source:
@@ -128,7 +126,7 @@ def assert_consecutive_complete_frames(
             )
         difference = ImageChops.difference(first_image, second_image)
         histogram = _brightest_channel(difference).histogram()
-        changed = sum(histogram[max(0, difference_threshold + 1) :])
+        changed = sum(histogram[19:])
         pixel_count = max(first_image.width * first_image.height, 1)
     changed_ratio = changed / pixel_count
     if changed_ratio > max_changed_pixel_ratio:
@@ -145,8 +143,6 @@ def assert_region_matches_reference(
     reference: Path | Image.Image,
     *,
     surface_name: str,
-    edge_threshold: int = 18,
-    minimum_reference_edge_pixels: int = 4,
     minimum_edge_recall: float = 0.42,
     maximum_changed_pixel_ratio: float = 0.55,
     content_inset: int = 3,
@@ -184,11 +180,8 @@ def assert_region_matches_reference(
         observed = observed.crop(crop_box)
         expected = expected.crop(crop_box)
 
-    metrics = _reference_match_metrics(
-        expected,
-        observed,
-        edge_threshold=edge_threshold,
-    )
+    minimum_reference_edge_pixels = 4
+    metrics = _reference_match_metrics(expected, observed)
     if int(metrics["reference_edge_pixels"]) < minimum_reference_edge_pixels:
         raise RuntimeError(
             f"{surface_name} live reference render has no machine-checkable detail."
@@ -210,7 +203,7 @@ def assert_region_matches_reference(
         "minimum_required_edge_recall": float(minimum_edge_recall),
         "maximum_allowed_changed_pixel_ratio": float(maximum_changed_pixel_ratio),
         "maximum_allowed_missing_detail_tile_ratio": 0.35,
-        "minimum_reference_edge_pixels": int(minimum_reference_edge_pixels),
+        "minimum_reference_edge_pixels": minimum_reference_edge_pixels,
         **metrics,
     }
 
@@ -279,13 +272,11 @@ def _reference_image(reference: Path | Image.Image) -> Image.Image:
 def _reference_match_metrics(
     expected: Image.Image,
     observed: Image.Image,
-    *,
-    edge_threshold: int,
 ) -> dict[str, float | int]:
     expected_gray = ImageOps.grayscale(expected)
     observed_gray = ImageOps.grayscale(observed)
-    expected_edges = _edge_mask(expected_gray, threshold=edge_threshold)
-    observed_edges = _edge_mask(observed_gray, threshold=edge_threshold)
+    expected_edges = _edge_mask(expected_gray)
+    observed_edges = _edge_mask(observed_gray)
     observed_nearby = np.asarray(
         Image.fromarray(observed_edges).filter(ImageFilter.MaxFilter(5))
     )
@@ -321,8 +312,8 @@ def _reference_match_metrics(
     }
 
 
-def _edge_mask(image: Image.Image, *, threshold: int) -> np.ndarray:
-    mask = np.asarray(image.filter(ImageFilter.FIND_EDGES)) >= threshold
+def _edge_mask(image: Image.Image) -> np.ndarray:
+    mask = np.asarray(image.filter(ImageFilter.FIND_EDGES)) >= 18
     if image.width > 4 and image.height > 4:
         mask[:2, :] = mask[-2:, :] = False
         mask[:, :2] = mask[:, -2:] = False
