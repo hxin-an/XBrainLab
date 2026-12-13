@@ -5,7 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from XBrainLab.backend.load_data.choices import CARRIER_CHOICE_FIELDS
+from XBrainLab.backend.load_data.choices import (
+    CARRIER_CHOICE_FIELDS,
+    carrier_targets,
+    target_event_codes,
+)
 from XBrainLab.backend.load_data.pairing import reviewed_target_paths
 
 
@@ -94,6 +98,22 @@ class CarrierPlacementDraft:
             return "relative_time"
         return fallback
 
+    def event_targets(
+        self, selection: list[str] | None, defaults: list[str]
+    ) -> list[str]:
+        """The combined checkbox display is a shared edit only after a toggle."""
+        if selection is not None:
+            return selection
+        if self.reviewed.get("placement_method") not in (None, "eeg_event"):
+            return defaults
+        return (
+            target_event_codes(
+                self.reviewed.get("selected_target_event_codes"),
+                self.reviewed.get("selected_anchor") if defaults else None,
+            )
+            or defaults
+        )
+
     def edited_choices(
         self,
         rule: dict[str, str],
@@ -115,6 +135,8 @@ class CarrierPlacementDraft:
             placement_method=placement,
             duration_field=duration_field,
         )
+        if target_codes and current["anchor"] not in target_codes:
+            current["anchor"] = target_codes[0]
         baseline = {
             key: str(self.original.get(CARRIER_CHOICE_FIELDS[key]) or "").strip()
             for key in current
@@ -133,13 +155,11 @@ class CarrierPlacementDraft:
             and time_model != str(self.original.get("time_model") or "").strip()
         ):
             changed["time_model"] = time_model
-        original_codes = [
-            str(value).strip()
-            for value in self.original.get("selected_target_event_codes", [])
-            if str(value).strip()
-        ]
-        if target_codes and target_codes != original_codes:
-            changed.update(target_event_codes=target_codes, anchor=target_codes[0])
+        original_codes = carrier_targets(
+            self.original.get("selected_target_event_codes")
+        )
+        if target_codes and (changed or target_codes != original_codes):
+            changed["target_event_codes"] = target_codes
         if changed:
             # A changed rule must replay on its own. Persist a target override
             # only when the user changed the automatic pairing.

@@ -195,22 +195,20 @@ class DataInterpretationPreviewDialog(
         self._eeg_file_remap_widgets: dict[str, QComboBox] = {}
         self._label_carrier_remap_widgets: dict[str, QComboBox] = {}
         self._review_summary_value_labels: dict[str, QLabel] = {}
-        self._event_role_widgets: dict[int, QComboBox] = {}
-        self._event_role_items: list[tuple[QTreeWidgetItem, str, str]] = []
+        self._event_role_items: list[tuple[QComboBox, str, str]] = []
         self._original_class_names: dict[str, str] = {}
         self._class_editors: dict[str, QComboBox] = {}
         self._internal_event_user_roles = (
             self._staged_internal_event_roles_from_choices(self._initial_choices)
         )
         self._internal_class_name_edits: dict[str, str] = {}
-        self._target_event_code_selection: list[str] = []
-        self._target_event_selection_touched = False
+        # An empty selection explicitly clears all targets. None follows defaults.
+        self._target_event_code_selection: list[str] | None = None
         self._time_model_rule_touched = False
         self._event_detail_widgets: list[QWidget] = []
         self._match_advanced_visible = False
         self._match_advanced_widgets: list[QWidget] = []
         self._tree_column_specs: dict[int, tuple[int, ...]] = {}
-        self._updating_label_rule = False
         self._label_rule_controls_changed = False
         self._save_recipe_preference: bool | None = None
         self._label_sources = LabelSourceState.from_review(
@@ -817,8 +815,7 @@ class DataInterpretationPreviewDialog(
         self._refresh_label_table_fallback()
         if hasattr(self, "internal_event_card"):
             internal_details_available = bool(
-                self._internal_candidate_label_event_rows()
-                or self._internal_not_used_event_rows()
+                any(self._internal_event_rows())
                 or self._event_role_items
                 or self._original_class_names
             )
@@ -847,7 +844,6 @@ class DataInterpretationPreviewDialog(
             return
         self._clear_event_detail_widgets()
         self._event_role_items.clear()
-        self._event_role_widgets.clear()
         self._original_class_names.clear()
         self._class_editors.clear()
         # QTreeWidget.clear() destroys embedded editors synchronously and can emit
@@ -1924,9 +1920,9 @@ class DataInterpretationPreviewDialog(
                     [self._event_role_display_name(str(name)), "event use", str(role)]
                 )
                 tree_item.setToolTip(0, f"Source event field: {name}")
-                self._event_role_items.append((tree_item, str(name), str(role)))
                 self.event_tree.addTopLevelItem(tree_item)
-                self._install_event_role_selector(tree_item, staged_role)
+                selector = self._install_event_role_selector(tree_item, staged_role)
+                self._event_role_items.append((selector, str(name), str(role)))
 
         if self.event_tree.topLevelItemCount() == 0:
             has_carriers = bool(self.scan_result.get("label_carriers") or [])
@@ -2140,19 +2136,10 @@ class DataInterpretationPreviewDialog(
         projection here makes Review and backend validation receive the same
         selected/not-selected partition that the user just saw.
         """
-        selected = [
-            str(row.get("code") or "").strip()
-            for row in self._internal_candidate_label_event_rows()
-        ]
-        not_selected = [
-            str(row.get("code") or "").strip()
-            for row in self._internal_not_used_event_rows()
-        ]
-        selected = list(dict.fromkeys(code for code in selected if code))
-        not_selected = list(
-            dict.fromkeys(
-                code for code in not_selected if code and code not in selected
-            )
+        training, other = self._internal_event_rows()
+        selected = dict.fromkeys(row["code"].strip() for row in training)
+        not_selected = dict.fromkeys(
+            row["code"].strip() for row in other if row["code"].strip() not in selected
         )
         class_names = {
             code: name
@@ -2160,8 +2147,8 @@ class DataInterpretationPreviewDialog(
             if code in selected and name
         }
         return {
-            "label_event_codes": selected,
-            "not_label_event_codes": not_selected,
+            "label_event_codes": list(selected),
+            "not_label_event_codes": list(not_selected),
             "class_map": class_names,
         }
 
@@ -2237,27 +2224,23 @@ class DataInterpretationPreviewDialog(
         return current_text.replace("_", " ").strip()
 
     def _event_role_overrides(self) -> dict[str, str]:
-        if not self._event_role_items:
-            return {}
         current = {
-            name: self._event_role_item_text(tree_item).strip()
-            for tree_item, name, _original in self._event_role_items
-            if self._event_role_item_text(tree_item).strip()
+            name: role
+            for selector, name, _original in self._event_role_items
+            if (role := self._combo_current_data(selector))
         }
-        changed = any(
+        if any(
             current.get(name, "") != original
-            for _tree_item, name, original in self._event_role_items
-        )
-        return current if changed else {}
+            for _, name, original in self._event_role_items
+        ):
+            return current
+        return {}
 
     def _install_event_role_selector(
         self,
         item: QTreeWidgetItem,
         current_value: str,
-    ) -> None:
-        selector = QComboBox(self.event_tree)
-        self._prepare_table_combo(selector)
-        selector.setToolTip("Choose how this event should be used in the recipe.")
+    ) -> QComboBox:
         choices = [
             ("Class cue", "class cue"),
             ("Class label candidate", "class label candidate"),
@@ -2269,24 +2252,13 @@ class DataInterpretationPreviewDialog(
             ("Run marker", "run marker"),
             ("Ignored", "ignored"),
         ]
-        seen_values: set[str] = set()
-        for display, value in choices:
-            selector.addItem(display, value)
-            seen_values.add(value)
-        if current_value and current_value not in seen_values:
-            selector.addItem(self._label_choice_display(current_value), current_value)
-        current_index = selector.findData(current_value)
-        if current_index >= 0:
-            selector.setCurrentIndex(current_index)
-        self._event_role_widgets[id(item)] = selector
+        selector = self._rule_combo(
+            choices,
+            current_value,
+            "Choose how this event should be used in the recipe.",
+        )
         self.event_tree.setItemWidget(item, 2, selector)
-
-    def _event_role_item_text(self, item: QTreeWidgetItem) -> str:
-        selector = self._event_role_widgets.get(id(item))
-        if selector is not None:
-            value = selector.currentData()
-            return str(value) if value is not None else selector.currentText()
-        return item.text(2)
+        return selector
 
     def _label_carrier_choices(self) -> dict[str, dict[str, Any]]:
         choices: dict[str, dict[str, Any]] = {}
@@ -2297,34 +2269,29 @@ class DataInterpretationPreviewDialog(
         )
         global_rules = {
             "label_field": self._combo_current_data(self.rule_label_field_combo),
-            "anchor": self._placement_alignment(),
             "granularity": self._label_granularity,
             "role": self._combo_current_data(self.rule_use_as_combo),
         }
         placement = self._placement_method
         duration_field = self._combo_current_data(self.interval_duration_combo)
-        target_event_codes = (
+        if placement != "eeg_event" or self._target_event_code_selection is not None:
+            global_rules["anchor"] = self._placement_alignment()
+        defaults = (
             self._event_order_target_codes()
             if placement == "eeg_event" and self._target_eeg_event_choices()
             else []
         )
         for key, draft in self._carrier_plans.items():
-            rule = {}
-            if self._label_rule_controls_changed:
-                rule = global_rules
-            elif (
-                placement == "eeg_event"
-                and self._target_event_row(global_rules["anchor"])
-                and str(draft.original.get("selected_anchor") or "").strip()
-                in {"", "trial order"}
-            ):
-                rule = {"anchor": global_rules["anchor"]}
+            rule = global_rules if self._label_rule_controls_changed else {}
+            codes: list[str] = []
+            if placement == "eeg_event":
+                codes = draft.event_targets(self._target_event_code_selection, defaults)
             changes = draft.edited_choices(
                 rule,
                 placement=placement,
                 duration_field=duration_field,
                 time_model=self._time_model_for_current_label_choice(draft.original),
-                target_codes=target_event_codes,
+                target_codes=codes,
                 decisions=value_decisions.get(key),
             )
             if changes:

@@ -2,6 +2,7 @@
 
 import re
 
+import pytest
 from PyQt6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -795,3 +796,74 @@ def test_match_labels_keeps_controls_visible_when_target_events_need_selection(
     visible_text = _visible_step_text(dialog, "Match Labels")
     assert "Event value decisions" in visible_text
     assert "Target EEG events" in visible_text
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_eeg_event_targets_remain_per_recording_until_checkbox_edit(qtbot, saved):
+    codes = {"a": "769", "b": "770"}
+    paths = {name: f"/tmp/source/{name}.mat" for name in codes}
+    dialog = _make_dialog(
+        qtbot,
+        scan_result={
+            "source_path": "/tmp/source",
+            "eeg_files": [f"/tmp/source/{name}.gdf" for name in codes],
+            "label_carriers": list(paths.values()),
+        },
+        preview={
+            "label_carrier_preview": [
+                {
+                    "path": paths[name],
+                    "name": f"{name}.mat",
+                    "format": "MAT",
+                    "target_file": f"{name}.gdf",
+                    "label_candidates": ["classlabel", "category"],
+                    "selected_label_field": "classlabel",
+                    "selected_anchor": "trial order" if saved else code,
+                    "selected_target_event_codes": [] if saved else [code],
+                    "label_row_count": 2,
+                    "time_model": "trial_order",
+                    "granularity": "trial",
+                    "placement_method": "eeg_event",
+                    "role": "external labels",
+                }
+                for name, code in codes.items()
+            ],
+            "internal_event_preview": {
+                "candidate_label_events": [
+                    {"event_code": code, "use_as": "Class label", "event_count": 2}
+                    for code in codes.values()
+                ],
+            },
+        },
+        choices={
+            "label_carrier_choices": {
+                paths[name]: {"anchor": code, "target_event_codes": [code]}
+                for name, code in codes.items()
+            }
+        }
+        if saved
+        else {},
+        validation_decision={"decision": "needs_confirmation"},
+    )
+    choices = dialog.get_result()["choices"].get("label_carrier_choices", {})
+    for name, code in codes.items():
+        carrier = choices.get(paths[name], {})
+        if saved or carrier:
+            assert carrier["target_event_codes"] == [code]
+            assert carrier["anchor"] == code
+
+    field = dialog.rule_label_field_combo
+    field.setCurrentIndex(field.findData("category"))
+    choices = dialog.get_result()["choices"]["label_carrier_choices"]
+    for name, code in codes.items():
+        carrier = choices[paths[name]]
+        assert carrier["label_field"] == "category"
+        assert carrier["anchor"] == code
+        assert carrier["target_event_codes"] == [code]
+
+    for targets in (["770"], ["769", "770"]):
+        dialog.target_event_buttons["769"].click()
+        choices = dialog.get_result()["choices"]["label_carrier_choices"]
+        for path in paths.values():
+            assert choices[path]["target_event_codes"] == targets
+            assert choices[path]["anchor"] == targets[0]

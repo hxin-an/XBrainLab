@@ -73,7 +73,6 @@ def metadata_fields_in_review_rows(rows: list[ReviewRow]) -> set[str]:
 
 def merge_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
     grouped: dict[tuple[str, str, str, str], list[ReviewRow]] = {}
-    order: list[tuple[str, str, str, str]] = []
     for row in rows:
         target_step, issue, impact, next_action = row
         key = (
@@ -82,14 +81,10 @@ def merge_review_rows(rows: list[ReviewRow]) -> list[ReviewRow]:
             review_text_without_file_refs(impact),
             review_text_without_file_refs(next_action),
         )
-        if key not in grouped:
-            grouped[key] = []
-            order.append(key)
-        grouped[key].append(row)
+        grouped.setdefault(key, []).append(row)
 
     merged: list[ReviewRow] = []
-    for target_step, issue_key, impact_key, next_action_key in order:
-        group_rows = grouped[(target_step, issue_key, impact_key, next_action_key)]
+    for group_rows in grouped.values():
         files = review_group_files(group_rows)
         if len(group_rows) <= 1 or len(files) <= 1:
             merged.extend(group_rows)
@@ -137,35 +132,30 @@ def review_group_detail_text(text: str) -> str:
 
 
 def review_text_without_file_refs(text: str) -> str:
-    normalized = review_file_ref_pattern().sub("{file}", str(text).strip())
+    normalized = _FILE_REF.sub("{file}", str(text).strip())
     normalized = re.sub(r"\s+", " ", normalized).strip()
     return normalized.lower()
 
 
 def review_file_refs(text: str) -> list[str]:
     result: list[str] = []
-    for match in review_file_ref_pattern().finditer(str(text)):
+    for match in _FILE_REF.finditer(str(text)):
         file_name = Path(match.group(0).replace("\\", "/")).name
         if file_name and file_name not in result:
             result.append(file_name)
     return result
 
 
-def review_file_ref_pattern() -> re.Pattern[str]:
-    extensions_pattern = "|".join(
-        re.escape(extension)
-        for extension in ("gdf", "edf", "set", "fif", "vhdr", "mat", "csv", "tsv")
-    )
-    return re.compile(
-        r"(?<![\w.-])(?:[A-Za-z]:)?(?:[\\/][^\s:;,]+)*[\\/]*"
-        rf"[^\\/\s:;,]+\.({extensions_pattern})(?![\w-])",
-        re.IGNORECASE,
-    )
+_FILE_REF = re.compile(
+    r"(?<![\w.-])(?:[A-Za-z]:)?(?:[\\/][^\s:;,]+)*[\\/]*"
+    r"[^\\/\s:;,]+\.(gdf|edf|set|fif|vhdr|mat|csv|tsv)(?![\w-])",
+    re.IGNORECASE,
+)
 
 
 def review_grouped_issue_text(issue: str) -> str:
     text = issue.strip()
-    text = review_file_ref_pattern().sub("{file}", text)
+    text = _FILE_REF.sub("{file}", text)
     replacements = {
         "{file} needs": "Files need",
         "{file} requires": "Files require",
@@ -180,7 +170,7 @@ def review_grouped_issue_text(issue: str) -> str:
 
 
 def review_grouped_next_action_text(next_action: str) -> str:
-    return review_file_ref_pattern().sub("these files", next_action.strip())
+    return _FILE_REF.sub("these files", next_action.strip())
 
 
 def review_grouped_impact_text(files: list[str], details: list[str]) -> str:

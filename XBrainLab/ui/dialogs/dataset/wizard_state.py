@@ -5,18 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from XBrainLab.backend.load_data.choices import choice_strings
 from XBrainLab.backend.load_data.path_identity import (
     normalized_path_identity,
     path_basename,
 )
-
-
-def _paths(values: Any) -> list[str]:
-    if not isinstance(values, list):
-        return []
-    return list(
-        dict.fromkeys(str(item).strip() for item in values if str(item).strip())
-    )
 
 
 def _source_key(path: str) -> str:
@@ -63,7 +56,7 @@ class LabelSourceState:
         else:
             origins = scan.get("label_carrier_sources") or {}
             carriers = []
-            for path in _paths(scan.get("label_carriers")):
+            for path in choice_strings(scan.get("label_carriers")):
                 origin = origins.get(path) if isinstance(origins, dict) else None
                 selected = bool(origin and origin != "auto")
                 carriers.append(
@@ -74,14 +67,15 @@ class LabelSourceState:
                         "source_location": origin if selected else "",
                     }
                 )
-        initial = _paths(scan.get("label_sources"))
+        initial = choice_strings(scan.get("label_sources"))
         folder_keys = {
-            _source_key(path) for path in _paths(scan.get("label_source_folders"))
+            _source_key(path)
+            for path in choice_strings(scan.get("label_source_folders"))
         }
         return cls(
             initial,
             list(initial),
-            _paths(choices.get("excluded_label_carriers")),
+            choice_strings(choices.get("excluded_label_carriers")),
             bool(choices.get("skip_labels")),
             carriers,
             folder_keys,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,7 +56,6 @@ class _DecisionRow:
     coverage_label: QLabel
     evidence_label: QLabel
     edited: bool = False
-    staged: bool = False
 
     @property
     def raw_value(self) -> str:
@@ -215,16 +214,17 @@ class EventValueDecisionEditor(QWidget):
         """Return edited or reopened staged choices, keyed by carrier and value."""
         changed: dict[str, dict[str, dict[str, Any]]] = {}
         for row in self._rows:
-            if not row.edited and not row.staged:
-                continue
-            current_semantics = self._current_semantics(row)
+            semantics = self._current_semantics(row)
             for occurrence in row.occurrences:
-                if not row.staged and current_semantics == self._initial_semantics(
-                    occurrence.decision
+                decision = occurrence.decision
+                # Sharing an editor does not make one file's draft authoritative
+                # for other recordings, including legacy discarded events.
+                if decision.get("_staged_user_choice") is not True and (
+                    not row.edited or semantics == self._initial_semantics(decision)
                 ):
                     continue
                 changed.setdefault(occurrence.carrier_key, {})[occurrence.raw_value] = (
-                    self._choice_payload(row, occurrence)
+                    self._choice_payload(semantics, decision)
                 )
         return changed
 
@@ -304,10 +304,6 @@ class EventValueDecisionEditor(QWidget):
             class_name_editor=class_name_editor,
             coverage_label=coverage_label,
             evidence_label=evidence_label,
-            staged=any(
-                occurrence.decision.get("_staged_user_choice") is True
-                for occurrence in occurrences
-            ),
         )
         self._sync_class_name_editor(row)
         role_selector.currentIndexChanged.connect(
@@ -338,9 +334,6 @@ class EventValueDecisionEditor(QWidget):
 
     def _row_changed(self, row: _DecisionRow) -> None:
         row.edited = True
-        self._emit_change()
-
-    def _emit_change(self, *_args: Any) -> None:
         self.decisions_changed.emit()
 
     @staticmethod
@@ -377,12 +370,10 @@ class EventValueDecisionEditor(QWidget):
             semantics.update(keep_event=True, use_as_class=False)
         return semantics
 
+    @staticmethod
     def _choice_payload(
-        self,
-        row: _DecisionRow,
-        occurrence: _Occurrence,
+        semantics: dict[str, Any], decision: dict[str, Any]
     ) -> dict[str, Any]:
-        semantics = self._current_semantics(row)
         payload: dict[str, Any] = {"role": semantics["role"]}
         if isinstance(semantics["keep_event"], bool):
             payload["keep_event"] = semantics["keep_event"]
@@ -390,7 +381,7 @@ class EventValueDecisionEditor(QWidget):
             payload["use_as_class"] = semantics["use_as_class"]
         if semantics["class_name"]:
             payload["class_name"] = semantics["class_name"]
-        suggestion = str(occurrence.decision.get("suggested_name") or "").strip()
+        suggestion = str(decision.get("suggested_name") or "").strip()
         if suggestion:
             payload["suggested_name"] = suggestion
         payload["decision_source"] = "user_choice"
@@ -468,22 +459,14 @@ class EventValueDecisionEditor(QWidget):
         cls,
         occurrences: list[_Occurrence],
     ) -> list[tuple[_Occurrence, ...]]:
-        by_value: dict[str, list[_Occurrence]] = defaultdict(list)
+        # Occurrences arrive in display order. Keep exact values separate
+        # even when their case-insensitive sorting keys coincide.
+        groups: dict[str, dict[tuple[Any, ...], list[_Occurrence]]] = {}
         for occurrence in occurrences:
-            by_value[occurrence.raw_value].append(occurrence)
-        grouped: list[tuple[_Occurrence, ...]] = []
-        for raw_value in sorted(by_value, key=str.casefold):
-            value_occurrences = by_value[raw_value]
-            by_signature: dict[tuple[Any, ...], list[_Occurrence]] = defaultdict(list)
-            for occurrence in value_occurrences:
-                by_signature[cls._decision_signature(occurrence.decision)].append(
-                    occurrence
-                )
-            if len(by_signature) == 1:
-                grouped.append(tuple(value_occurrences))
-            else:
-                grouped.extend(tuple(group) for group in by_signature.values())
-        return grouped
+            by_signature = groups.setdefault(occurrence.raw_value, {})
+            signature = cls._decision_signature(occurrence.decision)
+            by_signature.setdefault(signature, []).append(occurrence)
+        return [tuple(group) for values in groups.values() for group in values.values()]
 
     @staticmethod
     def _decision_signature(decision: dict[str, Any]) -> tuple[Any, ...]:

@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import QComboBox, QFrame, QLabel, QLineEdit, QScrollArea
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
     EventValueDecisionEditor,
 )
+from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
 
 
 def _unresolved(value: str, *, count: int = 1) -> dict[str, object]:
@@ -267,6 +268,39 @@ def test_editor_groups_identical_values_across_files_and_preserves_output(
     assert (
         decisions["/data/run-01_events.tsv"]["left"]
         == decisions["/data/run-02_events.tsv"]["left"]
+    )
+
+
+def test_restored_decision_does_not_rewrite_other_files_in_a_shared_row(qtbot):
+    first = "/run-01/events.tsv"
+    other = "/run-02/events.tsv"
+    decision = {
+        "suggested_name": "Noise",
+        "decision": "resolved",
+        "role": "artifact",
+        "keep_event": True,
+        "use_as_class": False,
+    }
+    draft = CarrierPlacementDraft.from_review(
+        _carrier(first, {"noise": _unresolved("noise")}),
+        {"value_decisions": {"noise": {**decision, "decision_source": "user_choice"}}},
+        "",
+        {},
+    )
+    legacy = _carrier(other, {"noise": {**decision, "keep_event": False}})
+    editor = EventValueDecisionEditor([draft.reviewed, legacy])
+    qtbot.addWidget(editor)
+
+    assert editor.row_count() == 1
+    restored = editor.changed_decisions_by_carrier()
+    assert set(restored) == {first}
+    assert restored[first]["noise"]["keep_event"] is True
+
+    # An explicit edit of the shared row still applies to both recordings.
+    editor.set_value_decision("noise", role="response", use="ignore")
+    edited = editor.changed_decisions_by_carrier()
+    assert (
+        edited[first]["noise"]["role"] == edited[other]["noise"]["role"] == "response"
     )
 
 

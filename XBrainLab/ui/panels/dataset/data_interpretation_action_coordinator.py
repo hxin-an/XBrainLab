@@ -714,15 +714,11 @@ class DataInterpretationActionCoordinator:
         review_state: _InterpretationReviewState,
         initial_step: str = "",
         loading_token: object | None = None,
-        validated_choices: dict[str, Any] | None = None,
         pending_review_state: _InterpretationReviewState | None = None,
     ) -> InteractionOutcome:
         # A cancelled Validate can leave a newer preview without a decision.
         # Keep the last validated presentation and the user's edits visible,
         # but revalidate against that newer publication before any Apply.
-        comparison_choices = dict(
-            choices if validated_choices is None else validated_choices
-        )
         dialog_kwargs: dict[str, Any] = {
             "scan_result": review_state.scan,
             "preview": review_state.preview,
@@ -773,6 +769,7 @@ class DataInterpretationActionCoordinator:
                 source_path=source_path,
                 source_hint=source_hint,
                 choices=updated_choices,
+                choices_changed=updated_choices != choices,
                 label_sources=label_sources,
                 review_state=review_state,
                 dialog_result=dialog_result,
@@ -780,20 +777,6 @@ class DataInterpretationActionCoordinator:
             )
             if resumed is not None:
                 return resumed
-            if (
-                pending_review_state is not None
-                or updated_choices != comparison_choices
-            ):
-                return self._review_interpretation_for_apply_async(
-                    source_path=source_path,
-                    source_hint=source_hint,
-                    choices=updated_choices,
-                    validated_choices=comparison_choices,
-                    label_sources=label_sources,
-                    review_state=review_state,
-                    pending_review_state=pending_review_state,
-                )
-
             if str(review_state.decision.get("decision")) == "blocked":
                 if dialog_result.get("confirmed") is True:
                     self._show_status(
@@ -903,9 +886,10 @@ class DataInterpretationActionCoordinator:
         label_sources: list[str],
         review_state: _InterpretationReviewState,
         dialog_result: dict[str, Any],
+        choices_changed: bool,
         pending_review_state: _InterpretationReviewState | None = None,
     ) -> InteractionOutcome | None:
-        """Handle an intermediate wizard submission from import or recipe reload."""
+        """Rescan changed sources or revalidate edits before allowing Apply."""
         resume_step = str(dialog_result.get("resume_step") or "").strip()
         next_sources = self._dialog_label_sources(dialog_result, label_sources)
         restore_unscanned_labels = (
@@ -925,9 +909,13 @@ class DataInterpretationActionCoordinator:
                     pending_review_state or review_state
                 ).identity.publication_generation,
             )
-        if not resume_step:
+        if not resume_step and not choices_changed and pending_review_state is None:
             return None
-        if resume_step not in {"Load Labels", "Match Labels", "Review and Import"}:
+        if resume_step and resume_step not in {
+            "Load Labels",
+            "Match Labels",
+            "Review and Import",
+        }:
             return InteractionOutcome.blocked(
                 "The requested review step is unavailable."
             )
@@ -937,7 +925,7 @@ class DataInterpretationActionCoordinator:
             choices=choices,
             label_sources=label_sources,
             review_state=review_state,
-            initial_step=resume_step,
+            initial_step=resume_step or None,
             pending_review_state=pending_review_state,
         )
 
@@ -1310,10 +1298,14 @@ class DataInterpretationActionCoordinator:
         choices: dict[str, Any],
         label_sources: list[str],
         review_state: _InterpretationReviewState,
-        initial_step: str,
+        initial_step: str | None,
         pending_review_state: _InterpretationReviewState | None = None,
     ) -> InteractionOutcome:
-        """Reopen edited choices without rediscovering the admitted source."""
+        """Revalidate the admitted scan before showing a new confirmation.
+
+        Intermediate steps own a loading dialog. A changed final confirmation
+        has no resume step and leaves progress to the operation presenter.
+        """
 
         loading_token: object | None = None
 
@@ -1330,26 +1322,25 @@ class DataInterpretationActionCoordinator:
                 choices=draft_choices,
                 label_sources=list(label_sources),
                 review_state=review_state,
-                initial_step=initial_step,
+                initial_step=initial_step or "Review and Import",
                 pending_review_state=current_state,
             )
 
         def _open_validated_review(
             validated_state: _InterpretationReviewState,
         ) -> InteractionOutcome:
-            if (
-                loading_token is None
-                or self._active_loading_dialog(loading_token) is None
-            ):
-                return InteractionOutcome.cancelled(
-                    "Data interpretation preview was cancelled."
+            reopen_step = "Review and Import"
+            if initial_step is not None:
+                if self._active_loading_dialog(loading_token) is None:
+                    return InteractionOutcome.cancelled(
+                        "Data interpretation preview was cancelled."
+                    )
+                reopen_step = (
+                    "Load Labels"
+                    if initial_step == "Load Labels"
+                    else self._repreview_step_for_decision(validated_state.decision)
                 )
-            reopen_step = (
-                "Load Labels"
-                if initial_step == "Load Labels"
-                else self._repreview_step_for_decision(validated_state.decision)
-            )
-            self._show_status(f"Import review updated · Continue in {reopen_step}")
+                self._show_status(f"Import review updated · Continue in {reopen_step}")
             return self._continue_data_interpretation_import(
                 source_path=source_path,
                 source_hint=source_hint,
@@ -1376,10 +1367,11 @@ class DataInterpretationActionCoordinator:
                 retry_cancelled=_retry_cancelled_repreview,
             )
 
-        loading_token = self._open_loading_dialog(
-            initial_step=initial_step,
-            retry=_dispatch_preview,
-        )
+        if initial_step is not None:
+            loading_token = self._open_loading_dialog(
+                initial_step=initial_step,
+                retry=_dispatch_preview,
+            )
         return _dispatch_preview()
 
     @staticmethod
@@ -1403,59 +1395,6 @@ class DataInterpretationActionCoordinator:
             self._show_status("Dataset import blocked · Review the import settings")
         elif outcome.status.value == "failed":
             self._show_status("Dataset import failed · Review the import settings")
-
-    def _review_interpretation_for_apply_async(
-        self,
-        *,
-        source_path: str,
-        source_hint: str,
-        choices: dict[str, Any],
-        validated_choices: dict[str, Any],
-        label_sources: list[str],
-        review_state: _InterpretationReviewState,
-        pending_review_state: _InterpretationReviewState | None = None,
-    ) -> InteractionOutcome:
-        """Show a fresh decision for edits that invalidated final confirmation."""
-
-        def _apply_validated_review(
-            validated_state: _InterpretationReviewState,
-        ) -> InteractionOutcome:
-            # A final-review edit invalidates the confirmation that accompanied
-            # the prior draft.  The fresh backend decision (including ``safe``)
-            # must be rendered and explicitly confirmed before Apply can run.
-            # Normal Match -> Review already takes the repreview path, so this
-            # only adds the required confirmation after a changed final review.
-            return self._continue_data_interpretation_import(
-                source_path=source_path,
-                source_hint=source_hint,
-                choices=dict(choices),
-                label_sources=list(label_sources),
-                review_state=validated_state,
-                initial_step="Review and Import",
-                validated_choices=dict(choices),
-            )
-
-        def _retry_cancelled_revalidation(
-            current_state: _InterpretationReviewState,
-        ) -> InteractionOutcome:
-            return self._continue_data_interpretation_import(
-                source_path=source_path,
-                source_hint=source_hint,
-                choices=dict(choices),
-                label_sources=list(label_sources),
-                review_state=review_state,
-                initial_step="Review and Import",
-                validated_choices=dict(validated_choices),
-                pending_review_state=current_state,
-            )
-
-        return self._preview_and_validate_interpretation_async(
-            choices=choices,
-            review_state=pending_review_state or review_state,
-            on_validated=_apply_validated_review,
-            error_title="Interpretation preview failed",
-            retry_cancelled=_retry_cancelled_revalidation,
-        )
 
     def _schedule_cancelled_review_reopen(
         self,
@@ -1801,12 +1740,9 @@ class DataInterpretationActionCoordinator:
         raw_sources = dialog_result.get("label_sources")
         if not isinstance(raw_sources, list):
             return list(current_sources)
-        result: list[str] = []
-        for source in raw_sources:
-            text = str(source).strip()
-            if text and text not in result:
-                result.append(text)
-        return result
+        from XBrainLab.backend.load_data.choices import choice_strings  # noqa: PLC0415
+
+        return choice_strings(raw_sources)
 
     def _save_interpretation_recipe(
         self,

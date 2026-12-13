@@ -942,145 +942,63 @@ def test_confirmed_apply_displays_the_owned_operation_through_completion(
     assert data[data[:, 2] == event_ids["Target 0"], 0].tolist() == [100]
 
 
-def test_label_field_repreview_reopens_match_labels_instead_of_applying(
-    monkeypatch,
-) -> None:
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    revised_choices = {
-        "label_carrier_choices": {"/data/sub-01_events.tsv": {"label_field": "value"}}
-    }
-
-    _submit_preview_dialog(
-        monkeypatch,
-        {"confirmed": False, "choices": revised_choices, "resume_step": "Match Labels"},
-    )
-    repreview = MagicMock(
-        return_value=InteractionOutcome.accepted("Preview refresh scheduled.")
-    )
-    apply_review = MagicMock()
-    monkeypatch.setattr(
-        handler._data_interpretation, "_repreview_interpretation_async", repreview
-    )
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_review_interpretation_for_apply_async",
-        apply_review,
-    )
-    review_state = _review_state()
-
-    outcome = handler._data_interpretation._continue_data_interpretation_import(
-        source_path="/data",
-        source_hint="bids",
-        choices={},
-        label_sources=[],
-        review_state=review_state,
-    )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    repreview.assert_called_once_with(
-        source_path="/data",
-        source_hint="bids",
-        choices=revised_choices,
-        label_sources=[],
-        review_state=review_state,
-        initial_step="Match Labels",
-        pending_review_state=None,
-    )
-
-
-def test_complete_match_draft_repreviews_before_first_final_review(monkeypatch) -> None:
-    """A Match Labels decision reaches Review only after backend revalidation."""
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    coordinator = handler._data_interpretation
-    choices = {
-        "label_carrier": "embedded_events",
-        "internal_event_selection": {
-            "label_event_codes": ["769", "770"],
-            "not_label_event_codes": ["768"],
+@pytest.mark.parametrize("resume_step", ["Match Labels", "Review and Import", ""])
+def test_edited_review_checks_the_admitted_scan_before_apply(monkeypatch, resume_step):
+    """Intermediate drafts and changed final confirmations must both revalidate."""
+    coordinator = DatasetActionHandler(MagicMock())._data_interpretation
+    if resume_step == "Review and Import":
+        choices = {
+            "label_carrier": "embedded_events",
+            "internal_event_selection": {
+                "label_event_codes": ["769", "770"],
+                "not_label_event_codes": ["768"],
+                "class_map": {"769": "left", "770": "right"},
+            },
+            "event_roles": {
+                "769": "class label",
+                "770": "class label",
+                "768": "not a label",
+            },
             "class_map": {"769": "left", "770": "right"},
-        },
-        "event_roles": {
-            "769": "class label",
-            "770": "class label",
-            "768": "not a label",
-        },
-        "class_map": {"769": "left", "770": "right"},
-    }
-
+        }
+    else:
+        choices = {
+            "label_carrier_choices": {
+                "/data/sub-01_events.tsv": {"label_field": "value"}
+            }
+        }
     _submit_preview_dialog(
         monkeypatch,
-        {"confirmed": True, "choices": choices, "resume_step": "Review and Import"},
+        {
+            "confirmed": resume_step != "Match Labels",
+            "choices": choices,
+            "resume_step": resume_step,
+        },
     )
-    repreview = MagicMock(return_value=InteractionOutcome.accepted("refresh"))
-    apply_review = MagicMock()
-    monkeypatch.setattr(coordinator, "_repreview_interpretation_async", repreview)
-    monkeypatch.setattr(
-        coordinator, "_review_interpretation_for_apply_async", apply_review
-    )
-    review_state = _review_state()
+    loading = _mock_loading_dialog(monkeypatch)
+    statuses = []
+    monkeypatch.setattr(coordinator, "_show_status", statuses.append)
+    execute = MagicMock(return_value=InteractionOutcome.accepted("scheduled"))
+    monkeypatch.setattr(coordinator, "_execute_interpretation_command_async", execute)
 
     outcome = coordinator._continue_data_interpretation_import(
-        source_path="/data/A01T.gdf",
-        source_hint="file",
-        choices={},
-        label_sources=[],
-        review_state=review_state,
-    )
-
-    assert outcome.status is InteractionStatus.ACCEPTED
-    repreview.assert_called_once_with(
-        source_path="/data/A01T.gdf",
-        source_hint="file",
-        choices=choices,
-        label_sources=[],
-        review_state=review_state,
-        initial_step="Review and Import",
-        pending_review_state=None,
-    )
-    apply_review.assert_not_called()
-
-
-def test_confirm_import_does_not_mask_owned_status_before_async_revalidation(
-    monkeypatch,
-) -> None:
-    panel = MagicMock()
-    handler = DatasetActionHandler(panel)
-    revised_choices = {
-        "label_carrier_choices": {"/data/sub-01_events.tsv": {"label_field": "value"}}
-    }
-    statuses: list[tuple[str, int]] = []
-
-    _submit_preview_dialog(monkeypatch, {"confirmed": True, "choices": revised_choices})
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_show_status",
-        lambda message, timeout_ms=7000: statuses.append((message, timeout_ms)),
-    )
-
-    def _start_revalidation(**_kwargs):
-        assert statuses == []
-        return InteractionOutcome.accepted("Import revalidation scheduled.")
-
-    revalidate = MagicMock(side_effect=_start_revalidation)
-    monkeypatch.setattr(
-        handler._data_interpretation,
-        "_review_interpretation_for_apply_async",
-        revalidate,
-    )
-
-    outcome = handler._data_interpretation._continue_data_interpretation_import(
         source_path="/data",
-        source_hint="bids",
+        source_hint="file",
         choices={},
         label_sources=[],
         review_state=_review_state(publication_generation=17),
     )
 
     assert outcome.status is InteractionStatus.ACCEPTED
+    execute.assert_called_once()
+    command = execute.call_args.args[0]
+    assert isinstance(command, PreviewInterpretationCommand)
+    assert command.scan_id == "scan-1"
+    assert command.choices == choices
+    assert execute.call_args.kwargs["expected_publication_generation"] == 17
     assert statuses == []
-    revalidate.assert_called_once()
+    assert loading.set_stage.called == bool(resume_step)
+    assert (execute.call_args.kwargs["loading_token"] is not None) == bool(resume_step)
 
 
 @pytest.mark.parametrize("resume_step", ["", "Review and Import"])
@@ -1419,11 +1337,11 @@ def test_final_changed_choices_require_a_fresh_review(
     monkeypatch.setattr(coordinator, "_continue_data_interpretation_import", reopen)
     monkeypatch.setattr(coordinator, "_apply_interpretation_async", apply_review)
 
-    outcome = coordinator._review_interpretation_for_apply_async(
+    outcome = coordinator._repreview_interpretation_async(
         source_path="/data/A01T.gdf",
         source_hint="file",
         choices=choices,
-        validated_choices={},
+        initial_step=None,
         label_sources=[],
         review_state=previous_state,
     )
@@ -1437,7 +1355,7 @@ def test_final_changed_choices_require_a_fresh_review(
         label_sources=[],
         review_state=refreshed_state,
         initial_step="Review and Import",
-        validated_choices=choices,
+        loading_token=None,
     )
     apply_review.assert_not_called()
 
@@ -1477,34 +1395,6 @@ def test_blocked_review_closes_without_a_second_error_dialog(monkeypatch) -> Non
 
     assert outcome.status is InteractionStatus.BLOCKED
     present_error.assert_not_called()
-
-
-def test_choice_repreview_uses_existing_scan_without_rescanning(monkeypatch) -> None:
-    handler = DatasetActionHandler(MagicMock())
-    _mock_loading_dialog(monkeypatch)
-    execute = MagicMock(
-        return_value=InteractionOutcome.accepted("Preview refresh scheduled.")
-    )
-    monkeypatch.setattr(
-        handler._data_interpretation, "_execute_interpretation_command_async", execute
-    )
-
-    outcome = handler._data_interpretation._repreview_interpretation_async(
-        source_path="/data",
-        source_hint="bids",
-        choices={"label_carrier_choices": {}},
-        label_sources=[],
-        review_state=_review_state(publication_generation=17),
-        initial_step="Match Labels",
-    )
-
-    assert outcome is not None
-    assert outcome.status is InteractionStatus.ACCEPTED
-    command = execute.call_args.args[0]
-    assert isinstance(command, PreviewInterpretationCommand)
-    assert command.scan_id == "scan-1"
-    assert command.choices == {"label_carrier_choices": {}}
-    assert execute.call_args.kwargs["expected_publication_generation"] == 17
 
 
 @pytest.mark.parametrize(
@@ -1606,7 +1496,9 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
     coordinator = handler._data_interpretation
     _mock_loading_dialog(monkeypatch)
     previous_state = _review_state(publication_generation=17)
-    preview_state = _review_state(publication_generation=18)
+    preview_state = replace(
+        _review_state(publication_generation=18), preview={"summary": "updated"}
+    )
     blocked_state = replace(
         preview_state,
         decision={
@@ -1628,9 +1520,9 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
     apply = MagicMock()
     statuses: list[tuple[str, int]] = []
     monkeypatch.setattr(
-        coordinator,
-        "_review_state_from_parts",
-        MagicMock(side_effect=[preview_state, blocked_state]),
+        application_capabilities,
+        "get_application_view_publication",
+        lambda _panel: _review_publication(generation=18, candidate_id="candidate-1"),
     )
     monkeypatch.setattr(coordinator, "_continue_data_interpretation_import", reopened)
     monkeypatch.setattr(coordinator, "_apply_interpretation_async", apply)
@@ -1644,8 +1536,6 @@ def test_repreview_fresh_blocked_target_reopens_match_labels_without_apply(
         "execute_application_command_async",
         execute,
     )
-    monkeypatch.setattr(modal_presentation, "show_warning", MagicMock())
-    monkeypatch.setattr(modal_presentation, "show_error", MagicMock())
 
     outcome = coordinator._repreview_interpretation_async(
         source_path="/data/ssvep.bdf",

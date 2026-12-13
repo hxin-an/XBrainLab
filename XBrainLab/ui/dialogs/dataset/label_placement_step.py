@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.backend.event_semantics import internal_event_code_from_row
+from XBrainLab.backend.load_data.choices import choice_strings
 from XBrainLab.ui.dialogs.dataset.converted_label_table_dialog import (
     ConvertedLabelTableDialog,
 )
@@ -51,13 +52,11 @@ class LabelPlacementStepMixin(WizardStepHost):
                 self.label_source_mode_combo,
                 "internal_events",
             )
-        self._refresh_event_detail_view()
         if hasattr(self, "pairing_status_label"):
             self._refresh_pairing_status()
         self._refresh_label_source_mode()
 
     def _build_label_values_card(self, layout: QVBoxLayout) -> None:
-        self._updating_label_rule = True
         self.rule_label_field_combo = self._rule_combo(
             self._label_field_rule_choices(),
             self._common_carrier_value("selected_label_field"),
@@ -68,7 +67,6 @@ class LabelPlacementStepMixin(WizardStepHost):
             self._common_carrier_value("role") or "external labels",
             "Choose how these labels will be used downstream.",
         )
-        self._updating_label_rule = False
 
         values_grid = QGridLayout()
         values_grid.setContentsMargins(0, 0, 0, 0)
@@ -110,13 +108,7 @@ class LabelPlacementStepMixin(WizardStepHost):
             self.rule_use_as_combo,
         ):
             selector.currentIndexChanged.connect(self._apply_label_rule_to_preview)
-
-        has_label_rows = bool(self._carrier_plans)
-        for selector in (
-            self.rule_label_field_combo,
-            self.rule_use_as_combo,
-        ):
-            selector.setEnabled(has_label_rows)
+            selector.setEnabled(bool(self._carrier_plans))
 
     def _build_placement_card(self, layout: QVBoxLayout) -> None:
         self._placement_method = self._default_placement_method()
@@ -338,7 +330,6 @@ class LabelPlacementStepMixin(WizardStepHost):
         )
         self.target_event_buttons = {}
         self.target_event_option_frames = {}
-        self._target_event_code_selection = self._default_event_order_target_codes()
         choices = self._target_eeg_event_choices()
         if choices:
             layout.addWidget(self._target_event_header_row())
@@ -977,71 +968,19 @@ class LabelPlacementStepMixin(WizardStepHost):
             return f"{prefix} · {summary} · {status}."
         return f"{prefix} · {status}."
 
-    def _time_field_review(self) -> dict[str, Any]:
-        reviews = self._active_backend_placement_reviews("time_field")
-        if not reviews:
-            return {}
-        current = self._placement_alignment()
-        for review in reviews:
-            if str(review.get("time_field") or "").strip() == current:
-                return review
-        return (
-            reviews[0]
-            if len(reviews) == 1
-            else self._combined_time_field_review(reviews)
-        )
-
-    def _combined_time_field_review(
-        self,
-        reviews: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        combined: dict[str, Any] = {"method": "time_field"}
-        label_rows = [
-            value
-            for value in (
-                self._int_value(review.get("label_rows")) for review in reviews
-            )
-            if value is not None
-        ]
-        numeric_rows = [
-            value
-            for value in (
-                self._int_value(review.get("numeric_rows")) for review in reviews
-            )
-            if value is not None
-        ]
-        if label_rows:
-            combined["label_rows"] = sum(label_rows)
-        if numeric_rows:
-            combined["numeric_rows"] = sum(numeric_rows)
-        mins: list[float] = []
-        maxes: list[float] = []
-        for review in reviews:
-            minimum = self._float_value(review.get("time_min"))
-            maximum = self._float_value(review.get("time_max"))
-            if minimum is not None:
-                mins.append(minimum)
-            if maximum is not None:
-                maxes.append(maximum)
-        if mins:
-            combined["time_min"] = min(mins)
-        if maxes:
-            combined["time_max"] = max(maxes)
-        models = {
-            str(review.get("time_model") or "").strip()
-            for review in reviews
-            if str(review.get("time_model") or "").strip()
-        }
-        if len(models) == 1:
-            combined["time_model"] = next(iter(models))
-        return combined
-
-    def _single_or_combined_placement_review(self, method: str) -> dict[str, Any]:
+    def _placement_review(self, method: str) -> dict[str, Any]:
         reviews = self._active_backend_placement_reviews(method)
         if not reviews:
             return {}
         if len(reviews) == 1:
             return reviews[0]
+        if method == "time_field":
+            current = self._placement_alignment()
+            for review in reviews:
+                if str(review.get("time_field") or "").strip() == current:
+                    return review
+
+        # Preserve unavailable counts as unknown, including for partial scans.
         combined: dict[str, Any] = {"method": method}
         for key in (
             "label_rows",
@@ -1050,50 +989,43 @@ class LabelPlacementStepMixin(WizardStepHost):
             "label_code_count",
             "matched_code_count",
             "missing_code_count",
-            "code_mapping_count",
-            "unlabeled_eeg_event_count",
         ):
-            values = [
-                value
-                for value in (self._int_value(review.get(key)) for review in reviews)
-                if value is not None
+            counts = [
+                count
+                for review in reviews
+                if (count := self._int_value(review.get(key))) is not None
             ]
-            if values:
-                combined[key] = sum(values)
-        missing_codes: list[str] = []
-        matched_codes: list[str] = []
-        seen_codes: dict[str, set[str]] = {
-            "missing_codes": set(),
-            "matched_codes": set(),
-        }
-        for review in reviews:
-            for key, target in (
-                ("missing_codes", missing_codes),
-                ("matched_codes", matched_codes),
-            ):
-                raw_values = review.get(key)
-                if not isinstance(raw_values, list):
-                    continue
-                for value in raw_values:
-                    text = str(value).strip()
-                    if not text or text in seen_codes[key]:
-                        continue
-                    seen_codes[key].add(text)
-                    target.append(text)
-        if missing_codes:
-            combined["missing_codes"] = missing_codes
-        if matched_codes:
-            combined["matched_codes"] = matched_codes
+            if counts:
+                combined[key] = sum(counts)
+        if method == "time_field":
+            for key, aggregate in (("time_min", min), ("time_max", max)):
+                times = [
+                    time
+                    for review in reviews
+                    if (time := self._float_value(review.get(key))) is not None
+                ]
+                if times:
+                    combined[key] = aggregate(times)
+            models = {
+                model
+                for review in reviews
+                if (model := str(review.get("time_model") or "").strip())
+            }
+            if len(models) == 1:
+                combined["time_model"] = next(iter(models))
+        elif method == "event_code":
+            for key in ("missing_codes", "matched_codes"):
+                codes = [
+                    code
+                    for review in reviews
+                    for code in choice_strings(review.get(key))
+                ]
+                if codes:
+                    combined[key] = list(dict.fromkeys(codes))
         return combined
 
-    def _interval_review(self) -> dict[str, Any]:
-        return self._single_or_combined_placement_review("interval")
-
-    def _event_code_review(self) -> dict[str, Any]:
-        return self._single_or_combined_placement_review("event_code")
-
     def _interval_review_rows(self) -> list[tuple[str, str, str]]:
-        review = self._interval_review()
+        review = self._placement_review("interval")
         label_rows = self._int_value(review.get("label_rows"))
         start_rows = self._int_value(review.get("numeric_rows"))
         duration_rows = self._int_value(review.get("duration_numeric_rows"))
@@ -1122,7 +1054,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         ]
 
     def _interval_check_text(self) -> str:
-        review = self._interval_review()
+        review = self._placement_review("interval")
         summary = str(review.get("summary") or "").strip()
         status = str(review.get("status") or "needs_review").replace("_", " ")
         if summary:
@@ -1133,7 +1065,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return "Review interval start and duration/end fields before import."
 
     def _event_code_review_rows(self) -> list[tuple[str, str, str]]:
-        review = self._event_code_review()
+        review = self._placement_review("event_code")
         field = str(review.get("event_code_field") or "").strip() or (
             self._placement_alignment()
         )
@@ -1166,18 +1098,18 @@ class LabelPlacementStepMixin(WizardStepHost):
             (
                 "Matched codes",
                 self._matched_code_count_text(matched_count, code_count),
-                self._list_preview(matched_codes, limit=6) or "No matched codes yet.",
+                self._event_code_list_text(matched_codes) or "No matched codes yet.",
             ),
             (
                 "Missing codes",
                 missing_count_text,
-                self._list_preview(missing_codes, limit=6)
+                self._event_code_list_text(missing_codes)
                 or "Every label code is present in EEG events.",
             ),
         ]
 
     def _event_code_mapping_rows(self) -> Sequence[tuple[str, ...]]:
-        review = self._event_code_review()
+        review = self._placement_review("event_code")
         rows = review.get("code_mappings")
         if not isinstance(rows, list) or not rows:
             return self._event_code_review_rows()
@@ -1193,7 +1125,7 @@ class LabelPlacementStepMixin(WizardStepHost):
                 for value in row.get("label_values", []) or []
                 if str(value).strip()
             ]
-            label_text = self._list_preview(labels, limit=3) or "Needs review"
+            label_text = self._event_code_list_text(labels, limit=3) or "Needs review"
             event_count = self._int_value(row.get("eeg_event_count"))
             events_text = (
                 f"{event_count} events" if event_count is not None else "Not found"
@@ -1209,7 +1141,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return result or self._event_code_review_rows()
 
     def _unlabeled_eeg_event_rows(self) -> list[tuple[str, ...]]:
-        review = self._event_code_review()
+        review = self._placement_review("event_code")
         raw_rows = review.get("unlabeled_eeg_events")
         if isinstance(raw_rows, list) and raw_rows:
             rows: list[tuple[str, ...]] = []
@@ -1261,7 +1193,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return "Needs review."
 
     def _event_code_check_text(self) -> str:
-        review = self._event_code_review()
+        review = self._placement_review("event_code")
         summary = str(review.get("summary") or "").strip()
         status = str(review.get("status") or "needs_review").replace("_", " ")
         if summary:
@@ -1335,7 +1267,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return "Showing first 3 matched label rows."
 
     def _time_field_check_text(self) -> str:
-        review = self._time_field_review()
+        review = self._placement_review("time_field")
         numeric_rows = self._int_value(review.get("numeric_rows"))
         label_rows = self._int_value(review.get("label_rows"))
         parts: list[str] = []
@@ -1352,19 +1284,19 @@ class LabelPlacementStepMixin(WizardStepHost):
             parts.append(
                 "Range: "
                 f"{self._number_text(start)} to {self._number_text(end)} "
-                f"{self._time_field_unit_text()}."
+                f"{self._time_field_unit_text(review)}."
             )
         else:
             parts.append("Range needs review.")
         parts.append("The EEG epoch window will be set later.")
         return " ".join(parts)
 
-    def _time_field_unit_text(self) -> str:
+    def _time_field_unit_text(self, review: dict[str, Any]) -> str:
         raw = ""
         if hasattr(self, "rule_time_model_combo"):
             raw = self._combo_current_data(self.rule_time_model_combo)
         if not raw:
-            raw = str(self._time_field_review().get("time_model") or "").strip()
+            raw = str(review.get("time_model") or "").strip()
         labels = {
             "seconds": "seconds",
             "sample_index": "samples",
@@ -1592,7 +1524,6 @@ class LabelPlacementStepMixin(WizardStepHost):
         self._sync_target_event_buttons()
 
     def _handle_target_event_selection_change(self) -> None:
-        self._target_event_selection_touched = True
         self._target_event_code_selection = [
             value
             for value, checkbox in getattr(self, "target_event_buttons", {}).items()
@@ -1622,8 +1553,6 @@ class LabelPlacementStepMixin(WizardStepHost):
         self._apply_label_rule_to_preview()
 
     def _handle_time_model_change(self) -> None:
-        if self._updating_label_rule:
-            return
         self._time_model_rule_touched = True
         self._apply_label_rule_to_preview()
 
@@ -1652,18 +1581,12 @@ class LabelPlacementStepMixin(WizardStepHost):
     ) -> list[tuple[str, str]]:
         values: list[str] = []
         for draft in self._carrier_plans.values():
-            visible_carrier = draft.reviewed
-            selected = str(visible_carrier.get(selected_key) or "").strip()
-            if selected and selected not in values:
-                values.append(selected)
-            candidates = visible_carrier.get(candidate_key) or []
-            if not isinstance(candidates, list):
-                continue
-            for candidate in candidates:
-                text = str(candidate).strip()
-                if text and text not in values:
-                    values.append(text)
-        return [(self._label_choice_display(value), value) for value in values]
+            values.append(str(draft.reviewed.get(selected_key) or ""))
+            values.extend(choice_strings(draft.reviewed.get(candidate_key)))
+        return [
+            (self._label_choice_display(value), value)
+            for value in choice_strings(values)
+        ]
 
     @staticmethod
     def _label_use_choices() -> list[tuple[str, str]]:
@@ -1704,8 +1627,6 @@ class LabelPlacementStepMixin(WizardStepHost):
         )
 
     def _apply_label_rule_to_preview(self) -> None:
-        if self._updating_label_rule:
-            return
         self._label_rule_controls_changed = True
         self._refresh_label_rule_status()
         self._sync_next_button_state()
@@ -1850,7 +1771,7 @@ class LabelPlacementStepMixin(WizardStepHost):
         return total
 
     def _event_order_target_codes(self) -> list[str]:
-        if self._target_event_code_selection or self._target_event_selection_touched:
+        if self._target_event_code_selection is not None:
             return list(self._target_event_code_selection)
         return self._default_event_order_target_codes()
 
