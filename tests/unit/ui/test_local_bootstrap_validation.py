@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
+from PyQt6.QtTest import QSignalSpy
 
+from tests.model_cache import create_hf_cache
 from XBrainLab.llm.core.config import LLMConfig
-from XBrainLab.llm.core.model_catalog import local_model_spec
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchResolver
 
 
@@ -32,110 +32,65 @@ def _write_settings(path: Path, repo_id: str) -> None:
     )
 
 
-def _create_hf_cache(
-    cache_dir: Path, repo_id: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Readiness uses real artifacts; model-size policy has separate catalog tests.
-    weight = b"x" * 1024
+@pytest.fixture
+def cached_model(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "models"
+    create_hf_cache(cache_dir, LLMConfig.default_local_model_id(), monkeypatch)
     monkeypatch.setattr(
-        "XBrainLab.llm.core.model_catalog.MIN_MODEL_WEIGHT_BYTES", len(weight)
+        "XBrainLab.llm.core.config.user_model_cache_dir", lambda: cache_dir
     )
-    spec = local_model_spec(repo_id)
-    assert spec is not None
-    model_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
-    snapshot_dir = model_root / "snapshots" / spec.revision
-    snapshot_dir.mkdir(parents=True)
-    (model_root / "refs").mkdir(parents=True)
-    (model_root / "blobs").mkdir(parents=True)
-    (model_root / "refs" / "main").write_text(spec.revision, encoding="utf-8")
-    (model_root / "blobs" / "fixture-blob").write_bytes(b"fixture")
+    return cache_dir
 
-    for filename in (
-        "config.json",
-        "tokenizer_config.json",
-        "model.safetensors.index.json",
-    ):
-        (snapshot_dir / filename).write_text("{}", encoding="utf-8")
-    (snapshot_dir / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    "model.embed_tokens.weight": ("model-00001-of-00001.safetensors")
-                }
-            }
-        ),
-        encoding="utf-8",
+
+def _saved_config(tmp_path, repo_id):
+    path = tmp_path / "settings.json"
+    _write_settings(path, repo_id)
+    config = LLMConfig.load_from_file(str(path))
+    assert config is not None
+    config.cache_dir = str(tmp_path / "models")
+    config.load_in_4bit = False
+    return config
+
+
+def _inspect(qtbot, config=None):
+    from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
+
+    dialog = ModelSettingsDialog(config=config)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(
+        lambda: dialog.local_status_label.text() != "Checking...", timeout=3000
     )
-    (snapshot_dir / "model-00001-of-00001.safetensors").write_bytes(weight)
-
-
-def _make_worker():
-    from XBrainLab.llm.agent.worker import AgentWorker
-
-    worker = AgentWorker()
-    dynamic_worker = cast(Any, worker)
-    dynamic_worker.finished = MagicMock()
-    dynamic_worker.chunk_received = MagicMock()
-    worker.error = MagicMock()
-    worker.log = MagicMock()
-    return worker
+    return dialog
 
 
 class TestLocalBootstrapValidation:
-    def test_first_settings_load_repairs_retired_legacy_model_without_stalling(
-        self,
-        qtbot,
-        tmp_path,
-        monkeypatch,
-    ):
-        from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
+    @pytest.fixture(autouse=True)
+    def _installed_dependencies(self, monkeypatch):
+        monkeypatch.setattr(
+            LLMConfig, "missing_local_runtime_packages", lambda self: []
+        )
 
+    def test_first_settings_load_repairs_retired_legacy_model_without_stalling(
+        self, qtbot, tmp_path, monkeypatch, cached_model
+    ):
         retired_repo = "microsoft/Phi-4-mini-instruct"
         product_repo = LLMConfig.default_local_model_id()
         user_settings_path = tmp_path / "user" / "settings.json"
         legacy_settings_path = tmp_path / "repo" / "settings.json"
-        cache_dir = tmp_path / "models"
-        legacy_settings_path.parent.mkdir(parents=True)
+        legacy_settings_path.parent.mkdir()
         _write_settings(legacy_settings_path, retired_repo)
-        _create_hf_cache(cache_dir, product_repo, monkeypatch)
         original_legacy_settings = legacy_settings_path.read_bytes()
-
-        with (
-            patch.object(
-                LLMConfig,
-                "_default_settings_path",
-                return_value=str(user_settings_path),
-            ),
-            patch.object(
-                LLMConfig,
-                "_legacy_settings_path",
-                return_value=str(legacy_settings_path),
-            ),
-            patch(
-                "XBrainLab.llm.core.config.user_model_cache_dir",
-                return_value=cache_dir,
-            ),
-            patch(
-                "XBrainLab.llm.core.config.importlib.util.find_spec",
-                return_value=object(),
-            ),
-        ):
-            dialog = ModelSettingsDialog(
-                parent=None,
-                config=None,
-                agent_manager=MagicMock(),
-            )
-            qtbot.addWidget(dialog)
-            qtbot.waitUntil(
-                lambda: (
-                    dialog._pending_inspection_request_id is None
-                    and dialog._current_local_model_state is not None
-                    and dialog._current_local_model_state.request.model_name
-                    == product_repo
-                ),
-                timeout=3000,
-            )
-
+        monkeypatch.setattr(
+            LLMConfig,
+            "_default_settings_path",
+            staticmethod(lambda: str(user_settings_path)),
+        )
+        monkeypatch.setattr(
+            LLMConfig,
+            "_legacy_settings_path",
+            staticmethod(lambda: str(legacy_settings_path)),
+        )
+        dialog = _inspect(qtbot)
         persisted = json.loads(user_settings_path.read_text(encoding="utf-8"))
         assert persisted["local"]["model_name"] == product_repo
         assert legacy_settings_path.read_bytes() == original_legacy_settings
@@ -146,191 +101,65 @@ class TestLocalBootstrapValidation:
         assert dialog.model_migration_label.isHidden() is True
 
     def test_saved_local_config_and_hf_cache_keep_ui_truth_consistent(
-        self,
-        qtbot,
-        tmp_path,
-        monkeypatch,
+        self, qtbot, tmp_path, cached_model
     ):
-        repo_id = LLMConfig.default_local_model_id()
-        settings_path = tmp_path / "settings.json"
-        cache_dir = tmp_path / "models"
-        _write_settings(settings_path, repo_id)
-        _create_hf_cache(cache_dir, repo_id, monkeypatch)
-
-        config = LLMConfig.load_from_file(str(settings_path))
-        assert config is not None
-        config.cache_dir = str(cache_dir)
+        config = _saved_config(tmp_path, LLMConfig.default_local_model_id())
         config.device = "cpu"
-        config.load_in_4bit = False
-
-        with (
-            patch(
-                "XBrainLab.llm.core.config.importlib.util.find_spec",
-                return_value=object(),
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.model_settings_dialog.LLMConfig.load_from_file",
-                return_value=config,
-            ),
-        ):
-            from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-            dialog = ModelSettingsDialog(
-                parent=None,
-                config=config,
-                agent_manager=MagicMock(),
-            )
-            qtbot.addWidget(dialog)
-            qtbot.waitUntil(
-                lambda: (
-                    dialog._pending_inspection_request_id is None
-                    and dialog._current_local_model_state is not None
-                ),
-                timeout=3000,
-            )
-
-            assert config.active_mode == "local"
-            assert config.inference_mode == "local"
-            assert config.local_backend_ready() is True
-            assert config.local_backend_status_message() == "Local runtime ready."
-            assert dialog.local_downloaded is True
-            assert dialog.local_status_label.text() == "Ready"
-            assert dialog.local_runtime_label.text() == "Environment check: Ready"
-            assert dialog.btn_activate.isEnabled() is True
+        dialog = _inspect(qtbot, config)
+        assert config.active_mode == "local"
+        assert config.inference_mode == "local"
+        status = config.inspect_local_backend()
+        assert status.ready
+        assert status.message == "Local runtime ready."
+        assert dialog.local_downloaded is True
+        assert dialog.local_status_label.text() == "Ready"
+        assert dialog.local_runtime_label.text() == "Environment check: Ready"
+        assert dialog.btn_activate.isEnabled() is True
 
     def test_saved_local_config_without_cache_fails_closed_before_engine_load(
-        self,
-        tmp_path,
+        self, tmp_path
     ):
-        settings_path = tmp_path / "settings.json"
-        repo_id = LLMConfig.default_local_model_id()
-        _write_settings(settings_path, repo_id)
-
-        config = LLMConfig.load_from_file(str(settings_path))
-        assert config is not None
-        config.cache_dir = str(tmp_path / "models")
-        config.load_in_4bit = False
-
-        worker = _make_worker()
-
-        with (
-            patch(
-                "XBrainLab.llm.core.config.importlib.util.find_spec",
-                return_value=object(),
-            ),
-            patch("XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner") as MockEngine,
-        ):
-            resolution = AssistantRuntimeLaunchResolver().resolve(config)
-
-        assert resolution.available is False
+        config = _saved_config(tmp_path, LLMConfig.default_local_model_id())
+        resolution = AssistantRuntimeLaunchResolver().resolve(config)
+        assert not resolution.available
+        assert resolution.launch_spec is None
         assert resolution.failure is not None
         assert "Model cache not found" in resolution.failure.message
-        MockEngine.assert_not_called()
-        cast(MagicMock, worker.error.emit).assert_not_called()
 
     def test_dialog_uses_selected_model_for_local_runtime_truth(
-        self, qtbot, tmp_path, monkeypatch
+        self, qtbot, tmp_path, cached_model
     ):
         saved_repo = "microsoft/Phi-4-mini-instruct"
+        config = _saved_config(tmp_path, saved_repo)
         product_repo = LLMConfig.default_local_model_id()
         settings_path = tmp_path / "settings.json"
-        cache_dir = tmp_path / "models"
-        _write_settings(settings_path, saved_repo)
-        _create_hf_cache(cache_dir, product_repo, monkeypatch)
         original_settings = settings_path.read_bytes()
-
-        config = LLMConfig.load_from_file(str(settings_path))
-        assert config is not None
-        config.cache_dir = str(cache_dir)
-        config.load_in_4bit = False
-
-        with (
-            patch(
-                "XBrainLab.llm.core.config.importlib.util.find_spec",
-                return_value=object(),
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.model_settings_dialog.LLMConfig.load_from_file",
-                return_value=config,
-            ),
-        ):
-            from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-            dialog = ModelSettingsDialog(
-                parent=None,
-                config=config,
-                agent_manager=MagicMock(),
-            )
-            qtbot.addWidget(dialog)
-            qtbot.waitUntil(
-                lambda: (
-                    dialog._pending_inspection_request_id is None
-                    and dialog._current_local_model_state is not None
-                    and dialog._current_local_model_state.request.model_name
-                    == product_repo
-                ),
-                timeout=3000,
-            )
-
-            assert config.model_name == saved_repo
-            assert settings_path.read_bytes() == original_settings
-            assert dialog.local_model_combo.currentData() == product_repo
-            assert dialog.local_downloaded is True
-            assert dialog.model_migration_label.isHidden() is False
-            assert "no longer available" in dialog.model_migration_label.text()
+        dialog = _inspect(qtbot, config)
+        assert config.model_name == saved_repo
+        assert settings_path.read_bytes() == original_settings
+        assert dialog.local_model_combo.currentData() == product_repo
+        assert dialog.local_downloaded is True
+        assert dialog.model_migration_label.isHidden() is False
+        assert "no longer available" in dialog.model_migration_label.text()
 
     def test_cpu_fallback_note_stays_consistent_across_ui_and_worker(
-        self,
-        qtbot,
-        tmp_path,
-        monkeypatch,
+        self, qtbot, tmp_path, cached_model, monkeypatch
     ):
-        repo_id = LLMConfig.default_local_model_id()
-        settings_path = tmp_path / "settings.json"
-        cache_dir = tmp_path / "models"
-        _write_settings(settings_path, repo_id)
-        _create_hf_cache(cache_dir, repo_id, monkeypatch)
+        from XBrainLab.llm.agent.worker import AgentWorker
 
-        config = LLMConfig.load_from_file(str(settings_path))
-        assert config is not None
-        config.cache_dir = str(cache_dir)
+        config = _saved_config(tmp_path, LLMConfig.default_local_model_id())
         config.device = "cuda"
         config.load_in_4bit = True
-
-        worker = _make_worker()
-
-        with (
-            patch(
-                "XBrainLab.llm.core.config.importlib.util.find_spec",
-                return_value=object(),
-            ),
-            patch.object(
-                LLMConfig,
-                "local_backend_cpu_fallback_reason",
-                return_value="no kernel image",
-            ),
-            patch(
-                "XBrainLab.ui.dialogs.model_settings_dialog.LLMConfig.load_from_file",
-                return_value=config,
-            ),
-            patch("XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner") as MockEngine,
-        ):
-            from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
-
-            dialog = ModelSettingsDialog(
-                parent=None,
-                config=config,
-                agent_manager=MagicMock(),
-            )
-            qtbot.addWidget(dialog)
-            qtbot.waitUntil(
-                lambda: (
-                    dialog._pending_inspection_request_id is None
-                    and dialog._current_local_model_state is not None
-                ),
-                timeout=3000,
-            )
-
+        monkeypatch.setattr(
+            LLMConfig,
+            "local_backend_cpu_fallback_reason",
+            lambda self: "no kernel image",
+        )
+        worker = AgentWorker()
+        logged = QSignalSpy(worker.log)
+        errors = QSignalSpy(worker.error)
+        with patch("XBrainLab.llm.agent.worker.LocalRuntimeProcessOwner") as MockEngine:
+            dialog = _inspect(qtbot, config)
             resolution = AssistantRuntimeLaunchResolver().resolve(config)
             assert resolution.launch_spec is not None
             try:
@@ -355,7 +184,5 @@ class TestLocalBootstrapValidation:
         assert config.device == "cuda"
         assert config.load_in_4bit is True
         assert "fall back to CPU" in dialog.local_runtime_label.text()
-        assert any(
-            "fall back to CPU" in call.args[0]
-            for call in cast(MagicMock, worker.log.emit).call_args_list
-        )
+        assert not errors
+        assert any("fall back to CPU" in entry[0] for entry in logged)

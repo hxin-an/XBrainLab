@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -49,11 +50,10 @@ _STRUCTURED_SMOKE_PROPOSAL = {
 
 def classify_runtime(config: LLMConfig) -> dict[str, Any]:
     """Return a structured classification of current local-assistant readiness."""
-    selection = config.assistant_runtime_selection()
     result: dict[str, Any] = {
-        "current_backend_mode": selection.backend_mode,
-        "current_model_id": selection.model_id,
-        "current_ui_active_mode": selection.ui_active_mode,
+        "current_backend_mode": config.inference_mode,
+        "current_model_id": config.model_name,
+        "current_ui_active_mode": config.active_mode,
         "inspected_backend_mode": "local",
         "inspected_model_id": config.model_name,
         "classification": "",
@@ -79,8 +79,12 @@ def classify_runtime(config: LLMConfig) -> dict[str, Any]:
     missing_packages = config.missing_local_runtime_packages()
     cache_candidates = config.local_cache_candidates(config.model_name)
     has_local_cache = config.has_local_model_cache(config.model_name)
-    fallback_reason = config.local_backend_cpu_fallback_reason()
-    message = config.local_backend_status_message(config.model_name)
+    status = config.inspect_local_backend(installed=has_local_cache)
+    fallback_reason = (
+        status.cpu_fallback_reason
+        if status.ready
+        else config.local_backend_cpu_fallback_reason()
+    )
     cache_bytes = cache_usage_bytes(config.cache_dir)
     spec = local_model_spec(config.model_name)
 
@@ -89,7 +93,7 @@ def classify_runtime(config: LLMConfig) -> dict[str, Any]:
     result["cache_candidates"] = cache_candidates
     result["has_local_cache"] = has_local_cache
     result["gpu_fallback_reason"] = fallback_reason
-    result["message"] = message
+    result["message"] = status.message
     result["cache_usage_bytes"] = cache_bytes
     result["cache_usage"] = format_bytes(cache_bytes)
     result["disallowed_cache_candidates"] = disallowed_cache_candidates(
@@ -234,23 +238,21 @@ def _local_smoke_response(
     token_limit: int,
 ) -> str | dict[str, Any]:
     """Return generated text or a terminal skip/failure report."""
-    selection = config.assistant_runtime_selection()
-    if selection.backend_mode != "local":
+    if config.inference_mode != "local":
         return {
             "status": "skipped",
-            "message": f"Current backend is {selection.backend_mode}, not local.",
+            "message": f"Current backend is {config.inference_mode}, not local.",
             "response": "",
         }
+    status = config.inspect_local_backend()
+    if not status.ready:
+        return {"status": "skipped", "message": status.message, "response": ""}
 
-    if not config.local_backend_ready(selection.model_id):
-        return {
-            "status": "skipped",
-            "message": config.local_backend_status_message(selection.model_id),
-            "response": "",
-        }
-
-    config.max_new_tokens = min(int(config.max_new_tokens), token_limit)
-    config.do_sample = False
+    config = replace(
+        config,
+        max_new_tokens=min(int(config.max_new_tokens), token_limit),
+        do_sample=False,
+    )
     engine: LLMEngine | None = None
     try:
         engine = LLMEngine(config)
@@ -398,11 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = LLMConfig.load_from_file() or LLMConfig()
         if args.model:
-            config.apply_runtime_selection(
-                "local",
-                model_id=args.model,
-                ui_active_mode="local",
-            )
+            config = config.for_local_model(args.model)
         result = classify_runtime(config)
         if args.prompt_smoke:
             result["prompt_smoke"] = run_prompt_smoke(config)

@@ -204,4 +204,4 @@ def test_retired_remote_mode_migrates_to_local_runtime(retired_mode: str) -> Non
     config = LLMConfig(inference_mode=retired_mode)
 
     assert config.inference_mode == "local"
-    assert config.assistant_runtime_selection().backend_mode == "local"
+    assert config.active_mode == "local"

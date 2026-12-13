@@ -232,12 +232,14 @@ def test_eval_config_uses_fixed_product_model_without_mutating_user_settings() -
 
     eval_config = _stable_eval_config(user_config, device="cuda")
 
-    assert eval_config is user_config
+    assert user_config.model_name == "microsoft/Phi-4-mini-instruct"
+    assert user_config.device == "cpu"
+    assert not user_config.local_model_enabled
     assert eval_config.model_name == LLMConfig.default_local_model_id()
     assert eval_config.cache_dir == "/tmp/xbrainlab-model-cache"
     assert eval_config.device == "cuda"
     assert eval_config.local_model_enabled is True
-    assert eval_config.assistant_runtime_selection().backend_mode == "local"
+    assert eval_config.inference_mode == "local"
 
 
 def test_evaluator_default_positive_cases_are_script_owned_and_english() -> None:
@@ -371,7 +373,6 @@ def test_run_eval_records_every_lower_engine_generation_in_global_order(
     """The report trace is runner-owned, not a reconstruction of policy attempts."""
     raw_response = ' {"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}\n'
     config = _stable_eval_config(LLMConfig(), device="cpu")
-    monkeypatch.setattr(config, "local_backend_ready", lambda _model_id: True)
     precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     engine = MagicMock()
     engine.generate_stream.side_effect = lambda *_args, **_kwargs: iter((raw_response,))
@@ -412,7 +413,6 @@ def test_run_eval_without_capture_does_not_probe_capture_filesystem(
     monkeypatch,
 ) -> None:
     config = _stable_eval_config(LLMConfig(), device="cpu")
-    monkeypatch.setattr(config, "local_backend_ready", lambda _model_id: True)
     monkeypatch.delenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", raising=False)
     precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     engine = MagicMock()
@@ -455,7 +455,6 @@ def test_run_eval_validates_opt_in_capture_with_dynamic_trace_and_redacted_repor
     (capture_root / "previous-session").mkdir(parents=True)
     monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_root))
     config = _stable_eval_config(LLMConfig(), device="cpu")
-    monkeypatch.setattr(config, "local_backend_ready", lambda _model_id: True)
     precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     raw_output = ' {"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}\n'
     engine = MagicMock()
@@ -466,7 +465,7 @@ def test_run_eval_validates_opt_in_capture_with_dynamic_trace_and_redacted_repor
         _write_runtime_capture_session(
             capture_root,
             "new-session",
-            model_id=config.assistant_runtime_selection().model_id,
+            model_id=config.model_name,
             generation_policy=_evaluation_generation_policy(config),
             raw_output=raw_output,
             sequence_count=engine.generate_stream.call_count,
@@ -514,7 +513,6 @@ def test_run_eval_capture_mismatch_or_ambiguous_session_fails_candidate_evidence
     capture_root = tmp_path / "private-capture-root"
     monkeypatch.setenv("XBRAINLAB_ASSISTANT_PROMPT_CAPTURE_DIR", str(capture_root))
     config = _stable_eval_config(LLMConfig(), device="cpu")
-    monkeypatch.setattr(config, "local_backend_ready", lambda _model_id: True)
     precision_cases = load_precision_cases(DEFAULT_PRECISION_CASES)
     raw_output = '{"tool_name":"respond_to_user","parameters":{"message":"I need more information."}}'
     engine = MagicMock()
@@ -522,7 +520,7 @@ def test_run_eval_capture_mismatch_or_ambiguous_session_fails_candidate_evidence
 
     def finish_capture() -> None:
         kwargs = {
-            "model_id": config.assistant_runtime_selection().model_id,
+            "model_id": config.model_name,
             "generation_policy": _evaluation_generation_policy(config),
             "raw_output": raw_output,
             "sequence_count": engine.generate_stream.call_count,
@@ -564,7 +562,7 @@ def test_capture_audit_reports_raw_hash_mismatch_without_disclosing_content(
     _write_runtime_capture_session(
         capture_root,
         "new-session",
-        model_id=config.assistant_runtime_selection().model_id,
+        model_id=config.model_name,
         generation_policy=_evaluation_generation_policy(config),
         raw_output=raw_output,
         sequence_count=1,
@@ -574,7 +572,7 @@ def test_capture_audit_reports_raw_hash_mismatch_without_disclosing_content(
     audit = _capture_integrity_report(
         request,
         recorder.entries,
-        model_id=config.assistant_runtime_selection().model_id,
+        model_id=config.model_name,
         generation_policy=_evaluation_generation_policy(config),
     )
 

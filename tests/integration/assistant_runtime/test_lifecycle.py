@@ -105,7 +105,7 @@ class _TestLaunchResolver(AssistantRuntimeLaunchResolver):
                 requested_model_id=model_id,
                 model_id=model_id,
                 outcome=AssistantRuntimeSelectionOutcome.EXACT,
-                selection_detail=config.local_backend_status_message(model_id),
+                selection_detail=config.inspect_local_backend(model_id).message,
                 settings=AssistantRuntimeSettingsSnapshot.from_config(config),
             )
         )

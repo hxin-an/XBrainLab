@@ -664,8 +664,9 @@ class TestLocalRuntimeReadiness:
             "XBrainLab.llm.core.config.importlib.util.find_spec",
             return_value=object(),
         ):
-            assert cfg.local_backend_ready() is True
-            assert cfg.local_backend_status_message() == "Local runtime ready."
+            status = cfg.inspect_local_backend()
+            assert status.ready is True
+            assert status.message == "Local runtime ready."
 
     def test_local_backend_status_message_missing_model_cache(self, tmp_path):
         cfg = LLMConfig()
@@ -676,8 +677,9 @@ class TestLocalRuntimeReadiness:
             "XBrainLab.llm.core.config.importlib.util.find_spec",
             return_value=object(),
         ):
-            assert cfg.local_backend_ready() is False
-            message = cfg.local_backend_status_message()
+            status = cfg.inspect_local_backend()
+            assert status.ready is False
+            message = status.message
 
         assert "Model cache not found" in message
         assert cfg.model_name in message
@@ -692,7 +694,7 @@ class TestLocalRuntimeReadiness:
             if name in {"accelerate", "bitsandbytes"}
             else object(),
         ):
-            message = cfg.local_backend_status_message()
+            message = cfg.inspect_local_backend().message
 
         assert "accelerate, bitsandbytes" in message
         assert "enable local startup" in message
@@ -718,40 +720,38 @@ class TestLocalRuntimeReadiness:
             ),
             patch.dict("sys.modules", {"torch": mock_torch}),
         ):
-            assert cfg.local_backend_ready() is True
-            message = cfg.local_backend_status_message()
+            status = cfg.inspect_local_backend()
+            assert status.ready is True
+            message = status.message
 
         assert "fall back to CPU" in message
         assert "disable 4-bit loading" in message
 
 
-class TestAssistantRuntimeSelection:
-    def test_selection_migrates_legacy_remote_runtime_to_local(self):
-        cfg = LLMConfig()
-        cfg.active_mode = "gemini"
-        cfg.inference_mode = "api"
-        cfg.__dict__["api_model_name"] = "gpt-4o"
+def test_local_candidate_validates_without_mutating_config():
+    original = LLMConfig(model_name="retired", device="cpu")
+    original.inference_mode = "api"
+    original.active_mode = "gemini"
+    original.__dict__["api_model_name"] = "retired"
+    candidate = original.for_local_model(LLMConfig.default_local_model_id())
+    assert candidate.inference_mode == candidate.active_mode == "local"
+    assert candidate.model_name == LLMConfig.default_local_model_id()
+    assert not hasattr(candidate, "api_model_name")
+    assert original.model_name == "retired"
+    assert original.inference_mode == "api"
 
-        selection = cfg.assistant_runtime_selection()
 
-        assert selection.backend_mode == "local"
-        assert selection.model_id == cfg.model_name
-        assert selection.ui_active_mode == "local"
+@pytest.mark.parametrize("unknown", ["", "not/in-catalog"])
+def test_invalid_local_candidate_does_not_change_settings(unknown):
+    config = LLMConfig(device="cpu")
+    previous = vars(config).copy()
+    with pytest.raises(ValueError):
+        config.for_local_model(unknown)
+    assert vars(config) == previous
 
-    def test_apply_runtime_selection_updates_model_id_and_ui_mode(self):
-        cfg = LLMConfig()
-        cfg.active_mode = "local"
-        cfg.inference_mode = "local"
-        cfg.model_name = "microsoft/Phi-Old"
 
-        selection = cfg.apply_runtime_selection(
-            "local",
-            model_id=LLMConfig.default_local_model_id(),
-        )
-
-        assert cfg.inference_mode == "local"
-        assert cfg.active_mode == "local"
-        assert cfg.model_name == LLMConfig.default_local_model_id()
-        assert selection.backend_mode == "local"
-        assert selection.model_id == LLMConfig.default_local_model_id()
-        assert selection.ui_active_mode == "local"
+@pytest.mark.parametrize("payload", [[], "oops", None])
+def test_settings_require_an_object(tmp_path, payload):
+    target = tmp_path / "invalid.json"
+    target.write_text(json.dumps(payload), encoding="utf-8")
+    assert LLMConfig.load_from_file(str(target)) is None

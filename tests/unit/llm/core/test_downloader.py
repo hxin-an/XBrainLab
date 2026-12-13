@@ -253,28 +253,16 @@ class _AmbiguousStartProcess:
             raise ValueError("cannot close a running process")
 
 
-def _drain_queue(q, timeout=2.0, poll=0.05):
-    """Drain all items from a multiprocessing.Queue with timeout.
-
-    On Windows, the feeder thread may not have flushed yet when
-    ``get_nowait`` is called immediately after ``put``.
-    """
-    messages = []
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            messages.append(q.get_nowait())
-        except Exception:
-            if messages:
-                # Got at least one; try once more after short sleep
-                time.sleep(poll)
-                try:
-                    messages.append(q.get_nowait())
-                except Exception:
-                    break
-            else:
-                time.sleep(poll)
-    return messages
+def _download_messages(cache_dir):
+    """Drain to a FIFO marker, including any messages after a spurious terminal."""
+    q = multiprocessing.Queue()
+    try:
+        run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
+        q.put(None)
+        return list(iter(partial(q.get, timeout=2), None))
+    finally:
+        q.close()
+        q.join_thread()
 
 
 # Mock multiprocessing.Process AND Queue
@@ -614,201 +602,113 @@ class TestModelDownloader:
 
 
 class TestRunDownloadTask:
+    @pytest.fixture(autouse=True)
+    def _isolate_child_globals(self, monkeypatch):
+        monkeypatch.setenv("HF_HUB_DISABLE_PROGRESS_BARS", "0")
+        with patch("XBrainLab.llm.core.downloader.disable_hf_progress_bars") as disable:
+            yield disable
+
     def test_success_uses_pinned_revision_and_validates_snapshot(
-        self,
-        tmp_path: Path,
+        self, tmp_path, _isolate_child_globals
     ):
-        q = multiprocessing.Queue()
-        cache_dir = tmp_path / "models"
-        snapshot = _write_hf_snapshot(cache_dir)
-        with (
-            patch(
-                "XBrainLab.llm.core.downloader.snapshot_download",
-                return_value=str(snapshot),
-            ) as download,
-            patch(
-                "XBrainLab.llm.core.downloader.disable_hf_progress_bars",
-                create=True,
-            ) as disable_progress,
-        ):
-            run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
-
-        messages = _drain_queue(q)
-
-        types = [m[0] for m in messages]
-        assert "progress" in types
-        assert "finished" in types
+        snapshot = _write_hf_snapshot(tmp_path)
+        with patch(
+            "XBrainLab.llm.core.downloader.snapshot_download",
+            return_value=str(snapshot),
+        ) as download:
+            messages = _download_messages(tmp_path)
+        assert [kind for kind, _ in messages] == ["progress", "progress", "finished"]
         assert messages[-1] == ("finished", str(snapshot))
         assert download.call_args.kwargs["revision"] == PRIMARY_MODEL_REVISION
         assert "resume_download" not in download.call_args.kwargs
-        disable_progress.assert_called_once_with()
+        _isolate_child_globals.assert_called_once_with()
 
-    def test_invalid_snapshot_never_emits_success(self, tmp_path: Path) -> None:
-        q = multiprocessing.Queue()
-        cache_dir = tmp_path / "models"
-        snapshot = _write_hf_snapshot(cache_dir, weight_bytes=1)
-
-        with patch(
-            "XBrainLab.llm.core.downloader.snapshot_download",
-            return_value=str(snapshot),
-        ):
-            run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
-
-        messages = _drain_queue(q)
-
-        assert any(kind == "error" for kind, _payload in messages)
-        assert all(kind != "finished" for kind, _payload in messages)
-
-    def test_unpinned_snapshot_revision_never_emits_success(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        q = multiprocessing.Queue()
-        cache_dir = tmp_path / "models"
+    @pytest.mark.parametrize(
+        "revision,weight_bytes,reason",
+        [
+            (PRIMARY_MODEL_REVISION, 1, "snapshot is incomplete"),
+            ("0" * 40, VALID_TEST_WEIGHT_BYTES, "pinned local runtime revision"),
+        ],
+    )
+    def test_invalid_snapshot_never_emits_success(
+        self, tmp_path, revision, weight_bytes, reason
+    ):
         snapshot = _write_hf_snapshot(
-            cache_dir,
-            revision="0" * 40,
+            tmp_path, revision=revision, weight_bytes=weight_bytes
         )
-
         with patch(
             "XBrainLab.llm.core.downloader.snapshot_download",
             return_value=str(snapshot),
         ):
-            run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
+            messages = _download_messages(tmp_path)
+        assert [kind for kind, _ in messages] == ["progress", "error"]
+        assert reason in messages[-1][1]
 
-        messages = _drain_queue(q)
-
-        assert any(
-            "pinned local runtime revision" in str(payload) for _, payload in messages
-        )
-        assert all(kind != "finished" for kind, _payload in messages)
-
-    def test_post_download_single_model_limit_is_enforced(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        q = multiprocessing.Queue()
-        cache_dir = tmp_path / "models"
+    @pytest.mark.parametrize(
+        "single_limit,other_bytes,reason",
+        [
+            (100, 0, "per-model limit"),
+            (200, 101, "total cache limit"),
+        ],
+    )
+    def test_post_download_limits(
+        self, tmp_path, monkeypatch, single_limit, other_bytes, reason
+    ):
         monkeypatch.setattr(model_catalog, "MIN_MODEL_WEIGHT_BYTES", 1)
         monkeypatch.setattr(
             "XBrainLab.llm.core.downloader.validate_downloaded_model_cache",
             partial(
                 model_catalog.validate_downloaded_model_cache,
-                max_single_model_gb=100 / 1e9,
-            ),
-        )
-
-        def download_snapshot(**_kwargs) -> str:
-            return str(_write_hf_snapshot(cache_dir, weight_bytes=101))
-
-        with patch(
-            "XBrainLab.llm.core.downloader.snapshot_download",
-            side_effect=download_snapshot,
-        ) as snapshot_download:
-            run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
-
-        messages = _drain_queue(q)
-
-        assert model_catalog.model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID)
-        assert model_catalog.cache_usage_bytes(str(cache_dir)) == 105
-        snapshot_download.assert_called_once()
-        assert any("per-model limit" in str(payload) for _, payload in messages)
-        assert all(kind != "finished" for kind, _payload in messages)
-
-    def test_post_download_total_cache_limit_is_enforced(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        q = multiprocessing.Queue()
-        cache_dir = tmp_path / "models"
-        monkeypatch.setattr(model_catalog, "MIN_MODEL_WEIGHT_BYTES", 1)
-        monkeypatch.setattr(
-            "XBrainLab.llm.core.downloader.validate_downloaded_model_cache",
-            partial(
-                model_catalog.validate_downloaded_model_cache,
-                max_single_model_gb=200 / 1e9,
+                max_single_model_gb=single_limit / 1e9,
                 max_total_cache_gb=200 / 1e9,
             ),
         )
 
-        def download_snapshot(**_kwargs) -> str:
-            other = cache_dir / "unrelated-cache.bin"
-            other.parent.mkdir(parents=True, exist_ok=True)
-            other.write_bytes(b"x" * 101)
-            return str(_write_hf_snapshot(cache_dir, weight_bytes=101))
+        def download_snapshot(**_kwargs):
+            if other_bytes:
+                (tmp_path / "unrelated-cache.bin").write_bytes(b"x" * other_bytes)
+            return str(_write_hf_snapshot(tmp_path, weight_bytes=101))
 
         with patch(
             "XBrainLab.llm.core.downloader.snapshot_download",
             side_effect=download_snapshot,
-        ) as snapshot_download:
-            run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
+        ) as download:
+            messages = _download_messages(tmp_path)
+        download.assert_called_once()
+        assert model_catalog.model_cache_complete(str(tmp_path), PRIMARY_MODEL_ID)
+        assert model_catalog.cache_usage_bytes(str(tmp_path)) == 105 + other_bytes
+        assert [kind for kind, _ in messages] == ["progress", "error"]
+        assert reason in messages[-1][1]
 
-        messages = _drain_queue(q)
-
-        assert model_catalog.model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID)
-        assert model_catalog.cache_usage_bytes(str(cache_dir)) == 206
-        snapshot_download.assert_called_once()
-        assert any("total cache limit" in str(payload) for _, payload in messages)
-        assert all(kind != "finished" for kind, _payload in messages)
-
-    def test_post_download_disk_reserve_is_enforced(
-        self,
-        tmp_path: Path,
-    ) -> None:
-        q = multiprocessing.Queue()
-        cache_dir = tmp_path / "models"
-
-        def download_snapshot(**_kwargs) -> str:
-            return str(_write_hf_snapshot(cache_dir))
-
+    def test_post_download_disk_reserve_is_enforced(self, tmp_path):
         with (
             patch(
                 "XBrainLab.llm.core.downloader.snapshot_download",
-                side_effect=download_snapshot,
+                side_effect=lambda **_: str(_write_hf_snapshot(tmp_path)),
             ),
             patch(
                 "XBrainLab.llm.core.model_catalog.available_disk_bytes",
                 side_effect=[50_000_000_000, 4_000_000_000],
             ),
         ):
-            run_download_task(PRIMARY_MODEL_ID, str(cache_dir), q)
+            messages = _download_messages(tmp_path)
+        assert [kind for kind, _ in messages] == ["progress", "error"]
+        assert "free disk reserve" in messages[-1][1]
 
-        messages = _drain_queue(q)
-
-        assert any("free disk reserve" in str(payload) for _, payload in messages)
-        assert all(kind != "finished" for kind, _payload in messages)
-
-    def test_missing_library(self):
-        q = multiprocessing.Queue()
-        import XBrainLab.llm.core.downloader as _dl_mod
-
-        original = _dl_mod.snapshot_download
-        try:
-            _dl_mod.snapshot_download = None  # type: ignore[assignment]
-            run_download_task(PRIMARY_MODEL_ID, "/cache", q)
-        finally:
-            _dl_mod.snapshot_download = original
-
-        messages = _drain_queue(q)
-        assert len(messages) == 1
-        assert messages[0][0] == "error"
+    def test_missing_library(self, tmp_path):
+        with patch("XBrainLab.llm.core.downloader.snapshot_download", None):
+            messages = _download_messages(tmp_path)
+        assert [kind for kind, _ in messages] == ["error"]
         assert "Missing" in messages[0][1]
 
-    def test_exception_during_download(self):
-        q = multiprocessing.Queue()
+    def test_exception_during_download(self, tmp_path):
         with patch(
             "XBrainLab.llm.core.downloader.snapshot_download",
             side_effect=OSError("disk full"),
         ):
-            run_download_task(PRIMARY_MODEL_ID, "/cache", q)
-
-        messages = _drain_queue(q)
-        # Should have progress then error
-        errors = [m for m in messages if m[0] == "error"]
-        assert len(errors) == 1
-        assert "disk full" in errors[0][1]
+            messages = _download_messages(tmp_path)
+        assert [kind for kind, _ in messages] == ["progress", "error"]
+        assert "disk full" in messages[-1][1]
 
 
 class TestDownloadWorker:

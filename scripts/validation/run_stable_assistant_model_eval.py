@@ -1923,11 +1923,7 @@ def _stable_eval_config(
     device: str | None,
 ) -> LLMConfig:
     """Build a fixed-model eval config without persisting user settings."""
-    config = source or LLMConfig()
-    config.apply_runtime_selection(
-        "local",
-        model_id=LLMConfig.default_local_model_id(),
-    )
+    config = (source or LLMConfig()).for_local_model(LLMConfig.default_local_model_id())
     config.local_model_enabled = True
     if device is not None:
         config.device = device
@@ -2249,7 +2245,7 @@ def run_eval(
     if rag_mode is not None and rag_mode not in {"hybrid", "dense", "off"}:
         raise ValueError("Unknown RAG mode")
     product_rag = rag_mode != "off" if rag_mode is not None else product_rag
-    selection = config.assistant_runtime_selection()
+    model_id = config.model_name
     registry = tool_catalog()
     engine = LLMEngine(config)
     lifecycle = (
@@ -2281,7 +2277,7 @@ def run_eval(
 
     def snapshot(complete: bool) -> dict[str, Any]:
         report = _build_report(
-            model_id=selection.model_id,
+            model_id=model_id,
             results=results,
             expected_case_ids=tuple(case.case_id for case in cases),
             complete=complete,
@@ -2290,7 +2286,7 @@ def run_eval(
             capture_integrity=_capture_integrity_report(
                 capture_request,
                 recorder.entries,
-                model_id=selection.model_id,
+                model_id=model_id,
                 generation_policy=policy,
             ),
             rag_protocol=protocol,

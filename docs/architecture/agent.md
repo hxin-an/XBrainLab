@@ -424,7 +424,9 @@ Runtime policy：
 - local model replacement（整個 process 替換）。
 - generation timeout。
 
-`LLMConfig` 和 `AssistantRuntimeSelection` 是 runtime truth。UI 顯示文字不能當成真實 backend 狀態。
+`LLMConfig` 保存使用者選擇。設定視窗與評測各自建立本機模型設定副本，
+設定視窗寫入成功才採用。`AssistantRuntimeLaunchResolver` 檢查模型、快取與裝置後產生
+`AssistantRuntimeLaunchSpec`，實際執行狀態由工作程序回報。
 
 Assistant 的已接受 bounded baseline 與 promotion 限制由[目前狀態](../current.md)及
 [有效決策](../decisions/README.md)擁有；本頁不複製歷史分數或推論目前 cache 狀態。

@@ -13,7 +13,7 @@ import logging
 import os
 import tempfile
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,21 +39,6 @@ def _cuda_available() -> bool:
         return torch.cuda.is_available()
     except ImportError:
         return False
-
-
-@dataclass
-class AssistantRuntimeSelection:
-    """Structured runtime-selection truth for the assistant stack.
-
-    ``backend_mode`` drives actual backend loading and generation.
-    ``model_id`` identifies the concrete model inside that backend family.
-    ``ui_active_mode`` remains as a compatibility field for UI callers; in
-    the product runtime it is always ``local``.
-    """
-
-    backend_mode: str
-    model_id: str
-    ui_active_mode: str
 
 
 @dataclass(frozen=True)
@@ -98,11 +83,8 @@ class LLMConfig:
     # Paths
     cache_dir: str = field(default_factory=lambda: str(user_model_cache_dir()))
 
-    # Runtime selection. Legacy values from env/settings are migrated by
-    # ``__post_init__`` and ``load_from_file``.
-    inference_mode: str = field(
-        default_factory=lambda: os.getenv("INFERENCE_MODE", "local"),
-    )
+    # Persisted mode fields also accept old settings at construction.
+    inference_mode: str = "local"
     active_mode: str = "local"
 
     local_model_enabled: bool = True  # Whether local model features are enabled
@@ -110,9 +92,9 @@ class LLMConfig:
 
     def __post_init__(self) -> None:
         """Migrate any remote runtime request to the local product runtime."""
-        self._force_local_runtime_selection()
+        self.normalize_local_runtime()
 
-    def _force_local_runtime_selection(self) -> None:
+    def normalize_local_runtime(self) -> None:
         """Normalize execution/UI modes to the only product runtime."""
         self.inference_mode = "local"
         self.active_mode = "local"
@@ -127,34 +109,12 @@ class LLMConfig:
             if hasattr(self, legacy_attr):
                 delattr(self, legacy_attr)
 
-    def assistant_runtime_selection(self) -> AssistantRuntimeSelection:
-        """Return the normalized runtime-selection truth for the assistant."""
-        return AssistantRuntimeSelection(
-            backend_mode="local",
-            model_id=self.model_name,
-            ui_active_mode="local",
-        )
-
-    def apply_runtime_selection(
-        self,
-        backend_mode: str,
-        *,
-        model_id: str | None = None,
-        ui_active_mode: str | None = None,
-    ) -> AssistantRuntimeSelection:
-        """Persist a normalized backend/model/UI selection into this config."""
-        _ = backend_mode, ui_active_mode
-        resolved_backend = "local"
-
-        if model_id:
-            policy_error = local_model_policy_error(model_id)
-            if policy_error is not None:
-                raise ValueError(policy_error)
-            self.model_name = model_id
-
-        self.inference_mode = resolved_backend
-        self.active_mode = "local"
-        return self.assistant_runtime_selection()
+    def for_local_model(self, model_id: str) -> LLMConfig:
+        """Validate a new model without changing the current settings."""
+        error = local_model_policy_error(model_id)
+        if error is not None:
+            raise ValueError(error)
+        return replace(self, model_name=model_id)
 
     def missing_local_runtime_packages(self) -> list[str]:
         """Return optional local-backend packages missing in this environment.
@@ -232,10 +192,6 @@ class LLMConfig:
             )
         return None
 
-    def local_backend_ready(self, model_name: str | None = None) -> bool:
-        """Check install requirements without running a device probe."""
-        return self._local_backend_problem(model_name or self.model_name, None) is None
-
     def inspect_local_backend(
         self, model_name: str | None = None, *, installed: bool | None = None
     ) -> _LocalBackendStatus:
@@ -254,10 +210,6 @@ class LLMConfig:
             f"environment, so startup will fall back to CPU{suffix}.",
             reason,
         )
-
-    def local_backend_status_message(self, model_name: str | None = None) -> str:
-        """Describe local-backend readiness in user-facing terms."""
-        return self.inspect_local_backend(model_name).message
 
     def configured_model_unavailable_message(self) -> str | None:
         """Return migration guidance for an unsupported persisted model.
@@ -362,6 +314,8 @@ class LLMConfig:
             with open(filepath, encoding="utf-8") as f:
                 data = json.load(f)
 
+            if not isinstance(data, dict):
+                return None
             config = cls()
             if "local" in data:
                 config.model_name = data["local"].get("model_name", config.model_name)
@@ -370,11 +324,7 @@ class LLMConfig:
                     "runtime_notice_acknowledged",
                     False,
                 )
-            # Old settings may contain remote active/inference modes. They are
-            # accepted as migration input and immediately normalized to local.
-            config.active_mode = data.get("active_mode", "local")
-            config.inference_mode = data.get("inference_mode", config.active_mode)
-            config._force_local_runtime_selection()
+            # Only local settings are copied. Remote modes and secrets are ignored.
 
             if "generation" in data:
                 gen = data["generation"]
