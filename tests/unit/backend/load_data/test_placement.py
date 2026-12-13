@@ -469,3 +469,37 @@ def test_committed_invalid_target_event_count_is_blocked(
     assert review["status"] == "blocked"
     assert review["decision_code"] == "post_commit_event_scope_invalid"
     assert "positive integer" in review["summary"]
+
+
+def test_trial_scope_and_codebook_keep_distinct_evidence_per_recording():
+    files = ["a/subject.fif", "b/subject.fif"]
+    carriers = [
+        {
+            "selected_target_files": [path],
+            "selected_target_event_codes": ["T1"],
+            "selected_anchor": "code",
+            "selected_anchor_stats": {"value_counts": {"T1": 1}},
+            "label_row_count": count,
+            "time_model": "sample_index",
+        }
+        for path, count in zip(files, [1, 2], strict=True)
+    ]
+    preview = {
+        "scanned_files": files,
+        "candidate_label_events": [
+            {"event_code": "T1", "file_counts": {files[0]: 1, files[1]: 2}},
+            {"event_code": "T1", "event_count": 3},
+            {"event_code": "T2", "event_count": 5},
+        ],
+    }
+    first, second = [
+        plan["placement_reviews"]
+        for plan in annotate_label_carrier_placements(carriers, preview)
+    ]
+    assert first["eeg_event"]["selected_eeg_events_by_target"] == {files[0]: 1}
+    assert second["eeg_event"]["selected_eeg_events_by_target"] == {files[1]: 2}
+    assert first["event_code"]["code_mappings"][0]["eeg_event_count"] == 3
+    first["event_code"]["unlabeled_eeg_events"][0]["event_count"] = 0
+    assert second["event_code"]["unlabeled_eeg_events"][0]["event_count"] == 5
+    first["interval"]["sample_index_contract"]["base"] = "one_based"
+    assert first["time_field"]["sample_index_contract"]["base"] == ""

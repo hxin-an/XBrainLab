@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +14,9 @@ from .path_identity import bind_file_choices, path_basename, resolved_path_ident
 
 
 @dataclass(frozen=True)
-class _AppliedEventScope:
-    evidence_present: bool
-    is_valid: bool
-    event_count: int | None = None
-    counts_by_target: dict[str, int] = field(default_factory=dict)
-    decision_code: str = ""
-    summary: str = ""
+class _AppliedEventIssue:
+    decision_code: str
+    summary: str
 
 
 def annotate_label_carrier_placements(
@@ -29,16 +25,19 @@ def annotate_label_carrier_placements(
     selected_files: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Attach method-specific placement evidence to every label carrier plan."""
-    event_rows = _event_rows(internal_event_preview)
-    scanned_files = internal_event_preview.get("scanned_files") or selected_files or []
+    if not label_carrier_plan:
+        return []
+    scanned = internal_event_preview.get("scanned_files") or selected_files or []
+    events = _PreviewEvents(internal_event_preview, scanned, label_carrier_plan)
     result: list[dict[str, Any]] = []
     for carrier in label_carrier_plan:
         item = dict(carrier)
+        time_review = _time_field_review(item)
         reviews = {
-            "eeg_event": _eeg_event_order_review(item, event_rows, scanned_files),
-            "time_field": _time_field_review(item),
-            "interval": _interval_review(item),
-            "event_code": _event_code_review(item, event_rows),
+            "eeg_event": _eeg_event_order_review(item, events),
+            "time_field": time_review,
+            "interval": _interval_review(item, time_review),
+            "event_code": _event_code_review(item, events),
         }
         method = str(item.get("placement_method") or "eeg_event").strip()
         item["placement_reviews"] = reviews
@@ -88,23 +87,30 @@ def placement_blocked_reasons(
 
 
 def _is_trial_order_placement(carrier: dict[str, Any]) -> bool:
-    placement_method = (
-        str(
-            carrier.get("placement_method") or "",
-        )
-        .strip()
-        .lower()
-    )
+    placement_method = str(carrier.get("placement_method") or "").strip().lower()
     return (
         placement_method in {"", "eeg_event"}
         and str(carrier.get("time_model") or "").strip().lower() == "trial_order"
     )
 
 
+def _decision(
+    review: dict[str, Any],
+    status: str,
+    summary: str,
+    next_action: str,
+    *,
+    code: str = "",
+) -> dict[str, Any]:
+    review.update(status=status, summary=summary, next_action=next_action)
+    if code:
+        review["decision_code"] = code
+    return review
+
+
 def _eeg_event_order_review(
     carrier: dict[str, Any],
-    event_rows: list[dict[str, Any]],
-    scanned_files: list[str],
+    events: _PreviewEvents,
 ) -> dict[str, Any]:
     label_rows = _positive_int(carrier.get("label_row_count"))
     target_codes = target_event_codes(
@@ -114,148 +120,41 @@ def _eeg_event_order_review(
     review["target_event"] = target_codes[0] if target_codes else ""
     review["target_events"] = target_codes
     review["label_rows"] = label_rows
-    review["excluded_eeg_events"] = _excluded_event_count(event_rows)
-    applied_scope = _applied_event_scope(carrier)
-    if applied_scope.evidence_present:
-        if applied_scope.counts_by_target:
-            review["selected_eeg_events_by_target"] = applied_scope.counts_by_target
-        review["selected_eeg_events"] = applied_scope.event_count
-        if not applied_scope.is_valid:
-            review.update(
-                {
-                    "status": "blocked",
-                    "decision_code": applied_scope.decision_code,
-                    "summary": applied_scope.summary,
-                    "next_action": (
-                        "Review the committed target paths and per-target event "
-                        "counts before using these labels."
-                    ),
-                }
-            )
-            return review
-        committed_label_rows = _committed_positive_int(
-            carrier.get("label_row_count"),
-        )
-        if committed_label_rows is None:
-            label_count_is_zero = _is_integer_zero(carrier.get("label_row_count"))
-            review.update(
-                {
-                    "status": "blocked",
-                    "decision_code": (
-                        "post_commit_label_scope_empty"
-                        if label_count_is_zero
-                        else "post_commit_label_count_invalid"
-                    ),
-                    "summary": (
-                        "The committed label import contains zero label rows; the "
-                        "applied label scope must contain at least one label row."
-                        if label_count_is_zero
-                        else (
-                            "The committed label import contains an invalid label "
-                            "row count; it must be a positive integer."
-                        )
-                    ),
-                    "next_action": (
-                        "Review the imported labels before using this applied scope."
-                    ),
-                }
-            )
-            return review
-        label_rows = committed_label_rows
-        review["label_rows"] = label_rows
-        applied_event_count = applied_scope.event_count
-        if applied_event_count is None:
-            review.update(
-                {
-                    "status": "blocked",
-                    "decision_code": "post_commit_event_scope_inconsistent",
-                    "summary": (
-                        "The committed label import does not provide one consistent "
-                        "event count for every selected target."
-                    ),
-                    "next_action": (
-                        "Review the imported target scope before using these labels."
-                    ),
-                }
-            )
-            return review
-        matched = min(label_rows, applied_event_count)
-        review["matched"] = matched
-        review["unmatched_label_rows"] = max(label_rows - applied_event_count, 0)
-        review["unlabeled_eeg_events"] = max(applied_event_count - label_rows, 0)
-        if label_rows != applied_event_count:
-            review.update(
-                {
-                    "status": "blocked",
-                    "decision_code": "post_commit_event_count_mismatch",
-                    "summary": (
-                        "The committed label count does not match the applied EEG "
-                        f"event scope ({label_rows} label rows, "
-                        f"{applied_event_count} applied events per target)."
-                    ),
-                    "next_action": (
-                        "Review the imported labels and target event selection."
-                    ),
-                }
-            )
-            return review
-        review.update(
-            {
-                "status": "ready",
-                "matched": matched,
-                "summary": (
-                    f"{matched} label rows were applied to {applied_event_count} EEG "
-                    "events for each selected target."
-                ),
-                "next_action": "Review the imported class mapping.",
-            }
-        )
-        return review
+    review["excluded_eeg_events"] = events.excluded
+    if "applied_event_counts_by_target" in carrier:
+        return _review_applied_events(carrier, review)
     if not target_codes:
-        review.update(
-            {
-                "status": "blocked",
-                "decision_code": "sequence_target_events_required",
-                "summary": (
-                    "Trial-order label placement requires an explicit target EEG "
-                    "event set. Confirmation alone cannot resolve the event anchor."
-                ),
-                "next_action": (
-                    "Select one or more target EEG events before applying labels."
-                ),
-            }
+        return _decision(
+            review,
+            "blocked",
+            (
+                "Trial-order label placement requires an explicit target EEG "
+                "event set. Confirmation alone cannot resolve the event anchor."
+            ),
+            "Select one or more target EEG events before applying labels.",
+            code="sequence_target_events_required",
         )
-        return review
-    events = [(code, _event_row_by_code(event_rows, code)) for code in target_codes]
-    missing = [code for code, event in events if event is None]
+    missing = [code for code in target_codes if code not in events.by_code]
     if missing:
-        review.update(
-            {
-                "status": "blocked",
-                "summary": (
-                    "Target EEG event(s) were not found: " + ", ".join(missing) + "."
-                ),
-                "next_action": "Choose EEG events present in the selected files.",
-            }
+        return _decision(
+            review,
+            "blocked",
+            "Target EEG event(s) were not found: " + ", ".join(missing) + ".",
+            "Choose EEG events present in the selected files.",
         )
-        return review
     event_count, scoped_event_counts = _event_scope_for_carrier(
-        [event for _code, event in events if event is not None],
-        carrier,
-        scanned_files,
+        events, target_codes, carrier
     )
     review["selected_eeg_events"] = event_count
     if scoped_event_counts:
         review["selected_eeg_events_by_target"] = scoped_event_counts
     if label_rows is None or event_count is None:
-        review.update(
-            {
-                "status": "needs_review",
-                "summary": "Label rows or target EEG event count is unknown.",
-                "next_action": "Review the label field and target EEG event count.",
-            }
+        return _decision(
+            review,
+            "needs_review",
+            "Label rows or target EEG event count is unknown.",
+            "Review the label field and target EEG event count.",
         )
-        return review
     matched = min(label_rows, event_count)
     review["matched"] = matched
     review["unmatched_label_rows"] = max(label_rows - event_count, 0)
@@ -288,14 +187,88 @@ def _eeg_event_order_review(
         next_action = (
             "Select more target events or check whether the label file has extra rows."
         )
-    review.update(
-        {
-            "status": status,
-            "summary": summary,
-            "next_action": next_action,
-        }
+    return _decision(review, status, summary, next_action)
+
+
+def _review_applied_events(
+    carrier: dict[str, Any], review: dict[str, Any]
+) -> dict[str, Any]:
+    """Committed target counts override any preview, even when malformed."""
+    applied_scope = _applied_event_scope(carrier)
+    if isinstance(applied_scope, _AppliedEventIssue):
+        review["selected_eeg_events"] = None
+        return _decision(
+            review,
+            "blocked",
+            applied_scope.summary,
+            (
+                "Review the committed target paths and per-target event "
+                "counts before using these labels."
+            ),
+            code=applied_scope.decision_code,
+        )
+    review["selected_eeg_events_by_target"] = applied_scope
+    applied_event_count = _common_count(applied_scope)
+    review["selected_eeg_events"] = applied_event_count
+    label_rows = _committed_positive_int(carrier.get("label_row_count"))
+    if label_rows is None:
+        label_count_is_zero = _is_integer_zero(carrier.get("label_row_count"))
+        return _decision(
+            review,
+            "blocked",
+            (
+                "The committed label import contains zero label rows; the "
+                "applied label scope must contain at least one label row."
+                if label_count_is_zero
+                else (
+                    "The committed label import contains an invalid label "
+                    "row count; it must be a positive integer."
+                )
+            ),
+            "Review the imported labels before using this applied scope.",
+            code=(
+                "post_commit_label_scope_empty"
+                if label_count_is_zero
+                else "post_commit_label_count_invalid"
+            ),
+        )
+    review["label_rows"] = label_rows
+    if applied_event_count is None:
+        return _decision(
+            review,
+            "blocked",
+            (
+                "The committed label import does not provide one consistent "
+                "event count for every selected target."
+            ),
+            "Review the imported target scope before using these labels.",
+            code="post_commit_event_scope_inconsistent",
+        )
+    matched = min(label_rows, applied_event_count)
+    review["matched"] = matched
+    review["unmatched_label_rows"] = max(label_rows - applied_event_count, 0)
+    review["unlabeled_eeg_events"] = max(applied_event_count - label_rows, 0)
+    if label_rows != applied_event_count:
+        return _decision(
+            review,
+            "blocked",
+            (
+                "The committed label count does not match the applied EEG "
+                f"event scope ({label_rows} label rows, "
+                f"{applied_event_count} applied events per target)."
+            ),
+            "Review the imported labels and target event selection.",
+            code="post_commit_event_count_mismatch",
+        )
+    return _decision(
+        review,
+        "ready",
+        (
+            f"{matched} label rows were applied to {applied_event_count} EEG "
+            "events for each selected target."
+        ),
+        "Review the imported class mapping.",
     )
-    return review
 
 
 def _time_field_review(carrier: dict[str, Any]) -> dict[str, Any]:
@@ -317,33 +290,27 @@ def _time_field_review(carrier: dict[str, Any]) -> dict[str, Any]:
     if review.get("status") == "blocked":
         return review
     if not field:
-        review.update(
-            {
-                "status": "blocked",
-                "summary": "No label time field is selected.",
-                "next_action": "Choose a time, onset, sample, or latency field.",
-            }
+        return _decision(
+            review,
+            "blocked",
+            "No label time field is selected.",
+            "Choose a time, onset, sample, or latency field.",
         )
-        return review
     numeric_rows = int(review["numeric_rows"])
     if not numeric_rows:
-        review.update(
-            {
-                "status": "blocked",
-                "summary": f"{field} does not contain numeric time values.",
-                "next_action": "Choose a numeric time/sample field.",
-            }
+        return _decision(
+            review,
+            "blocked",
+            f"{field} does not contain numeric time values.",
+            "Choose a numeric time/sample field.",
         )
-        return review
     status = "ready" if label_rows in {None, numeric_rows} else "needs_review"
-    review.update(
-        {
-            "status": status,
-            "summary": _numeric_field_summary(field, numeric_rows, label_rows, stats),
-            "next_action": "Confirm the time base before EEG epoch setup.",
-        }
+    return _decision(
+        review,
+        status,
+        _numeric_field_summary(field, numeric_rows, label_rows, stats),
+        "Confirm the time base before EEG epoch setup.",
     )
-    return review
 
 
 def timestamp_placement_contract_review(carrier: dict[str, Any]) -> dict[str, Any]:
@@ -406,8 +373,12 @@ def _mne_excluded_class_names(carrier: dict[str, Any]) -> list[str]:
     return sorted(result, key=str.casefold)
 
 
-def _interval_review(carrier: dict[str, Any]) -> dict[str, Any]:
-    review = _time_field_review(carrier)
+def _interval_review(
+    carrier: dict[str, Any], time_review: dict[str, Any]
+) -> dict[str, Any]:
+    review = time_review.copy()
+    if "sample_index_contract" in review:
+        review["sample_index_contract"] = review["sample_index_contract"].copy()
     review["method"] = "interval"
     duration = str(carrier.get("selected_duration_field") or "").strip()
     duration_stats = _dict(carrier.get("selected_duration_stats"))
@@ -423,43 +394,35 @@ def _interval_review(carrier: dict[str, Any]) -> dict[str, Any]:
     if review.get("status") == "blocked":
         return review
     if not duration:
-        review.update(
-            {
-                "status": "needs_review",
-                "summary": "Interval placement needs a duration or end field.",
-                "next_action": "Choose a duration, end, offset, or stop field.",
-            }
+        return _decision(
+            review,
+            "needs_review",
+            "Interval placement needs a duration or end field.",
+            "Choose a duration, end, offset, or stop field.",
         )
-        return review
     label_rows = _positive_int(carrier.get("label_row_count"))
     if not duration_numeric:
-        review.update(
-            {
-                "status": "blocked",
-                "summary": f"{duration} does not contain numeric duration/end values.",
-                "next_action": "Choose a numeric duration or end field.",
-            }
+        return _decision(
+            review,
+            "blocked",
+            f"{duration} does not contain numeric duration/end values.",
+            "Choose a numeric duration or end field.",
         )
-        return review
     if review.get("status") != "ready":
         return review
     status = "ready" if label_rows in {None, duration_numeric} else "needs_review"
     start = str(review.get("time_field") or "")
-    review.update(
-        {
-            "status": status,
-            "summary": (
-                f"{duration_numeric} interval rows using {start} and {duration}."
-            ),
-            "next_action": "Confirm interval semantics before EEG epoch setup.",
-        }
+    return _decision(
+        review,
+        status,
+        f"{duration_numeric} interval rows using {start} and {duration}.",
+        "Confirm interval semantics before EEG epoch setup.",
     )
-    return review
 
 
 def _event_code_review(
     carrier: dict[str, Any],
-    event_rows: list[dict[str, Any]],
+    events: _PreviewEvents,
 ) -> dict[str, Any]:
     review = _base_review("event_code", carrier)
     field = str(carrier.get("selected_anchor") or "").strip()
@@ -470,39 +433,27 @@ def _event_code_review(
         for key, value in _dict(stats.get("value_counts")).items()
         if str(key).strip() and isinstance(value, int)
     }
-    event_counts = {
-        _event_code(row): _event_count(row)
-        for row in event_rows
-        if _event_code(row) and _event_count(row) is not None
-    }
-    matched_codes = sorted(
-        [code for code in value_counts if code in event_counts],
-        key=event_code_sort_key,
-    )
-    missing_codes = sorted(
-        [code for code in value_counts if code not in event_counts],
-        key=event_code_sort_key,
-    )
+    event_counts = events.counts
     code_mappings = _event_code_mapping_rows(
         value_counts=value_counts,
         label_counts_by_code=_dict(carrier.get("event_code_label_counts")),
         event_counts=event_counts,
     )
-    conflict_codes = [
-        str(row.get("event_code") or "")
-        for row in code_mappings
-        if row.get("status") == "needs_review" and row.get("conflict")
+    matched_codes = [
+        row["event_code"] for row in code_mappings if row["eeg_event_count"] is not None
     ]
+    missing_codes = [
+        row["event_code"] for row in code_mappings if row["eeg_event_count"] is None
+    ]
+    conflict_codes = [row["event_code"] for row in code_mappings if row["conflict"]]
     duplicate_codes = [
-        str(row.get("event_code") or "")
+        row["event_code"]
         for row in code_mappings
-        if (
-            row.get("status") == "needs_review"
-            and row.get("duplicate_rows")
-            and not row.get("conflict")
-        )
+        if row["duplicate_rows"] and not row["conflict"]
     ]
-    unlabeled_eeg_events = _unlabeled_eeg_event_rows(event_rows, value_counts)
+    unlabeled_eeg_events = [
+        row.copy() for row in events.summary if row["event_code"] not in value_counts
+    ]
     review.update(
         {
             "event_code_field": field,
@@ -518,32 +469,26 @@ def _event_code_review(
         }
     )
     if not field:
-        review.update(
-            {
-                "status": "blocked",
-                "summary": "No label event-code field is selected.",
-                "next_action": "Choose a label-file event code field.",
-            }
+        return _decision(
+            review,
+            "blocked",
+            "No label event-code field is selected.",
+            "Choose a label-file event code field.",
         )
-        return review
     if not value_counts:
-        review.update(
-            {
-                "status": "blocked",
-                "summary": f"{field} does not contain event-code values.",
-                "next_action": "Choose a code, marker, trigger, or value field.",
-            }
+        return _decision(
+            review,
+            "blocked",
+            f"{field} does not contain event-code values.",
+            "Choose a code, marker, trigger, or value field.",
         )
-        return review
     if not event_counts:
-        review.update(
-            {
-                "status": "needs_review",
-                "summary": "No EEG event-code preview is available for matching.",
-                "next_action": "Review internal EEG events before applying.",
-            }
+        return _decision(
+            review,
+            "needs_review",
+            "No EEG event-code preview is available for matching.",
+            "Review internal EEG events before applying.",
         )
-        return review
     if missing_codes or conflict_codes or duplicate_codes:
         parts = [
             f"{len(matched_codes)}/{len(value_counts)} label event codes "
@@ -553,32 +498,28 @@ def _event_code_review(
             parts.append(f"{len(conflict_codes)} code(s) map to multiple label values")
         if duplicate_codes:
             parts.append(f"{len(duplicate_codes)} code(s) have repeated mapping rows")
-        review.update(
-            {
-                "status": "needs_review",
-                "summary": "; ".join(parts) + ".",
-                "next_action": (
-                    "Use one row per code for codebook matching, or choose "
-                    "EEG event order/time if rows represent trials."
-                ),
-            }
+        return _decision(
+            review,
+            "needs_review",
+            "; ".join(parts) + ".",
+            (
+                "Use one row per code for codebook matching, or choose "
+                "EEG event order/time if rows represent trials."
+            ),
         )
-        return review
-    review.update(
-        {
-            "status": "ready",
-            "summary": f"All {len(value_counts)} label event codes match EEG events.",
-            "next_action": "Confirm code meanings before EEG epoch setup.",
-        }
+    return _decision(
+        review,
+        "ready",
+        f"All {len(value_counts)} label event codes match EEG events.",
+        "Confirm code meanings before EEG epoch setup.",
     )
-    return review
 
 
 def _event_code_mapping_rows(
     *,
     value_counts: dict[str, int],
     label_counts_by_code: dict[str, Any],
-    event_counts: dict[str, int | None],
+    event_counts: dict[str, int],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for code in sorted(value_counts, key=event_code_sort_key):
@@ -619,25 +560,6 @@ def _event_code_mapping_rows(
     return rows
 
 
-def _unlabeled_eeg_event_rows(
-    event_rows: list[dict[str, Any]],
-    value_counts: dict[str, int],
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for row in event_rows:
-        code = _event_code(row)
-        if not code or code in value_counts:
-            continue
-        rows.append(
-            {
-                "event_code": code,
-                "use_as": str(row.get("use_as") or row.get("reason") or "").strip(),
-                "event_count": _event_count(row),
-            }
-        )
-    return sorted(rows, key=lambda item: event_code_sort_key(str(item["event_code"])))
-
-
 def _base_review(method: str, carrier: dict[str, Any]) -> dict[str, Any]:
     return {
         "method": method,
@@ -648,26 +570,70 @@ def _base_review(method: str, carrier: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _event_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for key in ("not_used_events", "candidate_label_events", "candidate_events"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            rows.extend(dict(item) for item in value if isinstance(item, dict))
-    return rows
+class _PreviewEvents:
+    """One preview, with separate trial-order and codebook lookup semantics."""
 
+    def __init__(
+        self,
+        preview: dict[str, Any],
+        scanned: list[str],
+        carriers: list[dict[str, Any]],
+    ) -> None:
+        self.by_code: dict[str, dict[str, Any]] = {}
+        self.counts: dict[str, int] = {}
+        self.summary: list[dict[str, Any]] = []
+        self.excluded = 0
+        self.scanned = scanned
+        self._bound: dict[str, dict[str, Any]] = {}
+        targets = list(
+            dict.fromkeys(
+                target
+                for item in carriers
+                for target in _selected_target_file_identities(item)
+            )
+        )
+        self.paths = reviewed_target_paths(targets, scanned) if scanned else {}
+        for key in ("not_used_events", "candidate_label_events", "candidate_events"):
+            rows = preview.get(key)
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        self._include(row)
+        self.summary.sort(key=lambda row: event_code_sort_key(row["event_code"]))
 
-def _event_row_by_code(
-    rows: list[dict[str, Any]],
-    code: str,
-) -> dict[str, Any] | None:
-    target = str(code or "").strip()
-    if not target:
-        return None
-    for row in rows:
-        if _event_code(row) == target:
-            return row
-    return None
+    def _include(self, row: dict[str, Any]) -> None:
+        code, count = _event_code(row), _event_count(row)
+        if _excluded(row):
+            self.excluded += count or 0
+        if not code:
+            return
+        # Trial order uses the first row. A codebook uses the last known total.
+        self.by_code.setdefault(code, row)
+        if count is not None:
+            self.counts[code] = count
+        self.summary.append(
+            {
+                "event_code": code,
+                "use_as": str(row.get("use_as") or row.get("reason") or "").strip(),
+                "event_count": count,
+            }
+        )
+
+    def for_targets(self, code: str, targets: list[str]) -> dict[str, int]:
+        row = self.by_code[code]
+        if not self.scanned:
+            return event_counts_for_recordings(row, targets, None)
+        if code not in self._bound:
+            self._bound[code] = bind_file_choices(
+                _dict(row.get("file_counts")), self.scanned
+            )
+        counts = self._bound[code]
+        return {
+            target: count
+            for target in targets
+            if (path := self.paths.get(target)) is not None
+            and (count := _positive_int(counts.get(path))) is not None
+        }
 
 
 def _event_code(row: dict[str, Any]) -> str:
@@ -694,51 +660,46 @@ def _event_count(row: dict[str, Any]) -> int | None:
 
 
 def _event_scope_for_carrier(
-    rows: list[dict[str, Any]],
-    carrier: dict[str, Any],
-    scanned_files: list[str] | None = None,
+    events: _PreviewEvents, codes: list[str], carrier: dict[str, Any]
 ) -> tuple[int | None, dict[str, int]]:
     """Return one per-target event scope for a carrier replayed across files."""
-    if not rows:
-        return None, {}
     explicit_targets = _selected_target_file_identities(carrier)
     if explicit_targets:
         counts_by_target = dict.fromkeys(explicit_targets, 0)
-        for row in rows:
-            counts = event_counts_for_recordings(row, explicit_targets, scanned_files)
+        for code in codes:
+            counts = events.for_targets(code, explicit_targets)
             if counts.keys() != counts_by_target.keys():
                 return None, {}
             for target, value in counts.items():
                 counts_by_target[target] += value
-        distinct_counts = set(counts_by_target.values())
-        event_count = next(iter(distinct_counts)) if len(distinct_counts) == 1 else None
-        return event_count, counts_by_target
+        return _common_count(counts_by_target), counts_by_target
 
-    event_counts = [_event_count_for_unscoped_carrier(row, carrier) for row in rows]
-    event_count = (
-        sum(value for value in event_counts if value is not None)
-        if all(value is not None for value in event_counts)
-        else None
-    )
-    return event_count, {}
+    total = 0
+    for code in codes:
+        count = _event_count_for_unscoped_carrier(events.by_code[code], carrier)
+        if count is None:
+            return None, {}
+        total += count
+    return total, {}
+
+
+def _common_count(counts: dict[str, int]) -> int | None:
+    values = set(counts.values())
+    return values.pop() if len(values) == 1 else None
 
 
 def _applied_event_scope(
     carrier: dict[str, Any],
-) -> _AppliedEventScope:
-    evidence_key = "applied_event_counts_by_target"
-    if evidence_key not in carrier:
-        return _AppliedEventScope(evidence_present=False, is_valid=False)
-
-    raw_counts = carrier.get(evidence_key)
+) -> dict[str, int] | _AppliedEventIssue:
+    raw_counts = carrier["applied_event_counts_by_target"]
     target_paths = _selected_target_file_identities(carrier)
     if not isinstance(raw_counts, dict) or not raw_counts:
-        return _invalid_applied_event_scope(
+        return _AppliedEventIssue(
             "post_commit_event_scope_not_per_target",
             "The committed label import does not provide per-target event counts.",
         )
     if not target_paths:
-        return _invalid_applied_event_scope(
+        return _AppliedEventIssue(
             "post_commit_event_scope_target_mismatch",
             "The committed label import has event counts but no selected target paths.",
         )
@@ -746,18 +707,18 @@ def _applied_event_scope(
     normalized_counts: dict[str, int] = {}
     for path, raw_count in raw_counts.items():
         if not str(path).strip():
-            return _invalid_applied_event_scope(
+            return _AppliedEventIssue(
                 "post_commit_event_scope_invalid",
                 "The committed label import contains an invalid target path.",
             )
-        path_key = _path_identity(path)
+        path_key = resolved_path_identity(path)
         if path_key in normalized_counts:
-            return _invalid_applied_event_scope(
+            return _AppliedEventIssue(
                 "post_commit_event_scope_invalid",
                 "The committed label import contains duplicate target identities.",
             )
         if _is_integer_zero(raw_count):
-            return _invalid_applied_event_scope(
+            return _AppliedEventIssue(
                 "post_commit_event_scope_empty",
                 (
                     "The committed label import contains a target with zero applied "
@@ -767,7 +728,7 @@ def _applied_event_scope(
             )
         count = _committed_positive_int(raw_count)
         if count is None:
-            return _invalid_applied_event_scope(
+            return _AppliedEventIssue(
                 "post_commit_event_scope_invalid",
                 (
                     "The committed label import contains an invalid per-target "
@@ -776,14 +737,14 @@ def _applied_event_scope(
             )
         normalized_counts[path_key] = count
 
-    normalized_targets = [_path_identity(path) for path in target_paths]
+    normalized_targets = [resolved_path_identity(path) for path in target_paths]
     if len(set(normalized_targets)) != len(normalized_targets):
-        return _invalid_applied_event_scope(
+        return _AppliedEventIssue(
             "post_commit_event_scope_invalid",
             "The selected label targets contain duplicate path identities.",
         )
     if set(normalized_targets) != set(normalized_counts):
-        return _invalid_applied_event_scope(
+        return _AppliedEventIssue(
             "post_commit_event_scope_target_mismatch",
             (
                 "The committed per-target event counts do not match every selected "
@@ -791,7 +752,7 @@ def _applied_event_scope(
             ),
         )
 
-    counts_by_target = {
+    return {
         target_path: normalized_counts[target_key]
         for target_path, target_key in zip(
             target_paths,
@@ -799,26 +760,6 @@ def _applied_event_scope(
             strict=True,
         )
     }
-    distinct_counts = set(counts_by_target.values())
-    event_count = next(iter(distinct_counts)) if len(distinct_counts) == 1 else None
-    return _AppliedEventScope(
-        evidence_present=True,
-        is_valid=True,
-        event_count=event_count,
-        counts_by_target=counts_by_target,
-    )
-
-
-def _invalid_applied_event_scope(
-    decision_code: str,
-    summary: str,
-) -> _AppliedEventScope:
-    return _AppliedEventScope(
-        evidence_present=True,
-        is_valid=False,
-        decision_code=decision_code,
-        summary=summary,
-    )
 
 
 def _event_count_for_unscoped_carrier(
@@ -883,10 +824,6 @@ def event_counts_for_recordings(
     }
 
 
-def _path_identity(path: Any) -> str:
-    return resolved_path_identity(path)
-
-
 def _committed_positive_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
@@ -897,27 +834,22 @@ def _is_integer_zero(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value == 0
 
 
-def _excluded_event_count(rows: list[dict[str, Any]]) -> int:
-    total = 0
-    for row in rows:
-        text = " ".join(
-            str(row.get(key) or "").lower() for key in ("use_as", "reason", "evidence")
+def _excluded(row: dict[str, Any]) -> bool:
+    text = " ".join(
+        str(row.get(key) or "").lower() for key in ("use_as", "reason", "evidence")
+    )
+    return any(
+        token in text
+        for token in (
+            "artifact",
+            "artefact",
+            "boundary",
+            "ignore",
+            "system",
+            "exclude",
+            "bad",
         )
-        if not any(
-            token in text
-            for token in (
-                "artifact",
-                "artefact",
-                "boundary",
-                "ignore",
-                "system",
-                "exclude",
-                "bad",
-            )
-        ):
-            continue
-        total += _event_count(row) or 0
-    return total
+    )
 
 
 def _numeric_field_summary(
