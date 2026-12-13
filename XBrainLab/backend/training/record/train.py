@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from ...dataset.dataset import Dataset
+from ...evaluation.results import EVALUATION_SPLITS
 from ...splitting.config import DataSplittingConfig
 from ...utils import get_random_state, set_random_state
 from ...utils.filesystem_identity import (
@@ -52,7 +53,6 @@ if TYPE_CHECKING:
     from ..state_tracker import TrainingStateTracker
 
 TRAIN_RECORD_SCHEMA_VERSION = 3
-EVALUATION_SPLITS = ("training", "validation", "test")
 _History = dict[str, list[float | None]]
 
 
@@ -530,16 +530,28 @@ class TrainRecord:
                         },
                     )
 
+    def _validation_metric(self) -> str | None:
+        return {
+            TrainingEvaluation.VAL_LOSS: RecordKey.LOSS,
+            TrainingEvaluation.VAL_ACC: RecordKey.ACC,
+            TrainingEvaluation.VAL_AUC: RecordKey.AUC,
+        }.get(self.option.evaluation_option)
+
+    def selected_evaluation_state(self) -> dict | None:
+        """Use the selected checkpoint for both metrics and attribution."""
+        if self.option.evaluation_option == TrainingEvaluation.LAST_EPOCH:
+            return self.model.state_dict()
+        metric = self._validation_metric()
+        if metric is None:
+            raise NotImplementedError
+        return getattr(self, f"best_val_{metric}_model")
+
     def observe_early_stopping(self) -> bool:
         """Update this repeat's stopping state from its latest validation value."""
         enabled = cast(bool, self.early_stopping["enabled"])
         if not enabled:
             return False
-        metric = {
-            TrainingEvaluation.VAL_LOSS: RecordKey.LOSS,
-            TrainingEvaluation.VAL_ACC: RecordKey.ACC,
-            TrainingEvaluation.VAL_AUC: RecordKey.AUC,
-        }.get(self.option.evaluation_option)
+        metric = self._validation_metric()
         if metric is None or not self.val[metric]:
             return False
         value = self.val[metric][-1]
@@ -624,16 +636,19 @@ class TrainRecord:
         primary_split: str,
     ) -> None:
         """Publish split-specific predictions and the primary held-out record."""
-        normalized_primary = str(primary_split).strip().casefold()
-        normalized = {
-            str(split).strip().casefold(): record
-            for split, record in records.items()
-            if record is not None
-        }
+        normalized_primary = self._evaluation_split(primary_split)
+        normalized = {}
+        for key, record in records.items():
+            if record is None:
+                continue
+            split = self._evaluation_split(key)
+            if split not in EVALUATION_SPLITS:
+                raise ValueError("Unsupported evaluation split")
+            if split in normalized or self._conflicting_split(split, record):
+                raise ValueError(f"Conflicting evaluation split for {split}")
+            normalized[split] = record
         if normalized_primary not in normalized:
             raise ValueError("Primary evaluation split is missing")
-        if any(split not in EVALUATION_SPLITS for split in normalized):
-            raise ValueError("Unsupported evaluation split")
         with self._state_mutation():
             self.evaluation_records = normalized
             self.eval_record = normalized[normalized_primary]
@@ -810,7 +825,7 @@ class TrainRecord:
             declared = self._evaluation_split(loaded.evaluation_split)
             if split is None:
                 primary = loaded
-            elif declared in EVALUATION_SPLITS and declared != split:
+            elif self._conflicting_split(split, loaded):
                 logger.error("Evaluation split does not match artifact %s", basename)
                 return None
             key = split or declared
@@ -829,20 +844,16 @@ class TrainRecord:
 
     def get_available_evaluation_splits(self) -> list[str]:
         """Return saved split names, with legacy primary-only fallback."""
-        records = getattr(self, "evaluation_records", None)
-        if isinstance(records, dict):
-            saved = {
-                self._evaluation_split(split)
-                for split, record in records.items()
-                if record is not None
-                and self._evaluation_split(split) in EVALUATION_SPLITS
-            }
-            if saved:
-                return sorted(saved)
-        primary_split = self._evaluation_split(
-            getattr(self.eval_record, "evaluation_split", None)
+        return sorted(
+            split
+            for split in EVALUATION_SPLITS
+            if self.get_evaluation_record_for_split(split) is not None
         )
-        return [primary_split] if primary_split in EVALUATION_SPLITS else []
+
+    def _conflicting_split(self, split: str, record: EvalRecord) -> bool:
+        """Older artifacts may lack a declaration, but cannot contradict the key."""
+        declared = self._evaluation_split(getattr(record, "evaluation_split", None))
+        return declared in EVALUATION_SPLITS and declared != split
 
     def get_saved_evaluation_record(self, split: str) -> EvalRecord | None:
         """Return a matching saved sidecar record without primary fallback."""
@@ -860,19 +871,16 @@ class TrainRecord:
     def get_evaluation_record_for_split(self, split: str) -> EvalRecord | None:
         """Return a saved split, or a primary record matching the request."""
         normalized_split = self._evaluation_split(split)
+        if normalized_split not in EVALUATION_SPLITS:
+            return None
         records = getattr(self, "evaluation_records", None)
-        record = records.get(normalized_split) if isinstance(records, Mapping) else None
-        if (
-            self._evaluation_split(getattr(record, "evaluation_split", None))
-            == normalized_split
-        ):
-            return record
-        primary_record = self.get_eval_record()
-        if (
-            self._evaluation_split(getattr(primary_record, "evaluation_split", None))
-            == normalized_split
-        ):
-            return primary_record
+        saved = records.get(normalized_split) if isinstance(records, Mapping) else None
+        for record in (saved, self.get_eval_record()):
+            if (
+                self._evaluation_split(getattr(record, "evaluation_split", None))
+                == normalized_split
+            ):
+                return record
         return None
 
     def get_saliency_eval_record(self) -> EvalRecord | None:

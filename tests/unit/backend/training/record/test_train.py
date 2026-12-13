@@ -380,6 +380,21 @@ def test_eval_artifact_load_preserves_primary_base_and_split_sidecars(
     assert (saved is primary) == (not sidecar)
 
 
+@pytest.mark.parametrize("declared", ["validation", " TRAINING "])
+def test_conflicting_saved_split_cannot_replace_results(train_record, declared):
+    previous = eval_for("validation")
+    train_record.set_evaluation_records(
+        {"validation": previous}, primary_split="validation"
+    )
+    with pytest.raises(ValueError, match="split"):
+        train_record.complete_evaluation(
+            {"test": eval_for(declared)}, primary_split="test"
+        )
+    assert train_record.get_eval_record() is previous
+    assert train_record.get_available_evaluation_splits() == ["validation"]
+    assert not (Path(train_record.target_path) / "eval-test").exists()
+
+
 def test_evaluation_result_queries_preserve_primary_split_and_saliency(train_record):
     primary = eval_for("validation", 0)
     train_record.set_evaluation_records(
@@ -402,6 +417,7 @@ def test_evaluation_result_queries_preserve_primary_split_and_saliency(train_rec
     train_record.evaluation_records["test"] = eval_for("validation", 3)
     assert train_record.get_saved_evaluation_record("test") is None
     assert train_record.get_evaluation_record_for_split("test") is None
+    assert train_record.get_available_evaluation_splits() == ["training", "validation"]
 
     uppercase_test = eval_for("TEST", 4)
     train_record.evaluation_records = MappingProxyType({"test": uppercase_test})
@@ -420,6 +436,7 @@ def test_evaluation_result_queries_preserve_primary_split_and_saliency(train_rec
 
     assert train_record.get_eval_record() is primary
     assert train_record.get_saliency_eval_record() is saliency
+    assert train_record.get_available_evaluation_splits() == ["test", "validation"]
 
 
 @pytest.mark.parametrize(

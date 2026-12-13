@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, TypedDict, cast
 
+EVALUATION_SPLITS = ("training", "validation", "test")
+
 
 def validate_result_index(value: int, name: str) -> None:
     """Evaluation and saliency must address the same saved plans and runs."""
@@ -145,6 +147,17 @@ class EvaluationSummaryIdentity:
                 raise ValueError(
                     "summary run and summary plan must reference the same plan"
                 )
+
+    @classmethod
+    def for_selection(
+        cls, selection: EvaluationSelectionIdentity
+    ) -> EvaluationSummaryIdentity | None:
+        """A pooled fold set has no single model to inspect."""
+        if isinstance(selection, EvaluationRunIdentity):
+            return cls(selection.plan, selection)
+        if isinstance(selection, EvaluationPlanIdentity):
+            return cls(selection)
+        return None
 
     def to_dict(self) -> dict[str, int | None]:
         return {

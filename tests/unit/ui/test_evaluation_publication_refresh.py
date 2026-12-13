@@ -289,13 +289,7 @@ def test_evaluation_render_request_fails_closed_without_publication(qtbot) -> No
     assert panel._render_for_selection(EvaluationPlanIdentity(0), split="test") is None
 
 
-def test_evaluation_renders_once_for_one_new_application_revision(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    qtbot.waitUntil(panel.evaluation_background_work_idle)
-    assert port.query_calls == 1
-
+def _track_updates(panel, port):
     renders: list[int] = []
     original_update = panel.update_panel
 
@@ -304,6 +298,17 @@ def test_evaluation_renders_once_for_one_new_application_revision(qtbot) -> None
         original_update()
 
     panel.update_panel = counted_update
+    return renders
+
+
+def test_evaluation_renders_once_for_one_new_application_revision(qtbot) -> None:
+    port = _EvaluationApplicationPort()
+    panel = _panel(qtbot, port)
+    panel.update_panel()
+    qtbot.waitUntil(panel.evaluation_background_work_idle)
+    assert port.query_calls == 1
+
+    renders = _track_updates(panel, port)
     port.available = False
     port.publication = _publication(generation=5, revision=5)
 
@@ -323,14 +328,7 @@ def test_evaluation_ignores_duplicate_and_stale_application_revisions(qtbot) -> 
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle)
 
-    renders: list[int] = []
-    original_update = panel.update_panel
-
-    def counted_update() -> None:
-        renders.append(port.publication.revision)
-        original_update()
-
-    panel.update_panel = counted_update
+    renders = _track_updates(panel, port)
     port.publication = _publication(generation=5, revision=5)
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
@@ -340,6 +338,24 @@ def test_evaluation_ignores_duplicate_and_stale_application_revisions(qtbot) -> 
     assert renders == []
     qtbot.waitUntil(lambda: renders == [5])
     assert renders == [5]
+    assert port.query_calls == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"split_specification_fingerprint": "other-split"}, {"split_epoch_revision": 4}],
+)
+def test_evaluation_requeries_when_only_saved_split_changes(qtbot, change):
+    port = _EvaluationApplicationPort()
+    panel = _panel(qtbot, port)
+    panel.update_panel()
+    newer = _publication(generation=5, revision=5, evaluation_marker=4)
+    port.publication = replace(
+        newer,
+        state=replace(newer.state, dataset=replace(newer.state.dataset, **change)),
+    )
+    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
+    qtbot.waitUntil(lambda: panel._last_application_revision == 5)
     assert port.query_calls == 2
 
 
@@ -419,50 +435,29 @@ def test_evaluation_ignores_progress_only_application_revision(qtbot) -> None:
     assert panel._application_generation == 5
 
 
-def test_evaluation_refreshes_when_model_parameters_change(qtbot) -> None:
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"model_params": {"dropout": 0.5}},
+        {"training_boundary_generation": 4},
+        {"trainer_identity": "trainer-2"},
+        {
+            "terminal_outcome": TrainingTerminalOutcome(
+                state=TrainingOutcomeState.FAILED, detail="Safe terminal detail."
+            )
+        },
+    ],
+)
+def test_evaluation_reloads_catalog_for_changed_training_state(qtbot, change):
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
-
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
     port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
-        model_params={"dropout": 0.5},
+        generation=5, revision=5, evaluation_marker=4, **change
     )
-
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-
-    qtbot.waitUntil(lambda: renders == [5])
-
-
-def test_evaluation_refreshes_for_stable_catalog_generation_change(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    port.publication = _publication(
-        generation=4,
-        revision=4,
-        evaluation_marker=4,
-        trainer_identity="trainer-1",
-        training_boundary_generation=2,
-    )
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
-        trainer_identity="trainer-1",
-        training_boundary_generation=4,
-    )
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-
-    qtbot.waitUntil(lambda: renders == [5])
+    qtbot.waitUntil(lambda: panel._last_application_revision == 5)
+    assert port.query_calls == 2
 
 
 def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) -> None:
@@ -521,46 +516,12 @@ def test_evaluation_defers_catalog_refresh_while_saliency_mutates_record(qtbot) 
     qtbot.waitUntil(lambda: renders == [6])
 
 
-def test_evaluation_refreshes_when_trainer_identity_changes(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    port.publication = _publication(
-        generation=4,
-        revision=4,
-        evaluation_marker=4,
-        trainer_identity="trainer-1",
-        training_boundary_generation=2,
-    )
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
-        trainer_identity="trainer-2",
-        training_boundary_generation=2,
-    )
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-
-    qtbot.waitUntil(lambda: renders == [5])
-
-
 def test_evaluation_coalesces_multiple_semantic_revisions_to_the_latest(qtbot) -> None:
     port = _EvaluationApplicationPort()
     panel = _panel(qtbot, port)
     panel.update_panel()
 
-    renders: list[int] = []
-    original_update = panel.update_panel
-
-    def counted_update() -> None:
-        renders.append(port.publication.revision)
-        original_update()
-
-    panel.update_panel = counted_update
+    renders = _track_updates(panel, port)
     port.publication = _publication(generation=5, revision=5)
     port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
     port.publication = _publication(generation=6, revision=6)
@@ -606,29 +567,6 @@ def test_evaluation_model_summary_request_uses_latest_semantic_no_op_generation(
 
     assert started is True
     assert expected_generations == [5]
-
-
-def test_evaluation_refreshes_for_terminal_outcome_change(qtbot) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-
-    renders: list[int] = []
-    panel.update_panel = lambda: renders.append(port.publication.revision)
-    port.publication = _publication(
-        generation=5,
-        revision=5,
-        evaluation_marker=4,
-        terminal_outcome=TrainingTerminalOutcome(
-            state=TrainingOutcomeState.FAILED,
-            detail="Safe terminal detail.",
-        ),
-    )
-
-    port.notify(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, port.publication)
-
-    qtbot.waitUntil(lambda: renders == [5])
-    assert panel._last_application_revision == 5
 
 
 def test_evaluation_keeps_transient_progress_out_of_render_refresh(qtbot) -> None:
@@ -699,6 +637,22 @@ def test_evaluation_render_exception_retries_internally_and_commits_on_success(
     assert panel._application_render_ledger.pending_publication is None
 
 
+def _selected_test_panel(qtbot):
+    port = _EvaluationApplicationPort()
+    panel = _panel(qtbot, port)
+    panel.update_panel()
+    qtbot.waitUntil(panel.evaluation_background_work_idle)
+    selection = EvaluationPlanIdentity(plan_index=0)
+    for combo, label, value in (
+        (panel.run_combo, "Average", selection),
+        (panel.split_combo, "Test", "test"),
+    ):
+        combo.blockSignals(True)
+        combo.addItem(label, value)
+        combo.blockSignals(False)
+    return port, panel, selection
+
+
 @pytest.mark.parametrize(
     "diagnostics, worker_failure",
     [
@@ -714,20 +668,7 @@ def test_evaluation_stale_reporting_preserves_real_worker_failure_boundary(
     diagnostics,
     worker_failure,
 ) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    qtbot.waitUntil(panel.evaluation_background_work_idle)
-    selection = EvaluationPlanIdentity(plan_index=0)
-    panel._application_generation = port.publication.generation
-    panel.run_combo.blockSignals(True)
-    panel.run_combo.clear()
-    panel.run_combo.addItem("Average", selection)
-    panel.run_combo.blockSignals(False)
-    panel.split_combo.blockSignals(True)
-    panel.split_combo.clear()
-    panel.split_combo.addItem("Test", "test")
-    panel.split_combo.blockSignals(False)
+    port, panel, selection = _selected_test_panel(qtbot)
     attempts = 0
 
     def stale_render(_request):
@@ -846,20 +787,7 @@ def test_evaluation_publication_ledger_does_not_wait_for_detached_chart_render(
 def test_evaluation_cleanup_does_not_retry_stale_render(
     qtbot,
 ) -> None:
-    port = _EvaluationApplicationPort()
-    panel = _panel(qtbot, port)
-    panel.update_panel()
-    qtbot.waitUntil(panel.evaluation_background_work_idle)
-    selection = EvaluationPlanIdentity(plan_index=0)
-    panel._application_generation = port.publication.generation
-    panel.run_combo.blockSignals(True)
-    panel.run_combo.clear()
-    panel.run_combo.addItem("Average", selection)
-    panel.run_combo.blockSignals(False)
-    panel.split_combo.blockSignals(True)
-    panel.split_combo.clear()
-    panel.split_combo.addItem("Test", "test")
-    panel.split_combo.blockSignals(False)
+    port, panel, selection = _selected_test_panel(qtbot)
     attempts = 0
 
     def always_stale(_request):

@@ -7,18 +7,16 @@ from dataclasses import dataclass
 from typing import cast
 
 from XBrainLab.backend.evaluation.results import (
+    EVALUATION_SPLITS,
     EvaluationCrossFoldChoice,
     EvaluationCrossFoldIdentity,
     EvaluationPlanIdentity,
     EvaluationRunIdentity,
+    EvaluationSelectionIdentity,
 )
-from XBrainLab.ui.product_language import run_display_label
+from XBrainLab.ui.product_language import fold_display_label, run_display_label
 
-EVALUATION_SPLIT_OPTIONS = (
-    ("training", "Train"),
-    ("validation", "Validation"),
-    ("test", "Test"),
-)
+SPLIT_LABELS = {"training": "Train", "validation": "Validation", "test": "Test"}
 
 
 def _items(value: object) -> list:
@@ -41,7 +39,7 @@ def _label(value: object) -> str:
 
 def _splits(value: object) -> tuple[str, ...]:
     names = {str(item).strip().casefold() for item in _items(value)}
-    return tuple(split for split, _ in EVALUATION_SPLIT_OPTIONS if split in names)
+    return tuple(split for split in EVALUATION_SPLITS if split in names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +54,29 @@ class _Plan:
     identity: EvaluationPlanIdentity
     name: str
     runs: tuple[_Run, ...]
+
+    @classmethod
+    def from_payload(cls, item: object, index: int) -> _Plan:
+        raw = _record(item)
+        identity = EvaluationPlanIdentity(
+            cast(int, _record(raw.get("identity")).get("plan_index"))
+        )
+        if identity.plan_index != index:
+            raise ValueError("Invalid evaluation plan order")
+        runs = []
+        for run_index, run_record in enumerate(_items(raw.get("runs"))):
+            row = _record(run_record)
+            run = EvaluationRunIdentity.from_payload(row.get("identity"))
+            finished = row.get("finished")
+            _label(row.get("name"))
+            if (
+                run.plan != identity
+                or run.run_index != run_index
+                or not isinstance(finished, bool)
+            ):
+                raise ValueError("Invalid evaluation run")
+            runs.append(_Run(run, finished, _splits(row.get("evaluation_splits"))))
+        return cls(identity, _label(raw.get("name")), tuple(runs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,28 +100,10 @@ class EvaluationChoices:
             available, bool
         ):
             raise ValueError("Invalid evaluation summary")
-        plans = []
-        for index, item in enumerate(_items(data.get("plans"))):
-            raw = _record(item)
-            identity = EvaluationPlanIdentity(
-                cast(int, _record(raw.get("identity")).get("plan_index"))
-            )
-            if identity.plan_index != index:
-                raise ValueError("Invalid evaluation plan order")
-            runs = []
-            for run_index, run_record in enumerate(_items(raw.get("runs"))):
-                row = _record(run_record)
-                run = EvaluationRunIdentity.from_payload(row.get("identity"))
-                finished = row.get("finished")
-                _label(row.get("name"))
-                if (
-                    run.plan != identity
-                    or run.run_index != run_index
-                    or not isinstance(finished, bool)
-                ):
-                    raise ValueError("Invalid evaluation run")
-                runs.append(_Run(run, finished, _splits(row.get("evaluation_splits"))))
-            plans.append(_Plan(identity, _label(raw.get("name")), tuple(runs)))
+        plans = tuple(
+            _Plan.from_payload(item, index)
+            for index, item in enumerate(_items(data.get("plans")))
+        )
         if available and not plans:
             raise ValueError("Available evaluation summary must contain plans")
         groups: dict[tuple[int, ...], list[EvaluationCrossFoldChoice]] = {}
@@ -141,12 +144,22 @@ class EvaluationChoices:
             groups.setdefault(indexes, []).append(choice)
         return cls(
             available,
-            tuple(plans),
+            plans,
             tuple(
                 FoldGroup(choices[0].display_name, indexes, tuple(choices))
                 for indexes, choices in groups.items()
             ),
         )
+
+    def fold_options(self):
+        for plan in self.plans:
+            if any(run.finished for run in plan.runs):
+                yield (
+                    fold_display_label(plan.identity.plan_index, plan.name),
+                    plan.identity,
+                )
+        for group in self.groups:
+            yield group.display_name, group
 
     def run_options(self, fold: EvaluationPlanIdentity | FoldGroup):
         if isinstance(fold, FoldGroup):
@@ -154,14 +167,7 @@ class EvaluationChoices:
         if fold.plan_index >= len(self.plans):
             return None
         plan = self.plans[fold.plan_index]
-        options: list[
-            tuple[
-                str,
-                EvaluationPlanIdentity
-                | EvaluationRunIdentity
-                | EvaluationCrossFoldIdentity,
-            ]
-        ] = [
+        options: list[tuple[str, EvaluationSelectionIdentity]] = [
             (run_display_label(run.identity.run_index), run.identity)
             for run in plan.runs
             if run.finished
@@ -201,6 +207,6 @@ class EvaluationChoices:
         finished = [run for run in runs if run.finished]
         return tuple(
             split
-            for split, _ in EVALUATION_SPLIT_OPTIONS
+            for split in EVALUATION_SPLITS
             if finished and all(split in run.splits for run in finished)
         )

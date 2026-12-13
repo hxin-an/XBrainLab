@@ -530,22 +530,10 @@ class Session:
         if not isinstance(split, str):
             raise ValueError("Choose Train, Validation or Test.")
         service = get_application_service(self.study)
-        publication = service.get_view_publication()
-        dataset = publication.state.dataset
-        trainer = publication.training_boundary.trainer_identity
-        fingerprint = dataset.split_specification_fingerprint
-        revision = dataset.split_epoch_revision
-        if not publication.usable or not trainer or not fingerprint or revision is None:
-            raise PreconditionError(
-                "A completed training result is required for evaluation."
-            )
         split = split.strip().lower()
-        request = EvaluationRenderRequest(
-            publication_generation=publication.generation,
-            selection=EvaluationRunIdentity(EvaluationPlanIdentity(fold - 1), run - 1),
-            trainer_identity=trainer,
-            split_specification_fingerprint=fingerprint,
-            split_epoch_revision=revision,
+        request = EvaluationRenderRequest.from_publication(
+            service.get_view_publication(),
+            EvaluationRunIdentity(EvaluationPlanIdentity(fold - 1), run - 1),
             split="training" if split == "train" else split,
         )
         data = service.get_evaluation_render(request).data
