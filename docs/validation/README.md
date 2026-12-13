@@ -179,9 +179,9 @@ independent expectations. The runner uses actual Scan/Preview/Validate/Apply and
 replay, checking full selected-run waveforms, channels/types, sample counts and class/sample tuples.
 This does not replace native wizard checks or user acceptance.
 
-Refresh `origin/main` before a formal campaign: admission compares against its accepted catalog,
-including later promotions, and records its exact SHA. An unavailable Git/ref fails closed; only
-an accepted main that genuinely predates the catalog uses the pinned initial 127-case baseline.
+Refresh `origin/main` before a formal campaign. Admission locates the single accepted catalog
+under `scripts/` in that revision, compares all promotions, and records the commit and catalog hashes.
+An unavailable ref, missing catalog or ambiguous match blocks the campaign.
 Use a new `--output` directory for each candidate. `--resume` permits reuse only with identical
 source/environment/catalog/accepted-baseline identities and reverified input/result/recipe hashes; failed attempts
 remain available. Missing, changed, unexecuted or timed-out required cases fail closed. No runner

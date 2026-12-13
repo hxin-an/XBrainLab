@@ -305,6 +305,17 @@ def test_campaign_subprocess_replay_and_tampered_resume_fail_closed(
     assert reused["status"] == "failed"
     assert "result identity changed" in reused["failure"]["message"]
 
+    # The parent has admitted the original row. The worker sees a different,
+    # still valid catalog and manifest for exactly the same case.
+    replacement = data_root / "other.json"
+    replacement.write_bytes(manifest.read_bytes() + b"\n")
+    admitted = row.copy()
+    row["case_manifest"] = {"path": replacement.name, "sha256": _sha256(replacement)}
+    catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+    changed = _run_one(admitted, args, None)
+    assert changed["status"] == "failed"
+    assert not (Path(changed["receipt"]).parent / case["id"]).exists()
+
 
 def test_import_case_rejects_selected_recording_escape(tmp_path: Path) -> None:
     data_root, case = _write_case_fixture(tmp_path)

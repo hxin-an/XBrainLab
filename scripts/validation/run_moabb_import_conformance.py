@@ -57,24 +57,28 @@ def completion_status(rows: list[dict], results: dict[str, dict]) -> str:
     )
 
 
-def _identity(catalog_path: Path) -> dict[str, Any]:
+def _campaign_inputs(catalog_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Use the same candidate bytes for admission, scheduling and resume identity."""
+
     def git(*args):
         return subprocess.check_output(["git", "-C", str(REPO_ROOT), *args], timeout=30)  # noqa: S603,S607 - fixed Git inspection arguments.
 
-    # Compare against the accepted main catalog, not a candidate-controlled list
-    # of exemptions. Missing Git/ref is an error; only a genuinely absent catalog
-    # on main permits the first-catalog bootstrap protected by validate_catalog.
+    # Locate the accepted catalog in main's own tree. A directory rename in the
+    # candidate must never turn off the comparison with promoted datasets.
     accepted_sha = git("rev-parse", "--verify", "origin/main^{commit}").decode().strip()
-    catalog_name = (
-        "scripts/validation/moabb_user_journeys/data/moabb-import-catalog-v1.json"
-    )
-    accepted_catalog_sha = None
-    if git("ls-tree", "--name-only", accepted_sha, "--", catalog_name).strip():
-        accepted = git("show", f"{accepted_sha}:{catalog_name}")
-        require_no_regressions(json.loads(accepted), load_catalog(catalog_path))
-        accepted_catalog_sha = hashlib.sha256(accepted).hexdigest()
-    else:
-        load_catalog(catalog_path)
+    tree = git("ls-tree", "-rz", "--name-only", accepted_sha, "--", "scripts")
+    catalogs = [
+        path
+        for path in tree.decode().split("\0")
+        if path.endswith("/" + CATALOG_PATH.name)
+    ]
+    if len(catalogs) != 1:
+        raise ValueError("Expected exactly one accepted MOABB import catalog on main")
+    accepted = git("show", f"{accepted_sha}:{catalogs[0]}")
+    content = catalog_path.read_bytes()
+    catalog = json.loads(content)
+    require_no_regressions(json.loads(accepted), catalog)
+    accepted_catalog_sha = hashlib.sha256(accepted).hexdigest()
 
     paths = set(git("ls-files", "-z").decode().split("\0"))
     paths.update(
@@ -97,11 +101,11 @@ def _identity(catalog_path: Path) -> dict[str, Any]:
         digest.update(name.encode())
         digest.update((file_sha256(path) if path.is_file() else "missing").encode())
     packages = sorted(
-        (dist.metadata["Name"], dist.version)
+        [name, dist.version]
         for dist in importlib.metadata.distributions()
-        if dist.metadata["Name"]
+        if (name := dist.metadata["Name"])
     )
-    return {
+    return catalog, {
         "source": {
             "git_sha": git("rev-parse", "HEAD").decode().strip(),
             "files_sha256": digest.hexdigest(),
@@ -112,7 +116,7 @@ def _identity(catalog_path: Path) -> dict[str, Any]:
             "platform": platform.platform(),
             "packages": packages,
         },
-        "catalog": file_sha256(catalog_path),
+        "catalog": hashlib.sha256(content).hexdigest(),
         "accepted_baseline": {
             "git_sha": accepted_sha,
             "catalog_sha256": accepted_catalog_sha,
@@ -130,9 +134,10 @@ def _verify_inputs(case: dict, root: Path) -> None:
 
 def _verify_previous(previous: dict, case_id: str) -> None:
     receipt = Path(previous["receipt"])
-    if file_sha256(receipt) != previous["receipt_sha256"]:
+    content = receipt.read_bytes()
+    if hashlib.sha256(content).hexdigest() != previous["receipt_sha256"]:
         raise ValueError("Previous result identity changed")
-    result = json.loads(receipt.read_text(encoding="utf-8"))
+    result = json.loads(content)
     if result.get("status") != "passed" or result.get("case_id") != case_id:
         raise ValueError("Previous result does not prove this case")
     recipe = result["recipe"]
@@ -152,16 +157,14 @@ def _run_one(row: dict, args: argparse.Namespace, previous: dict | None) -> dict
             _verify_previous(previous, case_id)
             return previous
         case_attempts = args.output / "attempts" / case_id
-        existing_attempts = (
-            [
+        if case_attempts.exists():
+            numbers = (
                 int(path.name)
                 for path in case_attempts.iterdir()
                 if path.name.isdecimal()
-            ]
-            if case_attempts.exists()
-            else []
-        )
-        attempt = 1 + max([int((previous or {}).get("attempt", 0)), *existing_attempts])
+            )
+            attempt = max(attempt, max(numbers, default=0))
+        attempt += 1
         attempt_root = case_attempts / str(attempt)
         attempt_root.mkdir(parents=True, exist_ok=False)
         receipt = attempt_root / "result.json"
@@ -185,6 +188,7 @@ def _run_one(row: dict, args: argparse.Namespace, previous: dict | None) -> dict
                 env={
                     **os.environ,
                     "PYTHONUTF8": "1",
+                    "XBRAINLAB_MOABB_CASE_SHA256": row["case_manifest"]["sha256"],
                     "MNE_DONTWRITE_HOME": "true",
                     "QT_QPA_PLATFORM": "offscreen",
                 },
@@ -257,20 +261,23 @@ def main(argv: list[str] | None = None) -> int:
     args.data_root = (args.data_root or dataset_storage_layout().data_root).resolve()
     args.output = args.output.resolve()
     args.catalog = args.catalog.resolve()
-    catalog = load_catalog(args.catalog)
     if args.case:
+        catalog = load_catalog(args.catalog)
         from scripts.validation.moabb_user_journeys.import_conformance import (
             run_import_case,
         )
 
         row = next(row for row in catalog["entries"] if row["id"] == args.case)
+        # The subprocess reopens the catalog. Bind it to its parent's admitted
+        # manifest even if the file changes back before the campaign finishes.
+        expected = os.environ.get("XBRAINLAB_MOABB_CASE_SHA256")
+        if expected is not None and row["case_manifest"]["sha256"] != expected:
+            raise ValueError("MOABB case manifest changed after admission")
         case = resolve_case_manifest(row, args.data_root)
         result = run_import_case(case, args.data_root, args.output)
         write_json_atomic(args.output / "result.json", result)
         return 0 if result["status"] == "passed" else 1
-    identity = _identity(args.catalog)
-    # JSON-normalize tuples before comparing persisted identities on resume.
-    identity = json.loads(json.dumps(identity))
+    catalog, identity = _campaign_inputs(args.catalog)
     manifest_path = args.output / "summary.json"
     if args.resume:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -307,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest["results"][case_id] = result
             write_json_atomic(manifest_path, manifest)
             print(json.dumps({"id": case_id, **result}), flush=True)
-    final_identity = json.loads(json.dumps(_identity(args.catalog)))
+    _, final_identity = _campaign_inputs(args.catalog)
     manifest["status"] = completion_status(catalog["entries"], manifest["results"])
     if final_identity != identity:
         manifest["status"] = "failed"
