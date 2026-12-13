@@ -22,11 +22,11 @@ if __name__ == "__main__" and not __package__:
 
 import yaml
 
-from scripts.dev.user_site_evidence import (
+from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
     publish_capture_manifest,
+    registry_datasets,
 )
-from scripts.dev.user_site_evidence.publication import registry_datasets
 from scripts.validation.capture_artifacts import publication_io_path
 
 CONFIG_PATH = ROOT / "mkdocs.user.yml"
