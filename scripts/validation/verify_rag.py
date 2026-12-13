@@ -211,17 +211,15 @@ def evaluate_probe_context(
     }
 
 
-def load_admission_cases() -> dict[str, Any]:
+def load_admission_cases() -> tuple[dict[str, Any], int]:
     """Preserve the fixed v5 labels and the corpus against which they were set."""
     content = ADMISSION_PATH.read_bytes()
     if hashlib.sha256(content).hexdigest() != ADMISSION_SHA256:
         raise ValueError("Frozen v5 RAG admission fixture changed.")
-    if (
-        hashlib.sha256(RAGConfig.get_gold_set_path().read_bytes()).hexdigest()
-        != ADMISSION_CORPUS_SHA256
-    ):
+    corpus = RAGConfig.get_gold_set_path().read_bytes()
+    if hashlib.sha256(corpus).hexdigest() != ADMISSION_CORPUS_SHA256:
         raise ValueError("Frozen v5 RAG admission corpus changed.")
-    return json.loads(content)
+    return json.loads(content), len(json.loads(corpus))
 
 
 def evaluate_admission_cases(
@@ -421,7 +419,7 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
     started = perf_counter()
     probes = load_probes()
     paired_probes = load_paired_probes()
-    admission_fixture = load_admission_cases()
+    admission_fixture, expected_document_count = load_admission_cases()
     checks: list[dict[str, object]] = []
     provenance = _git_provenance()
     _add_check(
@@ -431,7 +429,9 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
         "Command ran from the checkout that owns this script.",
     )
 
-    corpus_ok = RAGConfig.gold_set_integrity_ok()
+    # The admission digest pins the exact bytes counted above, independently
+    # of the product pin. Index loading rechecks the current file after startup.
+    corpus_ok = RAGConfig.GOLD_SET_SHA256 == ADMISSION_CORPUS_SHA256
     _add_check(
         checks,
         "gold_set_integrity",
@@ -450,9 +450,6 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
         ),
     )
 
-    expected_document_count = (
-        len(json.loads(RAGConfig.verified_gold_set())) if corpus_ok else 0
-    )
     report: dict[str, Any] = {
         "schema": "xbrainlab.rag-verification.v5",
         "generated_at": datetime.now(UTC).isoformat(),
@@ -465,7 +462,7 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             "corpus_sha256": RAGConfig.GOLD_SET_SHA256,
             "collection_name": RAGConfig.COLLECTION_NAME,
             "similarity_threshold": RAGConfig.SIMILARITY_THRESHOLD,
-            "expected_document_count": expected_document_count,
+            "expected_document_count": expected_document_count if corpus_ok else 0,
             "offline_only": True,
             "probe_sha256": PROBE_SHA256,
             "paired_probe_sha256": PAIRED_PROBE_SHA256,
@@ -516,13 +513,9 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
         if not retriever.is_initialized or retriever.client is None:
             return report
 
-        manifest = _read_manifest()
-        indexer = RAGIndexer(
-            client=retriever.client,
-            embeddings=retriever.embeddings,
-        )
-        indexed_docs = indexer.load_gold_set()
-        expected_point_ids = indexer.document_ids(indexed_docs)
+        manifest = RAGIndexer.read_manifest()
+        indexed_docs = RAGIndexer.load_gold_set()
+        expected_point_ids = RAGIndexer.document_ids(indexed_docs)
         expected_manifest = RAGConfig.expected_index_manifest(
             expected_document_count,
             point_ids=expected_point_ids,
@@ -739,20 +732,10 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if args.strict and not bool(report.get("ok")) else 0
 
 
-def _read_manifest() -> dict[str, object] | None:
-    try:
-        value = json.loads(
-            RAGConfig.get_index_manifest_path().read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
 def _git_provenance() -> dict[str, object]:
     git_root = _git_text("rev-parse", "--show-toplevel")
     commit = _git_text("rev-parse", "HEAD")
-    status = _git_text("status", "--porcelain", allow_empty=True)
+    status = _git_text("status", "--porcelain")
     root_matches = bool(git_root) and Path(git_root).resolve() == ROOT
     return {
         "commit": commit or "unavailable",
@@ -761,7 +744,7 @@ def _git_provenance() -> dict[str, object]:
     }
 
 
-def _git_text(*args: str, allow_empty: bool = False) -> str:
+def _git_text(*args: str) -> str:
     git_executable = shutil.which("git")
     if git_executable is None or args not in _ALLOWED_GIT_ARGUMENTS:
         return ""
@@ -776,8 +759,7 @@ def _git_text(*args: str, allow_empty: bool = False) -> str:
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    text = result.stdout.strip()
-    return text if text or allow_empty else ""
+    return result.stdout.strip()
 
 
 def _add_check(

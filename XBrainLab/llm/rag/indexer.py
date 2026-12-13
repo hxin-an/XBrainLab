@@ -200,7 +200,7 @@ class RAGIndexer:
         expected_manifest: dict[str, object],
         digests: dict[str, str],
     ) -> bool:
-        manifest = self._read_manifest()
+        manifest = self.read_manifest()
         if manifest != expected_manifest:
             return False
         try:
@@ -265,7 +265,8 @@ class RAGIndexer:
         return hashlib.sha256(canonical).hexdigest()
 
     @staticmethod
-    def _read_manifest() -> dict[str, object] | None:
+    def read_manifest() -> dict[str, object] | None:
+        """Read persisted metadata for both index reuse and offline verification."""
         path = RAGConfig.get_index_manifest_path()
         try:
             parsed = json.loads(path.read_text(encoding="utf-8"))
