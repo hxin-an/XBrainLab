@@ -2,60 +2,22 @@
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 import sys
-from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-SCRIPT = REPO_ROOT / "scripts" / "validation" / "run_ui_native_render_stress.py"
-ABORT_MARKERS = (
-    "double free",
-    "corruption (out)",
-    "segmentation fault",
-    "core dumped",
-)
+from tests.qt_lifecycle import run_native_stress
 
 
 def test_real_eeg_panel_switching_exits_without_native_abort():
-    env = dict(os.environ)
-    env.update(
-        {
-            "QT_QPA_PLATFORM": "cocoa" if sys.platform == "darwin" else "offscreen",
-            "PYVISTA_OFF_SCREEN": "true",
-            "MPLBACKEND": "Agg",
-        }
+    platform = "cocoa" if sys.platform == "darwin" else "offscreen"
+    result = run_native_stress(
+        "run_ui_native_render_stress.py",
+        "UI_NATIVE_STRESS=",
+        QT_QPA_PLATFORM=platform,
+        PYVISTA_OFF_SCREEN="true",
     )
-    completed = subprocess.run(  # noqa: S603
-        [sys.executable, str(SCRIPT), "--cycles", "8"],
-        cwd=REPO_ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=120,
-        check=False,
-    )
-
-    combined = f"{completed.stdout}\n{completed.stderr}".casefold()
-    assert completed.returncode == 0, combined
-    assert not any(marker in combined for marker in ABORT_MARKERS)
-    result_line = next(
-        line
-        for line in completed.stdout.splitlines()
-        if line.startswith("UI_NATIVE_STRESS=")
-    )
-    result = json.loads(result_line.split("=", 1)[1])
-    assert result["qt_qpa_platform"] == (
-        "cocoa" if sys.platform == "darwin" else "offscreen"
-    )
+    assert result["qt_qpa_platform"] == platform
     assert result["active_qthreadpool_workers"] == 0
-    assert result["core_dump_limit_supported"] is (os.name == "posix")
-    assert isinstance(result["core_dumps_disabled"], bool)
-    if os.name == "posix":
-        assert result["core_dumps_disabled"] is True
-    else:
-        assert result["core_dumps_disabled"] is False
     assert result["saliency_cycles"] == 8
     assert result["saliency_cleanup_owners_drained"] == 8
     assert result["saliency_cleanup_owners_deleted"] == 8

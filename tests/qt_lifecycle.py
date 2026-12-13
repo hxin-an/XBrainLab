@@ -2,12 +2,54 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from XBrainLab.ui.chat.message_bubble import MessageBubble
     from XBrainLab.ui.chat.transcript_view import ChatTranscriptView
+
+
+def run_native_stress(script: str, marker: str, **environment: str) -> dict[str, Any]:
+    """Require one successful native child report without interpreter aborts."""
+    root = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(root / "scripts" / "validation" / script),
+            "--cycles",
+            "8",
+        ],
+        cwd=root,
+        env={**os.environ, "MPLBACKEND": "Agg", **environment},
+        text=True,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    combined = f"{completed.stdout}\n{completed.stderr}".casefold()
+    assert completed.returncode == 0, combined
+    for symptom in (
+        "double free",
+        "corruption (out)",
+        "segmentation fault",
+        "core dumped",
+    ):
+        assert symptom not in combined, combined
+    (report,) = [
+        line.removeprefix(marker)
+        for line in completed.stdout.splitlines()
+        if line.startswith(marker)
+    ]
+    result = json.loads(report)
+    assert result["core_dump_limit_supported"] is (os.name == "posix")
+    assert result["core_dumps_disabled"] is (os.name == "posix")
+    return result
 
 
 def latest_visible_bubble(view: ChatTranscriptView) -> MessageBubble | None:
