@@ -15,6 +15,7 @@ from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
     build_app_polish_evidence,
 )
+from scripts.validation.run_native_platform_product_smoke import isolated_paths
 from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
 from tests.unit.scripts.handoff_checkout import make_handoff_checkout
 
@@ -48,31 +49,31 @@ def public_smoke_artifact(monkeypatch):
 
 
 @pytest.fixture
-def verify(tmp_path):
+def source_provenance():
+    return {
+        "schema": "xbrainlab.ci-source-provenance.v1",
+        "job_key": "public-dataset-gate",
+        "event_name": "pull_request",
+        "repository": "example/XBrainLab",
+        "workflow": "CI",
+        "run_id": "1",
+        "run_attempt": "1",
+        "github_sha": "a" * 40,
+        "expected_head_sha": "b" * 40,
+        "pull_request_head_sha": "b" * 40,
+        "pull_request_base_sha": "c" * 40,
+        "checked_out_head_sha": "b" * 40,
+        "checked_out_tree_sha": "d" * 40,
+        "github_job": "public-dataset-gate",
+        "runner_os": "Linux",
+        "runner_arch": "X64",
+    }
+
+
+@pytest.fixture
+def verify(tmp_path, source_provenance):
     provenance = tmp_path / "provenance.json"
-    provenance.write_text(
-        json.dumps(
-            {
-                "schema": "xbrainlab.ci-source-provenance.v1",
-                "job_key": "public-dataset-gate",
-                "event_name": "pull_request",
-                "repository": "example/XBrainLab",
-                "workflow": "CI",
-                "run_id": "1",
-                "run_attempt": "1",
-                "github_sha": "a" * 40,
-                "expected_head_sha": "b" * 40,
-                "pull_request_head_sha": "b" * 40,
-                "pull_request_base_sha": "c" * 40,
-                "checked_out_head_sha": "b" * 40,
-                "checked_out_tree_sha": "d" * 40,
-                "github_job": "public-dataset-gate",
-                "runner_os": "Linux",
-                "runner_arch": "X64",
-            }
-        ),
-        encoding="utf-8",
-    )
+    provenance.write_text(json.dumps(source_provenance), encoding="utf-8")
 
     def verify_files(files, **expected):
         arguments = {
@@ -456,3 +457,111 @@ def test_windows_dpi_requires_matching_scale_files(
 )
 def test_dataset_evidence_requires_rows_beyond_the_success_flag(contract):
     assert verifier._ARTIFACT_VALIDATORS[contract]({"strict_validation": {"ok": True}})
+
+
+def _native_observations(mode):
+    if mode == "startup":
+        startup = {
+            "timed_out": False,
+            "return_code": 0,
+            "process_tree_quiescent": True,
+            "saw_close_requested": True,
+            "saw_main_window_initialized": True,
+        }
+        return startup, [
+            {key: 1 if key == "return_code" else not value}
+            for key, value in startup.items()
+        ]
+
+    panels = ("dataset", "preprocess", "training", "evaluation", "visualization")
+    shutdown = {
+        "close_attempt_id": "1",
+        "application_closed": True,
+        "pre_close_application_idle": True,
+        "pre_close_remaining_workers": 0,
+        "pre_close_remaining_subprocesses": 0,
+    }
+    return {
+        "panels": [{"name": name, "index": str(i)} for i, name in enumerate(panels)],
+        "initial_query_ok": True,
+        "new_session_ok": True,
+        "empty_session_confirmation_required": False,
+        "initial_generation": 1,
+        "final_generation": 2,
+        "shutdown": shutdown,
+    }, [
+        {"artifact_type": "xbrainlab.startup_smoke"},
+        {"panels": []},
+        {"panels": [None] * len(panels)},
+        {"initial_query_ok": False},
+        {"new_session_ok": False},
+        {"empty_session_confirmation_required": True},
+        {"final_generation": 1},
+        {"initial_generation": True},
+        {"shutdown": shutdown | {"pre_close_remaining_workers": 1}},
+    ]
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_native_ci_uses_real_workflow_and_rejects_inconsistent_evidence(
+    index, source_provenance, tmp_path, monkeypatch, capsys
+):
+    job = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))[
+        "jobs"
+    ]["native-platform-source"]
+    case = job["strategy"]["matrix"]["include"][index]
+    step = next(
+        item["run"]
+        for item in job["steps"]
+        if item.get("name") == "Verify required native evidence"
+    )
+    for key, value in case.items():
+        step = step.replace("${{ matrix." + key + " }}", str(value))
+    argv = shlex.split(step.replace("${{ runner.temp }}", "."))
+    monkeypatch.setattr(
+        "sys.argv", argv[argv.index("scripts/dev/verify_required_ci_artifacts.py") :]
+    )
+    monkeypatch.chdir(tmp_path)
+    path = Path("test-results/native-platform-smoke.json")
+    path.parent.mkdir()
+    sidecar = path.parent / "ci-source-provenance.json"
+    assert verifier.main() == 1
+    missing = capsys.readouterr().out
+    assert "missing" in missing and "provenance is unreadable" in missing
+    identity = source_provenance | {
+        "job_key": case["key"],
+        "runner_os": case["runner_os"],
+        "github_job": "native-platform-source",
+    }
+    sidecar.write_text(json.dumps(identity), encoding="utf-8")
+    valid = {
+        "artifact_type": case["artifact_type"],
+        "qt_platform": case["qt_platform"],
+        "passed": True,
+        "isolated_root": str(Path("XBrainLab Native 測試").resolve()),
+        "isolated_environment": isolated_paths(Path("XBrainLab Native 測試")),
+    }
+    details, damage = _native_observations(case["mode"])
+    valid.update(details)
+    path.write_text(json.dumps(valid), encoding="utf-8")
+    assert verifier.main() == 0
+    damage.extend(
+        [
+            {"qt_platform": "offscreen"},
+            {"passed": False},
+            {"isolated_root": "another root"},
+            {"isolated_environment": {}},
+            {
+                "isolated_environment": valid["isolated_environment"]
+                | {"TEMP": "outside"}
+            },
+        ]
+    )
+    for item in [None, [], "passed", 0] + [valid | change for change in damage]:
+        path.write_text(json.dumps(item), encoding="utf-8")
+        assert verifier.main() == 1, item
+    path.write_text(json.dumps(valid), encoding="utf-8")
+    sidecar.write_text(
+        json.dumps(identity | {"github_job": "wrong-job"}), encoding="utf-8"
+    )
+    assert verifier.main() == 1

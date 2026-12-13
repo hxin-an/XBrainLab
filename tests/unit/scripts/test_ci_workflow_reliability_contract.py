@@ -259,16 +259,18 @@ def test_native_platform_source_matrix_is_finite_native_and_required() -> None:
     ]
 
     steps = job["steps"]
-    assert any(step.get("name") == "Prepare isolated native paths" for step in steps)
     verification = next(
         step for step in steps if step.get("name") == "Verify required native evidence"
     )
-    assert "verify_native_ci_evidence.py" in verification["run"]
+    assert "--expected-github-job native-platform-source" in verification["run"]
     assert "--expected-job-key ${{ matrix.key }}" in verification["run"]
     assert "--expected-runner-os ${{ matrix.runner_os }}" in verification["run"]
-    assert "--expected-artifact-type ${{ matrix.artifact_type }}" in verification["run"]
+    assert "--required-artifact ${{ matrix.artifact_type }}=" in verification["run"]
     assert "--expected-platform ${{ matrix.qt_platform }}" in verification["run"]
-    assert '--expected-isolated-root "${XBL_NATIVE_ROOT}"' in verification["run"]
+    assert (
+        '--expected-isolated-root "${{ runner.temp }}/XBrainLab Native 測試"'
+        in verification["run"]
+    )
     assert verification["if"] == "always()"
     upload = next(
         step for step in steps if step.get("name") == "Upload required native evidence"
@@ -300,7 +302,7 @@ def test_native_source_probes_require_platform_and_isolated_root() -> None:
     assert len(probes) == 2
     for probe in probes:
         assert "--expected-platform ${{ matrix.qt_platform }}" in probe["run"]
-        assert '--expected-isolated-root "${XBL_NATIVE_ROOT}"' in probe["run"]
+        assert '--root "${{ runner.temp }}/XBrainLab Native 測試"' in probe["run"]
         assert "QT_QPA_PLATFORM" not in probe.get("env", {})
 
 
@@ -371,6 +373,10 @@ def test_multifile_authoritative_jobs_verify_every_primary_result_before_upload(
         "platform-test": (
             "Verify required platform evidence",
             (("sharded-pytest", "test-results/${{ matrix.command }}.json"),),
+        ),
+        "native-platform-source": (
+            "Verify required native evidence",
+            (("${{ matrix.artifact_type }}", "native-platform-smoke.json"),),
         ),
         "ui-default-visual": (
             "Verify required default-scale UI evidence",

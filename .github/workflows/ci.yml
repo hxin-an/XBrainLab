@@ -531,12 +531,6 @@ jobs:
         if: matrix.key == 'windows-startup-py312'
         run: cmd.exe /d /c setup-windows.cmd -PlanOnly
 
-      - name: Prepare isolated native paths
-        run: >-
-          poetry run -- python scripts/dev/prepare_native_ci_environment.py
-          --root "${{ runner.temp }}/XBrainLab Native 測試"
-          --github-env "${GITHUB_ENV}"
-
       - name: Run native MainWindow product lifecycle
         if: matrix.mode == 'product'
         env:
@@ -544,7 +538,7 @@ jobs:
         run: >-
           poetry run -- python scripts/validation/run_native_platform_product_smoke.py
           --expected-platform ${{ matrix.qt_platform }}
-          --expected-isolated-root "${XBL_NATIVE_ROOT}"
+          --root "${{ runner.temp }}/XBrainLab Native 測試"
           --panel-timeout-ms ${{ matrix.panel_timeout_ms }}
           --output test-results/native-platform-smoke.json
 
@@ -555,7 +549,7 @@ jobs:
         run: >-
           poetry run -- python scripts/validation/run_startup_smoke.py
           --expected-platform ${{ matrix.qt_platform }}
-          --expected-isolated-root "${XBL_NATIVE_ROOT}"
+          --root "${{ runner.temp }}/XBrainLab Native 測試"
           --output test-results/native-platform-smoke.json
 
       - name: Record exact source provenance
@@ -568,14 +562,14 @@ jobs:
       - name: Verify required native evidence
         if: always()
         run: >-
-          poetry run -- python scripts/dev/verify_native_ci_evidence.py
-          --smoke test-results/native-platform-smoke.json
+          poetry run -- python scripts/dev/verify_required_ci_artifacts.py
+          --required-artifact ${{ matrix.artifact_type }}=test-results/native-platform-smoke.json
           --provenance test-results/ci-source-provenance.json
           --expected-job-key ${{ matrix.key }}
           --expected-runner-os ${{ matrix.runner_os }}
-          --expected-artifact-type ${{ matrix.artifact_type }}
+          --expected-github-job native-platform-source
           --expected-platform ${{ matrix.qt_platform }}
-          --expected-isolated-root "${XBL_NATIVE_ROOT}"
+          --expected-isolated-root "${{ runner.temp }}/XBrainLab Native 測試"
 
       - name: Upload required native evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

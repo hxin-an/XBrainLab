@@ -3,9 +3,11 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from scripts.dev.prepare_native_ci_environment import build_isolated_environment
 from scripts.validation import run_startup_smoke as smoke
-from scripts.validation.run_native_platform_product_smoke import REQUIRED_ISOLATED_ENV
+from scripts.validation.run_native_platform_product_smoke import (
+    REQUIRED_ISOLATED_ENV,
+    build_isolated_environment,
+)
 
 
 class _TimedOutProcess:

@@ -306,6 +306,67 @@ _ARTIFACT_VALIDATORS: dict[str, ArtifactValidator] = {
 }
 
 
+def _native_smoke_failure(
+    payload: Mapping[str, Any], *, contract: str, platform: str, root: Path
+) -> str | None:
+    from scripts.validation.run_native_platform_product_smoke import isolated_paths
+
+    if payload.get("artifact_type") != contract:
+        return "Native platform smoke artifact type does not match."
+    if payload.get("passed") is not True:
+        return "Native platform smoke did not pass."
+    if payload.get("qt_platform") != platform:
+        return "Native platform smoke used the wrong Qt platform."
+    if payload.get("isolated_root") != str(root.expanduser().resolve()):
+        return "Native platform smoke used the wrong isolated root."
+    if payload.get("isolated_environment") != isolated_paths(root):
+        return "Native platform smoke used unexpected mutable paths."
+    if contract == "xbrainlab.startup_smoke":
+        if (
+            payload.get("timed_out") is not False
+            or type(payload.get("return_code")) is not int
+            or payload["return_code"] != 0
+            or payload.get("process_tree_quiescent") is not True
+            or payload.get("saw_main_window_initialized") is not True
+            or payload.get("saw_close_requested") is not True
+        ):
+            return "Native entrypoint startup or shutdown is incomplete."
+        return None
+    return _native_product_failure(payload)
+
+
+def _native_product_failure(payload: Mapping[str, Any]) -> str | None:
+    from scripts.validation.run_native_platform_product_smoke import (
+        PANEL_NAMES,
+        shutdown_snapshot_is_clean,
+    )
+
+    before = payload.get("initial_generation")
+    after = payload.get("final_generation")
+    if (
+        payload.get("initial_query_ok") is not True
+        or payload.get("empty_session_confirmation_required") is not False
+        or payload.get("new_session_ok") is not True
+        or type(before) is not int
+        or type(after) is not int
+        or not 0 < before < after
+    ):
+        return "Native session transition is incomplete."
+    panels = payload.get("panels")
+    if not isinstance(panels, list) or len(panels) != len(PANEL_NAMES):
+        return "Native panel traversal is incomplete."
+    for index, panel in enumerate(panels):
+        if (
+            not isinstance(panel, dict)
+            or panel.get("index") != str(index)
+            or panel.get("name") != PANEL_NAMES[index]
+        ):
+            return "Native panel traversal is inconsistent."
+    if not shutdown_snapshot_is_clean(payload.get("shutdown")):
+        return "Native window did not shut down cleanly."
+    return None
+
+
 def _validator_for(contract: str, directory: Path) -> ArtifactValidator | None:
     if contract == "windows-dpi":
         return partial(_dpi_gate_failure, directory=directory)
@@ -339,11 +400,33 @@ def verify_required_ci_artifacts(
     expected_job_key: str,
     expected_github_job: str,
     expected_runner_os: str,
+    expected_platform: str | None = None,
+    expected_isolated_root: Path | None = None,
 ) -> tuple[str, ...]:
     """Return failures for each missing/failed result and its source binding."""
     failures: list[str] = []
     for contract, path in required_artifacts:
-        if contract in {"required-pytest", "sharded-pytest"}:
+        if expected_github_job == "native-platform-source":
+            if (
+                contract
+                not in {
+                    "xbrainlab.native_platform_product_smoke",
+                    "xbrainlab.startup_smoke",
+                }
+                or not expected_platform
+                or expected_isolated_root is None
+            ):
+                failures.append(
+                    "Missing native platform, isolated root or smoke contract."
+                )
+                continue
+            validator = partial(
+                _native_smoke_failure,
+                contract=contract,
+                platform=expected_platform,
+                root=expected_isolated_root,
+            )
+        elif contract in {"required-pytest", "sharded-pytest"}:
             validator = _pytest_validator(
                 contract,
                 path,
@@ -402,6 +485,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-job-key", required=True)
     parser.add_argument("--expected-github-job", required=True)
     parser.add_argument("--expected-runner-os", required=True)
+    parser.add_argument("--expected-platform")
+    parser.add_argument("--expected-isolated-root", type=Path)
     return parser.parse_args()
 
 
@@ -428,6 +513,8 @@ def main() -> int:
         expected_job_key=args.expected_job_key,
         expected_github_job=args.expected_github_job,
         expected_runner_os=args.expected_runner_os,
+        expected_platform=args.expected_platform,
+        expected_isolated_root=args.expected_isolated_root,
     )
     for failure in failures:
         print(f"ERROR: {failure}")

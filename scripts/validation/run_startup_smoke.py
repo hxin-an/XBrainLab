@@ -17,9 +17,10 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_collect
-from scripts.dev.prepare_native_ci_environment import build_isolated_environment
 from scripts.validation.run_native_platform_product_smoke import (
+    build_isolated_environment,
     validate_isolated_environment,
+    write_smoke_artifact,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -117,25 +118,21 @@ def run_startup_smoke(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-platform")
-    parser.add_argument("--expected-isolated-root")
+    parser.add_argument("--root", type=Path)
     parser.add_argument("--output", type=Path)
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
+    if args.root is not None:
+        os.environ.update(build_isolated_environment(args.root))
     result = run_startup_smoke(
         expected_platform=args.expected_platform,
-        expected_isolated_root=args.expected_isolated_root,
+        expected_isolated_root=args.root,
     )
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        temporary = args.output.with_suffix(f"{args.output.suffix}.tmp")
-        temporary.write_text(
-            json.dumps(result, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(args.output)
+        write_smoke_artifact(args.output, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["passed"] else 1
 

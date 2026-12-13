@@ -109,7 +109,6 @@ def test_attested_runner_never_deletes_explicit_basetemp(
         "run_tests.py",
         "run_local_handoff_regression.py",
         "verify_required_ci_artifacts.py",
-        "verify_native_ci_evidence.py",
     ],
 )
 def test_ci_entrypoints_resolve_checkout_without_an_editable_install(script):

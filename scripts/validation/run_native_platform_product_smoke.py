@@ -12,17 +12,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-REQUIRED_ISOLATED_ENV = (
-    "TEMP",
-    "TMP",
-    "XBRAINLAB_CONFIG_DIR",
-    "XBRAINLAB_DATA_DIR",
-    "XBRAINLAB_CACHE_DIR",
-    "XBRAINLAB_LOG_DIR",
-    "XBRAINLAB_MODEL_CACHE_DIR",
-    "HF_HOME",
-    "MPLCONFIGDIR",
-)
+_RELATIVE_PATHS = {
+    "TMPDIR": "temp",
+    "TEMP": "temp",
+    "TMP": "temp",
+    "XBRAINLAB_CONFIG_DIR": "config",
+    "XBRAINLAB_DATA_DIR": "data",
+    "XBRAINLAB_CACHE_DIR": "cache",
+    "XBRAINLAB_LOG_DIR": "logs",
+    "XBRAINLAB_MODEL_CACHE_DIR": "models",
+    "HF_HOME": "huggingface cache",
+    "MPLCONFIGDIR": "matplotlib cache",
+}
+REQUIRED_ISOLATED_ENV = tuple(_RELATIVE_PATHS)
 PANEL_NAMES = ("dataset", "preprocess", "training", "evaluation", "visualization")
 PANEL_TIMEOUT_MS = 20_000
 MAX_PANEL_TIMEOUT_MS = 60_000
@@ -44,16 +46,31 @@ def _resolved_child(path: str | Path, root: Path) -> Path:
     return candidate
 
 
-def validate_isolated_environment(expected_root: str | Path) -> dict[str, str]:
+def isolated_paths(root: Path) -> dict[str, str]:
+    """Describe the CI probe layout without writing paths during artifact review."""
+    root = root.expanduser().resolve()
+    return {name: str(root / folder) for name, folder in _RELATIVE_PATHS.items()}
+
+
+def build_isolated_environment(root: str | Path) -> dict[str, str]:
+    """Prepare only this probe's paths, before importing Qt or the product."""
+    return validate_isolated_environment(root, isolated_paths(Path(root)))
+
+
+def validate_isolated_environment(
+    expected_root: str | Path, environment: Mapping[str, str] | None = None
+) -> dict[str, str]:
     """Require every mutable smoke path below one owned Unicode root."""
     root = Path(expected_root).expanduser().resolve()
     if " " not in root.name or not any(ord(char) > 127 for char in root.name):
         raise ValueError(
             "The isolated native root must contain a space and non-ASCII text."
         )
+    if environment is None:
+        environment = os.environ
     resolved: dict[str, str] = {}
     for variable in REQUIRED_ISOLATED_ENV:
-        value = str(os.environ.get(variable, "")).strip()
+        value = environment.get(variable, "").strip()
         if not value:
             raise ValueError(
                 f"Required isolated environment variable is missing: {variable}"
@@ -235,7 +252,7 @@ def run_native_product_smoke(
     }
 
 
-def _write_artifact(path: Path, payload: dict[str, Any]) -> None:
+def write_smoke_artifact(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(f"{path.suffix}.tmp")
     temporary.write_text(
@@ -248,7 +265,7 @@ def _write_artifact(path: Path, payload: dict[str, Any]) -> None:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-platform", required=True)
-    parser.add_argument("--expected-isolated-root", required=True)
+    parser.add_argument("--root", type=Path, required=True)
     parser.add_argument(
         "--panel-timeout-ms",
         type=int,
@@ -261,9 +278,10 @@ def _parse_args() -> argparse.Namespace:
 def main() -> int:
     args = _parse_args()
     try:
+        os.environ.update(build_isolated_environment(args.root))
         result = run_native_product_smoke(
             expected_platform=args.expected_platform,
-            expected_isolated_root=args.expected_isolated_root,
+            expected_isolated_root=args.root,
             panel_timeout_ms=args.panel_timeout_ms,
         )
     except BaseException as error:
@@ -274,7 +292,7 @@ def main() -> int:
             "error_type": type(error).__name__,
             "error": str(error),
         }
-    _write_artifact(args.output, result)
+    write_smoke_artifact(args.output, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result.get("passed") is True else 1
 
