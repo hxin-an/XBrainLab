@@ -38,9 +38,14 @@ DOCUMENTATION_EXACT_PATHS = frozenset(
     }
 )
 DOCUMENTATION_PREFIXES = ("docs/", "user_docs/", "artifacts/docs-site/")
-UI_VISUAL_PREFIXES = ("XBrainLab/ui/", "tests/baselines/ui/")
+UI_VISUAL_PREFIXES = (
+    "XBrainLab/ui/",
+    "XBrainLab/resources/icons/",
+    "tests/baselines/ui/",
+)
 UI_VISUAL_EXACT_PATHS = frozenset(
     {
+        "XBrainLab/config.py",
         "scripts/validation/capture_ui_baseline.py",
         "scripts/validation/capture_ui_polish_surfaces.py",
         "scripts/validation/app_polish_capture_contract.py",

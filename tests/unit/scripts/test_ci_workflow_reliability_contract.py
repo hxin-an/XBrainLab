@@ -39,6 +39,19 @@ def test_change_scope_keeps_deleted_source_when_a_file_moves_to_docs():
     assert diffs and all("--no-renames" in line for line in diffs)
 
 
+def test_docs_checks_the_candidate_when_capture_dependencies_change():
+    docs = _workflow(DOCS_WORKFLOW)
+    paths = docs[True]["pull_request"]["paths"]  # PyYAML treats unquoted "on" as True.
+    for dependency in ("filesystem_identity.py", "posix_directory_events.py"):
+        assert f"XBrainLab/backend/utils/{dependency}" in paths
+    checkout = docs["jobs"]["build"]["steps"][0]
+    candidate = _workflow(CI_WORKFLOW)["jobs"]["changes"]["steps"][0]
+    assert checkout["with"]["ref"] == candidate["with"]["ref"]
+    assert "github.event.pull_request.head.sha" in checkout["with"]["ref"]
+    build = docs["jobs"]["build"]
+    assert "write" not in build.get("permissions", docs["permissions"]).values()
+
+
 def test_poe_python_file_tasks_reference_existing_entrypoints() -> None:
     """Advertised direct Python tasks must not point to retired scripts."""
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
