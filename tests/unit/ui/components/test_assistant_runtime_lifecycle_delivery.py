@@ -181,9 +181,11 @@ def _ready_lifecycle(
     dispatcher: _DeliveryDispatcher,
     *,
     model_id: str = "test/local-primary",
+    controller=None,
     resolver: object | None = None,
 ) -> tuple[AssistantRuntimeLifecycle, _LifecycleController]:
-    controller = _LifecycleController()
+    if controller is None:
+        controller = _LifecycleController()
     lifecycle = AssistantRuntimeLifecycle(
         study=object(),
         controller_factory=lambda _study: controller,
@@ -258,26 +260,10 @@ def test_rejected_submit_releases_the_reserved_turn() -> None:
     assert lifecycle.turn_in_flight is False
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_panel_navigation_delivers_current_turn_outcome(success: bool) -> None:
-    dispatcher = _DeliveryDispatcher()
-    lifecycle, _controller = _ready_lifecycle(dispatcher)
-    admission = lifecycle.submit("Show evaluation")
-    request = AssistantPanelNavigationRequest(
-        AssistantPanelTarget.EVALUATION, correlation=admission.correlation
-    )
-
-    result = lifecycle.resolve_panel_navigation(request, success=success)
-
-    assert result.accepted
-    assert dispatcher.navigation_resolutions == [(request, success)]
-    assert lifecycle.turn_in_flight
-
-
-@pytest.mark.parametrize("delivered", [False, None])
-def test_panel_navigation_rejected_delivery_is_not_accepted(
-    delivered: bool | None,
-) -> None:
+@pytest.mark.parametrize(
+    ("success", "delivered"), [(True, True), (False, True), (True, False), (True, None)]
+)
+def test_panel_navigation_distinguishes_outcome_from_delivery(success, delivered):
     dispatcher = _DeliveryDispatcher()
     lifecycle, _controller = _ready_lifecycle(dispatcher)
     admission = lifecycle.submit("Show evaluation")
@@ -285,11 +271,13 @@ def test_panel_navigation_rejected_delivery_is_not_accepted(
     request = AssistantPanelNavigationRequest(
         AssistantPanelTarget.EVALUATION, correlation=admission.correlation
     )
-
-    result = lifecycle.resolve_panel_navigation(request, success=True)
-
-    assert result.status is RuntimeCommandAdmissionStatus.REJECTED
-    assert dispatcher.navigation_resolutions == [(request, True)]
+    result = lifecycle.resolve_panel_navigation(request, success=success)
+    assert dispatcher.navigation_resolutions == [(request, success)]
+    if delivered:
+        assert result.accepted
+        assert lifecycle.turn_in_flight
+    else:
+        assert result.status is RuntimeCommandAdmissionStatus.REJECTED
 
 
 @pytest.mark.parametrize("state", ["uncorrelated", "stale", "finished", "closed"])
@@ -520,24 +508,7 @@ def test_rejected_confirmation_delivery_preserves_pending_interaction() -> None:
 def test_rejected_terminal_handoff_delivery_finalizes_one_correlated_turn() -> None:
     dispatcher = _DeliveryDispatcher()
     controller = _TerminalFallbackController()
-    lifecycle = AssistantRuntimeLifecycle(
-        study=object(),
-        controller_factory=lambda _study: controller,
-        dispatcher=cast(Any, dispatcher),
-        config_loader=lambda: LLMConfig(model_name="test/local-primary"),
-    )
-    assert lifecycle.start(launch_spec=_launch_spec("test/local-primary")) is True
-    activation_id = lifecycle.expected_activation_id
-    assert activation_id is not None
-    lifecycle.accept_runtime_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id="test/local-primary",
-            activation_id=activation_id,
-        )
-    )
+    lifecycle, _ = _ready_lifecycle(dispatcher, controller=controller)
     admitted = lifecycle.submit("open epoch settings")
     assert admitted.turn_id is not None
     controller.active_turn = admitted.correlation

@@ -8,12 +8,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Literal
 
 import mne
 import numpy as np
 import pytest
-from PyQt6.QtCore import Qt, QThreadPool, QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -34,27 +34,26 @@ from scripts.validation.fetch_public_eeg_fixtures import (
     resolve_public_fixture_dir,
 )
 from tests.integration.ui.data_import_wizard_harness import (
-    P300BidsWizardDriver,
+    PUBLIC_BIDS_EEG,
+    PUBLIC_BIDS_EVENTS,
+    PUBLIC_BIDS_ROOT,
+    STEP_TITLES,
+    build_dataset_panel,
     capture_teacher_ui,
     choose_eeg_source,
+    complete_bbci_internal_event_choices,
     complete_event_values,
+    complete_openneuro_event_values,
+    complete_required_metadata,
     confirm_dataset_resources,
     continue_bids_subjects,
+    fail_with_runtime_state,
+    replace_line_edit_text,
+    select_combo_data,
+    visible_step_text,
 )
 from tests.integration.ui.data_import_wizard_harness import (
-    build_dataset_panel as _build_dataset_panel,
-)
-from tests.integration.ui.data_import_wizard_harness import (
-    complete_bbci_internal_event_choices as _complete_bbci_internal_event_choices,
-)
-from tests.integration.ui.data_import_wizard_harness import (
-    complete_required_metadata as _complete_required_metadata,
-)
-from tests.integration.ui.data_import_wizard_harness import (
-    replace_line_edit_text as _replace_line_edit_text,
-)
-from tests.integration.ui.data_import_wizard_harness import (
-    select_combo_data as _select_combo_data,
+    wait_for_import_publication as _wait_for_applied_interpretation,
 )
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
@@ -100,22 +99,6 @@ CHBMIT_EDF = CHBMIT_ROOT / "chb01_03.edf"
 SLEEP_EDFX_ROOT = PUBLIC_ROOT / "sleep-edfx-st7011"
 SLEEP_EDFX_PSG = SLEEP_EDFX_ROOT / "ST7011J0-PSG.edf"
 OPENNEURO_P300_ROOT = PUBLIC_ROOT / "openneuro-ds003061-p300"
-PUBLIC_BIDS_ROOT = PUBLIC_ROOT / "mne-bids-tiny-eeg"
-PUBLIC_BIDS_EEG = (
-    PUBLIC_BIDS_ROOT
-    / "sub-01"
-    / "ses-eeg"
-    / "eeg"
-    / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-)
-PUBLIC_BIDS_EVENTS = PUBLIC_BIDS_EEG.with_name("sub-01_ses-eeg_task-rest_events.tsv")
-STEP_TITLES = (
-    "Choose EEG Data",
-    "Load Labels",
-    "Review Metadata",
-    "Match Labels",
-    "Review and Import",
-)
 QTEST: Any = QTest
 REQUIRE_REAL_FIXTURES = (
     os.environ.get("XBRAINLAB_REQUIRE_REAL_FIXTURES", "").strip() == "1"
@@ -127,81 +110,6 @@ pytestmark = [
 ]
 
 
-@dataclass(frozen=True)
-class _PublicFileAcceptanceCase:
-    fixture_group: str
-    source: Path
-    expected_event_total: int
-    expected_unique_events: tuple[str, ...]
-    expected_table_summary: str
-
-
-@dataclass(frozen=True)
-class _PublicFolderAcceptanceCase:
-    fixture_group: str
-    source: Path
-    expected_eeg: Path
-
-
-PUBLIC_FILE_ACCEPTANCE_CASES = (
-    _PublicFileAcceptanceCase(
-        "physionet-edf-rest",
-        PHYSIONET_REST_EDF,
-        1,
-        ("T0",),
-        "Events (1)",
-    ),
-    _PublicFileAcceptanceCase(
-        "physionet-edf-motor",
-        PHYSIONET_MOTOR_EDF,
-        30,
-        ("T0", "T1", "T2"),
-        "Events (30)",
-    ),
-    _PublicFileAcceptanceCase(
-        "bbci-gdf",
-        BBCI_GDF,
-        2_560,
-        ("768", "769", "770", "781", "783", "785"),
-        "Events (2560)",
-    ),
-    _PublicFileAcceptanceCase(
-        "sccn-eeglab",
-        SCCN_EEGLAB_SET,
-        154,
-        ("rt", "square"),
-        "Events (154)",
-    ),
-    _PublicFileAcceptanceCase(
-        "mne-testing-cnt",
-        MNE_CNT,
-        6,
-        ("0", "109", "7"),
-        "Events (6)",
-    ),
-    _PublicFileAcceptanceCase(
-        "mne-testing-brainvision",
-        MNE_BRAINVISION,
-        0,
-        (),
-        "No events",
-    ),
-)
-
-PUBLIC_FOLDER_ACCEPTANCE_CASES = (
-    _PublicFolderAcceptanceCase(
-        "chbmit-chb01",
-        CHBMIT_ROOT,
-        CHBMIT_EDF,
-    ),
-    _PublicFolderAcceptanceCase(
-        "sleep-edfx-st7011",
-        SLEEP_EDFX_ROOT,
-        SLEEP_EDFX_PSG,
-    ),
-)
-
-
 @dataclass(kw_only=True)
 class _WizardDriver:
     timer: QTimer = field(default_factory=QTimer, init=False)
@@ -209,7 +117,7 @@ class _WizardDriver:
     skip_labels: bool = False
     restore_labels: bool = False
     resolve_bids_values: bool = False
-    resolve_openneuro_trial_types: bool = False
+    openneuro_field: Literal["value", "trial_type"] | None = None
     resolve_bbci_internal_events: bool = False
     resolve_bids_internal_events: bool = False
     resolve_physionet_internal_events: bool = False
@@ -224,6 +132,9 @@ class _WizardDriver:
     blocked_reasons: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     last_surface_key: tuple[int, int] | None = None
+    last_heartbeat_at: float = field(default_factory=time.monotonic)
+    max_heartbeat_gap_seconds: float = 0.0
+    max_heartbeat_gap_context: str = ""
     last_progress_at: float = field(default_factory=time.monotonic)
     last_progress_key: tuple[object, ...] | None = None
     initial_decision: str | None = None
@@ -239,7 +150,7 @@ class _WizardDriver:
     def start(self) -> None:
         # Leave an event-loop turn for popups, geometry and async delivery.
         self.timer.timeout.connect(self._poll)
-        self.timer.start(25)
+        self.timer.start(20 if self.openneuro_field == "value" else 25)
 
     def run_until_blocked(
         self, qtbot: Any, panel: DatasetPanel, started: Event
@@ -256,6 +167,12 @@ class _WizardDriver:
             self.timer.stop()
 
     def _poll(self) -> None:
+        now = time.monotonic()
+        gap = now - self.last_heartbeat_at
+        if gap > self.max_heartbeat_gap_seconds:
+            self.max_heartbeat_gap_seconds = gap
+            self.max_heartbeat_gap_context = f"phase={self.phase}"
+        self.last_heartbeat_at = now
         modal = visible_modal_dialog()
         try:
             self._check_progress(modal)
@@ -297,7 +214,7 @@ class _WizardDriver:
 
     def _observe_dialog(self, modal: DataInterpretationPreviewDialog) -> None:
         can_refresh_labels = (
-            self.resolve_openneuro_trial_types or self.resolve_bids_internal_events
+            self.openneuro_field == "trial_type" or self.resolve_bids_internal_events
         )
         if self.dialog is None:
             self.initial_decision = str(modal.decision)
@@ -347,7 +264,7 @@ class _WizardDriver:
         ]
         if self.resolve_bbci_internal_events:
             self.trace.append("fresh BBCI review")
-        elif self.resolve_bids_values or self.resolve_openneuro_trial_types:
+        elif self.resolve_bids_values or self.openneuro_field:
             self.trace.append("fresh BIDS review")
         else:
             self.trace.append("fresh review")
@@ -417,19 +334,8 @@ def _use_internal_classes(
         editor = selector.lineEdit()
         assert editor is not None
         modal.scroll_area.ensureWidgetVisible(editor)
-        _replace_line_edit_text(editor, name)
+        replace_line_edit_text(editor, name)
         QTEST.keyClick(editor, Qt.Key.Key_Tab)
-
-
-def _visible_step_text(dialog: DataInterpretationPreviewDialog) -> str:
-    current = dialog.step_stack.currentWidget()
-    if current is None:
-        return ""
-    return "\n".join(
-        label.text()
-        for label in current.findChildren(QLabel)
-        if label.isVisibleTo(current) and label.text().strip()
-    )
 
 
 def _assert_step_surface(
@@ -446,7 +352,7 @@ def _assert_step_surface(
             f"Expected step title {expected_title!r}, "
             f"found {dialog._step_titles[expected_index]!r}."
         )
-    if not _visible_step_text(dialog).strip():
+    if not visible_step_text(dialog).strip():
         raise AssertionError(f"{expected_title} rendered no visible step text.")
     if not dialog.cancel_button.isVisibleTo(dialog):
         raise AssertionError(f"{expected_title} did not expose Cancel.")
@@ -476,7 +382,7 @@ def _drive_match_labels(
     if driver.resolve_bids_internal_events:
         if not modal._internal_event_preview_payload():
             assert not driver.awaiting_label_field_refresh
-            _select_combo_data(modal.label_source_mode_combo, "internal_events")
+            select_combo_data(modal.label_source_mode_combo, "internal_events")
             assert modal.next_button.isEnabled(), (
                 "Internal source refresh is unreachable"
             )
@@ -495,15 +401,24 @@ def _drive_match_labels(
         driver.trace.append("review BIDS internal events")
         capture_teacher_ui(modal, "bids-embedded-labels.png")
     if driver.resolve_bbci_internal_events:
-        _complete_bbci_internal_event_choices(modal)
+        complete_bbci_internal_event_choices(modal)
         driver.trace.append("review BBCI internal events")
-    if driver.resolve_openneuro_trial_types:
+    if driver.openneuro_field == "value":
+        assert modal.rule_label_field_combo.currentData() == "value"
+        driver.trace.append("accept recommended label field value")
+        QTEST.mouseClick(
+            modal.placement_method_buttons["time_field"], Qt.MouseButton.LeftButton
+        )
+        select_combo_data(modal.time_field_combo, "onset")
+        complete_openneuro_event_values(modal)
+        driver.trace.append("review OpenNeuro event values")
+    elif driver.openneuro_field == "trial_type":
         if (
             driver.dialog_count == 1
             and not driver.awaiting_label_field_refresh
             and modal.rule_label_field_combo.currentData() != "trial_type"
         ):
-            _select_combo_data(
+            select_combo_data(
                 modal.rule_label_field_combo,
                 "trial_type",
             )
@@ -526,7 +441,7 @@ def _drive_match_labels(
         driver.trace.append("review OpenNeuro trial_type values")
     if driver.resolve_bids_values:
         if modal.label_source_mode_combo.currentData() != "loaded_label_files":
-            _select_combo_data(modal.label_source_mode_combo, "loaded_label_files")
+            select_combo_data(modal.label_source_mode_combo, "loaded_label_files")
         complete_event_values(
             modal,
             {
@@ -561,7 +476,7 @@ def _advance_wizard(
             _drive_skip_labels(driver, modal)
             return
         if driver.phase == 2:
-            _complete_required_metadata(modal)
+            complete_required_metadata(modal)
         driver.phase += 1
         QTEST.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
 
@@ -621,7 +536,7 @@ def _drive_review(
             editor = selector.lineEdit()
             assert editor is not None
             modal.scroll_area.ensureWidgetVisible(editor)
-            _replace_line_edit_text(editor, name)
+            replace_line_edit_text(editor, name)
             QTEST.keyClick(editor, Qt.Key.Key_Tab)
         driver.revised_physionet_review = True
         driver.trace.append("revise reviewed internal classes to B/A")
@@ -656,38 +571,19 @@ def _drive_review(
             assert driver.fresh_pre_confirm_state == (0, False), (
                 "Fresh Review mutated before Confirm"
             )
+    if driver.openneuro_field == "value":
+        assert driver.fresh_review_count == 1
+        capture_teacher_ui(modal, "openneuro-review-and-import.png")
     driver.trace.append("confirm and import")
     driver.phase = len(STEP_TITLES)
     QTEST.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
 
 
-def _wait_for_applied_interpretation(
-    qtbot: Any,
-    driver: _WizardDriver | P300BidsWizardDriver,
-    runtime: Any,
-    panel: DatasetPanel,
-    *,
-    timeout: int = 45_000,
-    expected_rows: int = 1,
-) -> None:
-    try:
-        qtbot.waitUntil(
-            lambda: bool(driver.errors)
-            or runtime.get_view_publication().state.interpretation.has_applied_interpretation,
-            timeout=timeout,
-        )
-    except QtBotTimeoutError:
-        _fail_with_runtime_state(driver, panel, "apply timed out")
-    finally:
-        driver.timer.stop()
-    assert driver.errors == []
-    qtbot.waitUntil(
-        lambda: application_command_registry().active_count(panel) == 0,
-        timeout=10_000,
-    )
-    qtbot.waitUntil(
-        lambda: panel.table.rowCount() == expected_rows,
-        timeout=5_000,
+def _import_and_wait(qtbot, driver, runtime, panel, *, timeout=45000, expected_rows=1):
+    driver.start()
+    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
+    _wait_for_applied_interpretation(
+        qtbot, driver, runtime, panel, timeout=timeout, expected_rows=expected_rows
     )
 
 
@@ -709,36 +605,13 @@ def _wait_for_blocked_cancel(
             timeout=30_000,
         )
     except QtBotTimeoutError:
-        _fail_with_runtime_state(driver, panel, "blocked review cancel timed out")
+        fail_with_runtime_state(driver, panel, "blocked review cancel timed out")
     finally:
         driver.timer.stop()
     assert driver.errors == []
     qtbot.waitUntil(
         lambda: application_command_registry().active_count(panel) == 0,
         timeout=10_000,
-    )
-
-
-def _fail_with_runtime_state(
-    driver: _WizardDriver | P300BidsWizardDriver,
-    panel: DatasetPanel,
-    reason: str,
-) -> None:
-    modal = visible_modal_dialog()
-    modal_name = type(modal).__name__ if modal is not None else "None"
-    step_index = (
-        modal.step_stack.currentIndex()
-        if isinstance(modal, DataInterpretationPreviewDialog)
-        else None
-    )
-    thread_pool = QThreadPool.globalInstance()
-    active_threads = thread_pool.activeThreadCount() if thread_pool is not None else -1
-    pytest.fail(
-        f"{reason}: phase={driver.phase}, trace={driver.trace!r}, "
-        f"errors={driver.errors!r}, active_modal={modal_name}, "
-        f"step_index={step_index}, "
-        f"active_commands={application_command_registry().active_count(panel)}, "
-        f"active_threads={active_threads}."
     )
 
 
@@ -872,18 +745,14 @@ def test_physionet_internal_classes_from_wizard_survive_epoch_and_recipe(
             lambda *_args, **_kwargs: ([str(path) for path in selected_files], "")
         ),
     )
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     driver = _WizardDriver(
         resolve_physionet_internal_events=True,
         revise_physionet_review=revise_multiple,
         runtime=runtime,
     )
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(
-        qtbot, driver, runtime, panel, expected_rows=len(selected_files)
-    )
+    _import_and_wait(qtbot, driver, runtime, panel, expected_rows=len(selected_files))
     assert driver.fresh_pre_confirm_state == (0, False)
     assert driver.fresh_review_decisions == ["safe"] * (2 if revise_multiple else 1)
     assert driver.revised_physionet_review is revise_multiple
@@ -999,7 +868,7 @@ def test_bbci_subject_and_internal_event_review_republishes_safe_before_apply(
         return [str(BBCI_GDF)], ""
 
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", staticmethod(_choose_files))
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     real_execute = service.execute
     command_types: list[type[Any]] = []
@@ -1021,9 +890,7 @@ def test_bbci_subject_and_internal_event_review_republishes_safe_before_apply(
         resolve_bbci_internal_events=True,
         runtime=runtime,
     )
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(qtbot, driver, runtime, panel, timeout=60_000)
+    _import_and_wait(qtbot, driver, runtime, panel, timeout=60_000)
 
     publication = runtime.get_view_publication()
     state = publication.state
@@ -1102,44 +969,58 @@ def test_bbci_empty_internal_class_name_cannot_confirm_or_mutate(qtbot: Any) -> 
 
 
 @pytest.mark.parametrize(
-    "case",
-    PUBLIC_FILE_ACCEPTANCE_CASES,
-    ids=lambda case: case.fixture_group,
+    ("group", "source", "eeg", "total", "events", "summary"),
+    [
+        ("physionet-edf-rest", PHYSIONET_REST_EDF, None, 1, ("T0",), "Events (1)"),
+        (
+            "physionet-edf-motor",
+            PHYSIONET_MOTOR_EDF,
+            None,
+            30,
+            ("T0", "T1", "T2"),
+            "Events (30)",
+        ),
+        (
+            "bbci-gdf",
+            BBCI_GDF,
+            None,
+            2560,
+            ("768", "769", "770", "781", "783", "785"),
+            "Events (2560)",
+        ),
+        ("sccn-eeglab", SCCN_EEGLAB_SET, None, 154, ("rt", "square"), "Events (154)"),
+        ("mne-testing-cnt", MNE_CNT, None, 6, ("0", "109", "7"), "Events (6)"),
+        ("mne-testing-brainvision", MNE_BRAINVISION, None, 0, (), "No events"),
+        ("chbmit-chb01", CHBMIT_ROOT, CHBMIT_EDF, 0, (), "No events"),
+        ("sleep-edfx-st7011", SLEEP_EDFX_ROOT, SLEEP_EDFX_PSG, 0, (), "No events"),
+    ],
 )
-def test_public_file_formats_run_five_steps_and_apply_without_labels(
-    qtbot: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    case: _PublicFileAcceptanceCase,
-) -> None:
-    """Pinned public formats must apply through the visible wizard boundary."""
-    _require_manifest_group(case.fixture_group)
-    chooser_calls: list[str] = []
+def test_public_recording_wizard_applies_only_eeg_without_labels(
+    qtbot, monkeypatch, group, source, eeg, total, events, summary
+):
+    """Folder context files must remain outside the applied recording."""
+    _require_manifest_group(group)
+    folder = eeg is not None
+    calls = []
 
-    def _choose_files(
-        _parent: QWidget,
-        title: str,
-        _directory: str,
-        _filter_text: str,
-        **_kwargs: Any,
-    ) -> tuple[list[str], str]:
-        chooser_calls.append(title)
-        return [str(case.source)], ""
+    def choose(_parent, title, _directory, *args, **kwargs):
+        calls.append(title)
+        return str(source) if folder else ([str(source)], "")
 
     monkeypatch.setattr(
         QFileDialog,
-        "getOpenFileNames",
-        staticmethod(_choose_files),
+        "getExistingDirectory" if folder else "getOpenFileNames",
+        staticmethod(choose),
     )
-    _host, panel, runtime = _build_dataset_panel(qtbot)
-    before = runtime.get_view_publication().state
-    assert before.raw.count == 0
-
-    driver = _WizardDriver(skip_labels=True, runtime=runtime)
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(qtbot, driver, runtime, panel)
-
-    assert chooser_calls == ["Choose EEG files"]
+    _host, panel, runtime = build_dataset_panel(qtbot)
+    assert runtime.get_view_publication().state.raw.count == 0
+    driver = _WizardDriver(
+        skip_labels=True, source_picker="folder" if folder else "files", runtime=runtime
+    )
+    _import_and_wait(
+        qtbot, driver, runtime, panel, timeout=60_000 if folder else 45_000
+    )
+    assert calls == ["Choose EEG folder" if folder else "Choose EEG files"]
     assert driver.phase == 5
     assert driver.trace == [
         "Choose EEG Data",
@@ -1163,105 +1044,24 @@ def test_public_file_formats_run_five_steps_and_apply_without_labels(
     interpretation = state.interpretation
     assert publication.usable is True
     assert state.raw.count == 1
-    assert state.raw.files == [case.source.name]
-    assert state.raw.event_total == case.expected_event_total
-    assert state.raw.unique_events == list(case.expected_unique_events)
+    recording = eeg or source
+    assert state.raw.files == [recording.name]
+    assert state.raw.event_total == total
+    assert state.raw.unique_events == list(events)
     assert state.active_dataset.has_raw_data is True
     assert interpretation.has_applied_interpretation is True
-    assert interpretation.source_kind == "file"
+    assert interpretation.source_kind == ("folder" if folder else "file")
     assert interpretation.class_map == {}
-    assert interpretation.epoch_handoff["supervised_ready"] is False
-    assert interpretation.epoch_handoff["supervised_blocker_codes"] == [
-        "missing_class_labels"
-    ]
-    assert panel.data_surface.currentWidget() is panel.table
-    assert _table_text(panel, 0, 0) == case.source.name
-    assert _table_text(panel, 0, 6) == case.expected_table_summary
-
-
-@pytest.mark.parametrize(
-    "case",
-    PUBLIC_FOLDER_ACCEPTANCE_CASES,
-    ids=lambda case: case.fixture_group,
-)
-def test_public_raw_folders_ignore_context_sidecars_and_apply_selected_eeg(
-    qtbot: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    case: _PublicFolderAcceptanceCase,
-) -> None:
-    """Clinical/sleep folders must not promote context sidecars into EEG data."""
-    _require_manifest_group(case.fixture_group)
-    chooser_calls: list[str] = []
-
-    def _choose_folder(
-        _parent: QWidget,
-        title: str,
-        _directory: str,
-        **_kwargs: Any,
-    ) -> str:
-        chooser_calls.append(title)
-        return str(case.source)
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(_choose_folder),
-    )
-    _host, panel, runtime = _build_dataset_panel(qtbot)
-
-    driver = _WizardDriver(
-        skip_labels=True,
-        source_picker="folder",
-        runtime=runtime,
-    )
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(
-        qtbot,
-        driver,
-        runtime,
-        panel,
-        timeout=60_000,
-    )
-
-    assert chooser_calls == ["Choose EEG folder"]
-    assert driver.phase == 5
-    assert driver.trace == [
-        "Choose EEG Data",
-        "Load Labels",
-        "continue without labels",
-        "Review Metadata",
-        "Match Labels",
-        "Review and Import",
-        "confirm changed review",
-        "fresh review",
-        "Review and Import",
-        "return from no-label review without refresh",
-        "confirm and import",
-    ]
-    assert driver.fresh_review_count == 1
-    assert driver.fresh_review_decisions == ["safe"]
-    assert driver.fresh_pre_confirm_state == (0, False)
-
-    publication = runtime.get_view_publication()
-    state = publication.state
-    interpretation = state.interpretation
-    assert publication.usable is True
-    assert state.raw.count == 1
-    assert state.raw.files == [case.expected_eeg.name]
-    assert state.raw.event_total == 0
-    assert state.raw.unique_events == []
-    assert interpretation.has_applied_interpretation is True
-    assert interpretation.source_kind == "folder"
-    assert interpretation.label_carriers == []
+    if folder:
+        assert interpretation.label_carriers == []
     assert interpretation.epoch_handoff["supervised_ready"] is False
     assert interpretation.epoch_handoff["supervised_blocker_codes"] == [
         "missing_class_labels"
     ]
     assert panel.data_surface.currentWidget() is panel.table
     assert panel.table.rowCount() == 1
-    assert _table_text(panel, 0, 0) == case.expected_eeg.name
-    assert _table_text(panel, 0, 6) == "No events"
+    assert _table_text(panel, 0, 0) == recording.name
+    assert _table_text(panel, 0, 6) == summary
 
 
 def test_openneuro_p300_import_bids_uses_recommended_value_field_and_applies(
@@ -1286,12 +1086,10 @@ def test_openneuro_p300_import_bids_uses_recommended_value_field_and_applies(
         "getExistingDirectory",
         staticmethod(_choose_bids_folder),
     )
-    _host, panel, runtime = _build_dataset_panel(qtbot)
+    _host, panel, runtime = build_dataset_panel(qtbot)
 
-    driver = P300BidsWizardDriver(visible_modal_dialog)
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(
+    driver = _WizardDriver(source_picker="folder", openneuro_field="value")
+    _import_and_wait(
         qtbot,
         driver,
         runtime,
@@ -1363,15 +1161,12 @@ def test_openneuro_p300_import_bids_trial_type_excludes_na_and_applies(
             lambda _parent, _title, _directory, **_kwargs: str(OPENNEURO_P300_ROOT)
         ),
     )
-    _host, panel, runtime = _build_dataset_panel(qtbot)
+    _host, panel, runtime = build_dataset_panel(qtbot)
     driver = _WizardDriver(
-        resolve_openneuro_trial_types=True,
+        openneuro_field="trial_type",
         source_picker="folder",
     )
-    driver.start()
-
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(
+    _import_and_wait(
         qtbot,
         driver,
         runtime,
@@ -1408,11 +1203,9 @@ def test_visible_bids_wizard_can_explicitly_import_without_labels(
         "getExistingDirectory",
         staticmethod(lambda _parent, _title, _directory, **_kwargs: str(source)),
     )
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    host, panel, runtime = build_dataset_panel(qtbot)
     driver = _WizardDriver(skip_labels=True, source_picker="folder", runtime=runtime)
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(qtbot, driver, runtime, panel)
+    _import_and_wait(qtbot, driver, runtime, panel)
 
     state = runtime.get_view_publication().state
     assert state.raw.count == 1
@@ -1462,13 +1255,11 @@ def test_visible_bids_wizard_reviews_embedded_labels_with_or_without_sidecar(
         "getExistingDirectory",
         staticmethod(lambda *args, **kwargs: str(source)),
     )
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    host, panel, runtime = build_dataset_panel(qtbot)
     driver = _WizardDriver(
         source_picker="folder", resolve_bids_internal_events=True, runtime=runtime
     )
-    driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(qtbot, driver, runtime, panel)
+    _import_and_wait(qtbot, driver, runtime, panel)
     state = runtime.get_view_publication().state
     assert state.raw.count == 1
     assert state.interpretation.class_map == {
@@ -1514,20 +1305,22 @@ def _event_class_controls(editor: QWidget) -> dict[str, tuple[str, str, str]]:
     }
 
 
+def _choose_public_bids(monkeypatch):
+    _require_manifest_group("mne-bids-tiny-eeg")
+    monkeypatch.setattr(
+        QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *_args, **_kwargs: str(PUBLIC_BIDS_ROOT)),
+    )
+
+
 def test_visible_bids_apply_cancel_reopens_identical_review_and_retries(
     qtbot: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The real BIDS Apply Cancel preserves and reopens its exact review."""
-    _require_manifest_group("mne-bids-tiny-eeg")
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(
-            lambda _parent, _title, _directory, **_kwargs: str(PUBLIC_BIDS_ROOT)
-        ),
-    )
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    _choose_public_bids(monkeypatch)
+    host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     load_started, release_load, real_load_finished = _block_first_apply_raw_load(
         service
@@ -1634,14 +1427,7 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     cancelled_phase: str,
 ) -> None:
     """Cancel before or after Preview publication, then confirm a fresh review."""
-    _require_manifest_group("mne-bids-tiny-eeg")
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(
-            lambda _parent, _title, _directory, **_kwargs: str(PUBLIC_BIDS_ROOT)
-        ),
-    )
+    _choose_public_bids(monkeypatch)
     real_builder = data_interpretation_service.build_interpretation_candidate
     revalidation_started = Event()
     release_revalidation = Event()
@@ -1678,7 +1464,7 @@ def test_visible_bids_revalidation_cancel_preserves_counts_and_recheck(
     monkeypatch.setattr(
         command_service, "_prepare_validate_interpretation", _blocking_first_validation
     )
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     driver = _WizardDriver(
         resolve_bids_values=True,
@@ -1792,15 +1578,7 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Post-subject loading must expose one cancel and discard late metadata."""
-    _require_manifest_group("mne-bids-tiny-eeg")
-
-    monkeypatch.setattr(
-        QFileDialog,
-        "getExistingDirectory",
-        staticmethod(
-            lambda _parent, _title, _directory, **_kwargs: str(PUBLIC_BIDS_ROOT)
-        ),
-    )
+    _choose_public_bids(monkeypatch)
     original_bids_summary = data_interpretation_scan._bids_summary
     metadata_read_started = Event()
     release_metadata_read = Event()
@@ -1825,7 +1603,7 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
         "_bids_summary",
         _blocking_bids_summary,
     )
-    host, panel, runtime = _build_dataset_panel(qtbot)
+    host, panel, runtime = build_dataset_panel(qtbot)
     service = get_application_service(host.study)
     before = runtime.get_view_publication()
     driver = _WizardDriver(source_picker="folder")
@@ -1864,9 +1642,7 @@ def test_visible_bids_subject_review_has_one_cancel_surface_and_retries(
         source_picker="folder",
         resolve_bids_values=True,
     )
-    retry_driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(
+    _import_and_wait(
         qtbot,
         retry_driver,
         runtime,
@@ -1906,7 +1682,7 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
         "getExistingDirectory",
         staticmethod(_choose_bids_folder),
     )
-    _host, panel, runtime = _build_dataset_panel(qtbot)
+    _host, panel, runtime = build_dataset_panel(qtbot)
     before = runtime.get_view_publication().state
     before_non_interpretation_state = _non_interpretation_state(before)
 
@@ -1939,9 +1715,7 @@ def test_bids_missing_events_preserves_data_state_then_valid_root_recovers(
         source_picker="folder",
         runtime=runtime,
     )
-    recovery_driver.start()
-    QTEST.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-    _wait_for_applied_interpretation(qtbot, recovery_driver, runtime, panel)
+    _import_and_wait(qtbot, recovery_driver, runtime, panel)
 
     assert chooser_calls == [
         "Choose EEG folder",

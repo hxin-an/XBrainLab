@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import shutil
+from contextlib import closing
 from pathlib import Path
 
 import mne
 import numpy as np
 import pytest
 
+from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    execute_ok,
+    preview_bids,
+)
 from tests.integration.io.test_bids_timestamp_label_field import (
     _choices,
     _write_brainvision_bids_with_generic_flash_codes,
@@ -38,10 +44,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def _assert_applied_labels(service: ApplicationService) -> None:
-    validation = service.execute(ValidateInterpretationCommand())
-    assert validation.ok, validation.message
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-    assert applied.ok, applied.message
+    apply_reviewed(service)
     assert len(service.study.loaded_data_list) == 1
     raw = service.study.loaded_data_list[0]
     events, event_id = raw.get_event_list()
@@ -77,13 +80,8 @@ def test_bids_preview_uses_overriding_field_definition_for_level_suggestions(
     if local_field is not None:
         local_metadata["trial_id"] = local_field
     events.with_suffix(".json").write_text(json.dumps(local_metadata), encoding="utf-8")
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, _choices(eeg, events))
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert plan["selected_label_field_levels_available"] is bool(expected_names)
         for code in ("0", "1"):
@@ -95,8 +93,6 @@ def test_bids_preview_uses_overriding_field_definition_for_level_suggestions(
             "1": "Target 1",
         }
         _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
 def _write_level_names(path: Path, prefix: str) -> None:
@@ -133,8 +129,7 @@ def _assert_no_publication(service: ApplicationService, applied) -> None:
     assert not applied.ok, applied.message
     assert not applied.changed_state.raw_changed
     assert not applied.changed_state.preprocessed_changed
-    summary = service.execute(QueryStateCommand(query="data_summary"))
-    assert summary.ok, summary.message
+    summary = execute_ok(service, QueryStateCommand(query="data_summary"))
     assert summary.diagnostics["count"] == 0
 
 
@@ -143,13 +138,8 @@ def test_entity_subset_json_suggestions_preserve_explicit_classes_and_signal(
     tmp_path: Path, variant: str
 ) -> None:
     root, eeg, events, _metadata, prefix = _entity_subset_fixture(tmp_path, variant)
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, _choices(eeg, events))
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert {
             code: plan["value_decisions"][code]["suggested_name"] for code in ("0", "1")
@@ -159,57 +149,35 @@ def test_entity_subset_json_suggestions_preserve_explicit_classes_and_signal(
             "1": "Target 1",
         }
         _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
-@pytest.mark.parametrize("variant", ["subject", "acquisition", "recognized_control"])
-def test_entity_subset_json_mutation_after_validation_refuses_publication(
-    tmp_path: Path, variant: str
-) -> None:
-    root, eeg, events, metadata, _prefix = _entity_subset_fixture(tmp_path, variant)
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
-        validated = service.execute(ValidateInterpretationCommand())
-        assert validated.ok, validated.message
+@pytest.mark.parametrize(
+    ("variant", "new_file"),
+    [
+        ("subject", False),
+        ("acquisition", False),
+        ("recognized_control", False),
+        ("subject", True),
+        ("acquisition", True),
+    ],
+)
+def test_applicable_json_change_after_validation_refuses_publication(
+    tmp_path, variant, new_file
+):
+    root, eeg, events, metadata, _ = _entity_subset_fixture(tmp_path, variant)
+    if new_file:
+        metadata.unlink()
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, _choices(eeg, events))
+        validated = execute_ok(service, ValidateInterpretationCommand())
         assert not validated.state.interpretation.blocked_reasons
         directory_mtime = metadata.parent.stat().st_mtime_ns
-        _write_level_names(metadata, "Modified")
-        assert metadata.parent.stat().st_mtime_ns == directory_mtime
+        _write_level_names(metadata, "New" if new_file else "Modified")
+        if not new_file:
+            assert metadata.parent.stat().st_mtime_ns == directory_mtime
         _assert_no_publication(
             service, service.execute(ApplyInterpretationCommand(confirmed=True))
         )
-    finally:
-        service.close()
-
-
-@pytest.mark.parametrize("variant", ["subject", "acquisition"])
-def test_new_applicable_json_after_validation_refuses_publication(
-    tmp_path: Path, variant: str
-) -> None:
-    root, eeg, events, metadata, _prefix = _entity_subset_fixture(tmp_path, variant)
-    metadata.unlink()
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
-        validated = service.execute(ValidateInterpretationCommand())
-        assert validated.ok, validated.message
-        assert not validated.state.interpretation.blocked_reasons
-        _write_level_names(metadata, "New")
-        _assert_no_publication(
-            service, service.execute(ApplyInterpretationCommand(confirmed=True))
-        )
-    finally:
-        service.close()
 
 
 def test_same_level_applicable_json_ambiguity_cannot_publish(tmp_path: Path) -> None:
@@ -217,12 +185,10 @@ def test_same_level_applicable_json_ambiguity_cannot_publish(tmp_path: Path) -> 
         tmp_path, "recognized_control"
     )
     _write_level_names(root / "events.json", "Generic")
-    service = ApplicationService()
-    try:
-        catalog = service.execute(
-            ScanSourceCommand(str(root), source_hint="bids", catalog_only=True)
+    with closing(ApplicationService()) as service:
+        execute_ok(
+            service, ScanSourceCommand(str(root), source_hint="bids", catalog_only=True)
         )
-        assert catalog.ok, catalog.message
         scan = service.execute(ScanSourceCommand(str(root), source_hint="bids"))
         preview = service.execute(
             PreviewInterpretationCommand(choices=_choices(eeg, events))
@@ -243,8 +209,6 @@ def test_same_level_applicable_json_ambiguity_cannot_publish(tmp_path: Path) -> 
         _assert_no_publication(
             service, service.execute(ApplyInterpretationCommand(confirmed=True))
         )
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -270,12 +234,8 @@ def test_new_json_during_detached_prepare_cannot_publish(
         prepared_calls.append(prepared)
         return prepared
 
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        ).ok
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, _choices(eeg, events))
         validated = service.execute(ValidateInterpretationCommand())
         assert validated.ok and not validated.state.interpretation.blocked_reasons
         monkeypatch.setattr(
@@ -286,8 +246,6 @@ def test_new_json_during_detached_prepare_cannot_publish(
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert len(prepared_calls) == 1, "The real detached loader must complete"
         _assert_no_publication(service, applied)
-    finally:
-        service.close()
 
 
 def test_unselected_subject_json_ambiguity_does_not_block_selected_run(
@@ -307,26 +265,19 @@ def test_unselected_subject_json_ambiguity_does_not_block_selected_run(
         path.rename(path.with_name(path.name.replace("sub-01", "sub-02")))
     for name in ("events.json", "task-cvep_events.json"):
         _write_level_names(other_directory / name, "Other subject")
-    service = ApplicationService()
-    try:
-        catalog = service.execute(
-            ScanSourceCommand(str(root), source_hint="bids", catalog_only=True)
+    with closing(ApplicationService()) as service:
+        execute_ok(
+            service, ScanSourceCommand(str(root), source_hint="bids", catalog_only=True)
         )
-        assert catalog.ok, catalog.message
-        scanned = service.execute(
+        scanned = execute_ok(
+            service,
             ScanSourceCommand(
                 str(root), source_hint="bids", selected_bids_subjects=["01"]
-            )
+            ),
         )
-        assert scanned.ok, scanned.message
         assert scanned.diagnostics["scan_result"]["eeg_files"] == [str(eeg)]
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
+        execute_ok(service, PreviewInterpretationCommand(choices=_choices(eeg, events)))
         _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -347,13 +298,8 @@ def test_unrelated_json_does_not_change_selected_review_or_block_apply(
     other = root / unrelated
     other.parent.mkdir(parents=True, exist_ok=True)
     other.write_text("invalid JSON must not be read", encoding="utf-8")
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, _choices(eeg, events))
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert {
             code: plan["value_decisions"][code]["suggested_name"] for code in ("0", "1")
@@ -362,12 +308,10 @@ def test_unrelated_json_does_not_change_selected_review_or_block_apply(
             "0": "Target 0",
             "1": "Target 1",
         }
-        validated = service.execute(ValidateInterpretationCommand())
-        assert validated.ok, validated.message
+        validated = execute_ok(service, ValidateInterpretationCommand())
         assert not validated.state.interpretation.blocked_reasons
         other.write_text("different invalid JSON, still unrelated", encoding="utf-8")
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
+        execute_ok(service, ApplyInterpretationCommand(confirmed=True))
         summary = service.execute(QueryStateCommand(query="data_summary"))
         assert summary.ok and summary.diagnostics["count"] == 1
         loaded = service.study.loaded_data_list[0]
@@ -378,8 +322,6 @@ def test_unrelated_json_does_not_change_selected_review_or_block_apply(
             loaded.get_mne().get_data(),
             np.arange(2_000, dtype="<f4").reshape(1_000, 2).T.astype(float) * 1e-6,
         )
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -420,9 +362,7 @@ def test_alias_carrier_choices_preserve_reviewed_classes_and_recipe(
     service = ApplicationService()
     recipe = tmp_path / "recipe.json"
     try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+        preview = preview_bids(service, root, choices)
         assert preview.state.interpretation.class_map == {
             "0": "Target 0",
             "1": "Target 1",
@@ -430,17 +370,12 @@ def test_alias_carrier_choices_preserve_reviewed_classes_and_recipe(
         plan = preview.diagnostics["candidate"]["label_carrier_plan"][0]
         assert Path(plan["path"]) == events
         _assert_applied_labels(service)
-        saved = service.execute(SaveInterpretationRecipeCommand(str(recipe)))
-        assert saved.ok, saved.message
+        execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
     finally:
         service.close()
-    replay = ApplicationService()
-    try:
-        loaded = replay.execute(ReloadInterpretationRecipeCommand(str(recipe)))
-        assert loaded.ok, loaded.message
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
         _assert_applied_labels(replay)
-    finally:
-        replay.close()
 
 
 @pytest.mark.parametrize(
@@ -471,10 +406,8 @@ def test_invalid_carrier_choice_identity_is_rejected_before_publication_and_can_
         duplicate = root / "sub-01" / "ses-02" / "eeg"
         shutil.copytree(events.parent, duplicate)
         choices["label_carrier_choices"][events.name] = carrier_choice
-    service = ApplicationService()
-    try:
-        scanned = service.execute(ScanSourceCommand(str(root), source_hint="bids"))
-        assert scanned.ok, scanned.message
+    with closing(ApplicationService()) as service:
+        scanned = execute_ok(service, ScanSourceCommand(str(root), source_hint="bids"))
         preview = service.execute(PreviewInterpretationCommand(choices=choices))
         assert not preview.ok
         assert preview.state.interpretation == scanned.state.interpretation
@@ -484,11 +417,8 @@ def test_invalid_carrier_choice_identity_is_rejected_before_publication_and_can_
             "conflicting_choices",
             "ambiguous_choice",
         }
-        retry = service.execute(PreviewInterpretationCommand(choices=valid_choices))
-        assert retry.ok, retry.message
+        execute_ok(service, PreviewInterpretationCommand(choices=valid_choices))
         _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["adjacent", "explicit"])
@@ -501,21 +431,17 @@ def test_single_recording_reads_its_reviewed_bids_table(
     )
     choices = _choices(eeg, events)
     choices["label_carrier_choices"][str(events)]["selected_target_file"] = str(eeg)
-    service = ApplicationService()
-    try:
-        scan = service.execute(
+    with closing(ApplicationService()) as service:
+        execute_ok(
+            service,
             ScanSourceCommand(
                 str(eeg),
                 source_hint="file",
                 label_sources=[str(events)] if explicit else [],
-            )
+            ),
         )
-        assert scan.ok, scan.message
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+        execute_ok(service, PreviewInterpretationCommand(choices=choices))
         _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize("required", ["excluded", "ambiguous", "selected", "missing"])
@@ -575,10 +501,9 @@ def test_recipe_requires_original_carrier_even_when_only_one_namesake_is_active(
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    replay = service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
+    replay = execute_ok(
+        service, ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
-    assert replay.ok, replay.message
     if required == "missing":
         summary = replay.diagnostics["preview"]["recipe_reload_summary"]
         assert [
@@ -589,8 +514,7 @@ def test_recipe_requires_original_carrier_even_when_only_one_namesake_is_active(
     ]
     if required == "selected":
         assert decision["decision"] == "safe", decision
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
+        applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
         assert applied.state.interpretation.class_map == {"right": "right"}
     else:
         assert decision["decision"] == "blocked", decision
@@ -620,9 +544,8 @@ def test_remap_cannot_overwrite_another_carriers_classes(
     }
     service = ApplicationService()
     request.addfinalizer(service.close)
-    assert service.execute(ScanSourceCommand(str(eeg), source_hint="file")).ok
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    assert preview.ok, preview.message
+    execute_ok(service, ScanSourceCommand(str(eeg), source_hint="file"))
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
     assert preview.state.interpretation.class_map == {"0": "Target 0", "1": "Target 1"}
     decision = service.execute(ValidateInterpretationCommand())
     assert decision.diagnostics["validation_decision"]["decision"] == "blocked"
@@ -647,17 +570,16 @@ def test_generic_preview_checks_duration_for_retained_events(
         "keep_event": keep_unknown,
         "use_as_class": False,
     }
-    service = ApplicationService()
-    try:
-        scan = service.execute(
-            ScanSourceCommand(str(eeg), source_hint="file", label_sources=[str(events)])
+    with closing(ApplicationService()) as service:
+        execute_ok(
+            service,
+            ScanSourceCommand(
+                str(eeg), source_hint="file", label_sources=[str(events)]
+            ),
         )
-        assert scan.ok, scan.message
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+        preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
         blocked = preview.diagnostics["candidate"]["blocked_reasons"]
-        validated = service.execute(ValidateInterpretationCommand())
-        assert validated.ok, validated.message
+        validated = execute_ok(service, ValidateInterpretationCommand())
         assert (
             validated.diagnostics["validation_decision"]["blocked_reasons"] == blocked
         )
@@ -668,8 +590,6 @@ def test_generic_preview_checks_duration_for_retained_events(
         else:
             assert not blocked, blocked
             _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -685,11 +605,9 @@ def test_generic_onsets_without_duration_column(
     carrier["selected_target_file"] = str(eeg)
     if not request_duration:
         carrier.pop("duration_field")
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(eeg), source_hint="file")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        execute_ok(service, ScanSourceCommand(str(eeg), source_hint="file"))
+        preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
         reasons = preview.diagnostics["candidate"]["blocked_reasons"]
         if request_duration:
             assert any("Column not found: duration" in reason for reason in reasons), (
@@ -699,8 +617,6 @@ def test_generic_onsets_without_duration_column(
         else:
             assert not reasons, reasons
             _assert_applied_labels(service)
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -732,11 +648,9 @@ def test_generic_placement_uses_the_paired_recording_bounds(
             f"onset\tduration\ttrial_id\n1\t0\t0\n3\t0\t1\n{onset}\t{duration}\tother\n"
         )
     events.write_text(table, encoding="utf-8")
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(eeg), source_hint="file")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        execute_ok(service, ScanSourceCommand(str(eeg), source_hint="file"))
+        preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
         reasons = preview.diagnostics["candidate"]["blocked_reasons"]
         if blocked:
             assert any(
@@ -747,5 +661,3 @@ def test_generic_placement_uses_the_paired_recording_bounds(
         else:
             assert not reasons, reasons
             _assert_applied_labels(service)
-    finally:
-        service.close()

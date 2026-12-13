@@ -8,10 +8,14 @@ from typing import Any
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
+    PreprocessCommand,
+    PreprocessOperation,
     PreviewInterpretationCommand,
+    SaveDatasetSplitCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
+from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.results import CommandResult
 
 GRAZ_2A_CLASS_MAP = {
@@ -20,6 +24,55 @@ GRAZ_2A_CLASS_MAP = {
     "771": "feet",
     "772": "tongue",
 }
+
+
+def execute_ok(
+    service: ApplicationService, command: Command, *rest: Command
+) -> CommandResult:
+    """Run setup through real handlers and report the first unexpected failure."""
+    for step in (command, *rest):
+        result = service.execute(step)
+        assert result.ok is True, result.message
+    return result
+
+
+def bandpass_for_training(service: ApplicationService) -> None:
+    execute_ok(
+        service,
+        PreprocessCommand(
+            operation=PreprocessOperation.BANDPASS, low_freq=4, high_freq=38
+        ),
+    )
+
+
+def save_trial_split(service: ApplicationService) -> CommandResult:
+    return execute_ok(
+        service,
+        SaveDatasetSplitCommand(
+            test_ratio=0.2,
+            val_ratio=0.2,
+            split_strategy="trial",
+            training_mode="individual",
+        ),
+    )
+
+
+def preview_bids(
+    service: ApplicationService, root: Path, choices: dict[str, Any]
+) -> CommandResult:
+    return execute_ok(
+        service,
+        ScanSourceCommand(str(root), source_hint="bids"),
+        PreviewInterpretationCommand(choices=choices),
+    )
+
+
+def apply_reviewed(service: ApplicationService) -> CommandResult:
+    return execute_ok(
+        service,
+        ValidateInterpretationCommand(),
+        ApplyInterpretationCommand(confirmed=True),
+    )
 
 
 def import_recording_through_interpretation(
@@ -47,9 +100,4 @@ def import_recording_through_interpretation(
         ValidateInterpretationCommand(),
         ApplyInterpretationCommand(confirmed=True),
     )
-    result: CommandResult | None = None
-    for command in commands:
-        result = service.execute(command)
-        assert result.ok, result.message
-    assert result is not None
-    return result
+    return execute_ok(service, *commands)

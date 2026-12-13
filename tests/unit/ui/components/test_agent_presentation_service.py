@@ -339,46 +339,38 @@ def test_status_projection_does_not_suggest_a_next_step_during_training() -> Non
 
 
 @pytest.mark.parametrize(
-    ("verified", "stale"),
-    [(False, False), (True, True), (False, True)],
+    ("verified", "stale", "read_error"),
+    [
+        (False, False, False),
+        (True, True, False),
+        (False, True, False),
+        (True, False, True),
+    ],
 )
 def test_status_projection_fails_closed_for_unusable_publication(
-    verified,
-    stale,
-) -> None:
-    state = ApplicationStateSnapshot.empty()
+    verified, stale, read_error
+):
+    detail = (
+        "private state reconstruction failure"
+        if read_error
+        else "private backend diagnostic"
+    )
+    state = (
+        ApplicationStateSnapshot.empty(read_errors=[detail])
+        if read_error
+        else ApplicationStateSnapshot.empty()
+    )
     publication = ApplicationViewPublication(
-        generation=11,
+        generation=12 if read_error else 11,
         state=state,
         capabilities=build_capability_policy(state),
         verified=verified,
         stale=stale,
-        refresh_error="private backend diagnostic",
+        refresh_error=None if read_error else detail,
     )
-
     projection = build_assistant_status_projection(publication)
-
     assert projection.usable is False
-    assert projection.publication_generation == 11
+    assert projection.publication_generation == publication.generation
     assert projection.stage == "Workflow status unavailable"
     assert projection.blocked_reason == PUBLIC_VIEW_UNAVAILABLE_MESSAGE
-    assert "private backend diagnostic" not in projection.tooltip
-
-
-def test_status_projection_fails_closed_for_unreliable_state_payload() -> None:
-    state = ApplicationStateSnapshot.empty(
-        read_errors=["private state reconstruction failure"],
-    )
-    publication = ApplicationViewPublication(
-        generation=12,
-        state=state,
-        capabilities=build_capability_policy(state),
-        verified=True,
-        stale=False,
-    )
-
-    projection = build_assistant_status_projection(publication)
-
-    assert projection.usable is False
-    assert projection.blocked_reason == PUBLIC_VIEW_UNAVAILABLE_MESSAGE
-    assert "private state reconstruction failure" not in projection.tooltip
+    assert detail not in projection.tooltip

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from PyQt6 import sip
 from PyQt6.QtWidgets import QMainWindow, QPushButton, QWidget
 
@@ -69,17 +70,10 @@ def test_presenter_shows_real_stage_progress_and_nonblocking_cancel(qtbot) -> No
     assert status.currentMessage() == ""
 
 
-def test_import_apply_keeps_stable_status_while_exact_stage_changes(qtbot) -> None:
+def _import_presenter(qtbot, snapshots):
     window = QMainWindow()
     owner = QWidget(window)
     cancel = QPushButton("Cancel", owner)
-    snapshots = {
-        "operation-apply": _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage="Binding reviewed import resource scope",
-        )
-    }
     presenter = OwnedOperationPresenter(
         owner,
         cancel_button=cancel,
@@ -89,66 +83,51 @@ def test_import_apply_keeps_stable_status_while_exact_stage_changes(qtbot) -> No
     )
     qtbot.addWidget(window)
     window.show()
+    return window, presenter
 
-    presenter.bind("operation-apply", stage="Preparing import")
+
+@pytest.mark.parametrize(
+    ("kind", "operation", "preparing", "expected", "stages"),
+    [
+        (
+            OwnedWorkKind.IMPORT_APPLY,
+            "operation-apply",
+            "Preparing import",
+            "Importing reviewed EEG data · Working…",
+            [
+                "Binding reviewed import resource scope",
+                "Estimating reviewed import resources",
+                "Inspecting reviewed label resource 1 of 10",
+                "Hashing reviewed import content",
+                "Loading EEG recording 1 of 10",
+                "Applying reviewed label carriers",
+            ],
+        ),
+        (
+            OwnedWorkKind.IMPORT_REVIEW,
+            "operation-review",
+            "Preparing review",
+            "Checking selected EEG data · Working…",
+            [
+                "Scanning selected BIDS files",
+                "Inspecting import resource 1 of 10",
+                "Reading BIDS recording metadata 2 of 5",
+                "Building reviewed label matches",
+            ],
+        ),
+    ],
+)
+def test_import_progress_keeps_stable_status_while_exact_stage_changes(
+    qtbot, kind, operation, preparing, expected, stages
+):
+    snapshots = {operation: _snapshot("running", kind=kind, stage=stages[0])}
+    window, presenter = _import_presenter(qtbot, snapshots)
+    presenter.bind(operation, stage=preparing)
     status = window.statusBar()
-    expected_message = "Importing reviewed EEG data · Working…"
-
-    for stage in (
-        "Estimating reviewed import resources",
-        "Inspecting reviewed label resource 1 of 10",
-        "Hashing reviewed import content",
-        "Loading EEG recording 1 of 10",
-        "Applying reviewed label carriers",
-    ):
-        snapshots["operation-apply"] = _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_APPLY,
-            stage=stage,
-        )
+    for stage in stages[1:]:
+        snapshots[operation] = _snapshot("running", kind=kind, stage=stage)
         presenter.refresh()
-        assert status.currentMessage() == expected_message
-        assert status.property("stage") == stage
-        assert status.property("operationDetail") == stage
-
-
-def test_import_review_keeps_stable_status_while_exact_stage_changes(qtbot) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
-    snapshots = {
-        "operation-review": _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_REVIEW,
-            stage="Scanning selected BIDS files",
-        )
-    }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
-
-    presenter.bind("operation-review", stage="Preparing review")
-    status = window.statusBar()
-    expected_message = "Checking selected EEG data · Working…"
-
-    for stage in (
-        "Inspecting import resource 1 of 10",
-        "Reading BIDS recording metadata 2 of 5",
-        "Building reviewed label matches",
-    ):
-        snapshots["operation-review"] = _snapshot(
-            "running",
-            kind=OwnedWorkKind.IMPORT_REVIEW,
-            stage=stage,
-        )
-        presenter.refresh()
-        assert status.currentMessage() == expected_message
+        assert status.currentMessage() == expected
         assert status.property("stage") == stage
         assert status.property("operationDetail") == stage
         assert status.accessibleDescription() == stage
@@ -157,9 +136,6 @@ def test_import_review_keeps_stable_status_while_exact_stage_changes(qtbot) -> N
 def test_import_apply_bounds_snapshot_detail_and_preserves_cancel_terminal(
     qtbot,
 ) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
     stage = "Loading EEG recording 2 of 10 " * 20
     snapshots = {
         "operation-apply": _snapshot(
@@ -171,15 +147,7 @@ def test_import_apply_bounds_snapshot_detail_and_preserves_cancel_terminal(
             total=10,
         )
     }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
+    window, presenter = _import_presenter(qtbot, snapshots)
 
     presenter.bind("operation-apply", stage="Preparing import")
     status = window.statusBar()
@@ -215,9 +183,6 @@ def test_import_apply_bounds_snapshot_detail_and_preserves_cancel_terminal(
 def test_typed_import_apply_immediately_replaces_transient_and_stays_visible(
     qtbot,
 ) -> None:
-    window = QMainWindow()
-    owner = QWidget(window)
-    cancel = QPushButton("Cancel", owner)
     stage = "Hashing reviewed import content"
     snapshots = {
         "operation-apply": _snapshot(
@@ -228,15 +193,7 @@ def test_typed_import_apply_immediately_replaces_transient_and_stays_visible(
             total=4,
         )
     }
-    presenter = OwnedOperationPresenter(
-        owner,
-        cancel_button=cancel,
-        snapshot_getter=snapshots.get,
-        canceller=lambda _operation_id: True,
-        interval_ms=10_000,
-    )
-    qtbot.addWidget(window)
-    window.show()
+    window, presenter = _import_presenter(qtbot, snapshots)
     status = window.statusBar()
     assert show_status_message(window, "Import review ready", 7_000)
 

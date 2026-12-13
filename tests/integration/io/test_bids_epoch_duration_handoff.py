@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,19 +11,20 @@ import mne
 import numpy as np
 import pytest
 
+from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    execute_ok,
+    preview_bids,
+)
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     CommandName,
     CreateEpochCommand,
     PreprocessCommand,
     PreprocessOperation,
-    PreviewInterpretationCommand,
     ReloadInterpretationRecipeCommand,
     SaveInterpretationRecipeCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.epoch_context import build_epoching_context
 from XBrainLab.backend.application.results import ErrorType
@@ -85,38 +87,41 @@ def _write_duration_review_bids_run(
     return eeg_path.resolve(), events_path.resolve()
 
 
+def _preview_intervals(service, root, recordings, labels=("early_event", "late_event")):
+    return preview_bids(
+        service,
+        root,
+        {
+            "selected_eeg_files": [str(eeg) for eeg, _ in recordings],
+            "label_carrier_choices": {
+                str(events): {
+                    "label_field": "trial_type",
+                    "anchor": "onset",
+                    "duration_field": "duration",
+                    "time_model": "seconds",
+                    "placement_method": "interval",
+                    "value_decisions": class_value_decisions(
+                        {name: name for name in labels}
+                    ),
+                }
+                for _, events in recordings
+            },
+        },
+    )
+
+
 def _apply_duration_review_bids_run(
     service: ApplicationService,
-    *,
     bids_root: Path,
-    eeg_path: Path,
-    events_path: Path,
+    long_duration: float = 12.0,
 ) -> tuple[dict[str, object], CreateEpochCommand]:
-    assert service.execute(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
-    ).ok
-    assert service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": class_value_decisions(
-                            {"short_event": "short_event", "long_event": "long_event"}
-                        ),
-                    }
-                },
-            }
-        )
-    ).ok
-    assert service.execute(ValidateInterpretationCommand()).ok
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-    assert applied.ok is True
+    eeg_path, events_path = _write_duration_review_bids_run(
+        bids_root, long_duration=long_duration
+    )
+    _preview_intervals(
+        service, bids_root, [(eeg_path, events_path)], ("short_event", "long_event")
+    )
+    apply_reviewed(service)
     context = build_epoching_context(service.study.preprocessed_data_list)
     return context, CreateEpochCommand(
         t_min=context["suggested_t_min"],
@@ -129,14 +134,10 @@ def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
     tmp_path: Path,
 ) -> None:
     bids_root = tmp_path / "bids"
-    eeg_path, events_path = _write_duration_review_bids_run(bids_root)
-    service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as service:
         _context, command = _apply_duration_review_bids_run(
             service,
-            bids_root=bids_root,
-            eeg_path=eeg_path,
-            events_path=events_path,
+            bids_root,
         )
         challenged = service.execute(command)
 
@@ -146,20 +147,13 @@ def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
         assert requirement["code"] == "bids_duration_review"
         assert challenged.state.epoch.available is False
 
-        accepted = service.execute(
-            CreateEpochCommand(
-                t_min=command.t_min,
-                t_max=command.t_max,
-                event_ids=command.event_ids,
-                confirmation_receipt=requirement["receipt"],
-            )
+        accepted = execute_ok(
+            service,
+            replace(command, confirmation_receipt=requirement["receipt"]),
         )
 
-        assert accepted.ok is True
         assert accepted.state.epoch.available is True
         assert accepted.state.epoch.epoch_count == 2
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -176,51 +170,45 @@ def test_bids_duration_receipt_rejects_changed_epoch_scope(
     scope_change: dict[str, float | list[str]],
 ) -> None:
     bids_root = tmp_path / "bids"
-    eeg_path, events_path = _write_duration_review_bids_run(bids_root)
-    service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as service:
         _context, command = _apply_duration_review_bids_run(
             service,
-            bids_root=bids_root,
-            eeg_path=eeg_path,
-            events_path=events_path,
+            bids_root,
         )
         challenged = service.execute(command)
         requirement = challenged.diagnostics["confirmation_requirement"]
-        before = service.get_state()
-        loaded_before = list(service.study.loaded_data_list)
-        preprocessed_before = service.study.preprocessed_data_list
-        samples_before = [
-            item.get_mne().get_data().copy() for item in preprocessed_before
-        ]
-        rejected = service.execute(
+        _assert_stale_receipt(
+            service,
             replace(
-                command,
-                confirmation_receipt=requirement["receipt"],
-                **scope_change,
-            )
+                command, confirmation_receipt=requirement["receipt"], **scope_change
+            ),
         )
 
-        assert rejected.failed is True
-        assert rejected.error_type is ErrorType.CONFIRMATION_REQUIRED
-        refreshed = rejected.diagnostics["confirmation_requirement"]
-        assert refreshed["receipt"] != requirement["receipt"]
-        assert rejected.state.pipeline_stage == before.pipeline_stage
-        assert service.study.preprocessed_data_list is preprocessed_before
-        assert all(
-            current is original
-            for current, original in zip(
-                service.study.loaded_data_list, loaded_before, strict=True
-            )
+
+def _assert_stale_receipt(service, command):
+    before = service.get_state()
+    loaded_before = list(service.study.loaded_data_list)
+    preprocessed_before = service.study.preprocessed_data_list
+    samples_before = [item.get_mne().get_data().copy() for item in preprocessed_before]
+    rejected = service.execute(command)
+    assert rejected.failed is True
+    assert rejected.error_type is ErrorType.CONFIRMATION_REQUIRED
+    refreshed = rejected.diagnostics["confirmation_requirement"]
+    assert refreshed["receipt"] != command.confirmation_receipt
+    assert rejected.state.pipeline_stage == before.pipeline_stage
+    assert service.study.preprocessed_data_list is preprocessed_before
+    assert all(
+        current is original
+        for current, original in zip(
+            service.study.loaded_data_list, loaded_before, strict=True
         )
-        for item, samples in zip(
-            service.study.preprocessed_data_list, samples_before, strict=True
-        ):
-            np.testing.assert_array_equal(item.get_mne().get_data(), samples)
-        assert service.study.epoch_data is None
-        assert service.study.is_locked() is False
-    finally:
-        service.close()
+    )
+    for item, samples in zip(
+        service.study.preprocessed_data_list, samples_before, strict=True
+    ):
+        np.testing.assert_array_equal(item.get_mne().get_data(), samples)
+    assert service.study.epoch_data is None
+    assert service.study.is_locked() is False
 
 
 @pytest.mark.parametrize(
@@ -234,88 +222,35 @@ def test_bids_duration_receipt_is_bound_to_reimported_context(
     accepted: bool,
 ) -> None:
     bids_root = tmp_path / "bids"
-    eeg_path, events_path = _write_duration_review_bids_run(bids_root)
-    original_service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as original_service:
         original_context, command = _apply_duration_review_bids_run(
             original_service,
-            bids_root=bids_root,
-            eeg_path=eeg_path,
-            events_path=events_path,
+            bids_root,
         )
         original_requirement = original_service.execute(command).diagnostics[
             "confirmation_requirement"
         ]
-    finally:
-        original_service.close()
 
-    eeg_path, events_path = _write_duration_review_bids_run(
-        bids_root,
-        long_duration=long_duration,
-    )
-    reimported_service = ApplicationService()
-    try:
+    with closing(ApplicationService()) as reimported_service:
         reimported_context, _reimported_command = _apply_duration_review_bids_run(
-            reimported_service,
-            bids_root=bids_root,
-            eeg_path=eeg_path,
-            events_path=events_path,
+            reimported_service, bids_root, long_duration
         )
-        before = reimported_service.get_state()
-        loaded_before = list(reimported_service.study.loaded_data_list)
-        preprocessed_before = reimported_service.study.preprocessed_data_list
-        samples_before = [
-            item.get_mne().get_data().copy() for item in preprocessed_before
-        ]
-
-        result = reimported_service.execute(
-            CreateEpochCommand(
-                t_min=command.t_min,
-                t_max=command.t_max,
-                event_ids=command.event_ids,
-                confirmation_receipt=original_requirement["receipt"],
-            )
-        )
-
+        retry = replace(command, confirmation_receipt=original_requirement["receipt"])
         assert (
             reimported_context["confirmation_context_fingerprint"]
             == original_context["confirmation_context_fingerprint"]
         ) is accepted
         if accepted:
-            assert result.ok is True
+            result = execute_ok(reimported_service, retry)
             assert result.state.epoch.available is True
             assert result.state.epoch.epoch_count == 2
         else:
-            assert result.failed is True
-            assert result.error_type is ErrorType.CONFIRMATION_REQUIRED
-            refreshed = result.diagnostics["confirmation_requirement"]
-            assert refreshed["receipt"] != original_requirement["receipt"]
-            assert result.state.pipeline_stage == before.pipeline_stage
-            assert (
-                reimported_service.study.preprocessed_data_list is preprocessed_before
-            )
-            assert all(
-                current is original
-                for current, original in zip(
-                    reimported_service.study.loaded_data_list,
-                    loaded_before,
-                    strict=True,
-                )
-            )
-            for item, samples in zip(
-                reimported_service.study.preprocessed_data_list,
-                samples_before,
-                strict=True,
-            ):
-                np.testing.assert_array_equal(item.get_mne().get_data(), samples)
-            assert reimported_service.study.epoch_data is None
-            assert reimported_service.study.is_locked() is False
-    finally:
-        reimported_service.close()
+            _assert_stale_receipt(reimported_service, retry)
 
 
 def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
     tmp_path: Path,
+    request,
 ) -> None:
     bids_root = tmp_path / "bids"
     first_eeg, first_events = _write_exact_end_bids_run(
@@ -329,37 +264,13 @@ def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
         run_id="02",
     )
     service = ApplicationService()
+    request.addfinalizer(service.close)
 
-    scan_result = service.execute(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
+    _preview_intervals(
+        service, bids_root, [(first_eeg, first_events), (second_eeg, second_events)]
     )
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(first_eeg), str(second_eeg)],
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": class_value_decisions(
-                            {"early_event": "early_event", "late_event": "late_event"}
-                        ),
-                    }
-                    for events_path in (first_events, second_events)
-                },
-            }
-        )
-    )
-    validation_result = service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
+    apply_result = apply_reviewed(service)
 
-    assert scan_result.ok is True
-    assert preview_result.ok is True
-    assert validation_result.ok is True
-    assert apply_result.ok is True
     assert apply_result.state.epoch.exists is False
     preprocessed_before = tuple(service.study.preprocessed_data_list)
     assert [data.get_sfreq() for data in preprocessed_before] == [100.0, 256.0]
@@ -402,14 +313,14 @@ def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
     )
     assert all(data.is_raw() for data in service.study.preprocessed_data_list)
 
-    resample_result = service.execute(
+    resample_result = execute_ok(
+        service,
         PreprocessCommand(
             operation=PreprocessOperation.RESAMPLE,
             rate=100,
-        )
+        ),
     )
 
-    assert resample_result.ok is True
     assert resample_result.changed_state.preprocessed_changed is True
     assert [data.get_sfreq() for data in service.study.preprocessed_data_list] == [
         100.0,
@@ -423,15 +334,15 @@ def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
     assert ready_context.epoch_setup is not None
     assert ready_context.epoch_setup["requires_common_sampling_frequency"] is False
 
-    ready_epoch_result = service.execute(
+    ready_epoch_result = execute_ok(
+        service,
         CreateEpochCommand(
             t_min=0.0,
             t_max=0.4,
             event_ids=["early_event", "late_event"],
-        )
+        ),
     )
 
-    assert ready_epoch_result.ok is True
     assert ready_epoch_result.changed_state.epoch_changed is True
     assert ready_epoch_result.state.epoch.available is True
     assert ready_epoch_result.state.epoch.epoch_count == 4
@@ -449,45 +360,20 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
     tmp_path: Path,
     sfreq: float,
     expected_tmax: float,
+    request,
 ) -> None:
     bids_root = tmp_path / "bids"
     eeg_path, events_path = _write_exact_end_bids_run(bids_root, sfreq=sfreq)
     recipe_path = tmp_path / "exact-end-recipe.json"
     service = ApplicationService()
+    request.addfinalizer(service.close)
 
-    scan_result = service.execute(
-        ScanSourceCommand(source_path=str(bids_root), source_hint="bids")
-    )
-    preview_result = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": class_value_decisions(
-                            {"early_event": "early_event", "late_event": "late_event"}
-                        ),
-                    }
-                },
-            }
-        )
-    )
-    validation_result = service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-    recipe_result = service.execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
+    preview_result = _preview_intervals(service, bids_root, [(eeg_path, events_path)])
+    apply_reviewed(service)
+    recipe_result = execute_ok(
+        service, SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
 
-    assert scan_result.ok is True
-    assert preview_result.ok is True
-    assert validation_result.ok is True
-    assert apply_result.ok is True
-    assert recipe_result.ok is True
     assert (
         preview_result.diagnostics["preview"]["bids"]["event_validation"]["runs"][0][
             "placement"
@@ -502,15 +388,11 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
     )
 
     replay_service = ApplicationService()
-    reload_result = replay_service.execute(
-        ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
+    request.addfinalizer(replay_service.close)
+    execute_ok(
+        replay_service, ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
-    replay_validation = replay_service.execute(ValidateInterpretationCommand())
-    replay_apply = replay_service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert reload_result.ok is True
-    assert replay_validation.ok is True
-    assert replay_apply.ok is True
+    apply_reviewed(replay_service)
 
     preprocessed = replay_service.study.preprocessed_data_list
     runtime_hint = preprocessed[0].get_runtime_detail("data_interpretation_epoch_hint")
@@ -522,49 +404,29 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
     assert context["suggested_t_min"] == 0.0
     assert context["suggested_t_max"] == pytest.approx(expected_tmax)
 
-    epoch_result = replay_service.execute(
+    epoch_result = execute_ok(
+        replay_service,
         CreateEpochCommand(
             t_min=context["suggested_t_min"],
             t_max=context["suggested_t_max"],
             event_ids=["early_event", "late_event"],
-        )
+        ),
     )
 
-    assert epoch_result.ok is True
     assert epoch_result.state.epoch.available is True
     assert epoch_result.state.epoch.epoch_count == 2
 
 
 def test_bids_exact_end_manual_inclusive_tmax_is_not_silently_rewritten(
     tmp_path: Path,
+    request,
 ) -> None:
     bids_root = tmp_path / "bids"
     eeg_path, events_path = _write_exact_end_bids_run(bids_root)
     service = ApplicationService()
-    service.execute(ScanSourceCommand(source_path=str(bids_root), source_hint="bids"))
-    service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": class_value_decisions(
-                            {"early_event": "early_event", "late_event": "late_event"}
-                        ),
-                    }
-                },
-            }
-        )
-    )
-    service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert apply_result.ok is True
+    request.addfinalizer(service.close)
+    _preview_intervals(service, bids_root, [(eeg_path, events_path)])
+    apply_reviewed(service)
 
     epoch_result = service.execute(
         CreateEpochCommand(

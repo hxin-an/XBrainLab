@@ -11,7 +11,7 @@ from typing import Any
 import mne
 import numpy as np
 import pytest
-from PyQt6.QtCore import Qt, QThreadPool, QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -24,7 +24,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QWidget,
 )
-from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
 from scipy.io import loadmat, savemat
 
 from tests.integration.ui.data_import_wizard_harness import (
@@ -33,6 +32,7 @@ from tests.integration.ui.data_import_wizard_harness import (
     choose_eeg_source,
     confirm_dataset_resources,
     select_combo_data,
+    wait_for_import_publication,
 )
 from tests.integration.ui.modal_helpers import visible_modal_dialog
 from XBrainLab.backend.application import (
@@ -185,36 +185,15 @@ class _WizardDriver:
     ) -> bool:
         if len(self.dialogs) < expected_count:
             return False
-        if len(self.dialogs) != expected_count or modal is not self.dialogs[-1]:
-            self.fail("Mapping opened an unexpected review dialog.", modal)
-            return False
-        if modal.step_stack.currentIndex() != 4:
-            self.fail("Fresh review did not resume at Review and Import.", modal)
-            return False
-        if modal.decision != "safe" or modal.validation_decision.get("action_items"):
-            self.fail(
-                "Fresh review is not safe and action-free: "
-                f"decision={modal.decision!r}; actions="
-                f"{modal.validation_decision.get('action_items')!r}.",
-                modal,
-            )
-            return False
-        if not modal.apply_button.isVisibleTo(modal):
-            self.fail("Confirm and Import is not visible.", modal)
-            return False
-        if not modal.apply_button.isEnabled():
-            self.fail(
-                "Confirm and Import is disabled after visible review: "
-                f"facts={modal._submission_facts()!r}, "
-                "metadata="
-                f"{modal.file_tree.metadata_caption()!r}, "
-                "placement="
-                f"{modal._review_label_placement_text()!r}, "
-                "pairing="
-                f"{modal._loaded_label_pairing_result()!r}.",
-                modal,
-            )
-            return False
+        assert len(self.dialogs) == expected_count and modal is self.dialogs[-1]
+        assert modal.step_stack.currentIndex() == 4, (
+            "Fresh review did not resume at Review and Import."
+        )
+        assert modal.decision == "safe" and not modal.validation_decision.get(
+            "action_items"
+        ), modal.validation_decision
+        assert modal.apply_button.isVisibleTo(modal)
+        assert modal.apply_button.isEnabled(), modal._submission_facts()
         return True
 
     def start(self, advance: Callable[[DataInterpretationPreviewDialog], None]) -> None:
@@ -438,40 +417,6 @@ def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardD
 
     driver.start(advance)
     return driver
-
-
-def _wait_for_interpretation_publication(
-    qtbot: Any,
-    driver: Any,
-    runtime: Any,
-    *,
-    timeout: int,
-) -> None:
-    """Wait for publication and preserve UI state when a walkthrough stalls."""
-    try:
-        qtbot.waitUntil(
-            lambda: bool(driver.errors)
-            or runtime.get_view_publication().state.interpretation.has_applied_interpretation,
-            timeout=timeout,
-        )
-    except QtBotTimeoutError:
-        modal = visible_modal_dialog()
-        modal_name = type(modal).__name__ if modal is not None else "None"
-        step_index = (
-            modal.step_stack.currentIndex()
-            if isinstance(modal, DataInterpretationPreviewDialog)
-            else None
-        )
-        thread_pool = QThreadPool.globalInstance()
-        pytest.fail(
-            "Data Import walkthrough stalled before publication: "
-            f"driver_phase={driver.phase}, dialogs={len(getattr(driver, 'dialogs', []))}, "
-            f"trace={getattr(driver, 'trace', [])!r}, errors={driver.errors!r}, "
-            f"active_modal={modal_name}, step_index={step_index}, "
-            f"active_commands={application_command_registry().active_count()}, "
-            f"active_threads={thread_pool.activeThreadCount()}, "
-            f"max_threads={thread_pool.maxThreadCount()}."
-        )
 
 
 def _visible_label_source_titles(
@@ -707,20 +652,7 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
         assert panel.sidebar.import_btn.isVisibleTo(panel)
         assert panel.sidebar.import_btn.isEnabled()
         QTest.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-        _wait_for_interpretation_publication(
-            qtbot,
-            driver,
-            runtime,
-            timeout=60_000,
-        )
-        assert driver.errors == []
-        qtbot.waitUntil(
-            lambda: application_command_registry().active_count(panel) == 0,
-            timeout=10_000,
-        )
-        # Worker completion does not drain the separately queued publication renderer.
-        # Require the table to update naturally; a manual refresh would mask a defect.
-        qtbot.waitUntil(lambda: panel.table.rowCount() == 1, timeout=5_000)
+        wait_for_import_publication(qtbot, driver, runtime, panel, timeout=60000)
     finally:
         driver.timer.stop()
     assert driver.phase == 5
@@ -819,11 +751,8 @@ def test_multi_gdf_auto_detected_labels_import_without_blocked_dialog(
     driver.start()
     try:
         QTest.mouseClick(panel.sidebar.import_btn, Qt.MouseButton.LeftButton)
-        _wait_for_interpretation_publication(
-            qtbot,
-            driver,
-            runtime,
-            timeout=60_000,
+        wait_for_import_publication(
+            qtbot, driver, runtime, panel, timeout=60000, expected_rows=3
         )
     finally:
         driver.stop()

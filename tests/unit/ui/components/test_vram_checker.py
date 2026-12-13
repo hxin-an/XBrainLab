@@ -77,11 +77,6 @@ def local_runtime_snapshot():
 
 
 @pytest.fixture()
-def widget_checker(widget_main_window, local_runtime_snapshot):
-    return VRAMConflictChecker(widget_main_window, lambda: local_runtime_snapshot)
-
-
-@pytest.fixture()
 def acknowledge_warning(allow_real_modals):
     del allow_real_modals
 
@@ -102,16 +97,26 @@ def acknowledge_warning(allow_real_modals):
     return run
 
 
-def test_real_widgets_warn_for_initialized_local_mode_with_active_3d(
-    widget_main_window,
-    widget_checker,
-    acknowledge_warning,
+@pytest.mark.parametrize("entry", ["active", "switch_local", "switch_3d"])
+def test_active_local_3d_warns_on_either_entry(
+    widget_main_window, acknowledge_warning, local_runtime_snapshot, entry
 ):
-    widget_main_window.visualization_panel.tabs.setCurrentIndex(3)
-    assert not widget_main_window.visualization_panel.isHidden()
-    assert widget_main_window.stack.currentIndex() == 4
-
-    dialog = acknowledge_warning(widget_checker.check)
+    window = widget_main_window
+    window.visualization_panel.tabs.setCurrentIndex(0 if entry == "switch_3d" else 3)
+    assert not window.visualization_panel.isHidden()
+    assert window.stack.currentIndex() == 4
+    snapshot = local_runtime_snapshot
+    if entry == "switch_local":
+        snapshot = AssistantRuntimeSnapshot(
+            phase=AssistantRuntimePhase.READY, initialized=True, backend_mode="remote"
+        )
+    checker = VRAMConflictChecker(window, lambda: snapshot)
+    if entry == "switch_3d":
+        dialog = acknowledge_warning(lambda: checker.on_viz_tab_changed(3))
+    elif entry == "switch_local":
+        dialog = acknowledge_warning(lambda: checker.check(switching_to_local=True))
+    else:
+        dialog = acknowledge_warning(checker.check)
     assert dialog.windowTitle() == "GPU Memory Usage"
     assert dialog.message_label.text() == (
         "Using the local Assistant with 3D Plot may increase GPU memory use."
@@ -160,31 +165,6 @@ def test_real_widgets_skip_warning_outside_active_local_3d_conditions(
         panel_hidden or stack_index != 4
     )
     assert widget_main_window.stack.currentIndex() == stack_index
-
-
-def test_real_widgets_warn_when_switching_to_local_with_3d_visible(
-    widget_main_window,
-    acknowledge_warning,
-):
-    widget_main_window.visualization_panel.tabs.setCurrentIndex(3)
-    remote_snapshot = AssistantRuntimeSnapshot(
-        phase=AssistantRuntimePhase.READY,
-        initialized=True,
-        backend_mode="remote",
-    )
-    checker = VRAMConflictChecker(widget_main_window, lambda: remote_snapshot)
-
-    acknowledge_warning(lambda: checker.check(switching_to_local=True))
-
-
-def test_real_widgets_warn_when_switching_to_3d_with_local_mode(
-    widget_main_window,
-    widget_checker,
-    acknowledge_warning,
-):
-    widget_main_window.visualization_panel.tabs.setCurrentIndex(0)
-
-    acknowledge_warning(lambda: widget_checker.on_viz_tab_changed(3))
 
 
 def test_real_widgets_skip_warning_when_runtime_snapshot_is_unavailable(

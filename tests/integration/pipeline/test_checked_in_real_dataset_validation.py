@@ -11,7 +11,11 @@ import pytest
 
 from scripts.validation.training_evidence_fixture import verify_real_training_artifacts
 from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    bandpass_for_training,
+    execute_ok,
     import_recording_through_interpretation,
+    save_trial_split,
 )
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
@@ -26,7 +30,6 @@ from XBrainLab.backend.application import (
     PreviewInterpretationCommand,
     QueryStateCommand,
     ReviewInterpretationCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     TrainCommand,
     ValidateInterpretationCommand,
@@ -100,19 +103,18 @@ def test_real_gdf_internal_event_evidence_identifies_class_candidates(request):
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    scan = service.execute(
-        ScanSourceCommand(source_path=str(TEST_DATA_DIR), source_hint="folder")
+    execute_ok(
+        service, ScanSourceCommand(source_path=str(TEST_DATA_DIR), source_hint="folder")
     )
-    assert scan.ok is True
-    preview = service.execute(
+    preview = execute_ok(
+        service,
         PreviewInterpretationCommand(
             choices={
                 "selected_eeg_files": selected_files,
                 "label_carrier": "embedded_events",
             }
-        )
+        ),
     )
-    assert preview.ok is True
 
     evidence = preview.diagnostics["preview"]["internal_event_preview"]
     candidate_codes = [row["event_code"] for row in evidence["candidate_label_events"]]
@@ -136,7 +138,8 @@ def test_real_gdf_file_picker_scope_excludes_unselected_nested_formats(request):
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    review = service.execute(
+    review = execute_ok(
+        service,
         ReviewInterpretationCommand(
             source_path=str(TEST_DATA_DIR.resolve()),
             source_hint="file",
@@ -144,7 +147,6 @@ def test_real_gdf_file_picker_scope_excludes_unselected_nested_formats(request):
         ),
     )
 
-    assert review.ok is True
     scan = review.diagnostics["scan_result"]
     assert scan["source_kind"] == "file"
     assert scan["eeg_files"] == selected_files
@@ -163,10 +165,9 @@ def test_real_gdf_internal_labels_apply_the_same_artifact_policy(request):
     gdf_path = str(TEST_DATA_DIR / "A01T.gdf")
     service = ApplicationService()
     request.addfinalizer(service.close)
-    assert service.execute(
-        ScanSourceCommand(source_path=gdf_path, source_hint="file")
-    ).ok
-    assert service.execute(
+    execute_ok(service, ScanSourceCommand(source_path=gdf_path, source_hint="file"))
+    execute_ok(
+        service,
         PreviewInterpretationCommand(
             choices={
                 "selected_eeg_files": [gdf_path],
@@ -178,27 +179,38 @@ def test_real_gdf_internal_labels_apply_the_same_artifact_policy(request):
                     "772": "tongue",
                 },
             }
-        )
-    ).ok
-    assert service.execute(ValidateInterpretationCommand()).ok
-    assert service.execute(ApplyInterpretationCommand(confirmed=True)).ok
-    assert service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        )
-    ).ok
-    epoch_result = service.execute(
+        ),
+    )
+    apply_reviewed(service)
+    bandpass_for_training(service)
+    epoch_result = execute_ok(
+        service,
         CreateEpochCommand(
             -0.2,
             1.0,
             event_ids=["769", "770", "771", "772"],
-        )
+        ),
     )
 
-    assert epoch_result.ok
     assert epoch_result.state.epoch.epoch_count == 273
+
+
+def _sequence_choices(gdf_path, label_path, targets, class_map=None):
+    if class_map is None:
+        class_map = {name: name for name in EXPECTED_LABEL_EVENT_ID}
+    return {
+        "selected_eeg_files": [gdf_path],
+        "label_carrier_choices": {
+            label_path: {
+                "label_field": "classlabel",
+                "target_event_codes": targets,
+                "placement_method": "eeg_event",
+                "time_model": "trial_order",
+                "granularity": "trial",
+                "value_decisions": class_value_decisions(class_map),
+            }
+        },
+    }
 
 
 def _build_reviewed_label_service(
@@ -212,36 +224,18 @@ def _build_reviewed_label_service(
 
     service = ApplicationService()
     request.addfinalizer(service.close)
-    choices = {
-        "selected_eeg_files": [gdf_path],
-        "label_carrier_choices": {
-            label_path: {
-                "label_field": "classlabel",
-                "target_event_codes": ["769", "770", "771", "772"],
-                "placement_method": "eeg_event",
-                "time_model": "trial_order",
-                "granularity": "trial",
-                "value_decisions": class_value_decisions(
-                    {event_name: event_name for event_name in EXPECTED_LABEL_EVENT_ID}
-                ),
-            }
-        },
-    }
-    scan_result = service.execute(
+    choices = _sequence_choices(gdf_path, label_path, ["769", "770", "771", "772"])
+    execute_ok(
+        service,
         ScanSourceCommand(
             source_path=gdf_path,
             source_hint="file",
             label_sources=[label_path],
-        )
+        ),
     )
-    preview_result = service.execute(PreviewInterpretationCommand(choices=choices))
-    validation_result = service.execute(ValidateInterpretationCommand())
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
+    execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    apply_result = apply_reviewed(service)
 
-    assert scan_result.ok is True
-    assert preview_result.ok is True
-    assert validation_result.ok is True
-    assert apply_result.ok is True
     assert apply_result.diagnostics["label_apply"]["mode"] == "sequence"
     return service
 
@@ -263,38 +257,20 @@ def test_checked_in_sequence_labels_fail_without_reviewed_target_events(
     gdf_path, label_path = _checked_in_fixture_pair("A01T")
     service = ApplicationService()
     request.addfinalizer(service.close)
-    assert import_recording_through_interpretation(service, gdf_path).ok
+    import_recording_through_interpretation(service, gdf_path)
     original_raw = service.dataset.get_loaded_data_list()[0]
     original_events, original_event_id = original_raw.get_event_list()
     original_events = original_events.copy()
-    assert service.execute(
-        ScanSourceCommand(source_path=gdf_path, label_sources=[label_path])
-    ).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [gdf_path],
-                "label_carrier_choices": {
-                    label_path: {
-                        "label_field": "classlabel",
-                        "target_event_codes": selected_event_names,
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": class_value_decisions(
-                            {
-                                event_name: event_name
-                                for event_name in EXPECTED_LABEL_EVENT_ID
-                            }
-                        ),
-                    },
-                },
-            }
-        )
+    execute_ok(
+        service, ScanSourceCommand(source_path=gdf_path, label_sources=[label_path])
     )
-    assert preview.ok
-    validation = service.execute(ValidateInterpretationCommand())
-    assert validation.ok
+    execute_ok(
+        service,
+        PreviewInterpretationCommand(
+            choices=_sequence_choices(gdf_path, label_path, selected_event_names)
+        ),
+    )
+    execute_ok(service, ValidateInterpretationCommand())
     attached = service.execute(ApplyInterpretationCommand(confirmed=True))
     assert attached.failed is True
     assert expected_message in attached.message
@@ -315,7 +291,7 @@ def test_checked_in_sequence_labels_preserve_reviewed_cue_sample_positions(
     gdf_path, _label_path = _checked_in_fixture_pair("A01T")
     service = ApplicationService()
     request.addfinalizer(service.close)
-    assert import_recording_through_interpretation(service, gdf_path).ok
+    import_recording_through_interpretation(service, gdf_path)
 
     raw = service.dataset.get_loaded_data_list()[0]
     original_events, original_event_id = raw.get_event_list()
@@ -341,86 +317,57 @@ def _query_epoch_setup(service: ApplicationService) -> dict[str, object]:
 
 
 def _save_trial_split_specification(service: ApplicationService, stem: str):
-    assert (
-        service.execute(
-            PreprocessCommand(
-                operation=PreprocessOperation.BANDPASS,
-                low_freq=4,
-                high_freq=38,
-            ),
-        ).ok
-        is True
+    bandpass_for_training(service)
+    execute_ok(
+        service,
+        PreprocessCommand(
+            operation=PreprocessOperation.NORMALIZE,
+            method="z score",
+        ),
     )
-    assert (
-        service.execute(
-            PreprocessCommand(
-                operation=PreprocessOperation.NORMALIZE,
-                method="z score",
-            ),
-        ).ok
-        is True
+    epoch_result = execute_ok(
+        service, CreateEpochCommand(0, 4, event_ids=["1", "2", "3", "4"])
     )
-    epoch_result = service.execute(
-        CreateEpochCommand(0, 4, event_ids=["1", "2", "3", "4"]),
-    )
-    assert epoch_result.ok is True
     assert epoch_result.state.epoch.epoch_count == EXPECTED_EPOCH_COUNTS[stem]
     assert epoch_result.state.epoch.n_channels == 25
     assert epoch_result.state.epoch.n_times == 1001
     assert epoch_result.state.epoch.event_ids == EXPECTED_EPOCH_EVENT_IDS
-    dataset_result = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        ),
-    )
-    assert dataset_result.ok is True
+    dataset_result = save_trial_split(service)
     assert dataset_result.diagnostics["materialized"] is False
     assert dataset_result.state.dataset.available is False
     assert dataset_result.state.dataset.count == 0
     assert dataset_result.state.dataset.split_spec_saved is True
     assert dataset_result.state.dataset.split_materialized is False
     assert dataset_result.state.dataset.active_split_summary == {}
-    return dataset_result
 
 
 def _configure_training(service: ApplicationService, output_dir: Path) -> None:
-    assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok is True
-    assert (
-        service.execute(
-            ConfigureTrainingCommand(
-                output_dir=str(output_dir),
-                device="cpu",
-                epoch=1,
-                batch_size=16,
-                learning_rate=0.001,
-                save_checkpoints_every=1,
-                evaluation_option="val_acc",
-            ),
-        ).ok
-        is True
+    execute_ok(service, ConfigureTrainingCommand(model_name="EEGNet"))
+    execute_ok(
+        service,
+        ConfigureTrainingCommand(
+            output_dir=str(output_dir),
+            device="cpu",
+            epoch=1,
+            batch_size=16,
+            learning_rate=0.001,
+            save_checkpoints_every=1,
+            evaluation_option="val_acc",
+        ),
     )
     assert service.get_capabilities().get(CommandName.TRAIN).available is True
 
 
 def _configure_and_train(service: ApplicationService, output_dir: Path):
     _configure_training(service, output_dir)
-    train_result = service.execute(
-        TrainCommand(confirmed=True, interactive=False),
-    )
-    assert train_result.ok is True
+    train_result = execute_ok(service, TrainCommand(confirmed=True, interactive=False))
     assert train_result.diagnostics["split_preparation"]["materialized"] is True
     assert train_result.diagnostics["split_preparation"]["split_audit"]["ok"] is True
     assert train_result.state.dataset.split_materialized is True
     assert train_result.state.training.plan_count == 1
     assert train_result.state.training.run_count == 1
     assert train_result.state.training.finished_run_count == 1
-    history = service.execute(
-        QueryStateCommand(query="training_history"),
-    )
-    assert history.ok is True
+    history = execute_ok(service, QueryStateCommand(query="training_history"))
     assert history.diagnostics["row_count"] == 1
     verify_real_training_artifacts(output_dir)
     return history.diagnostics["rows"][0]
@@ -435,8 +382,8 @@ def _wait_for_training_stop(service: ApplicationService, timeout: float = 5.0) -
 
 
 @pytest.mark.parametrize("stem", CHECKED_IN_GDF_STEMS)
-def test_checked_in_reviewed_labels_save_split_specification(stem, request):
-    """Each checked-in GDF+MAT pair should accept a deferred split specification."""
+def test_checked_in_reviewed_label_training_smoke(stem, tmp_path, request):
+    """Each GDF+MAT pair must defer the split until a real one-epoch run."""
     service = _build_reviewed_label_service(stem, request)
 
     epoch_setup = _query_epoch_setup(service)
@@ -444,19 +391,7 @@ def test_checked_in_reviewed_labels_save_split_specification(stem, request):
         {"name": event_name, "count": 72} for event_name in EXPECTED_LABEL_EVENT_ID
     ]
 
-    dataset_result = _save_trial_split_specification(service, stem)
-
-    assert dataset_result.state.dataset.available is False
-    assert dataset_result.state.dataset.count == 0
-    assert dataset_result.state.dataset.split_spec_saved is True
-
-
-@pytest.mark.parametrize("stem", CHECKED_IN_GDF_STEMS)
-def test_checked_in_reviewed_label_training_smoke(stem, tmp_path, request):
-    """Each checked-in GDF+MAT pair should support a one-epoch training smoke."""
-    service = _build_reviewed_label_service(stem, request)
     _save_trial_split_specification(service, stem)
-
     history_row = _configure_and_train(service, tmp_path / "test-real-output")
     train_metrics = history_row["metrics"]["train"]
     state = service.get_state()
@@ -472,74 +407,43 @@ def test_real_gdf_mat_data_interpretation_product_workflow(tmp_path, request):
     gdf_path, label_path = _checked_in_fixture_pair("A01T")
     service = ApplicationService()
     request.addfinalizer(service.close)
-    choices = {
-        "selected_eeg_files": [gdf_path],
-        "label_carrier_choices": {
-            label_path: {
-                "label_field": "classlabel",
-                "target_event_codes": ["769", "770", "771", "772"],
-                "placement_method": "eeg_event",
-                "time_model": "trial_order",
-                "granularity": "trial",
-                "value_decisions": class_value_decisions(
-                    {
-                        "1": "left hand",
-                        "2": "right hand",
-                        "3": "feet",
-                        "4": "tongue",
-                    }
-                ),
-            }
-        },
-    }
-
-    assert service.execute(
+    choices = _sequence_choices(
+        gdf_path,
+        label_path,
+        ["769", "770", "771", "772"],
+        {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"},
+    )
+    execute_ok(
+        service,
         ScanSourceCommand(
             source_path=gdf_path,
             source_hint="file",
             label_sources=[label_path],
-        )
-    ).ok
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    assert preview.ok
+        ),
+    )
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
     placement = preview.diagnostics["preview"]["label_carrier_preview"][0][
         "placement_review"
     ]
     assert placement["status"] == "ready"
     assert placement["matched"] == 288
-    assert service.execute(ValidateInterpretationCommand()).ok
-    apply_result = service.execute(ApplyInterpretationCommand(confirmed=True))
-    assert apply_result.ok
+    apply_result = apply_reviewed(service)
     assert apply_result.diagnostics["label_apply"]["mode"] == "sequence"
 
-    assert service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        )
-    ).ok
-    epoch_result = service.execute(
+    bandpass_for_training(service)
+    epoch_result = execute_ok(
+        service,
         CreateEpochCommand(
             -0.2,
             1.0,
             event_ids=["left hand", "right hand", "feet", "tongue"],
-        )
+        ),
     )
-    assert epoch_result.ok
     assert epoch_result.state.epoch.epoch_count == 273
-    assert service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    ).ok
+    save_trial_split(service)
     _configure_and_train(service, tmp_path / "product-workflow-output")
 
-    evaluation = service.execute(EvaluateCommand())
-    assert evaluation.ok
+    evaluation = execute_ok(service, EvaluateCommand())
     assert evaluation.diagnostics["available"] is True
     assert evaluation.diagnostics["plan_count"] == 1
     assert evaluation.diagnostics["finished_run_count"] == 1
@@ -556,15 +460,13 @@ def test_cuda_oom_job_failure_is_visible_and_training_can_restart(
         raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
 
     monkeypatch.setattr(TrainingPlanHolder, "train_one_repeat", raise_oom)
-    start = service.execute(TrainCommand(confirmed=True, interactive=True))
-    assert start.ok
+    start = execute_ok(service, TrainCommand(confirmed=True, interactive=True))
     assert start.diagnostics["split_preparation"]["materialized"] is True
     assert start.state.dataset.split_materialized is True
     assert start.state.dataset.active_split_summary == EXPECTED_SPLIT_SUMMARIES["A01T"]
     _wait_for_training_stop(service)
 
-    history = service.execute(QueryStateCommand(query="training_history"))
-    assert history.ok
+    history = execute_ok(service, QueryStateCommand(query="training_history"))
     assert history.diagnostics["rows"][0]["status"] == "Failed"
     terminal_outcome = service.get_state().training.terminal_outcome
     assert terminal_outcome.state is TrainingOutcomeState.FAILED
@@ -572,10 +474,9 @@ def test_cuda_oom_job_failure_is_visible_and_training_can_restart(
     assert "CUDA out of memory during training" in terminal_outcome.detail
 
     monkeypatch.undo()
-    retry = service.execute(
-        TrainCommand(confirmed=True, interactive=False, append=False)
+    retry = execute_ok(
+        service, TrainCommand(confirmed=True, interactive=False, append=False)
     )
-    assert retry.ok
     assert retry.diagnostics["split_preparation"]["cache_reused"] is True
     assert retry.state.training.finished_run_count == 1
     verify_real_training_artifacts(tmp_path / "oom-recovery-output")

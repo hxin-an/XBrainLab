@@ -114,15 +114,28 @@ def test_interaction_completion_event_redacts_private_exception_context() -> Non
     assert ".edf" in event.message
 
 
+def _start_command(
+    session,
+    *,
+    command=None,
+    context=None,
+    on_result=lambda _result: None,
+    on_error=None,
+):
+    callbacks = session.prepare_command(
+        context=object() if context is None else context,
+        result_command_name=command,
+        on_result=on_result,
+        on_error=on_error,
+    )
+    callbacks.mark_started(True)
+    return callbacks
+
+
 def test_async_command_callback_emits_one_correlated_terminal_completion() -> None:
     on_result = MagicMock(return_value=None)
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=on_result,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session, on_result=on_result)
 
     callbacks.on_result(_result())
 
@@ -136,12 +149,9 @@ def test_async_command_callback_emits_one_correlated_terminal_completion() -> No
 
 def test_async_callback_exception_fails_session_deterministically() -> None:
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=MagicMock(side_effect=RuntimeError("callback exploded")),
-        on_error=None,
+    callbacks = _start_command(
+        session, on_result=MagicMock(side_effect=RuntimeError("callback exploded"))
     )
-    callbacks.mark_started(True)
 
     callbacks.on_result(_result())
 
@@ -153,12 +163,7 @@ def test_async_callback_exception_fails_session_deterministically() -> None:
 
 def test_failed_command_result_reports_correlated_failure() -> None:
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=lambda _result: None,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session)
 
     callbacks.on_result(_result(failed=True))
 
@@ -172,23 +177,17 @@ def test_confirmation_retry_defers_terminal_until_successor_command_completes() 
     session, terminal = _completion_session("request-retry", "scan_source")
 
     def _schedule_retry(_result: CommandResult) -> InteractionOutcome:
-        callbacks = session.prepare_command(
-            context=object(),
-            result_command_name="apply_interpretation",
+        callbacks = _start_command(
+            session,
+            command="apply_interpretation",
             on_result=lambda _result: InteractionOutcome.completed("Data imported."),
-            on_error=None,
         )
-        callbacks.mark_started(True)
         retry_callbacks.append(callbacks)
         return InteractionOutcome.accepted("Confirmed retry scheduled.")
 
-    initial_callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="review_interpretation",
-        on_result=_schedule_retry,
-        on_error=None,
+    initial_callbacks = _start_command(
+        session, command="review_interpretation", on_result=_schedule_retry
     )
-    initial_callbacks.mark_started(True)
 
     initial_callbacks.on_result(_named_result("review_interpretation", failed=True))
 
@@ -207,13 +206,9 @@ def test_rejected_confirmation_reports_cancelled_and_ignores_late_result() -> No
         return_value=InteractionOutcome.cancelled("Import confirmation declined.")
     )
     session, terminal = _completion_session("request-cancel", "scan_source")
-    callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="review_interpretation",
-        on_result=on_result,
-        on_error=None,
+    callbacks = _start_command(
+        session, command="review_interpretation", on_result=on_result
     )
-    callbacks.mark_started(True)
 
     callbacks.on_result(_named_result("review_interpretation", failed=True))
     callbacks.on_result(_named_result("review_interpretation"))
@@ -225,11 +220,8 @@ def test_rejected_confirmation_reports_cancelled_and_ignores_late_result() -> No
 
 
 def _pending_retry(request_id: str):
-    terminal: list[InteractionCompletionEvent] = []
+    session, terminal = _completion_session(request_id, "scan_source")
     leases = []
-    session = InteractionCompletionSession(
-        request_id=request_id, command_name="scan_source", on_terminal=terminal.append
-    )
 
     def reserve(_result: CommandResult) -> InteractionOutcome:
         lease = reserve_interaction_continuation()
@@ -237,13 +229,9 @@ def _pending_retry(request_id: str):
         leases.append(lease)
         return InteractionOutcome.accepted("Confirmed retry queued.")
 
-    callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="apply_interpretation",
-        on_result=reserve,
-        on_error=None,
+    callbacks = _start_command(
+        session, command="apply_interpretation", on_result=reserve
     )
-    callbacks.mark_started(True)
     callbacks.on_result(_named_result("apply_interpretation", failed=True))
     (lease,) = leases
     return session, terminal, lease
@@ -258,13 +246,11 @@ def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> Non
 
     def _start_retry() -> InteractionOutcome:
         assert current_interaction_completion() is session
-        callbacks = session.prepare_command(
-            context=object(),
-            result_command_name="apply_interpretation",
+        callbacks = _start_command(
+            session,
+            command="apply_interpretation",
             on_result=lambda _result: InteractionOutcome.completed("Data imported."),
-            on_error=None,
         )
-        callbacks.mark_started(True)
         retry_callbacks.append(callbacks)
         return InteractionOutcome.accepted("Confirmed retry started.")
 
@@ -301,12 +287,9 @@ def test_reopened_review_can_pass_ownership_to_deferred_dialog_close() -> None:
 
 def test_retry_cannot_claim_an_unrelated_pending_continuation() -> None:
     session, terminal, retry = _pending_retry("unrelated-retry")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=lambda _result: InteractionOutcome.completed(),
-        on_error=None,
+    callbacks = _start_command(
+        session, on_result=lambda _result: InteractionOutcome.completed()
     )
-    callbacks.mark_started(True)
     unrelated = session.reserve_continuation()
     assert unrelated is not None
     assert not retry.start(lambda: InteractionOutcome.accepted("No actual follow-up"))
@@ -318,13 +301,11 @@ def test_retry_that_completes_during_lease_start_still_settles_once() -> None:
     session, terminal, lease = _pending_retry("request-immediate")
 
     def _start_and_finish_retry() -> InteractionOutcome:
-        callbacks = session.prepare_command(
-            context=object(),
-            result_command_name="apply_interpretation",
+        callbacks = _start_command(
+            session,
+            command="apply_interpretation",
             on_result=lambda _result: InteractionOutcome.completed("Data imported."),
-            on_error=None,
         )
-        callbacks.mark_started(True)
         callbacks.on_result(_named_result("apply_interpretation"))
         return InteractionOutcome.accepted("Confirmed retry started.")
 
@@ -381,15 +362,13 @@ def test_cancelled_session_invalidates_pending_retry_lease() -> None:
 
 def test_callback_claiming_follow_up_without_owner_fails_session() -> None:
     session, terminal = _completion_session("request-no-successor", "scan_source")
-    callbacks = session.prepare_command(
-        context=object(),
-        result_command_name="review_interpretation",
+    callbacks = _start_command(
+        session,
+        command="review_interpretation",
         on_result=lambda _result: InteractionOutcome.accepted(
             "Retry was reported but not started."
         ),
-        on_error=None,
     )
-    callbacks.mark_started(True)
 
     callbacks.on_result(_named_result("review_interpretation", failed=True))
 
@@ -413,12 +392,7 @@ def test_continuation_cannot_be_reserved_without_an_active_command() -> None:
 def test_mismatched_command_result_fails_session_once_and_ignores_late_result() -> None:
     on_result = MagicMock(return_value=None)
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=on_result,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session, on_result=on_result)
     mismatched = CommandResult.success_result(
         command_name="configure_dataset_split",
         message="Wrong command completed.",
@@ -443,12 +417,7 @@ def test_mismatched_command_result_fails_session_once_and_ignores_late_result() 
 
 def test_finished_without_result_or_error_fails_session_once() -> None:
     session, terminal = _completion_session("request-finished-only", "create_epoch")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=lambda _result: None,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session)
 
     callbacks.on_finished()
     callbacks.on_finished()
@@ -467,12 +436,7 @@ def test_finished_after_result_or_error_does_not_repeat_terminal_callback(
     session, terminal = _completion_session(
         f"request-{terminal_signal}", "create_epoch"
     )
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=lambda _result: None,
-        on_error=lambda _error: None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session, on_error=lambda _error: None)
 
     if terminal_signal == "result":
         callbacks.on_result(_result())
@@ -493,12 +457,7 @@ def test_finished_after_result_or_error_does_not_repeat_terminal_callback(
 def test_cancelled_session_reports_once_and_rejects_late_command_result() -> None:
     on_result = MagicMock()
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = session.prepare_command(
-        context=object(),
-        on_result=on_result,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session, on_result=on_result)
 
     session.cancel("The pending settings command was cancelled.")
     callbacks.on_result(_result())
@@ -513,12 +472,7 @@ def test_deleted_async_context_fails_pending_session(qtbot) -> None:
     owner = QWidget()
     qtbot.addWidget(owner)
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = session.prepare_command(
-        context=owner,
-        on_result=lambda _result: None,
-        on_error=None,
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(session, context=owner)
 
     owner.deleteLater()
     qtbot.waitUntil(lambda: bool(terminal))
@@ -540,12 +494,11 @@ def test_shared_surface_releases_settled_sessions_before_deferred_deletion(qtbot
             command_name="create_epoch",
             on_terminal=observed.append,
         )
-        callbacks = session.prepare_command(
+        callbacks = _start_command(
+            session,
             context=surface,
             on_result=lambda _: InteractionOutcome.completed("done"),
-            on_error=None,
         )
-        callbacks.mark_started(True)
         if index % 2:
             session.cancel("cancelled")
         else:
@@ -558,10 +511,7 @@ def test_shared_surface_releases_settled_sessions_before_deferred_deletion(qtbot
 
     pending, terminal = _completion_session("pending", "create_epoch")
     delivered = MagicMock()
-    callbacks = pending.prepare_command(
-        context=surface, on_result=delivered, on_error=None
-    )
-    callbacks.mark_started(True)
+    callbacks = _start_command(pending, context=surface, on_result=delivered)
     parent.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     pending.cancel("late cancel")

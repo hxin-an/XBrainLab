@@ -78,14 +78,9 @@ def test_smart_parser_regex_controls_are_readable_after_native_layout(
         dialog.regex_preset_combo.width()
         >= dialog.regex_preset_combo.sizeHint().width()
     )
-    assert dialog.regex_sub_idx.width() >= dialog.regex_sub_idx.sizeHint().width()
-    assert dialog.regex_sess_idx.width() >= dialog.regex_sess_idx.sizeHint().width()
-    assert (
-        dialog.regex_sub_idx.maximumWidth() >= dialog.regex_sub_idx.sizeHint().width()
-    )
-    assert (
-        dialog.regex_sess_idx.maximumWidth() >= dialog.regex_sess_idx.sizeHint().width()
-    )
+    for group in (dialog.regex_sub_idx, dialog.regex_sess_idx):
+        assert group.width() >= group.sizeHint().width()
+        assert group.maximumWidth() >= group.sizeHint().width()
     assert isinstance(dialog.settings_stack.currentWidget().layout(), QGridLayout)
     labels = dialog.settings_stack.currentWidget().findChildren(
         QLabel,
@@ -94,14 +89,17 @@ def test_smart_parser_regex_controls_are_readable_after_native_layout(
     assert [label.text() for label in labels] == ["Preset", "Pattern", "Groups"]
 
 
-def test_smart_parser_method_radios_use_equal_columns(dialog):
-    radios = [
+def _method_radios(dialog):
+    return [
         dialog.radio_split,
         dialog.radio_regex,
         dialog.radio_fixed,
         dialog.radio_folder,
     ]
 
+
+def test_smart_parser_method_radios_use_equal_columns(dialog):
+    radios = _method_radios(dialog)
     assert len({radio.minimumWidth() for radio in radios}) == 1
     assert all(radio.minimumWidth() >= radio.sizeHint().width() for radio in radios)
     assert all(radio.maximumWidth() > radio.minimumWidth() for radio in radios)
@@ -122,12 +120,7 @@ def test_smart_parser_method_labels_do_not_overlap_with_large_ui_font(
         parser.show()
         qapp.processEvents()
 
-        radios = [
-            parser.radio_split,
-            parser.radio_regex,
-            parser.radio_fixed,
-            parser.radio_folder,
-        ]
+        radios = _method_radios(parser)
         compact_controls = [
             parser.split_sep_combo,
             parser.split_sub_idx,

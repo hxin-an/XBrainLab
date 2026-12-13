@@ -39,6 +39,27 @@ def _split_config() -> DataSplittingConfig:
     )
 
 
+def _trial_window(qtbot, specification, *, validation=False, cross_validation=False):
+    config = DataSplittingConfig(
+        TrainingType.FULL,
+        cross_validation,
+        [DataSplitter(ValSplitByType.TRIAL)] if validation else [],
+        [DataSplitter(SplitByType.TRIAL)],
+    )
+    window = DataSplittingPreviewDialog(
+        None,
+        "Test Window",
+        config=config,
+        initial_specification=specification,
+        **dialog_context_kwargs(),
+    )
+    qtbot.addWidget(window)
+    if window.preview_worker is not None:
+        window.preview_worker.join(timeout=1)
+        assert window.preview_worker.is_alive() is False
+    return window
+
+
 def _window(qtbot) -> DataSplittingPreviewDialog:
     window = DataSplittingPreviewDialog(
         None,
@@ -182,22 +203,7 @@ def test_step_two_rehydrates_saved_test_unit_and_value(
             ],
         }
     )
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        initial_specification=specification,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
+    window = _trial_window(qtbot, specification)
 
     unit_combo, entry = window.test_widgets[0]
     assert unit_combo.currentText() == split_unit.value
@@ -235,22 +241,7 @@ def test_step_two_rehydrates_saved_validation_unit_value_and_payload(
             ],
         }
     )
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        initial_specification=specification,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
+    window = _trial_window(qtbot, specification, validation=True)
 
     unit_combo, entry = window.val_widgets[0]
     assert unit_combo.currentText() == split_unit.value
@@ -271,21 +262,9 @@ def test_step_two_projects_split_units_from_backend_context(
     expected_test_units,
     expected_validation_units,
 ) -> None:
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=cross_validation,
-        val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
+    window = _trial_window(
+        qtbot, None, validation=True, cross_validation=cross_validation
     )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
 
     val_combo, _val_entry = window.val_widgets[0]
     test_combo, _test_entry = window.test_widgets[0]
@@ -380,23 +359,7 @@ def test_preview_receipt_is_invalidated_when_a_split_control_changes(qtbot) -> N
             ],
         }
     )
-    config = DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=False,
-        val_splitter_list=[],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-    window = DataSplittingPreviewDialog(
-        None,
-        "Test Window",
-        config=config,
-        initial_specification=specification,
-        **dialog_context_kwargs(preview_provider=successful_preview),
-    )
-    qtbot.addWidget(window)
-    if window.preview_worker is not None:
-        window.preview_worker.join(timeout=1)
-        assert window.preview_worker.is_alive() is False
+    window = _trial_window(qtbot, specification)
 
     receipt = window.get_preview_receipt()
     assert receipt is not None

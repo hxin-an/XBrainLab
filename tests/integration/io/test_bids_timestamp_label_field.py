@@ -7,12 +7,18 @@ generic flash codes reused by more than one reviewed ``trial_id`` class.
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import mne
 import numpy as np
 import pytest
 
+from tests.integration.data_interpretation_support import (
+    apply_reviewed,
+    execute_ok,
+    preview_bids,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -134,20 +140,13 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
         '{"RecordingType": "continuous"}', encoding="utf-8"
     )
     recipe = tmp_path / "trial-id-recipe.json"
-    writer = ApplicationService()
-    try:
-        assert writer.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = writer.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        )
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as writer:
+        preview = preview_bids(writer, root, _choices(eeg, events))
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
             0
         ]
         assert reviewed["event_code_class_map"] == {}
-        assert writer.execute(ValidateInterpretationCommand()).ok
-        applied = writer.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
+        apply_reviewed(writer)
         assert _class_event_samples(writer) == {"Target 0": [100], "Target 1": [300]}
         annotations = {
             str(description).removeprefix("Comment/")
@@ -161,21 +160,14 @@ def test_bids_timestamp_label_field_allows_generic_value_codes_and_replays_recip
             "Target 0",
             "Target 1",
         }
-        assert writer.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
+        execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
         identity = json.loads(recipe.read_text(encoding="utf-8"))["content_identity"]
         assert "bids_eeg_json" in {item["role"] for item in identity["files"]}
-    finally:
-        writer.close()
 
-    replay = ApplicationService()
-    try:
-        assert replay.execute(ReloadInterpretationRecipeCommand(str(recipe))).ok
-        assert replay.execute(ValidateInterpretationCommand()).ok
-        reapplied = replay.execute(ApplyInterpretationCommand(confirmed=True))
-        assert reapplied.ok, reapplied.message
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+        apply_reviewed(replay)
         assert _class_event_samples(replay) == {"Target 0": [100], "Target 1": [300]}
-    finally:
-        replay.close()
 
 
 def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
@@ -186,11 +178,8 @@ def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
     carrier = choices["label_carrier_choices"][str(events)]
     carrier["placement_method"] = "event_code"
     carrier["anchor"] = "value"
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, choices)
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
             0
         ]
@@ -198,13 +187,10 @@ def test_bids_event_code_placement_still_rejects_generic_value_code_collisions(
             issue["code"] == "event_code_has_multiple_classes"
             for issue in reviewed["issues"]
         )
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok
+        execute_ok(service, ValidateInterpretationCommand())
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert not applied.ok
         assert "multiple classes" in applied.message
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -231,28 +217,16 @@ def test_bids_sample_index_choices_survive_fresh_recipe_replay(
         sample_index_origin=origin,
     )
     recipe = tmp_path / "sample-index-recipe.json"
-    writer = ApplicationService()
-    try:
-        assert writer.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert writer.execute(PreviewInterpretationCommand(choices=choices)).ok
-        assert writer.execute(ValidateInterpretationCommand()).ok
-        applied = writer.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
+    with closing(ApplicationService()) as writer:
+        preview_bids(writer, root, choices)
+        apply_reviewed(writer)
         assert _class_event_samples(writer) == {"Target 0": [100], "Target 1": [300]}
-        assert writer.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
-    finally:
-        writer.close()
+        execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
 
-    replay = ApplicationService()
-    try:
-        reloaded = replay.execute(ReloadInterpretationRecipeCommand(str(recipe)))
-        assert reloaded.ok, reloaded.message
-        assert replay.execute(ValidateInterpretationCommand()).ok
-        reapplied = replay.execute(ApplyInterpretationCommand(confirmed=True))
-        assert reapplied.ok, reapplied.message
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+        apply_reviewed(replay)
         assert _class_event_samples(replay) == {"Target 0": [100], "Target 1": [300]}
-    finally:
-        replay.close()
 
 
 def test_shared_bids_sample_indexes_are_converted_for_each_recording(
@@ -285,8 +259,7 @@ def test_shared_bids_sample_indexes_are_converted_for_each_recording(
     )
     recipe = tmp_path / "shared-sample-recipe.json"
     for replay in (False, True):
-        service = ApplicationService()
-        try:
+        with closing(ApplicationService()) as service:
             if replay:
                 result = service.execute(ReloadInterpretationRecipeCommand(str(recipe)))
             else:
@@ -295,9 +268,7 @@ def test_shared_bids_sample_indexes_are_converted_for_each_recording(
                 ).ok
                 result = service.execute(PreviewInterpretationCommand(choices=choices))
             assert result.ok, result.message
-            assert service.execute(ValidateInterpretationCommand()).ok
-            applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-            assert applied.ok, applied.message
+            apply_reviewed(service)
             assert len(service.study.loaded_data_list) == 2
             for loaded, expected_sfreq in zip(
                 service.study.loaded_data_list, (100.0, 200.0), strict=True
@@ -311,9 +282,7 @@ def test_shared_bids_sample_indexes_are_converted_for_each_recording(
                     for name, code in classes.items()
                 } == {"Target 0": [100], "Target 1": [300]}
             if not replay:
-                assert service.execute(SaveInterpretationRecipeCommand(str(recipe))).ok
-        finally:
-            service.close()
+                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
 
 
 @pytest.mark.parametrize("sample", ["1000", "100.5"])
@@ -332,16 +301,11 @@ def test_bids_selected_sample_anchor_is_checked_before_apply(
         sample_index_base="zero_based",
         sample_index_origin="recording_relative",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(PreviewInterpretationCommand(choices=choices)).ok
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok, validation.message
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, choices)
+        validation = execute_ok(service, ValidateInterpretationCommand())
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert service.study.loaded_data_list == []
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -378,12 +342,9 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
         sample_index_base="zero_based",
         sample_index_origin="absolute",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(PreviewInterpretationCommand(choices=choices)).ok
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok, validation.message
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, choices)
+        validation = execute_ok(service, ValidateInterpretationCommand())
         if first_sample < 0:
             # Preserve the existing BIDS apply policy rejecting raw negative samples.
             assert (
@@ -391,8 +352,7 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
             )
             assert service.study.loaded_data_list == []
             return
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
+        execute_ok(service, ApplyInterpretationCommand(confirmed=True))
         assert _class_event_samples(service) == {
             "Target 0": [first_sample + 100],
             "Target 1": [first_sample + 300],
@@ -409,8 +369,6 @@ def test_bids_selected_absolute_sample_and_end_field_match_actual_placement(
         ]
         assert class_durations == [0.5, 0.5]
         assert loaded.get_runtime_detail(EPOCH_HINT_KEY)["duration_stats"]["max"] == 0.5
-    finally:
-        service.close()
 
 
 @pytest.mark.parametrize(
@@ -452,17 +410,13 @@ def test_bids_rejects_unapplicable_timestamp_choices_during_review(
             encoding="utf-8",
         )
     original_events = events.read_bytes()
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+    with closing(ApplicationService()) as service:
+        preview = preview_bids(service, root, choices)
         reviewed = preview.diagnostics["candidate"]["bids"]["event_validation"]["runs"][
             0
         ]
         assert expected_issue in {issue["code"] for issue in reviewed["issues"]}
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok, validation.message
+        validation = execute_ok(service, ValidateInterpretationCommand())
         assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
         assert validation.state.interpretation.blocked_reasons
         assert service.study.loaded_data_list == []
@@ -470,8 +424,6 @@ def test_bids_rejects_unapplicable_timestamp_choices_during_review(
         assert not applied.ok
         assert service.study.loaded_data_list == []
         assert events.read_bytes() == original_events
-    finally:
-        service.close()
 
 
 def test_bids_point_on_last_stored_sample_remains_applicable(tmp_path: Path) -> None:
@@ -480,17 +432,9 @@ def test_bids_point_on_last_stored_sample_remains_applicable(tmp_path: Path) -> 
         "onset\tduration\ttrial_id\n1\t0\t0\n9.99\t0\t1\n",
         encoding="utf-8",
     )
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(
-            PreviewInterpretationCommand(choices=_choices(eeg, events))
-        ).ok
-        validation = service.execute(ValidateInterpretationCommand())
-        assert validation.ok
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, _choices(eeg, events))
+        validation = execute_ok(service, ValidateInterpretationCommand())
         assert not validation.state.interpretation.blocked_reasons
-        applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-        assert applied.ok, applied.message
+        execute_ok(service, ApplyInterpretationCommand(confirmed=True))
         assert _class_event_samples(service) == {"Target 0": [100], "Target 1": [999]}
-    finally:
-        service.close()

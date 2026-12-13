@@ -92,6 +92,20 @@ def _assert_footer_is_fixed_and_visible(dialog: EpochingDialog) -> None:
     assert footer_rect.top() > scroll_rect.top()
 
 
+def _show_bounded(qtbot, available, count, *, confirmation_required=False):
+    dialog = _ScreenBoundEpochingDialog(
+        None,
+        epoch_context=_epoch_context(
+            count, confirmation_required=confirmation_required
+        ),
+        available_geometry=available,
+    )
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.wait(0)
+    return dialog
+
+
 def test_epoching_primary_action_uses_short_confirm_copy_at_larger_font(qapp, qtbot):
     original_font = QFont(qapp.font())
     larger_font = QFont(original_font)
@@ -99,14 +113,7 @@ def test_epoching_primary_action_uses_short_confirm_copy_at_larger_font(qapp, qt
     qapp.setFont(larger_font)
     dialog = None
     try:
-        dialog = _ScreenBoundEpochingDialog(
-            None,
-            epoch_context=_epoch_context(7),
-            available_geometry=QRect(0, 0, 800, 620),
-        )
-        qtbot.addWidget(dialog)
-        dialog.show()
-        qtbot.wait(0)
+        dialog = _show_bounded(qtbot, QRect(0, 0, 800, 620), 7)
 
         button = dialog.findChild(QPushButton, "EpochPrimaryButton")
         assert button is not None
@@ -153,14 +160,7 @@ def test_epoching_keeps_larger_font_warning_visible_without_shrinking(qapp, qtbo
     qapp.setFont(larger_font)
     dialog = None
     try:
-        dialog = _ScreenBoundEpochingDialog(
-            None,
-            epoch_context=_epoch_context(4),
-            available_geometry=QRect(0, 0, 1600, 1200),
-        )
-        qtbot.addWidget(dialog)
-        dialog.show()
-        qtbot.wait(0)
+        dialog = _show_bounded(qtbot, QRect(0, 0, 1600, 1200), 4)
         before_warning = dialog.height()
 
         assert dialog.tmax_spin is not None
@@ -186,14 +186,7 @@ def test_epoching_keeps_larger_font_warning_visible_without_shrinking(qapp, qtbo
 
 
 def test_epoching_keeps_baseline_error_visible_without_shrinking(qtbot):
-    dialog = _ScreenBoundEpochingDialog(
-        None,
-        epoch_context=_epoch_context(6),
-        available_geometry=QRect(0, 0, 1600, 1200),
-    )
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.wait(0)
+    dialog = _show_bounded(qtbot, QRect(0, 0, 1600, 1200), 6)
     before_error = dialog.height()
 
     assert dialog.b_min_spin is not None
@@ -213,14 +206,9 @@ def test_epoching_keeps_baseline_error_visible_without_shrinking(qtbot):
 
 
 def test_epoching_initial_confirmation_uses_available_height(qtbot):
-    dialog = _ScreenBoundEpochingDialog(
-        None,
-        epoch_context=_epoch_context(6, confirmation_required=True),
-        available_geometry=QRect(0, 0, 1600, 1200),
+    dialog = _show_bounded(
+        qtbot, QRect(0, 0, 1600, 1200), 6, confirmation_required=True
     )
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.wait(0)
 
     assert dialog.confirmation_check is not None
     assert dialog.confirmation_check.isVisibleTo(dialog)
@@ -255,14 +243,7 @@ def test_epoching_hides_duplicate_window_evidence_and_uses_concise_confirmation(
 
 def test_epoching_caps_to_short_screen_and_keeps_one_scroll_owner(qtbot):
     available = QRect(0, 0, 800, 620)
-    dialog = _ScreenBoundEpochingDialog(
-        None,
-        epoch_context=_epoch_context(16),
-        available_geometry=available,
-    )
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.wait(0)
+    dialog = _show_bounded(qtbot, available, 16)
 
     scroll = _content_scroll(dialog)
     event_list = dialog.event_list

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import os
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPoint, QRect, Qt, QTimer
+import pytest
+from PyQt6.QtCore import QPoint, QRect, Qt, QThreadPool, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
     QApplication,
@@ -22,9 +22,18 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from pytestqt.exceptions import TimeoutError as QtBotTimeoutError
 
+from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.integration.data_interpretation_support import execute_ok
+from tests.integration.ui.modal_helpers import visible_modal_dialog
+from XBrainLab.backend.application import (
+    PreviewInterpretationCommand,
+    ValidateInterpretationCommand,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import application_ui_runtime
+from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.dialogs.dataset.bids_subject_selection_dialog import (
     BidsSubjectSelectionDialog,
 )
@@ -35,6 +44,33 @@ from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
     EegSourceChooserDialog,
 )
 from XBrainLab.ui.panels.dataset.panel import DatasetPanel
+
+STEP_TITLES = (
+    "Choose EEG Data",
+    "Load Labels",
+    "Review Metadata",
+    "Match Labels",
+    "Review and Import",
+)
+PUBLIC_BIDS_ROOT = resolve_public_fixture_dir() / "mne-bids-tiny-eeg"
+PUBLIC_BIDS_EEG = (
+    PUBLIC_BIDS_ROOT
+    / "sub-01"
+    / "ses-eeg"
+    / "eeg"
+    / "sub-01_ses-eeg_task-rest_eeg.vhdr"
+)
+PUBLIC_BIDS_EVENTS = PUBLIC_BIDS_EEG.with_name("sub-01_ses-eeg_task-rest_events.tsv")
+
+
+def visible_step_text(dialog: DataInterpretationPreviewDialog) -> str:
+    current = dialog.step_stack.currentWidget()
+    assert current is not None
+    return "\n".join(
+        label.text()
+        for label in current.findChildren(QLabel)
+        if label.isVisibleTo(current) and label.text().strip()
+    )
 
 
 class RefreshProbe:
@@ -55,13 +91,9 @@ class DatasetHost(QWidget):
         self.training_panel = RefreshProbe()
         self.evaluation_panel = RefreshProbe()
         self.visualization_panel = RefreshProbe()
-        self.info_refresh_count = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.stack)
-
-    def update_info_panel(self) -> None:
-        self.info_refresh_count += 1
 
 
 def build_dataset_panel(qtbot: Any) -> tuple[DatasetHost, DatasetPanel, Any]:
@@ -387,96 +419,84 @@ def complete_openneuro_event_values(dialog: DataInterpretationPreviewDialog) -> 
     )
 
 
-@dataclass
-class P300BidsWizardDriver:
-    modal_getter: Any
-    timer: QTimer = field(default_factory=QTimer)
-    phase: int = 0
-    errors: list[str] = field(default_factory=list)
-    trace: list[str] = field(default_factory=list)
-    dialog: DataInterpretationPreviewDialog | None = None
-    fresh_review_count: int = 0
-    max_heartbeat_gap_seconds: float = 0.0
-    max_heartbeat_gap_context: str = "P300 shared modal driver"
-    last_heartbeat_at: float = field(default_factory=time.monotonic)
+def fail_with_runtime_state(
+    driver: Any,
+    panel: DatasetPanel,
+    reason: str,
+) -> None:
+    modal = visible_modal_dialog()
+    modal_name = type(modal).__name__ if modal is not None else "None"
+    step_index = (
+        modal.step_stack.currentIndex()
+        if isinstance(modal, DataInterpretationPreviewDialog)
+        else None
+    )
+    thread_pool = QThreadPool.globalInstance()
+    active_threads = thread_pool.activeThreadCount() if thread_pool is not None else -1
+    pytest.fail(
+        f"{reason}: phase={driver.phase}, trace={getattr(driver, 'trace', [])!r}, "
+        f"errors={driver.errors!r}, active_modal={modal_name}, "
+        f"step_index={step_index}, dialogs={len(getattr(driver, 'dialogs', []))}, "
+        f"max_threads={thread_pool.maxThreadCount() if thread_pool else -1}, "
+        f"active_commands={application_command_registry().active_count(panel)}, "
+        f"active_threads={active_threads}."
+    )
 
-    def start(self) -> None:
-        self.timer.timeout.connect(self._poll)
-        self.timer.start(20)
 
-    def stop(self) -> None:
-        self.timer.stop()
+def wait_for_import_publication(
+    qtbot, driver, runtime, panel, *, timeout=45000, expected_rows=1
+):
+    try:
+        qtbot.waitUntil(
+            lambda: bool(driver.errors)
+            or runtime.get_view_publication().state.interpretation.has_applied_interpretation,
+            timeout=timeout,
+        )
+    except QtBotTimeoutError:
+        fail_with_runtime_state(driver, panel, "apply timed out")
+    finally:
+        driver.timer.stop()
+    assert driver.errors == []
+    qtbot.waitUntil(
+        lambda: application_command_registry().active_count(panel) == 0, timeout=10000
+    )
+    # Rendering is queued separately from command completion.
+    qtbot.waitUntil(lambda: panel.table.rowCount() == expected_rows, timeout=5000)
 
-    def _fail(self, message: str, modal: QWidget | None) -> None:
-        self.errors.append(message)
-        self.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
 
-    def _poll(self) -> None:
-        heartbeat_at = time.monotonic()
-        heartbeat_gap = heartbeat_at - self.last_heartbeat_at
-        if heartbeat_gap > self.max_heartbeat_gap_seconds:
-            self.max_heartbeat_gap_seconds = heartbeat_gap
-            self.max_heartbeat_gap_context = f"phase={self.phase}"
-        self.last_heartbeat_at = heartbeat_at
-        modal = self.modal_getter()
-        try:
-            if isinstance(modal, EegSourceChooserDialog):
-                choose_eeg_source(modal, "folder")
-                return
-            if isinstance(modal, BidsSubjectSelectionDialog):
-                continue_bids_subjects(modal, self.trace)
-                return
-            if isinstance(modal, QMessageBox):
-                confirm_dataset_resources(modal, self.trace)
-                return
-            if not isinstance(modal, DataInterpretationPreviewDialog):
-                return
-            if self.dialog is None:
-                self.dialog = modal
-            elif modal is not self.dialog:
-                if self.phase != 4 or self.fresh_review_count:
-                    self._fail(
-                        "P300 wizard unexpectedly opened another review dialog.", modal
-                    )
-                    return
-                self.dialog = modal
-                self.fresh_review_count = 1
-                self.trace.append("fresh BIDS review")
-            if self.phase < 3:
-                self.trace.append(
-                    ("Choose EEG Data", "Load Labels", "Review Metadata")[self.phase]
-                )
-                if self.phase == 2:
-                    complete_required_metadata(modal)
-                self.phase += 1
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 3:
-                assert modal.rule_label_field_combo.currentData() == "value", (
-                    "OpenNeuro value is not the recommended label field."
-                )
-                self.trace.append("Match Labels")
-                self.trace.append("accept recommended label field value")
-                QTest.mouseClick(
-                    modal.placement_method_buttons["time_field"],
-                    Qt.MouseButton.LeftButton,
-                )
-                select_combo_data(modal.time_field_combo, "onset")
-                complete_openneuro_event_values(modal)
-                self.trace.append("review OpenNeuro event values")
-                self.phase = 4
-                QTest.mouseClick(modal.next_button, Qt.MouseButton.LeftButton)
-                return
-            if self.phase == 4:
-                assert modal.apply_button.isEnabled(), (
-                    "Reviewed OpenNeuro P300 import did not enable Apply."
-                )
-                self.trace.append("Review and Import")
-                self.trace.append("confirm and import")
-                capture_teacher_ui(modal, "openneuro-review-and-import.png")
-                self.phase = 5
-                QTest.mouseClick(modal.apply_button, Qt.MouseButton.LeftButton)
-        except Exception as exc:
-            self._fail(f"{type(exc).__name__}: {exc}", modal)
+def open_review_dialog(
+    qtbot,
+    service,
+    scan,
+    *,
+    choices=None,
+    size=(1220, 920),
+    initial_step=None,
+    validate_candidate=False,
+    expected_decision=None,
+):
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices or {}))
+    validation = execute_ok(
+        service,
+        ValidateInterpretationCommand(
+            candidate_id=preview.diagnostics["candidate"]["candidate_id"]
+            if validate_candidate
+            else None
+        ),
+    )
+    decision = validation.diagnostics["validation_decision"]
+    if expected_decision is not None:
+        assert decision["decision"] == expected_decision
+    dialog = DataInterpretationPreviewDialog(
+        parent=None,
+        scan_result=scan,
+        preview=preview.diagnostics["preview"],
+        validation_decision=decision,
+        choices=choices,
+        initial_step=initial_step,
+    )
+    qtbot.addWidget(dialog)
+    if size:
+        dialog.resize(*size)
+    dialog.show()
+    return dialog

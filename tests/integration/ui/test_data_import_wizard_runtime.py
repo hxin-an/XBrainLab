@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 import mne
@@ -9,7 +10,9 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QComboBox, QFileDialog, QLabel, QLineEdit
 
+from tests.integration.data_interpretation_support import execute_ok
 from tests.integration.ui.data_import_wizard_harness import (
+    open_review_dialog,
     replace_line_edit_text,
     select_combo_data,
 )
@@ -32,40 +35,31 @@ def _show_step(dialog: DataInterpretationPreviewDialog, title: str) -> None:
     dialog._go_to_step(dialog._step_titles.index(title))
 
 
-def _start_dialog(
-    service: ApplicationService,
-    eeg_file: Path,
-    *,
-    label_sources: list[str] | None = None,
-) -> DataInterpretationPreviewDialog:
-    scan_result = service.execute(
+def _start_dialog(qtbot, service, eeg_file, *, label_sources=None):
+    scan = execute_ok(
+        service,
         ScanSourceCommand(
             source_path=str(eeg_file),
             source_hint="file",
             label_sources=list(label_sources or []),
         ),
     )
-    assert scan_result.ok, scan_result.message
-    preview_result = service.execute(PreviewInterpretationCommand())
-    assert preview_result.ok, preview_result.message
-    candidate = preview_result.diagnostics["candidate"]
-    validation_result = service.execute(
-        ValidateInterpretationCommand(candidate_id=candidate["candidate_id"]),
+    dialog = open_review_dialog(
+        qtbot,
+        service,
+        scan.diagnostics["scan_result"],
+        size=(1040, 760),
+        validate_candidate=True,
     )
-    assert validation_result.ok, validation_result.message
-
-    return DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=scan_result.diagnostics["scan_result"],
-        preview=preview_result.diagnostics["preview"],
-        validation_decision=validation_result.diagnostics["validation_decision"],
-    )
+    qtbot.wait(0)
+    return dialog
 
 
 def test_load_label_folder_rescan_selects_loaded_labels_for_matching(
     qtbot,
     monkeypatch,
     tmp_path: Path,
+    request,
 ) -> None:
     eeg_file = tmp_path / "sub-01_task-mi_raw.fif"
     label_folder = tmp_path / "external-labels"
@@ -77,11 +71,8 @@ def test_load_label_folder_rescan_selects_loaded_labels_for_matching(
         encoding="utf-8",
     )
     service = ApplicationService()
-    dialog = _start_dialog(service, eeg_file)
-    qtbot.addWidget(dialog)
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
+    request.addfinalizer(service.close)
+    dialog = _start_dialog(qtbot, service, eeg_file)
     monkeypatch.setattr(
         QFileDialog,
         "getExistingDirectory",
@@ -99,14 +90,11 @@ def test_load_label_folder_rescan_selects_loaded_labels_for_matching(
     assert result["resume_step"] == "Review Metadata"
 
     dialog = _start_dialog(
+        qtbot,
         service,
         eeg_file,
         label_sources=[str(label_folder)],
     )
-    qtbot.addWidget(dialog)
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
     assert str(label_file.resolve()) in dialog.scan_result.get("label_carriers", [])
 
     _show_step(dialog, "Match Labels")
@@ -152,14 +140,11 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
     source_bytes = {path: path.read_bytes() for path in (eeg_file, label_file)}
     service = ApplicationService()
     dialog = _start_dialog(
+        qtbot,
         service,
         eeg_file,
         label_sources=[str(label_file)],
     )
-    qtbot.addWidget(dialog)
-    dialog.resize(1040, 760)
-    dialog.show()
-    qtbot.wait(0)
 
     _show_step(dialog, "Match Labels")
     # Editing a display title must preserve the backend refresh and resume target.
@@ -177,21 +162,14 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
         for choice in result["choices"]["label_carrier_choices"].values()
     } == {"value"}
     try:
-        preview = service.execute(
-            PreviewInterpretationCommand(choices=result["choices"])
-        )
-        validation = service.execute(ValidateInterpretationCommand())
-        assert preview.ok, preview.message
-        assert validation.ok, validation.message
-        refreshed = DataInterpretationPreviewDialog(
-            scan_result=dialog.scan_result,
-            preview=preview.diagnostics["preview"],
-            validation_decision=validation.diagnostics["validation_decision"],
+        refreshed = open_review_dialog(
+            qtbot,
+            service,
+            dialog.scan_result,
             choices=result["choices"],
             initial_step="Match Labels",
+            size=None,
         )
-        qtbot.addWidget(refreshed)
-        refreshed.show()
         qtbot.wait(0)
         editor = refreshed.event_value_editor
         assert editor is not None and editor.isVisibleTo(refreshed)
@@ -216,23 +194,20 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
         assert not service.study.loaded_data_list
         choices = refreshed.get_result()["choices"]
         recipe = tmp_path / "timestamp-recipe.json"
-        for command in (
+        execute_ok(
+            service,
             PreviewInterpretationCommand(choices=choices),
             ValidateInterpretationCommand(),
             ApplyInterpretationCommand(confirmed=True),
             SaveInterpretationRecipeCommand(str(recipe)),
-        ):
-            outcome = service.execute(command)
-            assert outcome.ok, outcome.message
-        replay = ApplicationService()
-        try:
-            for command in (
+        )
+        with closing(ApplicationService()) as replay:
+            execute_ok(
+                replay,
                 ReloadInterpretationRecipeCommand(str(recipe)),
                 ValidateInterpretationCommand(),
                 ApplyInterpretationCommand(confirmed=True),
-            ):
-                outcome = replay.execute(command)
-                assert outcome.ok, outcome.message
+            )
             for imported in (service, replay):
                 outcome = imported.execute(CreateEpochCommand(t_min=0.0, t_max=0.25))
                 assert outcome.ok, outcome.message
@@ -241,8 +216,6 @@ def test_changing_label_field_requests_backend_repreview_at_match_labels(
                 np.testing.assert_array_equal(epochs.events[:, 0], [550, 650])
                 names = {value: key for key, value in epochs.event_id.items()}
                 assert [names[row[2]] for row in epochs.events] == ["A", "B"]
-        finally:
-            replay.close()
         assert {path: path.read_bytes() for path in source_bytes} == source_bytes
     finally:
         service.close()

@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
@@ -167,57 +168,29 @@ def test_epoching_dialog_baseline_and_primary_button_are_product_styled(qtbot):
     assert dialog.findChild(QFrame, "EpochFooterRule") is None
 
 
-def test_resample_dialog_init(qtbot):
-    """Test ResampleDialog."""
+def test_resample_dialog_accepts_typed_frequency(qtbot):
     dialog = ResampleDialog(None)
     qtbot.addWidget(dialog)
-
-    # Set value
-    # Set value
+    assert dialog.sfreq_spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+    assert not dialog.sfreq_spin.isReadOnly()
     dialog.sfreq_spin.setValue(250)
     dialog.accept()
-
     assert dialog.get_result() == 250
 
 
-def test_resample_dialog_hides_empty_native_stepper_strip(qtbot):
-    dialog = ResampleDialog(None)
-    qtbot.addWidget(dialog)
-
-    assert dialog.sfreq_spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
-    assert not dialog.sfreq_spin.isReadOnly()
-
-
-def test_filtering_dialog_init(qtbot):
-    """Test FilteringDialog."""
+def test_filtering_dialog_accepts_typed_cutoffs_and_custom_notch(qtbot):
     dialog = FilteringDialog(None)
     qtbot.addWidget(dialog)
-
-    # Set values
+    for spin in (dialog.l_freq_spin, dialog.h_freq_spin, dialog.notch_spin):
+        assert spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+        assert not spin.isReadOnly()
     dialog.l_freq_spin.setValue(1.0)
     dialog.h_freq_spin.setValue(40.0)
-    # Check notch
     dialog.notch_check.setChecked(True)
     dialog.notch_mode_combo.setCurrentText("Custom")
     dialog.notch_spin.setValue(60.0)
-
     dialog.accept()
-    # (l_freq, h_freq, notch_freqs)
-    params = dialog.get_result()
-    assert params == (1.0, 40.0, 60.0)
-
-
-def test_filtering_dialog_hides_empty_native_stepper_strips(qtbot):
-    dialog = FilteringDialog(None)
-    qtbot.addWidget(dialog)
-
-    for spinbox in (
-        dialog.l_freq_spin,
-        dialog.h_freq_spin,
-        dialog.notch_spin,
-    ):
-        assert spinbox.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
-        assert not spinbox.isReadOnly()
+    assert dialog.get_result() == (1.0, 40.0, 60.0)
 
 
 def test_filtering_dialog_uses_section_toggles_and_inline_validation(qtbot):
@@ -303,8 +276,8 @@ def test_filtering_dialog_validates_and_preserves_notch_mode(qtbot):
     assert dialog.notch_spin.value() == 50.0
 
 
-def test_rereference_dialog_default(qtbot):
-    """Test RereferenceDialog default state (Average)."""
+@pytest.mark.parametrize("custom", [True, False])
+def test_rereference_dialog_returns_selected_mode(qtbot, custom):
     dialog = RereferenceDialog(None, ["C3", "C4", "Cz"])
     qtbot.addWidget(dialog)
 
@@ -314,8 +287,11 @@ def test_rereference_dialog_default(qtbot):
         "C4",
         "Cz",
     ]
+    if custom:
+        dialog.selected_channels_radio.setChecked(True)
+        dialog.chan_list.item(0).setSelected(True)
     dialog.accept()
-    assert dialog.get_result() == "average"
+    assert dialog.get_result() == (["C3"] if custom else "average")
 
 
 def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
@@ -338,19 +314,6 @@ def test_rereference_dialog_explains_mutually_exclusive_reference_modes(qtbot):
     assert buttons is not None
     assert all(not button.autoDefault() for button in buttons.buttons())
     assert all(not button.isDefault() for button in buttons.buttons())
-
-
-def test_rereference_dialog_custom(qtbot):
-    """Test RereferenceDialog custom selection."""
-    dialog = RereferenceDialog(None, ["C3", "C4", "Cz"])
-    qtbot.addWidget(dialog)
-
-    dialog.selected_channels_radio.setChecked(True)
-    item = dialog.chan_list.item(0)
-    item.setSelected(True)
-
-    dialog.accept()
-    assert dialog.get_result() == ["C3"]
 
 
 def test_normalize_dialog_init(qtbot):

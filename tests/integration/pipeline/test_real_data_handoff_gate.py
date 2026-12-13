@@ -7,6 +7,11 @@ from pathlib import Path
 import pytest
 
 from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
+from tests.integration.data_interpretation_support import (
+    bandpass_for_training,
+    execute_ok,
+    save_trial_split,
+)
 from tests.interpretation_choices import class_value_decisions
 from XBrainLab.backend.application import (
     ApplicationService,
@@ -18,7 +23,6 @@ from XBrainLab.backend.application import (
     PreprocessOperation,
     PreviewInterpretationCommand,
     QueryStateCommand,
-    SaveDatasetSplitCommand,
     ScanSourceCommand,
     TrainCommand,
     ValidateInterpretationCommand,
@@ -90,6 +94,50 @@ def test_handoff_cleanup_closes_service_after_background_wait_failure(
     assert service.is_closed
 
 
+def _train_from_review(service, epoch_command, count, output_dir, batch_size):
+    bandpass_for_training(service)
+    epoch = execute_ok(service, epoch_command)
+    generated = save_trial_split(service)
+
+    assert epoch.state.epoch.epoch_count == count
+    assert generated.diagnostics["materialized"] is False
+    assert generated.state.dataset.available is False
+    assert generated.state.dataset.split_spec_saved is True
+    assert generated.state.dataset.split_materialized is False
+
+    execute_ok(service, ConfigureTrainingCommand(model_name="EEGNet"))
+    execute_ok(
+        service,
+        ConfigureTrainingCommand(
+            output_dir=str(output_dir),
+            device="cpu",
+            epoch=1,
+            batch_size=batch_size,
+            learning_rate=0.001,
+            save_checkpoints_every=0,
+            evaluation_option="val_acc",
+        ),
+    )
+    train_capability = service.get_capabilities().get(CommandName.TRAIN)
+
+    assert train_capability.available is True
+
+    trained = execute_ok(service, TrainCommand(confirmed=True, interactive=False))
+    history = execute_ok(service, QueryStateCommand(query="training_history"))
+
+    assert trained.diagnostics["split_preparation"]["materialized"] is True
+    assert trained.diagnostics["split_preparation"]["split_audit"]["ok"] is True
+    assert trained.state.dataset.available is True
+    assert trained.state.dataset.split_materialized is True
+    assert trained.state.training.run_count == 1
+    assert trained.state.training.finished_run_count == 1
+    assert history.diagnostics["row_count"] == 1
+    train_metrics = history.diagnostics["rows"][0]["metrics"]["train"]
+    assert RecordKey.LOSS in train_metrics
+    assert RecordKey.ACC in train_metrics
+    return epoch.state.epoch
+
+
 def test_graz_external_labels_reach_real_training_through_interpretation_spine(
     tmp_path: Path,
     request: pytest.FixtureRequest,
@@ -115,34 +163,31 @@ def test_graz_external_labels_reach_real_training_through_interpretation_spine(
         },
     }
 
-    scan = service.execute(
+    scan = execute_ok(
+        service,
         ScanSourceCommand(
             source_path=str(FIXTURE_ROOT),
             source_hint="folder",
             label_sources=[str(GRAZ_LABELS)],
-        )
+        ),
     )
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    validation = execute_ok(service, ValidateInterpretationCommand())
+    applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
 
-    assert scan.ok, scan.message
     scan_payload = scan.diagnostics["scan_result"]
     assert scan_payload["source_path"] == str(FIXTURE_ROOT.resolve())
     assert len(scan_payload["eeg_files"]) > len(choices["selected_eeg_files"])
-    assert preview.ok, preview.message
     candidate = preview.diagnostics["candidate"]
     assert candidate["selected_eeg_files"] == [str(GRAZ_GDF)]
     assert [
         carrier["path"]
         for carrier in preview.diagnostics["preview"]["label_carrier_preview"]
     ] == [str(GRAZ_LABELS)]
-    assert validation.ok, validation.message
     validation_decision = validation.diagnostics["validation_decision"]
     assert validation_decision["decision"] == "needs_confirmation"
     assert validation_decision["blocked_reasons"] == []
     assert validation_decision["required_confirmations"]
-    assert applied.ok, applied.message
     assert applied.diagnostics["label_apply"]["mode"] == "sequence"
     assert applied.state.raw.files == [GRAZ_GDF.name]
     assert applied.state.interpretation.label_sources == [str(GRAZ_LABELS)]
@@ -154,75 +199,15 @@ def test_graz_external_labels_reach_real_training_through_interpretation_spine(
         key=str.casefold,
     )
 
-    filtered = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        )
-    )
-    epoch = service.execute(
+    _train_from_review(
+        service,
         CreateEpochCommand(
-            t_min=-0.2,
-            t_max=1.0,
-            event_ids=list(GRAZ_CLASS_NAMES.values()),
-        )
+            t_min=-0.2, t_max=1.0, event_ids=list(GRAZ_CLASS_NAMES.values())
+        ),
+        273,
+        tmp_path / "graz-handoff-training",
+        64,
     )
-    generated = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    )
-
-    assert filtered.ok, filtered.message
-    assert epoch.ok, epoch.message
-    assert epoch.state.epoch.epoch_count == 273
-    assert generated.ok, generated.message
-    assert generated.diagnostics["materialized"] is False
-    assert generated.state.dataset.available is False
-    assert generated.state.dataset.split_spec_saved is True
-    assert generated.state.dataset.split_materialized is False
-
-    model = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
-    options = service.execute(
-        ConfigureTrainingCommand(
-            output_dir=str(tmp_path / "graz-handoff-training"),
-            device="cpu",
-            epoch=1,
-            batch_size=64,
-            learning_rate=0.001,
-            save_checkpoints_every=0,
-            evaluation_option="val_acc",
-        )
-    )
-    train_capability = service.get_capabilities().get(CommandName.TRAIN)
-
-    assert model.ok, model.message
-    assert options.ok, options.message
-    assert train_capability.available is True
-
-    trained = service.execute(
-        TrainCommand(confirmed=True, interactive=False),
-    )
-    history = service.execute(
-        QueryStateCommand(query="training_history"),
-    )
-
-    assert trained.ok, trained.message
-    assert trained.diagnostics["split_preparation"]["materialized"] is True
-    assert trained.diagnostics["split_preparation"]["split_audit"]["ok"] is True
-    assert trained.state.dataset.available is True
-    assert trained.state.dataset.split_materialized is True
-    assert trained.state.training.run_count == 1
-    assert trained.state.training.finished_run_count == 1
-    assert history.ok, history.message
-    assert history.diagnostics["row_count"] == 1
-    train_metrics = history.diagnostics["rows"][0]["metrics"]["train"]
-    assert RecordKey.LOSS in train_metrics
-    assert RecordKey.ACC in train_metrics
 
 
 @pytest.mark.optional_public_fixture
@@ -256,20 +241,19 @@ def test_public_bids_reaches_epoch_and_split_configuration_readiness(
         },
     }
 
-    scan = service.execute(
+    scan = execute_ok(
+        service,
         ScanSourceCommand(
             source_path=str(PUBLIC_BIDS_ROOT),
             source_hint="bids",
-        )
+        ),
     )
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    validation = execute_ok(service, ValidateInterpretationCommand())
+    applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
 
-    assert scan.ok, scan.message
     scan_payload = scan.diagnostics["scan_result"]
     assert scan_payload["source_path"] == str(PUBLIC_BIDS_ROOT)
-    assert preview.ok, preview.message
     candidate = preview.diagnostics["candidate"]
     assert candidate["selected_eeg_files"] == [str(PUBLIC_BIDS_EEG)]
     assert preview.diagnostics["preview"]["bids"]["scan_location"] == str(
@@ -278,9 +262,7 @@ def test_public_bids_reaches_epoch_and_split_configuration_readiness(
     assert preview.diagnostics["preview"]["bids"]["selected_scope"]["eeg_files"] == [
         str(PUBLIC_BIDS_EEG)
     ]
-    assert validation.ok, validation.message
     assert validation.diagnostics["validation_decision"]["decision"] == "safe"
-    assert applied.ok, applied.message
 
     handoff = applied.state.interpretation.epoch_handoff
     assert handoff["label_source"] == "bids_events"
@@ -290,21 +272,21 @@ def test_public_bids_reaches_epoch_and_split_configuration_readiness(
         PUBLIC_BIDS_EEG
     )
 
-    normalized = service.execute(
+    execute_ok(
+        service,
         PreprocessCommand(
             operation=PreprocessOperation.NORMALIZE,
             method="z-score",
-        )
+        ),
     )
-    epoch = service.execute(
+    epoch = execute_ok(
+        service,
         CreateEpochCommand(
             t_min=0.0,
             t_max=0.3,
-        )
+        ),
     )
 
-    assert normalized.ok, normalized.message
-    assert epoch.ok, epoch.message
     assert epoch.state.epoch.available is True
     assert epoch.state.epoch.epoch_count == 2
     assert set(epoch.state.epoch.event_ids) == {
@@ -351,27 +333,24 @@ def test_physionet_internal_events_reach_real_training_through_interpretation_sp
         },
     }
 
-    scan = service.execute(
+    scan = execute_ok(
+        service,
         ScanSourceCommand(
             source_path=str(PHYSIONET_MOTOR_EDF),
             source_hint="file",
-        )
+        ),
     )
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    validation = service.execute(ValidateInterpretationCommand())
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    preview = execute_ok(service, PreviewInterpretationCommand(choices=choices))
+    validation = execute_ok(service, ValidateInterpretationCommand())
+    applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
 
-    assert scan.ok, scan.message
     scan_payload = scan.diagnostics["scan_result"]
     assert scan_payload["source_path"] == str(PHYSIONET_MOTOR_EDF)
     assert scan_payload["eeg_files"] == [str(PHYSIONET_MOTOR_EDF)]
-    assert preview.ok, preview.message
     candidate = preview.diagnostics["candidate"]
     assert candidate["selected_eeg_files"] == [str(PHYSIONET_MOTOR_EDF)]
-    assert validation.ok, validation.message
     validation_decision = validation.diagnostics["validation_decision"]
     assert validation_decision["blocked_reasons"] == []
-    assert applied.ok, applied.message
     assert applied.state.raw.files == [PHYSIONET_MOTOR_EDF.name]
     assert applied.state.interpretation.label_sources == []
     assert applied.state.interpretation.class_map == class_map
@@ -382,75 +361,17 @@ def test_physionet_internal_events_reach_real_training_through_interpretation_sp
         "internal_events"
     )
 
-    filtered = service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        )
+    epoch = _train_from_review(
+        service,
+        CreateEpochCommand(t_min=0.0, t_max=2.0, event_ids=list(class_map)),
+        15,
+        tmp_path / "physionet-handoff-training",
+        4,
     )
-    epoch = service.execute(
-        CreateEpochCommand(
-            t_min=0.0,
-            t_max=2.0,
-            event_ids=list(class_map),
-        )
-    )
-    generated = service.execute(
-        SaveDatasetSplitCommand(
-            test_ratio=0.2,
-            val_ratio=0.2,
-            split_strategy="trial",
-            training_mode="individual",
-        )
-    )
-
-    assert filtered.ok, filtered.message
-    assert epoch.ok, epoch.message
-    assert epoch.state.epoch.epoch_count == 15
-    assert set(epoch.state.epoch.event_ids) == set(class_map.values())
-    assert generated.ok, generated.message
-    assert generated.diagnostics["materialized"] is False
-    assert generated.state.dataset.available is False
-    assert generated.state.dataset.split_spec_saved is True
-    assert generated.state.dataset.split_materialized is False
-
-    model = service.execute(ConfigureTrainingCommand(model_name="EEGNet"))
-    options = service.execute(
-        ConfigureTrainingCommand(
-            output_dir=str(tmp_path / "physionet-handoff-training"),
-            device="cpu",
-            epoch=1,
-            batch_size=4,
-            learning_rate=0.001,
-            save_checkpoints_every=0,
-            evaluation_option="val_acc",
-        )
-    )
-    train_capability = service.get_capabilities().get(CommandName.TRAIN)
-
-    assert model.ok, model.message
-    assert options.ok, options.message
-    assert train_capability.available is True
-
-    trained = service.execute(TrainCommand(confirmed=True, interactive=False))
-    history = service.execute(QueryStateCommand(query="training_history"))
-
-    assert trained.ok, trained.message
-    assert trained.diagnostics["split_preparation"]["materialized"] is True
-    assert trained.diagnostics["split_preparation"]["split_audit"]["ok"] is True
-    assert trained.state.dataset.available is True
-    assert trained.state.dataset.split_materialized is True
+    assert set(epoch.event_ids) == set(class_map.values())
     assert set(service.study.datasets[0].get_epoch_data().label_map.values()) == set(
         class_map.values()
     )
-    assert trained.state.training.run_count == 1
-    assert trained.state.training.finished_run_count == 1
-    assert history.ok, history.message
-    assert history.diagnostics["row_count"] == 1
-    train_metrics = history.diagnostics["rows"][0]["metrics"]["train"]
-    assert RecordKey.LOSS in train_metrics
-    assert RecordKey.ACC in train_metrics
     training_record = service.training_runtime.training_plan_holders()[0].get_plans()[0]
     assert set(training_record.dataset.get_epoch_data().label_map.values()) == set(
         class_map.values()

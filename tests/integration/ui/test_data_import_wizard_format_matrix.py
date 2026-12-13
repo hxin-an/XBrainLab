@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QDialog, QLabel, QTreeWidget
+from PyQt6.QtWidgets import QDialog, QTreeWidget
 
 from scripts.validation.fetch_public_eeg_fixtures import resolve_public_fixture_dir
 from scripts.validation.report_data_interpretation_format_matrix import (
@@ -12,34 +12,24 @@ from scripts.validation.report_data_interpretation_format_matrix import (
     FormatCase,
     _write_case_fixture,
 )
+from tests.integration.data_interpretation_support import execute_ok
+from tests.integration.ui.data_import_wizard_harness import (
+    PUBLIC_BIDS_EEG,
+    PUBLIC_BIDS_EVENTS,
+    PUBLIC_BIDS_ROOT,
+    STEP_TITLES,
+    open_review_dialog,
+    visible_step_text,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
-    PreviewInterpretationCommand,
     ScanSourceCommand,
-    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
     DataInterpretationPreviewDialog,
 )
-
-STEP_TITLES = (
-    "Choose EEG Data",
-    "Load Labels",
-    "Review Metadata",
-    "Match Labels",
-    "Review and Import",
-)
-PUBLIC_BIDS_ROOT = resolve_public_fixture_dir() / "mne-bids-tiny-eeg"
-PUBLIC_BIDS_EEG = (
-    PUBLIC_BIDS_ROOT
-    / "sub-01"
-    / "ses-eeg"
-    / "eeg"
-    / "sub-01_ses-eeg_task-rest_eeg.vhdr"
-)
-PUBLIC_BIDS_EVENTS = PUBLIC_BIDS_EEG.with_name("sub-01_ses-eeg_task-rest_events.tsv")
 
 
 @pytest.mark.parametrize(
@@ -64,22 +54,13 @@ def test_real_recording_format_warning_reaches_eeg_review_row(
         pytest.skip(f"Required local recording fixture is unavailable: {source.name}")
     service = ApplicationService()
     try:
-        scan = service.execute(ScanSourceCommand(str(source), source_hint="file"))
-        preview = service.execute(
-            PreviewInterpretationCommand(choices={"skip_labels": True})
-        )
-        validation = service.execute(ValidateInterpretationCommand())
-        for result in (scan, preview, validation):
-            assert result.ok, result.message
-        dialog = DataInterpretationPreviewDialog(
-            scan_result=scan.diagnostics["scan_result"],
-            preview=preview.diagnostics["preview"],
-            validation_decision=validation.diagnostics["validation_decision"],
+        scan = execute_ok(service, ScanSourceCommand(str(source), source_hint="file"))
+        dialog = open_review_dialog(
+            qtbot,
+            service,
+            scan.diagnostics["scan_result"],
             choices={"skip_labels": True},
         )
-        qtbot.addWidget(dialog)
-        dialog.resize(1220, 920)
-        dialog.show()
         dialog._go_to_step(dialog._step_titles.index("Review and Import"))
         summary = dialog._review_summary_value_labels["EEG data"]
         qtbot.waitUntil(summary.isVisible)
@@ -107,6 +88,7 @@ def test_data_import_wizard_opens_all_steps_for_format_matrix(
     qtbot,
     tmp_path: Path,
     case: FormatCase,
+    request,
 ) -> None:
     """Every supported format-boundary case should survive the real wizard shell."""
 
@@ -115,31 +97,16 @@ def test_data_import_wizard_opens_all_steps_for_format_matrix(
     source_path = case_dir / case.source_entry
     service = ApplicationService(Study())
 
-    scan = service.execute(
-        ScanSourceCommand(
-            source_path=str(source_path),
-            source_hint=case.source_hint,
-        ),
+    request.addfinalizer(service.close)
+    scan = execute_ok(
+        service, ScanSourceCommand(str(source_path), source_hint=case.source_hint)
     )
-    assert scan.ok, scan.message
-
-    preview = service.execute(PreviewInterpretationCommand())
-    assert preview.ok, preview.message
-
-    validation = service.execute(ValidateInterpretationCommand())
-    assert validation.ok, validation.message
-    validation_decision = validation.diagnostics["validation_decision"]
-    assert validation_decision["decision"] == case.expected_validation
-
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=scan.diagnostics["scan_result"],
-        preview=preview.diagnostics["preview"],
-        validation_decision=validation_decision,
+    dialog = open_review_dialog(
+        qtbot,
+        service,
+        scan.diagnostics["scan_result"],
+        expected_decision=case.expected_validation,
     )
-    qtbot.addWidget(dialog)
-    dialog.resize(1220, 920)
-    dialog.show()
     qtbot.wait(0)
 
     for step_title in STEP_TITLES:
@@ -148,7 +115,7 @@ def test_data_import_wizard_opens_all_steps_for_format_matrix(
 
         assert dialog.cancel_button.isVisibleTo(dialog)
         assert dialog.back_button.isVisibleTo(dialog)
-        assert _visible_step_text(dialog).strip()
+        assert visible_step_text(dialog).strip()
         assert _nested_tree_scrollbars_are_disabled(dialog)
 
         if step_title == "Review and Import":
@@ -158,12 +125,13 @@ def test_data_import_wizard_opens_all_steps_for_format_matrix(
             assert dialog.next_button.isVisibleTo(dialog)
             assert step_title in dialog._step_titles
 
-    assert "Found" in str(preview.diagnostics["preview"].get("summary", ""))
+    assert "Found" in str(dialog.preview.get("summary", ""))
 
 
 @pytest.mark.optional_public_fixture
 def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
     qtbot,
+    request,
 ) -> None:
     """A downloaded public BIDS source must survive the user-facing click path."""
     if not PUBLIC_BIDS_EEG.exists():
@@ -185,29 +153,17 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
         },
     }
     service = ApplicationService(Study())
-    scan = service.execute(
-        ScanSourceCommand(
-            source_path=str(PUBLIC_BIDS_ROOT),
-            source_hint="bids",
-        )
+    request.addfinalizer(service.close)
+    scan = execute_ok(
+        service, ScanSourceCommand(str(PUBLIC_BIDS_ROOT), source_hint="bids")
     )
-    assert scan.ok, scan.message
-    preview = service.execute(PreviewInterpretationCommand(choices=choices))
-    assert preview.ok, preview.message
-    validation = service.execute(ValidateInterpretationCommand())
-    assert validation.ok, validation.message
-    assert validation.diagnostics["validation_decision"]["decision"] == "blocked"
-
-    dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=scan.diagnostics["scan_result"],
-        preview=preview.diagnostics["preview"],
-        validation_decision=validation.diagnostics["validation_decision"],
+    dialog = open_review_dialog(
+        qtbot,
+        service,
+        scan.diagnostics["scan_result"],
         choices=choices,
+        expected_decision="blocked",
     )
-    qtbot.addWidget(dialog)
-    dialog.resize(1220, 920)
-    dialog.show()
     qtbot.wait(0)
 
     assert dialog.step_stack.currentIndex() == 0
@@ -217,7 +173,7 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
         qtbot.wait(0)
         assert dialog.step_stack.currentIndex() == expected_index
         assert dialog._step_titles[expected_index] == expected_title
-        assert _visible_step_text(dialog).strip()
+        assert visible_step_text(dialog).strip()
         assert _nested_tree_scrollbars_are_disabled(dialog)
         if expected_title == "Match Labels":
             editor = dialog.event_value_editor
@@ -256,26 +212,14 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
         **choices,
         **dict(dialog_result.get("choices") or {}),
     }
-    reviewed_preview = service.execute(
-        PreviewInterpretationCommand(choices=reviewed_choices)
-    )
-    assert reviewed_preview.ok, reviewed_preview.message
-    reviewed_validation = service.execute(ValidateInterpretationCommand())
-    assert reviewed_validation.ok, reviewed_validation.message
-    assert reviewed_validation.diagnostics["validation_decision"]["decision"] == (
-        "safe"
-    )
-    fresh_dialog = DataInterpretationPreviewDialog(
-        parent=None,
-        scan_result=scan.diagnostics["scan_result"],
-        preview=reviewed_preview.diagnostics["preview"],
-        validation_decision=reviewed_validation.diagnostics["validation_decision"],
-        initial_step="Review and Import",
+    fresh_dialog = open_review_dialog(
+        qtbot,
+        service,
+        scan.diagnostics["scan_result"],
         choices=reviewed_choices,
+        expected_decision="safe",
+        initial_step="Review and Import",
     )
-    qtbot.addWidget(fresh_dialog)
-    fresh_dialog.resize(1220, 920)
-    fresh_dialog.show()
     qtbot.wait(0)
     assert fresh_dialog.step_stack.currentIndex() == 4
     assert fresh_dialog.decision == "safe"
@@ -287,16 +231,6 @@ def test_public_bids_wizard_completes_through_visible_next_and_apply_buttons(
     assert applied.ok, applied.message
     assert applied.state.raw.files == [PUBLIC_BIDS_EEG.name]
     assert applied.state.interpretation.epoch_handoff["label_source"] == ("bids_events")
-
-
-def _visible_step_text(dialog: DataInterpretationPreviewDialog) -> str:
-    current = dialog.step_stack.currentWidget()
-    assert current is not None
-    return "\n".join(
-        label.text()
-        for label in current.findChildren(QLabel)
-        if label.isVisibleTo(current) and label.text().strip()
-    )
 
 
 def _nested_tree_scrollbars_are_disabled(

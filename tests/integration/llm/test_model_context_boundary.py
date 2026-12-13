@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from types import SimpleNamespace
-from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -109,15 +107,7 @@ def context_boundary_tokenizer():
 
 
 def _loaded_backend(tokenizer) -> tuple[LocalBackend, MagicMock]:
-    backend = LocalBackend(
-        cast(
-            LLMConfig,
-            SimpleNamespace(
-                model_name=PRIMARY_LOCAL_MODEL_ID,
-                device="cpu",
-            ),
-        )
-    )
+    backend = LocalBackend(LLMConfig(model_name=PRIMARY_LOCAL_MODEL_ID, device="cpu"))
     model = MagicMock()
     model.device = "cpu"
     backend.is_loaded = True
@@ -439,19 +429,14 @@ def test_generate_stream_removes_untrusted_context_before_tokenization_truncatio
 
 
 @pytest.mark.parametrize(
-    ("request_id", "current_request"),
-    (
-        ("emoji", "😀" * 14_000),
-        ("cjk", "龘" * 16_384),
-    ),
+    "current_request",
+    ("😀" * 14_000, "龘" * 16_384),
     ids=("emoji", "cjk"),
 )
 def test_generate_stream_rejects_oversized_current_request_before_model_generate(
     context_boundary_tokenizer,
-    request_id: str,
     current_request: str,
 ) -> None:
-    _ = request_id
     assembler = ContextAssembler({}, Study())
     for index in range(4):
         assembler.add_context(f"context-{index} " + ("z" * 5_000))
@@ -493,41 +478,17 @@ def test_generate_stream_rejects_oversized_current_request_before_model_generate
     streamer_factory.assert_not_called()
 
 
+@pytest.mark.parametrize("shadow_validate", [False, True])
 def test_generate_stream_revalidates_forged_non_finite_output_budget(
-    context_boundary_tokenizer,
+    context_boundary_tokenizer, shadow_validate
 ) -> None:
     forged_options = object.__new__(ResolvedGenerationOptions)
     object.__setattr__(forged_options, "max_new_tokens", float("nan"))
     object.__setattr__(forged_options, "do_sample", False)
     object.__setattr__(forged_options, "temperature", None)
     object.__setattr__(forged_options, "top_p", None)
-    backend, model = _loaded_backend(context_boundary_tokenizer)
-    streamer_factory = MagicMock(return_value=_EmptyStreamer())
-
-    with (
-        patch("transformers.TextIteratorStreamer", streamer_factory),
-        pytest.raises(ValueError, match="positive integer"),
-    ):
-        list(
-            backend.generate_stream(
-                [{"role": "user", "content": "😀" * 16_384}],
-                options=forged_options,
-            )
-        )
-
-    model.generate.assert_not_called()
-    streamer_factory.assert_not_called()
-
-
-def test_generate_stream_uses_unshadowable_exact_class_validation(
-    context_boundary_tokenizer,
-) -> None:
-    forged_options = object.__new__(ResolvedGenerationOptions)
-    object.__setattr__(forged_options, "max_new_tokens", float("nan"))
-    object.__setattr__(forged_options, "do_sample", False)
-    object.__setattr__(forged_options, "temperature", None)
-    object.__setattr__(forged_options, "top_p", None)
-    object.__setattr__(forged_options, "validate", lambda: None)
+    if shadow_validate:
+        object.__setattr__(forged_options, "validate", lambda: None)
     backend, model = _loaded_backend(context_boundary_tokenizer)
     streamer_factory = MagicMock(return_value=_EmptyStreamer())
 

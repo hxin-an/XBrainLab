@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from tests.integration.data_interpretation_support import (
+    execute_ok,
+    preview_bids,
+)
 from tests.integration.io.test_bids_timestamp_label_field import (
     _choices,
     _write_brainvision_bids_with_generic_flash_codes,
@@ -62,8 +67,7 @@ def test_inherited_tsv_apply_and_fresh_recipe_preserve_signal_and_events(
     )
     recipe = tmp_path / "recipe.json"
     for replay in (False, True):
-        service = ApplicationService()
-        try:
+        with closing(ApplicationService()) as service:
             if replay:
                 result = service.execute(ReloadInterpretationRecipeCommand(str(recipe)))
             else:
@@ -73,11 +77,9 @@ def test_inherited_tsv_apply_and_fresh_recipe_preserve_signal_and_events(
                 assert result.ok, result.message
                 result = service.execute(PreviewInterpretationCommand(choices=choices))
             assert result.ok, result.message
-            validated = service.execute(ValidateInterpretationCommand())
-            assert validated.ok, validated.message
+            validated = execute_ok(service, ValidateInterpretationCommand())
             assert not validated.state.interpretation.blocked_reasons
-            applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-            assert applied.ok, applied.message
+            applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
             assert len(service.study.loaded_data_list) == len(recordings)
             placement = applied.diagnostics["label_apply"]["bids_placement"]
             assert {row["eeg_file"] for row in placement} == {
@@ -104,10 +106,7 @@ def test_inherited_tsv_apply_and_fresh_recipe_preserve_signal_and_events(
                 assert hint["placement_event_count"] == 2
                 assert hint["excluded_event_count"] == 2
             if not replay:
-                saved = service.execute(SaveInterpretationRecipeCommand(str(recipe)))
-                assert saved.ok, saved.message
-        finally:
-            service.close()
+                execute_ok(service, SaveInterpretationRecipeCommand(str(recipe)))
 
 
 @pytest.mark.parametrize("change", ["modify", "add_override"])
@@ -115,10 +114,8 @@ def test_inherited_channel_change_after_validation_cannot_publish(
     tmp_path: Path, change: str
 ) -> None:
     root, recordings, choices, _waveform, channels = _inherited_dataset(tmp_path)
-    service = ApplicationService()
-    try:
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        assert service.execute(PreviewInterpretationCommand(choices=choices)).ok
+    with closing(ApplicationService()) as service:
+        preview_bids(service, root, choices)
         validated = service.execute(ValidateInterpretationCommand())
         assert not validated.state.interpretation.blocked_reasons
         if change == "add_override":
@@ -130,22 +127,16 @@ def test_inherited_channel_change_after_validation_cannot_publish(
         applied = service.execute(ApplyInterpretationCommand(confirmed=True))
         assert not applied.ok
         assert not service.study.loaded_data_list
-    finally:
-        service.close()
 
 
 def test_ambiguous_channels_are_blocked_before_apply(tmp_path: Path) -> None:
     root, _recordings, choices, _waveform, channels = _inherited_dataset(tmp_path)
     (root / "channels.tsv").write_bytes(channels.read_bytes())
-    service = ApplicationService()
-    try:
-        catalog = service.execute(
-            ScanSourceCommand(str(root), source_hint="auto", catalog_only=True)
+    with closing(ApplicationService()) as service:
+        execute_ok(
+            service, ScanSourceCommand(str(root), source_hint="auto", catalog_only=True)
         )
-        assert catalog.ok, catalog.message
-        assert service.execute(ScanSourceCommand(str(root), source_hint="bids")).ok
-        preview = service.execute(PreviewInterpretationCommand(choices=choices))
-        assert preview.ok, preview.message
+        preview_bids(service, root, choices)
         validated = service.execute(ValidateInterpretationCommand())
         assert any(
             "ambiguous" in reason
@@ -153,5 +144,3 @@ def test_ambiguous_channels_are_blocked_before_apply(tmp_path: Path) -> None:
         )
         assert not service.execute(ApplyInterpretationCommand(confirmed=True)).ok
         assert not service.study.loaded_data_list
-    finally:
-        service.close()

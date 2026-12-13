@@ -230,17 +230,26 @@ def _finish_queued_close(qtbot: Any, dispatcher: AssistantCommandDispatcher) -> 
     )
 
 
-def test_queued_dispatch_delivers_every_supported_command(qtbot: Any) -> None:
+@pytest.fixture
+def bound_dispatcher(qtbot):
     controller = _QueuedController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
     try:
-        deliveries = _dispatch_all(dispatcher)
-        assert all(deliveries.values())
-        qtbot.waitUntil(lambda: len(controller.calls) == len(deliveries))
-        assert controller.calls == list(deliveries)
+        yield controller, dispatcher
     finally:
         _finish_queued_close(qtbot, dispatcher)
+
+
+def test_queued_dispatch_delivers_every_supported_command(
+    qtbot, bound_dispatcher: Any
+) -> None:
+    controller, dispatcher = bound_dispatcher
+
+    deliveries = _dispatch_all(dispatcher)
+    assert all(deliveries.values())
+    qtbot.waitUntil(lambda: len(controller.calls) == len(deliveries))
+    assert controller.calls == list(deliveries)
 
 
 def test_dispatch_operations_reject_missing_controller() -> None:
@@ -265,52 +274,34 @@ def test_dispatch_operations_reject_after_closing_starts(qtbot: Any) -> None:
         _finish_queued_close(qtbot, dispatcher)
 
 
-def test_queued_dispatch_rejects_a_missing_signal_receiver(qtbot: Any) -> None:
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-    dispatcher.stop_requested.disconnect(controller.stop_generation)
-
-    try:
-        assert dispatcher.stop() is False
+@pytest.mark.parametrize("connected", [False, True])
+def test_stop_requires_a_live_signal_receiver(qtbot, bound_dispatcher, connected):
+    controller, dispatcher = bound_dispatcher
+    if not connected:
+        dispatcher.stop_requested.disconnect(controller.stop_generation)
+    assert dispatcher.stop() is connected
+    if connected:
+        qtbot.waitUntil(lambda: controller.calls == ["stop"], timeout=2000)
+    else:
         qtbot.wait(20)
         assert controller.calls == []
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
-
-
-def test_queued_dispatch_reports_delivery_to_a_live_receiver(qtbot: Any) -> None:
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-
-    try:
-        assert dispatcher.stop() is True
-        qtbot.waitUntil(lambda: controller.calls == ["stop"], timeout=2_000)
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
 
 
 @pytest.mark.parametrize("success", [True, False])
 def test_navigation_resolution_preserves_outcome_on_owned_command_thread(
-    qtbot, success
+    qtbot, bound_dispatcher, success
 ):
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
+    controller, dispatcher = bound_dispatcher
     request = AssistantPanelNavigationRequest(
         AssistantPanelTarget.EVALUATION,
         correlation=AssistantTurnCorrelation(generation=1, turn_id=2),
     )
-    try:
-        assert dispatcher.resolve_panel_navigation(request, success=success)
-        qtbot.waitUntil(lambda: bool(controller.navigation_resolutions), timeout=2_000)
-        assert controller.navigation_resolutions == [
-            (request, success, dispatcher.command_thread)
-        ]
-        assert controller.navigation_resolutions[0][2] is not dispatcher.thread()
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
+    assert dispatcher.resolve_panel_navigation(request, success=success)
+    qtbot.waitUntil(lambda: bool(controller.navigation_resolutions), timeout=2_000)
+    assert controller.navigation_resolutions == [
+        (request, success, dispatcher.command_thread)
+    ]
+    assert controller.navigation_resolutions[0][2] is not dispatcher.thread()
 
 
 def test_queued_dispatch_waits_for_async_controller_shutdown(qtbot: Any) -> None:
@@ -473,18 +464,16 @@ def test_bind_rejects_missing_ui_handoff_handler() -> None:
         dispatcher.bind(controller)
 
 
-def test_qobject_without_generation_worker_uses_owned_command_thread(qtbot) -> None:
-    controller = _QueuedController()
-    dispatcher = AssistantCommandDispatcher()
-    dispatcher.bind(controller)
-    try:
-        assert not hasattr(controller, "worker_thread")
-        assert dispatcher.initialize(_launch_spec())
-        qtbot.waitUntil(lambda: controller.initialization_thread is not None)
-        assert controller.initialization_thread is dispatcher.command_thread
-        assert controller.initialization_thread is not QThread.currentThread()
-    finally:
-        _finish_queued_close(qtbot, dispatcher)
+def test_qobject_without_generation_worker_uses_owned_command_thread(
+    qtbot, bound_dispatcher
+) -> None:
+    controller, dispatcher = bound_dispatcher
+
+    assert not hasattr(controller, "worker_thread")
+    assert dispatcher.initialize(_launch_spec())
+    qtbot.waitUntil(lambda: controller.initialization_thread is not None)
+    assert controller.initialization_thread is dispatcher.command_thread
+    assert controller.initialization_thread is not QThread.currentThread()
 
 
 def test_bind_rejects_non_qt_transport_without_taking_ownership() -> None:
