@@ -211,21 +211,6 @@ def pytest_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     return calls
 
 
-def test_run_shards_executes_every_declared_domain(pytest_calls) -> None:
-    run_tests._run_shards(
-        gate_name="Example",
-        shards=(
-            ("backend", ("tests/backend",)),
-            ("ui", ("tests/ui",)),
-        ),
-    )
-
-    assert pytest_calls == [
-        ("--capture=sys", "tests/backend", "-q"),
-        ("--capture=sys", "tests/ui", "-q"),
-    ]
-
-
 def test_assistant_runtime_shard_disables_only_inner_forked_plugin(
     monkeypatch,
     tmp_path,
@@ -394,136 +379,89 @@ def test_run_shards_reports_failures_after_running_remaining_domains(
     ]
 
 
-def test_all_runs_each_test_file_once_in_family_order(pytest_calls):
-    assert run_tests.main(["all"]) == 0
+@pytest.mark.parametrize("covered", [False, True], ids=["local", "linux-ci"])
+def test_all_dispatches_every_test_file_once(covered, monkeypatch, pytest_calls):
+    if covered:
+        monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
+        run_tests._dispatch("all", None)
+        assert os.environ["XBL_TEST_COVERAGE"] == "1"
+        assert [
+            (_selectors(call), "--cov=XBrainLab" in call) for call in pytest_calls
+        ] == [
+            (paths, command != "linux-integration-agent-timing")
+            for command, shards in run_tests.LINUX_CI_GROUPS
+            for _, paths in shards
+            if paths
+        ]
+    else:
+        assert run_tests.main(["all"]) == 0
     files = [
-        path
-        for call in pytest_calls
-        for path in _expand_test_paths(
-            tuple(arg for arg in call if arg.startswith("tests/"))
-        )
+        path for call in pytest_calls for path in _expand_test_paths(_selectors(call))
     ]
     roots = ("unit", "integration", "regression")
     assert Counter(files) == Counter(
         path for root in roots for path in Path("tests", root).rglob("test_*.py")
     )
-    assert list(dict.fromkeys(path.parts[1] for path in files)) == list(roots)
+    if not covered:
+        assert list(dict.fromkeys(path.parts[1] for path in files)) == list(roots)
 
 
-def test_covered_all_gate_uses_the_reviewed_wall_clock_split(monkeypatch, pytest_calls):
-    monkeypatch.setenv("XBL_TEST_COVERAGE", "1")
-    run_tests._dispatch("all", None)
-    assert [(call[1], "--cov=XBrainLab" in call) for call in pytest_calls] == [
-        (paths[0], command not in run_tests.LINUX_CI_UNCOVERED_COMMANDS)
-        for command, shards in run_tests.LINUX_CI_GROUPS
-        for _, paths in shards
-        if paths
-    ]
-    assert os.environ["XBL_TEST_COVERAGE"] == "1"
+def _selectors(call):
+    return tuple(arg for arg in call if arg.startswith("tests/"))
 
 
-def test_platform_gate_runs_only_explicit_cross_platform_regressions(
-    pytest_calls,
-) -> None:
+def test_platform_dispatches_explicit_ci_groups_once(pytest_calls):
     assert run_tests.main(["platform"]) == 0
-
-    expected_calls = [
-        ("--capture=sys", *paths, "-q") for _label, paths in run_tests.PLATFORM_SHARDS
-    ]
-    assert pytest_calls == expected_calls
-
-    selected_paths = [
-        path for _label, paths in run_tests.PLATFORM_SHARDS for path in paths
-    ]
-    assert selected_paths
-    assert len(selected_paths) == len(set(selected_paths))
-    selected_files = [Path(path.split("::", 1)[0]) for path in selected_paths]
-    assert all(path.is_file() for path in selected_files)
-    wizard = Path("tests/unit/ui/dialogs/dataset/import_wizard")
-    assert set(wizard.glob("test_*.py")) <= set(selected_files)
-    assert all(path.name.startswith("test_") for path in selected_files)
-    assert "tests/unit" not in selected_paths
-    assert "tests/integration" not in selected_paths
-    assert "tests/regression" not in selected_paths
-
-
-def test_platform_native_lifecycle_tests_keep_separate_process_boundaries() -> None:
-    native_lifecycle_paths = {
-        "tests/integration/ui/test_native_render_lifecycle.py",
-        "tests/integration/ui/test_preprocess_async_filter_lifecycle.py",
-        "tests/integration/ui/test_preprocess_native_lifecycle.py",
-    }
-    path_to_label = {
-        path: label
-        for label, paths in run_tests.PLATFORM_SHARDS
-        for path in paths
-        if path in native_lifecycle_paths
-    }
-
-    assert set(path_to_label) == native_lifecycle_paths
-    assert len(set(path_to_label.values())) == len(native_lifecycle_paths)
-
-
-def test_platform_product_gate_includes_braindecode_catalog_runtime() -> None:
-    groups = dict(run_tests.PLATFORM_CI_GROUPS)
-    product_shards = dict(groups["platform-product-lifecycle"])
-
-    assert product_shards["braindecode-catalog-runtime"] == (
-        "tests/integration/pipeline/test_braindecode_catalog_matrix.py",
+    assert run_tests.PLATFORM_CI_COMMANDS == (
+        "platform-core-contracts",
+        "platform-product-lifecycle",
     )
+    shards = tuple(
+        shard for _, group in run_tests.PLATFORM_CI_GROUPS for shard in group
+    )
+    assert shards == run_tests.PLATFORM_SHARDS
+    assert pytest_calls == [("--capture=sys", *paths, "-q") for _, paths in shards]
+
+    assert len(dict(shards)) == len(shards)
+    paths = [path for _, paths in shards for path in paths]
+    assert len(paths) == len(set(paths))
+    files = {Path(path.partition("::")[0]) for path in paths}
+    assert all(path.is_file() and path.name.startswith("test_") for path in files)
+    wizard = Path("tests/unit/ui/dialogs/dataset/import_wizard")
+    assert set(wizard.glob("test_*.py")) <= files
+    assert Path("tests/unit/test_architecture_compliance.py") not in files
+    assert ("tests/unit/scripts/test_windows_daily_launcher.py" in paths) == (
+        sys.platform == "win32"
+    )
+    for name in (
+        "native_render_lifecycle",
+        "preprocess_async_filter_lifecycle",
+        "preprocess_native_lifecycle",
+    ):
+        assert (
+            "--capture=sys",
+            f"tests/integration/ui/test_{name}.py",
+            "-q",
+        ) in pytest_calls
 
 
 @pytest.mark.parametrize("windows", [True, False])
-def test_platform_core_contracts_cover_cache_and_resource_identity(
-    windows: bool,
-) -> None:
+def test_platform_jobs_keep_portability_and_product_contracts(windows):
     groups = run_tests.platform_ci_groups(windows=windows)
-    core_shards = dict(groups["platform-core-contracts"])
-
+    core = dict(groups["platform-core-contracts"])
     assert {
         "tests/unit/backend/application/test_application_interpretation_preparation.py",
         "tests/unit/backend/load_data/test_parsed_cache.py",
         "tests/unit/backend/load_data/test_resource_reader.py",
         "tests/unit/backend/utils/test_filesystem_identity.py",
-    } <= set(core_shards["portability-contracts"])
-
-
-def test_process_and_launcher_contracts_retain_manual_environment() -> None:
-    groups = dict(run_tests.PLATFORM_CI_GROUPS)
-    core_shards = dict(groups["platform-product-lifecycle"])
-
-    assert (
-        "tests/unit/scripts/test_manual_environment.py"
-        in core_shards["process-and-launcher-contracts"]
+    } <= set(core["portability-contracts"])
+    product = dict(groups["platform-product-lifecycle"])
+    assert product["braindecode-catalog-runtime"] == (
+        "tests/integration/pipeline/test_braindecode_catalog_matrix.py",
     )
-
-
-def test_daily_launcher_is_required_only_on_windows() -> None:
-    paths = dict(run_tests.PLATFORM_SHARDS)["process-and-launcher-contracts"]
-    assert ("tests/unit/scripts/test_windows_daily_launcher.py" in paths) == (
-        sys.platform == "win32"
-    )
-
-
-def test_platform_ci_groups_partition_focused_platform_gate_exactly_once() -> None:
-    grouped_shards = [
-        shard for _command, shards in run_tests.PLATFORM_CI_GROUPS for shard in shards
-    ]
-
-    assert grouped_shards == list(run_tests.PLATFORM_SHARDS)
-    assert len(grouped_shards) == len(set(grouped_shards))
-    assert run_tests.PLATFORM_CI_COMMANDS == (
-        "platform-core-contracts",
-        "platform-product-lifecycle",
-    )
-
-
-def test_platform_gate_does_not_repeat_os_neutral_architecture_suite() -> None:
-    selected_paths = {
-        path for _label, paths in run_tests.PLATFORM_SHARDS for path in paths
-    }
-
-    assert "tests/unit/test_architecture_compliance.py" not in selected_paths
+    launcher = product["process-and-launcher-contracts"]
+    assert "tests/unit/scripts/test_manual_environment.py" in launcher
+    assert ("tests/unit/scripts/test_windows_daily_launcher.py" in launcher) == windows
 
 
 def _expand_test_paths(paths: tuple[str, ...]) -> list[Path]:
@@ -535,21 +473,6 @@ def _expand_test_paths(paths: tuple[str, ...]) -> list[Path]:
         else:
             expanded.append(path)
     return expanded
-
-
-def test_linux_ci_groups_partition_the_authoritative_suite_exactly_once() -> None:
-    grouped_files: list[Path] = []
-    for _command, shards in run_tests.LINUX_CI_GROUPS:
-        for _label, paths in shards:
-            grouped_files.extend(sorted(_expand_test_paths(paths)))
-
-    authoritative_files = {
-        *Path("tests/unit").rglob("test_*.py"),
-        *Path("tests/integration").rglob("test_*.py"),
-        *Path("tests/regression").rglob("test_*.py"),
-    }
-
-    assert Counter(grouped_files) == Counter(authoritative_files)
 
 
 def test_linux_ci_isolates_only_wall_clock_agent_timing_from_coverage() -> None:
@@ -570,18 +493,8 @@ def test_linux_ci_isolates_qt_domains_in_separate_processes() -> None:
     groups = dict(run_tests.LINUX_CI_GROUPS)
 
     assert groups["linux-unit-ui"] == run_tests.UI_UNIT_SHARDS
-    assert all(paths != ("tests/unit/ui",) for _label, paths in groups["linux-unit-ui"])
     assert dict(groups["linux-integration-rest"])["assistant-runtime"] == (
         "tests/integration/assistant_runtime",
-    )
-    unit_ui_files = {
-        path
-        for _label, paths in groups["linux-unit-ui"]
-        for path in _expand_test_paths(paths)
-    }
-    assert (
-        Path("tests/integration/assistant_runtime/test_lifecycle.py")
-        not in unit_ui_files
     )
 
 
@@ -590,9 +503,9 @@ def test_linux_ci_isolates_qt_domains_in_separate_processes() -> None:
 )
 def test_ci_group_preserves_declared_process_boundaries(command, shards, pytest_calls):
     run_tests._dispatch(command, None)
-    assert [
-        tuple(arg for arg in call if arg.startswith("tests/")) for call in pytest_calls
-    ] == [paths for _, paths in shards if paths]
+    assert [_selectors(call) for call in pytest_calls] == [
+        paths for _, paths in shards if paths
+    ]
 
 
 def _write_linux_ci_evidence(
@@ -840,58 +753,40 @@ def test_backend_uses_the_isolated_runner_and_requests_coverage(
     assert "--cov=XBrainLab" in args
 
 
-def test_declared_integration_shards_cover_every_test_domain() -> None:
-    declared_paths = {
-        Path(path) for _label, paths in run_tests.INTEGRATION_SHARDS for path in paths
-    }
-    actual_domains = {
-        path
-        for path in Path("tests/integration").iterdir()
-        if path.is_dir() and any(path.rglob("test_*.py"))
-    }
-
-    assert declared_paths == actual_domains
-
-
 @pytest.mark.parametrize(
     ("domain", "shards"),
-    [("ui", run_tests.UI_UNIT_SHARDS), ("llm", run_tests.LLM_UNIT_SHARDS)],
+    [
+        ("ui", run_tests.UI_UNIT_SHARDS),
+        ("llm", run_tests.LLM_UNIT_SHARDS),
+        ("integration", run_tests.INTEGRATION_SHARDS),
+    ],
 )
-def test_native_domains_run_in_isolated_processes(pytest_calls, domain, shards):
+def test_domains_dispatch_one_process_per_directory(pytest_calls, domain, shards):
     assert run_tests.main([domain]) == 0
-    root = Path("tests/unit") / domain
-    root_tests = {path.as_posix() for path in root.glob("test_*.py")}
-    subdirectories = {
-        path.as_posix()
+    integration = domain == "integration"
+    root = Path("tests/integration") if integration else Path("tests/unit", domain)
+    directories = [
+        (path.as_posix(),)
         for path in root.iterdir()
         if path.is_dir() and any(path.rglob("test_*.py"))
-    }
-    assert {
-        path for _, paths in shards for path in paths
-    } == root_tests | subdirectories
-    assert len(pytest_calls) == len(subdirectories) + 1
-    assert all(root.as_posix() not in call for call in pytest_calls)
-    assert pytest_calls == [("--capture=sys", *paths, "-q") for _, paths in shards]
-
-
-def test_ui_shard_paths_are_portable_posix_cli_arguments() -> None:
-    assert all(
-        "\\" not in path for _label, paths in run_tests.UI_UNIT_SHARDS for path in paths
-    )
-
-
-@pytest.mark.parametrize(
-    ("domain", "shards"),
-    [("ui", run_tests.UI_UNIT_SHARDS), ("llm", run_tests.LLM_UNIT_SHARDS)],
-)
-def test_default_unit_gate_preserves_native_boundaries(pytest_calls, domain, shards):
-    assert run_tests.main(["unit"]) == 0
-    root = f"tests/unit/{domain}"
-    calls = [
-        call for call in pytest_calls if any(path.startswith(root) for path in call)
     ]
-    assert len(calls) == len(shards)
-    assert all(root not in call for call in calls)
+    roots = tuple(path.as_posix() for path in sorted(root.glob("test_*.py")))
+    expected = Counter(directories)
+    if roots:
+        expected[roots] += 1
+    assert Counter(_selectors(call) for call in pytest_calls) == expected
+    if integration:
+        assert Counter(paths for _, paths in shards) == Counter(directories)
+        return
+    expected_calls = [("--capture=sys", *paths, "-q") for _, paths in shards]
+    assert pytest_calls == expected_calls
+    pytest_calls.clear()
+    assert run_tests.main(["unit"]) == 0
+    assert [
+        call
+        for call in pytest_calls
+        if any(path.startswith(root.as_posix()) for path in call)
+    ] == expected_calls
 
 
 def test_retired_mcp_gate_is_not_exposed_by_test_runner() -> None:

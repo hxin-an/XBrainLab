@@ -5,6 +5,8 @@ import json
 import os
 import sys
 import time
+from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,11 @@ from scripts.dev.handoff_gate_spec import (
     EnvironmentPolicy,
     GateSpec,
     OutcomePolicy,
+)
+from scripts.dev.pytest_completion_attestation import (
+    REQUIRED_PYTEST_RUNNER_ID,
+    SHARDED_PYTEST_RUNNER_ID,
+    build_attestation,
 )
 from scripts.dev.sensitive_path_redaction import contains_sensitive_path
 from scripts.validation.capture_artifacts import (
@@ -816,14 +823,87 @@ def test_failed_evidence_replacement_leaves_no_temporary_file(tmp_path):
     assert list(tmp_path.iterdir()) == [target]
 
 
+def _terminal_verdict(spec, runner, args, outcomes):
+    payload = build_attestation(
+        runner=runner,
+        command_args=args,
+        exit_code=0,
+        counts=dict(
+            Counter(outcomes.values()), collected=len(outcomes), executed=len(outcomes)
+        ),
+        outcomes=outcomes,
+    )
+    return recorder_module._gate_outcome(
+        spec,
+        {"return_code": 0, "timed_out": False, "source_stable": True},
+        json.dumps(payload).encode(),
+    )
+
+
+@pytest.mark.parametrize(
+    "check_id",
+    [
+        name
+        for name, spec in registry.HANDOFF_GATE_SPECS.items()
+        if "scripts.dev.run_required_pytest_gate" in spec.argv
+    ],
+)
+def test_focused_handoff_requires_exact_terminal_scope(check_id):
+    spec = registry.HANDOFF_GATE_SPECS[check_id]
+    args = spec.argv[spec.argv.index("--capture=sys") :]
+    nodes = [
+        (path if "::" in path else path + "::test_example") + "[case]"
+        for path in args
+        if path.startswith("tests/")
+    ]
+
+    def verdict(selected):
+        return _terminal_verdict(
+            spec, REQUIRED_PYTEST_RUNNER_ID, args, dict.fromkeys(selected, "passed")
+        )
+
+    assert verdict(nodes)["passed"]
+    unrelated = "tests/other.py::test_borrowed"
+    assert "no terminal evidence" in verdict([unrelated])["failure_reason"]
+    assert (
+        "outside the declared scope" in verdict([*nodes, unrelated])["failure_reason"]
+    )
+    for i, node in enumerate(nodes):
+        wrong = nodes.copy()
+        wrong[i] = (
+            unrelated if "::test_example" in node else node.replace("[case]", "_other")
+        )
+        assert "no terminal evidence" in verdict(wrong)["failure_reason"]
+
+
+def test_complete_handoff_only_requires_its_mandatory_subset_to_pass():
+    spec = registry.HANDOFF_GATE_SPECS["complete-regression"]
+    outcomes = {
+        path + "::test_example": "passed" for path in spec.required_pytest_selectors
+    }
+    outcomes["tests/other.py::test_optional"] = "skipped"
+    assert _terminal_verdict(spec, SHARDED_PYTEST_RUNNER_ID, ("all",), outcomes)[
+        "passed"
+    ]
+    outcomes[next(iter(outcomes))] = "skipped"
+    failed = _terminal_verdict(spec, SHARDED_PYTEST_RUNNER_ID, ("all",), outcomes)
+    assert "did not pass" in failed["failure_reason"]
+
+
+def test_handoff_rejects_drift_between_gate_and_producer():
+    spec = registry.HANDOFF_GATE_SPECS["command-spine"]
+    with pytest.raises(ValueError, match="pytest entrypoint"):
+        replace(spec, argv=(*spec.argv[:-2], "-q"))
+    with pytest.raises(ValueError, match="pytest entrypoint"):
+        replace(spec, argv=("python-other", *spec.argv[7:]))
+
+
 def _pytest_gate(
     tmp_path,
     monkeypatch,
     check_id,
     source,
     *,
-    selectors=(),
-    flags=(),
     filename="test_required_gate.py",
     artifacts=(),
     environment=None,
@@ -835,28 +915,19 @@ def _pytest_gate(
     evidence_root = (
         repo / "build" / "handoff-evidence" / git_output(repo, "rev-parse", "HEAD")
     )
-    attestation = f"pytest-attestations/{check_id}.json"
     runner = Path(recorder_module.__file__).with_name("run_required_pytest_gate.py")
-    spec = GateSpec(
-        check_id=check_id,
-        section="7",
-        argv=(
-            sys.executable,
-            str(runner),
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            *flags,
-            "-q",
-            filename,
-        ),
+    monkeypatch.setattr(registry, "_PYTEST_RUNNER", (sys.executable, str(runner)))
+    spec = registry._pytest_gate(
+        check_id,
+        "7",
+        filename,
         timeout_seconds=30,
-        outcome=OutcomePolicy.pytest_strict(),
-        required_artifact_paths=(*artifacts, attestation),
         environment=environment or EnvironmentPolicy(),
-        pytest_attestation_path=attestation,
-        required_pytest_selectors=selectors,
     )
+    if artifacts:
+        spec = replace(
+            spec, required_artifact_paths=(*artifacts, *spec.required_artifact_paths)
+        )
     _install_test_gates(monkeypatch, spec)
     return repo, evidence_root, spec, branch
 
@@ -914,8 +985,8 @@ def test_pytest_required_selector_without_terminal_evidence_fails_closed(
         tmp_path,
         monkeypatch,
         "pytest-required-selector",
-        "def test_present():\n    pass\n",
-        selectors=("test_required_gate.py::test_missing",),
+        "def test_present(request):\n"
+        "    request.node._nodeid = 'other.py::test_present'\n",
     )
     assert record["return_code"] == 0
     assert record["passed"] is False
@@ -931,12 +1002,12 @@ def test_early_pytest_exit_with_fake_summary_cannot_be_recorded_as_pass(
         monkeypatch,
         "early-exit",
         "import os\n\ndef test_early_exit():\n"
-        "    print('================ 1 passed in 0.01s ================', flush=True)\n"
+        "    os.write(1, b'================ 1 passed in 0.01s ================\\n')\n"
         "    os._exit(0)\n",
-        flags=("-s",),
     )
     assert record["return_code"] == 0
     assert record["passed"] is False
+    assert "1 passed in 0.01s" in record["stdout_tail"]
     assert record["pytest_outcomes"]["passed"] == 0
     assert "attestation was not produced" in record["failure_reason"].lower()
 

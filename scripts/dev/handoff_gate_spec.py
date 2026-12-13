@@ -127,9 +127,8 @@ class GateSpec:
             raise ValueError(f"Gate {self.check_id!r} requires exact non-empty argv.")
         if self.timeout_seconds <= 0:
             raise ValueError(f"Gate {self.check_id!r} requires a positive timeout.")
-        pytest_contract = _pytest_attestation_contract(self.argv)
         if self.outcome.require_pytest_attestation:
-            if pytest_contract is None or self.pytest_attestation_path is None:
+            if self.pytest_attestation_contract() is None:
                 raise ValueError(
                     f"Gate {self.check_id!r} requires an attesting pytest entrypoint."
                 )
@@ -180,12 +179,6 @@ class GateSpec:
                 raise ValueError(
                     f"Gate {self.check_id!r} pytest attestation must also be required."
                 )
-            expected_argument = f"{EVIDENCE_ROOT_TOKEN}/{self.pytest_attestation_path}"
-            if expected_argument not in self.argv:
-                raise ValueError(
-                    f"Gate {self.check_id!r} does not write its registered pytest "
-                    "attestation path."
-                )
 
     def resolve_argv(self, evidence_root: Path) -> tuple[str, ...]:
         root = str(evidence_root.expanduser().resolve())
@@ -193,54 +186,22 @@ class GateSpec:
 
     def pytest_attestation_contract(self) -> tuple[str, tuple[str, ...]] | None:
         """Return the trusted runner identity and its exact logical arguments."""
-        return _pytest_attestation_contract(self.argv)
-
-
-def _pytest_attestation_contract(
-    argv: tuple[str, ...],
-) -> tuple[str, tuple[str, ...]] | None:
-    """Recognize only source-controlled runners that attest normal completion."""
-    tokens = list(argv)
-    if tokens[:1] == ["prlimit"] and "--" in tokens:
-        tokens = tokens[tokens.index("--") + 1 :]
-    if tokens[:2] == ["poetry", "run"]:
-        tokens = tokens[2:]
-        if tokens[:1] == ["--"]:
-            tokens = tokens[1:]
-    if not tokens:
-        return None
-    executable = tokens[0].replace("\\", "/").rsplit("/", maxsplit=1)[-1]
-    if not executable.casefold().startswith("python"):
-        return None
-    runner_name = ""
-    runner_args: list[str]
-    if tokens[1:2] == ["-m"] and len(tokens) >= 3:
-        runner_name = tokens[2].casefold()
-        runner_args = tokens[3:]
-    elif len(tokens) >= 2:
-        runner_name = tokens[1].replace("\\", "/").rsplit("/", maxsplit=1)[-1]
-        runner_name = runner_name.casefold()
-        runner_args = tokens[2:]
-    else:
-        return None
-    if runner_name in {
-        "run_required_pytest_gate.py",
-        "scripts.dev.run_required_pytest_gate",
-    }:
-        if "--result-json" not in runner_args or "--" not in runner_args:
+        path = self.pytest_attestation_path
+        selectors = self.required_pytest_selectors
+        if not path or not selectors:
             return None
-        separator = runner_args.index("--")
-        return REQUIRED_PYTEST_RUNNER_ID, tuple(runner_args[separator + 1 :])
-    if runner_name in {"run_tests.py", "scripts.dev.run_tests"}:
-        if "--result-json" not in runner_args or not runner_args:
-            return None
-        command = runner_args[0]
-        return SHARDED_PYTEST_RUNNER_ID, (command,)
-    if runner_name == "run_local_handoff_regression.py":
-        if "--evidence-dir" not in runner_args or "--result-json" not in runner_args:
-            return None
-        return SHARDED_PYTEST_RUNNER_ID, ("all",)
-    return None
+        if self.check_id == "complete-regression":
+            if (
+                self.outcome == COMPLETE_REGRESSION_OUTCOME
+                and path == _REGRESSION_ATTESTATION
+                and self.argv == _REGRESSION_ARGV
+            ):
+                return SHARDED_PYTEST_RUNNER_ID, ("all",)
+        elif self.outcome == _STRICT_PYTEST and self.argv == _pytest_argv(
+            path, selectors
+        ):
+            return REQUIRED_PYTEST_RUNNER_ID, required_pytest_args(selectors)
+        return None
 
 
 _POETRY_EXEC = ("poetry", "run", "--")
@@ -306,6 +267,30 @@ COMPLETE_REGRESSION_OUTCOME = OutcomePolicy(
 
 
 _NATIVE_PYTHON = (*_PRLIMIT, *_POETRY_EXEC, "python")
+_PYTEST_RUNNER = (*_NATIVE_PYTHON, "-m", "scripts.dev.run_required_pytest_gate")
+_REGRESSION_ATTESTATION = "pytest-attestations/complete-regression.json"
+_REGRESSION_ARGV = (
+    *_NATIVE_PYTHON,
+    "scripts/dev/run_local_handoff_regression.py",
+    "--evidence-dir",
+    f"{EVIDENCE_ROOT_TOKEN}/complete-regression-shards",
+    "--result-json",
+    f"{EVIDENCE_ROOT_TOKEN}/{_REGRESSION_ATTESTATION}",
+)
+
+
+def required_pytest_args(selectors: tuple[str, ...]) -> tuple[str, ...]:
+    return ("--capture=sys", *selectors, "-q")
+
+
+def _pytest_argv(attestation: str, selectors: tuple[str, ...]) -> tuple[str, ...]:
+    return (
+        *_PYTEST_RUNNER,
+        "--result-json",
+        f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
+        "--",
+        *required_pytest_args(selectors),
+    )
 
 
 def _pytest_gate(
@@ -321,22 +306,13 @@ def _pytest_gate(
         check_id=check_id,
         section=section,
         lane="checks",
-        argv=(
-            *_NATIVE_PYTHON,
-            "-m",
-            "scripts.dev.run_required_pytest_gate",
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/{attestation}",
-            "--",
-            "--capture=sys",
-            *selectors,
-            "-q",
-        ),
+        argv=_pytest_argv(attestation, selectors),
         timeout_seconds=timeout_seconds,
         environment=environment,
         outcome=_STRICT_PYTEST,
         required_artifact_paths=(attestation,),
         pytest_attestation_path=attestation,
+        required_pytest_selectors=selectors,
     )
 
 
@@ -457,22 +433,15 @@ _GATE_SPECS = (
     GateSpec(
         check_id="complete-regression",
         section="2",
-        argv=(
-            *_NATIVE_PYTHON,
-            "scripts/dev/run_local_handoff_regression.py",
-            "--evidence-dir",
-            f"{EVIDENCE_ROOT_TOKEN}/complete-regression-shards",
-            "--result-json",
-            f"{EVIDENCE_ROOT_TOKEN}/pytest-attestations/complete-regression.json",
-        ),
+        argv=_REGRESSION_ARGV,
         timeout_seconds=7200,
         environment=_QT_MNE_LOCAL_RUNTIME,
         outcome=COMPLETE_REGRESSION_OUTCOME,
         required_artifact_paths=(
-            "pytest-attestations/complete-regression.json",
+            _REGRESSION_ATTESTATION,
             "complete-regression-shards",
         ),
-        pytest_attestation_path="pytest-attestations/complete-regression.json",
+        pytest_attestation_path=_REGRESSION_ATTESTATION,
         required_pytest_selectors=(
             "tests/unit/backend/application/test_import_boundaries.py",
             "tests/unit/test_architecture_compliance.py",

@@ -40,9 +40,7 @@ def test_ci_has_required_public_dataset_gate() -> None:
     )
     assert workflow.count("scripts.dev.run_required_pytest_gate") == 2
     assert "test-results/required-public-io.json" in workflow
-    contract = HANDOFF_GATE_SPECS["required-public-io"].pytest_attestation_contract()
-    assert contract is not None
-    for node in (item for item in contract[1] if item.startswith("tests/")):
+    for node in HANDOFF_GATE_SPECS["required-public-io"].required_pytest_selectors:
         assert node in workflow
     assert "scripts/validation/run_public_cross_source_training_smoke.py" in workflow
     assert "--format json --strict" in workflow

@@ -319,6 +319,24 @@ def test_public_pytest_gate_rejects_a_renamed_receipt_and_borrowed_outcomes(
     path.write_text(json.dumps(result), encoding="utf-8")
     assert "no terminal evidence" in verify([("required-pytest", path)])[0]
 
+    nodes = {
+        arg if "::" in arg else arg + "::test_example": "passed"
+        for arg in producer_args
+        if arg.startswith("tests/")
+    }
+
+    def check_nodes():
+        result["outcomes"] = nodes
+        for key in ("collected", "executed", "passed"):
+            result["counts"][key] = len(nodes)
+        path.write_text(json.dumps(result), encoding="utf-8")
+        return verify([("required-pytest", path)])
+
+    assert check_nodes() == ()
+
+    del nodes["tests/unit/scripts/captured_public_matrices.py::test_example"]
+    assert "captured_public_matrices.py" in check_nodes()[0]
+
 
 def test_required_ci_collects_all_invalid_results(verify, tmp_path):
     required = []

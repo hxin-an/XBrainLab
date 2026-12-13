@@ -20,6 +20,7 @@ from scripts.dev.handoff_gate_spec import (
     COMPLETE_REGRESSION_OUTCOME,
     HANDOFF_GATE_SPECS,
     OutcomePolicy,
+    required_pytest_args,
 )
 from scripts.dev.pytest_completion_attestation import (
     REQUIRED_PYTEST_RUNNER_ID,
@@ -76,18 +77,11 @@ def _pytest_validator(
             "Linux",
         ):
             return None
-        invocation = HANDOFF_GATE_SPECS[gate_id].pytest_attestation_contract()
-        if invocation is None:
-            return None
-        runner, args = invocation
+        selectors = HANDOFF_GATE_SPECS[gate_id].required_pytest_selectors
         if gate_id == "required-public-io":
             # CI also checks the two JSONs that the public-fixture job just produced.
-            args = (
-                *args[:-1],
-                "tests/unit/scripts/captured_public_matrices.py",
-                args[-1],
-            )
-        selectors = tuple(arg for arg in args if arg.startswith("tests/"))
+            selectors += ("tests/unit/scripts/captured_public_matrices.py",)
+        runner, args = REQUIRED_PYTEST_RUNNER_ID, required_pytest_args(selectors)
     else:
         from scripts.dev.run_tests import platform_ci_groups
 

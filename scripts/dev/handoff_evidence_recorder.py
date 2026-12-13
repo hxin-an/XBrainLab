@@ -29,6 +29,7 @@ from scripts.dev.owned_process_group import spawn_owned_process, terminate_and_c
 from scripts.dev.pytest_completion_attestation import (
     COUNT_NAMES,
     OUTCOME_NAMES,
+    REQUIRED_PYTEST_RUNNER_ID,
     required_outcome_failure,
     validate_attestation_payload,
 )
@@ -884,6 +885,7 @@ def _validated_pytest_attestation(
         failure = required_outcome_failure(
             attestation,
             spec.required_pytest_selectors,
+            require_exact_scope=runner == REQUIRED_PYTEST_RUNNER_ID,
         )
     return attestation, failure
 
