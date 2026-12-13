@@ -59,6 +59,7 @@ def test_visualizer_closes_owned_figure_when_plotting_fails():
             ((769, "Left hand"), (770, "Right hand")),
             [(0, "Left hand"), (1, "Right hand")],
         ),
+        ((0, 1), ((0, "01"), (1, "1")), [(0, "01"), (1, "1")]),
         ((0, 1), ((1, "left"), (2, "right")), [(0, "left"), (1, "right")]),
         (("0", "1"), ((0, "left"), (1, "right")), [("0", "left"), ("1", "right")]),
         ((769, 770), ((769, "left"), (770, "right")), [(769, "left"), (770, "right")]),

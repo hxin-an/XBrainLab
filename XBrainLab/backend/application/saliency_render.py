@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from XBrainLab.backend.evaluation.folds import (
+    EvaluationTargets,
+    admitted_cross_fold_runs,
+)
 from XBrainLab.backend.evaluation.results import (
+    EvaluationCrossFoldChoice,
     EvaluationCrossFoldIdentity,
     validate_cross_fold_indices,
     validate_result_index,
@@ -22,15 +27,12 @@ from XBrainLab.backend.training.state import TrainingReadBoundary
 if TYPE_CHECKING:
     from XBrainLab.backend.saliency.provenance import SaliencyProducerIdentity
 from .errors import PreconditionError
-from .evaluation_render import (
-    EvaluationCrossFoldChoice,
-    build_evaluation_cross_fold_choices,
-)
 from .montage_capability import (
     MontageCoordinateDimension,
     project_montage_geometry,
 )
 from .render_arrays import readonly_array
+from .saliency_coverage import ordered_store_keys
 from .training_runtime import TrainingRuntimePort
 from .view_publication import (
     ApplicationViewPublication,
@@ -162,10 +164,9 @@ class SaliencyCrossFoldChoice:
 
 @dataclass(frozen=True)
 class _ValidatedSaliencyCrossFoldChoice:
-    """One admitted choice and the exact records validated for its render."""
+    """One admitted choice with its validated contexts and EEG axes."""
 
     choice: SaliencyCrossFoldChoice
-    records: tuple[Any, ...]
     contexts: tuple[Any, ...]
     epoch_data: tuple[Any, ...]
 
@@ -429,7 +430,7 @@ class SaliencyRenderPublication:
 
 def _plan_runs(holder: Any) -> list[Any]:
     getter = getattr(holder, "get_plans", None)
-    value = getter() if callable(getter) else getattr(holder, "train_record_list", ())
+    value = getter() if callable(getter) else ()
     if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Iterable):
         return []
     return list(value)
@@ -516,22 +517,6 @@ def _context_axis_identity(context: Any) -> tuple[Any, ...]:
     )
 
 
-def _ordered_store_keys(
-    store: Mapping[object, Any],
-    class_map: tuple[tuple[object, str], ...],
-) -> tuple[object, ...] | None:
-    indexed = tuple(range(len(class_map)))
-    if all(key in store for key in indexed):
-        return indexed
-    event_codes = tuple(key for key, _name in class_map)
-    if all(key in store for key in event_codes):
-        return event_codes
-    names = tuple(name for _key, name in class_map)
-    if all(name in store for name in names):
-        return names
-    return None
-
-
 def _validated_method_keys(
     records: list[Any],
     method: str,
@@ -556,7 +541,7 @@ def _validated_method_keys(
         store = getattr(record, attribute, None)
         if not isinstance(store, Mapping) or not store:
             return None
-        keys = _ordered_store_keys(store, class_map)
+        keys = ordered_store_keys(store, class_map)
         if keys is None or (expected_keys is not None and keys != expected_keys):
             return None
         expected_keys = keys
@@ -586,10 +571,9 @@ def visualization_cross_fold_choices(
     plans: Iterable[Any],
 ) -> Iterator[tuple[EvaluationCrossFoldChoice, SaliencyCrossFoldChoice | None]]:
     """Pair each admitted evaluation fold set with its available saliency."""
-    indexed_plans = list(plans)
-    for evaluation in build_evaluation_cross_fold_choices(indexed_plans):
+    for evaluation, targets in admitted_cross_fold_runs(plans, _plan_runs):
         try:
-            saliency = _validate_saliency_cross_fold_choice(indexed_plans, evaluation)
+            saliency = _validate_saliency_cross_fold_choice(targets, evaluation)
         except (AssertionError, TypeError, ValueError):
             yield evaluation, None
         else:
@@ -597,23 +581,18 @@ def visualization_cross_fold_choices(
 
 
 def _validate_saliency_cross_fold_choice(
-    indexed_plans: list[Any],
+    targets: EvaluationTargets,
     evaluation_choice: EvaluationCrossFoldChoice,
 ) -> _ValidatedSaliencyCrossFoldChoice:
     identity = SaliencyCrossFoldIdentity.from_evaluation(evaluation_choice.identity)
     records: list[Any] = []
     contexts: list[Any] = []
     epoch_data_items: list[Any] = []
-    repeats: set[int] = set()
-    for member in identity.members:
-        holder, run = _holder_and_run(indexed_plans, member)
-        repeat = getattr(run, "repeat", None)
-        if isinstance(repeat, bool) or not isinstance(repeat, int):
+    for holder, run, record in targets:
+        # Evaluation can display legacy records without a repeat. Pooling
+        # saliency still requires a recorded repeat for every member.
+        if getattr(run, "repeat", None) is None:
             raise ValueError("cross-fold run repeat is unavailable")
-        repeats.add(repeat)
-        record = _saliency_eval_record(run)
-        if record is None:
-            raise ValueError("cross-fold saliency record is unavailable")
         if _record_source_split(record) != "test":
             raise ValueError("cross-fold saliency must use test data")
         producer_identity = _saliency_producer_identity(holder, run, record)
@@ -628,8 +607,6 @@ def _validate_saliency_cross_fold_choice(
         records.append(record)
         contexts.append(context)
         epoch_data_items.append(epoch_data)
-    if len(repeats) != 1:
-        raise ValueError("cross-fold run identity differs")
     axis_identities = {_context_axis_identity(context) for context in contexts}
     if len(axis_identities) != 1:
         raise ValueError("cross-fold EEG axes differ")
@@ -666,7 +643,6 @@ def _validate_saliency_cross_fold_choice(
                 for index, store_key in enumerate(class_store_keys)
             ),
         ),
-        records=tuple(records),
         contexts=tuple(contexts),
         epoch_data=tuple(epoch_data_items),
     )
@@ -946,7 +922,7 @@ class SaliencyRenderPublisher:
             boundary=before_boundary,
         )
 
-        data = self._copy_render_data(request)
+        data, targets = self._copy_render_data(request)
 
         after_boundary = self._capture_training_boundary()
         after_publication = self._get_publication()
@@ -955,6 +931,7 @@ class SaliencyRenderPublisher:
             or after_publication.usable is False
             or after_boundary != before_boundary
             or not after_boundary.stable
+            or not self._targets_current(request.run, targets)
         ):
             raise self._stale_error(
                 request,
@@ -1014,43 +991,56 @@ class SaliencyRenderPublisher:
                 boundary,
             )
 
-    def _copy_render_data(self, request: SaliencyRenderRequest) -> SaliencyRenderData:
+    def _holders(self) -> list[Any]:
         if not self._training_runtime.has_trainer():
             raise self._target_error("Training results are no longer available")
-        holders = self._iterable_items(
-            self._training_runtime.training_plan_holders(),
-            "Training plan collection",
+        return self._iterable_items(
+            self._training_runtime.training_plan_holders(), "Training plan collection"
         )
-        if isinstance(request.run, SaliencyCrossFoldIdentity):
-            return self._copy_cross_fold_render_data(request, holders)
-        return self._copy_single_run_render_data(request, holders)
 
-    def _copy_single_run_render_data(
-        self,
-        request: SaliencyRenderRequest,
-        holders: list[Any],
-    ) -> SaliencyRenderData:
-        if not isinstance(request.run, SaliencyRunIdentity):
-            raise TypeError("single-run render requires a SaliencyRunIdentity")
-        plan_index = request.run.plan.plan_index
-        if plan_index >= len(holders):
-            raise self._target_error(
-                "The selected training plan is no longer available"
+    def _targets_current(
+        self, selection: SaliencySelectionIdentity, targets: EvaluationTargets
+    ) -> bool:
+        """Recheck only selected objects, without revalidating prediction arrays."""
+        holders = self._holders()
+        cross_fold = isinstance(selection, SaliencyCrossFoldIdentity)
+        members = selection.members if cross_fold else (selection,)
+        for member, (holder, run, record) in zip(members, targets, strict=True):
+            current_holder, current_run = _holder_and_run(holders, member)
+            if current_holder is not holder or current_run is not run:
+                return False
+            # Reloaded primary and test sidecar can be separate objects. Check
+            # the same lookup that actually supplied this render's arrays.
+            current_record = (
+                run.get_evaluation_record_for_split("test")
+                if cross_fold
+                else _saliency_eval_record(run)
             )
-        holder = holders[plan_index]
-        runs_getter = getattr(holder, "get_plans", None)
-        runs = (
-            self._iterable_items(runs_getter(), "Training run collection")
-            if callable(runs_getter)
-            else []
-        )
-        if request.run.run_index >= len(runs):
-            raise self._target_error("The selected training run is no longer available")
-        run = runs[request.run.run_index]
+            if current_record is not record:
+                return False
+        return True
+
+    def _copy_render_data(
+        self, request: SaliencyRenderRequest
+    ) -> tuple[SaliencyRenderData, EvaluationTargets]:
+        holders = self._holders()
+        if isinstance(request.run, SaliencyCrossFoldIdentity):
+            for choice, targets in admitted_cross_fold_runs(holders, _plan_runs):
+                if (
+                    SaliencyCrossFoldIdentity.from_evaluation(choice.identity)
+                    == request.run
+                ):
+                    return self._copy_cross_fold_render_data(
+                        request, choice, targets
+                    ), targets
+            raise self._target_error(
+                "The selected cross-fold saliency summary is no longer available"
+            )
+        holder, run = _holder_and_run(holders, request.run)
         eval_record = _saliency_eval_record(run)
         if eval_record is None:
             raise self._target_error("The selected run has no evaluation record")
-
+        targets = ((holder, run, eval_record),)
         dataset, epoch_data = _dataset_and_epochs(holder)
         saliency_store = self._saliency_store(eval_record, request.method)
         class_map, producer_identities = self._validated_class_map(
@@ -1079,39 +1069,22 @@ class SaliencyRenderPublisher:
             fold_count=1,
             producer_identities=producer_identities,
             subject_choices=subject_choices,
-        )
+        ), targets
 
     def _copy_cross_fold_render_data(
         self,
         request: SaliencyRenderRequest,
-        holders: list[Any],
+        evaluation_choice: EvaluationCrossFoldChoice,
+        targets: EvaluationTargets,
     ) -> SaliencyRenderData:
-        if not isinstance(request.run, SaliencyCrossFoldIdentity):
-            raise TypeError("cross-fold render requires a SaliencyCrossFoldIdentity")
-        evaluation_choice = next(
-            (
-                candidate
-                for candidate in build_evaluation_cross_fold_choices(holders)
-                if SaliencyCrossFoldIdentity.from_evaluation(candidate.identity)
-                == request.run
-            ),
-            None,
-        )
-        if evaluation_choice is None:
-            raise self._target_error(
-                "The selected cross-fold saliency summary is no longer available"
-            )
         try:
-            validated = _validate_saliency_cross_fold_choice(
-                holders,
-                evaluation_choice,
-            )
+            validated = _validate_saliency_cross_fold_choice(targets, evaluation_choice)
         except (AssertionError, TypeError, ValueError):
             raise self._target_error(
                 "The selected cross-fold saliency summary is no longer available"
             ) from None
         choice = validated.choice
-        if choice.identity != request.run or request.method not in choice.methods:
+        if request.method not in choice.methods:
             raise self._target_error(
                 "The selected cross-fold saliency summary is no longer available"
             )
@@ -1120,14 +1093,12 @@ class SaliencyRenderPublisher:
             raise self._target_error("Cross-fold epoch metadata is unavailable")
         fold_stores: list[Mapping[object, Any]] = []
         subject_names: dict[int, str] = {}
-        for member, record, epoch_data, context in zip(
-            choice.identity.members,
-            validated.records,
+        for (holder, _run, record), epoch_data, context in zip(
+            targets,
             validated.epoch_data,
             validated.contexts,
             strict=True,
         ):
-            holder, _run = _holder_and_run(holders, member)
             store, subjects = self._subject_saliency_store(
                 request,
                 holder.get_dataset(),
@@ -1247,8 +1218,8 @@ class SaliencyRenderPublisher:
         ):
             raise invalid_mapping()
         choices = tuple((subject_id, names[subject_id]) for subject_id in present_ids)
-        keys = _ordered_store_keys(store, class_map)
-        if keys is None or len(keys) != len(store):
+        keys = ordered_store_keys(store, class_map)
+        if keys is None:
             raise invalid_mapping()
         filtered: dict[object, np.ndarray] = {}
         for class_index, key in enumerate(keys):

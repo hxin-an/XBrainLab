@@ -126,6 +126,22 @@ def test_projector_does_not_guess_partial_normalized_class_keys() -> None:
     assert [item.store_key for item in coverage.classes] == [None, None]
 
 
+def test_partial_key_cannot_identify_both_event_and_another_class_name():
+    record = SimpleNamespace(
+        saliency_context=SimpleNamespace(
+            class_map=((769, "770"), (770, "Right")),
+            channel_names=("C3", "C4"),
+            epoch_sample_count=2,
+        ),
+        saliency_context_status="verified",
+        gradient={770: np.ones((1, 2, 2), dtype=np.float32)},
+    )
+    gradient = SaliencyCoverageProjector().project_eval_record(record)[0]
+    assert not gradient.available
+    assert not gradient.complete
+    assert all(item.store_key is None for item in gradient.classes)
+
+
 def test_projector_matches_partial_explicit_event_code_and_class_name() -> None:
     projector = SaliencyCoverageProjector()
     eval_record = SimpleNamespace(

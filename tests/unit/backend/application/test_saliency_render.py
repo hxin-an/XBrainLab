@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import copy, deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -217,6 +218,23 @@ def _fold_holders(
     )
 
 
+def _publisher_for_holders(holders, *, montage_provider=None):
+    boundary = TrainingReadBoundary.no_trainer()
+    publication = SimpleNamespace(generation=4, usable=True, training_boundary=boundary)
+    return SaliencyRenderPublisher(
+        training_runtime=cast(
+            TrainingRuntimePort,
+            SimpleNamespace(
+                has_trainer=lambda: True,
+                training_plan_holders=lambda: holders,
+            ),
+        ),
+        get_publication=lambda: cast(ApplicationViewPublication, publication),
+        capture_training_boundary=lambda: boundary,
+        effective_montage_provider=montage_provider,
+    )
+
+
 def _manual_geometry_publisher(
     positions: tuple[tuple[float, float, float], ...],
     *,
@@ -238,26 +256,7 @@ def _manual_geometry_publisher(
         plan_index=0,
         test_mask=(True,),
     )
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = cast(
-        ApplicationViewPublication,
-        SimpleNamespace(
-            generation=4,
-            usable=True,
-            training_boundary=boundary,
-        ),
-    )
-    publisher = SaliencyRenderPublisher(
-        training_runtime=cast(
-            TrainingRuntimePort,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: (holder,),
-            ),
-        ),
-        get_publication=lambda: publication,
-        capture_training_boundary=lambda: boundary,
-    )
+    publisher = _publisher_for_holders((holder,))
     return publisher, SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
 
 
@@ -397,15 +396,6 @@ def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
         plan_index=0,
         test_mask=(True,),
     )
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = cast(
-        ApplicationViewPublication,
-        SimpleNamespace(
-            generation=4,
-            usable=True,
-            training_boundary=boundary,
-        ),
-    )
     montage = SimpleNamespace(
         source="bids",
         channel_names=("C3", "C4", "Cz"),
@@ -417,18 +407,7 @@ def test_bids_geometry_requires_full_coverage_without_subsetting() -> None:
         supports_topographic=True,
         supports_three_dimensional=False,
     )
-    publisher = SaliencyRenderPublisher(
-        training_runtime=cast(
-            TrainingRuntimePort,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: (holder,),
-            ),
-        ),
-        get_publication=lambda: publication,
-        capture_training_boundary=lambda: boundary,
-        effective_montage_provider=lambda: montage,
-    )
+    publisher = _publisher_for_holders((holder,), montage_provider=lambda: montage)
     identity = SaliencyRunIdentity(SaliencyPlanIdentity(0), 0)
 
     map_render = publisher.publish(
@@ -567,28 +546,7 @@ def test_cross_fold_choices_reject_distinct_subject_cohorts() -> None:
 def test_cross_fold_render_pools_out_of_fold_epochs_and_normalizes_shared() -> None:
     holders = _fold_holders()
     choice = _only_saliency_choice(holders)
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = cast(
-        ApplicationViewPublication,
-        SimpleNamespace(
-            generation=4,
-            usable=True,
-            training_boundary=boundary,
-        ),
-    )
-    runtime = cast(
-        TrainingRuntimePort,
-        SimpleNamespace(
-            has_trainer=lambda: True,
-            training_plan_holders=lambda: holders,
-        ),
-    )
-    publisher = SaliencyRenderPublisher(
-        training_runtime=runtime,
-        get_publication=lambda: publication,
-        capture_training_boundary=lambda: boundary,
-    )
-
+    publisher = _publisher_for_holders(holders)
     request = SaliencyRenderRequest(
         publication_generation=4,
         run=choice.identity,
@@ -632,27 +590,7 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     choice = _only_saliency_choice(holders)
     for holder in holders:
         holder._run.record.validation_calls = 0
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = cast(
-        ApplicationViewPublication,
-        SimpleNamespace(
-            generation=4,
-            usable=True,
-            training_boundary=boundary,
-        ),
-    )
-    publisher = SaliencyRenderPublisher(
-        training_runtime=cast(
-            TrainingRuntimePort,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: holders,
-            ),
-        ),
-        get_publication=lambda: publication,
-        capture_training_boundary=lambda: boundary,
-    )
-
+    publisher = _publisher_for_holders(holders)
     publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -664,29 +602,84 @@ def test_cross_fold_render_validates_each_selected_fold_once() -> None:
     assert [holder._run.record.validation_calls for holder in holders] == [1, 1]
 
 
+@pytest.mark.parametrize(
+    ("cross_fold", "target"),
+    [(cross, part) for cross in (False, True) for part in ("holder", "run", "record")]
+    + [(True, "test_split"), (False, "unselected")],
+)
+def test_render_checks_only_selected_targets_at_same_generation(
+    monkeypatch, cross_fold, target
+):
+    holders = list(_fold_holders())
+    publisher = _publisher_for_holders(holders)
+    choice = _only_saliency_choice(holders)
+    identity = choice.identity if cross_fold else choice.identity.members[0]
+    index = int(cross_fold)
+    run = holders[index]._run
+    original = run.record
+    original.validation_calls = 0
+
+    def read_boundary():
+        if original.validation_calls:
+            if target == "holder":
+                holders[index] = copy(holders[index])
+            elif target == "run":
+                holders[index]._run = copy(run)
+            elif target == "test_split":
+                monkeypatch.setattr(
+                    run,
+                    "get_evaluation_record_for_split",
+                    lambda split: deepcopy(original),
+                )
+            elif target == "unselected":
+                holders[1] = copy(holders[1])
+            else:
+                run.record = deepcopy(original)
+                run.record.gradient[0] *= 99
+        return TrainingReadBoundary.no_trainer()
+
+    monkeypatch.setattr(publisher, "_capture_training_boundary", read_boundary)
+    request = SaliencyRenderRequest(4, identity, "Gradient")
+    if target == "unselected":
+        data = publisher.publish(request).data
+        np.testing.assert_array_equal(data.saliency_by_class[0], original.gradient[0])
+    else:
+        with pytest.raises(PreconditionError) as stale:
+            publisher.publish(request)
+        assert stale.value.diagnostics["saliency_render_stale"]
+    assert original.validation_calls == 1
+
+
+@pytest.mark.parametrize("test_has_saliency", [True, False])
+def test_cross_fold_uses_admitted_test_sidecar_instead_of_primary(
+    monkeypatch, test_has_saliency
+):
+    holders = _fold_holders()
+    identity = _only_saliency_choice(holders).identity
+    run = holders[0]._run
+    primary = deepcopy(run.record)
+    primary.gradient[0] *= 99
+    monkeypatch.setattr(run, "get_saliency_eval_record", lambda: primary)
+    if not test_has_saliency:
+        run.record.gradient.clear()
+    ((_, summary),) = visualization_cross_fold_choices(holders)
+    publisher = _publisher_for_holders(holders)
+    request = SaliencyRenderRequest(4, identity, "Gradient")
+    if test_has_saliency:
+        assert summary is not None
+        data = publisher.publish(request).data
+        np.testing.assert_array_equal(data.saliency_by_class[0][:, 0, 0], [1, 3, 10])
+    else:
+        assert summary is None
+        with pytest.raises(PreconditionError) as stale:
+            publisher.publish(request)
+        assert stale.value.diagnostics["saliency_render_stale"]
+
+
 def test_cross_fold_render_keeps_immutable_shared_storage() -> None:
     holders = _fold_holders()
     choice = _only_saliency_choice(holders)
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = cast(
-        ApplicationViewPublication,
-        SimpleNamespace(
-            generation=4,
-            usable=True,
-            training_boundary=boundary,
-        ),
-    )
-    publisher = SaliencyRenderPublisher(
-        training_runtime=cast(
-            TrainingRuntimePort,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: holders,
-            ),
-        ),
-        get_publication=lambda: publication,
-        capture_training_boundary=lambda: boundary,
-    )
+    publisher = _publisher_for_holders(holders)
     render = publisher.publish(
         SaliencyRenderRequest(
             publication_generation=4,
@@ -841,23 +834,7 @@ def _subject_publisher(*, split="test"):
     if split == "validation":
         holder.dataset.val_mask = holder.dataset.test_mask.copy()
         holder.dataset.test_mask = np.zeros(7, dtype=bool)
-    return _publisher_for_subject_holders((holder,)), holder, record
-
-
-def _publisher_for_subject_holders(holders):
-    boundary = TrainingReadBoundary.no_trainer()
-    publication = SimpleNamespace(generation=4, usable=True, training_boundary=boundary)
-    return SaliencyRenderPublisher(
-        training_runtime=cast(
-            TrainingRuntimePort,
-            SimpleNamespace(
-                has_trainer=lambda: True,
-                training_plan_holders=lambda: holders,
-            ),
-        ),
-        get_publication=lambda: cast(ApplicationViewPublication, publication),
-        capture_training_boundary=lambda: boundary,
-    )
+    return _publisher_for_holders((holder,)), holder, record
 
 
 def _subject_request(subject_id=None, **kwargs):
@@ -907,6 +884,18 @@ def test_subject_normalization_uses_filtered_values_and_preserves_metadata():
         np.testing.assert_array_equal(result.data.saliency_by_class[1][:, 0, 0], [0.5])
 
 
+@pytest.mark.parametrize(
+    "keys",
+    [("0", "1"), ("769", "770"), (np.int64(769), np.int64(770)), ("Left", "Right")],
+)
+def test_subject_uses_saved_keys_in_model_order(keys):
+    publisher, _, record = _subject_publisher()
+    record.gradient = {keys[i]: record.gradient[i] for i in (1, 0)}
+    data = publisher.publish(_subject_request(10)).data
+    np.testing.assert_array_equal(data.saliency_by_class[keys[0]][:, 0, 0], [1.0, 4.0])
+    np.testing.assert_array_equal(data.saliency_by_class[keys[1]][:, 0, 0], [2.0])
+
+
 @pytest.mark.parametrize("subject_id", [30, 999])
 def test_subject_outside_evaluated_split_is_rejected(subject_id):
     publisher, _holder, _record = _subject_publisher()
@@ -941,7 +930,7 @@ def test_subject_cross_fold_pools_only_selected_trials_in_fold_order():
     epoch.get_subject_list = lambda: np.array([10, 20, 10, 10, 20])
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
-    publisher = _publisher_for_subject_holders(holders)
+    publisher = _publisher_for_holders(holders)
     choice = _only_saliency_choice(holders)
     request = replace(_subject_request(10), run=choice.identity)
     result = publisher.publish(request).data
@@ -1063,7 +1052,7 @@ def test_subject_cross_fold_accepts_subject_missing_from_one_admitted_fold():
     epoch.get_subject_list = lambda: np.array([10, 10, 10, 20, 20])
     epoch.get_label_list = lambda: np.array([0, 0, 1, 0, 1])
     epoch.get_subject_map = lambda: {10: "Alice", 20: "Bob"}
-    publisher = _publisher_for_subject_holders(holders)
+    publisher = _publisher_for_holders(holders)
     choice = _only_saliency_choice(holders)
     result = publisher.publish(replace(_subject_request(10), run=choice.identity)).data
     assert result.subject_choices == ((10, "Alice"), (20, "Bob"))

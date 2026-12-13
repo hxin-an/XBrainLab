@@ -121,115 +121,45 @@ def _render_data(record, epochs, method="Gradient") -> SaliencyRenderData:
     )
 
 
-@pytest.mark.parametrize("absolute", [True, False])
-@pytest.mark.parametrize(
-    "epochs, n_class",
-    [
-        (Epochs(get_preprocessed_data_list(2)), 2),
-        (Epochs(get_preprocessed_data_list(3)), 3),
-        (Epochs(get_preprocessed_data_list(4)), 4),
-    ],
-)
-@pytest.mark.parametrize("visualizer", MAGNITUDE_VISUALIZERS)
-@pytest.mark.parametrize("mask_out", [True, False])
-def test_map(absolute, epochs, n_class, visualizer, mask_out):
-    label = np.ones(10)
-    output = np.ones((10, n_class))
-    gradient = {i: np.zeros((10, 2, 4)) for i in range(n_class)}
-    if mask_out:
-        gradient[0] = np.array([])
-    epochs.set_channels(ch_names, np.random.rand(len(ch_names), 3))
+@pytest.fixture(params=(2, 3, 4))
+def render_epochs(request):
+    epochs = Epochs(get_preprocessed_data_list(request.param))
+    positions = np.random.default_rng(42).random((len(ch_names), 3))
+    epochs.set_channels(ch_names, positions.tolist())
+    return epochs, request.param
 
-    # Create dummy data for new EvalRecord arguments
-    gradient_input = gradient.copy()
-    smoothgrad = gradient.copy()
-    smoothgrad_sq = gradient.copy()
-    vargrad = gradient.copy()
 
-    if mask_out:
-        with pytest.raises(SaliencyArtifactIntegrityError) as error:
-            _bound_eval_record(
-                epochs,
-                label,
-                output,
-                gradient,
-                gradient_input,
-                smoothgrad,
-                smoothgrad_sq,
-                vargrad,
-            )
-        assert error.value.reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
-        return
-    eval_record = _bound_eval_record(
-        epochs,
-        label,
-        output,
-        gradient,
-        gradient_input,
-        smoothgrad,
-        smoothgrad_sq,
-        vargrad,
-    )
-    visualizer = visualizer(_render_data(eval_record, epochs))
-    assert visualizer.get_plt("Gradient", absolute) is not None
-    assert sum([len(i.images) for i in visualizer.fig.axes]) == n_class
-    assert len([axis for axis in visualizer.fig.axes if axis.get_title()]) == n_class
-    plt.close(visualizer.fig)
+@pytest.mark.parametrize("samples", (4, 100))
+def test_partial_class_store_rejected_before_render(render_epochs, samples):
+    epochs, count = render_epochs
+    gradient = {i: np.zeros((10, 2, samples)) for i in range(count)}
+    gradient[0] = np.array([])
+    with pytest.raises(SaliencyArtifactIntegrityError) as error:
+        _bound_eval_record(epochs, np.ones(10), np.ones((10, count)), gradient)
+    assert error.value.reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
 
 
 @pytest.mark.parametrize(
-    "epochs, n_class",
-    [
-        (Epochs(get_preprocessed_data_list(2)), 2),
-        (Epochs(get_preprocessed_data_list(3)), 3),
-        (Epochs(get_preprocessed_data_list(4)), 4),
-    ],
+    "visualizer, absolute",
+    [(viz, absolute) for viz in MAGNITUDE_VISUALIZERS for absolute in (True, False)]
+    + [(SaliencySpectrogramMapViz, None)],
 )
-@pytest.mark.parametrize("mask_out", [True, False])
-@pytest.mark.parametrize("visualizer", [SaliencySpectrogramMapViz])
-def test_eval_plot(epochs, n_class, mask_out, visualizer):
-    label = np.ones(10)
-    output = np.ones((10, n_class))
-    gradient = {i: np.zeros((10, 2, 100)) for i in range(n_class)}
-    if mask_out:
-        gradient[0] = np.array([])
-    epochs.set_channels(ch_names, np.random.rand(len(ch_names), 3))
-
-    # Create dummy data for new EvalRecord arguments
-    gradient_input = gradient.copy()
-    smoothgrad = gradient.copy()
-    smoothgrad_sq = gradient.copy()
-    vargrad = gradient.copy()
-
-    if mask_out:
-        with pytest.raises(SaliencyArtifactIntegrityError) as error:
-            _bound_eval_record(
-                epochs,
-                label,
-                output,
-                gradient,
-                gradient_input,
-                smoothgrad,
-                smoothgrad_sq,
-                vargrad,
-            )
-        assert error.value.reason is SaliencyIntegrityReason.PARTIAL_COVERAGE
-        return
-    eval_record = _bound_eval_record(
-        epochs,
-        label,
-        output,
-        gradient,
-        gradient_input,
-        smoothgrad,
-        smoothgrad_sq,
-        vargrad,
+def test_map(render_epochs, visualizer, absolute):
+    epochs, count = render_epochs
+    samples = 100 if absolute is None else 4
+    gradient = {i: np.zeros((10, 2, samples)) for i in range(count)}
+    record = _bound_eval_record(epochs, np.ones(10), np.ones((10, count)), gradient)
+    renderer = visualizer(_render_data(record, epochs))
+    figure = (
+        renderer.get_plt("Gradient")
+        if absolute is None
+        else renderer.get_plt("Gradient", absolute)
     )
-    visualizer = visualizer(_render_data(eval_record, epochs))
-    assert visualizer.get_plt("Gradient") is not None
-    assert sum([len(i.images) for i in visualizer.fig.axes]) == n_class
-    assert len([axis for axis in visualizer.fig.axes if axis.get_title()]) == n_class
-    plt.close(visualizer.fig)
+    assert sum(len(axis.images) for axis in figure.axes) == count
+    assert [axis.get_title() for axis in figure.axes if axis.get_title()] == [
+        f"c{i}" for i in range(count)
+    ]
+    plt.close(figure)
 
 
 @pytest.mark.parametrize(

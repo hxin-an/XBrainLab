@@ -1,5 +1,6 @@
 """Lightweight canonical names and record stores for saliency methods."""
 
+from numbers import Integral
 from typing import Any, Final
 
 SALIENCY_METHOD_STORE_NAMES: Final[dict[str, str]] = {
@@ -22,3 +23,10 @@ def has_saliency_data(value: Any) -> bool:
     except TypeError:
         # Missing stores and scalar placeholders have no class or trial axis.
         return False
+
+
+def saliency_class_token(value: object) -> tuple[str, object]:
+    """Match integer codes and their JSON keys without conflating 01 with 1."""
+    if isinstance(value, (str, Integral)) and not isinstance(value, bool):
+        return ("label", str(value).strip())
+    return ("typed", (type(value), repr(value)))
