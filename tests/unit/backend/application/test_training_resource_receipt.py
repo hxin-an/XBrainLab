@@ -13,6 +13,7 @@ from XBrainLab.backend.application.resource_guard import (
     ResourceConfirmationRequiredError,
     ResourcePreflightResult,
 )
+from XBrainLab.backend.application.training_runtime import TrainingRuntimeContext
 
 
 class _ExplodingBytesArray:
@@ -76,12 +77,12 @@ class _Dataset:
         return self.name
 
 
-def _context() -> tuple[dict[str, Any], _Dataset]:
+def _context() -> tuple[TrainingRuntimeContext, _Dataset]:
     dataset = _Dataset()
     return (
-        {
-            "datasets": [dataset],
-            "training_option": SimpleNamespace(
+        TrainingRuntimeContext(
+            datasets=(dataset,),
+            training_option=SimpleNamespace(
                 use_cpu=True,
                 bs=8,
                 epoch=2,
@@ -94,12 +95,12 @@ def _context() -> tuple[dict[str, Any], _Dataset]:
                 get_device=lambda: "cpu",
                 get_optim_name=lambda: "Adam",
             ),
-            "model_holder": SimpleNamespace(
+            model_holder=SimpleNamespace(
                 target_model=type("EEGNet", (), {}),
                 model_params_map={"input_size": 256, "num_classes": 2},
                 pretrained_weight_path=None,
             ),
-        },
+        ),
         dataset,
     )
 
@@ -112,7 +113,7 @@ def _warning_preflight() -> ResourcePreflightResult:
     )
 
 
-def _fingerprint(context: dict[str, Any]) -> str:
+def _fingerprint(context: TrainingRuntimeContext) -> str:
     annotated = receipt_module.TrainingResourceReceiptAuthority().annotate(
         TrainCommand(),
         context,

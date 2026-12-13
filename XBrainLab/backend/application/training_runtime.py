@@ -63,14 +63,6 @@ class TrainingRuntimeContext:
     training_option: Any | None
     model_holder: Any | None
 
-    def to_mapping(self) -> dict[str, Any]:
-        """Return the compatibility mapping consumed by receipt fingerprinting."""
-        return {
-            "datasets": list(self.datasets),
-            "training_option": self.training_option,
-            "model_holder": self.model_holder,
-        }
-
 
 @dataclass(frozen=True, slots=True)
 class TrainingConfigurationSnapshot:
@@ -216,11 +208,11 @@ class StudyTrainingRuntime:
 
     def resource_context(self) -> TrainingRuntimeContext:
         """Capture the current resource-estimation inputs without UI knowledge."""
-        configuration = self.configuration_snapshot()
+        manager = self._manager
         return TrainingRuntimeContext(
+            model_holder=manager.model_holder,
+            training_option=manager.training_option,
             datasets=tuple(self._study.datasets),
-            training_option=configuration.training_option,
-            model_holder=configuration.model_holder,
         )
 
     def replace_study_training(

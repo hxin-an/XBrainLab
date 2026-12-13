@@ -998,9 +998,8 @@ def check_training_resource_preflight(
     model_holder: Any | None = None,
 ) -> ResourcePreflightResult:
     """Return resource issues before a training run starts."""
-    dataset_list = list(datasets or [])
     estimate = estimate_training_resources(
-        dataset_list,
+        datasets,
         training_option,
         model_holder=model_holder,
     )

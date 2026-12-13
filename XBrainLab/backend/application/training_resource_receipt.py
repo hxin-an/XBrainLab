@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from .resource_receipt import (
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
+from .training_runtime import TrainingRuntimeContext
 from .training_snapshot import (
     model_name,
     model_params_snapshot,
@@ -46,7 +48,7 @@ class TrainingResourceReceiptAuthority(PreflightReceiptAuthority):
     def annotate(
         self,
         command: TrainCommand,
-        context: dict[str, Any],
+        context: TrainingRuntimeContext,
         preflight: ResourcePreflightResult,
     ) -> ResourcePreflightResult:
         """Attach deterministic fingerprints without issuing a token."""
@@ -59,10 +61,8 @@ class TrainingResourceReceiptAuthority(PreflightReceiptAuthority):
                 "preflight_fingerprint": preflight_fingerprint,
             }
         )
-        return ResourcePreflightResult(
-            issues=preflight.issues,
-            warnings=preflight.warnings,
-            unknowns=preflight.unknowns,
+        return replace(
+            preflight,
             diagnostics={
                 **preflight.diagnostics,
                 "configuration_fingerprint": configuration_fingerprint,
@@ -87,15 +87,15 @@ class TrainingResourceReceiptAuthority(PreflightReceiptAuthority):
 
 def _configuration_fingerprint(
     command: TrainCommand,
-    context: dict[str, Any],
+    context: TrainingRuntimeContext,
 ) -> str:
-    model_holder = context.get("model_holder")
+    model_holder = context.model_holder
     payload = {
         "command": {
             "append": bool(command.append),
             "interactive": bool(command.interactive),
         },
-        "training_option": training_option_snapshot(context.get("training_option")),
+        "training_option": training_option_snapshot(context.training_option),
         "model": {
             "name": model_name(model_holder),
             "params": model_params_snapshot(model_holder),
@@ -105,7 +105,7 @@ def _configuration_fingerprint(
         },
         "datasets": [
             _dataset_descriptor(dataset, index=index)
-            for index, dataset in enumerate(context.get("datasets", []) or [])
+            for index, dataset in enumerate(context.datasets)
         ],
     }
     return fingerprint_resource_scope(payload)

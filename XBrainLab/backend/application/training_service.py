@@ -323,9 +323,21 @@ class TrainingCommandService:
         datasets: Sequence[Any],
     ) -> tuple[ResourcePreflightResult, bool]:
         """Authorize one train command against its prepared dataset candidate."""
-        context = self._resource_preflight_context()
-        context["datasets"] = list(datasets)
-        preflight = self._build_resource_preflight(command, context)
+        context = replace(
+            self.training_runtime.resource_context(), datasets=tuple(datasets)
+        )
+        preflight = check_training_resource_preflight(
+            context.datasets, context.training_option, context.model_holder
+        )
+        diagnostics = {
+            **preflight.diagnostics,
+            "payload_type": "training_resource_preflight",
+            "model_name": snapshot_model_name(context.model_holder),
+            "training_batch_size": getattr(context.training_option, "bs", None),
+        }
+        preflight = self._resource_receipts.annotate(
+            command, context, replace(preflight, diagnostics=diagnostics)
+        )
         receipt_reused = self._resource_receipts.authorize(command, preflight)
         return preflight, receipt_reused
 
@@ -560,38 +572,6 @@ class TrainingCommandService:
         )
         owned_work_checkpoint("Training preview model holder ready")
         return holder
-
-    def _build_resource_preflight(
-        self,
-        command: TrainCommand,
-        context: dict[str, Any],
-    ) -> ResourcePreflightResult:
-        """Build preflight diagnostics and fingerprints for one train command."""
-        preflight = check_training_resource_preflight(
-            context.get("datasets", []),
-            context.get("training_option"),
-            context.get("model_holder"),
-        )
-        option = context.get("training_option")
-        diagnostics = {
-            **preflight.diagnostics,
-            "payload_type": "training_resource_preflight",
-            "model_name": snapshot_model_name(context.get("model_holder")),
-            "training_batch_size": getattr(option, "bs", None),
-        }
-        return self._resource_receipts.annotate(
-            command,
-            context,
-            ResourcePreflightResult(
-                issues=preflight.issues,
-                warnings=preflight.warnings,
-                unknowns=preflight.unknowns,
-                diagnostics=diagnostics,
-            ),
-        )
-
-    def _resource_preflight_context(self) -> dict[str, Any]:
-        return self.training_runtime.resource_context().to_mapping()
 
     def handle_clear_training_history(self, command: Command) -> HandlerResult:
         if not isinstance(command, ClearTrainingHistoryCommand):
