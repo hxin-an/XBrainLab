@@ -1264,6 +1264,19 @@ def test_training_resource_block_preserves_active_dataset_and_trainer(
     service.training.start_training.assert_not_called()
 
 
+def _allow_training_with_dataset_ids(monkeypatch):
+    monkeypatch.setattr(
+        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
+        lambda datasets, *_args: ResourcePreflightResult(
+            issues=(),
+            diagnostics={
+                "risk_level": "safe",
+                "dataset_ids": [id(dataset) for dataset in datasets],
+            },
+        ),
+    )
+
+
 def test_training_start_failure_restores_active_dataset_trainer_and_history(
     service_factory,
     monkeypatch,
@@ -1285,16 +1298,7 @@ def test_training_start_failure_restores_active_dataset_trainer_and_history(
     service.training.start_training = MagicMock(
         side_effect=fail_after_replacement_trainer_is_published
     )
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda datasets, *_args: ResourcePreflightResult(
-            issues=(),
-            diagnostics={
-                "risk_level": "safe",
-                "dataset_ids": [id(dataset) for dataset in datasets],
-            },
-        ),
-    )
+    _allow_training_with_dataset_ids(monkeypatch)
 
     result = service.execute(TrainCommand(confirmed=True))
 
@@ -1452,16 +1456,7 @@ def test_training_restart_failure_restores_verified_split_history(
     _save_split_and_configure_training(service)
     candidate = materialized_dataset(epoch)
     _next_split(service, candidate)
-    monkeypatch.setattr(
-        "XBrainLab.backend.application.training_service.check_training_resource_preflight",
-        lambda datasets, *_args: ResourcePreflightResult(
-            issues=(),
-            diagnostics={
-                "risk_level": "safe",
-                "dataset_ids": [id(dataset) for dataset in datasets],
-            },
-        ),
-    )
+    _allow_training_with_dataset_ids(monkeypatch)
     _allow_start(service)
     assert service.execute(TrainCommand(confirmed=True)).ok is True
 

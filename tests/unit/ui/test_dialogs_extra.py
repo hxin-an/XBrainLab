@@ -306,12 +306,10 @@ class TestEpochingDialog:
         assert footer is not None
         assert footer.isVisibleTo(dialog)
 
-    def test_import_handoff_preselects_epoch_targets(self, qtbot):
+    @staticmethod
+    def _bids_epoch_dialog(qtbot, events):
         data = MagicMock()
-        data.get_event_list.return_value = (
-            None,
-            {"Left hand": 1, "Right hand": 2, "Artifact": 99},
-        )
+        data.get_event_list.return_value = (None, events)
         data.get_runtime_detail.return_value = {
             "source": "BIDS events.tsv",
             "placement_method": "interval",
@@ -319,8 +317,8 @@ class TestEpochingDialog:
             "time_field": "onset",
             "duration_field": "duration",
             "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "placement_event_count": 3,
-            "unknown_duration_count": 3,
+            "placement_event_count": len(events),
+            "unknown_duration_count": len(events),
             "class_map": {"left": "Left hand", "right": "Right hand"},
         }
         handoff = {
@@ -336,6 +334,12 @@ class TestEpochingDialog:
             epoch_context=build_epoching_context([data], epoch_handoff=handoff),
         )
         qtbot.addWidget(dialog)
+        return dialog
+
+    def test_import_handoff_preselects_epoch_targets(self, qtbot):
+        dialog = self._bids_epoch_dialog(
+            qtbot, {"Left hand": 1, "Right hand": 2, "Artifact": 99}
+        )
 
         assert dialog.event_list is not None
         assert dialog.handoff_label is None
@@ -508,35 +512,7 @@ class TestEpochingDialog:
         assert not dialog.baseline_check.isChecked()
 
     def test_import_handoff_uses_checked_events_not_stale_selection(self, qtbot):
-        data = MagicMock()
-        data.get_event_list.return_value = (
-            None,
-            {"Left hand": 1, "Right hand": 2},
-        )
-        data.get_runtime_detail.return_value = {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 0, "min": None, "max": None},
-            "placement_event_count": 2,
-            "unknown_duration_count": 2,
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-        }
-        handoff = {
-            "ready": True,
-            "supervised_ready": True,
-            "default_epoch_events": ["Left hand", "Right hand"],
-            "selected_event_names": ["Left hand", "Right hand"],
-            "label_source": "bids_events",
-            "placement_modes": ["interval"],
-        }
-        dialog = EpochingDialog(
-            None,
-            epoch_context=build_epoching_context([data], epoch_handoff=handoff),
-        )
-        qtbot.addWidget(dialog)
+        dialog = self._bids_epoch_dialog(qtbot, {"Left hand": 1, "Right hand": 2})
 
         assert dialog.event_list is not None
         for row in range(dialog.event_list.rowCount()):

@@ -17,9 +17,9 @@ from scripts.validation.training_evidence_fixture import (
     prepare_training_dataset_ready_state,
     write_training_ready_raw_fif,
 )
+from tests.integration.agent.runtime_workflow_support import synthetic_montage
 from tests.integration.ui.saliency_output import has_finite_saliency
 from XBrainLab.backend.application import (
-    ApplyMontageCommand,
     CommandName,
     ConfigureTrainingCommand,
     TrainCommand,
@@ -122,6 +122,18 @@ def _open_visualization_panel(qtbot, window):
     return panel
 
 
+def _compute_saliency_from_assistant(qtbot, host, request):
+    terminal_resolutions = []
+    initial = host.open(
+        request,
+        on_terminal=lambda resolution: terminal_resolutions.append(resolution) or True,
+    )
+    assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
+    qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=_TIMEOUT_MS)
+    (terminal,) = terminal_resolutions
+    assert terminal.status is WorkflowUiHandoffResolutionStatus.COMPLETED, terminal
+
+
 @pytest.mark.parametrize("first_entrypoint", ["gui", "assistant"])
 @pytest.mark.parametrize(
     "recompute_view",
@@ -173,16 +185,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
         assert prepared["ok"], prepared["commands"]
         for command in (
             ConfigureTrainingCommand(model_name="braindecode.eegnet"),
-            ApplyMontageCommand(
-                channels=["C3", "C4", "Cz", "Pz"],
-                positions=[
-                    (-0.06, 0.0, 0.04),
-                    (0.06, 0.0, 0.04),
-                    (0.0, 0.04, 0.08),
-                    (0.0, -0.08, 0.02),
-                ],
-                montage_name="synthetic-4ch",
-            ),
+            synthetic_montage(),
             TrainCommand(confirmed=True, interactive=True),
         ):
             result = service.execute(command)
@@ -204,18 +207,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
                 pos=panel.compute_saliency_btn.rect().center(),
             )
         else:
-            terminal_resolutions = []
-            initial = host.open(
-                request,
-                on_terminal=lambda resolution: terminal_resolutions.append(resolution)
-                or True,
-            )
-            assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-            qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=_TIMEOUT_MS)
-            assert (
-                terminal_resolutions[-1].status
-                is WorkflowUiHandoffResolutionStatus.COMPLETED
-            ), terminal_resolutions[-1]
+            _compute_saliency_from_assistant(qtbot, host, request)
             panel = window.visualization_panel
             panel.tabs.setCurrentWidget(panel.tab_map)
         _wait_for_visible_finite_saliency(qtbot, panel)
@@ -266,18 +258,7 @@ def test_real_gui_and_assistant_saliency_entrypoints_render_finite_results(
             timeout=_TIMEOUT_MS,
         )
 
-        terminal_resolutions = []
-        initial = host.open(
-            request,
-            on_terminal=lambda resolution: terminal_resolutions.append(resolution)
-            or True,
-        )
-        assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-        qtbot.waitUntil(lambda: bool(terminal_resolutions), timeout=_TIMEOUT_MS)
-        assert (
-            terminal_resolutions[-1].status
-            is WorkflowUiHandoffResolutionStatus.COMPLETED
-        )
+        _compute_saliency_from_assistant(qtbot, host, request)
         assert (
             service.get_state().visualization.post_training_saliency.generation
             > first_generation

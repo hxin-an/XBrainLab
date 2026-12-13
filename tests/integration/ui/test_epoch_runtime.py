@@ -8,6 +8,8 @@ from unittest.mock import patch
 import mne
 import numpy as np
 
+from tests.integration.data_interpretation_support import embedded_left_right_choices
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     PreviewInterpretationCommand,
@@ -77,17 +79,7 @@ def test_real_gdf_epoching_does_not_block_on_success_modal(qtbot, monkeypatch):
     for command in commands:
         result = service.execute(command)
         assert result.ok, result.message
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 2 * 10**12,
-                "used_bytes": 10**12,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, total=2 * 10**12)
 
     preprocess_panel = _switch_and_wait_for_panel(window, 1, qtbot)
     query_result = service.execute(
@@ -174,12 +166,7 @@ def test_epoch_ram_block_is_shown_without_copy_or_materialization(
         PreviewInterpretationCommand(
             choices={
                 "selected_eeg_files": [str(fif_path)],
-                "label_carrier": "embedded_events",
-                "class_map": {"left": "left", "right": "right"},
-                "internal_event_selection": {
-                    "label_event_codes": ["left", "right"],
-                    "class_map": {"left": "left", "right": "right"},
-                },
+                **embedded_left_right_choices(),
             },
         ),
         ValidateInterpretationCommand(),

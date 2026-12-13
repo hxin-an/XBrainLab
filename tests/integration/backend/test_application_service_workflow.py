@@ -11,8 +11,7 @@ import numpy as np
 import pytest
 from scipy.io import savemat
 
-from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
-from tests.integration.backend.training_inputs import one_epoch
+from tests.integration.backend.training_inputs import one_epoch, write_synthetic_raw_fif
 from tests.integration.data_interpretation_support import (
     execute_ok,
     import_recording_through_interpretation,
@@ -109,15 +108,6 @@ def _individual_trial_split() -> SaveDatasetSplitCommand:
     )
 
 
-def _write_synthetic_raw_fif(tmp_path):
-    return write_training_ready_raw_fif(
-        tmp_path / "synthetic_raw.fif",
-        seed=42,
-        duration=26,
-        channels=("EEG0", "EEG1", "EEG2", "EEG3"),
-    )
-
-
 @pytest.fixture
 def service_factory(request):
     def create():
@@ -129,7 +119,7 @@ def service_factory(request):
 
 
 def test_invalid_import_preserves_existing_real_raw_data(tmp_path, service_factory):
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     service = service_factory()
     imported = import_recording_through_interpretation(service, fif_path)
     raw_before = imported.state.raw
@@ -152,7 +142,7 @@ def test_invalid_import_preserves_existing_real_raw_data(tmp_path, service_facto
 
 
 def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service_factory):
-    first_path = _write_synthetic_raw_fif(tmp_path)
+    first_path = write_synthetic_raw_fif(tmp_path)
     second_path = tmp_path / "second_synthetic_raw.fif"
     second_path.write_bytes(first_path.read_bytes())
     service = service_factory()
@@ -191,7 +181,7 @@ def test_remove_files_removes_the_exact_real_raw_row(tmp_path, service_factory):
 def test_update_metadata_persists_exact_subject_and_session_for_real_raw(
     tmp_path, service_factory
 ):
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     service = service_factory()
     import_recording_through_interpretation(service, fif_path)
 
@@ -214,7 +204,7 @@ def test_update_metadata_persists_exact_subject_and_session_for_real_raw(
 def test_reset_session_clears_real_raw_data_and_downstream_state(
     tmp_path, service_factory
 ):
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     service = service_factory()
     imported = import_recording_through_interpretation(service, fif_path)
     assert imported.state.raw.loaded is True
@@ -234,7 +224,7 @@ def test_reset_session_clears_real_raw_data_and_downstream_state(
 def test_apply_smart_parse_persists_exact_metadata_for_real_raw(
     tmp_path, service_factory
 ):
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     service = service_factory()
     import_recording_through_interpretation(service, fif_path)
 
@@ -516,7 +506,7 @@ def test_application_service_resource_block_precedes_real_label_loader_and_mutat
     suffix,
     service_factory,
 ):
-    eeg_path = _write_synthetic_raw_fif(tmp_path)
+    eeg_path = write_synthetic_raw_fif(tmp_path)
     label_path = tmp_path / f"synthetic_raw{suffix}"
     if suffix == ".mat":
         savemat(label_path, {"classlabel": np.tile(np.array([1, 2]), 6)})
@@ -664,7 +654,7 @@ def test_application_service_bids_scan_metadata_is_admitted_in_source_order(
 
 def test_application_service_load_epoch_saved_split_workflow(tmp_path, service_factory):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     load_result = _apply_synthetic_internal_event_interpretation(service, fif_path)
 
@@ -773,7 +763,7 @@ def test_reviewed_multiclass_epoch_unlocks_deferred_dataset_split(
     service_factory,
 ) -> None:
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     apply_result = _apply_synthetic_internal_event_interpretation(service, fif_path)
 
@@ -835,7 +825,7 @@ def test_montage_preserves_real_epoch_channels_and_locks_replacement_afterward(
     service_factory,
 ):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
     assert service.execute(_motor_epochs(t_max=1.3)).ok is True
@@ -907,7 +897,7 @@ def test_application_service_accepts_dialog_split_specification_and_updates_read
     service_factory,
 ):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
     execute_ok(service, _normalize(), _motor_epochs(t_max=1.3))
@@ -951,7 +941,7 @@ def test_dataset_replacement_rejects_invalid_split_then_can_commit(
     tmp_path, service_factory
 ):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
     execute_ok(service, _normalize(), _motor_epochs(t_max=1.3))
@@ -1021,7 +1011,7 @@ def test_dataset_replacement_fences_plan_generation_across_real_publication(
     service_factory,
 ) -> None:
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     _apply_synthetic_internal_event_interpretation(service, fif_path)
     execute_ok(
@@ -1130,7 +1120,7 @@ def test_data_interpretation_to_deferred_split_workflow_is_non_mocked(
     tmp_path, service_factory
 ):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     recipe_path = tmp_path / "synthetic_import_recipe.json"
 
     scan_result = service.execute(ScanSourceCommand(source_path=str(fif_path)))
@@ -1250,6 +1240,26 @@ def test_data_interpretation_to_deferred_split_workflow_is_non_mocked(
     assert dataset_result.state.dataset.active_split_summary == {}
 
 
+def _bids_motor_imagery_preview(eeg_path, events_path):
+    return PreviewInterpretationCommand(
+        choices={
+            "selected_eeg_files": [str(eeg_path)],
+            "label_carrier_choices": {
+                str(events_path): {
+                    "label_field": "trial_type",
+                    "anchor": "onset",
+                    "duration_field": "duration",
+                    "time_model": "seconds",
+                    "placement_method": "interval",
+                    "value_decisions": class_value_decisions(
+                        {"left": "Left hand", "right": "Right hand"}
+                    ),
+                }
+            },
+        },
+    )
+
+
 def test_product_smoke_bids_import_apply_create_epoch(tmp_path, service_factory):
     service = service_factory()
     bids_root, eeg_path, events_path, channels_path = (
@@ -1261,23 +1271,7 @@ def test_product_smoke_bids_import_apply_create_epoch(tmp_path, service_factory)
         ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
     )
     preview_result = service.execute(
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(eeg_path)],
-                "label_carrier_choices": {
-                    str(events_path): {
-                        "label_field": "trial_type",
-                        "anchor": "onset",
-                        "duration_field": "duration",
-                        "time_model": "seconds",
-                        "placement_method": "interval",
-                        "value_decisions": class_value_decisions(
-                            {"left": "Left hand", "right": "Right hand"}
-                        ),
-                    }
-                },
-            },
-        ),
+        _bids_motor_imagery_preview(eeg_path, events_path),
     )
     validation_result = service.execute(ValidateInterpretationCommand())
 
@@ -1366,23 +1360,7 @@ def test_data_summary_stays_available_during_optional_montage_commit(tmp_path):
     try:
         for command in (
             ScanSourceCommand(source_path=str(bids_root), source_hint="bids"),
-            PreviewInterpretationCommand(
-                choices={
-                    "selected_eeg_files": [str(eeg_path)],
-                    "label_carrier_choices": {
-                        str(events_path): {
-                            "label_field": "trial_type",
-                            "anchor": "onset",
-                            "duration_field": "duration",
-                            "time_model": "seconds",
-                            "placement_method": "interval",
-                            "value_decisions": class_value_decisions(
-                                {"left": "Left hand", "right": "Right hand"}
-                            ),
-                        }
-                    },
-                }
-            ),
+            _bids_motor_imagery_preview(eeg_path, events_path),
             ValidateInterpretationCommand(),
         ):
             result = service.execute(command)
@@ -1535,7 +1513,7 @@ def test_bids_montage_publication_stales_only_the_old_generation(tmp_path, monke
 
 def test_reload_recipe_blocks_missing_saved_eeg_file(tmp_path, service_factory):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     recipe_path = tmp_path / "missing-file-recipe.json"
     missing_path = tmp_path / "missing_raw.fif"
     ImportRecipe(
@@ -1559,7 +1537,7 @@ def test_reload_recipe_blocks_missing_saved_eeg_file(tmp_path, service_factory):
 
 def test_reload_recipe_blocks_missing_saved_label_carrier(tmp_path, service_factory):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     recipe_path = tmp_path / "missing-label-carrier-recipe.json"
     missing_events = tmp_path / "missing_events.tsv"
     ImportRecipe(
@@ -1585,7 +1563,7 @@ def test_reload_recipe_blocks_missing_saved_label_carrier(tmp_path, service_fact
 
 def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_factory):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     old_events = tmp_path / "old_events.tsv"
     new_events = tmp_path / "renamed_events.tsv"
     new_events.write_text("onset\tduration\ttrial_type\n1\t0\tleft\n", encoding="utf-8")
@@ -1687,7 +1665,7 @@ def test_reload_recipe_accepts_explicit_label_carrier_remap(tmp_path, service_fa
 
 def test_reload_recipe_accepts_explicit_eeg_file_remap(tmp_path, service_factory):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
     old_fif = tmp_path / "old_raw.fif"
     recipe_path = tmp_path / "remap-eeg-file-recipe.json"
     ImportRecipe(
@@ -1732,7 +1710,7 @@ def test_application_service_failed_command_sets_and_clears_last_error(
     tmp_path, service_factory
 ):
     service = service_factory()
-    fif_path = _write_synthetic_raw_fif(tmp_path)
+    fif_path = write_synthetic_raw_fif(tmp_path)
 
     load_result = _apply_synthetic_internal_event_interpretation(service, fif_path)
     assert load_result.ok is True

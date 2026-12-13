@@ -150,9 +150,7 @@ def test_trial_order_placement_blocks_without_resolved_target_events(
     assert "explicit target EEG event" in review["summary"]
 
 
-def test_shared_carrier_scopes_duplicate_basenames_by_full_target_path(
-    tmp_path: Path,
-) -> None:
+def _shared_session_carrier(tmp_path: Path):
     target_a = (tmp_path / "subject-a" / "session.gdf").resolve()
     target_b = (tmp_path / "subject-b" / "session.gdf").resolve()
     carrier = {
@@ -163,6 +161,13 @@ def test_shared_carrier_scopes_duplicate_basenames_by_full_target_path(
         "label_row_count": 288,
         "placement_method": "eeg_event",
     }
+    return target_a, target_b, carrier
+
+
+def test_shared_carrier_scopes_duplicate_basenames_by_full_target_path(
+    tmp_path: Path,
+) -> None:
+    target_a, target_b, carrier = _shared_session_carrier(tmp_path)
     internal_events = {
         "candidate_label_events": [
             {
@@ -222,19 +227,10 @@ def test_review_uses_only_the_selected_recordings_event_counts(
 def test_committed_event_order_placement_uses_applied_scope_when_preview_was_skipped(
     tmp_path: Path,
 ) -> None:
-    target_a = (tmp_path / "subject-a" / "session.gdf").resolve()
-    target_b = (tmp_path / "subject-b" / "session.gdf").resolve()
-    carrier = {
-        "path": str((tmp_path / "shared.mat").resolve()),
-        "selected_label_field": "classlabel",
-        "selected_target_files": [str(target_a), str(target_b)],
-        "selected_target_event_codes": ["769", "770", "771", "772"],
-        "label_row_count": 288,
-        "applied_event_counts_by_target": {
-            str(target_a): 288,
-            str(target_b): 288,
-        },
-        "placement_method": "eeg_event",
+    target_a, target_b, carrier = _shared_session_carrier(tmp_path)
+    carrier["applied_event_counts_by_target"] = {
+        str(target_a): 288,
+        str(target_b): 288,
     }
 
     reviewed = annotate_label_carrier_placements([carrier], {})[0]

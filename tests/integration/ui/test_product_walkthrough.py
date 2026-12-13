@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -20,7 +21,10 @@ from PyQt6.QtWidgets import (
 
 import XBrainLab.backend.application.training_service as training_service_module
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
-from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
+from tests.integration.agent.runtime_workflow_support import (
+    acknowledge_generation,
+    local_test_launch_spec,
+)
 from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -53,8 +57,6 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
-    AssistantGenerationDispatchPhase,
     AssistantGenerationRequest,
     AssistantTurnCorrelation,
     AssistantTurnDeliveryAcknowledgement,
@@ -110,18 +112,7 @@ class _ImportEegToolWorker(AgentWorker):
 
     def generate_from_messages(self, request: AssistantGenerationRequest) -> None:
         generation_id = request.generation_id
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
+        acknowledge_generation(self, generation_id)
         self.generation_chunk_received.emit(
             generation_id,
             '{"tool_name":"import_eeg_data","parameters":{}}',
@@ -228,10 +219,8 @@ def _assert_assistant_status_matches_publication(
         assert "Action required:" not in tooltip
 
 
-def test_assistant_product_click_through_layout(test_app, qtbot):
-    """Open assistant, verify product language, bubbles, composer, and nav."""
-    test_app.init_agent()
-    manager = test_app.agent_manager
+@contextmanager
+def _unavailable_assistant(manager):
     with (
         patch.object(
             manager.assistant_runtime,
@@ -252,6 +241,14 @@ def test_assistant_product_click_through_layout(test_app, qtbot):
             ),
         ),
     ):
+        yield
+
+
+def test_assistant_product_click_through_layout(test_app, qtbot):
+    """Open assistant, verify product language, bubbles, composer, and nav."""
+    test_app.init_agent()
+    manager = test_app.agent_manager
+    with _unavailable_assistant(manager):
         _click(qtbot, test_app.ai_btn)
 
     panel = manager.chat_panel
@@ -438,26 +435,7 @@ def test_assistant_dock_restores_product_width_across_states_and_reopens(
     panel = manager.chat_panel
 
     assert dock.isHidden()
-    with (
-        patch.object(
-            manager.assistant_runtime,
-            "load_config",
-            return_value=SimpleNamespace(),
-        ),
-        patch.object(
-            manager.assistant_runtime,
-            "needs_first_run",
-            return_value=False,
-        ),
-        patch.object(
-            manager.assistant_runtime,
-            "activate",
-            return_value=RuntimeActivationResult(
-                RuntimeActivationStatus.UNAVAILABLE,
-                message="Model cache not found.",
-            ),
-        ),
-    ):
+    with _unavailable_assistant(manager):
         _click(qtbot, test_app.ai_btn)
         assert dock.isVisible()
         qtbot.waitUntil(

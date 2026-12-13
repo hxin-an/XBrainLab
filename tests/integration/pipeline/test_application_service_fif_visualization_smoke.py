@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
+from tests.integration.data_interpretation_support import embedded_left_right_choices
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -65,12 +66,7 @@ def test_application_service_fif_reaches_persisted_visualization_readiness(
             PreviewInterpretationCommand(
                 choices={
                     "selected_eeg_files": [str(fif_path)],
-                    "label_carrier": "embedded_events",
-                    "class_map": {"left": "left", "right": "right"},
-                    "internal_event_selection": {
-                        "label_event_codes": ["left", "right"],
-                        "class_map": {"left": "left", "right": "right"},
-                    },
+                    **embedded_left_right_choices(),
                 }
             )
         )
@@ -280,12 +276,7 @@ def test_command_subject_folds_stop_restart_and_reopen_exact_results(
                         path.name: {"subject": f"S{index}", "session": "01"}
                         for index, path in enumerate(paths)
                     },
-                    "label_carrier": "embedded_events",
-                    "class_map": {"left": "left", "right": "right"},
-                    "internal_event_selection": {
-                        "label_event_codes": ["left", "right"],
-                        "class_map": {"left": "left", "right": "right"},
-                    },
+                    **embedded_left_right_choices(),
                 },
             ),
             ValidateInterpretationCommand(),

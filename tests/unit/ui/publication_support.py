@@ -1,10 +1,60 @@
-"""Exercise the same queued render failures through each panel's real subscription."""
+"""Application view publications, training transitions and queued render retries."""
+
+from dataclasses import replace
 
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationViewPublication,
 )
+from XBrainLab.backend.application.state import (
+    ActiveTrainingSnapshot,
+    ApplicationStateSnapshot,
+    TrainingStateSnapshot,
+)
+from XBrainLab.backend.training.state import (
+    TrainingOutcomeState,
+    TrainingRunIdentity,
+    TrainingTerminalOutcome,
+)
 from XBrainLab.backend.utils.observer import Observable
+
+
+def training_states(run: TrainingRunIdentity, terminal: TrainingTerminalOutcome):
+    finished = int(terminal.state is TrainingOutcomeState.COMPLETED)
+    running = replace(
+        ApplicationStateSnapshot.empty(),
+        pipeline_stage="training",
+        training=TrainingStateSnapshot(
+            has_trainer=True,
+            is_running=True,
+            finished_run_count=0,
+            terminal_outcome=TrainingTerminalOutcome(
+                state=TrainingOutcomeState.RUNNING,
+                run=run,
+            ),
+        ),
+        active_training=ActiveTrainingSnapshot(
+            has_trainer=True,
+            is_running=True,
+            finished_run_count=0,
+        ),
+    )
+    after = replace(
+        running,
+        pipeline_stage="trained" if finished else "dataset_ready",
+        training=replace(
+            running.training,
+            is_running=False,
+            finished_run_count=finished,
+            terminal_outcome=terminal,
+        ),
+        active_training=replace(
+            running.active_training,
+            is_running=False,
+            finished_run_count=finished,
+        ),
+    )
+    return running, after
 
 
 class PublicationPort(Observable):

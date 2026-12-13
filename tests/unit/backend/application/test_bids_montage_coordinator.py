@@ -459,7 +459,9 @@ def test_latest_import_reset_and_manual_race_keeps_manual_precedence() -> None:
         coordinator.close()
 
 
-def test_repeated_start_coalesces_obsolete_queued_generation() -> None:
+@pytest.fixture
+def blocked_montage_generation():
+    released: list[bool] = []
     first_started = Event()
     release_first = Event()
     parsed_paths: list[str] = []
@@ -468,7 +470,7 @@ def test_repeated_start_coalesces_obsolete_queued_generation() -> None:
         parsed_paths.append(recordings[0].recording_path)
         if generation == 1:
             first_started.set()
-            release_first.wait(timeout=2.0)
+            released.append(release_first.wait(timeout=2.0))
         return _ready(recordings, generation=generation)
 
     coordinator = BidsMontagePreparationCoordinator(
@@ -476,55 +478,49 @@ def test_repeated_start_coalesces_obsolete_queued_generation() -> None:
         admit=_empty_receipt,
     )
     try:
-        coordinator.start((_request("/tmp/sub-01_eeg.fif"),))
-        assert first_started.wait(timeout=2.0)
-        coordinator.start((_request("/tmp/sub-02_eeg.fif"),))
-        coordinator.start((_request("/tmp/sub-03_eeg.fif"),))
-        release_first.set()
-
-        assert coordinator.wait_for_idle(timeout=2.0)
-        assert parsed_paths == [
-            str(Path("/tmp/sub-01_eeg.fif").resolve()),
-            str(Path("/tmp/sub-03_eeg.fif").resolve()),
-        ]
-        assert coordinator.snapshot().requested_recording_paths == (
-            str(Path("/tmp/sub-03_eeg.fif").resolve()),
-        )
+        yield coordinator, first_started, release_first, parsed_paths
+        assert released == [True]
     finally:
+        release_first.set()
         coordinator.close()
 
 
-def test_reset_discards_queued_generation_before_parser_entry() -> None:
-    first_started = Event()
-    release_first = Event()
-    parsed_paths: list[str] = []
+def test_repeated_start_coalesces_obsolete_queued_generation(
+    blocked_montage_generation,
+) -> None:
+    coordinator, first_started, release_first, parsed_paths = blocked_montage_generation
+    coordinator.start((_request("/tmp/sub-01_eeg.fif"),))
+    assert first_started.wait(timeout=2.0)
+    coordinator.start((_request("/tmp/sub-02_eeg.fif"),))
+    coordinator.start((_request("/tmp/sub-03_eeg.fif"),))
+    release_first.set()
 
-    def prepare(recordings, *, generation, **_kwargs):
-        parsed_paths.append(recordings[0].recording_path)
-        if generation == 1:
-            first_started.set()
-            release_first.wait(timeout=2.0)
-        return _ready(recordings, generation=generation)
-
-    coordinator = BidsMontagePreparationCoordinator(
-        prepare=prepare,
-        admit=_empty_receipt,
+    assert coordinator.wait_for_idle(timeout=2.0)
+    assert parsed_paths == [
+        str(Path("/tmp/sub-01_eeg.fif").resolve()),
+        str(Path("/tmp/sub-03_eeg.fif").resolve()),
+    ]
+    assert coordinator.snapshot().requested_recording_paths == (
+        str(Path("/tmp/sub-03_eeg.fif").resolve()),
     )
-    try:
-        first_path = "/tmp/sub-01_eeg.fif"
-        second_path = "/tmp/sub-02_eeg.fif"
-        coordinator.start((_request(first_path),))
-        assert first_started.wait(timeout=2.0)
-        coordinator.start((_request(second_path),))
 
-        coordinator.reset()
-        release_first.set()
 
-        assert coordinator.wait_for_idle(timeout=2.0)
-        assert parsed_paths == [str(Path(first_path).resolve())]
-        assert coordinator.snapshot().state == "not_applicable"
-    finally:
-        coordinator.close()
+def test_reset_discards_queued_generation_before_parser_entry(
+    blocked_montage_generation,
+) -> None:
+    coordinator, first_started, release_first, parsed_paths = blocked_montage_generation
+    first_path = "/tmp/sub-01_eeg.fif"
+    second_path = "/tmp/sub-02_eeg.fif"
+    coordinator.start((_request(first_path),))
+    assert first_started.wait(timeout=2.0)
+    coordinator.start((_request(second_path),))
+
+    coordinator.reset()
+    release_first.set()
+
+    assert coordinator.wait_for_idle(timeout=2.0)
+    assert parsed_paths == [str(Path(first_path).resolve())]
+    assert coordinator.snapshot().state == "not_applicable"
 
 
 def test_unexpected_parser_failure_becomes_nonblocking_failed_snapshot() -> None:

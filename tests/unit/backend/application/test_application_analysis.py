@@ -587,6 +587,16 @@ def test_concurrent_manual_saliency_commands_own_their_observer_acknowledgements
     assert observer_attempts == {"saliency-first": 2, "saliency-second": 1}
 
 
+def _recommended_saliency_command():
+    return SaliencyCommand(
+        method="Gradient",
+        params={
+            "profile": "recommended",
+            "methods": ["Gradient", "Gradient * Input"],
+        },
+    )
+
+
 def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
     service = ApplicationService(Study())
     _configure_eegnet(service)
@@ -596,15 +606,7 @@ def test_saliency_schedule_rejection_is_a_failed_command_result() -> None:
     )
 
     with post_training_saliency_target(target):
-        result = service.execute(
-            SaliencyCommand(
-                method="Gradient",
-                params={
-                    "profile": "recommended",
-                    "methods": ["Gradient", "Gradient * Input"],
-                },
-            )
-        )
+        result = service.execute(_recommended_saliency_command())
 
     schedule = target.schedule_outcome
     assert schedule is not None
@@ -680,8 +682,7 @@ def _saliency_recompute_service() -> tuple[
     return service, trainer, holder, record, old_eval_record
 
 
-def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
-    service, trainer, _holder, _record, _old_eval_record = _saliency_recompute_service()
+def _mark_training_completed(trainer):
     run = TrainingRunIdentity(
         trainer_id=trainer.get_state_snapshot_identity(),
         run_id=1,
@@ -690,6 +691,11 @@ def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
         state=TrainingOutcomeState.COMPLETED,
         run=run,
     )
+
+
+def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
+    service, trainer, _holder, _record, _old_eval_record = _saliency_recompute_service()
+    _mark_training_completed(trainer)
     compute_started = Event()
     release_compute = Event()
     replacement = MagicMock()
@@ -700,15 +706,7 @@ def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
         return replacement
 
     with patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate):
-        result = service.execute(
-            SaliencyCommand(
-                method="Gradient",
-                params={
-                    "profile": "recommended",
-                    "methods": ["Gradient", "Gradient * Input"],
-                },
-            )
-        )
+        result = service.execute(_recommended_saliency_command())
 
         assert result.ok is True
         assert result.diagnostics["action"] == "schedule"
@@ -726,27 +724,14 @@ def test_explicit_saliency_compute_runs_outside_shared_command_lock() -> None:
 @pytest.mark.parametrize("bulk", [False, True])
 def test_explicit_saliency_operation_cancel_is_immediate_and_terminal(bulk) -> None:
     service, trainer, _holder, record, old_eval_record = _saliency_recompute_service()
-    run = TrainingRunIdentity(
-        trainer_id=trainer.get_state_snapshot_identity(),
-        run_id=1,
-    )
-    trainer._terminal_outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=run,
-    )
+    _mark_training_completed(trainer)
     compute_started = Event()
     release_compute = Event()
     compute_finished = Event()
     cancel_returned = Event()
     cancel_results = []
     cancel_errors = []
-    command = SaliencyCommand(
-        method="Gradient",
-        params={
-            "profile": "recommended",
-            "methods": ["Gradient", "Gradient * Input"],
-        },
-    )
+    command = _recommended_saliency_command()
     operation = service.begin_owned_operation(command)
 
     def evaluate(*_args, **_kwargs):

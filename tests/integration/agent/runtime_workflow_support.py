@@ -11,6 +11,10 @@ from XBrainLab.backend.application import (
     TrainCommand,
     get_application_service,
 )
+from XBrainLab.llm.agent.turn import (
+    AssistantGenerationDispatchAcknowledgement,
+    AssistantGenerationDispatchPhase,
+)
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
     AssistantRuntimeLaunchSpec,
@@ -21,6 +25,31 @@ def local_test_launch_spec() -> AssistantRuntimeLaunchSpec:
     model_id = LLMConfig.default_local_model_id()
     config = LLMConfig(model_name=model_id)
     return local_launch_spec(config, "Local runtime ready.")
+
+
+def acknowledge_generation(worker, generation_id):
+    for phase in (
+        AssistantGenerationDispatchPhase.ACCEPTED,
+        AssistantGenerationDispatchPhase.STARTED,
+    ):
+        worker.generation_dispatch_acknowledged.emit(
+            AssistantGenerationDispatchAcknowledgement(
+                generation_id=generation_id, phase=phase
+            )
+        )
+
+
+def synthetic_montage():
+    return ApplyMontageCommand(
+        channels=["C3", "C4", "Cz", "Pz"],
+        positions=[
+            (-0.06, 0.0, 0.04),
+            (0.06, 0.0, 0.04),
+            (0.0, 0.04, 0.08),
+            (0.0, -0.08, 0.02),
+        ],
+        montage_name="synthetic-4ch",
+    )
 
 
 def start_cpu_training(study, tmp_path, *, epochs=1):
@@ -39,16 +68,7 @@ def start_cpu_training(study, tmp_path, *, epochs=1):
             seed=43,
             output_dir=str(tmp_path / "output"),
         ),
-        ApplyMontageCommand(
-            channels=["C3", "C4", "Cz", "Pz"],
-            positions=[
-                (-0.06, 0.0, 0.04),
-                (0.06, 0.0, 0.04),
-                (0.0, 0.04, 0.08),
-                (0.0, -0.08, 0.02),
-            ],
-            montage_name="synthetic-4ch",
-        ),
+        synthetic_montage(),
     ):
         result = service.execute(command)
         assert result.ok, result.message

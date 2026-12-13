@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 
 from tests.assistant_runtime import ready_local_runtime
 from tests.unit.ui.chat.support import ControllerSignals, admit_turn
+from tests.unit.ui.publication_support import training_states
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     CommandName,
@@ -37,9 +38,7 @@ from XBrainLab.backend.application import (
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.state import (
     ActiveDatasetSnapshot,
-    ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
-    TrainingStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
@@ -256,44 +255,6 @@ def _activity(manager, turn, phase):
             else "",
         )
     )
-
-
-def _training_states(run: TrainingRunIdentity, terminal: TrainingTerminalOutcome):
-    finished = int(terminal.state is TrainingOutcomeState.COMPLETED)
-    running = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="training",
-        training=TrainingStateSnapshot(
-            has_trainer=True,
-            is_running=True,
-            finished_run_count=0,
-            terminal_outcome=TrainingTerminalOutcome(
-                state=TrainingOutcomeState.RUNNING,
-                run=run,
-            ),
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_trainer=True,
-            is_running=True,
-            finished_run_count=0,
-        ),
-    )
-    after = replace(
-        running,
-        pipeline_stage="trained" if finished else "dataset_ready",
-        training=replace(
-            running.training,
-            is_running=False,
-            finished_run_count=finished,
-            terminal_outcome=terminal,
-        ),
-        active_training=replace(
-            running.active_training,
-            is_running=False,
-            finished_run_count=finished,
-        ),
-    )
-    return running, after
 
 
 def _training_start_result(running, generation):
@@ -1485,7 +1446,7 @@ class TestAgentManagerMethods:
     ) -> None:
         correlation = admit_turn(agent_mgr._assistant_turn_state, turn_id=32)
         run = TrainingRunIdentity(trainer_id="trainer-1", run_id=2)
-        running, terminal = _training_states(
+        running, terminal = training_states(
             run, TrainingTerminalOutcome(state=outcome, run=run)
         )
         result = _training_start_result(running, 8)
@@ -1534,7 +1495,7 @@ class TestAgentManagerMethods:
     ) -> None:
         correlation = admit_turn(agent_mgr._assistant_turn_state, turn_id=35)
         current_run = TrainingRunIdentity(trainer_id="trainer-1", run_id=4)
-        running, terminal = _training_states(
+        running, terminal = training_states(
             current_run, TrainingTerminalOutcome(state=outcome, run=published_run)
         )
         agent_mgr._on_application_command_completed(_training_start_result(running, 9))
@@ -1616,7 +1577,7 @@ class TestAgentManagerMethods:
         correlation = manager._assistant_turn_state.lease
         assert correlation is not None
         run = TrainingRunIdentity(trainer_id="assistant-trainer", run_id=1)
-        running, completed = _training_states(
+        running, completed = training_states(
             run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
         )
         message = "Training completed. Results are ready in Evaluation."
@@ -1677,7 +1638,7 @@ class TestAgentManagerMethods:
         ready_panel,
     ) -> None:
         run = TrainingRunIdentity(trainer_id="manual-trainer", run_id=1)
-        _, state = _training_states(
+        _, state = training_states(
             run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
         )
         publication = _status_publication(state, generation=10, revision=100)

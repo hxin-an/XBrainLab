@@ -5,6 +5,8 @@ from __future__ import annotations
 import mne
 import numpy as np
 
+from tests.integration.data_interpretation_support import embedded_left_right_choices
+from tests.unit.backend.resource_fixtures import stub_system_ram
 from XBrainLab.backend.application import (
     ApplicationService,
     ApplyInterpretationCommand,
@@ -13,7 +15,6 @@ from XBrainLab.backend.application import (
     PreviewInterpretationCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
-    resource_guard,
 )
 
 
@@ -37,17 +38,7 @@ def test_all_dropped_epochs_fail_without_committing_or_locking(
     mne_raw.save(fif_path, overwrite=True, verbose=False)
 
     service = ApplicationService()
-    monkeypatch.setattr(
-        resource_guard.ResourceChecker,
-        "get_system_ram_status",
-        staticmethod(
-            lambda: {
-                "available_bytes": 10**12,
-                "total_bytes": 2 * 10**12,
-                "used_bytes": 10**12,
-            }
-        ),
-    )
+    stub_system_ram(monkeypatch, total=2 * 10**12)
 
     try:
         scanned = service.execute(
@@ -57,12 +48,7 @@ def test_all_dropped_epochs_fail_without_committing_or_locking(
             PreviewInterpretationCommand(
                 choices={
                     "selected_eeg_files": [str(fif_path)],
-                    "label_carrier": "embedded_events",
-                    "class_map": {"left": "left", "right": "right"},
-                    "internal_event_selection": {
-                        "label_event_codes": ["left", "right"],
-                        "class_map": {"left": "left", "right": "right"},
-                    },
+                    **embedded_left_right_choices(),
                 }
             )
         )

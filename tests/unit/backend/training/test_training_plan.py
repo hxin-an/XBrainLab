@@ -1341,15 +1341,17 @@ def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
     assert prepared.saliency_context.epoch_sample_count == CLASS_NUM
 
 
-def _completed_saliency_run() -> tuple[
-    TrainingRunIdentity,
-    TrainingTerminalOutcome,
-]:
+def _saliency_target(finished_runs: int, state=TrainingOutcomeState.COMPLETED):
     run = TrainingRunIdentity(trainer_id="trainer-under-test", run_id=1)
-    return run, TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=run,
-    )
+    target = PostTrainingSaliencyTarget(run=run, finished_runs_after=finished_runs)
+    return target, TrainingTerminalOutcome(state=state, run=run)
+
+
+def _recommended_gradient_params():
+    return {
+        "_profile": "recommended",
+        "_methods": ["Gradient", "Gradient * Input"],
+    }
 
 
 def _mark_finished_records(base_holder, count: int, split="test"):
@@ -1379,15 +1381,8 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
 ):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    run, outcome = _completed_saliency_run()
-    target = PostTrainingSaliencyTarget(
-        run=run,
-        finished_runs_after=2,
-    )
-    params = {
-        "_profile": "recommended",
-        "_methods": ["Gradient", "Gradient * Input"],
-    }
+    target, outcome = _saliency_target(2)
+    params = _recommended_gradient_params()
     compute_started = Event()
     release_compute = Event()
     prepared_eval = _prepared_saliency_record()
@@ -1421,15 +1416,8 @@ def test_post_training_saliency_computes_all_finished_records_off_thread(
 def test_post_training_saliency_append_race_discards_prepared_result(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    run, outcome = _completed_saliency_run()
-    target = PostTrainingSaliencyTarget(
-        run=run,
-        finished_runs_after=2,
-    )
-    params = {
-        "_profile": "recommended",
-        "_methods": ["Gradient", "Gradient * Input"],
-    }
+    target, outcome = _saliency_target(2)
+    params = _recommended_gradient_params()
 
     def race_with_append(*_args, **_kwargs):
         trainer.add_training_plan_holders([])
@@ -1463,24 +1451,14 @@ def test_post_training_saliency_append_race_discards_prepared_result(base_holder
 def test_post_training_saliency_never_schedules_non_completed_run(base_holder, state):
     _records, old_eval_records = _mark_finished_records(base_holder, 1)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    run, _completed = _completed_saliency_run()
-    outcome = TrainingTerminalOutcome(state=state, run=run)
-    target = PostTrainingSaliencyTarget(
-        run=run,
-        finished_runs_after=1,
-    )
+    target, outcome = _saliency_target(1, state)
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
         patch.object(attribution, "evaluate_with_saliency") as evaluate,
         post_training_saliency_target(target),
     ):
-        manager.set_saliency_params(
-            {
-                "_profile": "recommended",
-                "_methods": ["Gradient", "Gradient * Input"],
-            }
-        )
+        manager.set_saliency_params(_recommended_gradient_params())
 
     evaluate.assert_not_called()
     assert manager.wait_for_saliency_job(timeout=0.1)
@@ -1491,11 +1469,7 @@ def test_post_training_saliency_never_schedules_non_completed_run(base_holder, s
 def test_post_training_saliency_publishes_multiple_records_atomically(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 2)
     manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    run, outcome = _completed_saliency_run()
-    target = PostTrainingSaliencyTarget(
-        run=run,
-        finished_runs_after=2,
-    )
+    target, outcome = _saliency_target(2)
     prepared = [_prepared_saliency_record(), _prepared_saliency_record()]
     observed = []
 
@@ -1508,12 +1482,7 @@ def test_post_training_saliency_publishes_multiple_records_atomically(base_holde
         patch.object(attribution, "evaluate_with_saliency", side_effect=evaluate),
     ):
         with post_training_saliency_target(target):
-            manager.set_saliency_params(
-                {
-                    "_profile": "recommended",
-                    "_methods": ["Gradient", "Gradient * Input"],
-                }
-            )
+            manager.set_saliency_params(_recommended_gradient_params())
         assert manager.wait_for_saliency_job(timeout=2.0)
 
     assert observed == [old_eval_records, old_eval_records]
@@ -1523,15 +1492,8 @@ def test_post_training_saliency_publishes_multiple_records_atomically(base_holde
 def test_post_training_saliency_oom_preserves_existing_record_state(base_holder):
     records, old_eval_records = _mark_finished_records(base_holder, 1)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    run, outcome = _completed_saliency_run()
-    target = PostTrainingSaliencyTarget(
-        run=run,
-        finished_runs_after=1,
-    )
-    params = {
-        "_profile": "recommended",
-        "_methods": ["Gradient", "Gradient * Input"],
-    }
+    target, outcome = _saliency_target(1)
+    params = _recommended_gradient_params()
 
     with (
         patch.object(trainer, "get_terminal_outcome", return_value=outcome),
@@ -1561,15 +1523,8 @@ def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
 ):
     records, old_eval_records = _mark_finished_records(base_holder, 1)
     manager, trainer, old_params = _gradient_training_manager(base_holder)
-    run, outcome = _completed_saliency_run()
-    target = PostTrainingSaliencyTarget(
-        run=run,
-        finished_runs_after=1,
-    )
-    params = {
-        "_profile": "recommended",
-        "_methods": ["Gradient", "Gradient * Input"],
-    }
+    target, outcome = _saliency_target(1)
+    params = _recommended_gradient_params()
     compute_started = Event()
     release_compute = Event()
 

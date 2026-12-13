@@ -19,7 +19,10 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QMainWindow, QPushButton
 
-from tests.integration.agent.runtime_workflow_support import local_test_launch_spec
+from tests.integration.agent.runtime_workflow_support import (
+    acknowledge_generation,
+    local_test_launch_spec,
+)
 from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
@@ -45,8 +48,6 @@ from XBrainLab.llm.agent.runtime_state import (
     AssistantRuntimeSnapshot,
 )
 from XBrainLab.llm.agent.turn import (
-    AssistantGenerationDispatchAcknowledgement,
-    AssistantGenerationDispatchPhase,
     AssistantGenerationRequest,
     AssistantTurnTerminal,
 )
@@ -163,18 +164,7 @@ class _DeterministicModelWorker(AgentWorker):
             },
             separators=(",", ":"),
         )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.ACCEPTED,
-            )
-        )
-        self.generation_dispatch_acknowledged.emit(
-            AssistantGenerationDispatchAcknowledgement(
-                generation_id=generation_id,
-                phase=AssistantGenerationDispatchPhase.STARTED,
-            )
-        )
+        acknowledge_generation(self, generation_id)
         self.generation_chunk_received.emit(
             generation_id,
             response_text,

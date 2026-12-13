@@ -33,6 +33,16 @@ def service_factory(request):
     return create
 
 
+def _mixed_event_decisions():
+    return {
+        "left": event_value_choice("stimulus", True, "Left hand"),
+        "right": event_value_choice("stimulus", True, "Right hand"),
+        "button_press": event_value_choice("response", False),
+        "bad_segment": event_value_choice("artifact", False, keep_event=False),
+        "boundary": event_value_choice("boundary", False),
+    }
+
+
 def test_save_reload_apply_epoch_preserves_event_value_truth(
     tmp_path: Path, service_factory
 ) -> None:
@@ -48,15 +58,7 @@ def test_save_reload_apply_epoch_preserves_event_value_truth(
                 "time_model": "seconds",
                 "placement_method": "interval",
                 "granularity": "event",
-                "value_decisions": {
-                    "left": event_value_choice("stimulus", True, "Left hand"),
-                    "right": event_value_choice("stimulus", True, "Right hand"),
-                    "button_press": event_value_choice("response", False),
-                    "bad_segment": event_value_choice(
-                        "artifact", False, keep_event=False
-                    ),
-                    "boundary": event_value_choice("boundary", False),
-                },
+                "value_decisions": _mixed_event_decisions(),
             }
         },
     }
@@ -220,15 +222,7 @@ def test_channels_name_mismatch_fails_apply_and_rolls_back(
                         "duration_field": "duration",
                         "time_model": "seconds",
                         "placement_method": "interval",
-                        "value_decisions": {
-                            "left": event_value_choice("stimulus", True, "Left hand"),
-                            "right": event_value_choice("stimulus", True, "Right hand"),
-                            "button_press": event_value_choice("response", False),
-                            "bad_segment": event_value_choice(
-                                "artifact", False, keep_event=False
-                            ),
-                            "boundary": event_value_choice("boundary", False),
-                        },
+                        "value_decisions": _mixed_event_decisions(),
                     }
                 },
             }

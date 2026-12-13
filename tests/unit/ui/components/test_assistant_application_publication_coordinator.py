@@ -1,15 +1,13 @@
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.publication_support import training_states
 from XBrainLab.backend.application import ApplicationService
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.state import (
-    ActiveTrainingSnapshot,
     ApplicationStateSnapshot,
-    TrainingStateSnapshot,
 )
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.study import Study
@@ -86,41 +84,8 @@ def test_training_terminal_keeps_exact_assistant_run_until_rendered(
     coordinator, observed = delivery
     correlation = AssistantTurnCorrelation(generation=4, turn_id=12)
     run = TrainingRunIdentity(trainer_id="trainer-1", run_id=2)
-    running = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="training",
-        training=TrainingStateSnapshot(
-            has_trainer=True,
-            is_running=True,
-            finished_run_count=0,
-            terminal_outcome=TrainingTerminalOutcome(
-                state=TrainingOutcomeState.RUNNING,
-                run=run,
-            ),
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_trainer=True,
-            is_running=True,
-            finished_run_count=0,
-        ),
-    )
-    completed = replace(
-        running,
-        pipeline_stage="trained",
-        training=replace(
-            running.training,
-            is_running=False,
-            finished_run_count=1,
-            terminal_outcome=TrainingTerminalOutcome(
-                state=TrainingOutcomeState.COMPLETED,
-                run=run,
-            ),
-        ),
-        active_training=replace(
-            running.active_training,
-            is_running=False,
-            finished_run_count=1,
-        ),
+    running, completed = training_states(
+        run, TrainingTerminalOutcome(state=TrainingOutcomeState.COMPLETED, run=run)
     )
     result = ToolCommandResult(
         ok=True,
@@ -189,34 +154,8 @@ def test_training_terminal_requires_the_watched_run_identity(
     coordinator, observed = delivery
     observed.idle = True
     watched_run = TrainingRunIdentity(trainer_id="trainer-1", run_id=2)
-    running = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="training",
-        training=TrainingStateSnapshot(
-            has_trainer=True,
-            is_running=True,
-            terminal_outcome=TrainingTerminalOutcome(
-                state=TrainingOutcomeState.RUNNING,
-                run=watched_run,
-            ),
-        ),
-        active_training=ActiveTrainingSnapshot(
-            has_trainer=True,
-            is_running=True,
-        ),
-    )
-    terminal = replace(
-        running,
-        pipeline_stage="dataset_ready",
-        training=replace(
-            running.training,
-            is_running=False,
-            terminal_outcome=TrainingTerminalOutcome(
-                state=outcome,
-                run=published_run,
-            ),
-        ),
-        active_training=replace(running.active_training, is_running=False),
+    running, terminal = training_states(
+        watched_run, TrainingTerminalOutcome(state=outcome, run=published_run)
     )
     result = ToolCommandResult(
         ok=True,

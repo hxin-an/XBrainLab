@@ -60,6 +60,23 @@ def _load_test_meshes(engine: Saliency3DEngine) -> None:
     engine.brain_mesh = engine.brain_scaled = brain
 
 
+def _three_channel_render_data(method, values):
+    return SaliencyRenderData(
+        method=method,
+        saliency_by_class={0: values},
+        class_map=((769, "769"),),
+        event_ids={"769": 769},
+        channel_names=("Cz", "C3", "C4"),
+        channel_positions=(
+            (0.0, 0.0, 0.0),
+            (0.01, 0.02, 0.03),
+            (0.02, 0.03, 0.04),
+        ),
+        sfreq=128.0,
+        tmin=0.0,
+    )
+
+
 class TestSaliency3DEngine:
     def test_engine_is_qt_thread_agnostic_for_background_preparation(self):
         """Heavy 3-D preparation must not return a thread-bound Qt object."""
@@ -139,20 +156,7 @@ class TestSaliency3DEngine:
     def test_process_data_maps_tuple_montage_positions_without_type_error(self):
         with patch.object(Saliency3DEngine, "_load_models", _load_test_meshes):
             engine = Saliency3DEngine()
-            data = SaliencyRenderData(
-                method="Gradient",
-                saliency_by_class={0: np.ones((2, 3, 5))},
-                class_map=((769, "769"),),
-                event_ids={"769": 769},
-                channel_names=("Cz", "C3", "C4"),
-                channel_positions=(
-                    (0.0, 0.0, 0.0),
-                    (0.01, 0.02, 0.03),
-                    (0.02, 0.03, 0.04),
-                ),
-                sfreq=128.0,
-                tmin=0.0,
-            )
+            data = _three_channel_render_data("Gradient", np.ones((2, 3, 5)))
             channel_count = engine.process_data(data, "769")
 
         assert channel_count == 3
@@ -169,20 +173,7 @@ class TestSaliency3DEngine:
                 ],
                 dtype=float,
             )
-            data = SaliencyRenderData(
-                method="VarGrad",
-                saliency_by_class={0: values},
-                class_map=((769, "769"),),
-                event_ids={"769": 769},
-                channel_names=("Cz", "C3", "C4"),
-                channel_positions=(
-                    (0.0, 0.0, 0.0),
-                    (0.01, 0.02, 0.03),
-                    (0.02, 0.03, 0.04),
-                ),
-                sfreq=128.0,
-                tmin=0.0,
-            )
+            data = _three_channel_render_data("VarGrad", values)
             engine.process_data(
                 data,
                 "769",

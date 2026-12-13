@@ -234,7 +234,7 @@ def test_view_event_publisher_allows_synchronous_observer_reentry(publications) 
     assert delivered == [changed]
 
 
-def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
+def _successive_publications():
     state = ApplicationStateSnapshot.empty()
     store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
     initial = store.read()
@@ -246,6 +246,11 @@ def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
         replace(state, pipeline_stage="preprocessed"),
         TrainingReadBoundary.no_trainer(),
     )
+    return initial, first, second
+
+
+def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
+    initial, first, second = _successive_publications()
     delivered_revisions: list[int] = []
     nested_results: list[bool] = []
     delivery_depth = 0
@@ -284,17 +289,7 @@ def test_reentrant_deferred_publication_drains_in_revision_order() -> None:
 
 
 def test_owned_reentrant_publication_drains_after_synchronous_acknowledgement() -> None:
-    state = ApplicationStateSnapshot.empty()
-    store = ApplicationViewStore(state, TrainingReadBoundary.no_trainer())
-    initial = store.read()
-    first = store.publish(
-        replace(state, pipeline_stage="data_loaded"),
-        TrainingReadBoundary.no_trainer(),
-    )
-    second = store.publish(
-        replace(state, pipeline_stage="preprocessed"),
-        TrainingReadBoundary.no_trainer(),
-    )
+    initial, first, second = _successive_publications()
     acknowledgement_owner = object()
     delivered_revisions: list[int] = []
     acknowledged_revisions: list[int] = []

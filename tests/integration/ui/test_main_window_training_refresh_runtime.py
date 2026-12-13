@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import QApplication, QDialogButtonBox, QWidget
 from pytestqt.exceptions import TimeoutError as QtWaitTimeoutError
 
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
+from tests.integration.data_interpretation_support import embedded_left_right_choices
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     ChangedState,
@@ -121,12 +122,7 @@ def _prepare_epoch_runtime(tmp_path: Path):
         PreviewInterpretationCommand(
             choices={
                 "selected_eeg_files": [str(fif_path)],
-                "label_carrier": "embedded_events",
-                "class_map": {"left": "left", "right": "right"},
-                "internal_event_selection": {
-                    "label_event_codes": ["left", "right"],
-                    "class_map": {"left": "left", "right": "right"},
-                },
+                **embedded_left_right_choices(),
             },
         ),
         ValidateInterpretationCommand(),

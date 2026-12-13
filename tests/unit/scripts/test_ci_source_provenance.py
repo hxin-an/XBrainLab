@@ -163,9 +163,7 @@ def test_linux_provenance_requires_exact_checked_in_job_set(tmp_path) -> None:
     assert aggregate_path.exists()
 
 
-def test_linux_provenance_accepts_earlier_attempt_from_same_run_and_source(
-    tmp_path,
-) -> None:
+def _verify_linux_retry(tmp_path, linux_b_payload):
     jobs = ("linux-a", "linux-b")
     provenance_root = tmp_path / "source-provenance"
     expected_path = _write_linux_provenance_set(provenance_root, jobs)
@@ -178,13 +176,21 @@ def test_linux_provenance_accepts_earlier_attempt_from_same_run_and_source(
         / f"{ci_source_provenance.LINUX_PROVENANCE_ARTIFACT_PREFIX}linux-b"
         / f"{ci_source_provenance.LINUX_PROVENANCE_PREFIX}linux-b.json"
     )
-    _write_payload(linux_b_path, _payload("linux-b", run_attempt="2"))
+    _write_payload(linux_b_path, linux_b_payload)
 
-    aggregate, failures = ci_source_provenance.verify_linux_source_provenance(
+    return ci_source_provenance.verify_linux_source_provenance(
         provenance_root,
         expected_job_keys=jobs,
         expected_provenance_path=expected_path,
         aggregate_path=tmp_path / "all-linux-source-provenance.json",
+    )
+
+
+def test_linux_provenance_accepts_earlier_attempt_from_same_run_and_source(
+    tmp_path,
+) -> None:
+    aggregate, failures = _verify_linux_retry(
+        tmp_path, _payload("linux-b", run_attempt="2")
     )
 
     assert failures == ()
@@ -201,28 +207,9 @@ def test_linux_provenance_rejects_other_run_or_future_attempt(
     field,
     value,
 ) -> None:
-    jobs = ("linux-a", "linux-b")
-    provenance_root = tmp_path / "source-provenance"
-    expected_path = _write_linux_provenance_set(provenance_root, jobs)
-    _write_payload(
-        expected_path,
-        _payload("linux-test", github_job="linux-test", run_attempt="2"),
-    )
-    linux_b_path = (
-        provenance_root
-        / f"{ci_source_provenance.LINUX_PROVENANCE_ARTIFACT_PREFIX}linux-b"
-        / f"{ci_source_provenance.LINUX_PROVENANCE_PREFIX}linux-b.json"
-    )
     payload = _payload("linux-b")
     payload[field] = value
-    _write_payload(linux_b_path, payload)
-
-    aggregate, failures = ci_source_provenance.verify_linux_source_provenance(
-        provenance_root,
-        expected_job_keys=jobs,
-        expected_provenance_path=expected_path,
-        aggregate_path=tmp_path / "all-linux-source-provenance.json",
-    )
+    aggregate, failures = _verify_linux_retry(tmp_path, payload)
 
     assert aggregate is None
     assert failures
