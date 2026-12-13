@@ -43,10 +43,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from XBrainLab.backend.application.commands import (
-    QueryStateCommand,
-    StopTrainingCommand,
-)
+from XBrainLab.backend.application.commands import StopTrainingCommand
 from XBrainLab.backend.application.state import DatasetSplitLifecycle
 from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.training.state import TrainingOutcomeState
@@ -56,7 +53,6 @@ from XBrainLab.ui.application_capabilities import (
     application_runtime_initialized,
     application_ui_runtime,
     close_application_runtime,
-    execute_application_command,
     execute_application_command_async,
     has_real_application_context,
     release_application_shutdown_fence,
@@ -80,6 +76,18 @@ from XBrainLab.ui.refresh_coordinator import refresh_after_navigation
 from XBrainLab.ui.status import transient_status_remaining_ms
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 from XBrainLab.ui.window_geometry_lifecycle import WindowGeometryLifecycle
+
+_PanelCallbacks = tuple[
+    Callable[[QWidget], None] | None,
+    Callable[[PanelPreparationFailure], None] | None,
+]
+
+
+def _notify_shutdown(owner: Any, method: str) -> None:
+    """Call a lifecycle hook only when its lazy view has been constructed."""
+    callback = getattr(owner, method, None)
+    if callable(callback):
+        callback()
 
 
 class _ResponsiveTopBar(QFrame):
@@ -312,7 +320,6 @@ class MainWindow(QMainWindow):
 
     Attributes:
         study: The application Study instance holding controllers and data.
-        agent_initialized: Whether the AI agent has been lazily initialized.
         info_service: InfoPanelService managing aggregate info panel updates.
         stack: QStackedWidget holding all main functional panels.
         nav_btns: List of navigation QPushButtons in the top bar.
@@ -346,7 +353,6 @@ class MainWindow(QMainWindow):
         self.window_geometry = WindowGeometryLifecycle(self)
         self.window_geometry.restore_initial_geometry()
 
-        self.agent_initialized = False  # Flag for lazy loading
         self.agent_manager = None
         self._loaded_panel_indices: set[int] = set()
         self._startup_prewarm_worker = None
@@ -354,14 +360,7 @@ class MainWindow(QMainWindow):
         self._panel_prepare_queue: list[int] = []
         self._prepared_panel_classes: dict[int, Any] = {}
         self._panel_materialization_pending: set[int] = set()
-        self._panel_ready_callbacks: dict[
-            int,
-            list[Callable[[QWidget], None]],
-        ] = {}
-        self._panel_failed_callbacks: dict[
-            int,
-            list[Callable[[PanelPreparationFailure], None]],
-        ] = {}
+        self._panel_callbacks: dict[int, list[_PanelCallbacks]] = {}
         self._close_retry_pending = False
         self._closing_in_progress = False
         self._close_attempt_id: str | None = None
@@ -378,10 +377,7 @@ class MainWindow(QMainWindow):
         self._assistant_shutdown_attempts = 0
         self._assistant_shutdown_pending_logged = False
         self._assistant_shutdown_slow_logged = False
-        self._assistant_cleanup_signal = None
-        self._assistant_cleanup_runtime = None
-        self._model_download_terminal_signal = None
-        self._model_download_lifecycle = None
+        self._assistant_shutdown_sources: dict[str, Any] = {}
         self._defer_initial_application_runtime = True
         self._deferred_application_subscriptions: list[
             tuple[str, Callable[..., Any]]
@@ -443,17 +439,14 @@ class MainWindow(QMainWindow):
             [spec.label for spec in _PANEL_SPECS],
         )
         self.compact_nav_combo.currentIndexChanged.connect(
-            self._request_page_from_navigation,
+            self.switch_page,
         )
         self.compact_nav_combo.hide()
         self.top_bar_layout.addWidget(self.compact_nav_combo)
 
         self.nav_btns = []
-        self.add_nav_btn("Dataset", 0, "Dataset")
-        self.add_nav_btn("Preprocess", 1, "Preprocess")
-        self.add_nav_btn("Training", 2, "Training")
-        self.add_nav_btn("Evaluation", 3, "Evaluation")
-        self.add_nav_btn("Visualization", 4, "Visualization")
+        for index, spec in enumerate(_PANEL_SPECS):
+            self.add_nav_btn(spec.label, index, spec.label)
 
         self.top_bar_spacer = QWidget()
         self.top_bar_spacer.setObjectName("TopBarFlexibleSpace")
@@ -538,7 +531,7 @@ class MainWindow(QMainWindow):
         btn.setCheckable(True)
         btn.setObjectName("NavButton")
 
-        btn.clicked.connect(lambda: self._request_page_from_navigation(index))
+        btn.clicked.connect(lambda: self.switch_page(index))
 
         self.top_bar_layout.addWidget(btn)
         self.nav_btns.append(btn)
@@ -569,20 +562,6 @@ class MainWindow(QMainWindow):
             ``True`` when the panel was already materialized and activated,
             otherwise ``False`` while preparation continues.
         """
-        return self._request_page_from_navigation(
-            index,
-            on_ready=on_ready,
-            on_failed=on_failed,
-        )
-
-    def _request_page_from_navigation(
-        self,
-        index: int,
-        *,
-        on_ready: Callable[[QWidget], None] | None = None,
-        on_failed: Callable[[PanelPreparationFailure], None] | None = None,
-    ) -> bool:
-        """Show a first-open placeholder and prepare expensive imports off-thread."""
         if index < 0 or index >= len(_PANEL_SPECS):
             return False
         if self._closing_in_progress or sip.isdeleted(self):
@@ -593,13 +572,11 @@ class MainWindow(QMainWindow):
         if panel is not None:
             self._finish_page_activation(index)
             if on_ready is not None:
-                self._deliver_panel_ready_callback(index, on_ready, panel)
+                self._notify_panel_callbacks(index, [(on_ready, None)], panel)
             return True
 
-        if on_ready is not None:
-            self._panel_ready_callbacks.setdefault(index, []).append(on_ready)
-        if on_failed is not None:
-            self._panel_failed_callbacks.setdefault(index, []).append(on_failed)
+        if on_ready is not None or on_failed is not None:
+            self._panel_callbacks.setdefault(index, []).append((on_ready, on_failed))
         placeholder = self.stack.widget(index)
         if isinstance(placeholder, _LazyPanelPlaceholder):
             placeholder.show_preparing()
@@ -610,68 +587,34 @@ class MainWindow(QMainWindow):
         self._request_panel_prepare(index)
         return False
 
-    def _materialized_panel(self, index: int) -> QWidget | Any | None:
-        """Return a ready panel while preserving legacy injected test panels."""
-        if index < 0 or index >= len(_PANEL_SPECS):
+    def _materialized_panel(self, index: int) -> QWidget | None:
+        """Only committed panels may receive navigation or refresh."""
+        if index not in self._loaded_panel_indices:
             return None
-        spec = _PANEL_SPECS[index]
-        panel = getattr(self, spec.attr, None)
-        if index in self._loaded_panel_indices:
-            return panel
-        if panel is None or isinstance(panel, _LazyPanelPlaceholder):
-            return None
-        self._loaded_panel_indices.add(index)
-        return panel
+        return getattr(self, _PANEL_SPECS[index].attr)
 
-    def _deliver_panel_ready_callback(
-        self,
-        index: int,
-        callback: Callable[[QWidget], None],
-        panel: QWidget | Any,
+    @staticmethod
+    def _notify_panel_callbacks(
+        index: int, callbacks: list[_PanelCallbacks], panel: QWidget | None
     ) -> None:
-        try:
-            callback(panel)
-        except Exception:
-            logger.exception(
-                "Panel-ready callback failed for %s",
-                _PANEL_SPECS[index].label,
-            )
-
-    def _deliver_panel_ready_callbacks(self, index: int, panel: QWidget) -> None:
-        """Deliver and release callbacks waiting for one materialized panel."""
-        callbacks = self._panel_ready_callbacks.pop(index, [])
-        self._panel_failed_callbacks.pop(index, None)
-        for callback in callbacks:
-            self._deliver_panel_ready_callback(index, callback, panel)
-
-    def _deliver_panel_failed_callback(
-        self,
-        index: int,
-        callback: Callable[[PanelPreparationFailure], None],
-        failure: PanelPreparationFailure,
-    ) -> None:
-        try:
-            callback(failure)
-        except Exception:
-            logger.exception(
-                "Panel-failed callback failed for %s",
-                _PANEL_SPECS[index].label,
-            )
-
-    def _deliver_panel_failed_callbacks(self, index: int) -> None:
-        """Fail and release every callback waiting on this preparation attempt."""
-        self._panel_ready_callbacks.pop(index, None)
-        callbacks = self._panel_failed_callbacks.pop(index, [])
-        if not callbacks:
-            return
-        spec = _PANEL_SPECS[index]
-        failure = PanelPreparationFailure(
-            panel_index=index,
-            panel_name=spec.label,
-            message=f"Could not open {spec.label}.",
-        )
-        for callback in callbacks:
-            self._deliver_panel_failed_callback(index, callback, failure)
+        """A failed callback must not prevent delivery to the next requester."""
+        label = _PANEL_SPECS[index].label
+        for ready, failed in callbacks:
+            try:
+                if panel is not None and ready is not None:
+                    ready(panel)
+                elif panel is None and failed is not None:
+                    failed(
+                        PanelPreparationFailure(
+                            index, label, f"Could not open {label}."
+                        )
+                    )
+            except Exception:
+                logger.exception(
+                    "Panel-%s callback failed for %s",
+                    "ready" if panel is not None else "failed",
+                    label,
+                )
 
     def _show_page(self, index: int) -> None:
         """Select one stack page and synchronize navigation controls."""
@@ -775,7 +718,7 @@ class MainWindow(QMainWindow):
         elif self.agent_manager is None:
             status_bar = self.statusBar()
             if status_bar is not None:
-                status_bar.showMessage(self._backend_status_bar_hint())
+                status_bar.showMessage(workflow_stage_hint("empty"))
 
     def _request_panel_prepare(self, index: int) -> None:
         """Start at most one background class import for a hidden panel."""
@@ -856,7 +799,7 @@ class MainWindow(QMainWindow):
                 f"Could not open {_PANEL_SPECS[index].label} · Select it to retry",
                 6000,
             )
-        self._deliver_panel_failed_callbacks(index)
+        self._notify_panel_callbacks(index, self._panel_callbacks.pop(index, []), None)
 
     def _restore_panel_placeholder(self, index: int) -> _LazyPanelPlaceholder:
         """Restore the pre-materialization widget after a failed construction."""
@@ -923,7 +866,9 @@ class MainWindow(QMainWindow):
                 return
             if panel is not None:
                 window._finish_page_activation(index)
-                window._deliver_panel_ready_callbacks(index, panel)
+                window._notify_panel_callbacks(
+                    index, window._panel_callbacks.pop(index, []), panel
+                )
 
         QTimer.singleShot(0, _materialize_if_alive)
 
@@ -939,25 +884,6 @@ class MainWindow(QMainWindow):
             for right_panel in current.findChildren(QWidget, "RightPanel"):
                 if right_panel.isVisible():
                     right_panel.repaint()
-
-    def _backend_status_bar_hint(self) -> str:
-        """Return a user-facing workflow hint without requiring the AI dock."""
-        if not application_runtime_initialized(self):
-            return workflow_stage_hint("empty")
-        result = execute_application_command(
-            self,
-            QueryStateCommand(query="state"),
-        )
-        if result is None or result.failed:
-            logger.debug("Failed to read backend status bar hint", exc_info=True)
-            return "Workflow status unavailable"
-        if result.diagnostics.get("view_stale") or not result.diagnostics.get(
-            "view_verified",
-            True,
-        ):
-            return "Workflow status unavailable · Try again"
-        state = result.diagnostics.get("state", {})
-        return workflow_stage_hint(state.get("pipeline_stage"))
 
     def _render_application_view_publication(
         self,
@@ -1085,10 +1011,6 @@ class MainWindow(QMainWindow):
 
     def _schedule_initial_panel_load(self) -> None:
         """Materialize the initial panel while the startup splash is still visible."""
-        self._load_initial_panel_if_alive()
-
-    def _load_initial_panel_if_alive(self) -> None:
-        """Materialize the initial panel unless the window was already destroyed."""
         if sip.isdeleted(self):
             return
         if self.stack.currentIndex() == 0 and 0 not in self._loaded_panel_indices:
@@ -1147,12 +1069,10 @@ class MainWindow(QMainWindow):
             raise RuntimeError("Workflow panels must be created on the GUI thread")
 
         spec = _PANEL_SPECS[index]
-        materialized = self._materialized_panel(index)
-        if materialized is not None or index in self._loaded_panel_indices:
-            return materialized
-        existing = getattr(self, spec.attr, None)
+        if index in self._loaded_panel_indices:
+            return self._materialized_panel(index)
         if self.stack.count() <= index:
-            return existing
+            return None
 
         panel_widget = self._create_panel_widget(
             spec, panel_class or self._prepared_panel_classes.get(index)
@@ -1711,25 +1631,27 @@ class MainWindow(QMainWindow):
         self._assistant_shutdown_pending_logged = False
         self._assistant_shutdown_slow_logged = False
         self._set_close_interaction_enabled(False)
-        self._begin_training_resource_preview_shutdown()
-        self._begin_evaluation_render_shutdown()
-        self._begin_visualization_render_shutdown()
+        _notify_shutdown(
+            getattr(self, "training_panel", None),
+            "begin_training_resource_preview_shutdown",
+        )
+        _notify_shutdown(
+            getattr(self, "evaluation_panel", None), "begin_evaluation_render_shutdown"
+        )
+        _notify_shutdown(
+            getattr(self, "visualization_panel", None), "begin_native_render_shutdown"
+        )
 
     def _begin_desktop_render_shutdown(self) -> None:
         """Quiesce visible native surfaces after final publications are delivered."""
         if self._desktop_render_shutdown_started:
             return
         self._desktop_render_shutdown_started = True
-        self._pause_application_publication_renderer_for_shutdown()
-        self._prepare_preprocess_native_plots_for_shutdown()
-        self._begin_visualization_render_shutdown()
+        _notify_shutdown(self._application_publication_renderer, "pause_for_shutdown")
+        _notify_shutdown(self._preprocess_preview(), "prepare_for_shutdown")
 
-    def _pause_application_publication_renderer_for_shutdown(self) -> None:
-        """Suspend visible delivery while materialized panels become quiescent."""
-        renderer = self._application_publication_renderer
-        pause = getattr(renderer, "pause_for_shutdown", None)
-        if callable(pause):
-            pause()
+    def _preprocess_preview(self) -> Any:
+        return getattr(getattr(self, "preprocess_panel", None), "preview_widget", None)
 
     def _finalize_application_publication_renderer_for_shutdown(self) -> bool:
         """Detach publication delivery before Qt destroys rendered surfaces."""
@@ -1746,19 +1668,11 @@ class MainWindow(QMainWindow):
         self._application_publication_renderer = None
         return True
 
-    def _prepare_preprocess_native_plots_for_shutdown(self) -> None:
-        """Quiesce deferred PyQtGraph paint work before window destruction."""
-        panel = getattr(self, "preprocess_panel", None)
-        preview = getattr(panel, "preview_widget", None)
-        prepare = getattr(preview, "prepare_for_shutdown", None)
-        if callable(prepare):
-            prepare()
-
     def _finalize_preprocess_native_plots_for_shutdown(self) -> bool:
         """Close loaded PyQtGraph roots before Qt destroys their scene items."""
-        panel = getattr(self, "preprocess_panel", None)
-        preview = getattr(panel, "preview_widget", None)
-        finalize = getattr(preview, "finalize_native_plot_shutdown", None)
+        finalize = getattr(
+            self._preprocess_preview(), "finalize_native_plot_shutdown", None
+        )
         if not callable(finalize):
             return True
         try:
@@ -1766,14 +1680,6 @@ class MainWindow(QMainWindow):
         except Exception:
             logger.exception("Could not finalize Preprocess native plot resources.")
             return False
-
-    def _resume_preprocess_native_plots_after_cancelled_shutdown(self) -> None:
-        """Reconnect Preprocess plot callbacks after a cancelled close."""
-        panel = getattr(self, "preprocess_panel", None)
-        preview = getattr(panel, "preview_widget", None)
-        resume = getattr(preview, "resume_after_cancelled_shutdown", None)
-        if callable(resume):
-            resume()
 
     @staticmethod
     def _exactly_idle(
@@ -1806,24 +1712,6 @@ class MainWindow(QMainWindow):
             "pre_close_remaining_subprocesses": processes,
         }
         return True
-
-    def _begin_evaluation_render_shutdown(self) -> None:
-        """Cancel Evaluation render work early without blocking the GUI thread."""
-        panel = getattr(self, "evaluation_panel", None)
-        begin_shutdown = getattr(panel, "begin_evaluation_render_shutdown", None)
-        if callable(begin_shutdown):
-            begin_shutdown()
-
-    def _begin_training_resource_preview_shutdown(self) -> None:
-        """Fence Training resource previews without blocking the GUI thread."""
-        panel = getattr(self, "training_panel", None)
-        begin_shutdown = getattr(
-            panel,
-            "begin_training_resource_preview_shutdown",
-            None,
-        )
-        if callable(begin_shutdown):
-            begin_shutdown()
 
     @staticmethod
     def _panel_workers(
@@ -1933,13 +1821,6 @@ class MainWindow(QMainWindow):
             logger.exception("Could not verify Assistant subprocess ownership.")
         return 1
 
-    def _begin_visualization_render_shutdown(self) -> None:
-        """Ask the loaded Visualization panel to reject new native work."""
-        panel = getattr(self, "visualization_panel", None)
-        begin_shutdown = getattr(panel, "begin_native_render_shutdown", None)
-        if callable(begin_shutdown):
-            begin_shutdown()
-
     def _visualization_native_render_idle(self) -> bool:
         """Return true when loaded saliency views released terminal ownership."""
         panel = getattr(self, "visualization_panel", None)
@@ -1992,42 +1873,26 @@ class MainWindow(QMainWindow):
         )
         return False
 
-    def _connect_assistant_cleanup_signal(self) -> bool:
-        """Observe the runtime's terminal cleanup signal exactly once."""
-        agent_manager = self.agent_manager
-        self._connect_model_download_terminal_signal()
-        runtime = getattr(agent_manager, "assistant_runtime", None)
-        signal = getattr(runtime, "cleanup_finished", None)
-        if signal is None or not callable(getattr(signal, "connect", None)):
-            return False
-        if runtime is self._assistant_cleanup_runtime:
-            return True
-        previous = self._assistant_cleanup_signal
-        if previous is not None:
-            with contextlib.suppress(RuntimeError, TypeError):
-                previous.disconnect(self._on_assistant_cleanup_finished)
-        signal.connect(self._on_assistant_cleanup_finished)
-        self._assistant_cleanup_signal = signal
-        self._assistant_cleanup_runtime = runtime
-        return True
-
-    def _connect_model_download_terminal_signal(self) -> bool:
-        """Resume close promptly when app-owned model download cleanup ends."""
-        agent_manager = self.agent_manager
-        lifecycle = getattr(agent_manager, "model_download_lifecycle", None)
-        signal = getattr(lifecycle, "terminal", None)
-        if signal is None or not callable(getattr(signal, "connect", None)):
-            return False
-        if lifecycle is self._model_download_lifecycle:
-            return True
-        previous = self._model_download_terminal_signal
-        if previous is not None:
-            with contextlib.suppress(RuntimeError, TypeError):
-                previous.disconnect(self._on_model_download_terminal)
-        signal.connect(self._on_model_download_terminal)
-        self._model_download_terminal_signal = signal
-        self._model_download_lifecycle = lifecycle
-        return True
+    def _connect_assistant_cleanup_signal(self) -> None:
+        """Observe each live terminal signal once, even across close retries."""
+        download = getattr(self.agent_manager, "model_download_lifecycle", None)
+        runtime = getattr(self.agent_manager, "assistant_runtime", None)
+        for owner, name, slot in (
+            (download, "terminal", self._on_model_download_terminal),
+            (runtime, "cleanup_finished", self._on_assistant_cleanup_finished),
+        ):
+            previous = self._assistant_shutdown_sources.get(name)
+            if previous is owner:
+                continue
+            if previous is not None:
+                with contextlib.suppress(AttributeError, RuntimeError, TypeError):
+                    getattr(previous, name).disconnect(slot)
+                del self._assistant_shutdown_sources[name]
+            signal = getattr(owner, name, None)
+            connect = getattr(signal, "connect", None)
+            if callable(connect):
+                connect(slot)
+                self._assistant_shutdown_sources[name] = owner
 
     @pyqtSlot(bool, str)
     def _on_model_download_terminal(self, _ok: bool, _message: str) -> None:
@@ -2116,8 +1981,6 @@ class MainWindow(QMainWindow):
             logger.error("Could not release shutdown fence.")
             self._schedule_shutdown_release_retry()
             return
-        self._shutdown_release_retry_pending = False
-        self._shutdown_release_attempts = 0
         self._shutdown_fence_active = False
         self._restore_close_interaction()
 
@@ -2195,35 +2058,20 @@ class MainWindow(QMainWindow):
         self._shutdown_release_attempts = 0
         self._shutdown_only_mode = False
         self._assistant_shutdown_attempts = 0
-        panel = getattr(self, "visualization_panel", None)
-        cancel_render_shutdown = getattr(
-            panel,
-            "cancel_native_render_shutdown",
-            None,
+        _notify_shutdown(
+            getattr(self, "visualization_panel", None), "cancel_native_render_shutdown"
         )
-        if callable(cancel_render_shutdown):
-            cancel_render_shutdown()
-        evaluation_panel = getattr(self, "evaluation_panel", None)
-        cancel_evaluation_shutdown = getattr(
-            evaluation_panel,
-            "cancel_evaluation_render_shutdown",
-            None,
+        _notify_shutdown(
+            getattr(self, "evaluation_panel", None), "cancel_evaluation_render_shutdown"
         )
-        if callable(cancel_evaluation_shutdown):
-            cancel_evaluation_shutdown()
-        training_panel = getattr(self, "training_panel", None)
-        cancel_preview_shutdown = getattr(
-            training_panel,
+        _notify_shutdown(
+            getattr(self, "training_panel", None),
             "cancel_training_resource_preview_shutdown",
-            None,
         )
-        if callable(cancel_preview_shutdown):
-            cancel_preview_shutdown()
-        self._resume_preprocess_native_plots_after_cancelled_shutdown()
-        renderer = self._application_publication_renderer
-        resume = getattr(renderer, "resume_after_cancelled_shutdown", None)
-        if callable(resume):
-            resume()
+        _notify_shutdown(self._preprocess_preview(), "resume_after_cancelled_shutdown")
+        _notify_shutdown(
+            self._application_publication_renderer, "resume_after_cancelled_shutdown"
+        )
         self._set_close_interaction_enabled(True)
         # Imports may have completed or paused while the close fence was active.
         self._schedule_panel_materialization(self.stack.currentIndex())
@@ -2314,18 +2162,13 @@ class MainWindow(QMainWindow):
             if not result.failed and result.diagnostics.get("stopped") is False:
                 self._schedule_close_retry()
                 return
-            logger.warning("Close-time training stop failed: %s", result.message)
-            self._cancel_close_attempt()
-            status_bar = self.statusBar()
-            if status_bar is not None:
-                status_bar.showMessage(
-                    "Training status could not be verified. Close again to retry.",
-                    5000,
-                )
+            _stop_failed(result.message)
 
         def _handle_error(error: tuple) -> None:
             self._training_close_check_in_flight = False
-            message = error[1] if len(error) > 1 else error
+            _stop_failed(error[1] if len(error) > 1 else error)
+
+        def _stop_failed(message: object) -> None:
             logger.warning("Close-time training stop failed: %s", message)
             self._cancel_close_attempt()
             status_bar = self.statusBar()

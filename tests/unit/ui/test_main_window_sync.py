@@ -55,11 +55,8 @@ def mock_study():
 
 def _window_without_background_startup(study, qtbot):
     with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
+        patch.object(MainWindow, "_schedule_initial_panel_load"),
+        patch.object(MainWindow, "_schedule_startup_prewarm"),
     ):
         window = MainWindow(study)
     qtbot.addWidget(window)
@@ -68,12 +65,7 @@ def _window_without_background_startup(study, qtbot):
 
 @pytest.fixture
 def main_window(mock_study, qtbot):
-    window = _window_without_background_startup(mock_study, qtbot)
-    for name in ("dataset", "preprocess", "training", "evaluation", "visualization"):
-        panel = MagicMock(spec=QWidget)
-        panel.update_panel = MagicMock()
-        setattr(window, f"{name}_panel", panel)
-    return window
+    return _window_without_background_startup(mock_study, qtbot)
 
 
 def test_assistant_top_bar_action_reserves_full_label_width(main_window):
@@ -340,7 +332,7 @@ def test_product_shell_repeated_hide_show_keeps_fixed_right_dock_and_heartbeat(
     assert len(heartbeats) == 20
 
 
-def test_navigation_refreshes_only_the_selected_materialized_panel(mock_study, qtbot):
+def test_navigation_refreshes_only_the_selected_materialized_panel(main_window):
     """Each revisit must select, refresh and identify the same page."""
     refreshed = []
 
@@ -351,13 +343,7 @@ def test_navigation_refreshes_only_the_selected_materialized_panel(mock_study, q
         def update_panel(self):
             refreshed.append(self)
 
-    with (
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch.object(MainWindow, "_schedule_initial_panel_load"),
-        patch.object(MainWindow, "apply_vscode_theme"),
-    ):
-        window = MainWindow(mock_study)
-    qtbot.addWidget(window)
+    window = main_window
     panels = [window._materialize_panel(i, panel_class=PanelProbe) for i in range(5)]
     assert len(window.nav_btns) == len(panels)
 
@@ -371,71 +357,58 @@ def test_navigation_refreshes_only_the_selected_materialized_panel(mock_study, q
         assert window.compact_nav_combo.currentIndex() == index
 
 
-def test_switch_page_preserves_revisioned_publication_status(main_window):
-    """Navigation must not overwrite the status committed by a publication."""
-    result = SimpleNamespace(
-        failed=False,
-        diagnostics={
-            "state": {
-                "pipeline_stage": "data_loaded",
-                "active_training": {"is_running": False},
-                "evaluation": {"finished_runs": 0},
-                "active_dataset": {
-                    "has_datasets": True,
-                    "has_epoch_data": True,
-                    "has_preprocessed_data": True,
-                    "has_raw_data": True,
-                },
-            },
-        },
+@pytest.mark.parametrize("failed", [False, True])
+def test_coalesced_navigation_notifies_every_requester_once(lazy_window, qtbot, failed):
+    deliveries = []
+
+    def interrupted(result):
+        deliveries.append(result)
+        raise RuntimeError("observer disconnected")
+
+    def load(*_args):
+        if failed:
+            raise ImportError("unavailable")
+        return lambda **ports: QWidget(ports["parent"])
+
+    ready, failures = [], []
+    with patch("XBrainLab.ui.main_window._load_panel_class", load):
+        lazy_window.switch_page(2, on_ready=interrupted, on_failed=interrupted)
+        lazy_window.switch_page(2, on_ready=ready.append, on_failed=failures.append)
+        qtbot.waitUntil(lambda: bool(ready or failures))
+    if failed:
+        assert ready == []
+        assert len(failures) == 1 and failures[0].panel_index == 2
+        assert deliveries == failures
+    else:
+        assert failures == []
+        assert deliveries == ready == [lazy_window.stack.currentWidget()]
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_navigation_uses_only_the_last_rendered_publication(lazy_window, stale):
+    """Navigation never initializes a second source of workflow status."""
+    from XBrainLab.backend.application.runtime import application_service_initialized
+
+    window = lazy_window
+    window._materialize_panel(0, panel_class=lambda **ports: QWidget(ports["parent"]))
+    window.statusBar().showMessage("Training failed · Adjust settings")
+    assert window.switch_page(0)
+    assert window.statusBar().currentMessage() == "Training failed · Adjust settings"
+
+    state = ApplicationStateSnapshot.empty()
+    publication = ApplicationViewPublication(
+        1, state, build_capability_policy(state), stale=stale
     )
-    publication_message = "Training failed · Adjust settings"
-    main_window.statusBar().showMessage(publication_message)
-
-    with (
-        patch(
-            "XBrainLab.ui.main_window.has_real_application_context",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_runtime_initialized",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.execute_application_command",
-            return_value=result,
-        ) as execute,
-    ):
-        main_window.switch_page(0)
-
-    execute.assert_not_called()
-    assert main_window.statusBar().currentMessage() == publication_message
-
-
-def test_page_activation_restores_cached_publication_after_opening_status(
-    main_window,
-):
-    service = ApplicationService(Study())
-    publication = service.get_view_publication()
-    main_window._last_rendered_application_publication = publication
-    main_window._loaded_panel_indices.add(0)
-    main_window.statusBar().showMessage("Opening Dataset...")
-
-    try:
-        with (
-            patch(
-                "XBrainLab.ui.main_window.has_real_application_context",
-                return_value=True,
-            ),
-            patch("XBrainLab.ui.main_window.refresh_after_navigation"),
-        ):
-            main_window._finish_page_activation(0)
-
-        assert main_window.statusBar().currentMessage() == (
-            main_window._application_publication_status_message(publication)
-        )
-    finally:
-        service.close()
+    window._last_rendered_application_publication = publication
+    window.statusBar().showMessage("Opening Dataset...")
+    assert window.switch_page(0)
+    expected = (
+        "Workflow status unavailable · Try again"
+        if stale
+        else window._application_publication_status_message(publication)
+    )
+    assert window.statusBar().currentMessage() == expected
+    assert not application_service_initialized(window.study)
 
 
 def test_publication_status_waits_for_transient_action_feedback(
@@ -494,8 +467,6 @@ def test_training_status_reflects_saved_configuration(
         ),
     )
     publication = ApplicationViewPublication(1, state, build_capability_policy(state))
-    for _ in range(3):
-        main_window.stack.addWidget(QWidget())
     main_window.stack.setCurrentIndex(2)
     assert main_window._show_application_publication_status(publication)
     marks = ["✓" if saved else "—" for saved in (split, model, settings)]
@@ -517,8 +488,6 @@ def test_training_status_restores_after_message_and_marks_failed_split(
     )
     publication = ApplicationViewPublication(1, state, build_capability_policy(state))
     main_window._last_rendered_application_publication = publication
-    for _ in range(3):
-        main_window.stack.addWidget(QWidget())
     main_window.stack.setCurrentIndex(2)
     main_window._show_application_publication_status(publication)
     expected = "Split Review  ·  Model —  ·  Training settings —"
@@ -537,8 +506,6 @@ def test_training_status_does_not_replace_owned_progress(main_window, qtbot):
     state = ApplicationStateSnapshot.empty()
     publication = ApplicationViewPublication(1, state, build_capability_policy(state))
     main_window._last_rendered_application_publication = publication
-    for _ in range(3):
-        main_window.stack.addWidget(QWidget())
     main_window.stack.setCurrentIndex(2)
     publish_owned_operation_progress(
         main_window,
@@ -585,45 +552,6 @@ def test_training_status_retains_non_summary_priority(condition):
     assert MainWindow._application_publication_status_message(
         publication, training_page=True
     ) == (MainWindow._application_publication_status_message(publication))
-
-
-def test_switch_page_does_not_present_stale_backend_state_as_current(main_window):
-    """A retained publication is diagnostic evidence, not current workflow truth."""
-    result = SimpleNamespace(
-        failed=False,
-        diagnostics={
-            "view_stale": True,
-            "view_verified": True,
-            "publication_generation": 12,
-            "state": {
-                "active_training": {"is_running": False},
-                "evaluation": {"finished_runs": 0},
-                "active_dataset": {
-                    "has_datasets": True,
-                    "has_epoch_data": True,
-                    "has_preprocessed_data": True,
-                    "has_raw_data": True,
-                },
-            },
-        },
-    )
-
-    with (
-        patch(
-            "XBrainLab.ui.main_window.application_runtime_initialized",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.execute_application_command",
-            return_value=result,
-        ),
-    ):
-        main_window.switch_page(0)
-
-    assert (
-        main_window.statusBar().currentMessage()
-        == "Workflow status unavailable · Try again"
-    )
 
 
 def test_close_shutdown_requests_nonblocking_training_stop(main_window):
@@ -763,89 +691,38 @@ def test_close_requires_explicit_terminal_panel_evidence(
     assert main_window._pre_close_background_snapshot is None
 
 
-def test_owned_background_snapshot_counts_exact_evaluation_workers(
-    main_window,
-) -> None:
-    main_window._startup_prewarm_worker = None
-    main_window.evaluation_panel = SimpleNamespace(
-        evaluation_background_work_snapshot=lambda: {
-            "idle": False,
-            "remaining_workers": 1,
-            "alive_workers": 1,
-            "operation_id": "evaluation-operation",
-        }
-    )
-
-    with (
-        patch.object(
-            main_window,
-            "_visualization_native_render_idle",
-            return_value=True,
+@pytest.mark.parametrize(
+    "panel_name, read, metric, application_idle",
+    [
+        (
+            "evaluation_panel",
+            "evaluation_background_work_snapshot",
+            "evaluation_workers",
+            True,
         ),
-        patch(
-            "XBrainLab.ui.main_window.application_background_tasks_idle",
-            return_value=True,
+        (
+            "training_panel",
+            "training_resource_preview_background_work_snapshot",
+            "training_preview_workers",
+            False,
         ),
-    ):
-        snapshot = main_window.background_work_snapshot()
+    ],
+)
+def test_background_snapshot_reports_each_panels_workers(
+    main_window, monkeypatch, panel_name, read, metric, application_idle
+):
+    def snapshot():
+        return {"idle": False, "remaining_workers": 2, "alive_workers": 1}
 
-    assert snapshot["idle"] is False
-    assert snapshot["evaluation_workers"] == 1
-    assert snapshot["remaining_workers"] == 1
-
-
-def test_owned_background_snapshot_counts_exact_training_preview_workers(
-    main_window,
-) -> None:
-    main_window._startup_prewarm_worker = None
-    main_window.training_panel = SimpleNamespace(
-        training_resource_preview_background_work_snapshot=lambda: {
-            "idle": False,
-            "remaining_workers": 1,
-            "alive_workers": 1,
-        }
+    monkeypatch.setattr(main_window, panel_name, SimpleNamespace(**{read: snapshot}))
+    monkeypatch.setattr(
+        "XBrainLab.ui.main_window.application_background_tasks_idle",
+        lambda *_args, **_kwargs: application_idle,
     )
-
-    with (
-        patch.object(
-            main_window,
-            "_visualization_native_render_idle",
-            return_value=True,
-        ),
-        patch(
-            "XBrainLab.ui.main_window.application_background_tasks_idle",
-            return_value=False,
-        ),
-    ):
-        snapshot = main_window.background_work_snapshot()
-
-    assert snapshot["idle"] is False
-    assert snapshot["training_preview_workers"] == 1
-    assert snapshot["remaining_workers"] == 1
-
-
-def test_close_attempt_requests_evaluation_cancel_before_waiting(
-    main_window,
-) -> None:
-    begin_shutdown = MagicMock()
-    main_window.evaluation_panel = SimpleNamespace(
-        begin_evaluation_render_shutdown=begin_shutdown,
-    )
-
-    main_window._begin_close_attempt()
-
-    begin_shutdown.assert_called_once_with()
-
-
-def test_close_attempt_fences_training_preview_before_waiting(main_window) -> None:
-    begin_shutdown = MagicMock()
-    main_window.training_panel = SimpleNamespace(
-        begin_training_resource_preview_shutdown=begin_shutdown,
-    )
-
-    main_window._begin_close_attempt()
-
-    begin_shutdown.assert_called_once_with()
+    observed = main_window.background_work_snapshot()
+    assert observed["idle"] is False
+    assert observed["application_idle"] is application_idle
+    assert observed[metric] == observed["remaining_workers"] == 2
 
 
 @pytest.mark.parametrize("count", [0, 2, -1, True, "0", None, RuntimeError()])
@@ -1006,17 +883,6 @@ def test_close_waits_for_active_visualization_native_render(main_window):
     retry.assert_called_once_with()
 
 
-def test_close_quiesces_preprocess_native_plots_before_window_teardown(main_window):
-    preview = SimpleNamespace(prepare_for_shutdown=MagicMock())
-    main_window.preprocess_panel = SimpleNamespace(preview_widget=preview)
-
-    main_window._begin_close_attempt()
-    preview.prepare_for_shutdown.assert_not_called()
-    main_window._begin_desktop_render_shutdown()
-
-    preview.prepare_for_shutdown.assert_called_once_with()
-
-
 def test_unrelated_global_qthreadpool_work_does_not_block_app_owned_close(
     main_window,
     qtbot,
@@ -1109,25 +975,49 @@ def test_close_retries_when_native_resource_finalizer_is_not_terminal(main_windo
     retry.assert_called_once_with()
 
 
-def test_cancelled_close_resumes_visualization_rendering(main_window):
-    preview = SimpleNamespace(resume_after_cancelled_shutdown=MagicMock())
-    main_window.preprocess_panel = SimpleNamespace(preview_widget=preview)
-    visualization_panel = SimpleNamespace(
-        cancel_native_render_shutdown=MagicMock(),
+def test_cancelled_close_restores_each_view_after_quiescence(main_window):
+    events = []
+    main_window.training_panel = SimpleNamespace(
+        begin_training_resource_preview_shutdown=lambda: events.append("stop preview"),
+        cancel_training_resource_preview_shutdown=lambda: events.append(
+            "resume preview"
+        ),
     )
-    main_window.visualization_panel = visualization_panel
-    resume_evaluation = MagicMock()
     main_window.evaluation_panel = SimpleNamespace(
-        cancel_evaluation_render_shutdown=resume_evaluation,
+        begin_evaluation_render_shutdown=lambda: events.append("stop evaluation"),
+        cancel_evaluation_render_shutdown=lambda: events.append("resume evaluation"),
     )
-    main_window._closing_in_progress = True
+    main_window.visualization_panel = SimpleNamespace(
+        begin_native_render_shutdown=lambda: events.append("stop render"),
+        cancel_native_render_shutdown=lambda: events.append("resume render"),
+    )
+    main_window.preprocess_panel = SimpleNamespace(
+        preview_widget=SimpleNamespace(
+            prepare_for_shutdown=lambda: events.append("pause plots"),
+            resume_after_cancelled_shutdown=lambda: events.append("resume plots"),
+        )
+    )
+    main_window._application_publication_renderer = SimpleNamespace(
+        pause_for_shutdown=lambda: events.append("pause delivery"),
+        resume_after_cancelled_shutdown=lambda: events.append("resume delivery"),
+    )
 
+    main_window._begin_close_attempt()
+    assert events == ["stop preview", "stop evaluation", "stop render"]
+    events.clear()
+    main_window._begin_desktop_render_shutdown()
+    main_window._begin_desktop_render_shutdown()
+    assert events == ["pause delivery", "pause plots"]
+    events.clear()
     main_window._restore_close_interaction()
-
-    visualization_panel.cancel_native_render_shutdown.assert_called_once_with()
-    resume_evaluation.assert_called_once_with()
-    preview.resume_after_cancelled_shutdown.assert_called_once_with()
-    assert main_window._closing_in_progress is False
+    assert events == [
+        "resume render",
+        "resume evaluation",
+        "resume preview",
+        "resume plots",
+        "resume delivery",
+    ]
+    assert not main_window._closing_in_progress
 
 
 def test_force_close_still_waits_for_owned_ui_background_work(main_window):
@@ -1876,7 +1766,7 @@ def test_initial_panel_lazy_load_preserves_current_page(lazy_window):
         return_value=lambda **kwargs: QWidget(),
     ):
         assert window.stack.currentIndex() == 0
-        window._load_initial_panel_if_alive()
+        window._schedule_initial_panel_load()
 
     assert window.stack.currentIndex() == 0
     assert window.nav_btns[0].isChecked()
@@ -2229,70 +2119,12 @@ def test_panel_prepare_result_is_dropped_after_window_deletion(
     assert constructed == []
 
 
-def test_navigation_does_not_prepare_panels_during_shutdown(mock_study, qtbot):
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch("XBrainLab.ui.main_window._load_panel_class") as load_panel,
-    ):
-        window = MainWindow(mock_study)
-        qtbot.addWidget(window)
-        window._closing_in_progress = True
-        window._request_page_from_navigation(2)
-
-    load_panel.assert_not_called()
-    assert window._panel_preparation is None
-
-
-def test_agent_manager_is_lazy_until_ai_toggle(mock_study, qtbot):
-    """The AI assistant stack should not import/init during MainWindow startup."""
-
-    class _Signal:
-        def connect(self, _callback):
-            return None
-
-    class _AgentManager:
-        status_message_received = _Signal()
-
-        def __init__(self, *args, **kwargs):
-            self.chat_panel = None
-            self.toggled = False
-            self.closed = False
-
-        def init_ui(self):
-            return None
-
-        def toggle(self):
-            self.toggled = True
-
-        def close(self):
-            self.closed = True
-
-    with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
-        patch(
-            "XBrainLab.ui.main_window._load_agent_manager_class",
-            return_value=_AgentManager,
-        ) as load_agent_manager,
-        patch.object(
-            MainWindow,
-            "_ensure_application_publication_renderer",
-            return_value=SimpleNamespace(service=MagicMock()),
-        ),
-    ):
-        window = MainWindow(mock_study)
-        assert window.agent_manager is None
-        load_agent_manager.assert_not_called()
-        window.toggle_ai_dock()
-
-    qtbot.addWidget(window)
-    load_agent_manager.assert_called_once()
-    assert window.agent_manager is not None
-    assert window.agent_manager.toggled is True
+def test_navigation_does_not_prepare_panels_during_shutdown(lazy_window):
+    lazy_window._begin_close_attempt()
+    assert not lazy_window.switch_page(2)
+    assert lazy_window.stack.currentIndex() == 0
+    assert lazy_window._panel_preparation is None
+    assert not lazy_window._panel_prepare_queue
 
 
 def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
@@ -2301,15 +2133,14 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
 ):
     """A failed first assistant construction must leave the button retryable."""
 
-    class _Signal:
-        def connect(self, _callback):
-            return None
+    from PyQt6.QtCore import pyqtSignal
 
-    class _AgentManager:
-        status_message_received = _Signal()
+    class _AgentManager(QObject):
+        status_message_received = pyqtSignal(str)
         instances: ClassVar[list["_AgentManager"]] = []
 
         def __init__(self, main_window, _study, *, application_service):
+            super().__init__(main_window)
             self.main_window = main_window
             self.application_service = application_service
             self.chat_panel = None
@@ -2341,26 +2172,24 @@ def test_agent_manager_init_failure_rolls_back_and_second_click_opens_dock(
             return True
 
     with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
         patch(
             "XBrainLab.ui.main_window._load_agent_manager_class",
             return_value=_AgentManager,
-        ),
+        ) as load_manager,
         patch.object(
             MainWindow,
             "_ensure_application_publication_renderer",
-            return_value=SimpleNamespace(service=MagicMock()),
+            return_value=SimpleNamespace(service=object()),
         ),
     ):
-        window = MainWindow(mock_study)
-        qtbot.addWidget(window)
+        window = _window_without_background_startup(mock_study, qtbot)
+        assert window.agent_manager is None
+        load_manager.assert_not_called()
         window.show()
 
         window.ai_btn.click()
 
+        load_manager.assert_called_once()
         first_manager = _AgentManager.instances[0]
         assert window.agent_manager is None
         assert first_manager.closed is True

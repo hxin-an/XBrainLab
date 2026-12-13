@@ -130,11 +130,8 @@ class _DownloadOwningAgentManager(_ThreadOnlyManager):
 
 def _make_window(qtbot) -> MainWindow:
     with (
-        patch("XBrainLab.ui.main_window.MainWindow.init_panels"),
-        patch("XBrainLab.ui.main_window.MainWindow.init_agent"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_initial_panel_load"),
         patch("XBrainLab.ui.main_window.MainWindow._schedule_startup_prewarm"),
-        patch("XBrainLab.ui.main_window.MainWindow.apply_vscode_theme"),
     ):
         window = MainWindow(MagicMock())
     qtbot.addWidget(window)
@@ -142,6 +139,25 @@ def _make_window(qtbot) -> MainWindow:
     window.show()
     qtbot.waitUntil(window.isVisible, timeout=1_000)
     return window
+
+
+def test_terminal_signals_follow_the_current_assistant_only(qtbot):
+    window = _make_window(qtbot)
+    first = _DownloadOwningAgentManager(window)
+    current = _DownloadOwningAgentManager(window)
+    for manager in (first, current, current):
+        window.agent_manager = manager
+        window._connect_assistant_cleanup_signal()
+
+    with patch.object(window, "_schedule_close_retry") as retry:
+        first.assistant_runtime.cleanup_finished.emit(True, "")
+        first.model_download_lifecycle.complete()
+        retry.assert_not_called()
+        current.assistant_runtime.cleanup_finished.emit(True, "")
+        retry.assert_called_once_with(delay_ms=0)
+        retry.reset_mock()
+        current.model_download_lifecycle.complete()
+        retry.assert_called_once_with(delay_ms=0)
 
 
 def test_forced_close_retries_failed_assistant_teardown_before_accepting(qtbot):

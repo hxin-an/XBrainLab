@@ -82,7 +82,6 @@ def test_assistant_first_start_installs_desktop_publication_owner(qapp, qtbot):
             "XBrainLab.ui.main_window._load_agent_manager_class",
             return_value=RecordingAgentManager,
         ),
-        patch.object(MainWindow, "_connect_assistant_cleanup_signal"),
     ):
         window = MainWindow(study)
         qtbot.addWidget(window)

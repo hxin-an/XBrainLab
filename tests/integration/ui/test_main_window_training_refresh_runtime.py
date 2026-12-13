@@ -1297,7 +1297,12 @@ def _analysis_panels_show_training_state(
     )
 
 
-def _install_panel_update_probes(monkeypatch, window: Any) -> dict[str, int]:
+def _install_panel_update_probes(
+    monkeypatch,
+    window: Any,
+    *,
+    saliency_phases: dict[str, list[PostTrainingSaliencyPhase]] | None = None,
+) -> dict[str, int]:
     counts = {"training": 0, "evaluation": 0, "visualization": 0}
     for name, panel in (
         ("training", window.training_panel),
@@ -1310,9 +1315,16 @@ def _install_panel_update_probes(monkeypatch, window: Any) -> dict[str, int]:
             *args,
             _name=name,
             _original=original,
+            _panel=panel,
             **kwargs,
         ):
             counts[_name] += 1
+            if saliency_phases is not None and _name in saliency_phases:
+                publication = _panel._application_view_publication
+                if publication is not None:
+                    saliency_phases[_name].append(
+                        publication.state.visualization.post_training_saliency.phase
+                    )
             return _original(*args, **kwargs)
 
         monkeypatch.setattr(panel, "update_panel", counted_update)
@@ -1922,14 +1934,24 @@ def _pause_saliency_computation(monkeypatch):
     return saliency_started, release_saliency
 
 
-def test_training_refreshes_metrics_before_explicit_saliency_click(
-    qtbot,
-    tmp_path: Path,
-    monkeypatch,
-    runtime_lifecycle,
-) -> None:
+@pytest.fixture
+def training_publications(qtbot, tmp_path, runtime_lifecycle):
+    """Observe both channels from first click through terminal UI delivery."""
     study, service = _prepare_training_runtime(tmp_path)
     window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
+    terminal: list[TrainingLifecycleEvent] = []
+    analysis = []
+    service.training.subscribe("training_terminal_published", terminal.append)
+    service.training.subscribe("training_analysis_published", analysis.append)
+    return window, service, terminal, analysis
+
+
+def test_training_refreshes_metrics_before_explicit_saliency_click(
+    qtbot, tmp_path, monkeypatch, training_publications
+) -> None:
+    window, _service, terminal_publications, analysis_publications = (
+        training_publications
+    )
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
@@ -1938,16 +1960,6 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     initial_saliency_query = visualization.last_saliency_query
     initial_publication = visualization._application_view_publication
     assert initial_publication is not None
-    terminal_publications = []
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_publications.append,
-    )
-    analysis_publications = []
-    service.training.subscribe(
-        "training_analysis_published",
-        analysis_publications.append,
-    )
     saliency_started, release_saliency = _pause_saliency_computation(monkeypatch)
     qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
 
@@ -2011,38 +2023,12 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
 
     terminal_evaluation_query = evaluation._application_generation
     terminal_visualization_query = visualization.last_application_query
-    analysis_update_counts = _install_panel_update_probes(monkeypatch, window)
-    evaluation_rendered_saliency_phases: list[PostTrainingSaliencyPhase] = []
-    counted_evaluation_update = evaluation.update_panel
-
-    def record_evaluation_saliency_phase(*args, **kwargs):
-        publication = evaluation._application_view_publication
-        if publication is not None:
-            evaluation_rendered_saliency_phases.append(
-                publication.state.visualization.post_training_saliency.phase
-            )
-        return counted_evaluation_update(*args, **kwargs)
-
-    monkeypatch.setattr(
-        evaluation,
-        "update_panel",
-        record_evaluation_saliency_phase,
-    )
-    visualization_rendered_saliency_phases: list[PostTrainingSaliencyPhase] = []
-    counted_visualization_update = visualization.update_panel
-
-    def record_visualization_saliency_phase(*args, **kwargs):
-        publication = visualization._application_view_publication
-        if publication is not None:
-            visualization_rendered_saliency_phases.append(
-                publication.state.visualization.post_training_saliency.phase
-            )
-        return counted_visualization_update(*args, **kwargs)
-
-    monkeypatch.setattr(
-        visualization,
-        "update_panel",
-        record_visualization_saliency_phase,
+    phases: dict[str, list[PostTrainingSaliencyPhase]] = {
+        "evaluation": [],
+        "visualization": [],
+    }
+    analysis_update_counts = _install_panel_update_probes(
+        monkeypatch, window, saliency_phases=phases
     )
     try:
         qtbot.mouseClick(
@@ -2141,14 +2127,14 @@ def test_training_refreshes_metrics_before_explicit_saliency_click(
     # Evaluation renders the pending and terminal publications. The RUNNING
     # publication has the same Evaluation projection as PENDING and must be
     # committed without rebuilding the metrics surface.
-    assert evaluation_rendered_saliency_phases == [
+    assert phases["evaluation"] == [
         PostTrainingSaliencyPhase.PENDING,
         PostTrainingSaliencyPhase.SUCCEEDED,
     ]
     assert analysis_update_counts["evaluation"] == 2
     # Visualization first dispatches its background summary then renders the
     # accepted coherent result. This remains one saliency publication.
-    assert visualization_rendered_saliency_phases == [
+    assert phases["visualization"] == [
         PostTrainingSaliencyPhase.SUCCEEDED,
         PostTrainingSaliencyPhase.SUCCEEDED,
     ]
@@ -2243,26 +2229,20 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
         assert release.wait(timeout=30.0)
         return _query_result()
 
-    outer_runner = QtApplicationCommandRunner(
-        context=evaluation,
-        command=QueryStateCommand(),
-        execute=lambda: blocked_query(outer_started, release_outer),
-        on_result=command_results.append,
-        on_error=command_errors.append,
-        busy_target=None,
-        allow_during_shutdown=False,
-        registry=command_registry,
-    )
-    inner_runner = QtApplicationCommandRunner(
-        context=visualization,
-        command=QueryStateCommand(),
-        execute=lambda: blocked_query(inner_started, release_inner),
-        on_result=command_results.append,
-        on_error=command_errors.append,
-        busy_target=None,
-        allow_during_shutdown=False,
-        registry=command_registry,
-    )
+    def query_runner(panel, started, release):
+        return QtApplicationCommandRunner(
+            context=panel,
+            command=QueryStateCommand(),
+            execute=lambda: blocked_query(started, release),
+            on_result=command_results.append,
+            on_error=command_errors.append,
+            busy_target=None,
+            allow_during_shutdown=False,
+            registry=command_registry,
+        )
+
+    outer_runner = query_runner(evaluation, outer_started, release_outer)
+    inner_runner = query_runner(visualization, inner_started, release_inner)
 
     try:
         assert outer_runner.start() is True
@@ -2325,29 +2305,17 @@ def test_explicit_saliency_publishes_once_during_unrelated_nested_commands(
 
 
 def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
-    qtbot,
-    tmp_path: Path,
-    monkeypatch,
-    runtime_lifecycle,
+    qtbot, monkeypatch, training_publications
 ) -> None:
-    study, service = _prepare_training_runtime(tmp_path)
-    window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
+    window, _service, terminal_publications, analysis_publications = (
+        training_publications
+    )
     training = window.training_panel
     evaluation = window.evaluation_panel
     visualization = window.visualization_panel
     initial_evaluation_query = evaluation._application_generation
     initial_visualization_query = visualization.last_application_query
     initial_saliency_query = visualization.last_saliency_query
-    terminal_publications = []
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_publications.append,
-    )
-    analysis_publications = []
-    service.training.subscribe(
-        "training_analysis_published",
-        analysis_publications.append,
-    )
 
     def raise_oom(_holder, _record) -> None:
         raise torch.cuda.OutOfMemoryError(
@@ -2409,159 +2377,9 @@ def test_start_training_click_publishes_oom_failure_to_all_runtime_panels(
     assert analysis_publications == []
 
 
-def test_delayed_oom_refreshes_every_running_panel_once_at_terminal(
-    qtbot,
-    tmp_path: Path,
-    monkeypatch,
-    runtime_lifecycle,
-) -> None:
-    study, service = _prepare_training_runtime(tmp_path)
-    window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
+def _request_stop_before_publication(qtbot, window, release_training, plan_finished):
+    """Hold terminal delivery until the running history row has its end timestamp."""
     training = window.training_panel
-    entered_training = Event()
-    release_training = Event()
-    terminal_publications = []
-    analysis_publications = []
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_publications.append,
-    )
-    service.training.subscribe(
-        "training_analysis_published",
-        analysis_publications.append,
-    )
-
-    def delayed_oom(_holder, _record) -> None:
-        entered_training.set()
-        assert release_training.wait(timeout=30.0)
-        raise torch.cuda.OutOfMemoryError(
-            "CUDA out of memory. Tried to allocate 1.00 GiB"
-        )
-
-    monkeypatch.setattr(TrainingPlanHolder, "train_one_repeat", delayed_oom)
-    qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
-
-    qtbot.waitUntil(entered_training.is_set, timeout=15_000)
-    qtbot.waitUntil(
-        lambda: (
-            application_command_registry().active_count(training.sidebar) == 0
-            and training.history_table.rowCount() == 1
-            and training.history_table.item(0, 3) is not None
-            and training.history_table.item(0, 3).text() == "Running"
-            and _analysis_panels_show_training_state(
-                window,
-                TrainingOutcomeState.RUNNING,
-            )
-        ),
-        timeout=10_000,
-    )
-    running_evaluation_query = window.evaluation_panel._application_generation
-    running_visualization_query = window.visualization_panel.last_application_query
-    update_counts = _install_panel_update_probes(monkeypatch, window)
-
-    release_training.set()
-
-    def assert_failed_terminal_visible() -> None:
-        trainer = study.trainer
-        status_item = training.history_table.item(0, 3)
-        status = status_item.text() if status_item is not None else None
-        outcome = trainer.get_terminal_outcome() if trainer is not None else None
-        assert status == "Failed", (
-            f"status={status!r}; outcome={outcome!r}; "
-            f"is_training={study.is_training()}; "
-            f"terminal_publications={len(terminal_publications)}"
-        )
-        assert _analysis_panels_show_training_state(
-            window,
-            TrainingOutcomeState.FAILED,
-        ), (
-            f"analysis panels did not render FAILED; outcome={outcome!r}; "
-            f"terminal_publications={len(terminal_publications)}"
-        )
-        assert "Training failed:" in training.log_text.toPlainText(), (
-            f"terminal failure log missing; log={training.log_text.toPlainText()!r}; "
-            f"terminal_publications={len(terminal_publications)}"
-        )
-
-    qtbot.waitUntil(assert_failed_terminal_visible, timeout=15_000)
-    _deliver_pending_qt_events()
-
-    assert window.evaluation_panel._application_generation != running_evaluation_query
-    assert window.visualization_panel.last_application_query is not (
-        running_visualization_query
-    )
-    # One terminal publication causes an async summary dispatch and its accepted
-    # render; the terminal publication itself remains exactly once below.
-    assert update_counts == {
-        "training": 1,
-        "evaluation": 1,
-        "visualization": 2,
-    }
-    qtbot.waitUntil(lambda: len(terminal_publications) == 1, timeout=5_000)
-    assert len(terminal_publications) == 1
-    assert analysis_publications == []
-    assert training.sidebar.btn_start.isEnabled()
-    assert not training.sidebar.btn_stop.isEnabled()
-
-
-def test_delayed_cancellation_refreshes_every_preterminal_panel_once(
-    qtbot,
-    tmp_path: Path,
-    monkeypatch,
-    runtime_lifecycle,
-) -> None:
-    study, service = _prepare_training_runtime(tmp_path)
-    window = _open_runtime_panels(qtbot, study, service, runtime_lifecycle)
-    training = window.training_panel
-    entered_training = Event()
-    release_training = Event()
-    release_terminal = Event()
-    plan_finished = Event()
-    train_plan = TrainingPlanHolder.train
-    train_one_repeat = TrainingPlanHolder.train_one_repeat
-    terminal_publications = []
-    analysis_publications = []
-    service.training.subscribe(
-        "training_terminal_published",
-        terminal_publications.append,
-    )
-    service.training.subscribe(
-        "training_analysis_published",
-        analysis_publications.append,
-    )
-
-    def delayed_training(holder, record) -> None:
-        entered_training.set()
-        assert release_training.wait(timeout=30.0)
-        train_one_repeat(holder, record)
-
-    def delay_terminal_after_plan_cleanup(holder) -> None:
-        train_plan(holder)
-        plan_finished.set()
-        assert release_terminal.wait(timeout=30.0)
-
-    monkeypatch.setattr(TrainingPlanHolder, "train", delay_terminal_after_plan_cleanup)
-    monkeypatch.setattr(
-        TrainingPlanHolder,
-        "train_one_repeat",
-        delayed_training,
-    )
-    qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
-
-    qtbot.waitUntil(entered_training.is_set, timeout=15_000)
-    qtbot.waitUntil(
-        lambda: (
-            application_command_registry().active_count(training.sidebar) == 0
-            and training.history_table.rowCount() == 1
-            and training.history_table.item(0, 3) is not None
-            and training.history_table.item(0, 3).text() == "Running"
-            and _analysis_panels_show_training_state(
-                window,
-                TrainingOutcomeState.RUNNING,
-            )
-        ),
-        timeout=10_000,
-    )
     qtbot.mouseClick(training.sidebar.btn_stop, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(
         lambda: _analysis_panels_show_training_state(
@@ -2570,67 +2388,118 @@ def test_delayed_cancellation_refreshes_every_preterminal_panel_once(
         timeout=10_000,
     )
     release_training.set()
+    # The real monitor can publish the record's timestamps while stopping.
+    # Hold the terminal transition until Training has rendered that history.
+    qtbot.waitUntil(
+        lambda: (
+            plan_finished.is_set()
+            and bool(training._rendered_history_rows)
+            and training._rendered_history_rows[0]["end_timestamp"] is not None
+            and _analysis_panels_show_training_state(
+                window, TrainingOutcomeState.STOP_REQUESTED
+            )
+            and training._application_render_ledger.pending_publication is None
+        ),
+        timeout=10_000,
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [TrainingOutcomeState.FAILED, TrainingOutcomeState.CANCELLED],
+    ids=["oom", "cancelled"],
+)
+def test_delayed_terminal_refreshes_each_preterminal_panel_once(
+    qtbot, monkeypatch, training_publications, outcome
+):
+    window, service, terminal_publications, analysis_publications = (
+        training_publications
+    )
+    training = window.training_panel
+    entered_training = Event()
+    release_training = Event()
+    train_one_repeat = TrainingPlanHolder.train_one_repeat
+
+    def delayed_training(holder, record) -> None:
+        entered_training.set()
+        assert release_training.wait(timeout=30.0)
+        if outcome is TrainingOutcomeState.FAILED:
+            raise torch.cuda.OutOfMemoryError(
+                "CUDA out of memory. Tried to allocate 1.00 GiB"
+            )
+        train_one_repeat(holder, record)
+
+    monkeypatch.setattr(TrainingPlanHolder, "train_one_repeat", delayed_training)
+    release_terminal = Event()
+    if outcome is TrainingOutcomeState.CANCELLED:
+        plan_finished = Event()
+        train_plan = TrainingPlanHolder.train
+
+        def delay_terminal_after_plan_cleanup(holder) -> None:
+            train_plan(holder)
+            plan_finished.set()
+            assert release_terminal.wait(timeout=30.0)
+
+        monkeypatch.setattr(
+            TrainingPlanHolder, "train", delay_terminal_after_plan_cleanup
+        )
+
     try:
-        # The real monitor can publish the record's timestamps while stopping.
-        # Hold the terminal transition until Training has rendered that history.
+        qtbot.mouseClick(training.sidebar.btn_start, Qt.MouseButton.LeftButton)
+
+        qtbot.waitUntil(entered_training.is_set, timeout=15_000)
         qtbot.waitUntil(
             lambda: (
-                plan_finished.is_set()
-                and bool(training._rendered_history_rows)
-                and training._rendered_history_rows[0]["end_timestamp"] is not None
+                application_command_registry().active_count(training.sidebar) == 0
+                and training.history_table.rowCount() == 1
+                and training.history_table.item(0, 3) is not None
+                and training.history_table.item(0, 3).text() == "Running"
                 and _analysis_panels_show_training_state(
-                    window, TrainingOutcomeState.STOP_REQUESTED
+                    window,
+                    TrainingOutcomeState.RUNNING,
                 )
-                and training._application_render_ledger.pending_publication is None
             ),
             timeout=10_000,
         )
-        assert terminal_publications == []
-        stop_requested_evaluation_query = (
-            window.evaluation_panel._application_generation
-        )
-        stop_requested_visualization_query = (
-            window.visualization_panel.last_application_query
-        )
+        if outcome is TrainingOutcomeState.CANCELLED:
+            _request_stop_before_publication(
+                qtbot, window, release_training, plan_finished
+            )
+            assert terminal_publications == []
+
+        previous_generation = window.evaluation_panel._application_generation
+        previous_query = window.visualization_panel.last_application_query
         update_counts = _install_panel_update_probes(monkeypatch, window)
     finally:
+        release_training.set()
         release_terminal.set()
 
-    qtbot.waitUntil(
-        lambda: _analysis_panels_show_training_state(
-            window,
-            TrainingOutcomeState.CANCELLED,
-        ),
-        timeout=15_000,
-    )
+    def assert_terminal_visible():
+        status = training.history_table.item(0, 3)
+        assert status is not None and status.text() != "Running"
+        assert _analysis_panels_show_training_state(window, outcome)
+        if outcome is TrainingOutcomeState.FAILED:
+            assert status.text() == "Failed"
+            assert "Training failed:" in training.log_text.toPlainText()
+
+    qtbot.waitUntil(assert_terminal_visible, timeout=15_000)
     _deliver_pending_qt_events()
 
     publication = service.get_view_publication()
-    assert (
-        publication.state.training.terminal_outcome.state
-        is TrainingOutcomeState.CANCELLED
-    )
+    assert publication.state.training.terminal_outcome.state is outcome
     assert publication.state.training.finished_run_count == 0
     assert training.history_table.item(0, 3).text() != "Running"
-    assert (
-        window.evaluation_panel._application_generation
-        != stop_requested_evaluation_query
-    )
-    assert window.visualization_panel.last_application_query is not (
-        stop_requested_visualization_query
-    )
-    # As above, one terminal publication has two VisualizationPanel phases.
-    assert update_counts == {
-        "training": 1,
-        "evaluation": 1,
-        "visualization": 2,
-    }
+    if outcome is TrainingOutcomeState.CANCELLED:
+        assert "Training stopped before completion." in training.log_text.toPlainText()
+    assert window.evaluation_panel._application_generation != previous_generation
+    assert window.visualization_panel.last_application_query is not previous_query
+    # Visualization dispatches the async summary and renders its accepted result.
+    assert update_counts == {"training": 1, "evaluation": 1, "visualization": 2}
     qtbot.waitUntil(lambda: len(terminal_publications) == 1, timeout=5_000)
     assert len(terminal_publications) == 1
     assert analysis_publications == []
     assert training.sidebar.btn_start.isEnabled()
     assert not training.sidebar.btn_stop.isEnabled()
-    assert "Training stopped before completion." in training.log_text.toPlainText()
 
 
 @pytest.mark.parametrize("terminal_first", [False, True])

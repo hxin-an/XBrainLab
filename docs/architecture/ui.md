@@ -61,7 +61,7 @@ Windows native acceptance。
 2. 建立 `InfoPanelService()`，讓後續 sidebar 中的 aggregate info panel 可以註冊更新。
 3. 建立 `QStackedWidget`。
 4. 呼叫 `init_panels()` 建立五個 lazy placeholders；panel 在第一次開啟時才 materialize。
-5. 呼叫 `init_agent()` 建立 assistant dock 與相關 signal wiring。
+5. 第一次開啟 Assistant 時才呼叫 `init_agent()` 建立 assistant dock 與相關 signal wiring。
 
 Product materialization 的順序就是 navigation index：
 
@@ -244,7 +244,7 @@ Support。
 ## Assistant 接線層
 
 Assistant 不是直接塞在 `MainWindow` 內部，而是由 `AgentManager` 管理。
-`MainWindow.init_agent()` 建立 `AgentManager(self, self.study)`，再呼叫
+`MainWindow.init_agent()` 建立 `AgentManager(self, self.study, application_service=renderer.service)`，再呼叫
 `agent_manager.init_ui()`。
 
 `AssistantDock`／`AssistantDockTitleBar` 擁有固定右側 dock 與標題控制元件的具體組裝，
