@@ -200,7 +200,6 @@ class _ZlibReader:
         self.total_compressed_bytes = compressed_bytes
         self.decoded_limit = decoded_limit
         self.position = 0
-        self.compressed_bytes_read = 0
         self._decompressor = zlib.decompressobj()
         self._pending = b""
         self._buffer = bytearray()
@@ -262,7 +261,6 @@ class _ZlibReader:
                 if len(chunk) != read_size:
                     raise _MatHeaderError("Truncated compressed MATLAB element.")
                 self.remaining_compressed_bytes -= read_size
-                self.compressed_bytes_read += read_size
             else:
                 flushed = self._decompressor.flush(needed)
                 if flushed:

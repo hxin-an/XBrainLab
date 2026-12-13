@@ -19,6 +19,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from threading import RLock
 from typing import Any, BinaryIO, TypeAlias
@@ -57,9 +58,9 @@ class ParsedDelimitedTable:
     file_bytes: int
     content_sha256: str
 
-    def dict_rows(self) -> list[dict[str, str]]:
+    def dict_rows(self, *, limit: int | None = None) -> list[dict[str, str]]:
         """Return mutable projections without exposing retained cache state."""
-        return [dict(row) for row in self.rows]
+        return [dict(row) for row in islice(self.rows, limit)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,35 +170,12 @@ class ParsedContentCache:
         expected_sha256: str | None = None,
     ) -> tuple[Any, ParsedContentKey]:
         """Parse JSON once after binding the complete supplied byte payload."""
-        normalized_parser_id, normalized_schema = _parser_contract(
-            parser_id,
-            schema_version,
+        value, key = self._parse_content(
+            payload,
+            _parser_contract(parser_id, schema_version),
+            expected_sha256=expected_sha256,
         )
-        digest = hashlib.sha256(payload).hexdigest()
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise ValueError("supplied content does not match expected SHA-256")
-        key = ParsedContentKey(
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-            content_bytes=len(payload),
-            content_sha256=digest,
-        )
-        with self._lock:
-            cached = self._lookup_locked(key, value_kind="json")
-            if cached is not None:
-                return _thaw_json(cached), key
-            self._miss_count += 1
-            parsed = _freeze_json(_parse_json_value(payload))
-            self._parse_count += 1
-            self._retain_locked(
-                key,
-                _CacheEntry(
-                    value=parsed,
-                    retained_bytes=max(len(payload), _estimated_value_bytes(parsed)),
-                    value_kind="json",
-                ),
-            )
-            return _thaw_json(parsed), key
+        return _thaw_json(value), key
 
     def json_value_from_path(
         self,
@@ -207,34 +185,11 @@ class ParsedContentCache:
         schema_version: int,
     ) -> tuple[Any, ParsedContentKey]:
         """Return JSON for one stable file, reusing an unchanged path binding."""
-        normalized_parser_id, normalized_schema = _parser_contract(
-            parser_id,
-            schema_version,
-        )
-        value = self._path_cache_hit(
+        value, key = self._parse_path(
             Path(path),
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-            value_kind="json",
+            _parser_contract(parser_id, schema_version),
         )
-        if value is not None:
-            frozen, key = value
-            return _thaw_json(frozen), key
-        payload, identity = self._read_stable_bytes(Path(path))
-        parsed, key = self.json_value_from_verified_bytes(
-            payload,
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-        )
-        self._bind_path(
-            Path(path),
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-            identity=identity,
-            key=key,
-            value_kind="json",
-        )
-        return parsed, key
+        return _thaw_json(value), key
 
     def delimited_table_from_path(
         self,
@@ -247,77 +202,74 @@ class ParsedContentCache:
         """Parse a complete small table once and retain immutable rows."""
         if len(delimiter) != 1:
             raise ValueError("delimiter must be one character")
-        normalized_parser_id, normalized_schema = _parser_contract(
-            f"{parser_id}:delimiter={ord(delimiter)}",
-            schema_version,
-        )
-        value = self._path_cache_hit(
+        table, _key = self._parse_path(
             Path(path),
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-            value_kind="delimited_table",
+            _parser_contract(f"{parser_id}:delimiter={ord(delimiter)}", schema_version),
+            delimiter=delimiter,
         )
-        if value is not None:
-            table, _key = value
-            if not isinstance(table, ParsedDelimitedTable):  # pragma: no cover
-                raise TypeError("cached delimited-table value has the wrong type")
-            return table
-        payload, identity = self._read_stable_bytes(Path(path))
+        if not isinstance(table, ParsedDelimitedTable):  # pragma: no cover
+            raise TypeError("cached delimited-table value has the wrong type")
+        return table
+
+    def _parse_path(
+        self, path: Path, contract: tuple[str, int], *, delimiter: str | None = None
+    ) -> tuple[_CachedValue, ParsedContentKey]:
+        """Bind paths only after a stable read and a successful content lookup."""
+        kind = "json" if delimiter is None else "delimited_table"
+        hit = self._path_cache_hit(path, contract, value_kind=kind)
+        if hit is not None:
+            return hit
+        payload, identity = self._read_stable_bytes(path)
+        value, key = self._parse_content(payload, contract, delimiter=delimiter)
+        self._bind_path(path, identity=identity, key=key, value_kind=kind)
+        return value, key
+
+    def _parse_content(
+        self,
+        payload: bytes,
+        contract: tuple[str, int],
+        *,
+        delimiter: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> tuple[_CachedValue, ParsedContentKey]:
+        """Check supplied bytes before consulting the content cache."""
+        kind = "json" if delimiter is None else "delimited_table"
         digest = hashlib.sha256(payload).hexdigest()
-        key = ParsedContentKey(
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-            content_bytes=len(payload),
-            content_sha256=digest,
-        )
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("supplied content does not match expected SHA-256")
+        key = ParsedContentKey(*contract, len(payload), digest)
         with self._lock:
-            cached = self._lookup_locked(key, value_kind="delimited_table")
-            if cached is None:
+            value = self._lookup_locked(key, value_kind=kind)
+            if value is None:
                 self._miss_count += 1
-                table = _parse_delimited_table(
-                    payload,
-                    delimiter=delimiter,
-                    content_sha256=digest,
+                value = (
+                    _freeze_json(_parse_json_value(payload))
+                    if delimiter is None
+                    else _parse_delimited_table(
+                        payload, delimiter=delimiter, content_sha256=digest
+                    )
                 )
                 self._parse_count += 1
                 self._retain_locked(
                     key,
                     _CacheEntry(
-                        value=table,
-                        retained_bytes=max(
-                            len(payload),
-                            _estimated_value_bytes(table),
-                        ),
-                        value_kind="delimited_table",
+                        value, max(len(payload), _estimated_value_bytes(value)), kind
                     ),
                 )
-            else:
-                if not isinstance(cached, ParsedDelimitedTable):  # pragma: no cover
-                    raise TypeError("cached delimited-table value has the wrong type")
-                table = cached
-        self._bind_path(
-            Path(path),
-            parser_id=normalized_parser_id,
-            schema_version=normalized_schema,
-            identity=identity,
-            key=key,
-            value_kind="delimited_table",
-        )
-        return table
+        return value, key
 
     def _path_cache_hit(
         self,
         path: Path,
+        contract: tuple[str, int],
         *,
-        parser_id: str,
-        schema_version: int,
         value_kind: str,
     ) -> tuple[_CachedValue, ParsedContentKey] | None:
         canonical_path = _canonical_path(path)
         verified_identity = dict(_VERIFIED_PARSED_CONTENT_IDENTITIES.get()).get(
             canonical_path
         )
-        binding_key = (canonical_path, parser_id, schema_version)
+        binding_key = (canonical_path, *contract)
         with self._lock:
             binding = self._path_bindings.get(binding_key)
             if binding is None or binding.value_kind != value_kind:
@@ -366,13 +318,11 @@ class ParsedContentCache:
         self,
         path: Path,
         *,
-        parser_id: str,
-        schema_version: int,
         identity: FileObservation,
         key: ParsedContentKey,
         value_kind: str,
     ) -> None:
-        binding_key = (_canonical_path(path), parser_id, schema_version)
+        binding_key = (_canonical_path(path), key.parser_id, key.schema_version)
         with self._lock:
             if key not in self._entries:
                 return
@@ -609,6 +559,27 @@ def parsed_delimited_table(
         parser_id=parser_id,
         schema_version=schema_version,
     )
+
+
+@contextmanager
+def open_delimited_rows(
+    path: Path, *, delimiter: str = "\t"
+) -> Iterator[tuple[tuple[str, ...], Iterator[dict[str, str]]]]:
+    """Yield independent row dictionaries, streaming tables beyond the cache limit."""
+    try:
+        table = parsed_delimited_table(path, delimiter=delimiter)
+    except ParsedContentTooLargeError:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter=delimiter)
+            yield (
+                tuple(reader.fieldnames or ()),
+                (
+                    {key: value or "" for key, value in row.items() if key}
+                    for row in reader
+                ),
+            )
+    else:
+        yield table.fieldnames, (dict(row) for row in table.rows)
 
 
 def parsed_json_value(

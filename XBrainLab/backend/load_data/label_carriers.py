@@ -9,7 +9,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Iterable
-from itertools import islice
+from itertools import islice, zip_longest
 from numbers import Real
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -29,6 +29,7 @@ from XBrainLab.backend.load_data.label_loader import (
     timestamp_duration_value,
 )
 
+from . import parsed_cache
 from .bids_resources import (
     BidsEventsJsonReader,
     bids_events_json_candidates,
@@ -48,10 +49,6 @@ from .event_values import (
 )
 from .formats import label_carrier_format
 from .pairing import LabelPairingResult, resolve_label_file_pairing
-from .parsed_cache import (
-    ParsedContentTooLargeError,
-    parsed_delimited_table,
-)
 from .path_identity import (
     path_basename,
     resolve_scan_path,
@@ -332,7 +329,13 @@ def _label_carrier_plan_for_path(
     )
     if selected_target_event_codes and selected_anchor in {"", "trial order"}:
         selected_anchor = selected_target_event_codes[0]
-    label_stats = _observed_label_stats(path, selected_label, mat)
+    observations = _carrier_observations(
+        path,
+        mat,
+        label=selected_label,
+        anchor=selected_anchor,
+        duration=selected_duration,
+    )
     level_suggestions = (
         _bids_event_level_labels(
             path,
@@ -344,7 +347,7 @@ def _label_carrier_plan_for_path(
     )
     selected_label_field_levels_available = bool(level_suggestions)
     value_review = review_event_values(
-        value_counts=label_stats["value_counts"],
+        value_counts=observations.labels["value_counts"],
         selected_field=selected_label,
         carrier_format=label_carrier_format(path),
         carrier_role=str(carrier_choice.get("role") or "external labels"),
@@ -354,14 +357,6 @@ def _label_carrier_plan_for_path(
         else {},
     )
     run_class_map = class_map_from_value_decisions(value_review.decisions)
-    anchor_stats = _observed_field_stats(path, selected_anchor, mat)
-    duration_stats = _observed_field_stats(path, selected_duration, mat)
-    event_code_label_counts = _event_code_label_counts(
-        path,
-        selected_anchor,
-        selected_label,
-        mat,
-    )
     bids_event_columns = fields.bids_columns
     events_json_sidecar_present = bool(
         _existing_bids_events_json_candidates(path, sidecar_reader=sidecar_reader)
@@ -395,14 +390,14 @@ def _label_carrier_plan_for_path(
         "selected_anchor": selected_anchor,
         "selected_target_event_codes": selected_target_event_codes,
         "selected_duration_field": selected_duration,
-        "label_row_count": label_stats["row_count"],
-        "label_value_counts": label_stats["value_counts"],
+        "label_row_count": observations.labels["row_count"],
+        "label_value_counts": observations.labels["value_counts"],
         "value_decisions": value_review.decisions,
         "unresolved_values": value_review.unresolved_values,
         "missing_value_decisions": value_review.missing_values,
-        "selected_anchor_stats": anchor_stats,
-        "selected_duration_stats": duration_stats,
-        "event_code_label_counts": event_code_label_counts,
+        "selected_anchor_stats": observations.anchor,
+        "selected_duration_stats": observations.duration,
+        "event_code_label_counts": observations.event_codes,
         "bids_event_columns": bids_event_columns,
         "events_json_sidecar_present": events_json_sidecar_present,
         "selected_label_field_levels_available": (
@@ -418,9 +413,9 @@ def _label_carrier_plan_for_path(
         "decision": NEEDS_CONFIRMATION,
         "reason": _label_carrier_reason(path, label_candidates, anchor_candidates),
     }
-    plan["time_label_preview"] = _time_label_preview(
-        path, plan, mat, bounds=bounds, timing_errors=timing_errors, limit=3
-    )
+    plan["time_label_preview"] = observations.preview
+    if path.suffix.lower() in {".csv", ".tsv"}:
+        _review_tabular_timing(path, plan, bounds=bounds, timing_errors=timing_errors)
     if recommendation and is_bids_events_name(path.name):
         plan["label_field_recommendation"] = recommendation
     if run_class_map:
@@ -623,15 +618,14 @@ def _bids_label_field_profile(
         file_bytes = max(int(path.stat().st_size), 0)
         table = None
         if file_bytes <= max(int(byte_limit), 0):
-            with contextlib.suppress(ParsedContentTooLargeError):
-                table = parsed_delimited_table(path, delimiter="\t")
+            with contextlib.suppress(parsed_cache.ParsedContentTooLargeError):
+                table = parsed_cache.parsed_delimited_table(path, delimiter="\t")
         if table is not None:
             sampled_byte_count = table.file_bytes
             columns = {str(column).strip() for column in table.fieldnames}
-            rows = table.dict_rows()
-            sampled_rows = rows[: max(int(row_limit), 0)]
+            sampled_rows = table.dict_rows(limit=max(int(row_limit), 0))
             byte_truncated = False
-            row_truncated = len(rows) > len(sampled_rows)
+            row_truncated = len(table.rows) > len(sampled_rows)
         else:
             text, sampled_byte_count, byte_truncated = _bounded_tsv_text(
                 path,
@@ -1018,282 +1012,161 @@ def _normalize_value_decision_choices(payload: Any) -> dict[str, dict[str, Any]]
     return result
 
 
+def _tabular_rows(path: Path):
+    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
+    return parsed_cache.open_delimited_rows(path, delimiter=delimiter)
+
+
 def _tabular_columns(path: Path) -> list[str]:
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     try:
-        table = parsed_delimited_table(path, delimiter=delimiter)
-        header = table.fieldnames
-    except ParsedContentTooLargeError:
-        try:
-            with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.reader(handle, delimiter=delimiter)
-                header = tuple(next(reader, []))
-        except (OSError, UnicodeDecodeError, csv.Error, StopIteration):
-            return []
-    except (OSError, UnicodeDecodeError, csv.Error, StopIteration):
+        with _tabular_rows(path) as (header, _rows):
+            return [column.strip() for column in header if column.strip()]
+    except (OSError, UnicodeDecodeError, csv.Error):
         return []
-    return [str(column).strip() for column in header if str(column).strip()]
 
 
-def _observed_label_stats(
-    path: Path, label_field: str, mat: dict[str, Any]
-) -> dict[str, Any]:
-    if not label_field:
-        return {"row_count": 0, "value_counts": {}}
+class _CarrierObservations(NamedTuple):
+    labels: dict[str, Any]
+    anchor: dict[str, Any]
+    duration: dict[str, Any]
+    event_codes: dict[str, dict[str, int]]
+    preview: list[dict[str, str]]
+
+
+def _carrier_rows(
+    path: Path, mat: dict[str, Any], label: str, anchor: str, duration: str
+) -> Iterable[tuple[Any, Any, Any]]:
+    """Keep all three source columns aligned, including missing values."""
     suffix = path.suffix.lower()
     if suffix in {".csv", ".tsv"}:
-        return _tabular_label_stats(path, label_field)
-    if suffix == ".mat":
-        return _mat_label_stats(mat, label_field)
-    if suffix == ".txt":
-        return _text_label_stats(path)
-    return {"row_count": 0, "value_counts": {}}
-
-
-def _observed_field_stats(
-    path: Path, field_name: str, mat: dict[str, Any]
-) -> dict[str, Any]:
-    if not field_name or field_name == "trial order":
-        return _empty_field_stats()
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"}:
-        return _tabular_field_stats(path, field_name)
-    if suffix == ".mat":
-        return _field_stats_from_values(_mat_values(mat, field_name))
-    return _empty_field_stats()
-
-
-def _time_label_preview(
-    path: Path,
-    plan: dict[str, Any],
-    mat: dict[str, Any],
-    *,
-    bounds: set[AdmittedRecordingBounds] | None,
-    timing_errors: dict[str, str],
-    limit: int,
-) -> list[dict[str, str]]:
-    time_field = str(plan["selected_anchor"] or "").strip()
-    label_field = str(plan["selected_label_field"] or "").strip()
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"}:
-        return _tabular_time_label_preview(
-            path, plan, bounds=bounds, timing_errors=timing_errors, limit=limit
+        with _tabular_rows(path) as (_, rows):
+            for row in rows:
+                yield row.get(label), row.get(anchor), row.get(duration)
+    elif suffix == ".mat":
+        # A longer numeric column still contributes to its own statistics.
+        yield from zip_longest(
+            _mat_values(mat, label, as_labels=True),
+            _mat_values(mat, anchor),
+            _mat_values(mat, duration),
         )
-    if not time_field or not label_field or time_field == "trial order" or limit <= 0:
-        return []
-    if suffix == ".mat":
-        pairs = _mat_label_pairs(mat, time_field, label_field)
-        return [{"time": time, "label": label} for time, label in islice(pairs, limit)]
-    return []
+    elif suffix == ".txt" and label:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            for line in handle:
+                yield line, None, None
 
 
-def _event_code_label_counts(
-    path: Path,
-    event_code_field: str,
-    label_field: str,
-    mat: dict[str, Any],
-) -> dict[str, dict[str, int]]:
-    event_code_field = str(event_code_field or "").strip()
-    label_field = str(label_field or "").strip()
-    if not event_code_field or not label_field or event_code_field == "trial order":
-        return {}
-    suffix = path.suffix.lower()
-    if suffix in {".csv", ".tsv"}:
-        return _tabular_event_code_label_counts(path, event_code_field, label_field)
-    if suffix == ".mat":
-        counts: dict[str, Counter[str]] = {}
-        for code, label in _mat_label_pairs(mat, event_code_field, label_field):
-            counts.setdefault(code, Counter())[label] += 1
-        return _nested_counter_dict(counts)
-    return {}
-
-
-def _tabular_event_code_label_counts(
-    path: Path,
-    event_code_field: str,
-    label_field: str,
-) -> dict[str, dict[str, int]]:
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-    counts: dict[str, Counter[str]] = {}
+def _carrier_observations(
+    path: Path, mat: dict[str, Any], *, label: str, anchor: str, duration: str
+) -> _CarrierObservations:
+    """Summarize every selected field and its paired evidence in one pass."""
+    labels: Counter[str] = Counter()
+    anchors: Counter[str] = Counter()
+    durations: Counter[str] = Counter()
+    pairs: dict[str, Counter[str]] = {}
+    preview: list[dict[str, str]] = []
+    if anchor == "trial order":
+        anchor = ""
+    if duration == "trial order":
+        duration = ""
     try:
-        table = parsed_delimited_table(path, delimiter=delimiter)
-        if (
-            not table.fieldnames
-            or event_code_field not in table.fieldnames
-            or label_field not in table.fieldnames
+        for raw_label, raw_anchor, raw_duration in _carrier_rows(
+            path, mat, label, anchor, duration
         ):
-            return {}
-        rows = table.dict_rows()
-    except ParsedContentTooLargeError:
-        return _legacy_tabular_event_code_label_counts(
-            path,
-            event_code_field,
-            label_field,
-            delimiter=delimiter,
-        )
+            value = _clean_label_value(raw_label)
+            code = _clean_label_value(raw_anchor)
+            length = _clean_label_value(raw_duration)
+            if value:
+                labels[value] += 1
+            if code:
+                anchors[code] += 1
+            if length:
+                durations[length] += 1
+            if code and value:
+                pairs.setdefault(code, Counter())[value] += 1
+                if len(preview) < 3:
+                    preview.append({"time": code, "label": value})
     except (OSError, UnicodeDecodeError, csv.Error):
-        return {}
-    for row in rows:
-        code = _clean_label_value(row.get(event_code_field))
-        label = _clean_label_value(row.get(label_field))
-        if not code or not label:
-            continue
-        counts.setdefault(code, Counter())[label] += 1
-    return _nested_counter_dict(counts)
+        # A complete three-row sample can precede a malformed streaming tail.
+        # Partial counts must never become evidence for an event decision.
+        labels.clear()
+        anchors.clear()
+        durations.clear()
+        pairs.clear()
+        if len(preview) < 3:
+            preview.clear()
+    return _CarrierObservations(
+        _label_stats_from_counts(labels),
+        _field_stats(anchors),
+        _field_stats(durations),
+        {code: _ordered_counts(pairs[code]) for code in sorted(pairs)},
+        preview,
+    )
 
 
-def _legacy_tabular_event_code_label_counts(
-    path: Path,
-    event_code_field: str,
-    label_field: str,
-    *,
-    delimiter: str,
-) -> dict[str, dict[str, int]]:
-    counts: dict[str, Counter[str]] = {}
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            if (
-                not reader.fieldnames
-                or event_code_field not in reader.fieldnames
-                or label_field not in reader.fieldnames
-            ):
-                return {}
-            for row in reader:
-                code = _clean_label_value(row.get(event_code_field))
-                label = _clean_label_value(row.get(label_field))
-                if not code or not label:
-                    continue
-                counts.setdefault(code, Counter())[label] += 1
-    except (OSError, UnicodeDecodeError, csv.Error):
-        return {}
-    return _nested_counter_dict(counts)
-
-
-def _mat_label_pairs(
-    mat: dict[str, Any], anchor: str, label: str
-) -> Iterable[tuple[str, str]]:
-    # Keep missing values in place until the two columns are paired.
-    for raw_anchor, raw_label in zip(
-        _mat_values(mat, anchor), _mat_values(mat, label, as_labels=True), strict=False
-    ):
-        anchor_text = _clean_label_value(raw_anchor)
-        label_text = _clean_label_value(raw_label)
-        if anchor_text and label_text:
-            yield anchor_text, label_text
-
-
-def _nested_counter_dict(counts: dict[str, Counter[str]]) -> dict[str, dict[str, int]]:
+def _ordered_counts(counts: Counter[str]) -> dict[str, int]:
     return {
-        code: {
-            label: values[label]
-            for label in sorted(values, key=lambda item: (item.casefold(), item))
-        }
-        for code, values in sorted(counts.items(), key=lambda item: (item[0], item[0]))
+        key: counts[key]
+        for key in sorted(counts, key=lambda item: (item.casefold(), item))
     }
 
 
-def _tabular_time_label_preview(
+def _field_stats(counts: Counter[str]) -> dict[str, Any]:
+    numeric_count = 0
+    low = high = None
+    for text, count in counts.items():
+        number = _numeric_value(text)
+        if number is not None:
+            numeric_count += count
+            low = number if low is None else min(low, number)
+            high = number if high is None else max(high, number)
+    return {
+        **_label_stats_from_counts(counts),
+        "numeric_count": numeric_count,
+        "min": low,
+        "max": high,
+    }
+
+
+def _label_stats_from_counts(counts: Counter[str]) -> dict[str, Any]:
+    return {"row_count": sum(counts.values()), "value_counts": _ordered_counts(counts)}
+
+
+def _review_tabular_timing(
     path: Path,
     plan: dict[str, Any],
     *,
     bounds: set[AdmittedRecordingBounds] | None,
     timing_errors: dict[str, str],
-    limit: int,
-) -> list[dict[str, str]]:
-    time_field = plan["selected_anchor"]
-    label_field = plan["selected_label_field"]
-    duration = plan["selected_duration_field"]
+) -> None:
+    """Check timing only after value review identifies the events to retain."""
+    if bounds is None or plan["placement_method"] not in {"time_field", "interval"}:
+        return
+    if not (plan["selected_duration_field"] or bounds):
+        return
     kept = {
         key
         for key, decision in plan["value_decisions"].items()
         if decision.get("decision") == RESOLVED and decision.get("keep_event") is True
     }
-    review_bounds = (
-        bounds
-        if plan["placement_method"] in {"time_field", "interval"}
-        and (duration or bounds)
-        and kept
-        else None
-    )
-    if review_bounds is None and (
-        not time_field or not label_field or time_field == "trial order"
-    ):
-        return []
-    try:
-        with _tabular_rows(path) as (fields, rows):
-            if review_bounds is not None:
-                try:
-                    duration = resolve_label_column(fields, duration)
-                    anchor = resolve_label_column(fields, time_field)
-                    label = resolve_label_column(fields, label_field)
-                    if anchor and label:
-                        for index, row in enumerate(rows(), start=1):
-                            if _clean_label_value(row.get(label)) in kept:
-                                value = timestamp_duration_value(
-                                    row, onset_field=anchor, duration_field=duration
-                                )
-                                _review_external_timestamp(
-                                    row[anchor],
-                                    value,
-                                    index=index,
-                                    plan=plan,
-                                    targets=review_bounds,
-                                )
-                except ValueError as exc:
-                    timing_errors[plan["path"]] = str(exc)
-            if time_field not in fields or label_field not in fields:
-                return []
-            preview = []
-            for row in rows():
-                time_value = _clean_label_value(row.get(time_field))
-                label_value = _clean_label_value(row.get(label_field))
-                if time_value and label_value:
-                    preview.append({"time": time_value, "label": label_value})
-                    if len(preview) >= limit:
-                        break
-            return preview
-    except (OSError, UnicodeDecodeError, csv.Error):
-        if review_bounds is not None:
-            raise
-        return []
-
-
-def _empty_field_stats() -> dict[str, Any]:
-    return {
-        "row_count": 0,
-        "value_counts": {},
-        "numeric_count": 0,
-        "min": None,
-        "max": None,
-    }
-
-
-@contextlib.contextmanager
-def _tabular_rows(path: Path):
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-    try:
-        table = parsed_delimited_table(path, delimiter=delimiter)
-    except ParsedContentTooLargeError:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-
-            def rows():
-                handle.seek(0)
-                return csv.DictReader(handle, delimiter=delimiter)
-
-            yield rows().fieldnames or (), rows
-    else:
-        yield table.fieldnames, lambda: (dict(row) for row in table.rows)
-
-
-def _tabular_field_stats(path: Path, field_name: str) -> dict[str, Any]:
-    try:
-        with _tabular_rows(path) as (fields, rows):
-            if field_name in fields:
-                return _field_stats_from_values(row.get(field_name) for row in rows())
-    except (OSError, UnicodeDecodeError, csv.Error):
-        pass
-    return _empty_field_stats()
+    if not kept:
+        return
+    with _tabular_rows(path) as (fields, rows):
+        try:
+            duration = resolve_label_column(fields, plan["selected_duration_field"])
+            anchor = resolve_label_column(fields, plan["selected_anchor"])
+            label = resolve_label_column(fields, plan["selected_label_field"])
+            if not anchor or not label:
+                return
+            for index, row in enumerate(rows, start=1):
+                if _clean_label_value(row.get(label)) in kept:
+                    value = timestamp_duration_value(
+                        row, onset_field=anchor, duration_field=duration
+                    )
+                    _review_external_timestamp(
+                        row[anchor], value, index=index, plan=plan, targets=bounds
+                    )
+        except ValueError as exc:
+            timing_errors[plan["path"]] = str(exc)
 
 
 def _review_external_timestamp(
@@ -1326,30 +1199,6 @@ def _review_external_timestamp(
         )
 
 
-def _field_stats_from_values(values: Iterable[Any]) -> dict[str, Any]:
-    counts: Counter[str] = Counter()
-    numeric_values: list[float] = []
-    for value in values:
-        text = _clean_label_value(value)
-        if not text:
-            continue
-        counts[text] += 1
-        numeric = _numeric_value(text)
-        if numeric is not None:
-            numeric_values.append(numeric)
-    stats = _empty_field_stats()
-    stats["row_count"] = sum(counts.values())
-    stats["value_counts"] = {
-        value: counts[value]
-        for value in sorted(counts, key=lambda item: (item.casefold(), item))
-    }
-    stats["numeric_count"] = len(numeric_values)
-    if numeric_values:
-        stats["min"] = min(numeric_values)
-        stats["max"] = max(numeric_values)
-    return stats
-
-
 def _numeric_value(value: Any) -> float | None:
     if isinstance(value, Real):
         numeric = float(value)
@@ -1359,62 +1208,6 @@ def _numeric_value(value: Any) -> float | None:
         except ValueError:
             return None
     return numeric if math.isfinite(numeric) else None
-
-
-def _tabular_label_stats(path: Path, label_field: str) -> dict[str, Any]:
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-    counts: Counter[str] = Counter()
-    try:
-        table = parsed_delimited_table(path, delimiter=delimiter)
-        if not table.fieldnames or label_field not in table.fieldnames:
-            return {"row_count": 0, "value_counts": {}}
-        rows = table.dict_rows()
-    except ParsedContentTooLargeError:
-        try:
-            with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle, delimiter=delimiter)
-                if not reader.fieldnames or label_field not in reader.fieldnames:
-                    return {"row_count": 0, "value_counts": {}}
-                rows = list(reader)
-        except (OSError, UnicodeDecodeError, csv.Error):
-            return {"row_count": 0, "value_counts": {}}
-    except (OSError, UnicodeDecodeError, csv.Error):
-        return {"row_count": 0, "value_counts": {}}
-    for row in rows:
-        value = _clean_label_value(row.get(label_field))
-        if value:
-            counts[value] += 1
-    return _label_stats_from_counts(counts)
-
-
-def _mat_label_stats(mat: dict[str, Any], label_field: str) -> dict[str, Any]:
-    counts: Counter[str] = Counter()
-    for item in _mat_values(mat, label_field, as_labels=True):
-        label = _clean_label_value(item)
-        if label:
-            counts[label] += 1
-    return _label_stats_from_counts(counts)
-
-
-def _text_label_stats(path: Path) -> dict[str, Any]:
-    counts: Counter[str] = Counter()
-    try:
-        with path.open("r", encoding="utf-8-sig") as handle:
-            for line in handle:
-                value = _clean_label_value(line)
-                if value:
-                    counts[value] += 1
-    except (OSError, UnicodeDecodeError):
-        return {"row_count": 0, "value_counts": {}}
-    return _label_stats_from_counts(counts)
-
-
-def _label_stats_from_counts(counts: Counter[str]) -> dict[str, Any]:
-    ordered = {
-        value: counts[value]
-        for value in sorted(counts, key=lambda item: (item.casefold(), item))
-    }
-    return {"row_count": sum(ordered.values()), "value_counts": ordered}
 
 
 def _bids_event_level_labels(

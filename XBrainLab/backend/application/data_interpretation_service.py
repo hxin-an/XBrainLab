@@ -1044,12 +1044,7 @@ class DataInterpretationCommandService:
             self._normalized_resource_path_set(resource_paths),
         )
         cached = self._safe_preview_admissions.get(cache_key)
-        if (
-            cached is None
-            or self._normalized_resource_path_set(cached.resource_scope.paths)
-            != cache_key[2]
-            or self._preflight_resource_path_set(cached.preflight) != cache_key[2]
-        ):
+        if cached is None or not self._matches_apply_scope(cached, cache_key[2]):
             return None
         admission = self._reusable_safe_preview_admission(
             cache_key=cache_key,
@@ -1067,22 +1062,29 @@ class DataInterpretationCommandService:
         """Bind one SAFE preview admission to the exact candidate it produced."""
         if admission.preflight.risk_level is not ResourceRiskLevel.SAFE:
             return
-        resource_paths = self._candidate_resource_paths(candidate)
-        normalized_paths = self._normalized_resource_path_set(resource_paths)
-        if (
-            self._normalized_resource_path_set(admission.resource_scope.paths)
-            != normalized_paths
-            or self._preflight_resource_path_set(admission.preflight)
-            != normalized_paths
-        ):
-            return
-        self._remember_safe_preview_admission(
-            (
-                "apply_interpretation",
-                candidate.candidate_id,
-                normalized_paths,
-            ),
-            admission,
+        paths = self._normalized_resource_path_set(
+            self._candidate_resource_paths(candidate)
+        )
+        if self._matches_apply_scope(admission, paths):
+            self._remember_safe_preview_admission(
+                ("apply_interpretation", candidate.candidate_id, paths), admission
+            )
+
+    @classmethod
+    def _matches_apply_scope(
+        cls, admission: _PreviewResourceAdmission, paths: tuple[str, ...]
+    ) -> bool:
+        """Check both the reader scope and the actual preflight on insert and reuse."""
+        if cls._normalized_resource_path_set(admission.resource_scope.paths) != paths:
+            return False
+        rows = admission.preflight.to_diagnostics().get("files")
+        if not isinstance(rows, list):
+            return not paths
+        return (
+            cls._normalized_resource_path_set(
+                [str(row.get("path") or "") for row in rows if isinstance(row, dict)]
+            )
+            == paths
         )
 
     @staticmethod
@@ -1093,18 +1095,6 @@ class DataInterpretationCommandService:
                 for path in paths
                 if (identity := normalized_path_identity(path))
             )
-        )
-
-    @classmethod
-    def _preflight_resource_path_set(
-        cls,
-        preflight: ResourcePreflightResult,
-    ) -> tuple[str, ...]:
-        rows = preflight.to_diagnostics().get("files")
-        if not isinstance(rows, list):
-            return ()
-        return cls._normalized_resource_path_set(
-            [str(row.get("path") or "") for row in rows if isinstance(row, dict)]
         )
 
     def _resolve_preview_resource_preflight(
@@ -1239,28 +1229,36 @@ class DataInterpretationCommandService:
             cache_key=cache_key,
             scope=scope,
         )
-        preflight_scope = (
-            admission.scan_preflight_scope if admission is not None else None
-        )
-        if admission is None or preflight_scope is None:
+        if admission is None or admission.scan_preflight_scope is None:
             return None
-        materialized_scan = scan_source_path(
-            scan_id=scan.scan_id,
-            source_path=scan.source_path,
-            source_hint=scan.source_hint,
-            label_sources=list(scan.label_sources),
-            preflight_scope=preflight_scope,
+        return self._materialize_admitted_scan(
+            scan.scan_id, admission.scan_preflight_scope, admission, choices
+        )
+
+    @staticmethod
+    def _materialize_admitted_scan(
+        scan_id: str,
+        scope: ScanPreflightScope,
+        admission: _PreviewResourceAdmission,
+        choices: dict[str, Any],
+    ) -> tuple[ScanResult, _PreviewResourceAdmission]:
+        """Refresh candidate metadata without widening the admitted sidecar catalog."""
+        scan = scan_source_path(
+            scan_id=scan_id,
+            source_path=scope.source_path,
+            source_hint=scope.source_hint,
+            label_sources=scope.label_sources,
+            preflight_scope=scope,
             materialize_metadata=True,
             resource_reader=admission.resource_reader,
         )
-        return materialized_scan, replace(
+        return scan, replace(
             admission,
+            scan_preflight_scope=scope,
             resource_scope=resolve_interpretation_resource_scope(
-                materialized_scan,
+                scan,
                 choices,
-                bids_events_json_by_carrier=(
-                    admission.resource_scope.bids_events_json_by_carrier
-                ),
+                bids_events_json_by_carrier=admission.resource_scope.bids_events_json_by_carrier,
             ),
         )
 
@@ -1440,30 +1438,8 @@ class DataInterpretationCommandService:
             metadata_files=scope.metadata_files,
             scope=selection_resource_scope,
         )
-        admitted_scan_id = scan_id or self.state.next_id("scan")
-        scan = scan_source_path(
-            scan_id=admitted_scan_id,
-            source_path=source_path,
-            source_hint=source_hint,
-            label_sources=label_sources,
-            preflight_scope=scope,
-            materialize_metadata=True,
-            resource_reader=admission.resource_reader,
-        )
-        # The provisional preflight scope intentionally carries only bounded
-        # path metadata.  Candidate construction must use the BIDS review that
-        # was materialized by the admitted scan, while retaining the same
-        # verified readers and resource preflight.
-        materialized_admission = replace(
-            admission,
-            resource_scope=resolve_interpretation_resource_scope(
-                scan,
-                choices,
-                bids_events_json_by_carrier=(
-                    admission.resource_scope.bids_events_json_by_carrier
-                ),
-            ),
-            scan_preflight_scope=scope,
+        scan, materialized_admission = self._materialize_admitted_scan(
+            scan_id or self.state.next_id("scan"), scope, admission, choices
         )
         if materialized_admission.preflight.risk_level is ResourceRiskLevel.SAFE:
             self._remember_safe_preview_admission(

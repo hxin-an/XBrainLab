@@ -14,8 +14,7 @@ from typing import Any, cast
 
 from .bids_resources import is_bids_events_name
 from .parsed_cache import (
-    ParsedContentTooLargeError,
-    parsed_delimited_table,
+    open_delimited_rows,
     parsed_json_value,
 )
 from .path_identity import (
@@ -399,17 +398,8 @@ def _read_tsv_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
         return []
     try:
-        return parsed_delimited_table(path, delimiter="\t").dict_rows()
-    except ParsedContentTooLargeError:
-        try:
-            with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle, delimiter="\t")
-                return [
-                    {str(key): str(value or "") for key, value in row.items() if key}
-                    for row in reader
-                ]
-        except (OSError, UnicodeDecodeError, csv.Error):
-            return []
+        with open_delimited_rows(path) as (_, rows):
+            return list(rows)
     except (OSError, UnicodeDecodeError, csv.Error):
         return []
 

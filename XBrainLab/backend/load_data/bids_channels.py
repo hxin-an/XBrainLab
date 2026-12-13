@@ -14,8 +14,7 @@ from typing import Any
 from mne.io.constants import FIFF
 
 from .parsed_cache import (
-    ParsedContentTooLargeError,
-    parsed_delimited_table,
+    open_delimited_rows,
 )
 from .resource_reader import AdmittedResourceReader
 
@@ -483,22 +482,8 @@ def _restore_channel_plan(plan: _ChannelApplyPlan) -> None:
 def _read_channel_semantics(
     path: Path,
 ) -> tuple[dict[str, dict[str, str]], set[str]]:
-    try:
-        table = parsed_delimited_table(path, delimiter="\t")
-    except ParsedContentTooLargeError:
-        return _read_channel_semantics_streaming(path)
-    return _channel_semantics_from_rows(table.fieldnames, table.dict_rows())
-
-
-def _read_channel_semantics_streaming(
-    path: Path,
-) -> tuple[dict[str, dict[str, str]], set[str]]:
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        return _channel_semantics_from_rows(
-            tuple(str(name) for name in reader.fieldnames or [] if name),
-            reader,
-        )
+    with open_delimited_rows(path) as (fields, rows):
+        return _channel_semantics_from_rows((field for field in fields if field), rows)
 
 
 def _channel_semantics_from_rows(

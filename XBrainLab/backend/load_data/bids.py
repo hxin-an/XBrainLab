@@ -23,8 +23,7 @@ from .event_values import (
     class_map_from_value_decisions,
 )
 from .parsed_cache import (
-    ParsedContentTooLargeError,
-    parsed_delimited_table,
+    open_delimited_rows,
     parsed_json_value,
 )
 from .path_identity import lexical_path_identity
@@ -1096,20 +1095,8 @@ def _read_events_rows(
     path: Path,
 ) -> tuple[list[dict[str, str]], dict[str, str], dict[str, Any] | None]:
     try:
-        try:
-            table = parsed_delimited_table(path, delimiter="\t")
-        except ParsedContentTooLargeError:
-            # Large tables bypass retention but use the same header and error policy.
-            with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle, delimiter="\t")
-                fieldnames = tuple(reader.fieldnames or ())
-                rows = [
-                    {str(key): str(value or "") for key, value in row.items() if key}
-                    for row in reader
-                ]
-        else:
-            fieldnames = table.fieldnames
-            rows = table.dict_rows()
+        with open_delimited_rows(path) as (fieldnames, records):
+            rows = list(records)
     except (OSError, UnicodeDecodeError, csv.Error) as exc:
         return (
             [],
