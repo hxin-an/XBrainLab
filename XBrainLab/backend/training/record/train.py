@@ -7,8 +7,7 @@ import time
 from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import deepcopy
-from math import isclose, isfinite
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import numpy as np
 import torch
@@ -29,11 +28,14 @@ from ..option import (
     ClassWeightMode,
     TrainingEvaluation,
     TrainingOption,
-    class_map_fingerprint,
     class_weighting_request,
-    is_canonical_class_map_fingerprint,
-    normalize_class_weight_mode,
-    normalize_custom_class_weights,
+)
+from ._training_metadata import (
+    _disabled_early_stopping,
+    _normalize_model_identity,
+    _off_class_weighting,
+    _validate_loaded_model_identity,
+    decode_training_options,
 )
 from .artifact_store import (
     TRAINING_RECORD_ARTIFACT_TYPE,
@@ -51,290 +53,19 @@ if TYPE_CHECKING:
 
 TRAIN_RECORD_SCHEMA_VERSION = 3
 EVALUATION_SPLITS = ("training", "validation", "test")
-_MODEL_IDENTITY_FIELDS = {"model_id", "provider", "source_revision"}
-_CLASS_WEIGHTING_FIELDS = {"requested", "resolved"}
-_CLASS_WEIGHTING_REQUEST_FIELDS = {
-    "mode",
-    "custom_class_weights",
-    "class_map_fingerprint",
-}
-_CLASS_WEIGHTING_RESOLUTION_FIELDS = {
-    "class_names",
-    "class_order",
-    "class_counts",
-    "weights",
-}
-_EARLY_STOPPING_FIELDS = {
-    "enabled",
-    "patience",
-    "min_delta",
-    "stopped_early",
-    "best_value",
-    "best_epoch",
-    "consecutive_non_improvements",
-    "stop_epoch",
-}
+_History = dict[str, list[float | None]]
 
 
-def _disabled_early_stopping() -> dict[str, object]:
-    return {
-        "enabled": False,
-        "patience": 3,
-        "min_delta": 0.0,
-        "stopped_early": False,
-        "best_value": None,
-        "best_epoch": None,
-        "consecutive_non_improvements": 0,
-        "stop_epoch": None,
-    }
-
-
-def _normalize_early_stopping(value: object) -> dict[str, object]:
-    if type(value) is not dict or set(value) != _EARLY_STOPPING_FIELDS:
-        raise ArtifactStoreError("Training early-stopping metadata is malformed.")
-    enabled = value["enabled"]
-    patience = value["patience"]
-    min_delta = value["min_delta"]
-    stopped = value["stopped_early"]
-    best_value = value["best_value"]
-    best_epoch = value["best_epoch"]
-    count = value["consecutive_non_improvements"]
-    stop_epoch = value["stop_epoch"]
-    if (
-        type(enabled) is not bool
-        or type(patience) is not int
-        or patience <= 0
-        or isinstance(min_delta, bool)
-        or not isinstance(min_delta, (int, float))
-        or not isfinite(float(min_delta))
-        or float(min_delta) < 0
-        or type(stopped) is not bool
-        or (
-            best_value is not None
-            and (
-                isinstance(best_value, bool)
-                or not isinstance(best_value, (int, float))
-                or not isfinite(float(best_value))
-            )
-        )
-        or (best_epoch is not None and (type(best_epoch) is not int or best_epoch <= 0))
-        or type(count) is not int
-        or count < 0
-        or (stop_epoch is not None and (type(stop_epoch) is not int or stop_epoch <= 0))
-    ):
-        raise ArtifactStoreError("Training early-stopping metadata is malformed.")
-    if not enabled and (
-        stopped
-        or best_value is not None
-        or best_epoch is not None
-        or count != 0
-        or stop_epoch is not None
-    ):
-        raise ArtifactStoreError("Training early-stopping metadata is malformed.")
-    if enabled and (
-        (best_value is None) != (best_epoch is None)
-        or (stopped and (stop_epoch is None or best_epoch is None or count < patience))
-        or (not stopped and stop_epoch is not None)
-    ):
-        raise ArtifactStoreError("Training early-stopping metadata is malformed.")
-    return {
-        "enabled": enabled,
-        "patience": patience,
-        "min_delta": float(min_delta),
-        "stopped_early": stopped,
-        "best_value": None if best_value is None else float(best_value),
-        "best_epoch": best_epoch,
-        "consecutive_non_improvements": count,
-        "stop_epoch": stop_epoch,
-    }
-
-
-def _off_class_weighting() -> dict[str, object]:
-    """Return the explicit migration target for historical unweighted records."""
-    return {
-        "requested": {
-            "mode": ClassWeightMode.OFF.value,
-            "custom_class_weights": {},
-            "class_map_fingerprint": None,
-        },
-        "resolved": {
-            "class_names": [],
-            "class_order": [],
-            "class_counts": [],
-            "weights": [],
-        },
-    }
-
-
-def _build_class_weighting_criterion(
-    class_weighting: dict[str, object],
-) -> torch.nn.CrossEntropyLoss:
-    """Build only this record's training criterion from detached resolution."""
-    requested = class_weighting["requested"]
-    resolved = class_weighting["resolved"]
-    if not isinstance(requested, dict) or not isinstance(resolved, dict):
-        raise ValueError("Training class-weighting metadata is malformed.")
-    if requested.get("mode") == ClassWeightMode.OFF.value:
-        return torch.nn.CrossEntropyLoss()
-    weights = resolved.get("weights")
-    if not isinstance(weights, list):
-        raise ValueError("Training class-weighting metadata is malformed.")
-    return torch.nn.CrossEntropyLoss(
-        weight=torch.tensor(weights, dtype=torch.float32),  # pyright: ignore[reportPrivateImportUsage]
-    )
-
-
-def _normalize_v2_class_weighting(value: object) -> dict[str, object]:
-    """Validate the complete v2 persistence contract without fallback defaults."""
-    if type(value) is not dict or set(value) != _CLASS_WEIGHTING_FIELDS:
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    requested = value["requested"]
-    resolved = value["resolved"]
-    if (
-        type(requested) is not dict
-        or set(requested) != _CLASS_WEIGHTING_REQUEST_FIELDS
-        or type(resolved) is not dict
-        or set(resolved) != _CLASS_WEIGHTING_RESOLUTION_FIELDS
-    ):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    try:
-        mode = normalize_class_weight_mode(requested["mode"])
-        raw_custom = requested["custom_class_weights"]
-        custom = (
-            normalize_custom_class_weights(raw_custom)
-            if mode is ClassWeightMode.CUSTOM
-            else {}
-        )
-    except ValueError as exc:
-        raise ArtifactStoreError(
-            "Training class-weighting metadata is malformed."
-        ) from exc
-    if (mode is ClassWeightMode.CUSTOM and custom != raw_custom) or (
-        mode is not ClassWeightMode.CUSTOM and raw_custom != {}
-    ):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    fingerprint = requested["class_map_fingerprint"]
-    if fingerprint is not None and not is_canonical_class_map_fingerprint(fingerprint):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-
-    class_names = resolved["class_names"]
-    class_order = resolved["class_order"]
-    class_counts = resolved["class_counts"]
-    weights = resolved["weights"]
-    if not all(
-        isinstance(items, list)
-        for items in (class_names, class_order, class_counts, weights)
-    ):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    if not (len(class_names) == len(class_order) == len(class_counts) == len(weights)):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    if any(
-        not isinstance(name, str) or not name or name != name.strip()
-        for name in class_names
-    ) or len(set(class_names)) != len(class_names):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    if (
-        any(type(index) is not int for index in class_order)
-        or class_order != sorted(class_order)
-        or len(set(class_order)) != len(class_order)
-        or any(type(count) is not int or count <= 0 for count in class_counts)
-        or any(
-            isinstance(weight, bool)
-            or not isinstance(weight, (int, float))
-            or not isfinite(float(weight))
-            or float(weight) <= 0
-            for weight in weights
-        )
-    ):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    if class_names:
-        if not is_canonical_class_map_fingerprint(fingerprint) or (
-            fingerprint
-            != class_map_fingerprint(dict(zip(class_order, class_names, strict=True)))
-        ):
-            raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    elif mode is not ClassWeightMode.OFF or fingerprint is not None:
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-
-    normalized_weights = [float(weight) for weight in weights]
-    if mode is ClassWeightMode.OFF:
-        if any(weight != 1.0 for weight in normalized_weights):
-            raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    elif mode is ClassWeightMode.BALANCED:
-        total = sum(class_counts)
-        expected_weights = [
-            total / (len(class_order) * count) for count in class_counts
-        ]
-        if any(
-            not isclose(weight, expected, rel_tol=1e-12, abs_tol=0.0)
-            for weight, expected in zip(
-                normalized_weights, expected_weights, strict=True
-            )
-        ):
-            raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-    elif set(custom) != set(class_names) or any(
-        normalized_weight != custom[name]
-        for name, normalized_weight in zip(
-            class_names,
-            normalized_weights,
-            strict=True,
-        )
-    ):
-        raise ArtifactStoreError("Training class-weighting metadata is malformed.")
-
-    return {
-        "requested": {
-            "mode": mode.value,
-            "custom_class_weights": custom,
-            "class_map_fingerprint": fingerprint,
-        },
-        "resolved": {
-            "class_names": list(class_names),
-            "class_order": list(class_order),
-            "class_counts": list(class_counts),
-            "weights": normalized_weights,
-        },
-    }
-
-
-def _migrate_v1_class_weighting() -> dict[str, object]:
-    """Migrate pre-class-weighting v1 records explicitly to Off.
-
-    The real migration target is a training record created before this feature
-    existed.  Removing v1 support needs a separate public artifact-support
-    decision; a missing field in v2 is never a migration signal.
-    """
-    return _off_class_weighting()
-
-
-def _normalize_model_identity(value: object) -> dict[str, str] | None:
-    if value is None:
-        return None
-    if type(value) is not dict or set(value) != _MODEL_IDENTITY_FIELDS:
-        raise ArtifactStoreError("Training model identity is malformed.")
-    normalized: dict[str, str] = {}
-    for field in sorted(_MODEL_IDENTITY_FIELDS):
-        item = value[field]
-        if not isinstance(item, str) or not item.strip():
-            raise ArtifactStoreError("Training model identity is malformed.")
-        normalized[field] = item.strip()
-    return normalized
-
-
-def _validate_loaded_model_identity(
-    loaded: dict[str, str] | None,
-    current: dict[str, str] | None,
-) -> None:
-    if current is not None and loaded is None:
-        raise UnsupportedArtifactError(
-            "Training artifact has no model provider identity. Start a new training "
-            "run instead of assigning it to the configured model."
-        )
-    if loaded is not None and current is not None and loaded != current:
-        raise UnsupportedArtifactError(
-            "Training artifact model identity does not match the configured model. "
-            "Start a new training run."
-        )
+class _TrainingStats(NamedTuple):
+    train: _History
+    val: _History
+    test: _History
+    best_record: dict[str, Any]
+    seed: int
+    epoch: int
+    model_identity: dict[str, str] | None
+    class_weighting: dict[str, object]
+    early_stopping: dict[str, object]
 
 
 def _serialize_history(
@@ -427,17 +158,7 @@ def _decode_training_artifact(
     arrays: dict[str, np.ndarray],
     *,
     best_record_keys: set[str],
-) -> tuple[
-    dict[str, list[float | None]],
-    dict[str, list[float | None]],
-    dict[str, list[float | None]],
-    dict[str, Any],
-    int,
-    int,
-    dict[str, str] | None,
-    dict[str, object],
-    dict[str, object],
-]:
+) -> _TrainingStats:
     record_schema_version = data.get("record_schema_version")
     if type(record_schema_version) is not int or record_schema_version not in {
         1,
@@ -450,23 +171,14 @@ def _decode_training_artifact(
             "migration is not supported."
         )
     consumed_arrays: set[str] = set()
-    train = _deserialize_history(
-        data.get("train"),
-        prefix="train",
-        arrays=arrays,
-        consumed_arrays=consumed_arrays,
-    )
-    val = _deserialize_history(
-        data.get("val"),
-        prefix="val",
-        arrays=arrays,
-        consumed_arrays=consumed_arrays,
-    )
-    test = _deserialize_history(
-        data.get("test"),
-        prefix="test",
-        arrays=arrays,
-        consumed_arrays=consumed_arrays,
+    train, val, test = (
+        _deserialize_history(
+            data.get(prefix),
+            prefix=prefix,
+            arrays=arrays,
+            consumed_arrays=consumed_arrays,
+        )
+        for prefix in ("train", "val", "test")
     )
     if consumed_arrays != set(arrays):
         raise ArtifactStoreError(
@@ -508,21 +220,10 @@ def _decode_training_artifact(
         raise UnsupportedArtifactError(
             "Training artifact model identity is malformed. Start a new training run."
         ) from exc
-    if record_schema_version == 1:
-        if "class_weighting" in data:
-            raise UnsupportedArtifactError(
-                "v1 training artifact contains class-weighting metadata; "
-                "unsafe schema downgrade is not supported."
-            )
-        class_weighting = _migrate_v1_class_weighting()
-        early_stopping = _disabled_early_stopping()
-    elif record_schema_version == 2:
-        class_weighting = _normalize_v2_class_weighting(data.get("class_weighting"))
-        early_stopping = _disabled_early_stopping()
-    else:
-        class_weighting = _normalize_v2_class_weighting(data.get("class_weighting"))
-        early_stopping = _normalize_early_stopping(data.get("early_stopping"))
-    return (
+    class_weighting, early_stopping = decode_training_options(
+        data, record_schema_version
+    )
+    return _TrainingStats(
         train,
         val,
         test,
@@ -667,14 +368,19 @@ class TrainRecord:
         resolved = class_weighting.get("resolved")
         if not isinstance(requested, dict) or not isinstance(resolved, dict):
             raise ValueError("Training class-weighting metadata is malformed.")
+        weights = None
+        if requested.get("mode") != ClassWeightMode.OFF.value:
+            values = resolved.get("weights")
+            if not isinstance(values, list):
+                raise ValueError("Training class-weighting metadata is malformed.")
+            weights = torch.tensor(values, dtype=torch.float32)  # pyright: ignore[reportPrivateImportUsage]
+        criterion = torch.nn.CrossEntropyLoss(weight=weights)
+        self.class_weighting_resolution: dict[str, object] = deepcopy(resolved)
         self.class_weighting: dict[str, object] = {
             "requested": deepcopy(requested),
-            "resolved": deepcopy(resolved),
+            "resolved": self.class_weighting_resolution,
         }
-        self.class_weighting_resolution = cast(
-            dict[str, object], self.class_weighting["resolved"]
-        )
-        self.criterion = _build_class_weighting_criterion(self.class_weighting)
+        self.criterion = criterion
 
     def init_dir(self) -> None:
         """Initialize the output directory for saving checkpoints and records.
@@ -799,49 +505,30 @@ class TrainRecord:
         elif len(arr) == self.epoch:
             arr.append(val)
 
-    def _update_validation_metrics(
-        self,
-        test_result: dict[str, float | None],
-    ) -> None:
-        """Append validation metrics and update validation checkpoint tracking.
-
-        For each metric key in ``test_result``, appends the value to the
-        corresponding record list and updates the best model state dict if
-        the new value surpasses the previous best.
-
-        Args:
-            test_result: Dictionary mapping :class:`RecordKey` values to
-                metric values for the current epoch.
-
-        """
-        for key, value in test_result.items():
-            self._append_record(value, self.val[key])
-            if value is None:
-                continue
-            best_key = f"best_val_{key}"
-            previous = self.best_record[best_key]
-            if "loss" in key:
-                should_update = previous is None or value <= previous
-            else:
-                should_update = previous is None or value >= previous
-            if should_update:
-                self.best_record[best_key] = value
-                self.best_record[f"{best_key}_epoch"] = self.get_epoch()
-                setattr(
-                    self,
-                    f"best_val_{key}_model",
-                    {k: v.cpu().clone() for k, v in self.model.state_dict().items()},
-                )
-
     def update_validation(self, result: dict[str, float | None]) -> None:
-        """Append validation statistics and update the best validation model.
-
-        Args:
-            result: Dictionary of validation metrics for the current epoch.
-
-        """
+        """Update validation metrics and clone each best checkpoint under one lock."""
         with self._state_mutation():
-            self._update_validation_metrics(result)
+            for key, value in result.items():
+                self._append_record(value, self.val[key])
+                if value is None:
+                    continue
+                best_key = f"best_val_{key}"
+                previous = self.best_record[best_key]
+                if "loss" in key:
+                    should_update = previous is None or value <= previous
+                else:
+                    should_update = previous is None or value >= previous
+                if should_update:
+                    self.best_record[best_key] = value
+                    self.best_record[f"{best_key}_epoch"] = self.get_epoch()
+                    setattr(
+                        self,
+                        f"best_val_{key}_model",
+                        {
+                            k: v.cpu().clone()
+                            for k, v in self.model.state_dict().items()
+                        },
+                    )
 
     def observe_early_stopping(self) -> bool:
         """Update this repeat's stopping state from its latest validation value."""
@@ -892,20 +579,16 @@ class TrainRecord:
             test_result: Dictionary of training metrics (loss, accuracy, AUC).
 
         """
+        self._append_training_metrics(test_result)
+
+    def _append_training_metrics(self, metrics: Mapping[str, float | None]) -> None:
         with self._state_mutation():
-            for key, value in test_result.items():
+            for key, value in metrics.items():
                 self._append_record(value, self.train[key])
 
     def update_statistic(self, statistic: dict[str, float]) -> None:
-        """Append extra statistics (e.g., learning rate) for the current epoch.
-
-        Args:
-            statistic: Dictionary of statistic values to record.
-
-        """
-        with self._state_mutation():
-            for key, value in statistic.items():
-                self._append_record(value, self.train[key])
+        """Record training time and learning rate alongside other epoch metrics."""
+        self._append_training_metrics(statistic)
 
     def step(self) -> None:
         """Advance the epoch counter by one."""
@@ -914,19 +597,13 @@ class TrainRecord:
 
     def _replace_saliency_evaluation_record(self, eval_record: EvalRecord) -> None:
         """Store saliency on its source split without changing primary metrics."""
-        split = (
-            str(getattr(eval_record, "evaluation_split", None) or "unknown")
-            .strip()
-            .casefold()
-        )
+        split = self._evaluation_split(getattr(eval_record, "evaluation_split", None))
         evaluation_records = self._evaluation_record_store()
         if split not in EVALUATION_SPLITS:
             self.eval_record = eval_record
             return
-        primary_split = (
-            str(getattr(self.eval_record, "evaluation_split", None) or "unknown")
-            .strip()
-            .casefold()
+        primary_split = self._evaluation_split(
+            getattr(self.eval_record, "evaluation_split", None)
         )
         evaluation_records[split] = eval_record
         if primary_split == split:
@@ -1029,21 +706,14 @@ class TrainRecord:
             payload = {
                 "record_schema_version": TRAIN_RECORD_SCHEMA_VERSION,
                 "epoch": epoch,
-                "train": _serialize_history(
-                    self.train,
-                    prefix="train",
-                    arrays=arrays,
-                ),
-                "val": _serialize_history(
-                    self.val,
-                    prefix="val",
-                    arrays=arrays,
-                ),
-                "test": _serialize_history(
-                    self._legacy_test_history,
-                    prefix="test",
-                    arrays=arrays,
-                ),
+                **{
+                    prefix: _serialize_history(history, prefix=prefix, arrays=arrays)
+                    for prefix, history in (
+                        ("train", self.train),
+                        ("val", self.val),
+                        ("test", self._legacy_test_history),
+                    )
+                },
                 "best_record": self.best_record,
                 "seed": self.seed,
                 "class_weighting": deepcopy(self.class_weighting),
@@ -1059,7 +729,6 @@ class TrainRecord:
                 artifact_type=TRAINING_RECORD_ARTIFACT_TYPE,
                 payload=payload,
                 arrays=arrays,
-                arrays_filename="record.npz",
                 directory_identity=identity,
             )
 
@@ -1081,6 +750,7 @@ class TrainRecord:
                 return
             with identity:
                 record_path = os.path.join(target_path, "record")
+                stats = None
                 if identity.regular_file_exists(record_path):
                     try:
                         data, arrays = read_json_npz_artifact(
@@ -1088,35 +758,12 @@ class TrainRecord:
                             expected_artifact_type=TRAINING_RECORD_ARTIFACT_TYPE,
                             directory_identity=identity,
                         )
-                        (
-                            train,
-                            val,
-                            test,
-                            loaded_best,
-                            seed,
-                            epoch,
-                            loaded_model_identity,
-                            class_weighting,
-                            early_stopping,
-                        ) = _decode_training_artifact(
-                            data,
-                            arrays,
-                            best_record_keys=set(self.best_record),
+                        stats = _decode_training_artifact(
+                            data, arrays, best_record_keys=set(self.best_record)
                         )
                         _validate_loaded_model_identity(
-                            loaded_model_identity,
-                            self.model_identity,
+                            stats.model_identity, self.model_identity
                         )
-                        self.best_record.update(loaded_best)
-                        self.train = train
-                        self.val = val
-                        self._legacy_test_history = test
-                        self.seed = seed
-                        self.epoch = epoch
-                        if loaded_model_identity is not None:
-                            self.model_identity = loaded_model_identity
-                        self._set_class_weighting(class_weighting)
-                        self.early_stopping = early_stopping
                     except (FilesystemIdentityError, UnsupportedArtifactError):
                         raise
                     except Exception as e:
@@ -1125,28 +772,51 @@ class TrainRecord:
                             e,
                             exc_info=True,
                         )
+                        return
 
-                self.eval_record = EvalRecord.load(
-                    target_path,
-                    directory_identity=identity,
-                )
-                self.evaluation_records = {}
-                if self.eval_record is not None:
-                    split = (
-                        str(self.eval_record.evaluation_split or "unknown")
-                        .strip()
-                        .casefold()
-                    )
-                    if split in EVALUATION_SPLITS:
-                        self.evaluation_records[split] = self.eval_record
-                for split in EVALUATION_SPLITS:
-                    loaded = EvalRecord.load(
-                        target_path,
-                        artifact_basename=f"eval-{split}",
-                        directory_identity=identity,
-                    )
-                    if loaded is not None:
-                        self.evaluation_records[split] = loaded
+                evaluations = self._read_evaluations(target_path, identity)
+                if evaluations is None:
+                    return
+
+            # Publish only after every present file and the retained directory pass.
+            if stats is not None:
+                self._set_class_weighting(stats.class_weighting)
+                self.best_record.update(stats.best_record)
+                self.train = stats.train
+                self.val = stats.val
+                self._legacy_test_history = stats.test
+                self.seed = stats.seed
+                self.epoch = stats.epoch
+                if stats.model_identity is not None:
+                    self.model_identity = stats.model_identity
+                self.early_stopping = stats.early_stopping
+            self.eval_record, self.evaluation_records = evaluations
+
+    def _read_evaluations(
+        self, target_path: str, identity: StableDirectoryIdentity
+    ) -> tuple[EvalRecord | None, dict[str, EvalRecord]] | None:
+        """A missing sidecar is optional. A present but unreadable one aborts reload."""
+        primary = None
+        records: dict[str, EvalRecord] = {}
+        for split in (None, *EVALUATION_SPLITS):
+            basename = "eval" if split is None else f"eval-{split}"
+            if not identity.regular_file_exists(os.path.join(target_path, basename)):
+                continue
+            loaded = EvalRecord.load(
+                target_path, artifact_basename=basename, directory_identity=identity
+            )
+            if loaded is None:
+                return None
+            declared = self._evaluation_split(loaded.evaluation_split)
+            if split is None:
+                primary = loaded
+            elif declared in EVALUATION_SPLITS and declared != split:
+                logger.error("Evaluation split does not match artifact %s", basename)
+                return None
+            key = split or declared
+            if key in EVALUATION_SPLITS:
+                records[key] = loaded
+        return primary, records
 
     def get_eval_record(self) -> EvalRecord | None:
         """Return the evaluation record, or ``None`` if training is not complete.

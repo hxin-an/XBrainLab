@@ -360,6 +360,58 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"Non-standard JSON constant {value!r} is not allowed.")
 
 
+def _read_manifest(
+    path: Path, identity: StableDirectoryIdentity, expected_artifact_type: str
+) -> tuple[object, str, str, list[str]]:
+    """Validate the store schema and array descriptor before opening the NPZ."""
+    try:
+        with identity.open_existing_binary(path) as stream:
+            raw = json.loads(
+                stream.read().decode("utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise UnsupportedArtifactError(
+            _legacy_message(path, expected_artifact_type)
+        ) from exc
+    if type(raw) is not dict:
+        raise ArtifactIntegrityError("Artifact manifest root must be an object.")
+    if set(raw) != _BASE_MANIFEST_KEYS:
+        raise ArtifactIntegrityError(
+            "Artifact manifest fields are incomplete or unrecognized."
+        )
+    version = raw.get("artifact_store_schema_version")
+    if type(version) is not int or version != ARTIFACT_STORE_SCHEMA_VERSION:
+        raise UnsupportedArtifactError(
+            f"Unsupported artifact store schema version {version!r} at {path}. "
+            "Upgrade XBrainLab or create a new artifact; unsafe migration is "
+            "not supported."
+        )
+    if raw.get("artifact_type") != expected_artifact_type:
+        raise ArtifactIntegrityError(
+            f"Artifact type must be {expected_artifact_type!r}."
+        )
+    arrays_descriptor = raw.get("arrays")
+    if type(arrays_descriptor) is not dict:
+        raise ArtifactIntegrityError("Artifact array descriptor is malformed.")
+    if set(arrays_descriptor) != {"file", "sha256", "keys"}:
+        raise ArtifactIntegrityError("Artifact array descriptor fields are invalid.")
+    arrays_filename = arrays_descriptor.get("file")
+    expected_hash = arrays_descriptor.get("sha256")
+    expected_keys = arrays_descriptor.get("keys")
+    if (
+        not isinstance(arrays_filename, str)
+        or Path(arrays_filename).name != arrays_filename
+        or not isinstance(expected_hash, str)
+        or len(expected_hash) != 64
+        or not isinstance(expected_keys, list)
+        or any(not isinstance(key, str) for key in expected_keys)
+        or expected_keys != sorted(set(expected_keys))
+    ):
+        raise ArtifactIntegrityError("Artifact array descriptor values are invalid.")
+    return raw.get("payload"), arrays_filename, expected_hash, expected_keys
+
+
 def read_json_npz_artifact(
     manifest_path: str | Path,
     *,
@@ -373,55 +425,9 @@ def read_json_npz_artifact(
         directory_identity,
         create=False,
     ) as identity:
-        try:
-            with identity.open_existing_binary(path) as stream:
-                raw = json.loads(
-                    stream.read().decode("utf-8"),
-                    parse_constant=_reject_json_constant,
-                )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            raise UnsupportedArtifactError(
-                _legacy_message(path, expected_artifact_type)
-            ) from exc
-        if type(raw) is not dict:
-            raise ArtifactIntegrityError("Artifact manifest root must be an object.")
-        if set(raw) != _BASE_MANIFEST_KEYS:
-            raise ArtifactIntegrityError(
-                "Artifact manifest fields are incomplete or unrecognized."
-            )
-        version = raw.get("artifact_store_schema_version")
-        if type(version) is not int or version != ARTIFACT_STORE_SCHEMA_VERSION:
-            raise UnsupportedArtifactError(
-                f"Unsupported artifact store schema version {version!r} at {path}. "
-                "Upgrade XBrainLab or create a new artifact; unsafe migration is "
-                "not supported."
-            )
-        if raw.get("artifact_type") != expected_artifact_type:
-            raise ArtifactIntegrityError(
-                f"Artifact type must be {expected_artifact_type!r}."
-            )
-        arrays_descriptor = raw.get("arrays")
-        if type(arrays_descriptor) is not dict:
-            raise ArtifactIntegrityError("Artifact array descriptor is malformed.")
-        if set(arrays_descriptor) != {"file", "sha256", "keys"}:
-            raise ArtifactIntegrityError(
-                "Artifact array descriptor fields are invalid."
-            )
-        arrays_filename = arrays_descriptor.get("file")
-        expected_hash = arrays_descriptor.get("sha256")
-        expected_keys = arrays_descriptor.get("keys")
-        if (
-            not isinstance(arrays_filename, str)
-            or Path(arrays_filename).name != arrays_filename
-            or not isinstance(expected_hash, str)
-            or len(expected_hash) != 64
-            or not isinstance(expected_keys, list)
-            or any(not isinstance(key, str) for key in expected_keys)
-            or expected_keys != sorted(set(expected_keys))
-        ):
-            raise ArtifactIntegrityError(
-                "Artifact array descriptor values are invalid."
-            )
+        payload, arrays_filename, expected_hash, expected_keys = _read_manifest(
+            path, identity, expected_artifact_type
+        )
         arrays_path = path.with_name(arrays_filename)
         if not identity.regular_file_exists(arrays_path):
             raise ArtifactIntegrityError(
@@ -450,7 +456,6 @@ def read_json_npz_artifact(
             raise ArtifactIntegrityError(
                 f"Artifact numeric payload is invalid: {arrays_path}."
             ) from exc
-        payload = raw.get("payload")
         if type(payload) is not dict:
             raise ArtifactIntegrityError("Artifact JSON payload must be an object.")
         decoded_payload = _decode_json_value(payload, location="payload")

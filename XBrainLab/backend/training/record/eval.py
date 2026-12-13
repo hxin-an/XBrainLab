@@ -80,7 +80,7 @@ def _readonly_array_view(canonical: np.ndarray) -> np.ndarray:
 def _decode_eval_artifact(
     payload: dict[str, object],
     arrays: dict[str, np.ndarray],
-) -> dict[str, object]:
+) -> tuple[np.ndarray, np.ndarray, dict[str, dict[int, np.ndarray]]]:
     label_array = payload.get("label_array")
     output_array = payload.get("output_array")
     raw_stores = payload.get("saliency_stores")
@@ -135,12 +135,7 @@ def _decode_eval_artifact(
         raise ArtifactStoreError(
             "Evaluation artifact contains unreferenced numeric arrays."
         )
-    return {
-        **payload,
-        "label": arrays[label_array],
-        "output": arrays[output_array],
-        **reconstructed_stores,
-    }
+    return arrays[label_array], arrays[output_array], reconstructed_stores
 
 
 class EvalRecord:
@@ -336,7 +331,7 @@ class EvalRecord:
         if isinstance(saliency_context, dict):
             saliency_context = SaliencyArtifactContext.from_payload(saliency_context)
         self.saliency_context = saliency_context
-        self._loaded_from_artifact = False
+        self._loaded_from_artifact = _from_artifact
         self._saliency_context_error = None
         self._saliency_context_missing = False
         self._saliency_integrity_error = None
@@ -390,14 +385,8 @@ class EvalRecord:
     def has_saliency_data(self) -> bool:
         """Return whether any attribution method contains class results."""
         return any(
-            has_saliency_data(store)
-            for store in (
-                self.gradient,
-                self.gradient_input,
-                self.smoothgrad,
-                self.smoothgrad_sq,
-                self.vargrad,
-            )
+            has_saliency_data(getattr(self, f"_{attribute}"))
+            for attribute in SALIENCY_METHOD_STORE_NAMES.values()
         )
 
     def bind_saliency_context(
@@ -707,17 +696,18 @@ class EvalRecord:
 
     def _require_persistable_saliency_context(self) -> None:
         self._raise_saliency_context_error()
-        if self.has_saliency_data() and self.saliency_context is None:
+        if not self.has_saliency_data():
+            return
+        if self.saliency_context is None:
             raise SaliencyContextError(
                 "Saliency cannot be persisted without class, channel, and EEG epoch "
                 "identity context. Bind the evaluation record to its EEG epoch "
                 "data first."
             )
-        if self.has_saliency_data():
-            if self.saliency_integrity_manifest is None:
-                self._seal_saliency_integrity()
-            elif not self._saliency_result_sealed:
-                self._verify_saliency_integrity()
+        if self._saliency_integrity_manifest is None:
+            self._seal_saliency_integrity()
+        elif not self._saliency_result_sealed:
+            self._verify_saliency_integrity()
 
     def export(
         self,
@@ -781,7 +771,6 @@ class EvalRecord:
             artifact_type=EVALUATION_RECORD_ARTIFACT_TYPE,
             payload=payload,
             arrays=arrays,
-            arrays_filename=f"{artifact_basename}.npz",
             directory_identity=directory_identity,
         )
 
@@ -813,92 +802,27 @@ class EvalRecord:
                 expected_artifact_type=EVALUATION_RECORD_ARTIFACT_TYPE,
                 directory_identity=directory_identity,
             )
-            data = _decode_eval_artifact(payload, arrays)
-            saliency_stores = {
-                attribute: cast(dict[int, np.ndarray], data[attribute])
-                for attribute in SALIENCY_METHOD_STORE_NAMES.values()
-            }
-            integrity_stores = {
-                method: saliency_stores[attribute]
-                for method, attribute in SALIENCY_METHOD_STORE_NAMES.items()
-            }
-            has_saliency = any(bool(value) for value in saliency_stores.values())
-            raw_artifact_version = data.get("artifact_schema_version", 0)
-            artifact_version = (
-                raw_artifact_version if type(raw_artifact_version) is int else 0
-            )
-            context_payload = data.get("saliency_context")
-            method_parameters = data.get("saliency_method_parameters", {})
-            noise_seeds = data.get("saliency_noise_seeds", {})
-            integrity_manifest = data.get("saliency_integrity_manifest")
-            context: SaliencyArtifactContext | None = None
-            context_error: str | None = None
-            integrity_error: SaliencyArtifactIntegrityError | None = None
-            if context_payload is None:
-                if has_saliency:
-                    context_error = (
-                        "This legacy saliency artifact does not contain producer "
-                        "identity context."
-                    )
-            else:
-                try:
-                    context = SaliencyArtifactContext.from_payload(context_payload)
-                except SaliencyContextError as exc:
-                    context_error = str(exc)
-                    if artifact_version < EVAL_ARTIFACT_SCHEMA_VERSION:
-                        context_error = (
-                            "This legacy saliency identity schema is unsupported: "
-                            f"{context_error}"
-                        )
-            if has_saliency and context_error is not None:
-                integrity_error = SaliencyArtifactIntegrityError(
-                    SaliencyIntegrityReason.PRODUCER_MISMATCH,
-                    context_error,
-                )
-            elif has_saliency and artifact_version != EVAL_ARTIFACT_SCHEMA_VERSION:
-                integrity_error = SaliencyArtifactIntegrityError(
-                    SaliencyIntegrityReason.UNSUPPORTED_SCHEMA,
-                    "This legacy saliency artifact schema version "
-                    f"{artifact_version} does not contain the required payload "
-                    "integrity manifest.",
-                )
-            elif has_saliency and context is not None:
-                try:
-                    verify_saliency_artifact_manifest(
-                        integrity_manifest,
-                        integrity_stores,
-                        context=context,
-                        method_parameters=method_parameters,
-                        noise_seeds=noise_seeds,
-                    )
-                except SaliencyArtifactIntegrityError as exc:
-                    integrity_error = exc
-                except SaliencyContextError as exc:
-                    integrity_error = SaliencyArtifactIntegrityError(
-                        SaliencyIntegrityReason.MALFORMED_MANIFEST,
-                        str(exc),
-                    )
+            label, output, stores = _decode_eval_artifact(payload, arrays)
+
+            def metadata(key: str) -> dict[str, object] | None:
+                value = payload.get(key)
+                return value if type(value) is dict else None
+
             record = cls(
-                label=cast(np.ndarray, data["label"]),
-                output=cast(np.ndarray, data["output"]),
-                gradient=saliency_stores["gradient"],
-                gradient_input=saliency_stores["gradient_input"],
-                smoothgrad=saliency_stores["smoothgrad"],
-                smoothgrad_sq=saliency_stores["smoothgrad_sq"],
-                vargrad=saliency_stores["vargrad"],
-                evaluation_split=str(data.get("evaluation_split", "unknown")),
-                saliency_context=context,
-                saliency_method_parameters=(
-                    method_parameters if type(method_parameters) is dict else None
-                ),
-                saliency_noise_seeds=(
-                    noise_seeds if type(noise_seeds) is dict else None
-                ),
-                saliency_integrity_manifest=(
-                    integrity_manifest if type(integrity_manifest) is dict else None
-                ),
+                label=label,
+                output=output,
+                gradient=stores["gradient"],
+                gradient_input=stores["gradient_input"],
+                smoothgrad=stores["smoothgrad"],
+                smoothgrad_sq=stores["smoothgrad_sq"],
+                vargrad=stores["vargrad"],
+                evaluation_split=str(payload.get("evaluation_split", "unknown")),
+                saliency_method_parameters=metadata("saliency_method_parameters"),
+                saliency_noise_seeds=metadata("saliency_noise_seeds"),
+                saliency_integrity_manifest=metadata("saliency_integrity_manifest"),
                 _from_artifact=True,
             )
+            record._restore_saliency(payload, expected_producer_identity)
         except FileNotFoundError:
             return None
         except (FilesystemIdentityError, UnsupportedArtifactError):
@@ -906,40 +830,90 @@ class EvalRecord:
         except Exception as e:
             logger.error("Failed to load EvalRecord: %s", e, exc_info=True)
             return None
-        else:
-            record._loaded_from_artifact = True
-            if context_error is not None:
-                record.mark_saliency_context_incompatible(context_error)
-                record._saliency_context_missing = context_payload is None
-            if integrity_error is not None:
-                record.mark_saliency_integrity_incompatible(integrity_error)
-                if context_payload is None:
-                    record._saliency_context_missing = True
-            if (
-                expected_producer_identity is not None
-                and has_saliency
-                and integrity_error is None
-                and context is not None
-            ):
-                differences = context.producer_identity.mismatch_details(
-                    expected_producer_identity
-                )
-                if differences:
-                    record.mark_saliency_integrity_incompatible(
-                        SaliencyArtifactIntegrityError(
-                            SaliencyIntegrityReason.PRODUCER_MISMATCH,
-                            "Saliency artifact does not match the current "
-                            f"{', '.join(differences)}.",
-                        )
+        return record
+
+    def _restore_saliency(
+        self, payload: dict[str, object], expected: SaliencyProducerIdentity | None
+    ) -> None:
+        """Keep metrics readable when saliency is stale or cannot be authenticated."""
+        raw_version = payload.get("artifact_schema_version")
+        version = raw_version if type(raw_version) is int else 0
+        raw_context = payload.get("saliency_context")
+        has_data = self.has_saliency_data()
+        if raw_context is None:
+            if has_data:
+                self._saliency_context_missing = True
+                self.mark_saliency_integrity_incompatible(
+                    SaliencyArtifactIntegrityError(
+                        SaliencyIntegrityReason.PRODUCER_MISMATCH,
+                        "This legacy saliency artifact does not contain "
+                        "producer identity context.",
                     )
-            if (
-                has_saliency
-                and context is not None
-                and integrity_error is None
-                and record._saliency_context_error is None
-            ):
-                record._freeze_verified_saliency_result()
-            return record
+                )
+            return
+        try:
+            context = SaliencyArtifactContext.from_payload(raw_context)
+        except SaliencyContextError as exc:
+            message = str(exc)
+            if version < EVAL_ARTIFACT_SCHEMA_VERSION:
+                message = (
+                    f"This legacy saliency identity schema is unsupported: {message}"
+                )
+            if has_data:
+                self.mark_saliency_integrity_incompatible(
+                    SaliencyArtifactIntegrityError(
+                        SaliencyIntegrityReason.PRODUCER_MISMATCH, message
+                    )
+                )
+            else:
+                self.mark_saliency_context_incompatible(message)
+            return
+
+        self.saliency_context = context
+        if not has_data:
+            return
+        try:
+            self._verify_loaded_saliency(payload, version, context, expected)
+        except SaliencyArtifactIntegrityError as exc:
+            self.mark_saliency_integrity_incompatible(exc)
+        except SaliencyContextError as exc:
+            self.mark_saliency_integrity_incompatible(
+                SaliencyArtifactIntegrityError(
+                    SaliencyIntegrityReason.MALFORMED_MANIFEST, str(exc)
+                )
+            )
+        else:
+            self._freeze_verified_saliency_result()
+
+    def _verify_loaded_saliency(
+        self,
+        payload: dict[str, object],
+        version: int,
+        context: SaliencyArtifactContext,
+        expected: SaliencyProducerIdentity | None,
+    ) -> None:
+        """Check raw fields before accepting constructor defaults for rendering."""
+        if version != EVAL_ARTIFACT_SCHEMA_VERSION:
+            raise SaliencyArtifactIntegrityError(
+                SaliencyIntegrityReason.UNSUPPORTED_SCHEMA,
+                "This legacy saliency artifact schema version "
+                f"{version} does not contain the required payload integrity manifest.",
+            )
+        verify_saliency_artifact_manifest(
+            payload.get("saliency_integrity_manifest"),
+            self._saliency_stores(),
+            context=context,
+            method_parameters=payload.get("saliency_method_parameters", {}),
+            noise_seeds=payload.get("saliency_noise_seeds", {}),
+        )
+        if expected is not None:
+            differences = context.producer_identity.mismatch_details(expected)
+            if differences:
+                raise SaliencyArtifactIntegrityError(
+                    SaliencyIntegrityReason.PRODUCER_MISMATCH,
+                    "Saliency artifact does not match the current "
+                    f"{', '.join(differences)}.",
+                )
 
     def get_acc(self) -> float:
         """Compute the classification accuracy.

@@ -1,6 +1,7 @@
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from XBrainLab.backend.application.training_history import (
     project_training_history_rows,
@@ -8,137 +9,45 @@ from XBrainLab.backend.application.training_history import (
 from XBrainLab.backend.training.record.eval import EvalRecord
 
 
-def test_failed_training_history_row_detaches_its_failure_detail() -> None:
-    plan = MagicMock()
-    plan.error = (
-        "CUDA out of memory during training. "
-        "Try reducing batch size, input length, or model size."
-    )
-    plan.get_training_status.return_value = plan.error
-    plan.option.epoch = 1
-    record = MagicMock()
-    record.get_epoch.return_value = 0
-    record.is_finished.return_value = False
-    record.get_saved_evaluation_record.return_value = None
-    record.train = {}
-    record.val = {}
-
-    rows = project_training_history_rows(
+@pytest.mark.parametrize(
+    ("finished", "status"), [(False, "Failed"), (True, "Completed")]
+)
+def test_only_failed_training_history_rows_publish_failure_detail(finished, status):
+    plan = SimpleNamespace(error="CUDA out of memory during training.")
+    (row,) = project_training_history_rows(
         [
             {
                 "plan": plan,
-                "record": record,
-                "plan_index": 0,
-                "run_index": 0,
-                "group_name": "Group 1",
-                "run_name": "1",
-                "model_name": "EEGNet",
-                "is_active": False,
-                "is_current_run": False,
+                "record": SimpleNamespace(is_finished=lambda: finished),
+                "metrics": {},
+                "epoch": int(finished),
+                "max_epochs": 1,
             }
         ]
     )
-
-    assert rows[0]["status"] == "Failed"
-    assert rows[0]["status_detail"] == plan.error
-    assert "plan" not in rows[0]
-    assert "record" not in rows[0]
+    assert row["status"] == status
+    assert row["status_detail"] == (None if finished else plan.error)
+    assert "record" not in row and "plan" not in row
 
 
-def test_completed_training_history_row_does_not_publish_stale_failure_detail() -> None:
-    plan = MagicMock()
-    plan.error = "stale implementation detail"
-    plan.get_training_status.return_value = "Done"
-    plan.option.epoch = 1
-    record = MagicMock()
-    record.get_epoch.return_value = 1
-    record.is_finished.return_value = True
-    record.get_saved_evaluation_record.return_value = None
-    record.train = {}
-    record.val = {}
-
-    rows = project_training_history_rows(
-        [
-            {
-                "plan": plan,
-                "record": record,
-                "plan_index": 0,
-                "run_index": 0,
-                "group_name": "Group 1",
-                "run_name": "1",
-                "model_name": "EEGNet",
-                "is_active": False,
-                "is_current_run": False,
-            }
-        ]
-    )
-
-    assert rows[0]["status"] == "Completed"
-    assert rows[0]["status_detail"] is None
-
-
-def test_completed_training_history_row_publishes_detached_final_test_accuracy() -> (
-    None
-):
-    plan = MagicMock()
-    plan.get_training_status.return_value = "Done"
-    plan.option.epoch = 1
-
-    class _CompletedRecord:
-        def get_epoch(self) -> int:
-            return 1
-
-        @staticmethod
-        def is_finished() -> bool:
-            return True
-
-        def get_saved_evaluation_record(self, split: str) -> EvalRecord | None:
-            return self._test_record if split == "test" else None
-
-    record = _CompletedRecord()
-    record.train = {}
-    record.val = {}
-    record._test_record = EvalRecord(
-        label=np.asarray([0, 1]),
-        output=np.asarray([[0.9, 0.1], [0.2, 0.8]]),
-        gradient={},
-        gradient_input={},
-        smoothgrad={},
-        smoothgrad_sq={},
-        vargrad={},
+def test_completed_history_detaches_metrics_and_class_weighting():
+    test = EvalRecord(
+        np.array([0, 1]),
+        np.array([[0.9, 0.1], [0.2, 0.8]]),
+        {},
+        {},
+        {},
+        {},
+        {},
         evaluation_split="test",
     )
-
-    rows = project_training_history_rows(
-        [
-            {
-                "plan": plan,
-                "record": record,
-                "plan_index": 0,
-                "run_index": 0,
-                "group_name": "Group 1",
-                "run_name": "1",
-                "model_name": "EEGNet",
-                "is_active": False,
-                "is_current_run": False,
-            }
-        ]
+    record = SimpleNamespace(
+        train={"loss": [0.5, float("nan")]},
+        val={},
+        epoch=2,
+        is_finished=lambda: True,
+        get_saved_evaluation_record={"test": test}.get,
     )
-
-    assert rows[0]["metrics"]["test"]["accuracy"] == [100.0]
-    assert "record" not in rows[0]
-
-
-def test_training_history_detaches_requested_and_resolved_class_weighting() -> None:
-    plan = MagicMock()
-    plan.get_training_status.return_value = "Done"
-    plan.option.epoch = 1
-    record = MagicMock()
-    record.get_epoch.return_value = 1
-    record.is_finished.return_value = True
-    record.get_saved_evaluation_record.return_value = None
-    record.train = {}
-    record.val = {}
     record.class_weighting = {
         "requested": {
             "mode": "custom",
@@ -153,18 +62,11 @@ def test_training_history_detaches_requested_and_resolved_class_weighting() -> N
         },
     }
 
-    rows = project_training_history_rows(
-        [
-            {
-                "plan": plan,
-                "record": record,
-                "group_name": "Group 1",
-                "run_name": "1",
-                "model_name": "EEGNet",
-            }
-        ]
-    )
+    (row,) = project_training_history_rows([{"record": record}])
     record.class_weighting["resolved"]["weights"][0] = 99.0
-
-    assert rows[0]["class_weighting"]["requested"]["mode"] == "custom"
-    assert rows[0]["class_weighting"]["resolved"]["weights"] == [2.0, 1.0]
+    record.train["loss"][0] = 1.0
+    test.label[0] = 1
+    assert row["metrics"]["test"]["accuracy"] == [100.0]
+    assert row["metrics"]["train"]["loss"] == [0.5, None]
+    assert row["class_weighting"]["requested"]["mode"] == "custom"
+    assert row["class_weighting"]["resolved"]["weights"] == [2.0, 1.0]

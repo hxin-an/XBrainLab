@@ -151,6 +151,7 @@ def _project_training_history_row(
         source_row,
         epoch=epoch,
         is_current_run=is_current_run,
+        stopped_early=stopped_early,
     )
     return TrainingHistoryRow(
         identity=identity,
@@ -192,7 +193,7 @@ def _project_training_history_row(
         validation_auc=_copy_metric_series(validation_metrics, _AUC_KEY),
         test_accuracy=_copy_metric_series(test_metrics, _ACCURACY_KEY),
         runtime_device=_runtime_device(plan, record),
-        class_weighting=deepcopy(getattr(record, "class_weighting", {}) or {}),
+        class_weighting=getattr(record, "class_weighting", {}) or {},
     )
 
 
@@ -220,9 +221,7 @@ def _row_plan_index(
     if explicit is not None:
         return explicit
     plan_key = id(plan) if plan is not None else id(source_row)
-    if plan_key not in fallback_plan_indexes:
-        fallback_plan_indexes[plan_key] = len(fallback_plan_indexes)
-    return fallback_plan_indexes[plan_key]
+    return fallback_plan_indexes.setdefault(plan_key, len(fallback_plan_indexes))
 
 
 def _row_run_index(
@@ -231,14 +230,9 @@ def _row_run_index(
     next_run_index: dict[int, int],
 ) -> int:
     explicit = _non_negative_int(source_row.get("run_index"))
-    if explicit is not None:
-        next_run_index[plan_index] = max(
-            next_run_index.get(plan_index, 0),
-            explicit + 1,
-        )
-        return explicit
-    run_index = next_run_index.get(plan_index, 0)
-    next_run_index[plan_index] = run_index + 1
+    current = next_run_index.get(plan_index, 0)
+    run_index = current if explicit is None else explicit
+    next_run_index[plan_index] = max(current, run_index + 1)
     return run_index
 
 
@@ -272,6 +266,7 @@ def _training_status(
     *,
     epoch: int,
     is_current_run: bool,
+    stopped_early: bool,
 ) -> str:
     finished = False
     is_finished = getattr(record, "is_finished", None)
@@ -281,12 +276,7 @@ def _training_status(
         except Exception:
             finished = False
     if finished:
-        early_stopping = getattr(record, "early_stopping", {})
-        if isinstance(early_stopping, Mapping) and early_stopping.get(
-            "stopped_early", False
-        ):
-            return "Completed early"
-        return "Completed"
+        return "Completed early" if stopped_early else "Completed"
     error = getattr(plan, "error", None)
     if isinstance(error, str) and error:
         return "Failed"
