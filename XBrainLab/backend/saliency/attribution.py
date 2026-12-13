@@ -60,6 +60,34 @@ def _captum_output_to_numpy(value: Any) -> np.ndarray:
     return result
 
 
+def _predict_batch(
+    model: torch.nn.Module,
+    inputs: torch.Tensor,
+    labels: torch.Tensor,
+    methods: set[str],
+    check_cancelled: Callable[[], None],
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Reuse the logits graph for both signed true-label gradient methods."""
+    batch: dict[str, np.ndarray] = {}
+    need_grad = not methods.isdisjoint(("Gradient", "Gradient * Input"))
+    with torch.set_grad_enabled(need_grad):
+        if need_grad:
+            inputs.requires_grad_(True)
+        logits = model(inputs)
+        require_finite_tensor(logits, context="Saliency evaluation model output")
+        check_cancelled()
+        if need_grad:
+            selected = logits.gather(1, labels[:, None]).sum()
+            gradient = _captum_output_to_numpy(torch.autograd.grad(selected, inputs)[0])
+            if "Gradient" in methods:
+                batch["Gradient"] = gradient
+            if "Gradient * Input" in methods:
+                batch["Gradient * Input"] = np.multiply(
+                    inputs.detach().cpu().numpy(), gradient
+                )
+    return logits.detach().cpu().numpy(), batch
+
+
 def evaluate_with_saliency(
     model: torch.nn.Module,
     data_loader: torch_data.DataLoader,
@@ -99,9 +127,6 @@ def evaluate_with_saliency(
     model.eval()
 
     selected_methods = selected_saliency_methods(saliency_params)
-    compute_gradient = "Gradient" in selected_methods
-    compute_gradient_input = "Gradient * Input" in selected_methods
-    compute_any_gradient = compute_gradient or compute_gradient_input
     noise_types = {
         "SmoothGrad": "smoothgrad",
         "SmoothGrad_Squared": "smoothgrad_sq",
@@ -138,38 +163,14 @@ def evaluate_with_saliency(
             inputs,
             labels,
         )
-        with torch.set_grad_enabled(compute_any_gradient):
-            if compute_any_gradient:
-                batch_inputs.requires_grad_(True)
-            outputs = model(batch_inputs)
-            require_finite_tensor(
-                outputs,
-                context="Saliency evaluation model output",
-            )
-            check_cancelled()
-            if compute_any_gradient:
-                # Reuse the logits graph for signed true-label attribution.
-                selected_outputs = outputs.gather(1, batch_labels[:, None]).sum()
-                batch_gradient = _captum_output_to_numpy(
-                    torch.autograd.grad(selected_outputs, batch_inputs)[0]
-                )
-
-        output_list.append(outputs.detach().cpu().numpy())
+        predictions, batch = _predict_batch(
+            model, batch_inputs, batch_labels, selected_methods, check_cancelled
+        )
+        output_list.append(predictions)
         label_list.append(batch_labels.detach().cpu().numpy())
 
-        if selected_methods:
-            batch_inputs.requires_grad_(True)
-        batch: dict[str, np.ndarray] = {}
-
-        if compute_any_gradient:
-            if compute_gradient:
-                batch["Gradient"] = batch_gradient
-            if compute_gradient_input:
-                batch_inputs_array = batch_inputs.detach().cpu().numpy()
-                batch["Gradient * Input"] = np.multiply(
-                    batch_inputs_array, batch_gradient
-                )
         if noise_tunnel_inst is not None:
+            batch_inputs.requires_grad_(True)
             target_labels = label_list[-1].tolist()
             for method, noise_type in active_noise.items():
                 check_cancelled()
@@ -190,7 +191,7 @@ def evaluate_with_saliency(
             method: (values.dtype, values.shape[1:]) for method, values in batch.items()
         }
         same_axes = axes == previous_axes
-        for index in range(outputs.shape[-1]):
+        for index in range(predictions.shape[-1]):
             mask = label_list[-1] == index
             if same_axes and not mask.any():
                 continue

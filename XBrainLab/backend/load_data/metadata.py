@@ -242,17 +242,14 @@ def bids_summary(
                         status if status in ("good", "bad") else "other"
                     ] += 1
 
-    entities: dict[str, set[str]] = {field: set() for field in RECORDING_ENTITIES}
-    for file_path in eeg_files:
-        relative = relative_text(Path(file_path), bids_root)
-        for field, key in RECORDING_ENTITIES.items():
-            if value := extract_bids_entity(relative, key):
-                entities[field].add(value)
     return {
         "is_bids": source_kind == "bids",
         "root": str(bids_root),
         "scan_location": str(scan_root),
-        **{f"{field}s": sorted(values) for field, values in entities.items()},
+        **_entity_summary(
+            _recording_entities(relative_text(Path(path), bids_root))
+            for path in eeg_files
+        ),
         "datatypes": _unique_strings(row.get("datatype") for row in layout),
         "eeg_file_count": len(eeg_files),
         "events_files": events_files,
@@ -284,6 +281,23 @@ def bids_metadata_resource_paths(summary: dict[str, Any]) -> list[str]:
     )
 
 
+def _recording_entities(relative: str) -> dict[str, str]:
+    return {
+        field: extract_bids_entity(relative, key) or ""
+        for field, key in RECORDING_ENTITIES.items()
+    }
+
+
+def _entity_summary(rows: Iterable[dict[str, Any]]) -> dict[str, list[str]]:
+    """Use the same entity order for scanned paths and selected layout rows."""
+    values: dict[str, set[str]] = {field: set() for field in RECORDING_ENTITIES}
+    for row in rows:
+        for field, items in values.items():
+            if text := str(row.get(field)).strip():
+                items.add(text)
+    return {f"{field}s": sorted(items) for field, items in values.items()}
+
+
 def _local_eeg_layout(
     bids_root: Path,
     eeg_files: list[str],
@@ -311,10 +325,7 @@ def _local_eeg_layout(
                 "file": str(path),
                 "name": path.name,
                 "relative_path": rel,
-                "subject": extract_bids_entity(rel, "sub") or "",
-                "session": extract_bids_entity(rel, "ses") or "",
-                "task": extract_bids_entity(rel, "task") or "",
-                "run": extract_bids_entity(rel, "run") or "",
+                **_recording_entities(rel),
                 "datatype": datatype,
                 "events_file": str(events_file) if events_file else "",
                 "channels_file": (
@@ -338,10 +349,7 @@ def bids_scope_summary(
     ]
     return {
         "eeg_file_count": len(rows),
-        "subjects": _unique_strings(row.get("subject") for row in rows),
-        "sessions": _unique_strings(row.get("session") for row in rows),
-        "tasks": _unique_strings(row.get("task") for row in rows),
-        "runs": _unique_strings(row.get("run") for row in rows),
+        **_entity_summary(rows),
         "datatypes": _unique_strings(row.get("datatype") for row in rows),
         "eeg_files": [str(row.get("file")) for row in rows if row.get("file")],
         "events_files": _unique_paths(

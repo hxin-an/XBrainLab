@@ -42,6 +42,32 @@ class StrictBidsEventReview:
     warnings: list[str] = field(default_factory=list)
 
 
+def _bind_event_tables(
+    recordings: list[str], plans: list[dict[str, Any]]
+) -> tuple[dict[str, str], dict[str, tuple[dict[str, Any], list[str], set[str]]]]:
+    """Index selected runs and resolve inherited event targets once per table."""
+    selected: dict[str, str] = {}
+    by_name: dict[str, str] = {}
+    for path in recordings:
+        key = _path_key(path)
+        selected[key] = str(path)
+        # Ambiguous basenames require comparison against the original full path.
+        name = Path(path).name
+        by_name[name] = "" if name in by_name else key
+    bindings = {}
+    for plan in plans:
+        if not str(plan.get("path") or "").strip():
+            continue
+        targets = [str(target) for target in plan.get("selected_target_files") or []]
+        if plan.get("selected_target_file"):
+            targets.append(str(plan["selected_target_file"]))
+        resolved = {
+            by_name.get(Path(target).name) or _path_key(target) for target in targets
+        }
+        bindings[_path_key(str(plan["path"]))] = plan, targets, resolved
+    return selected, bindings
+
+
 def review_strict_bids_event_runs(
     *,
     bids: dict[str, Any],
@@ -55,7 +81,7 @@ def review_strict_bids_event_runs(
     if not bids.get("is_bids") or not selected_eeg_files or not layout:
         return StrictBidsEventReview(label_carrier_plan=plans)
 
-    selected = {_path_key(path): str(path) for path in selected_eeg_files}
+    selected, bindings = _bind_event_tables(selected_eeg_files, plans)
     layout_by_file = {
         _path_key(str(row.get("file") or "")): row
         for row in layout
@@ -66,23 +92,6 @@ def review_strict_bids_event_runs(
         for recording, paths in dict(bids.get("eeg_json_by_recording") or {}).items()
         if isinstance(paths, list | tuple)
     }
-    # One inherited table can serve every recording. A unique basename
-    # resolves to its selected path. Ambiguity requires the original full path.
-    by_name: dict[str, str] = {}
-    for path in selected_eeg_files:
-        name = Path(path).name
-        by_name[name] = "" if name in by_name else path
-    bindings = {}
-    for plan in plans:
-        if not str(plan.get("path") or "").strip():
-            continue
-        targets = [str(target) for target in plan.get("selected_target_files") or []]
-        if plan.get("selected_target_file"):
-            targets.append(str(plan["selected_target_file"]))
-        resolved = {
-            _path_key(by_name.get(Path(target).name) or target) for target in targets
-        }
-        bindings[_path_key(str(plan["path"]))] = plan, targets, resolved
     file_mapping: dict[str, str] = {}
     pairing_issues: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
@@ -168,16 +177,14 @@ def review_strict_bids_event_runs(
         runs.append(run_evidence)
         if run_evidence["issues"]:
             issue_rows = _bounded_issue_rows_summary(run_evidence["issues"])
-            if run_evidence["bids_schema"]["issues"]:
-                blocked_reasons.append(
-                    "BIDS events field value review for "
-                    f"{Path(eeg_path).name} is blocked: {issue_rows}"
-                )
-            else:
-                blocked_reasons.append(
-                    f"XBrainLab event placement for {Path(eeg_path).name} is "
-                    f"blocked: {issue_rows}"
-                )
+            subject = (
+                "BIDS events field value review"
+                if run_evidence["bids_schema"]["issues"]
+                else "XBrainLab event placement"
+            )
+            blocked_reasons.append(
+                f"{subject} for {Path(eeg_path).name} is blocked: {issue_rows}"
+            )
         else:
             warnings.extend(_run_placement_warnings(run_evidence))
 

@@ -1139,23 +1139,16 @@ class DataSplittingPreviewDialog(BaseDialog):
 
     def closeEvent(self, event):  # noqa: N802
         """Stop the polling timer and interrupt background workers on close."""
-        self._prepare_preview_shutdown("close")
-        if not self._request_preview_worker_stop():
+        if self._prepare_preview_shutdown("close"):
+            super().closeEvent(event)
+        else:
             event.ignore()
-            self._schedule_preview_close_retry()
-            return
-        self._clear_preview_close_state()
-        super().closeEvent(event)
 
     def reject(self) -> None:
         """Apply the same worker-ownership teardown when Escape rejects dialog."""
-        self._prepare_preview_shutdown("reject")
-        if not self._request_preview_worker_stop():
-            self._schedule_preview_close_retry()
-            return
-        self._clear_preview_close_state()
-        super().reject()
-        self.hide()
+        if self._prepare_preview_shutdown("reject"):
+            super().reject()
+            self.hide()
 
     def schedule_preview(self) -> None:
         """Debounce expensive dataset preview regeneration while editing fields."""
@@ -1246,7 +1239,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             self._close_when_preview_worker_stops,
         )
 
-    def _prepare_preview_shutdown(self, action: str) -> None:
+    def _prepare_preview_shutdown(self, action: str) -> bool:
         """Stop UI polling and remember how deferred teardown should finish."""
         self._stop_preview_ui_timers()
         if self._preview_close_started_at is None:
@@ -1254,6 +1247,11 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_pending_close_action = action
         if self.btn_confirm is not None:
             self.btn_confirm.setEnabled(False)
+        if self._request_preview_worker_stop():
+            self._clear_preview_close_state()
+            return True
+        self._schedule_preview_close_retry()
+        return False
 
     def _stop_preview_ui_timers(self) -> None:
         """Stop timers whenever the dialog leaves its active preview state."""
@@ -1270,13 +1268,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_close_warning_shown = False
 
     def get_result(self):
-        """Return the finalized split configuration payload.
-
-        Returns:
-            A serializable split configuration accepted by SaveDatasetSplitCommand,
-            or None when no successful detached preview exists.
-
-        """
+        """Return the command payload only after a successful detached preview."""
         status, _error, rows = self._preview_state()
         if status != PREVIEW_STATUS_SUCCEEDED or not rows:
             return None
@@ -1289,11 +1281,8 @@ class DataSplittingPreviewDialog(BaseDialog):
             receipt = self._preview_receipt
         if status != PREVIEW_STATUS_SUCCEEDED or receipt is None:
             return None
-        try:
-            current = self._control_specification()
-        except (TypeError, ValueError):
-            return None
-        if receipt.specification_fingerprint != current.fingerprint:
+        current = self.get_current_specification()
+        if current is None or receipt.specification_fingerprint != current.fingerprint:
             return None
         return receipt
 
